@@ -16,7 +16,8 @@ use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, ACL, DACL_SECURITY
 use windows_sys::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS;
 
 use super::platform::{
-    build_user_only_sddl, current_user_sid_string, pipe_name_for_dir, UserOnlySecurityDescriptor,
+    build_user_only_sddl, check_principal, claim_expecting, connect_expecting,
+    create_pipe_instance, current_user_sid_string, own_principal, UserOnlySecurityDescriptor,
     PIPE_MODE,
 };
 use super::*;
@@ -101,8 +102,10 @@ fn user_only_security_descriptor_grants_only_current_user_sid_and_blocks_others(
         sddl.starts_with("D:P("),
         "DACL must be protected (no inherited ACEs): {sddl}"
     );
+    // Windows writes some accounts as an alias: the built-in Administrator,
+    // which GitHub's runners run as, reads back as "LA".
     assert!(
-        sddl.contains(&format!(";;;{sid})")),
+        sddl.contains(&format!(";;;{sid})")) || (sid.ends_with("-500") && sddl.contains(";;;LA)")),
         "DACL must grant access to current user SID {sid}: {sddl}"
     );
     // Must have exactly one ACE.
@@ -131,9 +134,13 @@ fn user_only_security_descriptor_grants_only_current_user_sid_and_blocks_others(
 
 #[test]
 fn invalid_sid_or_sddl_fails_closed() {
-    assert!(build_user_only_sddl("").is_err());
-    assert!(build_user_only_sddl("WD").is_err());
-    assert!(build_user_only_sddl("S-1-5-21-1)(A;;GA;;;WD").is_err());
+    assert!(build_user_only_sddl("", 8192).is_err());
+    assert!(build_user_only_sddl("WD", 8192).is_err());
+    assert!(build_user_only_sddl("S-1-5-21-1)(A;;GA;;;WD", 8192).is_err());
+    assert_eq!(
+        build_user_only_sddl("S-1-5-21-1", 8192).as_deref(),
+        Ok("O:S-1-5-21-1D:P(A;;GA;;;S-1-5-21-1)S:(ML;;NWNR;;;S-1-16-8192)")
+    );
     assert!(UserOnlySecurityDescriptor::from_sddl("NOT_VALID_SDDL").is_err());
 }
 
@@ -232,6 +239,8 @@ fn windows_named_pipe_round_trips_agent_deliver_teardown_and_terminal_orchestrat
             "win-orch-1",
             OrchestrateCall::List {
                 repo_path: repo_str,
+                include_repo_shells: None,
+                label: None,
                 caller_session_id: None,
                 caller_token: None,
                 external_caller_id: Some("mcp-win-test".into()),
@@ -249,4 +258,117 @@ fn windows_named_pipe_round_trips_agent_deliver_teardown_and_terminal_orchestrat
         reach_owner(dir.path(), Duration::from_millis(300)).is_none(),
         "reach_owner must return None after owner shutdown"
     );
+}
+
+fn name_of(dir: &tempfile::TempDir) -> String {
+    pipe_name_for_dir(&dir.path().canonicalize().expect("canonical profile"))
+}
+
+fn wide(name: &str) -> Vec<u16> {
+    name.encode_utf16().chain(Some(0)).collect()
+}
+
+fn primary(dir: &tempfile::TempDir) -> Primary {
+    match claim(dir.path(), Duration::from_secs(2)) {
+        Claim::Primary(owner) => {
+            assert_eq!(owner.mailbox_error(), None);
+            owner
+        }
+        _ => panic!("a fresh profile is claimed"),
+    }
+}
+
+/// A single account cannot make a pipe another one owns, so who the other end
+/// must be is what differs here: the pipe and the processes are real.
+#[test]
+fn another_account_or_integrity_level_is_refused_on_both_ends() {
+    let own = own_principal().expect("own token");
+    let mut stranger = own.clone();
+    *stranger.user.last_mut().unwrap() ^= 1;
+    let mut lower = own.clone();
+    *lower.integrity.last_mut().unwrap() ^= 1;
+
+    assert!(check_principal(Some(own.clone()), &own).is_ok());
+    assert!(check_principal(None, &own).is_err());
+    assert!(check_principal(Some(stranger.clone()), &own).is_err());
+    assert!(check_principal(Some(lower.clone()), &own).is_err());
+
+    // The client's end: a pipe it must not use gets no request from it.
+    let dir = profile();
+    let owner = primary(&dir);
+    let name = name_of(&dir);
+    for expected in [&stranger, &lower] {
+        assert!(
+            connect_expecting(&name, Duration::from_secs(2), expected).is_err(),
+            "a server that is not the expected one is refused"
+        );
+    }
+    assert!(connect_expecting(&name, Duration::from_secs(2), &own).is_ok());
+    drop(owner);
+
+    // The server's end: it does not so much as greet the wrong client.
+    for expected in [stranger, lower] {
+        let dir = profile();
+        let owner = match claim_expecting(dir.path(), Duration::from_secs(2), expected) {
+            Claim::Primary(owner) => owner,
+            _ => panic!("a fresh profile is claimed"),
+        };
+        assert!(reach_owner(dir.path(), Duration::from_secs(2)).is_none());
+        drop(owner);
+    }
+}
+
+#[test]
+fn a_name_someone_holds_is_not_claimed_and_the_app_holds_its_own() {
+    // Someone else made the pipe first and never answers: no second instance
+    // is added to it, and the claim says why.
+    let dir = profile();
+    let name = name_of(&dir);
+    let sd = UserOnlySecurityDescriptor::current_user().expect("descriptor");
+    let squatter = create_pipe_instance(&wide(&name), &sd, true).expect("the squatter's pipe");
+    match claim(dir.path(), Duration::from_millis(500)) {
+        Claim::Blocked { reason, .. } => assert!(!reason.is_empty()),
+        _ => panic!("a held name must block the claim"),
+    }
+    drop(squatter);
+
+    // While the app answers, the name cannot be claimed again, not even after
+    // connections have come and gone.
+    let owner = primary(&dir);
+    for _ in 0..3 {
+        assert!(reach_owner(dir.path(), Duration::from_secs(2)).is_some());
+        assert!(create_pipe_instance(&wide(&name), &sd, true).is_err());
+    }
+
+    // Once it ends, nobody answers and the name is free.
+    owner.shutdown();
+    drop(owner);
+    assert!(reach_owner(dir.path(), Duration::from_millis(300)).is_none());
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || {
+            matches!(
+                claim(dir.path(), Duration::from_millis(200)),
+                Claim::Primary(_)
+            )
+        }),
+        "the next start claims the name"
+    );
+}
+
+#[test]
+fn clients_that_say_nothing_are_let_go() {
+    let dir = profile();
+    let owner = primary(&dir);
+    let silent: Vec<_> = (0..HandlerPool::MAX_WORKERS)
+        .filter_map(|_| reach_owner(dir.path(), Duration::from_secs(2)))
+        .collect();
+    assert_eq!(silent.len(), HandlerPool::MAX_WORKERS);
+    assert!(
+        crate::test_support::wait_until(HANDLER_TIMEOUT * 5, || {
+            reach_owner(dir.path(), Duration::from_millis(500)).is_some()
+        }),
+        "every handler is given back"
+    );
+    owner.shutdown();
+    drop(silent);
 }

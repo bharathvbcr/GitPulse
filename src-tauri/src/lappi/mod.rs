@@ -339,12 +339,50 @@ pub fn observe_commit(
 pub(super) fn append(store: &Store, created_at: &str, line: &[u8]) -> Option<Appended> {
     let day = created_at.get(..10).unwrap_or("");
     match store.append(day, line) {
-        Ok(appended) => Some(appended),
+        Ok(appended) => {
+            if let Appended::Dropped(reason) = appended {
+                if let Some(message) = stop_message(reason, store.dir()) {
+                    log::warn!(target: "lappi", "{message}");
+                }
+            }
+            Some(appended)
+        }
         Err(error) => {
             log_failure(store, &error.to_string());
             None
         }
     }
+}
+
+/// What the log says when recording stops for the rest of the process. `None`
+/// for a record that was dropped without stopping anything, and for the drops
+/// that follow a stop.
+fn stop_message(reason: &str, dir: &std::path::Path) -> Option<String> {
+    use dc_lappi::record as stopped;
+
+    let dir = dir.display();
+    let why = match reason {
+        stopped::STOPPED_STORE_OVER_CAP => format!(
+            "the files in {dir} have reached the {} MiB limit; every file in that folder counts",
+            record::MAX_STORE_BYTES / (1024 * 1024)
+        ),
+        stopped::STOPPED_TOO_MANY_FILES => {
+            format!("{dir} holds more than 4096 entries; every entry in that folder counts")
+        }
+        stopped::STOPPED_DAY_FILE_OVER_CAP => format!(
+            "today's record file in {dir} has reached the {} MiB limit",
+            record::MAX_DAY_FILE_BYTES / (1024 * 1024)
+        ),
+        stopped::STOPPED_NOT_A_PLAIN_FILE => format!(
+            "today's record file in {dir} is a link, a pipe, a folder, or has a second name"
+        ),
+        stopped::STOPPED_NOT_OUR_FILE => {
+            format!("today's record file in {dir} belongs to another user")
+        }
+        // A short write is an error, which names the file itself.
+        _ => return None,
+    };
+    Some(format!("caller recording stopped: {why}"))
 }
 
 /// A failed record is logged once per process; it never changes a decision.
@@ -395,6 +433,38 @@ pub fn view() -> LappiView {
         socket_available,
         store: STORE.get().and_then(Option::as_ref).map(Store::status),
         transport_supported: cfg!(unix),
+    }
+}
+
+#[cfg(test)]
+mod stop_message_tests {
+    use super::stop_message;
+    use std::path::Path;
+
+    #[test]
+    fn every_stop_names_the_folder_and_its_reason() {
+        let dir = Path::new("/x/heldout/caller-records/gitpulse");
+        for (reason, says) in [
+            ("store_over_cap", "256 MiB"),
+            ("store_too_many_files", "4096 entries"),
+            ("day_file_over_cap", "32 MiB"),
+            ("day_file_not_a_plain_file", "a link, a pipe"),
+            ("day_file_not_ours", "another user"),
+        ] {
+            let message = stop_message(reason, dir).expect(reason);
+            assert!(
+                message.contains("/x/heldout/caller-records/gitpulse"),
+                "{message}"
+            );
+            assert!(message.contains(says), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_record_that_stops_nothing_says_nothing() {
+        for reason in ["line_over_cap", "bad_day", "stopped"] {
+            assert_eq!(stop_message(reason, Path::new("/x")), None, "{reason}");
+        }
     }
 }
 

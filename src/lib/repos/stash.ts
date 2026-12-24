@@ -38,6 +38,8 @@ export interface StashSaveOptions {
   keep_index: boolean;
   /** Stash only these repository-relative paths; omitted or empty stashes everything. */
   paths?: string[];
+  /** Stash what is staged and nothing else; goes with none of the other options. */
+  staged_only?: boolean;
 }
 
 /** A stack can legally contain the same object more than once. */

@@ -297,6 +297,34 @@ mod imp {
                 .metric(NAMES.1, after.1.saturating_sub(before.1) as f64 / secs)
                 .elapsed(elapsed)
         };
+        let hibernated_sampler_dir = temp.path().join("sampler-hibernated");
+        // With the lease folders there, so that whatever watches them is watching.
+        std::fs::create_dir_all(hibernated_sampler_dir.join("leases/queue"))
+            .expect("hibernated sampler dir");
+        let idle_host_load_hibernated = || -> Sample {
+            let mut options =
+                waylode_lib::sysload::SamplerOptions::new(hibernated_sampler_dir.clone());
+            options.hibernated = Box::new(|| true);
+            options.awake_active = Box::new(|| false);
+            options.active_work = Box::new(|_| false);
+            options.launch_burst = Box::new(|| false);
+            let handle = waylode_lib::sysload::start(options)
+                .unwrap_or_else(|error| panic!("hibernated host-load sampler: {error}"));
+            // Let the first tick settle into HibernatedIdle (20 s cadence).
+            std::thread::sleep(Duration::from_millis(3000));
+            assert!(handle.status().is_some(), "the sampler never ticked");
+            let (before, started) = (counters(), Instant::now());
+            std::thread::sleep(window);
+            let (elapsed, after) = (started.elapsed(), counters());
+            handle.stop();
+            std::thread::sleep(Duration::from_millis(300));
+            let secs = elapsed.as_secs_f64();
+            Sample::default()
+                .counter("sampler", 1)
+                .metric(NAMES.0, after.0.saturating_sub(before.0) as f64 / secs)
+                .metric(NAMES.1, after.1.saturating_sub(before.1) as f64 / secs)
+                .elapsed(elapsed)
+        };
         // The workbench external-changes loop, run through its bench seam on a
         // private profile. Hidden: the window is off screen, so each round is
         // retention's clock and a presence check. Visible: the 1 Hz pass, two
@@ -375,6 +403,13 @@ mod imp {
         cases.push(Case::new("idle mailbox", idle_mailbox).ungated());
         cases.push(Case::new("idle alerts bridge", idle_alerts_bridge).ungated());
         cases.push(Case::new("idle host-load sampler", idle_host_load).ungated());
+        cases.push(
+            Case::new(
+                "idle host-load sampler (hibernated)",
+                idle_host_load_hibernated,
+            )
+            .ungated(),
+        );
         for n in [8usize, 24] {
             cases.push(Case::new(format!("idle {n} watches"), move || idle_watches(n)).ungated());
         }

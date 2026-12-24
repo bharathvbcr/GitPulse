@@ -224,6 +224,13 @@ flowchart TD
   - **Best-of-N races.** A race starts several agents, so a person consents to each
     one in the app. No MCP tool, daemon method or `wl` command starts, verifies,
     promotes, cancels or records a run of a race, whatever consent the call claims.
+  - **Agents that edit without asking.** After that consent, or a campaign's,
+    Claude Code may edit files in its own worktree. With some Git hooks, you
+    commit its work yourself. No agent is run where the Git settings name a
+    filter or merge driver other than Git LFS or git-crypt, or a signing program
+    that could take code from the worktree. Waylode's status reads run no hook.
+    Treat a worktree an agent has worked in as untrusted until you have looked
+    at it.
   - **On the desktop** an inert repository also gets the file watch (it only
     registers operating-system watches and runs a bounded `ls-files`) and Git
     reads. Staging, committing, stashing, scripts, agents and terminals still
@@ -267,15 +274,13 @@ flowchart TD
   removes a trust record. Approve the repository again in Waylode afterwards.
 - **Looking at a directory changes nothing.** A linked worktree belongs to a
   repository only when the worktree and the repository's registry already name
-  each other. Waylode does not run `git worktree repair` to make them agree: a
-  registry entry holds a path and nothing else, so a worktree that was moved
-  and a directory made to look like it cannot be told apart. A moved worktree
-  is listed as missing. Run `git worktree repair <path>` in its repository only
-  for a worktree you moved yourself: repairing a directory somebody else put
-  there makes it part of an approved repository.
-  One case remains: a directory placed at the exact path of a worktree that was
-  deleted without telling Git, holding a matching `.git` file, counts as that
-  worktree. `git worktree prune` clears such stale entries.
+  each other. Waylode does not run `git worktree repair` by itself to make them
+  agree. A moved worktree is listed as missing. Repair it in the Worktrees
+  panel, or run `git worktree repair <path>` in its repository, only for a
+  worktree you moved yourself: the folder then counts as part of the repository,
+  approval included.
+  After deleting a worktree folder by hand, run `git worktree prune`: until then a
+  folder at that path counts as that worktree.
 - **An archive does not choose where files go.** `import` and `unpack` put each
   store in its own place and refuse an archive that names another. They follow
   no symbolic link inside the repository, its Git directory or the profile, and
@@ -560,7 +565,9 @@ flowchart TD
       - `.git/info/attributes` is not protected. It cannot name a program, but it can keep a change out of a diff, so a review after a contained session should not rely on the diff alone.
       - While a session is still running, something can change between Waylode's check and the Git command that follows it. That includes the steps of a rebase, pick or revert, which Waylode checks before it continues one. Finish or stop the session first. The code map's background process, once started, reads with Git on its own and is not checked again; the Git commands it is built with do not start Git inside nested repositories, unless you set `diff.submodule=diff`.
   - `Container`: runs lanes inside ephemeral OCI containers or Apple microVMs against an Option A 1-commit isolated shallow clone (never RW-mounting host `<git-common-dir>`), with hardened `.devcontainer.json` auditing, cgroup/microVM resource limits, orphan lane reconciliation (`waylode.managed=true` + `boot_id`), and a host loopback HTTP/`CONNECT` egress proxy. Note two explicit v1 limits: on default OCI bridge networks, proxy env vars (`HTTP_PROXY`/`ALL_PROXY`) are advisory only (`curl --noproxy '*'` bypasses them unless `--network=none` / `DenyAll` is selected, so effective egress under default-bridge `Allowlist` degrades to `Open` with `degraded_reason`); and host proxy credential injection covers `http://` (and local reverse-proxy) origins only—HTTPS `CONNECT` tunnels pass through end-to-end encrypted without MITM header injection. Provider CLIs in `Container` posture require an admitted `.devcontainer/devcontainer.json` image containing that CLI.
-  - Orchestration child spawns (`WAYLODE_SESSION_TOKEN` `Spawn`/`Exec`) carry their session `isolation_posture` and enforce monotonic containment (`can_spawn_child`) plus `can_execute_host_mutation` for unsandboxed child execution. A caller that presents no session token has no sandbox of its own to report and is held to the effective configured posture, never assumed `Native`. An agent prompt is data: it reaches a launcher only through `terminal_command::prompt_args`, behind `--` for Claude Code and Grok, as the value of `--prompt-interactive` for Antigravity, and refused when it starts with `-` for a CLI not confirmed to end options at `--` (Codex, Manvi). Managed Manvi runs (`workbench/managed_run.rs`) refuse fail-closed when `Contained` or `Container` posture is active, and Mavi conversations (`src-tauri/src/mavi/`) use a separate stream-json adapter not confined by terminal isolation posture. If a verified signed `EnterprisePostureFloor` bundle from an admin-owned system path is active, weaker local selections are clamped fail-closed; local users require zero sign-in or entitlement to choose any posture.
+  - **Mavi threads** on this computer follow the level. Claude Code and Codex threads use their provider's own sandbox under `Contained` and are refused under `Container`. Codex's sandbox does not enforce a custom `deny_read` or an egress allowlist, and a Codex thread says so when it starts. A custom ACP agent runs in Waylode's OS sandbox under `Contained` (macOS and Linux), without the variables a wrapped shell loses; it is refused under `Container`, with an egress allowlist or credential bindings (a thread has no egress proxy), and when its program is named like a CLI that has its own sandbox. A refusal names the level that would start it. A thread on an SSH host runs there as that host is set up; this setting does not cover it.
+  - **Commit signing from the sandbox** (**Settings → Agents → Commit signing**, off by default): the terminal sessions Waylode sandboxes itself (those whose program brings no sandbox of its own) and sessions in containers have commits and tags signed outside it, by the program and key you confirmed in a system dialog. With signing on, such a session that cannot sign says so, and a commit there that git is told to sign fails. This covers those sessions only. Sessions sandboxed by their provider (Claude Code, Codex, Antigravity), Mavi threads and Native sessions do not use this signer. Outside Waylode's own sandbox, git there follows the git settings in force there, including the repository's own, which can choose the signing program, as in any terminal. The commits Waylode makes itself do the same. In a Mavi thread that Waylode sandboxes itself (a custom ACP agent), a commit that needs a signature fails while signing is on. A repository's own `commit.gpgsign=false` gives an unsigned commit, as in plain git. What this does not protect against: a change to the signing program in the moment between its check and its start; an agent running without a sandbox, which can change Waylode's saved settings; and changes to the libraries the program loads from Homebrew's folders, so do not give any session write access to them.
+  - Orchestration child spawns (`WAYLODE_SESSION_TOKEN` `Spawn`/`Exec`) carry their session `isolation_posture` and enforce monotonic containment (`can_spawn_child`) plus `can_execute_host_mutation` for unsandboxed child execution. A caller that presents no session token has no sandbox of its own to report and is held to the effective configured posture, never assumed `Native`. An agent prompt is data: it reaches a launcher only through `terminal_command::prompt_args`, behind `--` for Claude Code and Grok, as the value of `--prompt-interactive` for Antigravity, and refused when it starts with `-` for a CLI not confirmed to end options at `--` (Codex, Manvi). Managed Manvi runs (`workbench/managed_run.rs`) refuse fail-closed when `Contained` or `Container` posture is active. Mavi threads (`src-tauri/src/mavi/`) follow the level as described above. If a verified signed `EnterprisePostureFloor` bundle from an admin-owned system path is active, weaker local selections are clamped fail-closed; local users require zero sign-in or entitlement to choose any posture.
 - Model-assisted remediation actions (`cmd_manvi_run_action`) are restricted to a strict command allowlist and require explicit user confirmation.
 - On Unix (`#[cfg(unix)]`), the PTYs live in a separate process, `waylode-ptyd` (legacy alias `gitpulse-ptyd`), reached over a
   unix socket that only the same user can connect to (`0700` directory, `0600` socket, peer uid
@@ -868,8 +875,9 @@ flowchart TD
 - **Managed lane directory reservation**: `.gitpulse/worktrees/` is reserved for Waylode-managed task-attempt lanes; manual UI, CLI, and MCP worktree creation inside that directory is refused (`refuse_gitpulse_lane_target`).
 - **Bounded, lock-serialized agent coordination bus**: `<git-common-dir>/gitpulse/lanes/` serializes reads and writes under `flock(2)` on `.bus.lock`, rejects absolute and drive-qualified paths, `..` traversal segments, and NUL bytes (`sanitize_claim_paths`), and enforces hard caps on active lanes (64), claimed paths/symbols per lane (128), retained messages (256), message body bytes (16 KiB), and `waylode_worktree_radar` wire size (64 KiB, reporting `truncated: true` when cut).
 - **MCP write & Git mutation gates**: Read tools (`readOnlyHint: true`, including `waylode_worktree_inbox` and `waylode_worktree_radar`) never mutate Git or task state. Mutating `waylode_worktree_*` tools (and legacy `gitpulse_worktree_*` aliases) require explicit repository trust (`repository_trust::require`), canonical path containment within the repository's worktree family, and Manvi policy-harness checks (`harness::guard_command`) on Git mutations.
+- **Files an agent's command may not write**: where Waylode judges an agent's command, it refuses one that writes `.git/hooks`, `.claude/settings*.json`, the repository's `.mcp.json`, `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`, `.gitpulse/ci.toml`, `.gitpulse/hooks.*` or `.devcouncil/harness-grants.json`, by redirection or by one of the file commands it reads, including a copy or move into the folder that would create one. In `.waylode`, `.gitpulse`, `.devcouncil` and `.claude`, in Git's hooks folder, and for `.mcp.json`, a target with `*`, `?` or `[` that could name one is refused too; for patterns, the hook files are `hooks.toml` and `hooks.json` and the Claude settings `settings.json` and `settings.local.json`, the files that are read, and a pattern longer than 256 bytes is taken to name one. A command that copies or moves more than 1024 files into folders, or into a folder path longer than 1024 bytes, is refused. The guard reads the command line. It does not judge what a program the command runs writes.
 - **Undoing a whole operation is a person's**: `waylode_checkpoint_restore` refuses an operation snapshot (`op_snapshot_ref`), with or without `force`, before it reads or changes anything and whether or not Manvi is installed, because that moves every branch and tag back and deletes the ones made since. A person does it in the app under Graph › HEAD moves. Agents can still list the snapshots and restore a turn checkpoint.
-- **Sound `waylode-rustc` artifact reuse**: `waylode-rustc` bounds `@<rspfile>` expansion (8 MiB, depth 4), never caches `-C incremental` or `build_script_build` invocations, re-verifies every `.d` file dependency and `# env-dep:` variable on Stage 2 hits, and strips comments and string literals before applying the compile-time `include*!(concat!(env!("OUT_DIR"), ...))` exemption so runtime `OUT_DIR` paths cannot leak across worktrees.
+- **What `waylode-rustc` will and will not reuse**: it hands rustc, untouched, build scripts, tests, incremental units, `dylib`/`cdylib`/`staticlib` crates, `--sysroot`, `-Z` and custom target files, nested wrappers and any proc-macro not on its list, which names registry crates at the versions whose source was read. Debug information in a reused artifact can carry the paths of the worktree that first built it. A compiler wrapper from the environment (`CARGO_BUILD_RUSTC_WRAPPER`) or from cargo's configuration for the folder you build in (`build.rustc-wrapper`) is run in its place; one set with `cargo --config`, or configured only for a folder cargo was started in without the shell changing into it, is not seen. A hit re-verifies every `.d` file dependency and `# env-dep:` variable and every blob digest. The cache is a per-user folder (`build-cache` in Waylode's state folder, mode 0700, refused if others may write it). The cache is not a boundary against programs running as you. A proc-macro reached only through another crate's re-export may not be checked. **If the app is moved or removed** while a terminal is open, Rust builds there fail on the missing wrapper (and may for a moment while an update replaces it): open a new terminal, or `unset RUSTC_WRAPPER` in that one.
 
 ### Process Signal Guard (Linux & macOS Models)
 - The signal guard protects Waylode, `waylode-ptyd`, and child agent sessions from accidental mass-termination by external tools (e.g. `pkill`, `killall`, `pgrep`, `pidof`).
@@ -887,6 +895,7 @@ flowchart TD
 
 ### Hook Notify Transport & Durable Drop Records
 - Agent hook notifications (`waylode-hook`) communicate over a private, non-blocking Unix domain socket with strict deadlines (300 ms for `SessionEnd`, 1.5 s for other events).
+- The socket is private to your user and is not a boundary against your own programs; isolation is.
 - If a reply deadline expires or the bridge closes without responding, the hook appends a durable drop record (`{"v":1,"at":<unix_ms>,"event":...,"session":...}`) to `<socket>.drops` beside the socket (`ft-6d8ff969`, `ft-878db72b`).
 - Records are tightened to `0600` best-effort through the file handle (`fchmod`), never as a blocking precondition.
 - Single-owner rotation renames `.drops` to `.prev` when exceeding 32 KiB, halting appending at 64 KiB.
@@ -1098,25 +1107,45 @@ is built to have no way back in:
   can in any browser, subject to WebKit's cross-origin rules.
 - **No camera or microphone.** The webview refuses every capture request; wry
   grants them when no handler is installed.
+- **Location.** Waylode's own code asks for none; the location text in
+  `Info.plist` is for reading the Wi-Fi network name in Keep Awake's hotspot
+  failover. The pane installs no handler for a page's location request, and
+  what a page gets in the installed app is not yet checked.
 - **Plain `http` in web content.** `Info.plist` sets
   `NSAllowsArbitraryLoadsInWebContent` so `http://` websites load. It covers web
   views only; Waylode's own page stays under its content security policy.
 - **Its own storage.** Each session uses a non-persistent data store, so a page
   on the app's own dev origin cannot read Waylode's localStorage or cookies,
   and the page writes nothing to disk. Waylode keeps the last address opened for
-  the address bar, without a website's sign-in, query or fragment.
+  the address bar, and a split tab's address for restoring it, without a
+  website's sign-in, query or fragment. A local address (`localhost`,
+  `127.0.0.0/8`, `[::1]`) is stored whole, a token in it included. A split tab
+  also keeps the page's title.
+- **Lookups and connections.** Before a load, Waylode checks that something
+  answers: for a website, one name lookup and up to four connection attempts,
+  whether or not the page then loads. An address can carry data to the site it
+  names, and looking its name up tells the resolver that name.
 - **At most 8 sessions**, and every session is closed when the main page
   reloads (both tested). New-window requests are denied and no download
   handler is installed, so wry cancels downloads; both are configuration
   (`browser/pane.rs`), not yet exercised by a test.
 - **Page text is data.** The URL and title a page reports are capped in the
   backend, and the title goes through the tab-title sanitizer.
+- **Picked page text goes to agents only.** It is typed, unsubmitted, into a
+  tab started as Claude, Codex, Grok, Antigravity or Manvi, never into a plain
+  shell or a tab whose launcher is unknown, and never attaches a file there. The
+  decision goes by what the tab was started as. A tab you chose to receive sends
+  is not swapped for another, also once it has ended: the send is refused and
+  you choose. Waylode starts an agent's CLI
+  with no shell waiting behind it, so the tab ends when the CLI does.
 - **Agents can open, not drive.** `waylode_browser_open` (legacy alias `gitpulse_browser_open`) lets an agent ask the
   running app to open a session. It refuses an untrusted repository and any
-  URL a session would refuse, and reaches the app only through the single-instance
-  mailbox, which accepts this user's processes alone (peer uid checked) and
-  validates the request again (absolute repository, allowed URL). The app
-  comes to the front to show it. There is no tool to read the page, run script
+  URL that is not loopback, whatever the setting above says, and reaches the app
+  only through the single-instance mailbox, which accepts this user's processes
+  alone (peer uid checked) and validates the request again (absolute repository,
+  loopback URL). The limit is on the address an agent opens. A page on this
+  computer can still lead to a website, unless the setting above limits browser
+  sessions to local addresses. The app comes to the front to show it. There is no tool to read the page, run script
   in it, navigate it elsewhere or close it; that wider control (board card M2)
   is not approved.
 

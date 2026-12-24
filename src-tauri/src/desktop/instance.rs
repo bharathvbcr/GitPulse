@@ -387,7 +387,8 @@ impl Request {
                 if url.len() > crate::browser::MAX_URL_CHARS {
                     return Err("browse URL is too long".into());
                 }
-                crate::browser::policy::check_url(url, crate::browser::policy::reach())
+                // Only agents send this, so the person's own setting is not read.
+                crate::browser::policy::check_agent_url(url)
                     .map(|_| ())
                     .map_err(|why| format!("browse URL refused: {why}"))
             }
@@ -715,9 +716,42 @@ impl Paths {
 
     /// A socket path the kernel would truncate cannot be bound or reached. The
     /// lock still decides ownership; only forwarding is lost.
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     fn socket_fits(&self) -> bool {
         platform::socket_fits(self)
+    }
+}
+
+/// The named pipe Windows uses for the profile at `dir`, given canonical.
+#[cfg(any(windows, test))]
+fn pipe_name_for_dir(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    // Windows paths are case-insensitive; normalize to lowercase after
+    // canonicalization so equivalent spellings map to the same pipe.
+    let normalized = dir.to_string_lossy().to_ascii_lowercase();
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    // Always 58 characters, far under the 256 Windows allows: the path, and
+    // with it the user's name, only goes into the hash.
+    format!(r"\\.\pipe\waylode-instance-{hex}")
+}
+
+#[cfg(test)]
+mod pipe_name_tests {
+    #[test]
+    fn a_pipe_name_has_one_length_whatever_the_profile_path_is() {
+        for dir in [
+            String::from("C:"),
+            format!(r"C:\Users\{}\AppData\Roaming\Waylode", "\u{e9}".repeat(300)),
+            format!(r"C:\{}", r"deep\".repeat(2000)),
+        ] {
+            let name = super::pipe_name_for_dir(std::path::Path::new(&dir));
+            assert_eq!(name.encode_utf16().count(), 58, "{name}");
+        }
     }
 }
 

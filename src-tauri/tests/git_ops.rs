@@ -386,6 +386,7 @@ fn release_stash_options_keep_staged_work_and_leave_untracked_files() {
         include_untracked: false,
         keep_index: true,
         paths: Vec::new(),
+        staged_only: false,
     };
     assert_eq!(
         options.argv(Some("--literal-message")),
@@ -1526,6 +1527,35 @@ fn move_path_picks_git_mv_or_a_rename_and_gates_it_first() {
     }
 }
 
+/// A folder's own `.gitignore` leaves with the folder, and the files it
+/// ignored still stay: the delete prompt says ignored files are left in place.
+#[test]
+fn delete_path_keeps_files_ignored_by_a_gitignore_inside_the_folder() {
+    let repo = TestRepo::init();
+    repo.write("dir/.gitignore", ".env\ncache/\n");
+    repo.write("dir/tracked.txt", "t\n");
+    repo.commit_all("seed");
+    repo.write("dir/.env", "kept\n");
+    repo.write("dir/sub/cache/blob", "kept\n");
+    repo.write("dir/new.txt", "n\n");
+
+    repo.write("dir/tracked.txt", "edited\n");
+    assert!(GitWriter::delete_path(&repo.path_str(), "dir", |_| Ok(())).is_err());
+    assert!(
+        repo.dir.path().join("dir/new.txt").exists(),
+        "a file with changes refuses the whole delete"
+    );
+    repo.write("dir/tracked.txt", "t\n");
+
+    let outcome = GitWriter::delete_path(&repo.path_str(), "dir", |_| Ok(())).expect("delete dir");
+    assert_eq!((outcome.tracked_removed, outcome.untracked_removed), (2, 1));
+    assert!(outcome.left_behind);
+    for kept in ["dir/.env", "dir/sub/cache/blob"] {
+        assert!(repo.dir.path().join(kept).exists(), "{kept} is ignored");
+    }
+    assert!(!repo.dir.path().join("dir/new.txt").exists());
+}
+
 /// The file tree's delete: tracked files leave with a staged `git rm`, the
 /// untracked ones with `git clean`, ignored files are never touched, and a
 /// file with unsaved-to-git changes refuses the whole delete.
@@ -1548,10 +1578,10 @@ fn delete_path_removes_tracked_and_untracked_but_never_ignored() {
     assert_eq!(
         plans,
         [
-            ["git", "rm", "-r", "-q", "--", ":(literal)dir"]
+            ["git", "clean", "-f", "-d", "-q", "--", ":(literal)dir"]
                 .map(String::from)
                 .to_vec(),
-            ["git", "clean", "-f", "-d", "-q", "--", ":(literal)dir"]
+            ["git", "rm", "-r", "-q", "--", ":(literal)dir"]
                 .map(String::from)
                 .to_vec(),
         ]

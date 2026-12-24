@@ -197,7 +197,7 @@ fn is_entry(entry: &std::fs::DirEntry, name: &OsStr, _found: &Metadata) -> bool 
 }
 
 /// The object id Git would give what is at `path`, without storing it.
-fn content_id(repo: &Path, path: &str, link: bool) -> Result<String, CommandError> {
+pub(crate) fn content_id(repo: &Path, path: &str, link: bool) -> Result<String, CommandError> {
     let (args, stdin) = if link {
         // Git hashes a link's target text; given the path it would follow it.
         let target = std::fs::read_link(repo.join(path))

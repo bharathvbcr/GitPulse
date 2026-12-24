@@ -31,13 +31,13 @@ flowchart TB
     subgraph IPC["Tauri 2 IPC Seam (snake_case ↔ camelCase)"]
         direction TB
         Invoke["<code>invoke('cmd_*', args)</code>"]
-        ContractCheck["537 Handlers Enforced by <code>check:ipc</code>"]
+        ContractCheck["552 Handlers Enforced by <code>check:ipc</code>"]
         Invoke -.-> ContractCheck
     end
 
     subgraph Backend["Rust Backend (Tauri 2 / Rayon)"]
         direction TB
-        CmdRegistry["Command Registry (537 Handlers)<br/><code>src-tauri/src/commands/</code>"]
+        CmdRegistry["Command Registry (552 Handlers)<br/><code>src-tauri/src/commands/</code>"]
         
         subgraph Subsystems["Core Subsystems & In-Process Modules"]
             GitEngine["Git Engine & Sandbox<br/><code>src-tauri/src/engine/</code>"]
@@ -205,7 +205,7 @@ On the backend, a DevMap live refresh never holds its IPC command on the `devmap
 ```mermaid
 classDiagram
     class CommandRegistry {
-        537 Registered Handlers
+        552 Registered Handlers
         +Checked by scripts/check-ipc-contract.mjs
     }
     class GitEngine {
@@ -361,7 +361,7 @@ for contracts, regression evidence and platform verification limits.
 - **`mcp/`**: MCP 2.0 + Agent Plugins 1.0 server surface, including tool caching and capability discovery. Read tools (`readOnlyHint: true`, including `waylode_worktree_inbox` and `waylode_worktree_radar`) never mutate Git or task state; writes are restricted to the repository-trust-gated task-board tools and `waylode_worktree_*` lifecycle/coordination tools (legacy `gitpulse_*` aliases also resolve; `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them), with Git mutations gated through `harness::guard_command` (`src-tauri/src/mcp/mod.rs`).
 - **`sysload/`**: The host-load sensor. A sampler in the app process only reads memory pressure, swap, compressor counters, load, open files, disk, thermal state and power every 2 s, scans the process table for agent sessions (by executable, launched vs observed through `WAYLODE_RUN_ID` / `WAYLODE_SESSION_ID` with `GITPULSE_*` fallbacks), launched-tree footprints and disk-write rates, memguard and foreign orphans, and publishes `host-load.v1`: a fixed-size sequence-locked record in the per-user config directory that any Waylode process reads without asking the app. It measures and publishes only; admission, shedding and leases consume it. See [Load governor](LOAD_GOVERNOR.md).
 - **`logging.rs`**: Diagnostics for the backend. A 1,000-entry in-memory ring behind the `log` facade, a panic hook that records the payload, the location and a bounded backtrace, and a durable append-only mirror under the platform log directory (`~/Library/Logs/Waylode` on macOS, `%LOCALAPPDATA%\\Waylode\\logs` on Windows, `$XDG_STATE_HOME/waylode` otherwise; `WAYLODE_LOG_DIR` and legacy `GITPULSE_LOG_DIR` override all three). See [Diagnostics](#5-diagnostics) below.
-- **`crates/waylode-worktree/`**: Standalone workspace member building `waylode-worktree` (worktree orchestrator, DevMap delta overlay compiler, and `<git-common-dir>/gitpulse/lanes/` multi-agent coordination CLI) and `waylode-rustc` (two-stage Blake3 + `.d` dep-info / `# env-dep:` `RUSTC_WRAPPER` compiler cache materializing artifacts via APFS `clonefile` / Linux `FICLONE` from `<git-common-dir>/gitpulse/build-cache/`). See [Zero-copy agentic worktrees](ZERO_COPY_AGENTIC_WORKTREES.md).
+- **`crates/waylode-worktree/`**: Standalone workspace member building `waylode-worktree` (worktree orchestrator, DevMap delta overlay compiler, and `<git-common-dir>/gitpulse/lanes/` multi-agent coordination CLI). The `waylode-rustc` compiler cache is the app crate's `build_cache` module (two-stage Blake3 + `.d` dep-info / `# env-dep:`, a per-user cache folder), bundled with the app. See [Zero-copy agentic worktrees](ZERO_COPY_AGENTIC_WORKTREES.md).
 
 ### Worktree binding authority
 
@@ -446,6 +446,11 @@ previews against repository changes, and uses the existing read-only CodeViewer.
 Stash creation defaults to including untracked files and not keeping the index;
 explicit options are shared by policy evaluation and Git execution.
 
+Clearing the list first saves it under one ref below `refs/gitpulse/stash-backup/`
+(`engine/stash_clear.rs`): a chain of commits, one for each stash, that holds the
+stashes themselves. Nothing is cleared unless that chain reads back as the list.
+Waylode never deletes such a ref. A mirror push includes it, as it does every ref.
+
 ## 3. High-Performance Commit Graph Renderer
 
 The commit graph utilizes a GPU-accelerated HTML5 Canvas with custom paint scheduling:
@@ -483,8 +488,8 @@ Waylode enforces compile-time and pre-commit contract safety across the Rust/Typ
 
 | Contract Tool | Command | Description |
 | --- | --- | --- |
-| **IPC Checker** | `bun run check:ipc` | Verifies all 537 Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
-| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 3975 data fields, over 555 structs, in 210 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
+| **IPC Checker** | `bun run check:ipc` | Verifies all 552 Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
+| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 4034 data fields, over 570 structs, in 215 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
 | **Release Version Gate** | `bun run check:release` | Validates that `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, and every discovered plugin manifest agree. Plugin manifests are found under `plugins/<name>/` rather than hardcoded, because one package ships a manifest per agent client and the newest one is the likeliest to be missed. |
 | **MCP Install Doctor** | `bun run mcp:doctor` | Handshakes the `waylode-mcp` (or legacy `gitpulse-mcp`) on PATH — the binary the plugin manifests spawn — and asserts both its version and its manifest's store schema match this tree, then asks what source both binaries were built from against the digest `mcp:install` (a source-checkout command) recorded. Version is the release identity and cannot see a fix that landed between releases; the digest can. Missing schema identity is unresponsive, never a pass, and an unrecorded install is *unverifiable*, never an OK. Reports *absent*, *unresponsive*, *stale*, and *unverifiable* as distinct failures. |
 

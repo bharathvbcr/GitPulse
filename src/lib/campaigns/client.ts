@@ -46,6 +46,8 @@ export interface CampaignNodeView {
   role: NodeRole;
   status: NodeStatus;
   error: string | null;
+  branch?: string | null;
+  worktree_path?: string | null;
 }
 
 export interface CampaignDagView {
@@ -56,6 +58,17 @@ export interface CampaignDagView {
   max_parallel: number;
   created_at: string;
   nodes: CampaignNodeView[];
+  /** The only branch it can land on; null if none was checked out at creation. */
+  target_branch?: string | null;
+  /** What landed, what has not and what is kept, in words for the person. */
+  notes?: string[];
+}
+
+/** Mirrors Rust campaigns::runner::AgreedCampaign. */
+export interface AgreedCampaign {
+  title: string;
+  target_branch: string | null;
+  nodes: Pick<CampaignNodeView, "id" | "title" | "launcher" | "role">[];
 }
 
 export interface ReplayBundleExport {
@@ -104,7 +117,12 @@ export interface CandidatePromotionState {
 export function getCandidatePromotionState(candidate: {
   status: CandidateStatus;
   ci_passed: boolean | null;
+  own_checks?: string | null;
 }): CandidatePromotionState {
+  // No override either.
+  if (candidate.own_checks) {
+    return { canPromote: false, canOverrideCi: false, reason: candidate.own_checks };
+  }
   if (candidate.status === "completed") {
     if (candidate.ci_passed === true) {
       return { canPromote: true, canOverrideCi: false, reason: null };
@@ -179,6 +197,10 @@ export interface BestOfNCandidateResult {
   worktree_path: string;
   status: CandidateStatus;
   ci_passed: boolean | null;
+  /** Why its run is no verdict: it changes what its check runs. */
+  own_checks?: string | null;
+  /** Why its agent was not given the permission to edit without asking. */
+  edits_withheld?: string | null;
   files_changed: number;
   insertions: number;
   deletions: number;
@@ -310,6 +332,14 @@ export const MIN_RACE_CANDIDATES = 2;
 export const MAX_RACE_CANDIDATES = 8;
 /** Mirrors Rust engine::best_of_n::BEST_OF_N_UPDATED_EVENT. */
 export const BEST_OF_N_UPDATED_EVENT = "best-of-n-updated";
+/** Mirrors Rust campaigns::runner::CAMPAIGN_UPDATED_EVENT. */
+export const CAMPAIGN_UPDATED_EVENT = "campaign-updated";
+
+/** Mirrors Rust campaigns::runner::CampaignUpdatedEvent. */
+export interface CampaignUpdatedEvent {
+  repo_path: string;
+  campaign: CampaignDagView;
+}
 
 /** Mirrors Rust engine::best_of_n::BestOfNUpdatedEvent. */
 export interface BestOfNUpdatedEvent {
@@ -326,6 +356,10 @@ export interface ComparisonRow {
   branch: string;
   status: CandidateStatus;
   ci_passed: boolean | null;
+  /** Why its run is no verdict: it changes what its check runs. */
+  own_checks?: string | null;
+  /** Why its agent was not given the permission to edit without asking. */
+  edits_withheld?: string | null;
   ci_summary: string;
   files_changed: number;
   insertions: number;
@@ -364,6 +398,42 @@ export function createCampaign(
     maxParallel,
     nodes,
   });
+}
+
+/**
+ * Starts a campaign. Every step's agent runs preapproved, so the backend refuses
+ * unless `acknowledged` is the user's explicit consent and `agreed` is still
+ * what it would start.
+ */
+export function startCampaign(
+  repoPath: string,
+  campaignId: string,
+  agreed: AgreedCampaign,
+  acknowledged: boolean,
+): Promise<CampaignDagView> {
+  return invoke<CampaignDagView>("cmd_campaign_start", {
+    repoPath,
+    campaignId,
+    agreed,
+    acknowledged,
+  });
+}
+
+export function cancelCampaign(
+  repoPath: string,
+  campaignId: string,
+  nodeId?: string | null,
+): Promise<CampaignDagView> {
+  return invoke<CampaignDagView>("cmd_campaign_cancel", {
+    repoPath,
+    campaignId,
+    ...(nodeId ? { nodeId } : {}),
+  });
+}
+
+/** Fast-forwards the checked-out branch to the verified commit. */
+export function landCampaign(repoPath: string, campaignId: string): Promise<CampaignDagView> {
+  return invoke<CampaignDagView>("cmd_campaign_land", { repoPath, campaignId });
 }
 
 export function exportCampaignReplayBundle(
@@ -566,6 +636,23 @@ export function normalizeCandidateSpecs(
 }
 
 /**
+ * Applies a pushed `CampaignDagView` update to the current campaign list in
+ * place, or prepends the campaign if it was not yet present.
+ */
+export function applyCampaignUpdate(
+  campaigns: readonly CampaignDagView[],
+  updated: CampaignDagView,
+): CampaignDagView[] {
+  let matched = false;
+  const next = campaigns.map((campaign) => {
+    if (campaign.id !== updated.id) return campaign;
+    matched = true;
+    return updated;
+  });
+  return matched ? next : [updated, ...next];
+}
+
+/**
  * Applies a pushed `BestOfNRaceView` update to the current race list in place,
  * or prepends the race if it was not yet present.
  */
@@ -604,6 +691,8 @@ export function syncMatrixWithRaceUpdate(
           ...row,
           status: cand.status,
           ci_passed: cand.ci_passed,
+          own_checks: cand.own_checks,
+          edits_withheld: cand.edits_withheld,
           files_changed: cand.files_changed,
           insertions: cand.insertions,
           deletions: cand.deletions,

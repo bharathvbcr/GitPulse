@@ -24,7 +24,17 @@ use waylode_lib::terminal::orchestrate::OrchestrateCall;
 
 const MCP_BIN: &str = env!("CARGO_BIN_EXE_waylode-mcp");
 
+/// The tests claim the one profile this process has, so they take turns.
+static PROFILE: Mutex<()> = Mutex::new(());
+
+fn own_profile() -> std::sync::MutexGuard<'static, ()> {
+    PROFILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn init_repo(trust: bool) -> tempfile::TempDir {
+    common::unmetered_spawns();
     let dir = tempfile::tempdir().expect("tempdir");
     let run = |args: &[&str]| {
         let status = Command::new("git")
@@ -47,7 +57,9 @@ fn init_repo(trust: bool) -> tempfile::TempDir {
 }
 
 fn call_mcp_tool_raw(name: &str, arguments: Value) -> Value {
+    let logs = tempfile::tempdir().expect("log dir");
     let mut child = Command::new(MCP_BIN)
+        .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -110,6 +122,7 @@ fn call_mcp_tool(name: &str, arguments: Value) -> Result<Value, String> {
 
 #[test]
 fn terminal_orchestrate_reaches_desktop_owner_on_non_macos_hosts() {
+    let _profile = own_profile();
     let repo_dir = init_repo(true);
     let repo = repo_dir.path().to_str().unwrap();
     let profile_dir = waylode_lib::path_layout::runtime_dir().expect("hermetic runtime dir");
@@ -162,6 +175,7 @@ fn terminal_orchestrate_reaches_desktop_owner_on_non_macos_hosts() {
 
 #[test]
 fn kickoff_and_teardown_reach_desktop_owner_over_instance_mailbox() {
+    let _profile = own_profile();
     let repo_dir = init_repo(true);
     let repo = repo_dir.path().to_str().unwrap();
     let profile_dir = waylode_lib::path_layout::runtime_dir().expect("hermetic runtime dir");
@@ -224,4 +238,27 @@ fn kickoff_and_teardown_reach_desktop_owner_over_instance_mailbox() {
     );
 
     drop(owner);
+}
+
+/// Windows keeps terminals in the app alone: after it ends, a terminal tool
+/// says there is none and starts nothing.
+#[cfg(windows)]
+#[test]
+fn a_dead_app_leaves_no_terminals_behind_it() {
+    let _profile = own_profile();
+    let repo_dir = init_repo(true);
+    let repo = repo_dir.path().to_str().unwrap();
+    let profile_dir = waylode_lib::path_layout::runtime_dir().expect("hermetic runtime dir");
+    let owner = match claim(&profile_dir, Duration::from_secs(5)) {
+        Claim::Primary(owner) => owner,
+        _ => panic!("must claim the desktop mailbox"),
+    };
+    drop(owner);
+    for (tool, arguments) in [
+        ("waylode_terminal_list", json!({ "repo_path": repo })),
+        ("waylode_terminal_spawn", json!({ "repo_path": repo })),
+    ] {
+        let error = call_mcp_tool(tool, arguments).expect_err("there is no app");
+        assert!(error.contains("not running"), "{tool}: {error}");
+    }
 }

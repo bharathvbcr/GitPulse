@@ -13,6 +13,7 @@ use crate::isolation::policy::{
     EgressPolicy, IsolationPolicy, ResourceLimits,
 };
 use crate::isolation::reconcile::{current_boot_id, reconcile_managed_lanes, ReconcileReport};
+use crate::isolation::signing_profile;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -84,6 +85,9 @@ const MAX_ENTRY_CHARS: usize = 80;
 /// Weakenings listed in the confirmation before the rest are counted.
 const MAX_WEAKENINGS_LISTED: usize = 12;
 
+const SIGNING_ENABLED: &str = "enabled scoped_git_signing";
+const SIGNING_PROFILE_CHANGED: &str = "changed host_signing_profile";
+
 /// One policy entry as the confirmation shows it: control characters dropped
 /// (they could reshape the dialog text) and the length capped.
 fn printable_entry(entry: &str) -> String {
@@ -142,6 +146,7 @@ pub(crate) fn describe_policy_weakenings(
         allow_devcontainer,
         break_glass_devcontainer,
         scoped_git_signing,
+        host_signing_profile,
     } = next;
     let EgressPolicy {
         mode,
@@ -230,7 +235,10 @@ pub(crate) fn describe_policy_weakenings(
         reasons.push("enabled break_glass_devcontainer".to_owned());
     }
     if !current.scoped_git_signing && *scoped_git_signing {
-        reasons.push("enabled scoped_git_signing".to_owned());
+        reasons.push(SIGNING_ENABLED.to_owned());
+    }
+    if host_signing_profile.is_some() && current.host_signing_profile != *host_signing_profile {
+        reasons.push(SIGNING_PROFILE_CHANGED.to_owned());
     }
     for (name, was, now) in [
         ("memory_mib", current.limits.memory_mib, *memory_mib),
@@ -260,7 +268,33 @@ fn set_isolation_policy_in_dir(
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<EnforcedIsolationPolicy, String> {
     let current = load_policy(config_dir)?;
-    let weakenings = describe_policy_weakenings(&current, &policy);
+    let mut policy = policy;
+    let turned_on = !current.scoped_git_signing && policy.scoped_git_signing;
+    // An untouched profile is kept as it was confirmed: pinning it again on an
+    // unrelated save would adopt a program that was swapped in the meantime.
+    if turned_on || policy.host_signing_profile != current.host_signing_profile {
+        if let Some(chosen) = &policy.host_signing_profile {
+            policy.host_signing_profile = Some(signing_profile::pin_profile(chosen)?);
+        }
+    }
+    // Signing is confirmed in its own dialog.
+    let asked_about_signing = match &policy.host_signing_profile {
+        Some(profile) if turned_on || current.host_signing_profile.as_ref() != Some(profile) => {
+            let message = signing_profile::confirmation_message(profile);
+            if !confirm("Sign with your key from the sandbox?", &message) {
+                return Err(
+                    "Isolation settings were not changed: signing with this program and key was not confirmed"
+                        .to_owned(),
+                );
+            }
+            true
+        }
+        _ => false,
+    };
+    let mut weakenings = describe_policy_weakenings(&current, &policy);
+    if asked_about_signing {
+        weakenings.retain(|reason| reason != SIGNING_ENABLED && reason != SIGNING_PROFILE_CHANGED);
+    }
     if !weakenings.is_empty() {
         let mut listed: Vec<String> = weakenings
             .iter()
@@ -347,10 +381,21 @@ pub async fn cmd_isolation_set_policy(
     off_thread(move || {
         let config_dir = crate::path_layout::config_dir()
             .ok_or_else(|| CommandError::plain("unable to resolve configuration directory"))?;
+        if let Some(profile) = &policy.host_signing_profile {
+            signing_profile::refuse_temporary(profile).map_err(CommandError::plain)?;
+        }
         set_isolation_policy_in_dir(&config_dir, policy, &crate::desktop::confirm::native)
             .map_err(CommandError::plain)
     })
     .await
+}
+
+/// The person's own signing settings, to fill the form. Saving them goes
+/// through [`cmd_isolation_set_policy`], which asks.
+#[tauri::command(async)]
+pub async fn cmd_isolation_signing_settings(
+) -> Result<signing_profile::GitSigningSettings, IpcError> {
+    off_thread(|| signing_profile::read_git_signing_settings().map_err(CommandError::plain)).await
 }
 
 #[tauri::command(async)]

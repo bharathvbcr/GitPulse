@@ -392,7 +392,9 @@ pub(crate) fn reach_desktop_agent_deliver(
     let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
     let req = crate::desktop::instance::Request::AgentDeliver {
         id: next_rpc_id("agtdlv"),
-        repo: repo_root.to_string(),
+        // The desktop shows it and hands it to the page, where the `\\?\`
+        // identity spelling Windows admission uses names no open repository.
+        repo: crate::engine::process::plain_path_text(repo_root),
         peer_id: peer_id.to_string(),
         msg_id: msg_id.to_string(),
         spawn,

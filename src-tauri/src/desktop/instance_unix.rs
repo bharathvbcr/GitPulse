@@ -173,8 +173,9 @@ fn open_mailbox(transport: &mut PrimaryTransport, shared: &Arc<Shared>) -> Resul
     Ok(())
 }
 
-/// The answer when a build that locks in one of [`Paths::earlier`] is
-/// running: it owns the profile although the lock of this one was free.
+/// The answer when a build that locks in one of [`Paths::earlier`] is running: it owns
+/// the profile although the lock of this one was free. Only Unix has such folders
+/// (`path_layout::owner_lock_dirs`).
 fn earlier_owner(paths: &Paths) -> Option<Claim> {
     paths.earlier.iter().find_map(|dir| {
         let owner = match crate::daemon_lock::running_named(dir, LOCK_FILE) {

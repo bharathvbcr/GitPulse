@@ -128,6 +128,10 @@ path = "src/bin/waylode-hook.rs"
 name = "waylode-ptyd"
 path = "src/bin/waylode-ptyd.rs"
 
+[[bin]]
+name = "waylode-rustc"
+path = "src/bin/waylode-rustc.rs"
+
 [dependencies]
 # `macos-private-api` is what makes the macOS glass appearance possible at all,
 # and the gate is deeper than the name suggests: it forwards `wry/transparent`,
@@ -349,6 +353,7 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_Console",
+  "Win32_System_IO",
   "Win32_System_JobObjects",
   "Win32_System_LibraryLoader",
   "Win32_System_Pipes",
@@ -466,10 +471,6 @@ required-features = ["research-watchdog"]
 
 [[test]]
 name = "unix_agent_deliver"
-required-features = ["gui"]
-
-[[test]]
-name = "desktop_mailbox_parity"
 required-features = ["gui"]
 
 [[test]]
@@ -900,6 +901,10 @@ required-features = ["gui"]
 
 [[test]]
 name = "custom_updater_e2e"
+required-features = ["gui"]
+
+[[test]]
+name = "desktop_mailbox_parity"
 required-features = ["gui"]
 
 [[test]]

@@ -451,6 +451,72 @@ fn a_worktree_with_a_live_run_in_it_is_not_torn_down() {
     assert!(!lane.exists());
 }
 
+/// The worktree made for an attempt is found by its card in one place only, so
+/// it is not moved. Any other goes with a note, unless an attempt is about to
+/// start in it.
+#[cfg(all(unix, feature = "gui"))]
+#[test]
+fn a_worktree_made_for_an_attempt_is_not_moved() {
+    use crate::workbench::AttemptsIn;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    repo(&root);
+    let state = host(&dir.path().join("profile.sqlite"));
+    seed(&state, &root);
+    let repo_path = root.to_str().unwrap();
+    let made = crate::workbench::agent_worktree::provision(
+        repo_path,
+        "feedbead1",
+        "Ship it",
+        false,
+        app_route_for_tests(),
+    )
+    .unwrap();
+    crate::test_support::trust_repo(Path::new(&made.path));
+    prepare(&state, Path::new(&made.path), "feedbead1").unwrap();
+    let plain = dir.path().join("plain");
+    git_text(
+        &root,
+        &["worktree", "add", "-b", "feature", plain.to_str().unwrap()],
+    )
+    .unwrap();
+    crate::test_support::trust_repo(&plain);
+    let plain_path = plain.to_str().unwrap();
+    assert_eq!(state.attempts_in(plain_path), Ok(AttemptsIn::None));
+    prepare(&state, &plain, "guest").unwrap();
+    assert_eq!(
+        state.attempts_in(&made.path),
+        Ok(AttemptsIn::MadeFor("Ship it".to_owned()))
+    );
+    assert_eq!(state.attempts_in(plain_path), Ok(AttemptsIn::Ran(1)));
+
+    let tabs = crate::terminal::session_ledger::SessionLedger::in_memory();
+    let to = dir.path().join("elsewhere");
+    let gate = |_: &str, _: &GateArgv<'_>| -> Result<crate::harness::PolicyVerdict, String> {
+        panic!("asked the gate")
+    };
+    for (from, why) in [
+        (
+            made.path.as_str(),
+            "made for an attempt at the task \"Ship it\"",
+        ),
+        (plain_path, "is prepared to start"),
+    ] {
+        let refused = crate::commands::move_worktree_guarded(
+            &state,
+            &tabs,
+            repo_path,
+            from,
+            to.to_str().unwrap(),
+            &gate,
+        )
+        .expect_err(why)
+        .into_message();
+        assert!(refused.contains(why), "{refused}");
+        assert!(Path::new(from).is_dir() && !to.exists());
+    }
+}
+
 /// Worktree teardown asks the same question the cleaner does: a process that
 /// names the worktree in its arguments (a build run from elsewhere with
 /// `--target-dir` inside it) has nothing "working in" it by cwd, and still

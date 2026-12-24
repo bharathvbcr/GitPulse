@@ -323,6 +323,55 @@ fn normalize_branch_ref(raw: &str) -> &str {
     trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed)
 }
 
+struct RadarCounts {
+    odb_conflicts: usize,
+    claim_conflicts: usize,
+    semantic_conflicts: usize,
+    odb_unknown: usize,
+    scan_errors: usize,
+    truncated: bool,
+}
+
+/// The radar's state and reason. A semantic layer that did not run is said in
+/// every state, and is never counted as "0 semantic".
+fn radar_state(counts: RadarCounts, unchecked: Option<&str>) -> (String, Option<String>) {
+    let RadarCounts {
+        odb_conflicts,
+        claim_conflicts,
+        semantic_conflicts,
+        odb_unknown,
+        scan_errors,
+        truncated,
+    } = counts;
+    let with_note = |reason: String| match unchecked {
+        Some(note) => format!("{reason}. {note}"),
+        None => reason,
+    };
+    if odb_conflicts + claim_conflicts + semantic_conflicts > 0 {
+        let semantic = match unchecked {
+            Some(_) => String::new(),
+            None => format!(", {semantic_conflicts} semantic"),
+        };
+        (
+            "conflict".to_string(),
+            Some(with_note(format!(
+                "{odb_conflicts} ODB, {claim_conflicts} claim{semantic} collision(s)"
+            ))),
+        )
+    } else if truncated || scan_errors > 0 || odb_unknown > 0 {
+        (
+            "incomplete".to_string(),
+            Some(with_note(format!(
+                "Radar scan incomplete (truncated={truncated}, scan_errors={scan_errors}, unknown_odb={odb_unknown})"
+            ))),
+        )
+    } else if let Some(note) = unchecked {
+        ("incomplete".to_string(), Some(note.to_string()))
+    } else {
+        ("clean".to_string(), None)
+    }
+}
+
 fn inspect_collision_radar(repo_path: &str, head_ref: &str) -> PrPreflightCollisionRadar {
     let report = match crate::engine::agent_bus::scan_parallel_agent_radar(repo_path) {
         Ok(report) => report,
@@ -383,27 +432,17 @@ fn inspect_collision_radar(repo_path: &str, head_ref: &str) -> PrPreflightCollis
         .filter(|c| matches_branch(c.branch_a.as_deref()) || matches_branch(c.branch_b.as_deref()))
         .count();
 
-    let total = odb_conflicts + claim_conflicts + semantic_conflicts;
-    let incomplete = report.truncated || !report.scan_errors.is_empty() || odb_unknown > 0;
-    let (state, reason) = if total > 0 {
-        (
-            "conflict".to_string(),
-            Some(format!(
-                "{odb_conflicts} ODB, {claim_conflicts} claim, {semantic_conflicts} semantic collision(s)"
-            )),
-        )
-    } else if incomplete {
-        (
-            "incomplete".to_string(),
-            Some(format!(
-                "Radar scan incomplete (truncated={}, scan_errors={}, unknown_odb={odb_unknown})",
-                report.truncated,
-                report.scan_errors.len()
-            )),
-        )
-    } else {
-        ("clean".to_string(), None)
-    };
+    let (state, reason) = radar_state(
+        RadarCounts {
+            odb_conflicts,
+            claim_conflicts,
+            semantic_conflicts,
+            odb_unknown,
+            scan_errors: report.scan_errors.len(),
+            truncated: report.truncated,
+        },
+        report.semantic_unchecked.as_deref(),
+    );
 
     PrPreflightCollisionRadar {
         state,
@@ -751,13 +790,26 @@ pub fn preflight_pull_request(
             collision_radar.odb_conflicts
         ));
     }
+    let unchecked = collision_radar
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("not checked"));
+    // A conflict's reason is repeated only when it carries the unchecked note.
+    let unchecked_in_conflict = collision_radar.state == "conflict" && unchecked;
     if collision_radar.claim_conflicts > 0 || collision_radar.semantic_conflicts > 0 {
+        let semantic = collision_radar.semantic_conflicts;
+        // A layer that did not run has no count to report.
+        let semantic = if unchecked && semantic == 0 {
+            String::new()
+        } else {
+            format!(" and {semantic} semantic")
+        };
         warnings.push(format!(
-            "Collision radar detected {} claim and {} semantic overlap(s) for {head_ref}",
-            collision_radar.claim_conflicts, collision_radar.semantic_conflicts
+            "Collision radar detected {} claim{semantic} overlap(s) for {head_ref}",
+            collision_radar.claim_conflicts
         ));
     }
-    if matches!(collision_radar.state.as_str(), "incomplete" | "unknown") {
+    if matches!(collision_radar.state.as_str(), "incomplete" | "unknown") || unchecked_in_conflict {
         if let Some(ref reason) = collision_radar.reason {
             warnings.push(format!("Collision radar check: {reason}"));
         }
@@ -1137,5 +1189,31 @@ mod tests {
             "{warnings:?}"
         );
         assert_eq!(warnings.len(), 2);
+    }
+
+    #[test]
+    fn an_unchecked_semantic_layer_is_said_beside_conflicts_and_incomplete_scans() {
+        let note = "Symbol-level collisions not checked. why";
+        let counts = |claim_conflicts, truncated| RadarCounts {
+            odb_conflicts: 0,
+            claim_conflicts,
+            semantic_conflicts: 0,
+            odb_unknown: 0,
+            scan_errors: 0,
+            truncated,
+        };
+        for (claims, truncated, state) in [(1, false, "conflict"), (0, true, "incomplete")] {
+            let (got, reason) = radar_state(counts(claims, truncated), Some(note));
+            let reason = reason.expect("states a reason");
+            assert_eq!(got, state);
+            assert!(reason.contains(note), "{reason}");
+            assert!(!reason.contains("0 semantic"), "{reason}");
+        }
+        let (state, reason) = radar_state(counts(0, false), Some(note));
+        assert_eq!(
+            (state.as_str(), reason.as_deref()),
+            ("incomplete", Some(note))
+        );
+        assert_eq!(radar_state(counts(0, false), None).0, "clean");
     }
 }

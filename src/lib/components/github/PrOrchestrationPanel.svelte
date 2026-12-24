@@ -15,9 +15,11 @@
   import { describeFailure } from "../../ui/copy/describeFailure";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { shortHash } from "../../format";
+  import { DEPENDENCY_POLICY_HELP, ignoredDependencyLines, receiptNamesPlan } from "../../github/mergePlan";
   import type {
     PrClusterMatchKind,
     PrClusterResult,
+    PrDependencyPolicy,
     PrDryRunPlan,
     PrExecuteResult,
     PrMergeMethod,
@@ -48,7 +50,9 @@
     onExecuted?: (message: string) => void;
   } = $props();
 
+  const policyHelpId = $props.id();
   let offlineSync = $state(true);
+  let dependencyPolicy = $state<PrDependencyPolicy>("strict");
   let syncLoading = $state(false);
   let syncError = $state<string | null>(null);
   let syncResult = $state<PrSyncResult | null>(null);
@@ -75,11 +79,41 @@
     return kind === "ast_type1_exact" ? "Stage-2 AST Type-1 Exact" : "Stage-1 Patch-ID";
   }
 
+  function policyLabel(policy: PrDependencyPolicy): string {
+    return policy === "stacked_only" ? "guessed dependencies ignored" : "all dependencies";
+  }
+
+  /**
+   * A plan and its approval belong to the rule they were made with, so picking
+   * the other one takes both away. The backend holds to this too: the rule is
+   * part of the plan hash.
+   */
+  function choosePolicy(value: string) {
+    dependencyPolicy = value === "stacked_only" ? "stacked_only" : "strict";
+    dryRunPlan = null;
+    approvalReceipt = "";
+    executeConfirmed = false;
+    executeError = null;
+    executeResult = null;
+  }
+
   function actionTone(kind: PrPlanActionKind): string {
-    if (kind === "merge") return "ok";
-    if (kind === "close_duplicate") return "accent";
-    if (kind === "skip_conflict") return "danger";
-    return "warn";
+    switch (kind) {
+      case "merge":
+        return "ok";
+      case "close_duplicate":
+        return "accent";
+      case "skip_conflict":
+        return "danger";
+      case "skip_dependency":
+        return "warn";
+      case "skip_cycle":
+        return "danger";
+      case "skip_empty":
+        return "neutral";
+      case "skip_unknown":
+        return "unknown";
+    }
   }
 
   function actionLabel(kind: PrPlanActionKind): string {
@@ -90,6 +124,10 @@
         return "close duplicate";
       case "skip_conflict":
         return "skip conflict";
+      case "skip_dependency":
+        return "skip dependency";
+      case "skip_cycle":
+        return "skip cycle";
       case "skip_empty":
         return "skip empty";
       case "skip_unknown":
@@ -136,6 +174,7 @@
           mergeMethod,
           deleteBranch,
           lockedBranches: null,
+          dependencyPolicy,
         }),
       ]);
       if (guard.isLive()) {
@@ -169,6 +208,7 @@
         mergeMethod: dryRunPlan.merge_method,
         deleteBranch,
         lockedBranches: null,
+        dependencyPolicy: dryRunPlan.dependency_policy,
         expectedHeadShas,
         rateLimitDelayMs: null,
         admin: false,
@@ -196,21 +236,12 @@
   const planConflictPairs = $derived(
     (dryRunPlan?.conflicts ?? []).filter((c) => c.state === "conflict").length,
   );
-  /**
-   * The plan-hash prefix an approval receipt must name. The backend refuses a
-   * receipt that does not, so the receipt says which plan was approved.
-   * Mirrors `APPROVAL_RECEIPT_PLAN_PREFIX` in src-tauri/src/github/orchestrate.rs.
-   */
-  const receiptPlanPrefix = $derived(dryRunPlan ? shortHash(dryRunPlan.plan_hash, 12) : "");
-  const receiptNamesPlan = $derived(
-    receiptPlanPrefix.length > 0 &&
-      approvalReceipt.trim().toLowerCase().includes(receiptPlanPrefix.toLowerCase()),
-  );
+  const ignoredLines = $derived(dryRunPlan ? ignoredDependencyLines(dryRunPlan) : []);
   const canExecute = $derived(
     Boolean(
       dryRunPlan &&
         executeConfirmed &&
-        receiptNamesPlan &&
+        receiptNamesPlan(approvalReceipt, dryRunPlan.plan_hash) &&
         !executeLoading &&
         (dryRunPlan.ready_to_merge > 0 || dryRunPlan.duplicate_closures > 0),
     ),
@@ -272,6 +303,21 @@
         </button>
       {/if}
       <label class="flex items-center gap-1 text-micro text-textMuted">
+        dependencies
+        <select
+          class="gp-select text-micro"
+          aria-label="Dependencies that hold a pull request back"
+          aria-describedby={policyHelpId}
+          data-testid="pr-dependency-policy"
+          value={dependencyPolicy}
+          onchange={(event) => choosePolicy(event.currentTarget.value)}
+          disabled={analyzeLoading || executeLoading}
+        >
+          <option value="strict">Wait for all</option>
+          <option value="stacked_only">Ignore guessed ones</option>
+        </select>
+      </label>
+      <label class="flex items-center gap-1 text-micro text-textMuted">
         <Checkbox
           ariaLabel="Offline sync only"
           checked={offlineSync}
@@ -303,6 +349,10 @@
       </button>
     </div>
   </div>
+
+  <p id={policyHelpId} class="text-micro text-textMuted" data-testid="pr-dependency-policy-help">
+    {DEPENDENCY_POLICY_HELP[dependencyPolicy]}
+  </p>
 
   {#if sharedPrOrderError}
     <div class="gp-notice" data-tone="warn" role="status">{sharedPrOrderError}</div>
@@ -389,11 +439,13 @@
   {/if}
 
   {#if dryRunPlan}
+    {@const planHash = dryRunPlan.plan_hash}
     <div class="space-y-1.5 pt-2" data-testid="pr-orchestrate-dry-run">
       <div class="flex flex-wrap items-center justify-between gap-2 text-micro font-mono text-textMuted">
         <span>
           Merge train against {dryRunPlan.base_ref} ({shortHash(dryRunPlan.base_sha)}):
           {dryRunPlan.ready_to_merge} merge · {dryRunPlan.duplicate_closures} close · {dryRunPlan.skipped} skipped
+          · {policyLabel(dryRunPlan.dependency_policy)}
           · DevMap {dryRunPlan.devmap_available ? "active" : "unavailable"}
           {#if dryRunPlan.dependencies.length > 0}
             · {dryRunPlan.dependencies.length} dep{dryRunPlan.dependencies.length === 1 ? "" : "s"}
@@ -440,6 +492,16 @@
                 {#if step.stacked_on}
                   <span class="gp-chip" data-tone="neutral">stacked on #{step.stacked_on}</span>
                 {/if}
+                {#if step.blocked_by.length > 0}
+                  <span class="gp-chip" data-tone="danger" data-testid="pr-plan-blocked-by">
+                    blocked by {step.blocked_by.map((n) => `#${n}`).join(", ")}
+                  </span>
+                {/if}
+                {#if step.ignored_dependencies.length > 0}
+                  <span class="gp-chip" data-tone="warn" data-testid="pr-plan-ignored-deps">
+                    ignores {step.ignored_dependencies.map((n) => `#${n}`).join(", ")}
+                  </span>
+                {/if}
                 {#if step.depends_on.length > 0}
                   <span class="gp-chip" data-tone="warn" data-testid="pr-plan-deps">
                     after {step.depends_on.map((n) => `#${n}`).join(", ")}
@@ -470,7 +532,22 @@
         <div
           class="rounded border border-edge bg-background/50 p-2 space-y-1.5"
           data-testid="pr-orchestrate-approval"
+          data-waylode-protected="true"
         >
+          {#if dryRunPlan.dependency_policy === "stacked_only"}
+            <div class="gp-notice" data-tone="warn" role="status" data-testid="pr-plan-ignored-summary">
+              {#if ignoredLines.length > 0}
+                <div>
+                  <div>Guessed dependencies this plan ignores:</div>
+                  {#each ignoredLines as line (line)}
+                    <div>{line}</div>
+                  {/each}
+                </div>
+              {:else}
+                No guessed dependency stood in the way, so this plan ignores none.
+              {/if}
+            </div>
+          {/if}
           <div class="text-micro font-medium text-textPrimary">
             Explicit Approval Gate (pinned to {shortHash(dryRunPlan.plan_hash)})
           </div>
@@ -478,12 +555,23 @@
             <input
               type="text"
               class="gp-field flex-1 min-w-40"
-              placeholder={`Approval receipt naming plan ${receiptPlanPrefix} (required)`}
+              placeholder="Approval receipt with the plan's whole hash (required)"
               aria-label="Approval receipt ID"
               bind:value={approvalReceipt}
               disabled={executeLoading}
               data-testid="pr-approval-receipt-input"
             />
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              title={planHash}
+              disabled={executeLoading}
+              data-testid="pr-approval-receipt-fill"
+              onclick={() => (approvalReceipt = planHash)}
+            >
+              Fill in plan hash
+            </button>
             <input
               type="text"
               class="gp-field w-40"

@@ -422,6 +422,8 @@ Read options:
 Send options:
   --child <session-id>        Child session id (or pass as positional arg)
   --input <text>              Plain-text input (ANSI escapes and NUL refused)
+  --key <name>                A named key instead of input; ctrl+c alone is sent
+                              while a dialog is open or a person is typing
   --newline | --no-newline    Append trailing newline (default: true)
 
 Close options:
@@ -1248,8 +1250,13 @@ fn call_repo_path(call: &waylode_lib::terminal::orchestrate::OrchestrateCall) ->
 fn dispatch_term_call(
     call: waylode_lib::terminal::orchestrate::OrchestrateCall,
 ) -> Result<serde_json::Value, String> {
+    // The terminal family the person turned off in `tools.json` is off here too.
+    if let Some(refusal) = waylode_lib::tool_config::mcp_tool_refusal(call.tool_name()) {
+        return Err(refusal);
+    }
     waylode_lib::repository_trust::require(std::path::Path::new(call_repo_path(&call)))
         .map_err(|e| e.into_message())?;
+    waylode_lib::terminal::orchestrate::require_terminals().map_err(str::to_string)?;
     static NEXT_TERM_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let profile = waylode_lib::path_layout::runtime_dir()
         .ok_or_else(|| "GitPulse's profile directory is unknown (no HOME)".to_string())?;

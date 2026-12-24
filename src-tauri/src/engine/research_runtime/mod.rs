@@ -853,14 +853,30 @@ pub fn on_worktree_radar_semantic_scan(
             );
             return;
         };
-        let symbol_table = crate::codeintel::open_local_indexed_store(repo_path)
-            .ok()
-            .map(|store| {
-                crate::engine::research_semantic_collision::CsrSymbolTable::from_store_and_csr(
-                    &store, csr,
-                )
-            })
-            .unwrap_or_default();
+        // With no symbols the prediction would find fewer conflicts and record
+        // that as a result, so a map that can not be read is recorded instead.
+        let store = match crate::codeintel::open_local_indexed_store(repo_path) {
+            Ok(store) => store,
+            Err(error) => {
+                detail.insert("reason".to_string(), serde_json::json!("not_checked"));
+                detail.insert("error".to_string(), serde_json::json!(error));
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                record_trial(
+                    repo_path,
+                    STUDY_SEMANTIC_COLLISION,
+                    "agent_bus.radar",
+                    "fallback",
+                    elapsed_ms,
+                    1,
+                    detail,
+                );
+                return;
+            }
+        };
+        let symbol_table =
+            crate::engine::research_semantic_collision::CsrSymbolTable::from_store_and_csr(
+                &store, csr,
+            );
         let cfg = crate::engine::research_semantic_collision::MultiHopConfig::default();
         match agent_bus::compute_semantic_conflicts_multihop(
             overlays,

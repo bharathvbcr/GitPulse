@@ -56,6 +56,7 @@ export const ATTENTION_EVENTS = {
   error: { kind: "error", urgency: "error", label: "Stopped on an error" },
   prompt_submitted: { kind: "clear", urgency: "clear", label: "Working again" },
   tool_finished: { kind: "clear", urgency: "clear", label: "Working again" },
+  session_start: { kind: "clear", urgency: "clear", label: "Session started" },
   session_ended: { kind: "clear", urgency: "clear", label: "Session ended" },
 } as const satisfies Record<string, { kind: AttentionKind | "clear"; urgency: AttentionUrgency; label: string }>;
 

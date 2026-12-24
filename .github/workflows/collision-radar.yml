@@ -1,0 +1,176 @@
+name: Collision Radar PR Gate
+
+on:
+  # Two Rust builds, so only for pull requests that change Rust, scripts or
+  # workflows. Run it by hand for any other branch.
+  pull_request:
+    branches: [main]
+    paths:
+      - '**/*.rs'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - 'scripts/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      fail-on:
+        description: Comma-separated radar layers to fail on (claim, semantic, odb, all)
+        required: false
+        type: string
+        default: odb
+      fail-on-incomplete:
+        description: Fail with exit 3 if the radar scan is truncated or has scan errors
+        required: false
+        type: boolean
+        default: false
+
+# Read access only. The job's result is the check on the pull request.
+permissions:
+  contents: read
+
+concurrency:
+  group: collision-radar-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  collision-radar:
+    name: Waylode Collision Radar
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # contents: read (checkout and fetch peer PR refs),
+    # pull-requests: read (list the open pull requests).
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Linux Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Build waylode-worktree
+        run: cargo build --manifest-path crates/waylode-worktree/Cargo.toml --locked --bin waylode-worktree
+
+      # `radar --peer-ref` runs only in an approved repository. This is the
+      # headless build's own way to approve one from a setup script.
+      - name: Build waylode-mcp (headless)
+        run: cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bin waylode-mcp
+
+      - name: Fetch Open Peer PR Refs and Run Collision Radar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAIL_ON: ${{ inputs.fail-on || 'odb' }}
+          FAIL_ON_INCOMPLETE: ${{ inputs.fail-on-incomplete || false }}
+          HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}
+          CURRENT_PR: ${{ github.event.pull_request.number || '' }}
+          REPO_SLUG: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Fetch up to 30 open peer PR head refs into temporary local refs
+          # without persisting credentials to .git/config.
+          peer_args=()
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          # A list or a fetch that fails ends the job.
+          open_prs="$(gh api "repos/${REPO_SLUG}/pulls?state=open&per_page=30" --jq '.[].number')"
+          listed=0
+          for pr_num in $open_prs; do
+            listed=$((listed + 1))
+            if [ -n "$CURRENT_PR" ] && [ "$pr_num" = "$CURRENT_PR" ]; then
+              continue
+            fi
+            local_ref="refs/waylode/pr/${pr_num}/head"
+            if ! git -c "http.https://github.com/.extraheader=${auth_header}" \
+              fetch --no-tags --quiet origin "+refs/pull/${pr_num}/head:${local_ref}"; then
+              echo "::error::could not fetch pull request #${pr_num}" >&2
+              exit 1
+            fi
+            peer_args+=(--peer-ref "$local_ref")
+          done
+          if [ "$listed" -ge 30 ]; then
+            echo "::warning::only the 30 newest open pull requests were compared"
+          fi
+
+          # Approve this runner's throwaway checkout, and only it: comparing with
+          # other refs needs that. Recorded as a scripted grant. The radar reads
+          # Git objects and runs nothing from the checkout.
+          ./src-tauri/target/debug/waylode-mcp trust --yes "$PWD"
+
+          args=(
+            --json radar
+            --repo "$PWD"
+            --fail-on "$FAIL_ON"
+          )
+          if [ -n "$HEAD_BRANCH" ]; then
+            args+=(--branch "$HEAD_BRANCH")
+          fi
+          if [ "$FAIL_ON_INCOMPLETE" = "true" ]; then
+            args+=(--fail-on-incomplete)
+          fi
+          if [ "${#peer_args[@]}" -gt 0 ]; then
+            args+=("${peer_args[@]}")
+          fi
+
+          radar_code=0
+          ./crates/waylode-worktree/target/debug/waylode-worktree "${args[@]}" > radar-report.json 2> radar-stderr.log || radar_code=$?
+
+          if [ -s radar-stderr.log ]; then
+            cat radar-stderr.log >&2
+          fi
+
+          # With --json the reason for a run that could not finish is in the
+          # report, not on stderr. 0, 3 and 10 are verdicts; anything else is
+          # a scan that failed, so say why.
+          case "$radar_code" in
+            0 | 3 | 10) ;;
+            *)
+              echo "collision radar could not run (exit $radar_code):" >&2
+              if [ -s radar-report.json ]; then
+                head -c 4000 radar-report.json >&2
+                echo >&2
+              else
+                echo "it wrote no report" >&2
+              fi
+              ;;
+          esac
+
+          # The short verdict. What was not compared is said beside what was
+          # found, so that a clean result does not read as a complete one.
+          {
+            echo "### Collision radar"
+            case "$radar_code" in
+              0) echo "No collision on the gated layers ($FAIL_ON)." ;;
+              10) echo "**Collision** on the gated layers ($FAIL_ON)." ;;
+              3) echo "**Incomplete scan.**" ;;
+              *) echo "**The radar could not run** (exit $radar_code)." ;;
+            esac
+            echo
+            echo "Open pull requests given to compare: $(( ${#peer_args[@]} / 2 ))."
+            if [ -s radar-report.json ]; then
+              echo
+              echo '```'
+              jq -r '
+                (.radar // empty) as $r
+                | "found: \($r.claim_conflicts // [] | length) claim, \($r.semantic_conflicts // [] | length) semantic, \([$r.odb_merge_conflicts // [] | .[] | select(.state == "conflict")] | length) merge",
+                  "not compared: \($r.scan_errors // [] | length) scan error(s), \([$r.odb_merge_conflicts // [] | .[] | select(.state != "conflict")] | length) unknown merge verdict(s), report cut short: \($r.truncated // false)"
+              ' radar-report.json || echo "the report could not be read"
+              jq -r '.error // empty' radar-report.json | head -c 4000 || true
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$radar_code"

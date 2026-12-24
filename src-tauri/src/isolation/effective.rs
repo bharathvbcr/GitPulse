@@ -218,8 +218,17 @@ pub(crate) fn read_and_verify_floor_in_dir(
 pub(crate) fn load_active_verified_floor(
     user_config_dir: Option<&Path>,
 ) -> Result<Option<VerifiedFloor>, String> {
-    for dir in managed_enterprise_dirs() {
-        if let Some(verified) = read_and_verify_floor_in_dir(&dir, true)? {
+    load_active_verified_floor_in_dirs(&managed_enterprise_dirs(), user_config_dir)
+}
+
+/// Core of [`load_active_verified_floor`] with the managed directories given
+/// explicitly, the same shape as `load_enterprise_policy_in_dirs`.
+fn load_active_verified_floor_in_dirs(
+    managed_dirs: &[PathBuf],
+    user_config_dir: Option<&Path>,
+) -> Result<Option<VerifiedFloor>, String> {
+    for dir in managed_dirs {
+        if let Some(verified) = read_and_verify_floor_in_dir(dir, true)? {
             return Ok(Some(verified));
         }
     }
@@ -234,11 +243,23 @@ pub(crate) fn load_active_verified_floor(
 pub fn effective_isolation_policy_from_dir(
     config_dir: Option<&Path>,
 ) -> Result<EnforcedIsolationPolicy, String> {
+    effective_isolation_policy_in_dirs(&managed_enterprise_dirs(), config_dir)
+}
+
+/// Core of [`effective_isolation_policy_from_dir`] with the managed enterprise
+/// directories given explicitly. Outside tests the only caller passes
+/// [`managed_enterprise_dirs`]; a test passes its own (or none) so its result
+/// does not depend on a floor an administrator installed on the machine
+/// running it.
+pub(crate) fn effective_isolation_policy_in_dirs(
+    managed_dirs: &[PathBuf],
+    config_dir: Option<&Path>,
+) -> Result<EnforcedIsolationPolicy, String> {
     let saved_policy = match config_dir {
         Some(dir) => load_policy(dir)?,
         None => IsolationPolicy::default(),
     };
-    let verified_floor = load_active_verified_floor(config_dir)?;
+    let verified_floor = load_active_verified_floor_in_dirs(managed_dirs, config_dir)?;
     match verified_floor {
         Some(vf) => {
             let (effective, violations) = enforce_posture_floor(&saved_policy, &vf.floor);
@@ -271,4 +292,36 @@ pub fn effective_isolation_policy_with_floor() -> Result<EnforcedIsolationPolicy
 /// Resolves the effective isolation policy for spawning new terminals and agent runs.
 pub fn effective_isolation_policy() -> Result<IsolationPolicy, String> {
     Ok(effective_isolation_policy_with_floor()?.policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The managed directories are an argument of the core: a floor bundle in
+    /// one given is read (and fails closed when it does not verify), and the
+    /// same bundle is not read when the directory is not given. That is what
+    /// lets a test evaluate a policy without the machine's own managed floor.
+    #[test]
+    fn the_managed_floor_is_read_only_from_the_directories_given() {
+        let parent = tempfile::tempdir().expect("managed parent");
+        let managed = parent.path().join("managed");
+        std::fs::create_dir(&managed).expect("managed dir");
+        std::fs::write(managed.join(ENTERPRISE_FLOOR_FILE), "{not-a-bundle")
+            .expect("write unverifiable floor");
+        let cfg = tempfile::tempdir().expect("config dir");
+
+        let with_managed =
+            effective_isolation_policy_in_dirs(std::slice::from_ref(&managed), Some(cfg.path()));
+        assert!(
+            with_managed.is_err(),
+            "an unverifiable managed floor must fail closed"
+        );
+
+        let without = effective_isolation_policy_in_dirs(&[], Some(cfg.path()))
+            .expect("no managed directory, no floor");
+        assert!(without.floor.is_none());
+        assert_eq!(without.trust_level, FloorTrustLevel::None);
+        assert_eq!(without.policy, IsolationPolicy::default());
+    }
 }

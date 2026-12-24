@@ -241,3 +241,44 @@ describe("RepoPanel fetch options bar", () => {
     expect(parseFetchDeepen("abc")).toBe("invalid");
   });
 });
+
+describe("RepoPanel stash of staged changes only", () => {
+  it("offers it once, beside the other stash options", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Only staged changes");
+    expect(source.match(/label="Only staged changes"/g)).toHaveLength(1);
+  });
+
+  it("sends it with every other option off, and shows what the backend says", () => {
+    expect(source).toContain("{ include_untracked: false, keep_index: false, paths: [], staged_only: true }");
+    expect(source).toContain("toastStore.info(outcome.output)");
+  });
+
+  it("says in the form what Apply and Pop bring back", () => {
+    expect(source).toContain("Apply or Pop brings the stashed changes back unstaged; new files stay staged.");
+  });
+});
+
+describe("RepoPanel clearing the stash list", () => {
+  const clearing = source.slice(source.indexOf("async function clearStashes"), source.indexOf("async function bringBack"));
+
+  it("asks with the number on screen, and clears only what was shown", () => {
+    expect(clearing.indexOf("const shown = stashEntries;")).toBeLessThan(clearing.indexOf("askConfirm("));
+    expect(clearing.indexOf("captureTarget()")).toBeLessThan(clearing.indexOf("askConfirm("));
+    expect(clearing).toContain("message: clearQuestion(shown.length)");
+    expect(clearing).toContain("if (!agreed) return;");
+    expect(clearing.indexOf("askConfirm(")).toBeLessThan(clearing.indexOf("repoStore.stashClear(shown, target)"));
+  });
+
+  it("does not offer it for a list that could not be read as a whole", () => {
+    expect(source).toContain("{#if stashEntries.length > 0 && !stashFailed}");
+    expect(source).toContain("disabled={busy !== null || $repoStore.stashTruncated}");
+  });
+
+  it("shows every backup with the line that removes it, and the button while something is missing", () => {
+    const row = source.slice(source.indexOf("{#each stashBackups.backups as backup"), source.indexOf("{#if stashBackups.truncated}"));
+    expect(row).toContain("{removalLine(backup)}");
+    expect(row.indexOf("{:else if backup.missing > 0}")).toBeLessThan(row.indexOf("bringBack(backup)"));
+    expect(source).toContain("{BACKUPS_STAY}");
+  });
+});

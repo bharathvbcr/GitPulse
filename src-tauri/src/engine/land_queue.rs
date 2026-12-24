@@ -55,7 +55,7 @@ use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, ObjectQuarantine, QuarantineError,
     MAX_STREAM_RESPAWNS,
 };
-use crate::engine::process::{StreamingChild, DEFAULT_TIMEOUT};
+use crate::engine::process::{BoundedRun, StreamingChild, DEFAULT_TIMEOUT};
 use crate::engine::provenance::{
     read_commit_trailer_session, read_session_note, write_session_note, SessionEpisodeNote,
     ATTRIBUTION_TRAILER, SESSION_NOTES_REF,
@@ -817,6 +817,11 @@ pub struct LandRequest {
     /// already carries a recorded `SessionEpisodeNote` and attaches that
     /// session attribution to any newly created merge or squash commit SHA.
     pub session: Option<CommitSessionContext>,
+    /// When set, land only as a fast-forward of the target from exactly this
+    /// commit. A target that has moved on, back or elsewhere is refused, never
+    /// merged, so what lands is exactly the range the caller had checked. Not
+    /// with `squash`.
+    pub only_from: Option<String>,
     /// Who asked, which decides whether Manvi is told these commands are
     /// Waylode's own. Unmarked unless the caller says otherwise.
     pub(crate) route: HostRoute,
@@ -842,6 +847,7 @@ impl LandRequest {
             verify_in_scratch: true,
             cancel: None,
             session: None,
+            only_from: None,
             route: HostRoute::Unmarked,
         }
     }
@@ -1009,7 +1015,7 @@ pub fn plan_merge_queue_report(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let report = delegate_merge_queue_plan(
+    let mut report = delegate_merge_queue_plan(
         &repo,
         targets,
         base_ref,
@@ -1018,7 +1024,38 @@ pub fn plan_merge_queue_report(
         BTreeMap::new(),
         budget_ms.unwrap_or(2_000),
     );
+    not_clean_when_folders_went_unmerged(&repo, targets, &mut report);
     Ok(report)
+}
+
+/// The planner has git merge the targets it knows a commit of. A worktree folder
+/// stands for its uncommitted files too, so its pairs are compared by symbols and
+/// added files only, and git can still call one a conflict. A plan that found
+/// none is then not a clean one. Conflicts it did find stay as they are.
+fn not_clean_when_folders_went_unmerged(
+    repo: &Path,
+    targets: &[String],
+    report: &mut devmap_query::MergeQueuePlanReport,
+) {
+    if targets.len() < 2 || report.has_conflicts != Some(false) {
+        return;
+    }
+    let folders: Vec<&str> = targets
+        .iter()
+        .map(String::as_str)
+        .filter(|target| repo.join(target).is_dir())
+        .collect();
+    if folders.is_empty() {
+        return;
+    }
+    report.status = "degraded".to_string();
+    report.verified = false;
+    report.has_conflicts = None;
+    report.degraded_reason = Some(format!(
+        "not checked with git merge-tree, because they are worktree folders and not commits: {}. \
+         Name their branches to have git merge them",
+        folders.join(", ")
+    ));
 }
 
 /// Successful outcome of a [`LandRequest`].
@@ -6614,6 +6651,27 @@ impl LandQueueRegistry {
             }
 
             let fast_forward = quarantine.is_ancestor(&cur, &req.source_oid)?;
+            if req
+                .only_from
+                .as_deref()
+                .is_some_and(|from| from != cur.as_str() || req.squash || !fast_forward)
+            {
+                steps.push((
+                    orig_idx,
+                    StepResult::Fail {
+                        err: LandError::Failed {
+                            message: format!(
+                                "{target_branch} has moved on or back: it is not where the \
+                                 checked range of {} starts, so landing it would bring in or \
+                                 make commits that nobody has checked",
+                                req.branch
+                            ),
+                        },
+                        tip_independent: false,
+                    },
+                ));
+                continue;
+            }
             if req.squash || !fast_forward {
                 let id_res = identity_checked.get_or_insert_with(|| {
                     GitWriter::require_commit_identity(repo).map_err(|e| e.into_message())
@@ -6713,16 +6771,26 @@ impl LandQueueRegistry {
                                     }
                                 }
                             }
-                            let message = format!(
-                                "Merging {} into {target_branch} conflicted in {paths_total} file(s): {}",
-                                req.branch,
-                                paths
-                                    .iter()
-                                    .take(5)
-                                    .map(String::as_str)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            );
+                            let message = if paths.is_empty() {
+                                format!(
+                                    "Merging {} into {target_branch} conflicted, and git names no \
+                                     file: as when a folder was split between two new ones and a \
+                                     file was added to the old one. Merge them in a checkout to \
+                                     see what git says",
+                                    req.branch
+                                )
+                            } else {
+                                format!(
+                                    "Merging {} into {target_branch} conflicted in {paths_total} file(s): {}",
+                                    req.branch,
+                                    paths
+                                        .iter()
+                                        .take(5)
+                                        .map(String::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            };
                             steps.push((
                                 orig_idx,
                                 StepResult::Conflict {
@@ -6832,6 +6900,7 @@ impl LandQueueRegistry {
             ));
         }
 
+        quarantine.close_stream();
         Ok(AttemptState {
             quarantine,
             cur_tip: cur,
@@ -8647,7 +8716,8 @@ fn read_commit_tree_oid(repo: &Path, commit_oid: &str) -> Result<String, LandErr
 /// Returns `Some((candidate_tree_oid, verdicts))` only when every conflicted
 /// file resolves deterministically and the candidate tree materializes cleanly
 /// inside `quarantine`. Any unresolved file leaves its resolved siblings cached
-/// for marker-free fallback proposal persistence and returns `None`.
+/// for marker-free fallback proposal persistence and returns `None`, and so does
+/// a conflict that names no file.
 fn attempt_tiered_conflict_resolution(
     repo: &Path,
     quarantine: &QuarantineSession,
@@ -8663,8 +8733,12 @@ fn attempt_tiered_conflict_resolution(
         theirs_commit,
     )
     .ok()?;
-    if inspection.clean || inspection.conflicts.is_empty() {
+    if inspection.clean {
         return Some((inspection.merged_tree_oid, Vec::new()));
+    }
+    // Settling every file would still land what git calls a conflict.
+    if inspection.conflict_without_file {
+        return None;
     }
 
     let active_keys: Vec<ConflictFileKey> =
@@ -8827,7 +8901,9 @@ fn create_conflict_proposal_best_effort(
             return None;
         }
     };
-    if inspection.clean || inspection.conflicts.is_empty() {
+    // A proposal holds files. One for a merge that also conflicts without a file
+    // would look settled when it is not.
+    if inspection.clean || inspection.conflict_without_file {
         return None;
     }
 
@@ -9871,9 +9947,19 @@ impl QuarantineSession {
         })
     }
 
-    #[cfg_attr(not(feature = "research-speculative-train"), allow(dead_code))]
+    /// Ends the merge stream and gives its process slot back.
     fn close_stream(&mut self) {
         self.stream.take();
+    }
+
+    /// Runs one more git command for this session. An open merge stream holds
+    /// no process slot between merges (see [`Self::merge_tree_streamed`]).
+    fn run_git(&self, args: &[&str]) -> Result<BoundedRun, LandError> {
+        self.quarantine
+            .run(&self.repo, args, self.deadline)
+            .map_err(|e| LandError::Failed {
+                message: e.to_string(),
+            })
     }
 
     fn diff_name_only(
@@ -9914,16 +10000,7 @@ impl QuarantineSession {
             }
         }
         let spec = format!("{oid}^{{commit}}");
-        let run = self
-            .quarantine
-            .run(
-                &self.repo,
-                &["rev-parse", "--verify", "--quiet", &spec],
-                self.deadline,
-            )
-            .map_err(|e| LandError::Failed {
-                message: e.to_string(),
-            })?;
+        let run = self.run_git(&["rev-parse", "--verify", "--quiet", &spec])?;
         Ok(run.success)
     }
 
@@ -9936,16 +10013,7 @@ impl QuarantineSession {
                 return Ok(ans);
             }
         }
-        let run = self
-            .quarantine
-            .run(
-                &self.repo,
-                &["merge-base", "--is-ancestor", ancestor, descendant],
-                self.deadline,
-            )
-            .map_err(|e| LandError::Failed {
-                message: e.to_string(),
-            })?;
+        let run = self.run_git(&["merge-base", "--is-ancestor", ancestor, descendant])?;
         match run.status_code {
             0 => Ok(true),
             1 => Ok(false),
@@ -9965,12 +10033,7 @@ impl QuarantineSession {
             }
         }
         let spec = format!("{oid}^{{tree}}");
-        let run = self
-            .quarantine
-            .run(&self.repo, &["rev-parse", "--verify", &spec], self.deadline)
-            .map_err(|e| LandError::Failed {
-                message: e.to_string(),
-            })?;
+        let run = self.run_git(&["rev-parse", "--verify", &spec])?;
         if !run.success {
             return Err(LandError::Failed {
                 message: format!(
@@ -10013,12 +10076,7 @@ impl QuarantineSession {
         owned.push("-m".to_string());
         owned.push(message.to_string());
         let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-        let run = self
-            .quarantine
-            .run(&self.repo, &args, self.deadline)
-            .map_err(|e| LandError::Failed {
-                message: e.to_string(),
-            })?;
+        let run = self.run_git(&args)?;
         if !run.success {
             return Err(LandError::Failed {
                 message: format!(
@@ -10048,7 +10106,26 @@ impl QuarantineSession {
         without_lazy_fetch(|| self.merge_tree_streamed(ours, theirs))
     }
 
+    /// One `git merge-tree` answers every merge of the session. It holds a
+    /// process slot only while it merges: between merges the landing asks git
+    /// other things, here and outside the session, and work in the background
+    /// has a single slot on a machine with few cores. A landing that waited for
+    /// a second slot while holding the first would wait for itself.
     fn merge_tree_streamed(&mut self, ours: &str, theirs: &str) -> Result<MergeOutcome, LandError> {
+        if let Some(stream) = self.stream.as_mut() {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(LandError::Failed {
+                    message: "quarantined merge-tree deadline exceeded".into(),
+                });
+            }
+            stream
+                .child
+                .resume("git merge-tree --stdin", remaining.min(DEFAULT_TIMEOUT))
+                .map_err(|e| LandError::Failed {
+                    message: e.into_message(),
+                })?;
+        }
         if self.stream.is_none() {
             if self.respawns >= MAX_STREAM_RESPAWNS {
                 return Err(LandError::Failed {
@@ -10115,7 +10192,12 @@ impl QuarantineSession {
             read_quarantine_stream_record(stream, self.deadline)
         };
         match read_res {
-            Ok(outcome) => Ok(outcome),
+            Ok(outcome) => {
+                if let Some(stream) = self.stream.as_mut() {
+                    stream.child.rest();
+                }
+                Ok(outcome)
+            }
             Err(detail) => self.recover_stream_death(ours, theirs, &detail),
         }
     }
@@ -10145,6 +10227,8 @@ impl QuarantineSession {
                 .read_to_end(&mut stderr_buf);
         }
         let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+        // Gives the slot back before the single merge below asks for one.
+        drop(stream);
         if code == 129
             || matches!(
                 parse_merge_tree_output(&[], code, &stderr_text),
@@ -11694,6 +11778,34 @@ mod tests {
         assert!(would_refuse_reason(false).is_some_and(|r| r.code == "not_verified"));
     }
 
+    /// Submits each request from a thread of its own, the next one only once the
+    /// queue has taken the one before, so the order of arrival is the order
+    /// given however the machine schedules the threads.
+    fn submit_in_turn(
+        registry: &Arc<LandQueueRegistry>,
+        requests: Vec<LandRequest>,
+    ) -> Vec<Result<LandOutcome, LandError>> {
+        let next_id = || registry.inner.lock().unwrap().next_entry_id;
+        let mut waiting = Vec::with_capacity(requests.len());
+        for request in requests {
+            let branch = request.branch.clone();
+            let before = next_id();
+            let queue = Arc::clone(registry);
+            let landing = std::thread::spawn(move || queue.submit(request));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            // An id is given and the entry queued under one lock.
+            while next_id() == before && !landing.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{branch} never reached the queue"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            waiting.push(landing);
+        }
+        waiting.into_iter().map(|h| h.join().unwrap()).collect()
+    }
+
     /// Required Test 1:
     /// 5-lane concurrent batch where lane #3 conflicts: lanes #1,#2,#4,#5 land in
     /// 1 quarantine + 1 CAS, lane #3 returns Conflict, no premature CompleteEarly
@@ -11716,44 +11828,31 @@ mod tests {
         let oid4 = make_branch_commit(repo, "lane-4", "f4.txt", "lane 4\n", &base);
         let oid5 = make_branch_commit(repo, "lane-5", "f5.txt", "lane 5\n", &base);
 
-        // Use a generous window so all 5 concurrent threads coalesce reliably
-        // even under loaded CI scheduling.
+        // The batch closes when the fifth lane arrives, not after a time.
         let registry = Arc::new(LandQueueRegistry::with_verifier(
             LandQueueConfig {
-                window: Duration::from_millis(250),
+                window: Duration::from_secs(60),
+                initial_max_size: 5,
                 ..LandQueueConfig::default()
             },
             passing_scratch_verifier(),
         ));
 
-        // Submit sequentially within <250ms in deterministic order 1..=5 from 5 threads
-        // coordinated so lane-1 enters the queue first, followed by 2, 3, 4, 5.
-        let barrier = Arc::new(Barrier::new(5));
-        let specs = [
-            ("lane-1", oid1.clone()),
-            ("lane-2", oid2.clone()),
-            ("lane-3", oid3.clone()),
-            ("lane-4", oid4.clone()),
-            ("lane-5", oid5.clone()),
-        ];
-
-        let mut handles = Vec::new();
-        for (idx, (branch, oid)) in specs.into_iter().enumerate() {
-            let reg = Arc::clone(&registry);
-            let repo_path = repo.to_path_buf();
-            let b = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                b.wait();
-                // Tiny deterministic stagger so queue order is 1, 2, 3, 4, 5 inside the 250ms window.
-                std::thread::sleep(Duration::from_millis((idx as u64) * 10));
-                let mut req = app_request(repo_path, branch, "main", oid);
-                req.squash = true;
-                reg.submit(req)
-            }));
-        }
-
-        let results: Vec<Result<LandOutcome, LandError>> =
-            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let requests = [
+            ("lane-1", oid1),
+            ("lane-2", oid2),
+            ("lane-3", oid3),
+            ("lane-4", oid4),
+            ("lane-5", oid5),
+        ]
+        .into_iter()
+        .map(|(branch, oid)| {
+            let mut req = app_request(repo, branch, "main", oid);
+            req.squash = true;
+            req
+        })
+        .collect();
+        let results = submit_in_turn(&registry, requests);
 
         for idx in [0usize, 1, 3, 4] {
             let out = results[idx]
@@ -12618,6 +12717,51 @@ mod tests {
         {
             LandRequest::new(repo, branch, target, oid)
         }
+    }
+
+    #[test]
+    fn a_fast_forward_only_request_lands_its_own_commit_or_nothing() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "HEAD"]);
+        let first = make_branch_commit(repo, "first", "a.txt", "a\n", &base);
+        let second = make_branch_commit(repo, "second", "b.txt", "b\n", &base);
+        git(repo, &["checkout", "-q", "main"]);
+        // Checked before landing, as a campaign's requests are: `main` refuses
+        // an unchecked one for that alone.
+        let registry = on_an_idle_host(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_, _| Ok(())),
+        ));
+        let only_from = |from: &str, branch: &str, target: &str, oid: &str, squash: bool| {
+            let mut req = asked_in_the_app(repo, branch, target, oid);
+            req.verify_in_scratch = true;
+            req.only_from = Some(from.to_string());
+            req.squash = squash;
+            registry.submit(req)
+        };
+        let only_forward =
+            |branch: &str, oid: &str, squash: bool| only_from(&base, branch, "main", oid, squash);
+
+        // A branch behind the checked range would take in what nobody checked.
+        let child = make_branch_commit(repo, "child", "c.txt", "c\n", &first);
+        git(repo, &["checkout", "-q", "main"]);
+        git(repo, &["branch", "older", &base]);
+        let behind = only_from(&first, "child", "older", &child, false).expect_err("older");
+        assert!(behind.to_string().contains("moved on"), "{behind}");
+        assert_eq!(git(repo, &["rev-parse", "older"]), base);
+
+        let squashed = only_forward("first", &first, true).expect_err("a squash makes a commit");
+        assert!(squashed.to_string().contains("moved on"), "{squashed}");
+        assert_eq!(git(repo, &["rev-parse", "main"]), base);
+
+        let landed = only_forward("first", &first, false).expect("a fast-forward");
+        assert_eq!(landed.landed_oid, first);
+        assert_eq!(git(repo, &["rev-parse", "main"]), first);
+
+        let refused = only_forward("second", &second, false).expect_err("main has moved");
+        assert!(refused.to_string().contains("moved on"), "{refused}");
+        assert_eq!(git(repo, &["rev-parse", "main"]), first, "no merge commit");
     }
 
     #[test]
@@ -17938,6 +18082,72 @@ exit 0
         );
     }
 
+    /// One lane splits a folder between two new ones, the other adds a file to
+    /// the old one. The lanes share no path, git calls it a conflict all the same
+    /// (`directory rename split`), and it leaves no file unmerged. With nothing to
+    /// settle, or with only `package.json`, the lane must not land as resolved.
+    #[test]
+    fn a_conflict_that_names_no_file_is_not_landed_as_resolved() {
+        let manifest = |added: &str| {
+            format!("{{\n  \"name\": \"demo\",\n  \"dependencies\": {{\n    \"a\": \"1.0.0\"{added}\n  }}\n}}\n")
+        };
+        for with_manifest in [false, true] {
+            let dir = init_repo();
+            let repo = dir.path();
+            for folder in ["old", "left", "right"] {
+                std::fs::create_dir_all(repo.join(folder)).unwrap();
+            }
+            for name in ["one", "two"] {
+                let text = format!("{name} first\n{name} second\n{name} third\n");
+                std::fs::write(repo.join("old").join(name), text).unwrap();
+            }
+            std::fs::write(repo.join("package.json"), manifest("")).unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", "a folder of two files"]);
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+            git(repo, &["checkout", "-q", "-b", "splits", &base]);
+            git(repo, &["mv", "old/one", "left/one"]);
+            git(repo, &["mv", "old/two", "right/two"]);
+            if with_manifest {
+                let text = manifest(",\n    \"b\": \"2.0.0\"");
+                std::fs::write(repo.join("package.json"), text).unwrap();
+            }
+            git(repo, &["commit", "-q", "-am", "split the folder"]);
+            let splits = git(repo, &["rev-parse", "HEAD"]);
+
+            git(repo, &["checkout", "-q", "-b", "adds", &base]);
+            std::fs::write(repo.join("old/new"), "new\n").unwrap();
+            if with_manifest {
+                let text = manifest(",\n    \"c\": \"3.0.0\"");
+                std::fs::write(repo.join("package.json"), text).unwrap();
+            }
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", "add to the folder"]);
+            let adds = git(repo, &["rev-parse", "HEAD"]);
+            git(repo, &["checkout", "-q", "main"]);
+
+            let registry = Arc::new(LandQueueRegistry::with_verifier(
+                LandQueueConfig::default(),
+                Arc::new(|_scratch, _candidate| Ok(())),
+            ));
+            let landed = registry
+                .submit(app_request(repo, "splits", "main", &splits))
+                .expect("the split lands on its own");
+            let err = registry
+                .submit(app_request(repo, "adds", "main", &adds))
+                .expect_err("git calls this merge a conflict");
+            assert!(matches!(err, LandError::Conflict { .. }), "{err:?}");
+            assert_eq!(
+                git(repo, &["rev-parse", "refs/heads/main"]),
+                landed.landed_oid,
+                "with_manifest={with_manifest}"
+            );
+            let parked = crate::engine::land_proposals::read_proposal(repo, "main", &adds).unwrap();
+            assert!(parked.is_none(), "{parked:?}");
+        }
+    }
+
     #[test]
     fn tiered_resolver_failing_scratch_verify_blocks_land_and_parks_proposal() {
         let dir = init_repo();
@@ -19428,32 +19638,22 @@ exit 0
             let oid2 = make_branch_commit(repo, "fifo-2", "f2.txt", "2\n", &base);
             let oid3 = make_branch_commit(repo, "fifo-3", "f3.txt", "3\n", &base);
 
+            // One batch of three, closed when the third arrives.
             let registry = Arc::new(LandQueueRegistry::with_verifier(
                 LandQueueConfig {
-                    window: Duration::from_millis(250),
+                    window: Duration::from_secs(60),
+                    initial_max_size: 3,
                     ..LandQueueConfig::default()
                 },
                 passing_scratch_verifier(),
             ));
-
-            // Stagger submissions deterministically inside the 250ms window so
-            // arrival order into the queue is strictly fifo-1, fifo-2, fifo-3.
-            let barrier = Arc::new(Barrier::new(3));
-            let specs = [("fifo-1", oid1), ("fifo-2", oid2), ("fifo-3", oid3)];
-            let mut handles = Vec::new();
-            for (idx, (branch, oid)) in specs.into_iter().enumerate() {
-                let reg = Arc::clone(&registry);
-                let repo_p = repo.to_path_buf();
-                let b = Arc::clone(&barrier);
-                handles.push(std::thread::spawn(move || {
-                    b.wait();
-                    std::thread::sleep(Duration::from_millis((idx as u64) * 20));
-                    reg.submit(app_request(repo_p, branch, "main", oid))
-                }));
-            }
-            for h in handles {
-                let res = h.join().unwrap();
-                assert!(res.is_ok(), "all FIFO branches must land: {res:?}");
+            let requests = [("fifo-1", oid1), ("fifo-2", oid2), ("fifo-3", oid3)]
+                .into_iter()
+                .map(|(branch, oid)| app_request(repo, branch, "main", oid))
+                .collect();
+            for res in submit_in_turn(&registry, requests) {
+                let landed = res.expect("all FIFO branches must land");
+                assert_eq!(landed.telemetry.batch_size, 3, "one batch of three");
             }
 
             let log = git(
@@ -22839,6 +23039,157 @@ exit 0
         );
     }
 
+    /// A landing reads through git where the in-process reader steps aside,
+    /// and it does so between merges. The open merge stream gives its process
+    /// slot back in between: while it kept the slot, the read waited for the
+    /// session's own stream on a machine that gives this work one slot.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_with_a_single_process_slot_reads_and_commits_between_merges() {
+        use crate::engine::process::{leak_gate, with_gate_for_test, SpawnGate};
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let one = make_branch_commit(repo, "slot-one", "one.txt", "one\n", &base);
+        let two = make_branch_commit(repo, "slot-two", "two.txt", "two\n", &base);
+        let three = make_branch_commit(repo, "slot-three", "three.txt", "three\n", &base);
+        with_gate_for_test(leak_gate(SpawnGate::new(1)), || {
+            let mut session =
+                QuarantineSession::open(repo, Instant::now() + Duration::from_secs(20)).unwrap();
+            session.gix = None;
+            let merged = session.merge_tree(&one, &two).expect("first merge");
+            let process = |session: &QuarantineSession| {
+                let stream = session.stream.as_ref().expect("the stream stays open");
+                stream.child.id()
+            };
+            let first = process(&session);
+            let MergeOutcome::Clean { tree } = merged else {
+                panic!("expected a clean merge, got {merged:?}");
+            };
+            assert!(session.commit_exists(&three).expect("commit_exists"));
+            assert_eq!(
+                session.tree_of(&base).expect("tree_of"),
+                git(repo, &["rev-parse", &format!("{base}^{{tree}}")])
+            );
+
+            session.merge_tree(&one, &three).expect("second merge");
+            assert!(session.is_ancestor(&base, &one).expect("is_ancestor"));
+
+            session.merge_tree(&two, &three).expect("third merge");
+            let tip = session
+                .commit_tree(&tree, &one, Some(&two), "both")
+                .expect("commit_tree");
+            assert!(
+                matches!(
+                    session.merge_tree(&tip, &three).expect("last merge"),
+                    MergeOutcome::Clean { .. }
+                ),
+                "the same stream reads the commit just written"
+            );
+            assert_eq!(process(&session), first, "one process did every merge");
+        });
+    }
+
+    /// The open merge stream takes a slot again before each merge: with the
+    /// only one in use elsewhere it waits, and past the deadline it says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_resting_merge_stream_waits_for_a_slot_before_it_merges_again() {
+        use crate::engine::process::{
+            is_slot_wait_timeout, leak_gate, with_gate_for_test, SpawnGate,
+        };
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let one = make_branch_commit(repo, "rest-one", "one.txt", "one\n", &base);
+        let two = make_branch_commit(repo, "rest-two", "two.txt", "two\n", &base);
+        with_gate_for_test(leak_gate(SpawnGate::new(1)), || {
+            let far = Instant::now() + Duration::from_secs(20);
+            let failure = |session: &mut QuarantineSession| match session.merge_tree(&one, &two) {
+                Err(LandError::Failed { message }) => message,
+                other => panic!("merged without a slot: {other:?}"),
+            };
+            let mut session = QuarantineSession::open(repo, far).unwrap();
+            session.merge_tree(&one, &two).expect("first merge");
+
+            let elsewhere = git_spawn_quarantined_streaming(
+                repo,
+                &["merge-tree", "--stdin", "--write-tree"],
+                session.quarantine.path(),
+                &session.alternates,
+                Duration::from_secs(20),
+            )
+            .expect("the resting stream left the only slot free");
+            session.deadline = Instant::now() + Duration::from_millis(300);
+            let message = failure(&mut session);
+            assert!(is_slot_wait_timeout(&message), "{message}");
+            session.deadline = Instant::now();
+            let message = failure(&mut session);
+            assert!(message.contains("deadline exceeded"), "{message}");
+
+            drop(elsewhere);
+            session.deadline = far;
+            session
+                .merge_tree(&one, &two)
+                .expect("merges once the slot is free");
+        });
+    }
+
+    /// The same for a whole batch, whose hook check, conflict reading and
+    /// already-landed check all run git outside the session.
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_with_a_single_process_slot_merges_every_branch() {
+        use crate::engine::process::{leak_gate, with_gate_for_test, SpawnGate};
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let one = make_branch_commit(repo, "batch-one", "one.txt", "one\n", &base);
+        let clash = make_branch_commit(repo, "batch-clash", "one.txt", "other\n", &base);
+        let two = make_branch_commit(repo, "batch-two", "two.txt", "two\n", &base);
+        let tip = make_branch_commit(repo, "batch-tip", "tip.txt", "tip\n", &base);
+        git(repo, &["update-ref", "refs/heads/main", &tip]);
+        let batch: Vec<Arc<QueueEntry>> = [
+            ("batch-one", &one),
+            ("batch-clash", &clash),
+            ("batch-two", &two),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (branch, oid))| {
+            Arc::new(QueueEntry {
+                id: id as u64,
+                req: app_request(repo, branch, "main", oid),
+                enqueued: Instant::now(),
+                state: Mutex::new(EntryState::Queued),
+                outcome: Mutex::new(None),
+                plan_meta: Mutex::new(LandPlanMeta::default()),
+                done_cv: Condvar::new(),
+            })
+        })
+        .collect();
+        let registry = LandQueueRegistry::new(LandQueueConfig::default());
+        let attempt = with_gate_for_test(leak_gate(SpawnGate::new(1)), || {
+            registry.run_quarantine_attempt(
+                repo,
+                "main",
+                &tip,
+                &Mutex::new(ConflictVerdictCache::new()),
+                &batch,
+                &[0, 1, 2],
+                3,
+                0,
+                0,
+                false,
+                app_route(),
+            )
+        })
+        .unwrap_or_else(|err| panic!("the batch waited for its own stream: {err:?}"));
+        assert_eq!(attempt.members, [0, 2], "all but the conflicting branch");
+        assert!(matches!(attempt.steps[1].1, StepResult::Conflict { .. }));
+        assert!(attempt.quarantine.stream.is_none());
+    }
+
     /// git honours `GIT_REPLACE_REF_BASE` (it is not stripped from git
     /// children), so replacements under another base change what git reads;
     /// the in-process reader, which only looks under `refs/replace/`, must not
@@ -23992,6 +24343,47 @@ exit {code}
             "comment/body-only caller-callee edits must stay in a single compatible batch"
         );
         assert!(planned.degraded_reason.is_none());
+    }
+
+    /// The planner does not have git merge a worktree folder, so finding no
+    /// conflict there is no clean plan. Two branches keep the planner's answer,
+    /// and so does a conflict it found.
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_over_worktree_folders_is_not_called_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let folder = repo.join("lane");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.to_string_lossy().into_owned();
+        let report_for = |targets: &[String]| {
+            let names: Vec<&str> = targets.iter().map(String::as_str).collect();
+            let mut report =
+                make_verified_plan_report("base", &[names.as_slice()], Vec::new(), Vec::new());
+            not_clean_when_folders_went_unmerged(repo, targets, &mut report);
+            report
+        };
+
+        let report = report_for(&["feat/a".to_string(), folder.clone()]);
+        assert_eq!(report.status, "degraded");
+        assert_eq!(report.has_conflicts, None);
+        assert!(!report.verified);
+        let reason = report.degraded_reason.unwrap();
+        assert!(reason.contains(&folder), "{reason}");
+        assert!(!reason.contains("feat/a"), "{reason}");
+
+        let report = report_for(&["feat/a".to_string(), "feat/b".to_string()]);
+        assert_eq!(report.status, "clean");
+        assert_eq!(report.has_conflicts, Some(false));
+        assert!(report.verified);
+
+        let targets = ["feat/a".to_string(), folder];
+        let mut found = make_verified_plan_report("base", &[&["feat/a"]], Vec::new(), Vec::new());
+        found.status = "conflicts".to_string();
+        found.has_conflicts = Some(true);
+        not_clean_when_folders_went_unmerged(repo, &targets, &mut found);
+        assert_eq!(found.status, "conflicts");
+        assert_eq!(found.has_conflicts, Some(true));
     }
 
     #[cfg(unix)]

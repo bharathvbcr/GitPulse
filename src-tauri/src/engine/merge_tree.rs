@@ -1306,6 +1306,8 @@ fn incoming_changes(
             "diff-tree",
             "-r",
             "--no-renames",
+            // Submodules are listed whatever `.gitmodules` says.
+            "--ignore-submodules=none",
             "--raw",
             "-z",
             old_tree,

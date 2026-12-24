@@ -1898,3 +1898,63 @@ fn subagent_prompt_submitted_and_session_ended_do_not_clear_parent_blocking_stat
         Some("blocked")
     );
 }
+
+#[test]
+fn another_sessions_report_leaves_a_question_standing() {
+    let by = |event: &str, session: &str| {
+        let mut notice = hook("term-1", event, None);
+        notice.provider_session_id = Some(session.to_owned());
+        notice
+    };
+    for event in [
+        "session_start",
+        "prompt_submitted",
+        "tool_finished",
+        "turn_finished",
+        "session_ended",
+    ] {
+        let mut driver = Driver::new();
+        let now = Instant::now();
+        driver.tick(Some(by("permission_request", "own")), now);
+        driver.tick(Some(by(event, "nested")), now + Duration::from_millis(5));
+        assert_eq!(driver.standing(), Some("permission_request"), "{event}");
+    }
+    let mut driver = Driver::new();
+    let now = Instant::now();
+    driver.tick(Some(by("permission_request", "own")), now);
+    driver.tick(
+        Some(by("prompt_submitted", "own")),
+        now + Duration::from_millis(5),
+    );
+    assert_eq!(driver.standing(), None);
+}
+
+/// A question asked with a session id waits for that id, and one asked without
+/// one does not. The person's own answer releases either: typing into the
+/// terminal is how a hook's question is answered, and needs no id.
+#[test]
+fn a_persons_answer_releases_a_question_whatever_session_asked() {
+    let asked_by = |session: Option<&str>| {
+        let mut notice = hook("term-1", "permission_request", None);
+        notice.provider_session_id = session.map(str::to_owned);
+        notice
+    };
+    let now = Instant::now();
+    let later = now + Duration::from_millis(5);
+
+    let mut driver = Driver::new();
+    driver.tick(Some(asked_by(Some("own"))), now);
+    driver.tick(Some(hook("term-1", "turn_finished", None)), later);
+    assert_eq!(driver.standing(), Some("permission_request"));
+    let mut typed = hook("term-1", "prompt_submitted", None);
+    typed.origin = Origin::Reader;
+    driver.tick(Some(typed), later + Duration::from_millis(5));
+    assert_eq!(driver.standing(), None);
+
+    let mut driver = Driver::new();
+    driver.tick(Some(asked_by(None)), now);
+    let mut report = hook("term-1", "prompt_submitted", None);
+    report.provider_session_id = Some("own".to_owned());
+    driver.tick(Some(report), later);
+    assert_eq!(driver.standing(), None);
+}

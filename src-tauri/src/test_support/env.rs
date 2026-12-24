@@ -510,6 +510,11 @@ pub(crate) mod hermetic {
         // Names an external verifier whose verdict is added to every companion
         // check, so a developer's own build could fail or stall those tests.
         "DC_COMPAT_BINARY",
+        // The person's own compiler wrapper and shell folder: `waylode-rustc`
+        // reads both to find a wrapper and then runs it, so an inherited value
+        // would run the developer's program under a test or change its result.
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "PWD",
     ];
 
     /// The desktop-session variables in `SCRUBBED`. Removing them keeps a test's

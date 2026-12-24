@@ -3188,7 +3188,7 @@ fn a_desktop_reply_with_no_outcome_is_not_reported_as_a_wake() {
 }
 
 #[test]
-fn unix_agent_deliver_wakes_live_desktop_owner_and_falls_back_to_mailbox_when_absent() {
+fn agent_deliver_wakes_live_desktop_owner_and_falls_back_to_mailbox_when_absent() {
     use crate::desktop::instance::{claim, Claim, Request};
     let (_dir, repo) = trusted_git_repo();
     let sid = "99999999-9999-4999-8999-999999999988";
@@ -3235,7 +3235,7 @@ fn unix_agent_deliver_wakes_live_desktop_owner_and_falls_back_to_mailbox_when_ab
         "{fallback_send}"
     );
 
-    // 2. Claim desktop owner Unix socket -> reach_desktop_agent_deliver delivers Request::AgentDeliver.
+    // 2. Claim the desktop owner's mailbox -> reach_desktop_agent_deliver delivers Request::AgentDeliver.
     let owner = match claim(profile.path(), Duration::from_secs(2)) {
         Claim::Primary(owner) => owner,
         _ => panic!("test must claim primary unix socket"),

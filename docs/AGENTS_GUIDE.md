@@ -112,7 +112,8 @@ Each rule has a severity. Hard rules (for example force push, a protected reset,
 a secret path, or command substitution and heredocs inside a gated command) cannot be cleared by any grant.
 Soft rules (task-scope and lease rules) can be demoted by posture or cleared by a grant. When a session is bound to a task scope, writes into
 another checkout of the same repository are refused too. Hooks never answer `allow` on their own, so they
-cannot override your own permission rules, and a hook failure never blocks a tool call.
+cannot override your own permission rules, and a hook failure never blocks a tool call, except that
+a long command is refused while Manvi's answer is missing.
 
 **Other guards.** The secret gate (`dc-redact`) scans commits and pushes that Waylode makes; it does not
 catch an agent's own raw `git commit`. Claude Code's gated git commands record pre-operation snapshots under
@@ -124,7 +125,7 @@ Antigravity at a turn's end only. Capture and the `waylode_turn_checkpoints` MCP
 
 ## Isolation and Keep Awake
 
-**Settings → Agents → Runtime isolation level** (on `main`, not in beta.1) is off the command gate. Native is the gates above, and is not an OS sandbox. Contained uses the provider's own sandbox where it has one, and wraps Grok and a raw shell in `sandbox-exec` (macOS) or `bwrap` (Linux), failing closed when that program is missing. Container runs the lane in an ephemeral OCI container or Apple microVM against a one-commit shallow clone. A managed Manvi run refuses to start while Contained or Container is selected. A Mavi conversation is not covered by the terminal posture. The limits, including what an allowlist does not actually block, are in [Security](SECURITY.md#terminal--process-isolation).
+**Settings → Agents → Runtime isolation level** (on `main`, not in beta.1) is off the command gate. Native is the gates above, and is not an OS sandbox. Contained uses the provider's own sandbox where it has one, and wraps Grok and a raw shell in `sandbox-exec` (macOS) or `bwrap` (Linux), failing closed when that program is missing. Container runs the lane in an ephemeral OCI container or Apple microVM against a one-commit shallow clone. A managed Manvi run refuses to start while Contained or Container is selected. A Mavi thread on this computer follows the level: it uses the provider's own sandbox or Waylode's, or is refused. The limits, including what an allowlist does not actually block, are in [Security](SECURITY.md#terminal--process-isolation).
 
 **Keep Awake** (macOS, Settings → Keep Awake) holds the machine awake for a chosen time, and can start while agents are running. Lid-closed sleep prevention needs a sudoers rule the person installs; the app never asks for an admin password. `waylode_awake_status` and `waylode_awake_session` do nothing until `"mcp": {"awake": true}` is set in `tools.json`. That switch starts off.
 
@@ -185,7 +186,7 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    and symbols it intends to change, checks `waylode_worktree_inbox` for notices, and calls
    `waylode_worktree_release` when done. A card's planned files are claimed when its run starts. In a shared
    checkout another live session's claim from the last 5 minutes asks by default; `enforce` denies even in `bypassPermissions` and `off` is advisory (Claude Code collision hook only; on `main`, not in beta.1).
-   `waylode_kickoff_agent` registers a subtask's file claims before any edit and posts a handoff thread for a `claude`, `agy` or `codex` lane; with its `spawn` argument it also starts the lane in a Waylode terminal (macOS only), and without `spawn` it starts no agent.
+   `waylode_kickoff_agent` registers a subtask's file claims before any edit and posts a handoff thread for a `claude`, `agy` or `codex` lane; with its `spawn` argument it also starts the lane in a Waylode terminal, and without `spawn` it starts no agent.
 4. **Guard (Claude Code only).** The `collision-guard` hook asks the user when another worktree holds uncommitted changes to the
    file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope.
 5. **Message.** The agent that finds the overlap messages the other through the peer inbox instead of
@@ -219,6 +220,15 @@ window is next shown otherwise).
 ## Limits to know
 
 - Waylode is hand-tested on macOS. beta.1 was macOS only; beta.2 also publishes Windows and Linux installers, which CI builds and tests but nobody has hand-tested.
+- An agent types into another agent's terminal only for these: Antigravity, and Claude Code or Codex once their hooks have reported that a session started (Claude Code as soon as its prompt appears, Codex with its first turn). It does not type into Grok or Manvi: give Grok its task when it is spawned. Manvi takes no opening prompt: an agent gives it a task by running `manvi run -p '…'` in a shell child with `waylode_terminal_exec`, which asks no questions and refuses what would need approval.
+- An agent types into a shell only while the shell itself waits at its line. Give the answers to a command's questions on its standard input through `waylode_terminal_exec`. A `send` or `exec` into a shell that was just started waits a few seconds for its first prompt; a `zsh` or `bash` shell that reports its prompts is not typed into before it has shown one. If a start-up file replaces the shell with another one, agents cannot type here.
+- The command policy judges the text of a command an agent runs in a terminal; it is not a sandbox. What a command starts is only as trustworthy as the shell it runs in, and isolation is what limits an agent for certain. `send` and `exec` refuse commands that change what a later command runs, such as function and alias definitions; write files with your file tool.
+- Agents type into `sh`, `bash`, `zsh`, `dash` and `ksh` only, not fish or other shells.
+- A `zsh` or `bash` shell that an agent starts has none of your history and expands none, and what is run in it is not saved to your history file. This needs Waylode's shell integration.
+- Waylode's local socket for agent reports is private to your user and is not a boundary against your own programs; isolation is.
+- On Windows an agent's terminal tools work only while Waylode is open.
+- On Windows, with `cmd.exe` or PowerShell as the shell, agents run no `waylode_terminal_exec` and type no text into a shell: they spawn a shell with a command, then wait and read, and can send `ctrl+c` and `ctrl+d`.
+- On Windows, while Waylode runs as administrator, agents that do not run as administrator cannot reach it, neither for terminals nor to deliver messages to the app.
 - Only Claude Code gets Waylode's `PreToolUse` hooks (the command gate, the collision guard and Signal Guard),
   and only where the plugin's hooks are registered. A Claude Code session under another profile, or one
   started outside Waylode, has no gate until that profile registers them.

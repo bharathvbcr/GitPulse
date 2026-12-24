@@ -217,6 +217,10 @@ pub struct Hello {
     /// did does not say, whatever its `build`: two builds of one version differ.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub encrypts_saved_output: bool,
+    /// The shells the host starts report their first prompt with the key they
+    /// are given. A host from before they did does not say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reports_prompts: bool,
 }
 
 /// Answer to [`Request::Retire`]. Frozen.
@@ -508,6 +512,7 @@ mod tests {
                     pid: 4,
                     sessions: 2,
                     encrypts_saved_output: false,
+                    reports_prompts: false,
                 })
                 .unwrap(),
             ),
@@ -544,9 +549,11 @@ mod tests {
             pid: 4,
             sessions: 2,
             encrypts_saved_output: true,
+            reports_prompts: true,
         };
         let sent = serde_json::to_string(&hello).unwrap();
         assert!(sent.contains("\"encrypts_saved_output\":true"), "{sent}");
+        assert!(sent.contains("\"reports_prompts\":true"), "{sent}");
         assert_eq!(
             serde_json::from_str::<Before>(&sent).unwrap(),
             Before {
@@ -560,6 +567,7 @@ mod tests {
         let older = r#"{"protocol": 6, "build": "0.2.0-beta.2", "pid": 4, "sessions": 2}"#;
         let older: Hello = serde_json::from_str(older).unwrap();
         assert!(!older.encrypts_saved_output);
+        assert!(!older.reports_prompts);
     }
 
     /// The transcript read is new in protocol 3, so a host and an app of
