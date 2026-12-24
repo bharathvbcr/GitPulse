@@ -7,6 +7,7 @@
  */
 
 import { bytesToBase64, MAX_CLIPBOARD_IMAGE_BYTES } from "../terminal/clipboardImage";
+import { pageLine } from "../terminal/agentPromptText";
 import {
   computeSmartCropPadding,
   cropSnapshotToElementBlob,
@@ -666,7 +667,7 @@ function summarizeInlineStyles(styles: BrowserComputedStyles | undefined): strin
   ];
   const parts: string[] = [];
   for (const [key, label] of keys) {
-    const val = sanitizeInline(styles[key] ?? "", 64);
+    const val = pageLine(styles[key] ?? "", 64);
     if (!val || DEFAULT_STYLE_VALUES.has(val)) continue;
     parts.push(`${label}:${val}`);
   }
@@ -678,9 +679,9 @@ function summarizeInlineAncestors(pick: BrowserElementPick): string {
   const trail = [...pick.ancestors]
     .reverse()
     .slice(-4)
-    .map((node) => pickDisplayLabel(node).replace(/[<>[\]]/g, ""))
+    .map((node) => pageLine(pickDisplayLabel(node), 200).replace(/[<>[\]]/g, ""))
     .filter(Boolean);
-  const leaf = pickDisplayLabel(pick).replace(/[<>[\]]/g, "");
+  const leaf = pageLine(pickDisplayLabel(pick), 200).replace(/[<>[\]]/g, "");
   if (leaf) trail.push(leaf);
   return trail.length > 0 ? ` path=${trail.join(" > ")}` : "";
 }
@@ -717,21 +718,21 @@ export function formatRichElementPrompt(
   }
 
   const formattedPath = cleanPath ? `@${/\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath} ` : "";
-  const cleanUrl = sanitizeInline(picks[0].url, 512).replace(/[\[\]]/g, "");
+  const cleanUrl = pageLine(picks[0].url, 512, "%40").replace(/[\[\]]/g, "");
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
 
   const items = picks.map((pick, idx) => {
-    const cleanSelector = (sanitizeInline(pick.selector || pick.tag || "element", 160) || "element").replace(
+    const cleanSelector = (pageLine(pick.selector || pick.tag || "element", 160) || "element").replace(
       /[<>[\]]/g,
       "",
     );
     const w = Math.round(Number.isFinite(pick.rect.width) ? pick.rect.width : 0);
     const h = Math.round(Number.isFinite(pick.rect.height) ? pick.rect.height : 0);
-    const testId = sanitizeInline(pick.test_id ?? "", 64).replace(/[\[\]]/g, "");
-    const role = sanitizeInline(pick.role ?? "", 32).replace(/[\[\]]/g, "");
-    const shadowHost = sanitizeInline(pick.shadow_host ?? "", 128).replace(/[\[\]]/g, "");
-    const frameUrl = sanitizeInline(pick.frame_url ?? "", 256).replace(/[\[\]]/g, "");
-    const text = sanitizeInline(pick.text ?? "", 120)
+    const testId = pageLine(pick.test_id ?? "", 64).replace(/[\[\]]/g, "");
+    const role = pageLine(pick.role ?? "", 32).replace(/[\[\]]/g, "");
+    const shadowHost = pageLine(pick.shadow_host ?? "", 128).replace(/[\[\]]/g, "");
+    const frameUrl = pageLine(pick.frame_url ?? "", 256, "%40").replace(/[\[\]]/g, "");
+    const text = pageLine(pick.text ?? "", 120)
       .replace(/"/g, "'")
       .replace(/[\[\]]/g, "");
 

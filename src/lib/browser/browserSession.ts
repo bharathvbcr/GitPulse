@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * Browser sessions: a terminal-dock tab that shows a local dev server's page
+ * Browser sessions: a terminal-dock tab that shows a web page
  * in a native view laid over the tab (`src-tauri/src/browser`).
  *
  * The page is not in this document. It is a separate native webview with no
@@ -15,6 +15,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import { bytesToBase64, MAX_CLIPBOARD_IMAGE_BYTES } from "../terminal/clipboardImage";
+import { pageLine } from "../terminal/agentPromptText";
 
 /** Where a pane sits, in window points from the content area's top-left. */
 export interface PaneBounds {
@@ -169,7 +170,15 @@ export type PageEvent =
 
 export type HistoryStep = "back" | "forward" | "reload";
 
+/** What Browser sessions may open. Mirrors `BrowserSettings` in src-tauri/src/tool_config.rs. */
+export interface BrowserSettings {
+  /** Only this machine's own addresses open. Off by default: any website does. */
+  local_only: boolean;
+}
+
 export const browserIpc = {
+  settings: () => invoke<BrowserSettings>("cmd_browser_settings"),
+  saveSettings: (settings: BrowserSettings) => invoke<BrowserSettings>("cmd_browser_settings_save", { settings }),
   open: (id: string, url: string, bounds: PaneBounds) => invoke<void>("cmd_browser_open", { id, url, bounds }),
   setBounds: (id: string, bounds: PaneBounds) => invoke<void>("cmd_browser_set_bounds", { id, bounds }),
   setVisible: (id: string, visible: boolean) => invoke<void>("cmd_browser_set_visible", { id, visible }),
@@ -224,7 +233,16 @@ export function unreachableMessage(url: string): string {
   } catch {
     // Not a URL the parser takes: name it as given.
   }
-  return `Nothing is answering at ${where.slice(0, 200)}. Start the server, then reload.`;
+  const next = isLoopbackUrl(url) ? "Start the server, then reload." : "Check the address and your connection, then reload.";
+  return `Nothing is answering at ${where.slice(0, 200)}. ${next}`;
+}
+
+/** What the session says when a page or a frame in it was not allowed to load. */
+export function refusedMessage(url: string): string {
+  const why = /^https?:/i.test(url)
+    ? "browser sessions are limited to local addresses in Settings → Terminal → Browser."
+    : "browser sessions open only http and https addresses.";
+  return `Blocked ${url.slice(0, 200)}: ${why}`;
 }
 
 /** The longest page text taken from an event; the backend caps it too. */
@@ -310,14 +328,16 @@ export function isLoopbackUrl(raw: string): boolean {
 export const DEFAULT_ADDRESS = "http://localhost:3000/";
 
 /**
- * What was typed, as a URL to load: a bare port or `host:port` is taken as
- * `http://` on that host (`3000`, `localhost:5173/app`). Anything else is
- * passed through for the backend to judge; only loopback is loaded.
+ * What was typed, as a URL to load. A bare port or a local `host:port` is taken
+ * as `http://` (`3000`, `localhost:5173/app`), as is any other IPv4 address;
+ * a domain name is taken as `https://` (`example.com/docs`). Anything else is
+ * passed through for the backend to judge.
  */
 export function normalizeAddress(input: string): string {
   const typed = input.trim();
   if (/^\d{1,5}(\/.*)?$/.test(typed)) return `http://localhost:${typed}`;
-  if (/^(localhost|127(\.\d{1,3}){3}|\[::1\])(:\d{1,5})?(\/.*)?$/i.test(typed)) return `http://${typed}`;
+  if (/^(localhost|\d{1,3}(\.\d{1,3}){3}|\[::1\])(:\d{1,5})?([/?#].*)?$/i.test(typed)) return `http://${typed}`;
+  if (/^([\p{L}\p{N}_-]+\.)+[\p{L}\p{N}-]{2,}\.?(:\d{1,5})?([/?#].*)?$/u.test(typed)) return `https://${typed}`;
   return typed;
 }
 
@@ -333,9 +353,28 @@ export function lastAddress(): string {
   }
 }
 
+/**
+ * What of `url` may be written to disk, or null when nothing of it is kept. A
+ * website's sign-in, query and fragment can carry tokens and are left out; a
+ * local server's address is kept whole.
+ */
+export function storableAddress(url: string): string | null {
+  try {
+    const { origin, pathname } = new URL(url);
+    // `about:blank` has no origin to keep, and nothing worth offering again.
+    if (origin === "null") return null;
+    const kept = isLoopbackUrl(url) ? url : origin + pathname;
+    return kept.length <= MAX_EVENT_TEXT ? kept : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps `url` for the next session's address bar ({@link storableAddress}). */
 export function rememberAddress(url: string): void {
   try {
-    if (url.length <= MAX_EVENT_TEXT) globalThis.localStorage?.setItem(LAST_ADDRESS_KEY, url);
+    const kept = storableAddress(url);
+    if (kept !== null) globalThis.localStorage?.setItem(LAST_ADDRESS_KEY, kept);
   } catch {
     /* A convenience only: a session works the same without it. */
   }
@@ -451,14 +490,6 @@ export function paneShown(state: {
   );
 }
 
-function sanitizeInlineToken(raw: string, maxChars: number): string {
-  return raw
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxChars);
-}
-
 /**
  * Formats an inspected DOM element and its cropped screenshot path into a
  * single-line multimodal `@path` prompt reference for `claude` / `agy`.
@@ -466,10 +497,10 @@ function sanitizeInlineToken(raw: string, maxChars: number): string {
 export function formatPickedElementReference(pngPath: string, pick: BrowserElementPick): string {
   const cleanPath = pngPath.replace(/[\x00-\x1f\x7f]+/g, "").trim();
   const formattedPath = /\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath;
-  const cleanUrl = sanitizeInlineToken(pick.url, 512).replace(/[\[\]]/g, "");
-  const cleanSelector = (sanitizeInlineToken(pick.selector || pick.tag || "element", 128) || "element")
+  const cleanUrl = pageLine(pick.url, 512, "%40").replace(/[\[\]]/g, "");
+  const cleanSelector = (pageLine(pick.selector || pick.tag || "element", 128) || "element")
     .replace(/[<>[\]]/g, "");
-  const cleanText = sanitizeInlineToken(pick.text, 140).replace(/"/g, "'");
+  const cleanText = pageLine(pick.text, 140).replace(/"/g, "'");
   const textPart = cleanText ? ` "${cleanText}"` : "";
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
   return `@${formattedPath} [${urlPart}<${cleanSelector}>${textPart}] `;

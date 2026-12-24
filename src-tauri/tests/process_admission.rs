@@ -116,6 +116,64 @@ fn every_shipped_binary_opts_into_the_shared_spawn_budget() {
     }
 }
 
+/// The compiler wrapper is started once per crate, many at once, beside the
+/// app. Joining the budget costs it nothing while its build path starts no
+/// child through the gate. Run the built wrapper over a compile it stores, with
+/// a `git` first on `PATH` that leaves a mark: git is not started, and the
+/// per-user record is never opened.
+#[cfg(unix)]
+#[test]
+fn a_compile_through_the_wrapper_starts_no_git_and_spends_no_budget() {
+    use std::os::unix::fs::PermissionsExt;
+    use waylode_lib::procguard::LockedSpawn;
+
+    let _serial = env::env_serial();
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let (bin, home, mark) = (root.join("bin"), root.join("home"), root.join("git-ran"));
+    std::fs::create_dir_all(&bin).unwrap();
+    let git = bin.join("git");
+    std::fs::write(&git, format!("#!/bin/sh\n: > '{}'\n", mark.display())).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let project = root.join("project");
+    std::fs::create_dir_all(project.join(".git/objects")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(project.join("out")).unwrap();
+    std::fs::write(project.join("src/lib.rs"), "pub fn one() -> u8 { 1 }\n").unwrap();
+    let cache = root.join("cache");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths([bin].into_iter().chain(std::env::split_paths(&path)));
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_waylode-rustc"))
+        .current_dir(&project)
+        .args(["rustc", "--crate-name", "one", "--crate-type", "lib"])
+        .args(["--edition", "2021", "--emit=dep-info,link"])
+        .args(["--out-dir", "out", "src/lib.rs"])
+        .env("PATH", path.unwrap())
+        .env("WAYLODE_HOME", &home)
+        .env("WAYLODE_BUILD_CACHE_DIR", &cache)
+        .env_remove("OUT_DIR")
+        .env_remove("CARGO_MANIFEST_DIR")
+        .env_remove("WAYLODE_RUNTIME_DIR")
+        .env_remove("WAYLODE_STATE_DIR")
+        .env_remove("WAYLODE_WORKTREE_ROOT")
+        .env_remove("GITPULSE_WORKTREE_ROOT")
+        .output_locked()
+        .expect("the wrapper runs");
+
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stats = std::fs::read_to_string(cache.join("stats.json")).expect("the cache was used");
+    assert!(stats.contains("\"misses\": 1"), "{stats}");
+    assert!(!mark.exists(), "the wrapper started git");
+    let record = home.join("runtime").join("spawn-budget.v2");
+    assert!(!record.exists(), "the wrapper drew on the spawn budget");
+}
+
 /// The behaviour the guard above stands for: a process that opts in opens
 /// the per-user record. Its counterpart, a process that does not and never
 /// touches it, is `tests/spawn_budget_isolation.rs`. In this executable
@@ -125,27 +183,28 @@ fn every_shipped_binary_opts_into_the_shared_spawn_budget() {
 fn a_process_that_opts_in_draws_from_the_per_user_spawn_budget() {
     let serial = env::env_serial();
     let home = tempfile::tempdir().unwrap();
-    let _env = env::bind_env(&serial)
-        .set("HOME", home.path())
-        .set("XDG_CONFIG_HOME", home.path().join(".config"))
-        .set("APPDATA", home.path().join("AppData"));
-    let config = waylode_lib::tool_config::default_config_dir().expect("config dir");
+    let mut env = env::bind_env(&serial).remove("XDG_RUNTIME_DIR");
+    for (name, value) in env::profile_vars(home.path()) {
+        env = env.set(name, value);
+    }
+    let folder = waylode_lib::path_layout::runtime_dir().expect("runtime folder");
     assert!(
-        config.starts_with(home.path()),
+        folder.starts_with(home.path()),
         "the premise failed: the record would not land in the temp home ({})",
-        config.display()
+        folder.display()
     );
     run_process_with_shared_spawn_budget();
     waylode_lib::engine::git_cli::git_global(&["--version"]).expect("git runs");
-    let record = std::fs::read_dir(&config)
+    let record = std::fs::read_dir(&folder)
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(
         record,
         1,
         "an opted-in process did not open the per-user record under {}",
-        config.display()
+        folder.display()
     );
+    drop(env);
 }
 
 /// The unlimited-rate switch exists for integration-test processes. A shipped
@@ -246,6 +305,7 @@ const UNMETERED_ALLOWLIST: &[(&str, &str)] = &[
     ("hook_load_gate.rs", "subprocess-only: drives gitpulse-hook; the library supplies the sysload snapshot writer and types and LockedSpawn, and nothing here reaches the metered git gate"),
     ("hook_scratch_exit.rs", "subprocess-only: drives gitpulse-hook against a fake manvi; the library supplies logging::LOG_DIR_ENV and LockedSpawn, and nothing here reaches the metered git gate"),
     ("host_load_soak.rs", "no git spawn: samples host load (sysload)"),
+    ("land_queue_gix_plumbing.rs", "measures the production spawn gate: a 50-branch batch has to land inside its burst; lifting the cap would take that away"),
     ("lane_solver_fuzz.rs", "no git spawn: graph::LaneSolver over synthetic commits"),
     ("lane_solver_stress.rs", "no git spawn: graph::LaneSolver over synthetic commits"),
     ("lane_stability.rs", "no git spawn: graph::LaneSolver over synthetic commits"),

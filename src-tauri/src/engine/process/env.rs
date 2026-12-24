@@ -527,6 +527,11 @@ pub(crate) fn extended_child_path(
         entries.push(PathBuf::from("/usr/bin"));
         entries.push(PathBuf::from("/bin"));
     }
+    if let Some(waylode_bin_dir) = crate::tool_install::companion::waylode_bin_dir() {
+        if !entries.contains(&waylode_bin_dir) {
+            entries.push(waylode_bin_dir);
+        }
+    }
     for dir in gui_launch_fallback_dirs(home) {
         if !entries.contains(&dir) {
             entries.push(dir);

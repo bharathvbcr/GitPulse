@@ -101,6 +101,7 @@ export interface AgentLaneClaim {
   sparse_cone: string[];
   claimed_files: string[];
   claimed_symbols: string[];
+  file_symbols?: Record<string, string[]>;
   updated_at_ms: number;
   expires_at_ms?: number;
   owner_pid?: number;

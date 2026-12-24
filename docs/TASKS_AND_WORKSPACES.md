@@ -144,6 +144,17 @@ currently off screen, and the board refuses to hide its last column. When tasks 
 hidden repositories are excluded, the notification banner explicitly names which
 repository is hidden.
 
+**Run in waves**, under **Suggest next** on a repository board, starts the top suggested tasks, verifies
+each one when its agent is done, merges the ones that pass and then takes the
+next ones (`WavePanel.svelte`, `waveLaunch.ts`). A wave goes on while Waylode is
+open, also with the window hidden. If Waylode closes in the middle of one,
+**Suggest next** shows it the next time: its tasks, the phase each was in, and the branch
+and commit each is at now. Nothing starts or merges until you choose. **Resume**
+goes on where the wave stopped and verifies every finished task again, at its
+current commit, before anything is merged. **Stop** ends the wave and keeps the
+branches and worktrees. A wave whose record can't be read is shown as well, with
+**Stop** only.
+
 **Inbox** opens the attention notification drawer (`AttentionInbox.svelte`,
 `attentionDismiss.ts`). Each notice row offers **Open** and **Dismiss**; a
 dismissed notice leaves **Active** and **Unread** while remaining under **All**,
@@ -457,8 +468,10 @@ An attempt holds its checkout until its process is known to have ended. If
 Waylode crashed or was force-quit while an agent ran, the next start — or the
 next launch into that checkout — releases the attempt once its agent process is
 provably gone, and the inbox says so. **Release checkout** on a run asks for that
-check directly; an agent that is still running is never released, and the
-answer names its process. A managed attempt that was never activated recorded
+check directly; an agent known to be running is never released, and the
+answer names its process. A run that never recorded its agent's process may still
+run in the terminal host of an earlier Waylode version. Those hosts are asked
+again; when one cannot be asked, the run is kept until you confirm its release. A managed attempt that was never activated recorded
 no agent process, and is judged by what every Manvi does with one: Manvi stops
 its provider before recording it unresolved, and gives up on an attempt not
 activated within five minutes. So an unactivated attempt recorded unresolved is

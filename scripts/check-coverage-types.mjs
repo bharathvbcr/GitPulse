@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 184 contracts over
- * 489 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 215 contracts over
+ * 570 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -199,6 +199,7 @@ export const CONTRACTS = Object.freeze([
   { label: "worktrees", rustPath: rust("engine", "worktree.rs"), tsPath: ts("branches", "types.ts"), structs: ["WorktreeInfo", "WorktreeCreated", "MergeTeardownResult", "WorktreeRemoval"] },
   // The pull request opened in its own worktree: `update_error` decides whether
   // the notice says the branch is the pull request head.
+  { label: "worktree-move", rustPath: rust("engine", "worktree_move.rs"), tsPath: ts("worktrees", "relocate.ts"), structs: ["Relocation", "Place", "NotFollowed", "MovedByHand", "RepairPreview"] },
   { label: "pr-worktree", rustPath: rust("github", "pr_worktree.rs"), tsPath: ts("github", "prActions.ts"), structs: ["PrWorktreeOpened"] },
   // The hooks file as the approval dialog shows it: `approved` decides whether
   // the panel offers to approve, so a renamed field would read as unapproved.
@@ -244,7 +245,6 @@ export const CONTRACTS = Object.freeze([
   { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff"] },
   { label: "github-pr-preflight", rustPath: rust("github", "pr_preflight.rs"), tsPath: ts("github", "types.ts"), structs: ["PrPreflightCiNote", "PrPreflightMergeability", "PrPreflightReport"] },
   { label: "github-pr-order", rustPath: rust("github", "pr_order.rs"), tsPath: ts("github", "types.ts"), structs: ["PrConflictPair", "PrDependencyEdge", "PrOrderEntry", "PrOrderReport"] },
-  { label: "github-forge-ref", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["ForgeRepoRef"] },
   { label: "github-pr-orchestrate", rustPath: rust("github", "orchestrate.rs"), tsPath: ts("github", "types.ts"), structs: ["PrExecutionRefusal", "PrSyncResult", "PrRefEntry", "PrListResult", "PrAdvisoryCluster", "PrPatchCluster", "PrClusterResult", "PrPlanAction", "PrDryRunPlan", "PrExecutedAction", "PrExecuteResult"] },
   { label: "github-pr-coordinator", rustPath: rust("github", "pr_coordinator.rs"), tsPath: ts("github", "types.ts"), structs: ["FailedCheckStep", "CheckRunLogsReport"] },
   // Firebase deployment state. `RolloutCommit.hash` is the join key to local
@@ -301,7 +301,7 @@ export const CONTRACTS = Object.freeze([
   { label: "session-alert-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "sessionAlertsStore.ts"), structs: ["SessionAlertSettings"] },
   { label: "lappi", rustPath: rust("lappi", "mod.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiView"] },
   { label: "lappi-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiSettings"] },
-  { label: "lappi-store", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "dc-lappi", "src", "record.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["StoreStatus"] },
+  { label: "lappi-store", rustPath: rust("..", "vendored", "dc-lappi", "src", "record.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["StoreStatus"] },
   {
     label: "lappi-pr-triage",
     rustPath: rust("lappi", "pr_triage.rs"),
@@ -344,6 +344,7 @@ export const CONTRACTS = Object.freeze([
   // a renamed field would empty the chooser rather than fail — leaving a panel
   // that offers nothing while reporting nothing wrong.
   { label: "agent-defaults", rustPath: rust("commands", "app.rs"), tsPath: ts("stores", "agentDefaultsStore.ts"), structs: ["AgentDefaultsView"] },
+  { label: "compiler-cache", rustPath: rust("build_cache.rs"), tsPath: ts("buildCache", "client.ts"), structs: ["CompilerCacheStatus"] },
   { label: "agent-models", rustPath: rust("workbench", "agent_models.rs"), tsPath: ts("terminal", "agentModelCatalog.ts"), structs: ["AgentModelOption", "AgentModelCatalog"] },
   // Per-repository DevCouncil setup, and the inventory behind it. These land
   // on every repository the user opens, so a rename that made `exclude` or
@@ -367,9 +368,11 @@ export const CONTRACTS = Object.freeze([
   { label: "stash-options", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashSaveOptions"] },
   { label: "file-delete", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("files", "types.ts"), structs: ["DeleteOutcome"] },
   { label: "checkout-outcome", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["CheckoutOutcome"] },
+  { label: "discard", rustPath: rust("engine", "discard.rs"), tsPath: ts("files", "discardPreview.ts"), structs: ["DiscardFile", "LeftFile", "DiscardPlan", "Discarded"] },
   { label: "restore-loss", rustPath: rust("engine", "restore_loss.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["RestoreLoss"] },
   { label: "rebase-range", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("rebase", "planner.ts"), structs: ["RebaseRangeCommit"] },
   { label: "content-search", rustPath: rust("engine", "content_search.rs"), tsPath: ts("search", "types.ts"), structs: ["ContentMatch", "ContentSearchReport", "ContentSearchOptions"] },
+  { label: "stash-clear", rustPath: rust("engine", "stash_clear.rs"), tsPath: ts("repos", "stashBackup.ts"), structs: ["StashBackup", "StashBackups", "StashesCleared", "StashesBroughtBack"] },
   { label: "stash", rustPath: rust("engine", "stash.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashEntry", "StashList"] },
   { label: "remotes", rustPath: rust("engine", "remotes.rs"), tsPath: ts("repos", "remotes.ts"), structs: ["RemoteInfo", "RemoteList", "PruneTagsPreview"] },
   { label: "submodules", rustPath: rust("engine", "submodules.rs"), tsPath: ts("repos", "submodules.ts"), structs: ["SubmoduleInfo", "SubmoduleList"] },
@@ -417,6 +420,8 @@ export const CONTRACTS = Object.freeze([
   // The browser pane's empty state offers these servers and the run script's preview
   // URL; a renamed field would read as "nothing is listening".
   { label: "browser-local-servers", rustPath: rust("browser", "local_servers.rs"), tsPath: ts("browser", "browserSession.ts"), structs: ["LocalServerDiscovery", "LocalServerInfo", "RunScriptInfo"] },
+  // What Browser sessions may open: a renamed field would show the limit as off.
+  { label: "browser-settings", rustPath: rust("tool_config.rs"), tsPath: ts("browser", "browserSession.ts"), structs: ["BrowserSettings"] },
   { label: "terminal-agent-events", rustPath: TERMINAL_RUST_SOURCE, tsPath: ts("terminal", "agentEvents.ts"), structs: ["TerminalAgentMetaPayload", "TerminalAgentTouchedFilePayload"] },
   { label: "terminal-orchestrate-events", rustPath: rust("terminal", "orchestrate.rs"), tsPath: ts("terminal", "agentEvents.ts"), structs: ["TerminalChildSpawnedPayload", "TerminalChildClosedPayload", "TerminalOpenFileRequestPayload"] },
   { label: "manvi-steward-settings", rustPath: rust("tool_config.rs"), tsPath: ts("steward", "types.ts"), structs: ["RepoStewardOverride", "EffectiveStewardPolicy", "ManviStewardSettings"] },
@@ -430,7 +435,9 @@ export const CONTRACTS = Object.freeze([
   // Turn checkpoints (`refs/gitpulse/turns/`): `omissions` is how a partial
   // checkpoint says so, and a renamed field there would read as complete.
   { label: "turn-checkpoints", rustPath: rust("engine", "turn_checkpoint.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointList", "TurnCheckpointSummary", "Omissions", "TurnCheckpointDiff", "TurnCheckpointRestore"] },
-  { label: "worktree-merge-batch", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("workbench", "attemptWorktree.ts"), structs: ["WorktreeMergeBatchLane", "WorktreeMergeBatchOutcome", "PostLandRestackOutcome", "PendingRestackStep", "WorktreeMergeBatchResult"] },
+  { label: "worktree-merge-batch", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("workbench", "attemptWorktree.ts"), structs: ["WorktreeMergeBatchLane", "WorktreeMergeBatchOutcome", "WorktreeMergeBatchResult"] },
+  { label: "post-land-restack", rustPath: rust("engine", "post_land_restack.rs"), tsPath: ts("workbench", "postLandRestack.ts"), structs: ["PostLandRestackStep", "RestackRecord"] },
+  { label: "stack-restack", rustPath: rust("engine", "stack_restack.rs"), tsPath: ts("workbench", "postLandRestack.ts"), structs: ["PlannedMove", "AgreedRestack", "StackRestackPlan", "MovedBranch", "LeftOutBranch", "StackRestack"] },
   { label: "land-queue-train", rustPath: rust("engine", "land_queue.rs"), tsPath: ts("workbench", "attemptWorktree.ts"), structs: ["LandQueueTrainSlot", "LandQueueTrainEvent", "LandQueueStatusSnapshot"] },
   { label: "conflict-proposal-session", rustPath: rust("diff", "conflict_session.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalSessionFile", "ProposalSessionSnapshot", "ResolvedProposalTree"] },
   { label: "conflict-proposal-request", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalFileResolutionInput", "BuildProposalTreeInput"] },
@@ -441,6 +448,7 @@ export const CONTRACTS = Object.freeze([
   { label: "isolation-commands", rustPath: rust("isolation", "effective.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EnforcedIsolationPolicy"] },
   { label: "isolation-policy", rustPath: rust("isolation", "policy.rs"), tsPath: ts("isolation", "types.ts"), structs: ["CredentialBinding", "EgressPolicy", "ResourceLimits", "IsolationPolicy", "EnterprisePostureFloor", "FloorViolation"] },
   { label: "isolation-backend", rustPath: rust("isolation", "backend.rs"), tsPath: ts("isolation", "types.ts"), structs: ["BackendProbe"] },
+  { label: "isolation-signing", rustPath: rust("isolation", "signing_profile.rs"), tsPath: ts("isolation", "types.ts"), structs: ["GitSigningSettings"] },
   { label: "isolation-devcontainer", rustPath: rust("isolation", "devcontainer.rs"), tsPath: ts("isolation", "types.ts"), structs: ["DevcontainerFinding", "DevcontainerAudit"] },
   { label: "isolation-reconcile", rustPath: rust("isolation", "reconcile.rs"), tsPath: ts("isolation", "types.ts"), structs: ["ReconcileReport"] },
   { label: "isolation-egress", rustPath: rust("isolation", "egress_proxy.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EgressAuditEntry"] },
@@ -453,6 +461,23 @@ export const CONTRACTS = Object.freeze([
   { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview"] },
   // Campaign DAGs and best-of-N races: the matrix panel renders node and
   // candidate state from these.
+  // The channel updater's status, staged payload and swap results. An install
+  // kind or a refusal reason read under a stale name would show "unknown"
+  // instead of why an update cannot be applied.
+  { label: "updater", rustPath: rust("desktop", "updater.rs"), tsPath: ts("updates", "updaterClient.ts"), structs: ["UpdaterChannelStatus", "StagedUpdate", "UpdateReadiness", "WindowsInstallerMetadata", "ApplySwapOutcome", "RollbackOutcome"] },
+  { label: "auto-resolve", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["AutoResolveFilePreview", "AutoResolveAllOutcome"] },
+  { label: "proposal-list", rustPath: rust("engine", "land_proposals.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalListReport"] },
+  { label: "proposal-land", rustPath: rust("engine", "land_queue.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ResolvedProposalLandOutcome"] },
+  { label: "best-of-n-promote", rustPath: rust("engine", "best_of_n.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["BestOfNPromoteResponse"] },
+  { label: "checkpoint-settings", rustPath: rust("commands", "app.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointSettingsView", "ClaimGuardSettingsView"] },
+  { label: "repo-config", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("repos", "repoConfig.ts"), structs: ["ConfigEntry"] },
+  { label: "host-resign-push", rustPath: rust("isolation", "git_boundary.rs"), tsPath: ts("isolation", "types.ts"), structs: ["HostResignPushResult"] },
+  { label: "keybindings-validation", rustPath: rust("keybindings", "mod.rs"), tsPath: ts("keyboard", "keybindingsBridge.ts"), structs: ["KeybindingsValidationResult"] },
+  { label: "keybindings-snapshot", rustPath: rust("keybindings", "mod.rs"), tsPath: ts("stores", "keymapStore.ts"), structs: ["UserConfigSnapshot"] },
+  { label: "pr-triage-batch", rustPath: rust("lappi", "pr_triage.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["PrTriageBatchReport"] },
+  { label: "planned-symbols", rustPath: rust("tasks", "mod.rs"), tsPath: ts("tasks", "scopes.ts"), structs: ["SetPlannedSymbolsResult"] },
+  { label: "wave-batch-plan", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("insights", "preflightTypes.ts"), structs: ["WaveBatchPlanResult"] },
+  { label: "work-snapshot", rustPath: rust("work_snapshot.rs"), tsPath: ts("work", "load.ts"), structs: ["WorkSnapshot"] },
   { label: "campaigns", rustPath: rust("campaigns", "commands.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["CampaignDagView", "ReplayBundleExport"] },
   { label: "best-of-n", rustPath: rust("engine", "best_of_n.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["BestOfNRaceView", "ComparisonMatrix", "ComparisonRow"] },
   // The policy dry-run and scoped capability grants: a renamed `status` or
@@ -490,13 +515,6 @@ export const CONTRACTS = Object.freeze([
     rustPath: rust("commands", "repo.rs"),
     tsPath: ts("repos", "storeTypes.ts"),
     structs: ["BatchResolvedRepoItem"],
-  },
-  // Unified research runtime status (`cmd_research_runtime_status`).
-  {
-    label: "research-runtime",
-    rustPath: rust("engine", "research_runtime", "mod.rs"),
-    tsPath: ts("ipc", "researchRuntime.ts"),
-    structs: ["ResearchStudyStatus", "ResearchRuntimeStatus"],
   },
 ]);
 

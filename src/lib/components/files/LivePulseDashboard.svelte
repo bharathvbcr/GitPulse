@@ -22,15 +22,19 @@
     Flame,
     PanelRightClose,
     MessagesSquare,
+    Trash2,
   } from "@lucide/svelte";
   import { maviStore } from "../../mavi/store.svelte";
   import { formatAge } from "../../storage/format";
   import { askConfirm } from "../../stores/modalStore";
   import { reportFailure } from "../../stores/mutationOutcome";
+  import { runBatchDiscard } from "../../files/discardFlow";
+  import { toastStore } from "../../stores/toastStore";
   import { promptQuickCommit } from "../../commit/quickCommit";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import {
     classifyFileChange,
+    hasUnstagedChanges,
     statusBadgeClass,
     statusBadgeLabel,
     statusLiveKey,
@@ -121,6 +125,7 @@
   let unstagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "unstaged"));
   let untrackedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "untracked"));
   let conflictedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "conflict"));
+  let discardableFiles = $derived(statuses.filter((s) => hasUnstagedChanges(s)));
 
   let totalAdditions = $derived(dash.additions);
   let totalDeletions = $derived(dash.deletions);
@@ -171,6 +176,17 @@
     if (!confirmed) return;
     const outcome = await repoStore.discardChanges(path, target);
     reportFailure(outcome, "Couldn't discard the changes");
+  }
+
+  async function discardBatch(newOnly: boolean) {
+    await runBatchDiscard({
+      store: { ...repoStore, discardShown: repoStore.discardChangesBatch },
+      ask: askConfirm,
+      say: toastStore.add,
+      shownPath: $currentRepoPath,
+      newOnly,
+      agentByPath: async () => agentByPath,
+    });
   }
 
   // Load commit history & language detection when selectedFile changes
@@ -354,6 +370,30 @@
             </button>
           {/if}
         </div>
+        {#if discardableFiles.length > 0 || untrackedFiles.length > 0}
+          <div class="flex items-center gap-2 mt-1.5">
+            {#if discardableFiles.length > 0}
+              <button
+                type="button"
+                onclick={() => discardBatch(false)}
+                class="gp-btn flex-1 justify-center text-danger" data-size="sm"
+              >
+                <Undo2 size={11} />
+                <span>Discard all</span>
+              </button>
+            {/if}
+            {#if untrackedFiles.length > 0}
+              <button
+                type="button"
+                onclick={() => discardBatch(true)}
+                class="gp-btn flex-1 justify-center text-danger" data-size="sm"
+              >
+                <Trash2 size={11} />
+                <span>Delete new files</span>
+              </button>
+            {/if}
+          </div>
+        {/if}
       {/if}
     </div>
 

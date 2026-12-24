@@ -2876,6 +2876,61 @@ fn extended_child_path_appends_missing_fallback_dirs_only() {
     assert_eq!(count, 1, "must not duplicate an existing entry");
 }
 
+#[test]
+#[cfg(unix)]
+fn extended_child_path_includes_absolute_waylode_bin_dir_and_ignores_relative() {
+    let serial = crate::test_support::env::env_serial();
+    let home = tempfile::TempDir::new().unwrap();
+    let suite_dir = home.path().join("relocated-suite-bin");
+
+    // Absolute WAYLODE_BIN_DIR is included and deduplicated.
+    {
+        let _env = crate::test_support::env::bind_env(&serial).set(
+            crate::tool_install::companion::WAYLODE_BIN_DIR_ENV,
+            &suite_dir,
+        );
+        let extended = extended_child_path(
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(home.path().as_os_str()),
+        )
+        .expect("join must succeed");
+        let entries: Vec<PathBuf> = std::env::split_paths(&extended).collect();
+        assert!(
+            entries.contains(&suite_dir),
+            "absolute WAYLODE_BIN_DIR must be included: {entries:?}"
+        );
+
+        let already = format!("/usr/bin:{}", suite_dir.display());
+        let deduped = extended_child_path(
+            Some(std::ffi::OsStr::new(&already)),
+            Some(home.path().as_os_str()),
+        )
+        .expect("join must succeed");
+        let count = std::env::split_paths(&deduped)
+            .filter(|p| p == &suite_dir)
+            .count();
+        assert_eq!(count, 1, "WAYLODE_BIN_DIR must not be duplicated");
+    }
+
+    // Relative WAYLODE_BIN_DIR is ignored.
+    {
+        let _env = crate::test_support::env::bind_env(&serial).set(
+            crate::tool_install::companion::WAYLODE_BIN_DIR_ENV,
+            "./rel-suite-bin",
+        );
+        let extended = extended_child_path(
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(home.path().as_os_str()),
+        )
+        .expect("join must succeed");
+        let entries: Vec<PathBuf> = std::env::split_paths(&extended).collect();
+        assert!(
+            entries.iter().all(|e| e.is_absolute()),
+            "relative WAYLODE_BIN_DIR must never enter PATH: {entries:?}"
+        );
+    }
+}
+
 /// An explicit caller-provided PATH (via `extra_env`) outranks the child
 /// PATH extension — the extension only fills an absent decision.
 #[test]
@@ -3836,6 +3891,61 @@ fn spawn_gate_parks_callers_once_the_limit_is_reached() {
         2,
         "the high-water mark must never exceed the limit"
     );
+}
+
+/// A child that runs already and gave its slot back while idle takes a slot
+/// again and nothing else: with every token spent it still gets one, it is not
+/// counted as another start, and it waits like anyone for a slot in use.
+#[test]
+fn a_resting_child_takes_a_slot_again_without_a_token() {
+    use super::{frozen_gate, is_slot_wait_timeout, with_admission, Admission, SpawnGate};
+    let gate = frozen_gate(SpawnGate::with_rate(4, 4, 1));
+    gate.state.lock().unwrap().tokens = 0;
+    with_admission(Admission::Background, || {
+        assert!(
+            gate.acquire(Instant::now() + Duration::from_millis(50))
+                .is_none(),
+            "a new start is refused: every token is spent"
+        );
+        let held = gate
+            .resume("git merge-tree", Duration::from_secs(5))
+            .expect("a slot is free");
+        let refused = gate
+            .resume("git merge-tree", Duration::from_millis(50))
+            .err()
+            .expect("the class has one slot of four, and it is taken")
+            .into_message();
+        assert!(is_slot_wait_timeout(&refused), "{refused}");
+        drop(held);
+        gate.resume("git merge-tree", Duration::from_secs(5))
+            .expect("the slot was given back");
+    });
+    let state = gate.state.lock().unwrap();
+    assert_eq!(state.counters[Admission::Background.index()].admitted, 0);
+    assert_eq!((state.in_flight, state.background), (0, 0));
+}
+
+/// The load governor answers when a child starts. One that runs already and
+/// only takes its slot again is not refused in the middle of its work.
+#[test]
+fn a_resting_child_takes_a_slot_again_under_memory_pressure() {
+    use super::{with_admission, Admission, Refusal, SpawnGate};
+    use crate::sysload::{GovernorInput, Level};
+    let gate = SpawnGate::new(4);
+    let _critical = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
+    for class in [Admission::Background, Admission::Reactive] {
+        with_admission(class, || {
+            assert!(
+                matches!(
+                    gate.acquire_until(Instant::now() + Duration::from_secs(5), &|| false),
+                    Err(Refusal::Pressure { .. })
+                ),
+                "a new start is refused"
+            );
+            gate.resume("git merge-tree", Duration::from_secs(5))
+                .expect("a running child gets its slot");
+        });
+    }
 }
 
 #[cfg(unix)]

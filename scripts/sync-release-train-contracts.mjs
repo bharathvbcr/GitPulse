@@ -27,6 +27,16 @@ import { readManifest, verifyManifest, verifyReleaseTrainManifest } from "../pac
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+/**
+ * @param {{
+ *   root?: string,
+ *   upstreamDir?: string,
+ *   expectedVersion?: string,
+ *   expectedManifestDigest?: string,
+ *   expectedSchemaVersionsDigest?: string,
+ *   expectedReleaseTrainDigest?: string,
+ * }} opts
+ */
 export function syncSharedContracts({
   root = DEFAULT_ROOT,
   upstreamDir,
@@ -97,6 +107,7 @@ export function syncSharedContracts({
   }
   copies.push([goldenRel, goldenRel]);
 
+  /** @type {Array<[string, Buffer]>} */
   const staged = copies.map(([srcRel, dstRel]) => [dstRel, fs.readFileSync(path.join(upstreamDir, srcRel))]);
 
   const updated = [];
@@ -121,6 +132,7 @@ export function syncSharedContracts({
   };
 }
 
+/** @param {string[]} argv */
 function main(argv) {
   let root = DEFAULT_ROOT;
   let upstreamDir = "";

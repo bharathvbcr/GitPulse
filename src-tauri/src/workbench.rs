@@ -5,6 +5,7 @@
 //! Data reads never start a model, watcher or execution lease holder. Resuming
 //! saved automatic work uses an explicit, bounded wake request to the Go host.
 
+use crate::harness::HostRoute;
 use crate::ipc_error::CommandError;
 use dc_store::Store;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ pub(crate) mod agent_models;
 #[doc(hidden)]
 pub mod agent_worktree;
 pub(crate) mod agy_plugin;
+pub(crate) mod board_adoption;
 #[doc(hidden)]
 pub(crate) mod ci_watch;
 pub mod claude_hook;
@@ -46,6 +48,7 @@ pub(crate) mod process_birth;
 pub(crate) mod rate_governor;
 mod receipts;
 mod reconcile;
+pub(crate) use reconcile::AttemptsIn;
 pub(crate) mod retention;
 pub mod review;
 mod send_to_agent;
@@ -235,7 +238,7 @@ struct Admission {
     queued: usize,
 }
 
-struct Reservation(Arc<Inner>);
+pub(crate) struct Reservation(Arc<Inner>);
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut slots = self
@@ -285,7 +288,17 @@ impl WorkbenchState {
     /// MCP call has no channel for, and a stale claim must not make the app
     /// unable to remove a worktree.
     pub(crate) fn refuse_if_in_use(&self, worktree_path: &str) -> Result<(), String> {
-        self.refuse_if_run_working_in(worktree_path)?;
+        self.refuse_if_in_use_before(worktree_path, "removing")
+    }
+
+    /// [`Self::refuse_if_in_use`] for `doing` ("moving") the worktree: any of it
+    /// takes the folder away from whoever works there.
+    pub(crate) fn refuse_if_in_use_before(
+        &self,
+        worktree_path: &str,
+        doing: &str,
+    ) -> Result<(), String> {
+        self.refuse_if_run_working_in(worktree_path, doing)?;
         let target = std::path::Path::new(worktree_path);
         let target = target
             .canonicalize()
@@ -297,7 +310,7 @@ impl WorkbenchState {
         match crate::sysload::procscan::processes_using(&target) {
             Ok(pids) if pids.is_empty() => Ok(()),
             Ok(pids) => Err(format!(
-                "{} still using this worktree ({}). Close {} before removing the worktree.",
+                "{} still using this worktree ({}). Close {} before {doing} the worktree.",
                 if pids.len() == 1 { "A process is" } else { "Processes are" },
                 crate::terminal::foreground::describe_pids(&pids),
                 if pids.len() == 1 { "it" } else { "them" },
@@ -312,7 +325,7 @@ impl WorkbenchState {
     /// it, naming the run and its task. "Working" is what run reconciliation
     /// would keep: a held run that is not provably over. A profile that does
     /// not exist yet has no runs, and is not created by asking.
-    pub(crate) fn refuse_if_run_working_in(&self, worktree_path: &str) -> Result<(), String> {
+    fn refuse_if_run_working_in(&self, worktree_path: &str, doing: &str) -> Result<(), String> {
         let exists = self
             .profile_path()
             .map_err(|e| {
@@ -332,7 +345,7 @@ impl WorkbenchState {
         match reconcile::working_in(self, &target) {
             Ok(None) => Ok(()),
             Ok(Some((run, why))) => Err(format!(
-                "Task run {} for \"{}\" is still working in this worktree ({}). Stop it, or wait for it to finish, before removing the worktree.",
+                "Task run {} for \"{}\" is still working in this worktree ({}). Stop it, or wait for it to finish, before {doing} the worktree.",
                 run["id"].as_str().unwrap_or("?"),
                 run["task_title"].as_str().unwrap_or("an untitled task"),
                 why.trim_end_matches('.'),
@@ -342,6 +355,56 @@ impl WorkbenchState {
                 error.message
             )),
         }
+    }
+
+    /// Refuses to rewrite the branch checked out in `worktree_path` while a task
+    /// run works there or is prepared to start there. Preparations are read
+    /// first, so a run that starts meanwhile is seen as working.
+    pub(crate) fn refuse_if_run_uses(&self, worktree_path: &str) -> Result<(), String> {
+        let unknown = |error: WorkbenchError| {
+            format!(
+                "could not check for task runs in its worktree: {}",
+                error.message
+            )
+        };
+        if !self.profile_path().map_err(unknown)?.exists() {
+            return Ok(());
+        }
+        let target = std::path::Path::new(worktree_path);
+        let target = target
+            .canonicalize()
+            .unwrap_or_else(|_| target.to_path_buf());
+        let run = match reconcile::prepared_in(self, &target).map_err(unknown)? {
+            Some(run) => Some((run, "is prepared to start".to_string())),
+            None => reconcile::working_in(self, &target)
+                .map_err(unknown)?
+                .map(|(run, why)| {
+                    let why = why.trim_end_matches('.');
+                    (run, format!("is still working ({why})"))
+                }),
+        };
+        match run {
+            None => Ok(()),
+            Some((run, what)) => Err(format!(
+                "task run {} for \"{}\" {what} in its worktree",
+                run["id"].as_str().unwrap_or("?"),
+                run["task_title"].as_str().unwrap_or("an untitled task"),
+            )),
+        }
+    }
+
+    /// Whether a task attempt is recorded in `worktree_path`, in any state. An
+    /// error is no answer: not every attempt could be read.
+    pub(crate) fn attempts_in(&self, worktree_path: &str) -> Result<AttemptsIn, String> {
+        let words = |error: WorkbenchError| error.message;
+        if !self.profile_path().map_err(words)?.exists() {
+            return Ok(AttemptsIn::None);
+        }
+        let target = std::path::Path::new(worktree_path);
+        let target = target
+            .canonicalize()
+            .unwrap_or_else(|_| target.to_path_buf());
+        reconcile::attempts_in(self, &target).map_err(words)
     }
 
     /// The limit the next preparation passes to the store.
@@ -366,6 +429,9 @@ impl WorkbenchState {
     /// a read first, and reads never create task storage.
     pub(crate) fn reconcile_stale_runs(&self) -> Result<usize, WorkbenchError> {
         reconcile::sweep_briefs();
+        if self.0.path.is_none() {
+            intake::wait_for_owned_profile()?;
+        }
         if !self.profile_path()?.exists() {
             return Ok(0);
         }
@@ -393,13 +459,13 @@ impl WorkbenchState {
         self.0
             .path
             .clone()
-            .or_else(|| intake::default_profile_path().ok())
+            .or_else(|| intake::board_path().ok())
             .unwrap_or_default()
     }
     fn profile_path(&self) -> Result<PathBuf, WorkbenchError> {
         let path = match &self.0.path {
             Some(path) => path.clone(),
-            None => intake::default_profile_path()?,
+            None => intake::owned_profile_path()?,
         };
         if !path.is_absolute() {
             return Err(WorkbenchError::new(
@@ -410,9 +476,10 @@ impl WorkbenchState {
         let parent = path
             .parent()
             .ok_or_else(|| WorkbenchError::new("store_error", "Invalid profile database path."))?;
-        // The default profile lives in the Waylode config root: that directory
-        // is made (and kept) private, so the database and its -wal/-shm files
-        // are unreachable to other users whatever the umask. An explicit
+        // The default profile lives in this edition's folder of the Waylode
+        // profile: that directory is made (and kept) private, so the database
+        // and its -wal/-shm files are unreachable to other users whatever the
+        // umask. An explicit
         // override names a directory the caller owns, which is only created.
         if self.0.path.is_none() {
             crate::fs_entry::ensure_private_dir(parent)
@@ -616,7 +683,7 @@ impl WorkbenchState {
     /// [`Self::reserve_within`] off the async runtime: a queued request holds
     /// a blocking-pool thread, never an async worker.
     #[cfg(feature = "gui")]
-    async fn admit(&self) -> Result<Reservation, WorkbenchError> {
+    pub(crate) async fn admit(&self) -> Result<Reservation, WorkbenchError> {
         // A free slot, or a closed host, is answered here: only a request that
         // must wait costs a blocking-pool thread.
         match self.reserve_within(Duration::ZERO) {
@@ -649,6 +716,13 @@ impl WorkbenchState {
             // after that succeeds, so a failure is reported by every request
             // until it is fixed rather than leaving reads against an old schema.
             upgrade_owned_profile(&store, &path)?;
+            if self.0.path.is_none() {
+                for (title, notice) in
+                    board_adoption::notices(&path, board_adoption::Edition::active())
+                {
+                    crate::supervisor::note_degraded(title, &notice);
+                }
+            }
             *guard = Some(store);
             self.0.profile_upgraded.store(true, Ordering::Release);
         }
@@ -794,12 +868,43 @@ impl WorkbenchState {
     }
 
     pub(crate) fn request(&self, method: &str, input: &str) -> Result<Value, WorkbenchError> {
+        self.request_on(HostRoute::Unmarked, method, input)
+    }
+
+    /// The request as the app's window sends it.
+    #[cfg(test)]
+    pub(crate) fn request_from_app(
+        &self,
+        method: &str,
+        input: &str,
+    ) -> Result<Value, WorkbenchError> {
+        #[cfg(feature = "gui")]
+        {
+            crate::commands::request_from_window(self, method, input)
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            self.request(method, input)
+        }
+    }
+
+    /// [`Self::request`] for a caller whose own git commands may be marked.
+    pub(crate) fn request_on(
+        &self,
+        route: HostRoute,
+        method: &str,
+        input: &str,
+    ) -> Result<Value, WorkbenchError> {
         self.check_open()?;
         if input.len() > MAX_INPUT || method.len() > 64 {
             return Err(WorkbenchError::new(
                 "invalid_input",
                 "Task request exceeds the size limit.",
             ));
+        }
+        if method == "board.retry" {
+            intake::retry_adoption();
+            return Ok(Value::Null);
         }
         if method.starts_with("notifications.native.") {
             return notifications::native_request(self, method, input);
@@ -850,7 +955,7 @@ impl WorkbenchState {
             ));
         }
         if method == "runs.prepare_terminal" {
-            return terminal_launch::prepare(self, input);
+            return terminal_launch::prepare(self, route, input);
         }
         #[cfg(feature = "github-sync")]
         if method == "github_sync.poll" {
@@ -861,7 +966,7 @@ impl WorkbenchState {
             return github_sync::deliver(self, input);
         }
         if method == "runs.prepare_managed" {
-            return terminal_launch::prepare_managed(self, input);
+            return terminal_launch::prepare_managed(self, route, input);
         }
         if method == "runs.launch_managed" {
             return managed_run::launch(self, input);
@@ -876,7 +981,7 @@ impl WorkbenchState {
             return terminal_launch::bind_terminal_thread(self, input);
         }
         if method == "runs.cancel" {
-            return terminal_launch::cancel(self, input);
+            return terminal_launch::cancel(self, route, input);
         }
         if method == "runs.release" {
             return reconcile::release(self, input);
@@ -1716,7 +1821,7 @@ pub(super) fn query(store: &Store, method: &str, input: &str) -> Result<Value, W
 }
 
 #[cfg(feature = "gui")]
-fn announce<R: tauri::Runtime>(app: &tauri::AppHandle<R>, response: &Value) {
+pub(crate) fn announce<R: tauri::Runtime>(app: &tauri::AppHandle<R>, response: &Value) {
     if let Some(sequence) = response["sequence"].as_u64() {
         // The durable event is already committed. A lost wake-up is repaired by
         // reload/focus; returning a write failure here would invite duplication.
@@ -1746,26 +1851,6 @@ pub async fn cmd_workbench_launch_terminal(
     })
     .await
     .map_err(|e| WorkbenchError::new("worker_error", e.to_string()))?
-}
-
-#[cfg(feature = "gui")]
-#[tauri::command]
-pub async fn cmd_workbench_request(
-    state: State<'_, WorkbenchState>,
-    app: tauri::AppHandle,
-    method: String,
-    input: String,
-) -> Result<String, WorkbenchError> {
-    let reservation = state.admit().await?;
-    let state = state.inner().clone();
-    let response = tauri::async_runtime::spawn_blocking(move || {
-        let _reservation = reservation;
-        state.request(&method, &input)
-    })
-    .await
-    .map_err(|e| WorkbenchError::new("worker_error", e.to_string()))??;
-    announce(&app, &response);
-    Ok(response.to_string())
 }
 
 #[cfg(feature = "gui")]
@@ -1992,9 +2077,10 @@ mod profile_owner_tests;
 mod tests {
     use super::{generation_input, worker_error, Inner, WorkbenchState, MAX_IN_FLIGHT, MAX_QUEUED};
 
-    /// The default profile's directory is the Waylode config root; resolving
-    /// the path makes it `0700` even when it already exists with the umask's
-    /// mode, so the database inside is unreachable to other users.
+    /// The default profile's directory is this edition's folder of the Waylode
+    /// profile; resolving the path makes it `0700` even when it already exists
+    /// with the umask's mode, so the database inside is unreachable to other
+    /// users.
     #[cfg(unix)]
     #[test]
     fn the_default_profile_directory_is_private() {
@@ -2006,14 +2092,16 @@ mod tests {
             .set("HOME", home.path())
             .remove("XDG_CONFIG_HOME")
             .remove("XDG_CACHE_HOME");
-        let config = crate::path_layout::config_dir().expect("config dir");
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let own = crate::path_layout::channel_state_dir(crate::path_layout::ACTIVE_CHANNEL)
+            .expect("profile dir");
+        assert!(own.starts_with(home.path()));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
         let state = WorkbenchState(std::sync::Arc::new(Inner::default()));
         let path = state.profile_path().expect("profile path");
-        assert_eq!(path.parent(), Some(config.as_path()));
+        assert_eq!(path.parent(), Some(own.as_path()));
         assert_eq!(
-            std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&own).unwrap().permissions().mode() & 0o777,
             0o700
         );
     }

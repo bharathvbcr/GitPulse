@@ -23,12 +23,12 @@ env:
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: 2be542037f2aa3629d2cced1b972247fe07fd477
+  DEVMAP_REV: 5fd773d26878ca71e8493432c83a47a1442cd144
   # The Manvi commit the MANVI gate tests run against (see the manvi steps),
   # kept in lockstep with sidecar-pins.json. Its own scripts/module-pins.txt
   # pins the DevCouncil and gusset it builds with, and manvi/go.mod must have
   # no local `replace` directives so Rung 3 `go install` succeeds.
-  MANVI_REV: b81734af55a1d33fcbe838697f239c5d458357c1
+  MANVI_REV: c6741bf443d3006a2109d697c9448183a3b979a1
 
 jobs:
   # One job per OS used to run everything in a row: the contract checks, the
@@ -210,8 +210,11 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'macos-latest' }}
         # Unattended: the runner may make its window key, which WebKit needs
         # before it matches `:focus` (scripts/webkit-regressions.swift).
+        # One node process serves every page in turn, and at the default of
+        # about 2 GB on this runner it ran out of heap on the last of them.
         env:
           GITPULSE_WEBKIT_TAKE_FOCUS: "1"
+          NODE_OPTIONS: --max-old-space-size=4096
         run: bun run test:webkit:all
 
       - name: Frontend Vite Build
@@ -302,6 +305,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
@@ -368,7 +372,8 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: third_party/DevCouncil/tools/mcp-conformance/go.mod
+          # Go builds the tool inside this workspace, whose go line is the newer one.
+          go-version-file: third_party/DevCouncil/go.work
           cache: false
 
       - name: MCP Negotiation Conformance
@@ -405,6 +410,17 @@ jobs:
       - name: Gate Proxy Crate Clippy
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo clippy --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --all-targets -- -D warnings
+
+      # crates/waylode-term is the workspace of the four terminal engine
+      # crates. The app ships their committed wasm build; `check:term-wasm`
+      # (scripts/build-term-wasm.test.ts) ties that file to these sources.
+      - name: Terminal Engine Format Check
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: cargo fmt --manifest-path crates/waylode-term/Cargo.toml --all -- --check
+
+      - name: Terminal Engine Clippy
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: cargo clippy --manifest-path crates/waylode-term/Cargo.toml --workspace --locked --all-targets -- -D warnings
 
       # src-tauri/crates/waylode-vt (the terminal state core, wired into the app
       # in a later milestone) is a path crate with its own Cargo.lock; nothing
@@ -471,6 +487,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
@@ -633,6 +650,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
@@ -696,6 +714,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
+      - name: Terminal Engine Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/waylode-term/Cargo.toml --workspace --locked --no-fail-fast -- --test-threads=1
+
       - name: Terminal State Crate Tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
@@ -709,6 +731,24 @@ jobs:
         run: |
           set -euo pipefail
           out="$(xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact procguard::tests::concurrent_spawns_never_inherit_a_siblings_descriptors --test-threads=1 2>&1 | tee /dev/stderr)"
+          grep -q "test result: ok. 1 passed" <<<"$out"
+
+      - name: Real bubblewrap sandbox
+        # The shards have no bwrap, so there the test only says NOT CHECKED. Here
+        # it must run: Ubuntu's AppArmor otherwise refuses the user namespace
+        # bwrap needs. This runner is thrown away after the job.
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          WAYLODE_TEST_REQUIRE_LIVE_BWRAP: '1'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y bubblewrap
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --version
+          out="$(cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --exact isolation::os_sandbox::tests::a_real_bwrap_session_cannot_plant_what_git_reads_next --test-threads=1 2>&1 | tee /dev/stderr)"
           grep -q "test result: ok. 1 passed" <<<"$out"
 
       - name: List the whole Rust suite
@@ -727,7 +767,9 @@ jobs:
   rust-test-windows:
     name: Rust Tests (Windows, shard ${{ matrix.shard }}/4)
     runs-on: windows-latest
-    timeout-minutes: 120
+    # Each shard builds the suite before it runs its part. The four took 70 to
+    # 108 min in run 51405116156, too close to 120 for a slow runner.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -1007,6 +1049,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
@@ -1288,6 +1331,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            crates/waylode-term
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
@@ -1353,6 +1397,19 @@ jobs:
       - name: Gate Proxy Crate Tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Terminal Engine Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path crates/waylode-term/Cargo.toml --workspace --locked --no-fail-fast -- --test-threads=1
+
+      # The app ships the committed module, so these sources have to give those bytes.
+      - name: Terminal Engine WebAssembly Target
+        if: ${{ !cancelled() }}
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Terminal Engine Module Rebuild
+        if: ${{ !cancelled() }}
+        run: node scripts/build-term-wasm.mjs --check --rebuild
 
       - name: Terminal State Crate Tests
         if: ${{ !cancelled() }}

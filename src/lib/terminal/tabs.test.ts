@@ -24,6 +24,7 @@ import {
   setTabPurpose,
   setTabInitialCommand,
   setTabTitle,
+  setTabInsertCommand,
   tabLabel,
   terminalTabChord,
   type TabState,
@@ -1027,5 +1028,16 @@ describe("createTitleCoalescer's default clock", () => {
     coalescer.push("Second");
     expect(delivered).toEqual(["First", "Second"]);
     coalescer.dispose();
+  });
+});
+
+describe("setTabInsertCommand", () => {
+  it("puts the line on the named tab only, and leaves the state alone for an unknown one", () => {
+    const state = openTab(openTab(initialState(), "shell"), "shell");
+    const [first, second] = state.tabs;
+    const next = setTabInsertCommand(state, second!.id, "git status");
+    expect(next.tabs.filter((t) => t.insertCommand).map((t) => [t.id, t.insertCommand])).toEqual([[second!.id, "git status"]]);
+    expect(next.tabs.find((t) => t.id === first!.id)).toBe(first);
+    expect(setTabInsertCommand(state, "nope", "x")).toBe(state);
   });
 });

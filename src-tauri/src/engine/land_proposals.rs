@@ -33,11 +33,12 @@ use crate::engine::git_cli::{
     resolve_git_common_dir, without_lazy_fetch,
 };
 use crate::engine::git_writer::{
-    absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
+    absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
 };
 use crate::engine::land_queue::{ScratchVerificationPolicy, ScratchVerifyOutcome};
-use crate::engine::object_quarantine::ObjectQuarantine;
+use crate::engine::object_quarantine::{parse_merge_tree_message_count, ObjectQuarantine};
 use crate::engine::process::{DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES};
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -255,6 +256,12 @@ pub(crate) struct QuarantinedMergeInspection {
     pub clean: bool,
     pub merged_tree_oid: String,
     pub conflicts: Vec<ExtractedConflictFile>,
+    /// Git also reports a conflict that leaves no file unmerged, so nothing in
+    /// `conflicts` stands for it, and settling all of them does not settle the
+    /// merge. Git does this when one side adds a file to a folder the other side
+    /// split between two new ones, and when a file is in the way of one that is
+    /// to follow a renamed folder.
+    pub conflict_without_file: bool,
 }
 
 /// Origin of a conflict resolution verdict.
@@ -1545,6 +1552,37 @@ pub fn drop_proposal_by_ref(repo: &Path, ref_name: &str) -> Result<bool, Command
     .into())
 }
 
+/// [`drop_proposal_by_ref`] for somebody who asked for it: `gate` judges the
+/// line that runs. That line carries no expected value, because Manvi accepts
+/// none there, so the ref is read again right before it. Another process could
+/// still move it between the two; once Manvi knows a form with the old value,
+/// this should use it.
+pub(crate) fn drop_proposal_with_gate(
+    repo: &Path,
+    ref_name: &str,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+) -> Result<bool, CommandError> {
+    validate_proposal_ref(ref_name)?;
+    let delete = HostCommand::git(["update-ref", "-d"]).reference(ref_name);
+    let lock = repo_mutation_lock(repo);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((seen, _)) = read_exact_proposal_ref(repo, ref_name)? else {
+        return Ok(false);
+    };
+    gate(&delete.args())?;
+    match read_exact_proposal_ref(repo, ref_name)? {
+        None => return Ok(false),
+        Some((now, _)) if now != seen => {
+            return Err(format!("{ref_name} changed while it was being dropped").into());
+        }
+        Some(_) => {}
+    }
+    git_text(repo, &delete.args())?;
+    Ok(true)
+}
+
 // ── Coalescing TTL/Cap ProposalSweeper ───────────────────────────────────────
 
 #[derive(Default)]
@@ -1888,7 +1926,7 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
             &[
                 "merge-tree",
                 "--write-tree",
-                "--no-messages",
+                "--messages",
                 "-z",
                 ours_commit,
                 theirs_commit,
@@ -1919,11 +1957,12 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
             clean: true,
             merged_tree_oid,
             conflicts: Vec::new(),
+            conflict_without_file: false,
         });
     }
 
     let mut per_path: BTreeMap<String, Vec<MergeStageEntry>> = BTreeMap::new();
-    for field in fields {
+    for field in fields.by_ref() {
         if field.is_empty() {
             break;
         }
@@ -1954,6 +1993,9 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
                 oid: oid.to_string(),
             });
     }
+
+    let conflict_without_file =
+        per_path.is_empty() || names_conflict_without_file(fields, &per_path)?;
 
     let mut conflicts = Vec::with_capacity(per_path.len());
     for (path, mut stages) in per_path {
@@ -1993,7 +2035,32 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
         clean: false,
         merged_tree_oid,
         conflicts,
+        conflict_without_file,
     })
+}
+
+/// Whether one of git's messages is about a conflict in none of the `unmerged`
+/// files. The messages of `merge-tree -z` are each a number of paths, the paths,
+/// a kind and a text. Every kind of conflict begins with `CONFLICT`, one of them
+/// (`CONFLICT(directory rename unclear split)`) without a space after it.
+fn names_conflict_without_file<'a>(
+    mut fields: impl Iterator<Item = &'a [u8]>,
+    unmerged: &BTreeMap<String, Vec<MergeStageEntry>>,
+) -> Result<bool, CommandError> {
+    let mut found = false;
+    while let Some(count) = fields.next().filter(|count| !count.is_empty()) {
+        let count = parse_merge_tree_message_count(count)
+            .map_err(|e| CommandError::plain(e.to_string()))?;
+        let paths: Vec<&[u8]> = fields.by_ref().take(count).collect();
+        let (Some(kind), Some(_text)) = (fields.next(), fields.next()) else {
+            return Err("Malformed message in merge-tree output".into());
+        };
+        let has_file = paths
+            .iter()
+            .any(|path| std::str::from_utf8(path).is_ok_and(|path| unmerged.contains_key(path)));
+        found |= kind.starts_with(b"CONFLICT") && !has_file;
+    }
+    Ok(found)
 }
 
 /// Reads a single blob by OID inside `quarantine` (reading through `alternates`),
@@ -2345,6 +2412,38 @@ mod tests {
         crate::test_support::git_in(repo, &["checkout", "main"]);
         let tip = commit_file(repo, "shared.txt", "line1\nours\nline3\n", "ours");
         (base, tip, feat)
+    }
+
+    #[test]
+    fn dropping_a_proposal_runs_the_line_that_was_judged_or_nothing() {
+        let (_dir, repo) = init_test_repo();
+        let first = commit_file(&repo, "a.txt", "a\n", "a");
+        let second = commit_file(&repo, "a.txt", "b\n", "b");
+        let ref_name = format!("{PROPOSAL_REF_PREFIX}0123456789abcdef/{first}");
+        let point = |oid: &str| crate::test_support::git_in(&repo, &["update-ref", &ref_name, oid]);
+        let held = || read_exact_proposal_ref(&repo, &ref_name).unwrap();
+        point(&first);
+
+        drop_proposal_with_gate(&repo, &ref_name, &mut |_| Err("no".into())).unwrap_err();
+        assert!(held().is_some(), "refused, and dropped all the same");
+        // Another process proposes something newer while the gate is asked.
+        drop_proposal_with_gate(&repo, &ref_name, &mut |_| {
+            point(&second);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(held().unwrap().0, second);
+
+        let (dropped, seen) = crate::harness::same_folder::during(|| {
+            drop_proposal_with_gate(&repo, &ref_name, &mut |argv| {
+                crate::harness::same_folder::allowed(argv);
+                Ok(())
+            })
+        });
+        assert!(dropped.unwrap());
+        seen.assert_only_what_was_allowed_ran();
+        assert_eq!(seen.allowed, [format!("update-ref -d {ref_name}")]);
+        assert!(held().is_none());
     }
 
     #[test]
@@ -3097,6 +3196,7 @@ mod tests {
                 .unwrap();
         assert!(!inspection.clean);
         assert_eq!(inspection.conflicts.len(), 1);
+        assert!(!inspection.conflict_without_file, "{inspection:?}");
 
         let resolved_text =
             "use std::collections::HashMap;\nuse std::fs;\nuse std::io;\n\nfn main() {}\n";

@@ -7,6 +7,8 @@ import {
   buildGraphIndex,
   classifyGraphGap,
   forgetGraphReading,
+  outdatedIndexDirection,
+  rebuildLeftItOlder,
   GRAPH_READING_TTL_MS,
   readGraphReading,
   readGraphReadingShared,
@@ -111,5 +113,45 @@ describe("readGraphReadingShared", () => {
     forgetGraphReading("/r");
     await readGraphReadingShared("/r", ok);
     expect(ok).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("a map in another format", () => {
+  const older = { available: false, index_state: "schema_mismatch", recovery_command: "devmap build --manifest" };
+  const newer = { available: false, index_state: "schema_mismatch", recovery_command: null };
+
+  it("is told apart from a missing map, by direction", async () => {
+    expect(await readGraphReading("/r", async () => older)).toBe("old_format");
+    expect(await readGraphReading("/r", async () => newer)).toBe("new_format");
+  });
+
+  it("offers a rebuild only for the older one, and only with the CLI installed", () => {
+    expect(classifyGraphGap({ graph: "old_format", devmapInstalled: true })).toBe("old_format");
+    expect(classifyGraphGap({ graph: "old_format", devmapInstalled: false })).toBe("cli_missing");
+    expect(classifyGraphGap({ graph: "new_format", devmapInstalled: true })).toBe("new_format");
+    expect(classifyGraphGap({ graph: "new_format", devmapInstalled: false })).toBe("new_format");
+  });
+});
+
+describe("outdatedIndexDirection", () => {
+  it("tells an older index from a newer one, and says nothing for a current one", () => {
+    expect(outdatedIndexDirection({ schema_outdated: true, schema_version: 30, expected_schema_version: 45 })).toBe("older");
+    expect(outdatedIndexDirection({ schema_outdated: true, schema_version: 47, expected_schema_version: 45 })).toBe("newer");
+    expect(outdatedIndexDirection({ schema_outdated: false, schema_version: 45, expected_schema_version: 45 })).toBeNull();
+    expect(outdatedIndexDirection(null)).toBeNull();
+  });
+});
+
+describe("rebuildLeftItOlder", () => {
+  const older = { available: false, index_state: "schema_mismatch", recovery_command: "devmap build --manifest" };
+
+  it("is true only when the read after the rebuild still says older", async () => {
+    expect(await rebuildLeftItOlder("/r", async () => older)).toBe(true);
+    expect(await rebuildLeftItOlder("/r", async () => ({ available: true }))).toBe(false);
+    expect(
+      await rebuildLeftItOlder("/r", async () => {
+        throw new Error("no read");
+      }),
+    ).toBe(false);
   });
 });

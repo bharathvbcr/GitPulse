@@ -5,6 +5,7 @@
 
 use crate::engine::process::{capture_command, is_executable_file};
 use crate::procguard::sandbox::{probe_sandbox_support, SandboxSupport};
+use crate::tool_install::release::{SidecarVerifyingKey, PRODUCTION_SIDECAR_VERIFYING_KEYS};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -53,12 +54,22 @@ pub struct McpDuplicateCheck {
     pub detail: String,
 }
 
+/// Whether this build can check signed `devmap` and `manvi` downloads. A fact
+/// about the build, not a fault of the machine, so it does not affect `ok`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HelperDownloads {
+    pub can_check_signatures: bool,
+    pub key_ids: Vec<String>,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub ok: bool,
     pub install_method: String,
     pub fix_requested: bool,
     pub binaries: Vec<BinaryCheck>,
+    pub helper_downloads: HelperDownloads,
     pub stale_processes: Vec<StaleProcessCheck>,
     pub mcp_duplicates: Vec<McpDuplicateCheck>,
     pub sandbox: SandboxSupport,
@@ -183,119 +194,67 @@ fn check_companion_binary(name: &str, version_args: &[&str]) -> BinaryCheck {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-const MANVI_PROXY_BRIDGE_ENVS: &[&str] = &["MANVI_PROXY_BRIDGE_BIN", "MANVI_PROXY_BRIDGE_BINARY"];
-
 /// Verifies that the static Linux `manvi-proxy-bridge` binary is present and
-/// executable either at `MANVI_PROXY_BRIDGE_BIN` / `MANVI_PROXY_BRIDGE_BINARY`
-/// (failing closed if set to a missing or non-executable path) or beside the
-/// resolved `manvi` binary.
+/// executable either at `MANVI_PROXY_BRIDGE_BINARY` / `MANVI_PROXY_BRIDGE_BIN`
+/// (failing closed if set to a relative, missing, or non-executable path),
+/// beside the resolved `manvi` binary, or in a validated absolute
+/// `WAYLODE_BIN_DIR`.
 #[cfg(any(target_os = "linux", test))]
 fn check_manvi_proxy_bridge(manvi_path: Option<&str>) -> BinaryCheck {
-    match crate::tool_install::companion::check_explicit_env(MANVI_PROXY_BRIDGE_ENVS) {
-        Ok(Some(resolved)) => {
+    use crate::tool_install::companion::{resolve_manvi_proxy_bridge, ProxyBridgeResolveError};
+
+    match resolve_manvi_proxy_bridge(manvi_path) {
+        Ok(resolved) => {
             let mtime = file_mtime_epoch_secs(Path::new(&resolved.path));
-            return BinaryCheck {
+            BinaryCheck {
                 id: "manvi-proxy-bridge".to_string(),
                 installed: true,
                 path: Some(resolved.path),
                 version: None,
                 mtime_epoch_secs: mtime,
                 reason: None,
-            };
+            }
         }
-        Err(err) => {
-            return BinaryCheck {
-                id: "manvi-proxy-bridge".to_string(),
-                installed: false,
-                path: None,
-                version: None,
-                mtime_epoch_secs: None,
-                reason: Some(err.into_message()),
-            };
-        }
-        Ok(None) => {}
-    }
-
-    let Some(manvi) = manvi_path else {
-        return BinaryCheck {
+        Err(ProxyBridgeResolveError::InvalidExplicitEnv(err)) => BinaryCheck {
             id: "manvi-proxy-bridge".to_string(),
             installed: false,
             path: None,
             version: None,
             mtime_epoch_secs: None,
-            reason: Some(
-                "`manvi-proxy-bridge` was not found beside `manvi` (`manvi` is not installed); set MANVI_PROXY_BRIDGE_BIN or install the Linux suite".to_string(),
-            ),
-        };
-    };
-
-    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
-    let manvi_pb = PathBuf::from(manvi);
-    if let Some(parent) = manvi_pb.parent() {
-        candidate_dirs.push(parent.to_path_buf());
-    }
-    if let Ok(real_manvi) = std::fs::canonicalize(&manvi_pb) {
-        if let Some(parent) = real_manvi.parent() {
-            if !candidate_dirs.iter().any(|d| d == parent) {
-                candidate_dirs.push(parent.to_path_buf());
+            reason: Some(err.into_message()),
+        },
+        Err(ProxyBridgeResolveError::NotExecutable { path }) => {
+            let mtime = file_mtime_epoch_secs(Path::new(&path));
+            BinaryCheck {
+                id: "manvi-proxy-bridge".to_string(),
+                installed: false,
+                path: Some(path),
+                version: None,
+                mtime_epoch_secs: mtime,
+                reason: Some("`manvi-proxy-bridge` is not executable".to_string()),
             }
         }
-    }
-
-    let mut candidate_names: Vec<&str> = vec!["manvi-proxy-bridge"];
-    if cfg!(target_arch = "x86_64") {
-        candidate_names.push("manvi-proxy-bridge-linux-amd64");
-    } else if cfg!(target_arch = "aarch64") {
-        candidate_names.push("manvi-proxy-bridge-linux-arm64");
-    }
-
-    let mut non_exec_found: Option<PathBuf> = None;
-    for dir in &candidate_dirs {
-        for name in &candidate_names {
-            let cand = dir.join(name);
-            if is_executable_file(&cand) {
-                let mtime = file_mtime_epoch_secs(&cand);
-                return BinaryCheck {
-                    id: "manvi-proxy-bridge".to_string(),
-                    installed: true,
-                    path: Some(cand.to_string_lossy().into_owned()),
-                    version: None,
-                    mtime_epoch_secs: mtime,
-                    reason: None,
-                };
-            }
-            if non_exec_found.is_none() && cand.is_file() {
-                non_exec_found = Some(cand);
+        Err(ProxyBridgeResolveError::NotFound { searched_dir }) => {
+            let reason = match (manvi_path, searched_dir) {
+                (None, _) => {
+                    "`manvi-proxy-bridge` was not found beside `manvi` (`manvi` is not installed); set MANVI_PROXY_BRIDGE_BINARY or install the Linux suite".to_string()
+                }
+                (Some(manvi), dir) => {
+                    let searched = dir.unwrap_or_else(|| manvi.to_string());
+                    format!(
+                        "`manvi-proxy-bridge` was not found beside `manvi` in {searched}; set MANVI_PROXY_BRIDGE_BINARY or install the Linux suite"
+                    )
+                }
+            };
+            BinaryCheck {
+                id: "manvi-proxy-bridge".to_string(),
+                installed: false,
+                path: None,
+                version: None,
+                mtime_epoch_secs: None,
+                reason: Some(reason),
             }
         }
-    }
-
-    if let Some(non_exec) = non_exec_found {
-        let mtime = file_mtime_epoch_secs(&non_exec);
-        return BinaryCheck {
-            id: "manvi-proxy-bridge".to_string(),
-            installed: false,
-            path: Some(non_exec.to_string_lossy().into_owned()),
-            version: None,
-            mtime_epoch_secs: mtime,
-            reason: Some("`manvi-proxy-bridge` is not executable".to_string()),
-        };
-    }
-
-    let searched_dir = candidate_dirs
-        .first()
-        .map(|d| d.display().to_string())
-        .unwrap_or_else(|| manvi.to_string());
-    BinaryCheck {
-        id: "manvi-proxy-bridge".to_string(),
-        installed: false,
-        path: None,
-        version: None,
-        mtime_epoch_secs: None,
-        reason: Some(format!(
-            "`manvi-proxy-bridge` was not found beside `manvi` in {searched_dir}; set MANVI_PROXY_BRIDGE_BIN or install the Linux suite"
-        )),
     }
 }
 
@@ -731,6 +690,32 @@ pub fn inspect_and_fix_mcp_configs(
     results
 }
 
+/// What this build can say about signed helper downloads, for the doctor and for
+/// the diagnostics a person attaches to a report.
+pub fn helper_downloads() -> HelperDownloads {
+    helper_downloads_with(PRODUCTION_SIDECAR_VERIFYING_KEYS)
+}
+
+fn helper_downloads_with(keys: &[SidecarVerifyingKey]) -> HelperDownloads {
+    let key_ids: Vec<String> = keys.iter().map(|key| key.id.to_string()).collect();
+    let build = if key_ids.is_empty() {
+        "this version of Waylode cannot check signed devmap and manvi downloads, so it does not offer them"
+            .to_string()
+    } else {
+        format!(
+            "signed devmap and manvi downloads are checked before they are installed (key {})",
+            key_ids.join(", ")
+        )
+    };
+    HelperDownloads {
+        can_check_signatures: !key_ids.is_empty(),
+        key_ids,
+        detail: format!(
+            "{build}; helpers that are already installed were not checked for a signature"
+        ),
+    }
+}
+
 pub fn build_doctor_report(fix: bool) -> DoctorReport {
     let binaries = collect_binary_checks();
     let stale_processes = check_and_fix_stale_processes(&binaries, fix);
@@ -797,6 +782,7 @@ pub fn build_doctor_report(fix: bool) -> DoctorReport {
         install_method: crate::desktop::updater::detect_install_method().to_string(),
         fix_requested: fix,
         binaries,
+        helper_downloads: helper_downloads(),
         stale_processes,
         mcp_duplicates,
         sandbox,
@@ -835,6 +821,16 @@ pub fn run(fix: bool, json: bool) -> i32 {
                 .unwrap_or_default();
             let _ = writeln!(out, "  [{status:<7}] {:<17} {detail}{ver}", b.id);
         }
+        let _ = writeln!(
+            out,
+            "\nSigned Helper Downloads: {} ({})",
+            if report.helper_downloads.can_check_signatures {
+                "CAN BE CHECKED"
+            } else {
+                "NOT OFFERED"
+            },
+            report.helper_downloads.detail
+        );
         let _ = writeln!(
             out,
             "\nOS Sandbox: {} ({})",
@@ -964,6 +960,23 @@ mod tests {
     }
 
     #[test]
+    fn helper_downloads_never_claim_that_an_installed_binary_was_checked() {
+        let without = helper_downloads_with(&[]);
+        assert!(!without.can_check_signatures);
+        assert!(without.detail.contains("cannot check signed"));
+        let with = helper_downloads_with(&[SidecarVerifyingKey {
+            id: "2027-a",
+            bytes: [7; 32],
+        }]);
+        assert!(with.can_check_signatures);
+        assert_eq!(with.key_ids, ["2027-a"]);
+        assert!(!with.detail.contains("cannot check"));
+        for report in [without, with] {
+            assert!(report.detail.contains("were not checked for a signature"));
+        }
+    }
+
+    #[test]
     fn doctor_json_report_contains_all_required_binaries_and_sandbox_fields() {
         let report = build_doctor_report(false);
         let ids: Vec<&str> = report.binaries.iter().map(|b| b.id.as_str()).collect();
@@ -977,6 +990,7 @@ mod tests {
         );
         let val = serde_json::to_value(&report).expect("serialize DoctorReport");
         assert!(val["binaries"].is_array());
+        assert!(val["helper_downloads"]["can_check_signatures"].is_boolean());
         assert!(val["stale_processes"].is_array());
         assert!(val["mcp_duplicates"].is_array());
         assert!(val["sandbox"]["backend"].is_string());
@@ -999,18 +1013,17 @@ mod tests {
         }
         let manvi_str = manvi_bin.to_string_lossy().into_owned();
 
-        // Missing beside manvi -> flagged as not installed.
+        // Missing beside manvi -> flagged as not installed and recommends MANVI_PROXY_BRIDGE_BINARY.
         {
             let _env = crate::test_support::env::bind_env(&serial)
                 .remove("MANVI_PROXY_BRIDGE_BIN")
-                .remove("MANVI_PROXY_BRIDGE_BINARY");
+                .remove("MANVI_PROXY_BRIDGE_BINARY")
+                .remove("WAYLODE_BIN_DIR");
             let missing = check_manvi_proxy_bridge(Some(&manvi_str));
             assert!(!missing.installed);
-            assert!(missing
-                .reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("manvi-proxy-bridge"));
+            let reason = missing.reason.as_deref().unwrap_or("");
+            assert!(reason.contains("manvi-proxy-bridge"), "{reason}");
+            assert!(reason.contains("MANVI_PROXY_BRIDGE_BINARY"), "{reason}");
         }
 
         // Present and executable beside manvi -> installed.
@@ -1026,7 +1039,8 @@ mod tests {
         {
             let _env = crate::test_support::env::bind_env(&serial)
                 .remove("MANVI_PROXY_BRIDGE_BIN")
-                .remove("MANVI_PROXY_BRIDGE_BINARY");
+                .remove("MANVI_PROXY_BRIDGE_BINARY")
+                .remove("WAYLODE_BIN_DIR");
             let found = check_manvi_proxy_bridge(Some(&manvi_str));
             assert!(found.installed, "{found:?}");
             assert_eq!(
@@ -1038,6 +1052,7 @@ mod tests {
         // Invalid MANVI_PROXY_BRIDGE_BIN must fail closed even when sibling exists.
         {
             let _env = crate::test_support::env::bind_env(&serial)
+                .remove("MANVI_PROXY_BRIDGE_BINARY")
                 .set("MANVI_PROXY_BRIDGE_BIN", "/no/such/manvi-proxy-bridge");
             let invalid = check_manvi_proxy_bridge(Some(&manvi_str));
             assert!(!invalid.installed);
@@ -1049,7 +1064,7 @@ mod tests {
                 .contains("MANVI_PROXY_BRIDGE_BIN"));
         }
 
-        // Valid MANVI_PROXY_BRIDGE_BIN overrides sibling.
+        // Valid MANVI_PROXY_BRIDGE_BIN overrides sibling when canonical is unset.
         let override_bin = tmp.path().join("override-bridge");
         std::fs::write(&override_bin, "#!/bin/sh\nexit 0\n").expect("write override");
         #[cfg(unix)]
@@ -1061,12 +1076,50 @@ mod tests {
         }
         {
             let _env = crate::test_support::env::bind_env(&serial)
+                .remove("MANVI_PROXY_BRIDGE_BINARY")
                 .set("MANVI_PROXY_BRIDGE_BIN", &override_bin);
             let ok = check_manvi_proxy_bridge(Some(&manvi_str));
             assert!(ok.installed, "{ok:?}");
             assert_eq!(
                 ok.path.as_deref(),
                 Some(override_bin.to_string_lossy().as_ref())
+            );
+        }
+
+        // Invalid MANVI_PROXY_BRIDGE_BINARY must fail closed even when MANVI_PROXY_BRIDGE_BIN is valid.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("MANVI_PROXY_BRIDGE_BINARY", "/no/such/canonical-bridge")
+                .set("MANVI_PROXY_BRIDGE_BIN", &override_bin);
+            let invalid = check_manvi_proxy_bridge(Some(&manvi_str));
+            assert!(!invalid.installed);
+            assert!(invalid.path.is_none());
+            assert!(invalid
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("MANVI_PROXY_BRIDGE_BINARY"));
+        }
+
+        // Valid MANVI_PROXY_BRIDGE_BINARY takes precedence over MANVI_PROXY_BRIDGE_BIN.
+        let canonical_bin = tmp.path().join("canonical-bridge");
+        std::fs::write(&canonical_bin, "#!/bin/sh\nexit 0\n").expect("write canonical");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&canonical_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&canonical_bin, perms).unwrap();
+        }
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("MANVI_PROXY_BRIDGE_BINARY", &canonical_bin)
+                .set("MANVI_PROXY_BRIDGE_BIN", &override_bin);
+            let ok = check_manvi_proxy_bridge(Some(&manvi_str));
+            assert!(ok.installed, "{ok:?}");
+            assert_eq!(
+                ok.path.as_deref(),
+                Some(canonical_bin.to_string_lossy().as_ref())
             );
         }
     }

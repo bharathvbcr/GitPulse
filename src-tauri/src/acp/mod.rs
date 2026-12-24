@@ -56,6 +56,8 @@ pub struct AcpLaunchConfig {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// Inherited variables the agent is not given.
+    pub env_remove: Vec<String>,
     pub rpc_timeout: Duration,
     pub prompt_timeout: Duration,
     pub permission_timeout: Duration,
@@ -70,6 +72,7 @@ impl AcpLaunchConfig {
             args: Vec::new(),
             cwd: cwd.into(),
             env: BTreeMap::new(),
+            env_remove: Vec::new(),
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
             prompt_timeout: DEFAULT_PROMPT_TIMEOUT,
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
@@ -462,6 +465,11 @@ impl AcpClient {
             path_var.as_deref(),
             home.as_deref(),
         );
+        for name in &config.env_remove {
+            if !config.env.contains_key(name) {
+                cmd.env_remove(name);
+            }
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -673,6 +681,15 @@ impl AcpClient {
             .iter()
             .cloned()
             .collect()
+    }
+
+    /// The child's pid, which is also its process group, while it is unreaped.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(_, registration)| registration.pid())
     }
 
     /// Shuts down the ACP child process (if spawned) and closes pending calls.

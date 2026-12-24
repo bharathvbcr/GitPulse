@@ -160,4 +160,53 @@ describe("MarkDevViewer", () => {
     expect(source).toContain("ongotoline={handleRenderedGoToLine}");
     expect(source).toContain('goToShortcut={shortcutTextLabel("⌘G", $hostPlatform.os)}');
   });
+
+  /**
+   * The backlinks were accent-coloured file names that did nothing when
+   * clicked. They open through the route a link in the body takes, so a
+   * backlink followed in a terminal pane opens in that pane too.
+   */
+  it("opens a backlink where a link in the note would open", () => {
+    expect(source).toContain("backlinkNotice = openFileFromNote(note, { path: link.path, fragment: null }, onOpenLinkedFile);");
+    expect(source).toContain("onclick={() => openBacklink(link)}");
+    expect(source).not.toContain('<span class="font-mono text-accent">{link.path}</span>');
+  });
+
+  /**
+   * One viewer instance shows every note its pane opens (nothing keys it by
+   * file), so the scroller kept the previous note's offset and a note reached
+   * by a link from the bottom of another opened in its middle.
+   */
+  it("starts a newly shown note at the top unless a link named a section", () => {
+    const effect = source.slice(source.indexOf("let positionedFor"), source.indexOf("function scrollToHeading"));
+    expect(effect).toContain('if (target) target.scrollIntoView({ block: "start" });');
+    expect(effect).toContain("else if (positionedFor !== null && positionedFor !== arriving) previewContainerEl.scrollTo({ top: 0 });");
+    expect(effect).toContain("positionedFor = arriving;");
+  });
+
+  /**
+   * A search hit or a line link switches the page to Raw so the line can be
+   * shown. The viewer is reused for the next note, and that one opened as
+   * source too, although nobody had asked for Raw.
+   */
+  it("goes back to the page when Raw was for a line of another file, unless the reader chose Raw", () => {
+    const effect = source.slice(source.indexOf("const wanted = revealIsFor("), source.indexOf("function chooseMode"));
+    expect(effect).toContain("rawForLine = file;");
+    expect(effect).toContain("if (rawForLine !== null && rawForLine !== file) {");
+    expect(effect).toContain('if (viewMode === "raw") viewMode = "rendered";');
+    const choose = source.slice(source.indexOf("function chooseMode"), source.indexOf("let showOutline"));
+    expect(choose).toContain("rawForLine = null;");
+    for (const mode of ["rendered", "split", "raw"]) {
+      expect(source).toContain(`onclick={() => chooseMode("${mode}")}`);
+    }
+    expect(source).not.toMatch(/onclick=\{\(\) => \(viewMode = /);
+  });
+
+  /** Matched by path alone, a jump meant for the Code page flipped a terminal pane showing the same path. */
+  it("answers only the line requests made for its own viewer, and names itself in its own", () => {
+    expect(source).toContain("revealIsFor($revealRequest, file, revealScope)");
+    expect(source).toContain("requestReveal(filePath, line, column ?? 1, undefined, revealScope);");
+    expect(source.match(/\{revealScope\}/g)).toHaveLength(2);
+    expect(source).not.toContain("$revealRequest?.path === filePath");
+  });
 });

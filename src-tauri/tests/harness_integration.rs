@@ -5,9 +5,9 @@
 //!
 //! The policy tests need the MANVI binary. When it is absent they report a skip
 //! on stderr rather than passing quietly — a check that could not run must not
-//! look like one that ran and passed. These suites are opt-in locally and are
-//! NOT wired into any workflow; set `GITPULSE_REQUIRE_MANVI=1` yourself to turn
-//! the binary's absence into a hard failure.
+//! look like one that ran and passed. `coverage.yml` and `release.yml` run them
+//! with the Manvi they build at `MANVI_REV`. Set `GITPULSE_REQUIRE_MANVI=1` to
+//! turn the binary's absence into a hard failure.
 
 use std::process::Command;
 use waylode_lib::procguard::LockedSpawn;
@@ -153,13 +153,16 @@ fn harness_refuses_the_commands_it_exists_to_refuse() {
     assert_eq!(force_push.rule, "command.force_push");
     assert_eq!(force_push.severity, "hard");
 
-    // Since Manvi's 2026-10-24 owner decision the ladder allows `--no-verify`
-    // and still refuses `--no-gpg-sign` as a bypass.
+    // Manvi refuses both as a bypass. Its allowance of `--no-verify` from
+    // 2026-10-24 was reversed with DevCouncil cc203919 (Manvi's CHANGELOG and
+    // docs/POLICY_AND_SAFETY.md).
     let bypass = check_command(&root, "git commit --no-gpg-sign -m x", None);
     assert_eq!(bypass.status, PolicyStatus::Blocked);
     assert_eq!(bypass.rule, "command.bypass_flag");
     let unhooked = check_command(&root, "git commit --no-verify -m x", None);
-    assert!(!unhooked.blocks(), "{}: {}", unhooked.rule, unhooked.detail);
+    assert_eq!(unhooked.status, PolicyStatus::Blocked);
+    assert_eq!(unhooked.rule, "command.bypass_flag");
+    assert_eq!(unhooked.severity, "hard");
 
     // An ordinary commit is allowed — but under the host posture it is a
     // demoted allow, and the verdict must say so rather than reading clean.

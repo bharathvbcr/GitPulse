@@ -30,6 +30,10 @@
 //! - A run whose PTY session this process still holds is never touched — its
 //!   observer may be about to record the real exit code, which is better
 //!   evidence than anything a reconciler has.
+//! - A run that never recorded a process may still run in the terminal host of
+//!   an earlier version. Those hosts are asked again: one that lists the run
+//!   keeps it. When one cannot be asked, only a person can release the run, once
+//!   told that ([`Verdict::Unknown`]).
 
 use super::process_birth::{self, Liveness};
 use super::{query, WorkbenchError, WorkbenchState};
@@ -64,6 +68,9 @@ pub(crate) enum Verdict {
     Release(String),
     /// Something may still be running or reporting; keep the slot.
     Keep(String),
+    /// Kept only because an earlier version's terminal host could not be asked;
+    /// a person who was told so may release it.
+    Unknown(String),
 }
 
 /// `native-{pid}-{nanos}-{seq}`: the owner a terminal launch records.
@@ -379,7 +386,12 @@ fn reconciler() -> String {
     format!("reconciler-{}-{nanos}", std::process::id())
 }
 
-fn observe(state: &WorkbenchState, run: &Value, views: &HostedViews) -> Verdict {
+fn observe(
+    state: &WorkbenchState,
+    run: &Value,
+    views: &HostedViews,
+    acknowledged: bool,
+) -> Verdict {
     let tracked = state
         .terminals()
         .map(|terminals| crate::terminal::tracks_run(terminals, run["id"].as_str().unwrap_or("")));
@@ -398,10 +410,65 @@ fn observe(state: &WorkbenchState, run: &Value, views: &HostedViews) -> Verdict 
         } else {
             verdict
         };
-    confirm_vacated(verdict, run, crate::terminal::foreground::working_in)
+    let verdict = confirm_vacated(verdict, run, crate::terminal::foreground::working_in);
+    match state.terminals() {
+        Some(terminals) => confirm_no_earlier_host(verdict, run, acknowledged, || {
+            views
+                .earlier
+                .get_or_init(|| crate::terminal::earlier_runs(terminals))
+        }),
+        None => verdict,
+    }
 }
 
-/// The hosted Manvi's account of its runs, asked at most once per pass.
+/// A release, kept only once no terminal host of an earlier version has the run.
+///
+/// A recorded process is the better evidence and has decided already. Without
+/// one, [`judge_at`] releases because the Waylode that launched the run is gone,
+/// and its terminal with it; but an earlier version's host keeps terminals after
+/// its app exits.
+fn confirm_no_earlier_host<'a>(
+    verdict: Verdict,
+    run: &Value,
+    acknowledged: bool,
+    earlier: impl FnOnce() -> &'a crate::terminal::EarlierRuns,
+) -> Verdict {
+    let from_earlier_app =
+        run["owner_id"]
+            .as_str()
+            .and_then(native_owner)
+            .is_some_and(|(pid, since)| {
+                pid != std::process::id()
+                    || process_birth::running_since(pid, since) == Liveness::Gone
+            });
+    if !matches!(verdict, Verdict::Release(_)) || !run["process_id"].is_null() || !from_earlier_app
+    {
+        return verdict;
+    }
+    let earlier = earlier();
+    if earlier.listed.contains(run["id"].as_str().unwrap_or("")) {
+        return Verdict::Keep(
+            "The terminal host of an earlier Waylode version still has this run's terminal. Stop it in Sessions to release this checkout."
+                .into(),
+        );
+    }
+    if !earlier.unknown {
+        return verdict;
+    }
+    if acknowledged {
+        return Verdict::Release(
+            "released on request, without knowing whether the terminal host of an earlier Waylode version still runs its agent"
+                .into(),
+        );
+    }
+    Verdict::Unknown(
+        "Waylode could not ask every terminal host of an earlier version what it runs, so it is not known whether this run's agent has stopped."
+            .into(),
+    )
+}
+
+/// What others say about their runs, each asked at most once per pass: the hosted
+/// Manvi, and the terminal hosts of earlier versions.
 ///
 /// Asking connects and, when another client controls the server, waits for it
 /// (see `connect_as_controller`) with the profile slot held; asking once per
@@ -410,14 +477,17 @@ fn observe(state: &WorkbenchState, run: &Value, views: &HostedViews) -> Verdict 
 /// the first answer, so a run the server was not yet holding cannot be among
 /// them.
 #[derive(Default)]
-pub(super) struct HostedViews(std::cell::OnceCell<crate::harness::hosted::View>);
+pub(super) struct HostedViews {
+    manvi: std::cell::OnceCell<crate::harness::hosted::View>,
+    earlier: std::cell::OnceCell<crate::terminal::EarlierRuns>,
+}
 
 impl HostedViews {
     fn get(
         &self,
         ask: impl FnOnce() -> crate::harness::hosted::View,
     ) -> &crate::harness::hosted::View {
-        self.0.get_or_init(ask)
+        self.manvi.get_or_init(ask)
     }
 }
 
@@ -548,6 +618,7 @@ fn settle(
     state: &WorkbenchState,
     id: &str,
     views: &HostedViews,
+    acknowledged: bool,
 ) -> Result<(Verdict, Value), WorkbenchError> {
     for _ in 0..2 {
         let run = state
@@ -556,7 +627,7 @@ fn settle(
         // A run the store already records as over: the hosting Manvi's job for
         // it is over too, whatever it did or did not answer.
         note_ended(state, &run);
-        let verdict = observe(state, &run, views);
+        let verdict = observe(state, &run, views, acknowledged);
         let Verdict::Release(reason) = &verdict else {
             return Ok((verdict, run));
         };
@@ -587,6 +658,10 @@ fn settle(
 #[serde(deny_unknown_fields)]
 struct Release {
     id: String,
+    /// The person was told what is not known ([`Verdict::Unknown`]) and releases
+    /// the run regardless. No agent reaches this method.
+    #[serde(default)]
+    acknowledge_uncertain: bool,
 }
 
 /// `runs.release`: the explicit action on one stuck run.
@@ -608,12 +683,20 @@ pub(super) fn release(state: &WorkbenchState, input: &str) -> Result<Value, Work
     // A receipt its own observer could not store is better evidence than
     // anything judged here, so it goes in first.
     super::receipts::replay(state, Some(&request.id));
-    let (verdict, item) = settle(state, &request.id, &HostedViews::default())?;
+    let (verdict, item) = settle(
+        state,
+        &request.id,
+        &HostedViews::default(),
+        request.acknowledge_uncertain,
+    )?;
     Ok(match verdict {
         Verdict::Release(_) => {
             json!({"ok":true,"released":true,"reason":item["reason"],"item":item})
         }
         Verdict::Keep(reason) => json!({"ok":true,"released":false,"reason":reason,"item":item}),
+        Verdict::Unknown(reason) => {
+            json!({"ok":true,"released":false,"uncertain":true,"reason":reason,"item":item})
+        }
     })
 }
 
@@ -648,21 +731,24 @@ pub(super) fn walk(
     newest: bool,
     visit: impl FnMut(&Value) -> bool,
 ) -> Result<bool, WorkbenchError> {
-    walk_pages(state, run_state, newest, MAX_PAGES, visit)
+    walk_pages(state, Some(run_state), newest, MAX_PAGES, visit)
 }
 
 /// [`walk`] with the page cap as a parameter, so a test can exercise the
 /// capped path without recording thousands of runs.
 fn walk_pages(
     state: &WorkbenchState,
-    run_state: &str,
+    run_state: Option<&str>,
     newest: bool,
     max_pages: usize,
     mut visit: impl FnMut(&Value) -> bool,
 ) -> Result<bool, WorkbenchError> {
     let mut cursor: Option<String> = None;
     for _ in 0..max_pages {
-        let mut input = json!({"state": run_state, "limit": PAGE, "newest": newest});
+        let mut input = json!({"limit": PAGE, "newest": newest});
+        if let Some(run_state) = run_state {
+            input["state"] = json!(run_state);
+        }
         if let Some(cursor) = &cursor {
             input["cursor"] = json!(cursor);
         }
@@ -715,6 +801,40 @@ pub(super) fn live_count(state: &WorkbenchState) -> Result<u64, WorkbenchError> 
     Ok(live)
 }
 
+/// The preparation, not yet expired, that would start an agent in `target` or
+/// inside it. As in [`working_in`], a listing cut short is an error.
+pub(super) fn prepared_in(
+    state: &WorkbenchState,
+    target: &std::path::Path,
+) -> Result<Option<Value>, WorkbenchError> {
+    let now = now_secs();
+    let mut found = None;
+    let complete = walk(state, "prepared", true, |run| {
+        // Newest first: every one after the first expired one has expired too.
+        if run["expires_at"].as_u64().is_some_and(|at| at <= now) {
+            return false;
+        }
+        if run["cwd"]
+            .as_str()
+            .is_some_and(|cwd| std::path::Path::new(cwd).starts_with(target))
+        {
+            found = Some(run.clone());
+        }
+        found.is_none()
+    })?;
+    if complete {
+        Ok(found)
+    } else {
+        Err(WorkbenchError::new(
+            "too_many_runs",
+            format!(
+                "more than {} prepared runs are recorded",
+                MAX_PAGES as u64 * PAGE
+            ),
+        ))
+    }
+}
+
 /// Gives back the worktrees of preparations that expired without ever being
 /// claimed (see `agent_worktree::reclaim`). The run rows are left as they
 /// are: an expired preparation already holds nothing, and the store keeps
@@ -740,7 +860,11 @@ pub(super) fn reclaim_expired(state: &WorkbenchState) -> usize {
             continue;
         };
         let open_files = |path: &std::path::Path| state.open_files(path);
-        if let Some(outcome) = super::agent_worktree::reclaim(&run, &open_files) {
+        if let Some(outcome) = super::agent_worktree::reclaim(
+            &run,
+            super::agent_worktree::Reclaim::Unattended,
+            &open_files,
+        ) {
             log::info!(target: "workbench", "expired attempt {id}: {}", outcome.describe());
             removed += usize::from(outcome.removed());
         }
@@ -781,10 +905,51 @@ pub(super) fn working_in(
     let views = HostedViews::default();
     Ok(inside
         .into_iter()
-        .find_map(|run| match observe(state, &run, &views) {
-            Verdict::Keep(why) => Some((run, why)),
+        .find_map(|run| match observe(state, &run, &views, false) {
+            Verdict::Keep(why) | Verdict::Unknown(why) => Some((run, why)),
             Verdict::Release(_) => None,
         }))
+}
+
+/// The task attempts recorded in one worktree, whatever became of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AttemptsIn {
+    None,
+    /// The worktree was made for an attempt at the task of this title, whose
+    /// card derives the folder from its own name (`agent_worktree::made_for`).
+    MadeFor(String),
+    /// So many attempts ran in a worktree that was there before them.
+    Ran(usize),
+}
+
+/// [`AttemptsIn`] for the worktree at `target`, a canonical path. As in
+/// [`working_in`], a listing cut short is an error.
+pub(super) fn attempts_in(
+    state: &WorkbenchState,
+    target: &std::path::Path,
+) -> Result<AttemptsIn, WorkbenchError> {
+    let (mut ran, mut made_for) = (0, None);
+    let complete = walk_pages(state, None, true, MAX_PAGES, |run| {
+        if run["cwd"]
+            .as_str()
+            .is_some_and(|cwd| std::path::Path::new(cwd).starts_with(target))
+        {
+            ran += 1;
+            if super::agent_worktree::is_made_for(run, target) {
+                made_for = Some(run["task_title"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+        made_for.is_none()
+    })?;
+    match (made_for, complete, ran) {
+        (Some(title), _, _) => Ok(AttemptsIn::MadeFor(title)),
+        (None, false, _) => Err(WorkbenchError::new(
+            "too_many_runs",
+            format!("more than {} runs are recorded", MAX_PAGES as u64 * PAGE),
+        )),
+        (None, true, 0) => Ok(AttemptsIn::None),
+        (None, true, ran) => Ok(AttemptsIn::Ran(ran)),
+    }
 }
 
 /// What one reconciliation pass did, and whether it saw every held run.
@@ -846,7 +1011,7 @@ fn sweep_pages_with(
     let mut ids = Vec::new();
     let mut complete = true;
     for held in HELD {
-        complete &= walk_pages(state, held, false, max_pages, |run| {
+        complete &= walk_pages(state, Some(held), false, max_pages, |run| {
             if let Some(id) = run["id"].as_str() {
                 ids.push(id.to_owned());
             }
@@ -859,9 +1024,9 @@ fn sweep_pages_with(
     let mut released = 0;
     let views = HostedViews::default();
     for id in ids {
-        match settle(state, &id, &views) {
+        match settle(state, &id, &views, false) {
             Ok((Verdict::Release(_), _)) => released += 1,
-            Ok((Verdict::Keep(reason), _)) => {
+            Ok((Verdict::Keep(reason) | Verdict::Unknown(reason), _)) => {
                 log::info!(target: "workbench", "run {id} keeps its checkout: {reason}");
             }
             Err(error) => {

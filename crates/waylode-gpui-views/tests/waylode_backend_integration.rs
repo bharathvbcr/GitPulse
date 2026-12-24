@@ -7,6 +7,11 @@
 //! socket path, `StoreStatus`) and real atomic disk persistence to a temporary
 //! `tools.json` via `waylode_lib::tool_config::set_lappi_settings`.
 
+/// The test home, set up before `main`: this crate links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;

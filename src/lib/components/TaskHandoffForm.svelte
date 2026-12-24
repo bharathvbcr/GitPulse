@@ -287,7 +287,7 @@
                 loadedPlannedSymbols = planned;
                 loadedAppendedSymbols = appended;
                 if (!isTouched && !symbolScopeTouched) {
-                  symbolScopeInput = scopeSymbols.join(", ");
+                  untrack(() => { symbolScopeInput = scopeSymbols.join(", "); });
                 }
               }
             }
@@ -785,6 +785,10 @@
         Override failed preflight check and run anyway
       </label>
     </div>
+  {/if}
+
+  {#if preflightVerdict?.semantic_unchecked}
+    <p role="status" class="meta" data-testid="handoff-preflight-unchecked">{preflightVerdict.semantic_unchecked}</p>
   {/if}
 
   {#if pending}

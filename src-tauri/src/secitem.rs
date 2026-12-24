@@ -132,6 +132,8 @@ mod macos {
     const ERR_SEC_SUCCESS: OSStatus = 0;
     const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
     const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+    /// `kSecCSSigningInformation`
+    const SIGNING_INFORMATION: u32 = 1 << 1;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
@@ -140,6 +142,7 @@ mod macos {
         static kCFTypeDictionaryValueCallBacks: u8;
         fn CFRelease(cf: CFTypeRef);
         fn CFGetTypeID(cf: CFTypeRef) -> libc::c_ulong;
+        fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
         fn CFDictionaryCreate(
             allocator: CFTypeRef,
             keys: *const CFTypeRef,
@@ -174,11 +177,19 @@ mod macos {
         static kSecReturnAttributes: CFTypeRef;
         static kSecMatchLimit: CFTypeRef;
         static kSecMatchLimitOne: CFTypeRef;
+        static kSecCodeInfoTeamIdentifier: CFTypeRef;
 
         fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecItemAdd(attributes: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecItemUpdate(query: CFTypeRef, attributes_to_update: CFTypeRef) -> OSStatus;
         fn SecItemDelete(query: CFTypeRef) -> OSStatus;
+        fn SecKeychainSetUserInteractionAllowed(state: u8) -> OSStatus;
+        fn SecCodeCopySelf(flags: u32, code: *mut CFTypeRef) -> OSStatus;
+        fn SecCodeCopySigningInformation(
+            code: CFTypeRef,
+            flags: u32,
+            information: *mut CFTypeRef,
+        ) -> OSStatus;
     }
 
     struct CfOwned(CFTypeRef);
@@ -256,7 +267,57 @@ mod macos {
     #[derive(Debug, Default, Clone, Copy)]
     pub(crate) struct SecItems;
 
+    /// Whether this process's program is signed by a team, as Developer ID and
+    /// Apple Development builds are and ad-hoc ones are not.
+    fn signed_by_a_team() -> Result<bool, String> {
+        let mut code: CFTypeRef = std::ptr::null();
+        // SAFETY: `code` receives a retained SecCodeRef on success.
+        let rc = unsafe { SecCodeCopySelf(0, &mut code) };
+        if rc != ERR_SEC_SUCCESS {
+            return Err(format!("SecCodeCopySelf failed with OSStatus {rc}"));
+        }
+        let code = CfOwned::wrap(code)?;
+        let mut information: CFTypeRef = std::ptr::null();
+        // SAFETY: `code` is a live SecCodeRef, which this call accepts for a
+        // SecStaticCodeRef; `information` receives a retained CFDictionaryRef.
+        let rc =
+            unsafe { SecCodeCopySigningInformation(code.0, SIGNING_INFORMATION, &mut information) };
+        if rc != ERR_SEC_SUCCESS {
+            return Err(format!(
+                "SecCodeCopySigningInformation failed with OSStatus {rc}"
+            ));
+        }
+        let information = CfOwned::wrap(information)?;
+        // SAFETY: `information` is a live CFDictionaryRef and the key a static
+        // CFStringRef; the value is borrowed and only compared with null.
+        Ok(!unsafe { CFDictionaryGetValue(information.0, kSecCodeInfoTeamIdentifier) }.is_null())
+    }
+
     impl SecItems {
+        /// The keychain for a process no one is there to answer a prompt from.
+        ///
+        /// Turns keychain prompts off for the whole process, for good: what would
+        /// have asked fails instead. So this is for a program that never means
+        /// to ask, not for the app. Refused to a build with no signing team: an
+        /// item trusts the build that made it, which without a team is that exact
+        /// binary, so the next build could not read it.
+        pub(crate) fn without_prompts() -> Result<Self, String> {
+            if !signed_by_a_team()? {
+                return Err(
+                    "this build has no signing team, so a later one could not read the item"
+                        .to_owned(),
+                );
+            }
+            // SAFETY: takes a Boolean by value and has no other precondition.
+            let rc = unsafe { SecKeychainSetUserInteractionAllowed(0) };
+            if rc != ERR_SEC_SUCCESS {
+                return Err(format!(
+                    "keychain prompts could not be turned off (OSStatus {rc})"
+                ));
+            }
+            Ok(Self)
+        }
+
         /// Creates the item, or replaces the secret of one already there. For
         /// items this app has always created itself (hotspot passphrases). An
         /// update keeps the access list of the existing item, so never use it on
@@ -402,6 +463,20 @@ mod macos {
             } else {
                 Err(format!("SecItemDelete failed with OSStatus {rc}"))
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Test binaries are ad-hoc signed, as local builds are. Decided from the
+        /// signature alone: no keychain is asked.
+        #[test]
+        fn a_build_with_no_signing_team_is_refused_a_keychain_it_would_lose() {
+            assert_eq!(signed_by_a_team(), Ok(false));
+            let why = SecItems::without_prompts().unwrap_err();
+            assert!(why.contains("no signing team"), "{why}");
         }
     }
 }

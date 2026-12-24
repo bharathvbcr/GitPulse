@@ -138,6 +138,18 @@ describe("SetupWizard dialog accessibility", () => {
 });
 
 describe("SetupWizard three-rung ladder copy", () => {
+  it("does not call a tool verified when it only ran and fits this version", () => {
+    // Nothing here checked a signature; the ladder's own text says when one was.
+    expect(source).toContain("It runs and fits this version ({$verify.detail}).");
+    expect(source).not.toContain("Verified ({$verify.detail})");
+    expect(source).toContain("{rung.block}");
+  });
+
+  it("names the same rungs in Settings, and when a prebuilt release is offered", () => {
+    const settings = readFileSync(new URL("../SettingsModal.svelte", import.meta.url), "utf8").replace(/\s+/g, " ");
+    expect(settings).toContain("PATH → prebuilt release → local checkout. A prebuilt release is offered only if this version can check it.");
+  });
+
   it("lists only the three active install rungs and omits removed remote Git build copy", () => {
     expect(source).toContain("Install order: PATH → prebuilt release → local checkout.");
     expect(source).not.toContain("Cargo / Go toolchain → local checkout");

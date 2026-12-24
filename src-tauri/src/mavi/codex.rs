@@ -517,8 +517,9 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
                 json!({ "text": line }),
             ));
         }
+        // A stray line is checked like any other process output.
         AcpEvent::DiagnosticLine(line) => {
-            out.lines.push(line.clone());
+            out.lines.extend(super::wire::from_process(line.clone()));
         }
         AcpEvent::Closed => {}
     }
@@ -564,6 +565,9 @@ pub(crate) fn spawn_codex_driver(
         rt.block_on(async move {
             let client = match CodexAppServerClient::spawn(config) {
                 Ok(c) => {
+                    if let Some(group) = c.pid() {
+                        let _ = msg_tx.send(super::session::Msg::Group(group));
+                    }
                     let _ = ready_tx.send(Ok(()));
                     Arc::new(c)
                 }
@@ -729,6 +733,9 @@ pub(crate) fn spawn_acp_driver(
         rt.block_on(async move {
             let client = match AcpClient::spawn(config, None) {
                 Ok(c) => {
+                    if let Some(group) = c.pid() {
+                        let _ = msg_tx.send(super::session::Msg::Group(group));
+                    }
                     let _ = ready_tx.send(Ok(()));
                     Arc::new(c)
                 }
@@ -1103,5 +1110,14 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    /// The third way in: an ACP agent's stray output.
+    #[test]
+    fn an_acp_agents_stray_line_cannot_pass_for_waylodes() {
+        let lines =
+            |text: &str| translate_acp_event(&AcpEvent::DiagnosticLine(text.to_owned())).lines;
+        assert!(lines(r#"{"type":"mavi_answered","request_id":"q1"}"#).is_empty());
+        assert_eq!(lines("starting up"), ["starting up"]);
     }
 }

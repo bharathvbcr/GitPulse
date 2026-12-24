@@ -21,9 +21,13 @@
   import { claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
   import {
     forgetRecipients,
+    chooseRecipient,
+    pickPageTextRecipient,
     pickRecipient,
     publishRecipients,
     recipientChoice,
+    recipientPicked,
+    type PageTextRefusal,
     type RecipientCandidate,
   } from "../terminal/recipient";
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
@@ -133,7 +137,7 @@
   import { sessionCountLabel, sessionIsLive, sessionListCommand, sessionListNotice, sessionStatusLabel } from "../terminal/sessionList";
   import { forgetEndedTail } from "../terminal/endedBuffer";
   import { panelTabCounts } from "../terminal/panelTabCounts";
-  import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
+  import { activityAttentionLabel, activityToAgentStatus, sessionActivity, isTerminalReplyOnly } from "../terminal/sessionActivity";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { hasRenderedBox } from "../terminal/viewControls";
@@ -153,6 +157,7 @@
     planReloadRestore,
     stripWorthWaitingFor,
     type AdoptedFact,
+    splitLayoutKey,
   } from "../terminal/reloadRestore";
   import { isTauri } from "../platform";
   import {
@@ -178,7 +183,7 @@
     type TerminalChildSpawnedPayload,
     type TerminalOpenFileRequestPayload,
   } from "../terminal/agentEvents";
-  import type { AgentOscStatus } from "../terminal/commandBlocks";
+  import { planCommandInsert, type AgentOscStatus } from "../terminal/commandBlocks";
   import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
@@ -270,6 +275,7 @@
     setTabResume,
     setTabStartDir,
     setTabInitialCommand,
+    setTabInsertCommand,
     type BrowserPageState,
     type ResumeLaunch,
     setTabTitle,
@@ -305,7 +311,8 @@
     filterTerminalTabs,
     stepSearchIndex,
   } from "../terminal/tabSearch";
-  import { bindHorizontalWheel, scrollChildIntoHorizontalView } from "../dom/overflowHint";
+  import { bindHorizontalWheel, observeOverflow, scrollChildIntoHorizontalView } from "../dom/overflowHint";
+  import { followStrip, type StripFollow } from "../dom/stripFollow";
   import { observeResize } from "../dom/observeResize";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -595,7 +602,7 @@
   /** The tab strip a reload left saved for this repository, if the host can still hold its sessions. */
   function savedStripToRestore() {
     if (!isTauri()) return null;
-    const key = splitStorageKey(repoPath);
+    const key = repoPath ? splitLayoutKey(repoPath) : null;
     if (!key) return null;
     try {
       const strip = parsePersistedTabStrip(globalThis.localStorage?.getItem(key));
@@ -898,7 +905,9 @@
   });
 
   function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
-    if (!broadcastInput || !splitRoot) return;
+    // xterm's own focus, cursor, attribute and mouse reports answer the program
+    // in this pane; typed into another pane's program they are stray input.
+    if (!broadcastInput || !splitRoot || binary || isTerminalReplyOnly(data)) return;
     for (const targetId of broadcastTargets) {
       if (targetId === sourceTabId) continue;
       sessions[targetId]?.sendRawInput(data, binary);
@@ -939,7 +948,12 @@
       const createdId = newTab(kind);
       if (!createdId) break;
       if (spec.label) tabState = renameTab(tabState, createdId, spec.label);
-      if (spec.initialCommand) tabState = setTabInitialCommand(tabState, createdId, spec.initialCommand);
+      if (spec.initialCommand && spec.runs) tabState = setTabInitialCommand(tabState, createdId, spec.initialCommand);
+      else if (spec.initialCommand) {
+        const plan = planInsertIntoShell(spec.initialCommand);
+        if ("text" in plan) tabState = setTabInsertCommand(tabState, createdId, plan.text);
+        else sessionError = plan.refused;
+      }
       createdPaneIds.push(createdId);
     }
     if (createdPaneIds.length < 2) return;
@@ -1128,10 +1142,6 @@
     panelTabCounts.report(repoPath, tabState.tabs.length, pathOpts);
   });
 
-  function splitStorageKey(path: string | null | undefined): string | null {
-    return path ? `gitpulse.terminal.splitLayout:${path}` : null;
-  }
-
   function applyPersistedLeafMeta(
     state: TabState,
     tabId: string,
@@ -1187,7 +1197,7 @@
    */
   $effect(() => {
     if (!stripRestorePending) return;
-    const key = splitStorageKey(repoPath);
+    const key = repoPath ? splitLayoutKey(repoPath) : null;
     if (!key) return;
     const settled = $detachedAdoptionSettled;
     const failed = $detachedAdoptionFailed;
@@ -1249,6 +1259,13 @@
           for (const entry of plan.tabs) {
             const id = built.idMap.get(entry.oldId);
             if (id) next = applyPersistedLeafMeta(next, id, entry.meta);
+          }
+          // A tab that is shown at once takes its session over at once. The record
+          // that kept it listed goes first: it hears the session too, and would
+          // swallow the output the host replays, which it neither shows nor repays.
+          for (const entry of plan.tabs) {
+            const id = built.idMap.get(entry.oldId);
+            if (id && entry.meta.backendSessionId && !built.deferred.has(id)) reclaimAdoptedSession(entry.meta.backendSessionId);
           }
           // Tabs opened while the host was being listed (a request's, the fallback
           // shell) stay, after these; a request's tab keeps focus, the saved tab has it otherwise.
@@ -1346,7 +1363,7 @@
   });
 
   $effect(() => {
-    const key = splitStorageKey(repoPath);
+    const key = repoPath ? splitLayoutKey(repoPath) : null;
     const readyToHydrate = !isTauri() || $detachedAdoptionSettled || adoptionTimedOut;
     const ids = new Set(tabState.tabs.map((tab) => tab.id));
     if (!key || !readyToHydrate || stripRestorePending || hydratedSplitForRepo === key || ids.size === 0) return;
@@ -1514,7 +1531,7 @@
   }
 
   $effect(() => {
-    const key = splitStorageKey(repoPath);
+    const key = repoPath ? splitLayoutKey(repoPath) : null;
     const currentGroups = splitGroups;
     const currentActiveGroupId = activeGroup?.id ?? null;
     if (pendingSplitWrite && pendingSplitWrite.key !== key) {
@@ -3842,10 +3859,11 @@
     });
     if (!formatted) return false;
     selectTab(tab.id);
-    const inserted = sessions[tab.id]?.insertText(formatted, { focus: true }) ?? false;
-    if (!inserted) {
-      sessionError = "This terminal session is no longer running.";
-    }
+    const session = sessions[tab.id];
+    const refusal = session
+      ? session.insertChecked(formatted, { focus: true })
+      : "This terminal session is no longer running.";
+    if (refusal !== null) sessionError = refusal;
     return true;
   }
 
@@ -4197,6 +4215,28 @@
     return refusal ?? undefined;
   }
 
+  /**
+   * Text picked from a web page, unsubmitted, to an agent's session: the
+   * person's pick, or the usual suggestion when they have made none. The
+   * session refuses it again itself.
+   */
+  function sendPageTextToAgent(text: string): PageTextRefusal | undefined {
+    const target = pickPageTextRecipient(
+      recipientCandidates().map((candidate) => {
+        const tab = tabState.tabs.find((entry) => entry.id === candidate.id);
+        return tab ? { ...candidate, name: tabLabel(tab) } : candidate;
+      }),
+      { checkout: null, pickedId: (repoPath ? $recipientPicked[repoPath] : null) ?? null },
+    );
+    if ("refusal" in target) return target.refusal;
+    selectTab(target.recipient.id);
+    const outcome = sessions[target.recipient.id]?.insertChecked(text, { focus: true, pageText: true });
+    const why = outcome === undefined ? "That session is not ready for input yet." : outcome;
+    if (why === null) return undefined;
+    sessionError = why;
+    return { why, choices: [] };
+  }
+
   /** Formats dropped/pasted paths for the actual recipient session (`@path` for agents, shell-escaped for shells). */
   function sendPathsToPreferredSession(paths: readonly string[]) {
     const preferred = preferredRecipientSessionTab();
@@ -4210,7 +4250,8 @@
     });
     if (!formatted) return;
     selectTab(preferred.id);
-    sessions[preferred.id]?.insertText(formatted, { focus: true });
+    const refusal = sessions[preferred.id]?.insertChecked(formatted, { focus: true }) ?? null;
+    if (refusal !== null) sessionError = refusal;
   }
 
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */
@@ -4425,28 +4466,66 @@
   /** Clear room at a scrollable edge for the strip's ScrollCue button (20px plus its margin). */
   const TAB_STRIP_CUE_INSET_PX = 28;
 
-  // OSC titles can widen a tab after it is selected. Keep its entire control
-  // (including Close) visible without refocusing the shell on every title.
+  // Brings the active tab into view, its Close included, when another one is shown or the strip changes
+  // its width. Nothing else may count: a strip the person has scrolled away stays where it is. So this
+  // reads no title (a tab that gets wider is the next effect's), and of what the parent passes only what
+  // is derived from it, which is read anew with every change of its stores.
   $effect(() => {
-    const activeScrollLabel = activeTab ? tabLabel(activeTab) : "";
-    void activeScrollLabel;
     void tabStripWidth;
-    if (!visible || mode !== "shell") return;
-    const id = activeId;
+    const id = revealedId;
     const scroller = tabScroller;
+    if (!id) return;
     void tick().then(() => {
-      if (!visible || mode !== "shell" || activeId !== id) return;
-      const node = scroller?.querySelector(`[data-terminal-tab="${id}"]`);
-      if (scroller && node instanceof HTMLElement) {
-        const strip = scroller.getBoundingClientRect();
-        const tab = node.getBoundingClientRect();
-        scroller.scrollLeft = scrollChildIntoHorizontalView(
-          scroller,
-          { offsetLeft: tab.left - strip.left + scroller.scrollLeft, offsetWidth: tab.width },
-          TAB_STRIP_CUE_INSET_PX,
-        );
-      }
+      if (scroller && revealedId === id) revealActiveTab(scroller);
     });
+  });
+
+  /** The active tab's place among the tabs, however far the strip is scrolled. */
+  function activeTabBox(scroller: HTMLElement): { offsetLeft: number; offsetWidth: number } | null {
+    const node = scroller.querySelector(`[data-terminal-tab="${activeId}"]`);
+    if (!(node instanceof HTMLElement)) return null;
+    const tab = node.getBoundingClientRect();
+    return { offsetLeft: tab.left - scroller.getBoundingClientRect().left + scroller.scrollLeft, offsetWidth: tab.width };
+  }
+
+  // A menu is over once its tab or group is gone, also when a process or an agent closed it.
+  const tabMenuOrphaned = $derived(tabContextMenu !== null && !tabState.tabs.some((tab) => tab.id === tabContextMenu?.tabId));
+  const groupMenuOrphaned = $derived(groupContextMenu !== null && !splitGroups.some((group) => group.id === groupContextMenu?.groupId));
+  $effect(() => { if (tabMenuOrphaned) tabContextMenu = tabContextMenuOpener = null; });
+  $effect(() => { if (groupMenuOrphaned) groupContextMenu = groupContextMenuOpener = null; });
+  // A scroll closes these menus. So the strip stays where it is while one is open, and is looked at again after that.
+  const stripMenuOpen = $derived(tabContextMenu !== null || groupContextMenu !== null || splitContextMenu !== null);
+  $effect(() => { if (!stripMenuOpen) lookAtStrip?.(); });
+
+  let lookAtStrip: (() => void) | null = null;
+  let stripFollow: StripFollow | null = null;
+  function revealActiveTab(scroller: HTMLElement) {
+    const box = activeTabBox(scroller);
+    if (!box) return;
+    scroller.scrollLeft = scrollChildIntoHorizontalView(scroller, box, TAB_STRIP_CUE_INSET_PX);
+    stripFollow?.revealed();
+  }
+
+  // The active tab, or one before it, can change its width (a late title, a badge), which pushes it out
+  // of view. It is brought back, unless the person had scrolled it away to look at other tabs.
+  $effect(() => {
+    const scroller = tabScroller;
+    if (!scroller) return;
+    const look = () => untrack(() => {
+      const box = activeTabBox(scroller);
+      if (!box || !visible || mode !== "shell" || stripMenuOpen) return;
+      if (follow.strayed(Math.abs(scrollChildIntoHorizontalView(scroller, box) - scroller.scrollLeft) <= 1)) revealActiveTab(scroller);
+    });
+    const follow = followStrip(scroller, scroller.parentElement ?? scroller, look);
+    stripFollow = follow;
+    lookAtStrip = look;
+    const stopLooking = observeOverflow(scroller, "x", look);
+    return () => {
+      if (lookAtStrip === look) lookAtStrip = null;
+      stopLooking();
+      follow.stop();
+      if (stripFollow === follow) stripFollow = null;
+    };
   });
 
   async function splitActive(
@@ -4483,7 +4562,7 @@
     kind: TabKind,
     direction: SplitDirection = "row",
     position: "before" | "after" = "after",
-    options?: { startDir?: string | null; initialCommand?: string | null },
+    options?: { startDir?: string | null; insertCommand?: string | null },
   ): Promise<void> {
     if (!repoPath || !tabState.tabs.some((tab) => tab.id === anchorPaneId)) return;
     if (!canCreateKind(kind)) {
@@ -4559,8 +4638,8 @@
     }
 
     if (!createdId || createdId === anchorPaneId) return;
-    if (kind === "shell" && options?.initialCommand) {
-      nextState = setTabInitialCommand(nextState, createdId, options.initialCommand);
+    if (kind === "shell" && options?.insertCommand) {
+      nextState = setTabInsertCommand(nextState, createdId, options.insertCommand);
     }
     const nextTree = splitPane(baseTree, anchorPaneId, createdId, direction, position, 0.5);
     applyGroupsAndCoLocate(
@@ -4573,13 +4652,24 @@
     );
   }
 
-  async function runCommandInNewSplitShell(
+  /** While typing goes to every pane of the split, an Enter for another pane would run what stands in the new one. */
+  function planInsertIntoShell(command: string): ReturnType<typeof planCommandInsert> {
+    if (broadcastInput) return { refused: "Broadcast input is on, so an Enter in another pane would also run it. Turn broadcast off to insert the command." };
+    return planCommandInsert(command);
+  }
+
+  /** `command` was read from a screen: it is put on the new shell's command line, and the person sends it. */
+  async function insertCommandInNewSplitShell(
     anchorTabId: string,
     command: string,
     startDir?: string | null,
   ): Promise<void> {
-    const cleaned = command.trim();
-    if (!cleaned || !repoPath) return;
+    if (!repoPath) return;
+    const plan = planInsertIntoShell(command);
+    if ("refused" in plan) {
+      sessionError = plan.refused;
+      return;
+    }
     if (!canCreateKind("shell")) {
       sessionError = capacityTitleFor("shell");
       return;
@@ -4591,7 +4681,7 @@
     ) {
       await splitPaneWithNewKind(anchorTabId, "shell", "row", "after", {
         startDir,
-        initialCommand: cleaned,
+        insertCommand: plan.text,
       });
       return;
     }
@@ -4616,7 +4706,7 @@
       }
       if (startDir) tabState = setTabStartDir(tabState, createdId, startDir);
     }
-    tabState = setTabInitialCommand(tabState, createdId, cleaned);
+    tabState = setTabInsertCommand(tabState, createdId, plan.text);
   }
 
   function flipGroupOrientation(groupId: string, targetPaneId?: string | null) {
@@ -5069,10 +5159,9 @@
       void Promise.resolve(session?.copyLastCommand()).then((copied) => {
         if (!copied) sessionError = "No completed shell command recorded yet.";
       });
-    } else if (action === "run-last-new-shell") {
-      if (!session?.runSelectionOrLastCommandInNewShell()) {
-        sessionError = "Select a command or run a shell command first.";
-      }
+    } else if (action === "insert-last-new-shell") {
+      // The session says why when it inserts nothing.
+      void session?.insertSelectionOrLastCommandInNewShell();
     } else if (action === "copy") void session?.copyOutput();
     else if (action === "export") session?.exportOutput();
     else if (action === "last-copy") {
@@ -5080,13 +5169,14 @@
         if (!copied) sessionError = "No completed command block output available yet.";
       });
     } else if (action === "last-split") {
-      const block = session?.lastCommandOutput();
-      if (!block || !block.output.trim()) {
-        sessionError = "No completed command block output available yet.";
-        return;
-      }
-      const err = openSnippetSplitFor("Last command output", block.output);
-      if (err) sessionError = err;
+      void Promise.resolve(session?.readLastCommandOutput()).then((block) => {
+        if (!block || !block.output.trim()) {
+          sessionError = "No completed command block output available yet.";
+          return;
+        }
+        const err = openSnippetSplitFor("Last command output", block.output);
+        if (err) sessionError = err;
+      });
     }
   }
 
@@ -7556,7 +7646,7 @@
                   {/if}
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
-                  {#if offer.resumable}
+                  {#if offer.resumable || offer.unverified}
                     <button
                       type="button"
                       class="gp-btn"
@@ -7684,7 +7774,7 @@
                 </button>
               {/if}
               <select aria-label="Terminal output actions" onchange={outputAction} class="gp-select">
-                <option value="">Output actions</option><option value="selection">Copy selection</option><option value="copy-md">Copy as Markdown</option><option value="last-copy">Copy last command output</option><option value="last-cmd">Copy last command</option><option value="run-last-new-shell">Run in new split shell</option><option value="last-split">Open last output in split</option><option value="copy">Copy retained output</option><option value="export">Export retained output…</option>
+                <option value="">Output actions</option><option value="selection">Copy selection</option><option value="copy-md">Copy as Markdown</option><option value="last-copy">Copy last command output</option><option value="last-cmd">Copy last command</option><option value="insert-last-new-shell">Insert last command into new split shell</option><option value="last-split">Open last output in split</option><option value="copy">Copy retained output</option><option value="export">Export retained output…</option>
               </select>
             {/if}
           </form>
@@ -7712,7 +7802,7 @@
               repoPath={dockTreeCheckout}
               selectedFile={activeExplorerFile}
               revealRequest={$treeRevealRequest}
-              onSelectFile={(p) => openFromExplorerSidebar(p, null, null)}
+              onSelectFile={(p, line, col) => openFromExplorerSidebar(p, line ?? null, col ?? null)}
               onPinFile={(p) => openFromExplorerSidebar(p, null, null, true)}
               onSelectMatch={(p, line, col) => openFromExplorerSidebar(p, line, col)}
               openTarget={{
@@ -8189,6 +8279,8 @@
                 tabBrowserStates = { ...tabBrowserStates, [tab.id]: pageState };
               }}
               onSendToAgent={sendReferenceToAgent}
+              onSendPageText={sendPageTextToAgent}
+              onChooseRecipient={(id) => repoPath && chooseRecipient(repoPath, id)}
             />
             {:else if tab.launcher === "file"}
             <TerminalFilePane
@@ -8234,6 +8326,8 @@
               launcher={tab.launcher}
               initialPrompt={tab.initialPrompt}
               initialCommand={tab.initialCommand}
+              insertCommand={tab.insertCommand}
+              broadcasting={broadcastTargets.includes(tab.id)}
               initialAutoWake={tab.autoWake ?? false}
               purpose={tab.purpose}
               startDir={tab.startDir}
@@ -8257,7 +8351,7 @@
               }}
               onOpenSnippetSplit={(title, content) => openSnippetSplitFor(title, content) === undefined}
               onSendToAgent={sendReferenceToAgent}
-              onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}
+              onInsertInNewShell={(cmd, sub) => void insertCommandInNewSplitShell(tab.id, cmd, sub)}
               onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
               onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
               revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
@@ -8446,6 +8540,7 @@
         launchers={agentLaunchers}
         {followAgent}
         canFollow={Boolean(repoPath)}
+        active={visible && $interfaceStore.globalSurface === "repository"}
         currentRepoPath={repoPath || null}
         currentRepoName={checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null)}
         onOpenGlobalAgents={() => interfaceStore.setGlobalSurface("agents")}

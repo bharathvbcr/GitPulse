@@ -18,6 +18,7 @@
  */
 import "../src/app.css";
 import { createChecks } from "./checks.ts";
+import { restackFixtures } from "./restackFixture.ts";
 const crashes=[], unexpected=[], calls=[];
 window.addEventListener("error",event=>crashes.push(event.message));
 window.addEventListener("unhandledrejection",event=>crashes.push(String(event.reason)));
@@ -49,11 +50,11 @@ let emptyDiffPath=null;
 const fixtures={
  cmd_resolve_repo:a=>({path:a.repoPath,name:a.repoPath.split("/").pop(),is_bare:false}),
  // The diff pane's missing-tool notice: no code index, devmap not installed.
- cmd_codeintel_status:()=>({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture"}),
+ cmd_codeintel_status:()=>({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture",index_state:null,recovery_command:null}),
  cmd_tool_capability_refresh:()=>null,
  cmd_external_tools_status:()=>({devmap:{tool:"devmap",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""},manvi:{tool:"manvi",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""}}),
  cmd_get_head_id:()=>hex(0),
- cmd_codeintel_symbols_for_file:a=>({available:false,head_matches:false,file_path:a.filePath,requested_head_sha:a.headSha,items:[],reason:"no code index in this fixture"}),
+ cmd_codeintel_symbols_for_file:a=>({available:false,head_matches:false,file_path:a.filePath,requested_head_sha:a.headSha,items:[],reason:"no code index in this fixture",index_state:null,recovery_command:null}),
  cmd_apple_intelligence_status:()=>({compiled:false,state:"unsupported_os",reason:"not_compiled",detail:"Not built into this fixture."}),
  cmd_get_status:()=>files,cmd_list_branches:()=>[],cmd_list_tags:()=>({tags:[],truncated:false}),
  cmd_repo_operation:()=>null,cmd_stash_list:()=>({entries:[],truncated:false}),cmd_watch_repo:()=>null,cmd_unwatch_repo:()=>null,
@@ -86,6 +87,8 @@ const fixtures={
  cmd_get_language_stats:()=>({stats:[],truncated:false}),
  cmd_last_fetch_at:()=>null,cmd_note_tab_activated:()=>null,
  cmd_get_file_content:()=>"fixture content",
+ cmd_list_repo_files:()=>["README.md"],
+ cmd_land_queue_status:a=>({repo_path:a.repoPath,target_branch:"main",active:false,transition:"idle",effective_depth:1,configured_depth:1,governor_clamp_reason:null,speculative_train_hits:0,train_invalidations:0,bisection_steps:0,tree_verify_cache_hits:0,cas_attempts:0,slots:[],post_land_restack_mode:"suggest",timestamp_ms:0}),
  cmd_codeintel_impact_at_rung:()=>({source_freshness:{fresh:null,reason:"this query did not verify whole-tree freshness; ask status for a live check"},available:false,reason:"Not indexed in fixture",items:[],shown:0,total:0,truncated:false}),
  cmd_codeintel_impact_layered_many:()=>[],cmd_codeintel_cancel:()=>null,
  cmd_devmap_preview_many:()=>[],
@@ -94,6 +97,7 @@ const fixtures={
  cmd_worktree_task:()=>null,cmd_ledger_tail:()=>[],cmd_grants_view:()=>({available:false,path:"",grants:[],error:""}),
  cmd_github_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],issues:[],releases:[],warnings:[],error:null}),
  cmd_collision_risk:()=>({ok:true,error:"",overlapping_files:0,worktrees_involved:0,scanned_worktrees:1,unscanned_worktrees:0,failed_worktrees:0,truncated:false,items:[],shared_worktree_files:0,shared_worktrees:[],sessions_ok:true,sessions_error:""}),
+ ...restackFixtures,
  cmd_fleet_snapshot:()=>({repos:[],requested:1,scanned:0,anchor_epoch:0,truncated:true,duration_ms:0}),
 };
 window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{if(cmd.startsWith("plugin:event|"))return 1;if(fixtures[cmd])return fixtures[cmd](args);unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);},transformCallback:cb=>cb};
@@ -102,7 +106,7 @@ const {get}=await import("svelte/store");
 const {repoStore}=await import("../src/lib/stores/repoStore.ts");
 const {graphStore}=await import("../src/lib/stores/graphStore.ts");
 const {sidebarNavStore,layoutStore}=await import("../src/lib/sidebar/layoutStore.ts");
-const {SIDEBAR_MIN_WIDTH}=await import("../src/lib/sidebar/metrics.ts");
+const {SIDEBAR_MIN_WIDTH,SIDEBAR_DEFAULT_WIDTH}=await import("../src/lib/sidebar/metrics.ts");
 const {terminalDockExpanded}=await import("../src/lib/terminal/dockExpansion.ts");
 const Sidebar=(await import("../src/lib/components/Sidebar.svelte")).default;
 const {results,check,stopped}=createChecks();
@@ -216,6 +220,26 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  layoutStore.setWidth(SIDEBAR_MIN_WIDTH);await wait(120);
  const tabButtons=[...preview.querySelectorAll('[data-testid="sidebar-view-switcher"] [role="tab"]')];
  check("at the narrowest sidebar all three tab labels fit their tabs",()=>aside().getBoundingClientRect().width<=SIDEBAR_MIN_WIDTH+1&&tabButtons.length===3&&tabButtons.every(b=>{const label=b.querySelector("span:last-child").getBoundingClientRect(),box=b.getBoundingClientRect();return b.scrollWidth<=b.clientWidth+1&&label.left>=box.left-1&&label.right<=box.right+1;}));
+ // The labels can fit their tabs while the tabs outgrow the track: they did on the Mac, whose liquid tabs pad wider, and the Explorer pill hung over the track's end.
+ // Hold both platforms' padding to it, with each tab active (the active label is semibold, so wider).
+ const track=preview.querySelector('[data-testid="sidebar-view-switcher"]');
+ const hadMacos=document.documentElement.classList.contains("macos");
+ for(const macos of [false,true]){
+  document.documentElement.classList.toggle("macos",macos);
+  for(const width of [SIDEBAR_MIN_WIDTH,SIDEBAR_DEFAULT_WIDTH]){
+   layoutStore.setWidth(width);
+   for(const view of ["git","graph","files"]){
+    sidebarNavStore.setView(view);await wait(120);
+    for(let i=0;i<60&&track.getAnimations({subtree:true}).length;i++)await wait(50);
+    const t=track.getBoundingClientRect(),boxes=tabButtons.map(b=>b.getBoundingClientRect());
+    const past=Math.round(Math.max(boxes.at(-1).right-t.right,t.left-boxes[0].left));
+    const cut=Math.max(...tabButtons.map(b=>{const l=b.querySelector("span:last-child");return l.scrollWidth-l.clientWidth;}));
+    check(`the ${view} tab active, the tabs stay inside their track with whole labels at ${width}px${macos?" on the Mac":""} (past ${past}, cut ${cut})`,()=>past<=0&&cut<=0);
+   }
+  }
+ }
+ document.documentElement.classList.toggle("macos",hadMacos);
+ sidebarNavStore.setView("graph");layoutStore.setWidth(SIDEBAR_MIN_WIDTH);await until(()=>list(),"graph after the tab widths");await wait(120);
  check("and the graph still fits the column",()=>panel().scrollWidth<=panel().clientWidth+1&&row(0)?.getBoundingClientRect().right<=aside().getBoundingClientRect().right+1);
 
  check("No unexpected commands",()=>unexpected.length===0);

@@ -891,12 +891,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "data-encoding"
-version = "2.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
-
-[[package]]
 name = "data-url"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -929,6 +923,15 @@ dependencies = [
  "tgrep-core",
  "unicode-normalization",
  "unicode-properties",
+]
+
+[[package]]
+name = "dc-lappi"
+version = "0.2.5"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4571,7 +4574,6 @@ version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
- "chacha20",
  "getrandom 0.4.4",
  "rand_core 0.10.1",
 ]
@@ -5227,17 +5229,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha1"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.2",
- "digest 0.11.3",
-]
-
-[[package]]
 name = "sha1dc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5794,22 +5785,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-tungstenite"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
-dependencies = [
- "futures-util",
- "log",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "tokio",
- "tokio-rustls",
- "tungstenite",
-]
-
-[[package]]
 name = "toml"
 version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5842,6 +5817,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -6024,24 +6000,6 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
-
-[[package]]
-name = "tungstenite"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
-dependencies = [
- "bytes",
- "data-encoding",
- "http",
- "httparse",
- "log",
- "rand 0.10.5",
- "rustls",
- "rustls-pki-types",
- "sha1",
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "typenum"
@@ -6364,7 +6322,9 @@ version = "0.2.0-beta.2"
 dependencies = [
  "base64",
  "block2",
+ "chacha20poly1305",
  "dc-glob",
+ "dc-lappi",
  "dc-redact",
  "dc-regress",
  "dc-regress-store",
@@ -6374,9 +6334,11 @@ dependencies = [
  "devmap-resolve",
  "devmap-store",
  "ed25519-dalek",
+ "flate2",
  "futures-util",
  "getrandom 0.4.4",
  "gix",
+ "hkdf",
  "http",
  "libc",
  "log",
@@ -6393,21 +6355,32 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "rustc-hash",
  "rustls",
  "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha2 0.11.3",
  "syntect",
  "tokio",
- "tokio-tungstenite",
+ "toml_edit",
  "tree-sitter",
  "tree-sitter-javascript",
+ "unicode-width",
  "url",
  "vt100",
+ "waylode-core-lib",
  "waylode-protocol",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "waylode-core-lib"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

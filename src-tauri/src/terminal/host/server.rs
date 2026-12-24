@@ -795,6 +795,9 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: host.session_count(),
+                    // With no key nothing is saved at all.
+                    encrypts_saved_output: true,
+                    reports_prompts: true,
                 }),
             );
             if protocol != PROTOCOL {
@@ -875,8 +878,8 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         eprintln!("waylode-ptyd: {error}");
         return exit_code::FAILED;
     }
-    let _lock = match crate::daemon_lock::acquire_named(
-        &config.dir,
+    let _lock = match crate::daemon_lock::acquire_in(
+        &super::lock_dirs(&config.dir),
         &super::lock_name(PROTOCOL),
         crate::updates::CURRENT_VERSION,
     ) {
@@ -1329,11 +1332,16 @@ mod tests {
         let socket = dir
             .path()
             .join(crate::terminal::host::socket_name(super::PROTOCOL));
+        // The file is there a moment before the host listens on it.
+        let mut connected = None;
         assert!(
-            wait_until(Duration::from_secs(10), || socket.exists()),
-            "the host never bound its socket"
+            wait_until(Duration::from_secs(10), || {
+                connected = UnixStream::connect(&socket).ok();
+                connected.is_some()
+            }),
+            "the host never listened on its socket"
         );
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut stream = connected.unwrap();
         write_frame(
             &mut stream,
             &Envelope {
@@ -1390,8 +1398,10 @@ mod tests {
             .path()
             .join(crate::terminal::host::socket_name(super::PROTOCOL));
         assert!(
-            wait_until(Duration::from_secs(10), || socket.exists()),
-            "the host never bound its socket"
+            wait_until(Duration::from_secs(10), || {
+                std::os::unix::net::UnixStream::connect(&socket).is_ok()
+            }),
+            "the host never listened on its socket"
         );
         TestHost {
             _dir: dir,

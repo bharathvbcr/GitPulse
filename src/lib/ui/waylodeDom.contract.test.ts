@@ -83,11 +83,47 @@ describe("recovery doors are outside what a mod can style", () => {
     }
   });
 
+  it("marks approval and question prompts inside moddable regions as protected", () => {
+    const maviApproval = read("src/lib/components/mavi/MaviApproval.svelte");
+    const maviQuestion = read("src/lib/components/mavi/MaviQuestion.svelte");
+    const terminalSession = read("src/lib/components/TerminalSession.svelte");
+    const agentDecisions = read("src/lib/components/AgentDecisions.svelte");
+    for (const [source, anchor] of [
+      [maviApproval, 'class="mavi-approval gp-card overflow-hidden"'],
+      [maviQuestion, 'class="mavi-question gp-card"'],
+      [terminalSession, "data-terminal-acknowledge"],
+      [agentDecisions, 'class="agent-decisions gp-card"'],
+    ] as const) {
+      expect(tagAround(source, anchor), anchor).toContain('data-waylode-protected="true"');
+    }
+  });
+
   it("gives protected elements their own opaque colours, so a coloured region cannot hide their label", () => {
     const css = read("src/app.css");
     expect(css).toMatch(
       /\[data-waylode-protected="true"\]\s*\{[^}]*background-color: rgb\(var\(--c-surface\)\)[^}]*color: rgb\(var\(--c-text\)\)/,
     );
+  });
+
+  it("keeps the protected fill opaque on macOS, where the glass ladder outranks a bare attribute selector", () => {
+    const css = read("src/app.css");
+    // The translucent card fill: `html.macos :where(…)` is (0,1,1), above the
+    // bare attribute's (0,1,0). The float fill through `:is()` is (0,3,1).
+    const ladder = css.indexOf("html.macos :where([class~=\"bg-surface\"], .gp-card,");
+    const float = css.lastIndexOf("html.macos :is(.gp-glass, .gp-menu, .gp-card.shadow-float) {\n    background-color: var(--mac-glass-fill);");
+    expect(ladder).toBeGreaterThan(-1);
+    expect(float).toBeGreaterThan(-1);
+    // Restated at (0,3,1) and later in the sheet than both, so it wins; the
+    // `.contents` wrapper, which paints nothing, stays out of it.
+    const restated = 'html.macos [data-waylode-protected="true"]:not(.contents) {\n  background-color: rgb(var(--c-surface));\n}';
+    const at = css.indexOf(restated);
+    expect(at).toBeGreaterThan(Math.max(ladder, float));
+    for (const file of ["mavi/MaviApproval.svelte", "mavi/MaviQuestion.svelte", "AgentDecisions.svelte"]) {
+      const source = read(`src/lib/components/${file}`);
+      const tag = tagAround(source, 'data-waylode-protected="true"');
+      expect(tag, file).toContain("gp-card");
+      expect(tag, file).not.toMatch(/class="[^"]*\bcontents\b/);
+    }
   });
 
   it("keeps every modal and the palette outside every moddable region", () => {

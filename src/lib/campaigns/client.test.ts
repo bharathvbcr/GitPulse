@@ -10,8 +10,12 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   applyBestOfNRaceUpdate,
+  BEST_OF_N_PROVIDERS,
+  applyCampaignUpdate,
   BEST_OF_N_UPDATED_EVENT,
+  CAMPAIGN_UPDATED_EVENT,
   cancelBestOfNRace,
+  cancelCampaign,
   compareBestOfNRace,
   computeCampaignDagLayers,
   createCampaign,
@@ -20,18 +24,23 @@ import {
   formatPromotionOutcome,
   getBestOfNCandidateCompareDiff,
   getBestOfNCandidateCompareFiles,
+  getCandidatePromotionState,
+  landCampaign,
   listBestOfNRaces,
   listCampaigns,
   MAX_RACE_CANDIDATES,
   MIN_RACE_CANDIDATES,
   normalizeCandidateSpecs,
   promoteBestOfNWinner,
-  recordBestOfNCandidateRun,
   startBestOfNRace,
+  startCampaign,
   syncMatrixWithRaceUpdate,
+  uncommittedLabel,
   verifyBestOfNCandidate,
+  type BestOfNCandidateSpec,
   type BestOfNPromoteResponse,
   type BestOfNRaceView,
+  type CampaignDagView,
   type ComparisonMatrix,
   type PromotionReport,
 } from "./client";
@@ -39,6 +48,16 @@ import {
 describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
   beforeEach(() => {
     invokeMock.mockReset();
+  });
+
+  it("never shows a lane that could not be checked as clean", () => {
+    expect(uncommittedLabel({ dirty_files: 0, dirty_unknown: false })).toBeNull();
+    expect(uncommittedLabel({})).toBeNull();
+    expect(uncommittedLabel({ dirty_files: 3 })).toBe("3 uncommitted");
+    expect(uncommittedLabel({ dirty_files: 0, dirty_unknown: true })).toBe("Couldn't check for uncommitted files");
+    expect(uncommittedLabel({ dirty_files: 2048, dirty_unknown: true })).toBe(
+      "At least 2048 uncommitted, not all files could be checked",
+    );
   });
 
   it("computes topological DAG layers and catches cycles/missing deps", () => {
@@ -76,6 +95,56 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       nodes,
     });
 
+    invokeMock.mockResolvedValueOnce({ id: "c-1", status: "running", nodes });
+    const agreed = {
+      title: "Ship",
+      target_branch: "main",
+      nodes: [{ id: "n1", title: "Do it", launcher: "claude", role: "author" as const }],
+    };
+    await startCampaign("/repo", "c-1", agreed, true);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_start", {
+      repoPath: "/repo",
+      campaignId: "c-1",
+      agreed,
+      acknowledged: true,
+    });
+    await startCampaign("/repo", "c-1", agreed, false);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_start", {
+      repoPath: "/repo",
+      campaignId: "c-1",
+      agreed,
+      acknowledged: false,
+    });
+
+    invokeMock.mockResolvedValueOnce({ id: "c-1", status: "pending", nodes });
+    await cancelCampaign("/repo", "c-1", "n1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_cancel", {
+      repoPath: "/repo",
+      campaignId: "c-1",
+      nodeId: "n1",
+    });
+
+    invokeMock.mockResolvedValueOnce({ id: "c-1", status: "landed", nodes });
+    await landCampaign("/repo", "c-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_land", {
+      repoPath: "/repo",
+      campaignId: "c-1",
+    });
+
+    expect(CAMPAIGN_UPDATED_EVENT).toBe("campaign-updated");
+    const baseCamp: CampaignDagView = {
+      id: "c-1",
+      repo_path: "/repo",
+      title: "Ship",
+      status: "pending",
+      max_parallel: 2,
+      created_at: "2026-01-01T00:00:00Z",
+      nodes: [],
+    };
+    const updatedCamp: CampaignDagView = { ...baseCamp, status: "running" };
+    expect(applyCampaignUpdate([baseCamp], updatedCamp)).toEqual([updatedCamp]);
+    expect(applyCampaignUpdate([], updatedCamp)).toEqual([updatedCamp]);
+
     invokeMock.mockResolvedValueOnce({ bundle_id: "b-1", redacted_secrets_count: 1 });
     await exportCampaignReplayBundle("/repo", "c-1", "n1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_export_replay", {
@@ -88,7 +157,7 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     await listBestOfNRaces("/repo");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_list", { repoPath: "/repo" });
 
-    const candidates = [{ label: "A", provider: "claude", model: "sonnet" }];
+    const candidates: BestOfNCandidateSpec[] = [{ label: "A", provider: "claude", model: "sonnet" }];
     invokeMock.mockResolvedValueOnce({ id: "race-1" });
     await startBestOfNRace("/repo", "Fix bug", "Fix it cleanly", candidates, true);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_start", {
@@ -148,6 +217,15 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       raceId: "race-1",
       candidateId: "cand-1",
     });
+
+    invokeMock.mockResolvedValueOnce(promoteResponse);
+    await promoteBestOfNWinner("/repo", "race-1", "cand-1", false);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_promote", {
+      repoPath: "/repo",
+      raceId: "race-1",
+      candidateId: "cand-1",
+      requireCiPass: false,
+    });
     expect(promoted.race.winner_id).toBe("cand-1");
     expect(promoted.report.merge.commits_merged).toBe(1);
     expect(promoted.report.merge.removal_error).toBe("Winner worktree has uncommitted changes.");
@@ -186,17 +264,6 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       raceId: "race-1",
     });
 
-    invokeMock.mockResolvedValueOnce({ id: "race-1", status: "ready_for_selection" });
-    await recordBestOfNCandidateRun("/repo", "race-1", "cand-1", 4200, 0.05, null);
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_record_run", {
-      repoPath: "/repo",
-      raceId: "race-1",
-      candidateId: "cand-1",
-      durationMs: 4200,
-      costUsd: 0.05,
-      error: null,
-    });
-
     invokeMock.mockResolvedValueOnce({ files: [] });
     await getBestOfNCandidateCompareFiles("/repo", "abc123", "race/r1/cand-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_compare_files", {
@@ -215,22 +282,54 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     });
   });
 
-  it("normalizes blank candidate models to null and enforces Rust candidate limits", () => {
+  it("normalizes blank candidate models to null, validates providers, and enforces Rust candidate limits", () => {
     expect(MIN_RACE_CANDIDATES).toBe(2);
     expect(MAX_RACE_CANDIDATES).toBe(8);
     expect(BEST_OF_N_UPDATED_EVENT).toBe("best-of-n-updated");
+    expect(BEST_OF_N_PROVIDERS).toEqual(["claude", "codex"]);
 
     expect(
       normalizeCandidateSpecs([
-        { label: " Claude ", provider: " claude ", model: "  sonnet  " },
+        { label: " Claude ", provider: " CLAUDE ", model: "  sonnet  " },
         { label: " Codex ", provider: " codex ", model: "   " },
-        { label: "Grok", provider: "grok", model: null },
       ]),
     ).toEqual([
       { label: "Claude", provider: "claude", model: "sonnet" },
       { label: "Codex", provider: "codex", model: null },
-      { label: "Grok", provider: "grok", model: null },
     ]);
+
+    expect(() =>
+      normalizeCandidateSpecs([{ label: "Grok", provider: "grok", model: null }]),
+    ).toThrow(/Unsupported Best-of-N provider "grok"/);
+
+    expect(() =>
+      normalizeCandidateSpecs([{ label: "Empty", provider: "   ", model: null }]),
+    ).toThrow(/Unsupported Best-of-N provider "\(empty\)"/);
+  });
+
+  it("computes candidate promotion readiness and CI-override eligibility across all statuses", () => {
+    expect(getCandidatePromotionState({ status: "completed", ci_passed: true })).toEqual({
+      canPromote: true,
+      canOverrideCi: false,
+      reason: null,
+    });
+
+    const unverified = getCandidatePromotionState({ status: "completed", ci_passed: null });
+    expect(unverified.canPromote).toBe(false);
+    expect(unverified.canOverrideCi).toBe(true);
+    expect(unverified.reason).toContain("Verify CI");
+
+    const ciFailed = getCandidatePromotionState({ status: "completed", ci_passed: false });
+    expect(ciFailed.canPromote).toBe(false);
+    expect(ciFailed.canOverrideCi).toBe(true);
+    expect(ciFailed.reason).toContain("CI failed");
+
+    for (const status of ["provisioned", "running", "verifying", "failed", "promoted", "retired"] as const) {
+      const state = getCandidatePromotionState({ status, ci_passed: null });
+      expect(state.canPromote, `${status} cannot be promoted`).toBe(false);
+      expect(state.canOverrideCi, `${status} cannot override CI`).toBe(false);
+      expect(state.reason, `${status} must explain why`).toBeTruthy();
+    }
   });
 
   it("updates matching races in place and syncs cached matrix rows on push events", () => {
@@ -340,5 +439,39 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     expect(withBoth.notice).toContain("3 commits merged into main");
     expect(withBoth.warning).toContain("Worktree locked by another process.");
     expect(withBoth.warning).toContain("Branch could not be deleted.");
+  });
+
+  it("forwards optional worktreePath to compare IPCs", async () => {
+    invokeMock.mockResolvedValueOnce({ files: [] });
+    await getBestOfNCandidateCompareFiles("/repo", "abc123", "race/r1/cand-1", "/repo/.wt/cand-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_compare_files", {
+      repoPath: "/repo",
+      from: "abc123",
+      to: "race/r1/cand-1",
+      worktreePath: "/repo/.wt/cand-1",
+    });
+
+    invokeMock.mockResolvedValueOnce({ text: "+dirty", truncated: false, truncation_reason: null });
+    await getBestOfNCandidateCompareDiff("/repo", "abc123", "race/r1/cand-1", "src/a.rs", "/repo/.wt/cand-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_compare_diff", {
+      repoPath: "/repo",
+      from: "abc123",
+      to: "race/r1/cand-1",
+      filePath: "src/a.rs",
+      worktreePath: "/repo/.wt/cand-1",
+    });
+  });
+});
+
+describe("a candidate that changes its own checks", () => {
+  it("is refused Promote and the override, and says why", () => {
+    const why = "Not verified: it changes what its check runs (.waylode/ci.toml).";
+    for (const status of ["completed", "failed"] as const) {
+      expect(getCandidatePromotionState({ status, ci_passed: null, own_checks: why })).toEqual({
+        canPromote: false,
+        canOverrideCi: false,
+        reason: why,
+      });
+    }
   });
 });

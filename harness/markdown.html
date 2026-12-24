@@ -169,8 +169,57 @@
       await until(() => Math.abs(page().querySelector("#gp-md-tables").getBoundingClientRect().top - scroller().getBoundingClientRect().top) < 40, 2500);
       check("a section link brings its heading to the top of the pane", () => Math.abs(page().querySelector("#gp-md-tables").getBoundingClientRect().top - scroller().getBoundingClientRect().top) < 40);
       check("a section link leaves the app's URL alone", () => location.href === here);
-      clickable(linkByText(page(), "relative link")); await settle();
+      // A link to a file is looked at before it opens (a folder and a missing
+      // file are answered in place), so the probe is a native command this
+      // page expects here, for these two clicks, and nowhere else.
+      const probes = [];
+      fixture.cmd_resolve_path_target = a => {
+        probes.push(a);
+        return { exists: true, targetKind: "file", canonicalPath: a.baseDir + "/" + a.path, folderPath: a.baseDir + "/docs", fileName: "guide.md", gitRoot: a.baseDir, relativeToGitRoot: a.path };
+      };
+      clickable(linkByText(page(), "relative link"));
+      await until(() => get(repoStore).selectedFilePath === "docs/guide.md");
       check("a relative link opens that repository file in the explorer", () => get(repoStore).selectedFilePath === "docs/guide.md" && get(repoStore).activeTab === "code");
+      check("a file link is looked at once, under the note's repository, before it opens", () => probes.length === 1 && probes[0].path === "docs/guide.md" && probes[0].baseDir === "/r/markdown");
+
+      // --- a pane that holds its own file ---------------------------------
+      // The viewer as a docked file pane mounts it: handed the pane's own way
+      // to open a file. The link opens there, and the Code page's selection,
+      // a page the reader is not looking at, stays where it was.
+      repoStore.selectFilePath("README.md");
+      const paneOpened = [];
+      host.hostLinks((path, line, column) => { paneOpened.push([path, line, column]); });
+      await settle();
+      clickable(linkByText(page(), "relative link"));
+      await until(() => paneOpened.length > 0);
+      await settle();
+      check("in a pane that opens its own files, a link opens in that pane and leaves the Code page alone", () =>
+        paneOpened.length === 1 && paneOpened[0][0] === "docs/guide.md" && paneOpened[0][1] === null &&
+        probes.length === 2 && get(repoStore).selectedFilePath === "README.md");
+      host.hostLinks(undefined);
+
+      // --- the note is gone before the look-up answers -------------------
+      // The same text in both repositories: nothing about the page changes.
+      const answers = [], late = [];
+      fixture.cmd_resolve_path_target = () => new Promise(resolve => answers.push(() => resolve({ exists: true, targetKind: "file" })));
+      const bare = repoPath => ({ html: '<p><a href="guide.md">a guide</a></p>', note: { repoPath, path: "README.md" }, onOpenFile: path => { late.push([repoPath, path]); } });
+      const bareLink = () => target.querySelector('[data-host="bare"] a');
+      host.showBare(bare("/r/markdown")); await settle();
+      clickable(bareLink()); await until(() => answers.length === 1);
+      answers[0](); await until(() => late.length > 0);
+      check("a look-up that answers while the note stands opens the file", () => late.length === 1 && late[0][1] === "guide.md");
+      clickable(bareLink()); await until(() => answers.length === 2);
+      host.showBare(bare("/r/other")); await settle();
+      answers[1](); await settle(); await sleep(60);
+      check("a click opens nothing once the same text stands for another repository", () => late.length === 1);
+      clickable(bareLink()); await until(() => answers.length === 3);
+      host.showBare(null); await settle();
+      answers[2](); await settle(); await sleep(60);
+      check("a click opens nothing once its note has left the screen", () => late.length === 1 && !bareLink());
+
+      delete fixture.cmd_resolve_path_target;
+      repoStore.selectFilePath("docs/guide.md");
+      await settle();
 
       // --- code copy -----------------------------------------------------
       const copy = page().querySelector(".gp-md-code[data-language='rust'] .gp-md-copy");

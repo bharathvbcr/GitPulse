@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { GATES } from "./ci-local.mjs";
+import { inspectHeadlessProvisioningContract } from "./check-release-assets.mjs";
 import {
   INSTALL_HINT,
   checkoutsPersistingCredentials,
@@ -273,6 +274,8 @@ describe("check:workflows", () => {
     };
     const jobs = jobsOf(ci);
     expect(jobs.get("rust-test-linux-extras")).toContain("Descriptor inheritance under concurrent spawns");
+    // Everywhere else the sandbox test may pass by saying NOT CHECKED.
+    expect(jobs.get("rust-test-linux-extras")).toContain("WAYLODE_TEST_REQUIRE_LIVE_BWRAP: '1'");
     expect(jobs.get("rust-test-macos-extras")).toContain("Descriptor inheritance under concurrent spawns");
     expect(jobs.get("rust-test-windows-extras")).not.toContain("Descriptor inheritance under concurrent spawns");
   });
@@ -286,6 +289,47 @@ describe("check:workflows", () => {
       expect(line).toContain("--branch");
     }
     expect(coverage).toMatch(/toolchain:\s*nightly-\d{4}-\d{2}-\d{2}/);
+  });
+
+  // With counters, the library and its test build take 7 to 10 GB each. Compiled
+  // together they used up the runner's memory and it was shut down.
+  it("compiles the library's coverage tests before the rest of the workspace", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    const lines = coverage.split("\n");
+    const at = (...parts: string[]) => {
+      const found = lines.flatMap((line, i) => (parts.every((part) => line.includes(part)) ? [i] : []));
+      expect(found, parts.join(" ")).toHaveLength(1);
+      return found[0];
+    };
+    const app = "--manifest-path src-tauri/Cargo.toml";
+    const clean = at("cd src-tauri && cargo llvm-cov clean --workspace");
+    const library = at("cargo llvm-cov", app, "--no-report", "--lib", "-- --list");
+    // Without --no-clean this run would throw the library's test build away.
+    const everything = at("cargo llvm-cov", app, "--no-clean", "--no-fail-fast", "--lcov");
+    expect(clean).toBeLessThan(library);
+    expect(library).toBeLessThan(everything);
+  });
+
+  // Both instrumented builds together filled the runner's disk. The first one's test
+  // programs may go only when its report and summary are written, checked and uploaded.
+  it("makes room between the two Rust coverage builds, after the first report is safe", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    const at = (step: string) => {
+      const index = coverage.indexOf(`- name: ${step}\n`);
+      expect(index, step).toBeGreaterThan(0);
+      return index;
+    };
+    const room = at("Make Room for the Worktree Crate");
+    for (const step of ["Generate Rust Coverage (LCOV + summary)", "Enforce Coverage Floors and Validate LCOV", "Upload Rust Coverage Artifact"]) {
+      expect(at(step), step).toBeLessThan(room);
+    }
+    expect(room).toBeLessThan(at("Generate Worktree Crate Coverage (LCOV + summary)"));
   });
 
   // The release gate refuses a commit unless this job is green on its push run, so a
@@ -462,6 +506,9 @@ describe("check:workflows", () => {
     expect(windows).toContain('cygpath -u "$EDGEWEBDRIVER"');
     expect(windows).toContain("LATEST_RELEASE_");
     expect(windows).toContain("LC_ALL=C tr -d");
+    // The runner's Git Bash has no unzip (exit 127), and GNU tar cannot read a zip: only System32's bsdtar can.
+    expect(windows).not.toMatch(/^\s*unzip\b/m);
+    expect(windows).toContain('"$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$zip_path")"');
     // Both preinstalled-match and freshly-downloaded msedgedriver branches pin TAURI_NATIVE_DRIVER_BIN.
     expect(windows.match(/echo "TAURI_NATIVE_DRIVER_BIN=\$matched_exe" >> "\$GITHUB_ENV"/g)).toHaveLength(2);
     expect(windows).toContain("Publish Windows E2E Summary");
@@ -1333,5 +1380,24 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     expect(text).toContain("sha256sum -c -");
     expect(workflowPolicyFindings(dir)).toEqual([]);
     expect(workflowsMissingPermissions(dir)).toEqual([]);
+  });
+
+  it("aligns DEFAULT_OCI_IMAGE, headless-release.yml :latest tag rules, release.yml suite assets, bootstrap.sh, cloud-init.yaml, Containerfile.headless, and sidecar-pins.json", () => {
+    const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    const headlessWf = readFileSync(path.join(dir, "headless-release.yml"), "utf8");
+    expect(headlessWf).toContain("images: ghcr.io/bharathvbcr/waylode-headless");
+    expect(headlessWf).toContain("type=semver,pattern={{version}}");
+    expect(headlessWf).toContain("type=semver,pattern={{major}}.{{minor}}");
+    expect(headlessWf).toContain(
+      "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+    );
+    expect(headlessWf).not.toContain("{{is_default_branch}}");
+    expect(headlessWf).not.toContain("waylode-headless-*.tar.gz");
+    expect(workflowPolicyFindings(dir)).toEqual([]);
+    expect(workflowsMissingPermissions(dir)).toEqual([]);
+
+    const contract = inspectHeadlessProvisioningContract();
+    expect(contract.violations).toEqual([]);
+    expect(contract.ok).toBe(true);
   });
 });

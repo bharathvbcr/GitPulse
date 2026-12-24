@@ -91,7 +91,10 @@
   import { openInDefaultApp, revealInFileManager } from "../../desktop/openInShell";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
   import { askConfirm, askText } from "../../stores/modalStore";
+  import { invoke } from "../../ipc/invoke";
   import { reportFailure } from "../../stores/mutationOutcome";
+  import { runBatchDiscard } from "../../files/discardFlow";
+  import { toastStore } from "../../stores/toastStore";
   import type { MutationTarget } from "../../repos/storeTypes";
   import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
   import { isHtmlFile, requestHtmlViewMode, type HtmlViewMode } from "../../files/htmlPreview";
@@ -125,7 +128,12 @@
   }: {
     /** Optional checkout path override (e.g. a hosted worktree's `TerminalFilePane`). */
     repoPath?: string | null;
-    onSelectFile?: (path: string) => void;
+    /**
+     * Opens a file in the host. A line typed after the path (`src/a.rs:40`)
+     * comes with it: the host knows which of its viewers will show the file,
+     * and a request left in the shared slot would land in whichever asked first.
+     */
+    onSelectFile?: (path: string, line?: number | null, column?: number | null) => void;
     onPinFile?: (path: string) => void;
     /** Optional callback for switching to another Git repository (e.g. pasted external repo path). */
     onOpenRepo?: (repoRoot: string, relativePath: string | null) => Promise<void> | void;
@@ -444,10 +452,7 @@
       repoStore.setActiveTab("code", "explorer");
       return;
     }
-    if (fileName) {
-      if (line !== null) requestReveal(fileName, line, column);
-      chooseFile(fileName);
-    }
+    if (fileName) chooseFile(fileName, line, column);
   }
 
   async function openGitRepoTarget(
@@ -520,10 +525,7 @@
           await tick();
           if (!guard.isLive() || $currentRepoPath !== originRepo) return;
           if (target.targetKind === "file" && target.relativeToGitRoot) {
-            if (intent.line !== null) {
-              requestReveal(target.relativeToGitRoot, intent.line, intent.column);
-            }
-            chooseFile(target.relativeToGitRoot);
+            chooseFile(target.relativeToGitRoot, intent.line, intent.column);
           } else if (target.targetKind === "directory" && target.relativeToGitRoot) {
             openDirectoryInTree(target.relativeToGitRoot);
           }
@@ -606,11 +608,10 @@
       }
       const exactFile = findExactListedFile(pathIntent.relativePath);
       if (exactFile) {
-        if (pathIntent.line !== null) {
-          requestReveal(exactFile, pathIntent.line, pathIntent.column);
-        }
+        // Read first: `pathIntent` follows the field, which is cleared next.
+        const { line, column } = pathIntent;
         clearNames();
-        chooseFile(exactFile);
+        chooseFile(exactFile, line, column);
         return;
       }
       const exactDir = findExactListedDir(pathIntent.relativePath);
@@ -627,10 +628,7 @@
     const immediateQuery = parseFileQuery(query, effectiveRepoPath);
     const immediateMatches = filterPathsByFileQuery(listedPaths, immediateQuery).paths;
     if (immediateMatches.length === 1) {
-      if (pathIntent?.line != null) {
-        requestReveal(immediateMatches[0], pathIntent.line, pathIntent.column);
-      }
-      chooseFile(immediateMatches[0]);
+      chooseFile(immediateMatches[0], pathIntent?.line ?? null, pathIntent?.column ?? null);
       return;
     }
     if (rows.length === 1) {
@@ -905,23 +903,49 @@
     collapsed = next;
   }
 
-  function chooseFile(path: string) {
+  /**
+   * Over another worktree, only the host's own handler can open one of its
+   * files: the store's selection, diff and blame read the repository in front,
+   * where the same path is a different file.
+   */
+  const unopenable = () => isOverrideRepo && typeof onSelectFile !== "function";
+
+  /**
+   * Opens `path`, at `line` when the reader typed one. The line goes the way
+   * the file goes: to the host that opens it, or to the Code page's own
+   * (unscoped) request when the Code page is where it opens.
+   */
+  function chooseFile(path: string, line: number | null = null, column: number | null = null) {
+    if (unopenable()) return;
     if (isBrowseFolder && !supportsBrowseFolder) {
+      if (line !== null) requestReveal(path, line, column);
       repoStore.selectFilePath(path);
       repoStore.setActiveTab("code", "explorer");
       return;
     }
     if (typeof onSelectFile === "function") {
-      onSelectFile(path);
+      onSelectFile(path, line, column);
     } else {
+      if (line !== null) requestReveal(path, line, column);
       repoStore.selectFilePath(path);
     }
+  }
+
+  /**
+   * Select a path a mutation just produced. In a worktree shown by override
+   * the store's selection belongs to the repository in front, so without the
+   * host's own handler there is nowhere correct to select it.
+   */
+  function chooseMutated(path: string, overrideRepoPath: string | null) {
+    if (overrideRepoPath !== null && typeof onSelectFile !== "function") return;
+    chooseFile(path);
   }
 
   function openHtmlInMode(path: string, mode: HtmlViewMode) {
     if (mode === "preview") {
       consumeReveal(path);
     }
+    if (unopenable()) return closeContextMenu();
     requestHtmlViewMode(effectiveRepoPath, path, mode);
     if (isBrowseFolder && !supportsBrowseFolder) {
       repoStore.selectFilePath(path);
@@ -939,6 +963,7 @@
     if (mode === "preview") {
       consumeReveal(path);
     }
+    if (unopenable()) return closeContextMenu();
     requestSvgViewMode(effectiveRepoPath, path, mode);
     if (isBrowseFolder && !supportsBrowseFolder) {
       repoStore.selectFilePath(path);
@@ -1041,6 +1066,13 @@
     return () => window.clearTimeout(timer);
   });
 
+  // A menu opened on one checkout's row is not acted on against another's: the
+  // dock can switch trees under it.
+  $effect(() => {
+    effectiveRepoPath;
+    untrack(() => closeContextMenu());
+  });
+
   function handleMenuKeydown(e: KeyboardEvent) {
     if (e.key === "Tab") {
       e.preventDefault();
@@ -1090,6 +1122,45 @@
 
   // File operations
   /**
+   * Where a create, move or delete from this panel runs: the repository the
+   * panel is SHOWING. A panel over another worktree (`repoPath` override) names
+   * that checkout outright, because the same relative path in the repository
+   * in front is a different file; otherwise the tab in front, held as a
+   * target across the prompt.
+   */
+  type MutationScope = { repo: string; target: MutationTarget | null; repoPath: string | null };
+
+  function mutationScope(): MutationScope | null {
+    if (isOverrideRepo) return repoPath ? { repo: repoPath, target: null, repoPath } : null;
+    const repo = $repoStore.currentPath;
+    const target = repoStore.captureTarget();
+    return repo && target ? { repo, target, repoPath: null } : null;
+  }
+
+  /** Whether the panel still shows the repository `scope` was taken for. */
+  function stillShowing(scope: MutationScope): boolean {
+    return scope.repoPath !== null
+      ? isOverrideRepo && repoPath === scope.repoPath
+      : !isOverrideRepo && scope.repo === $repoStore.currentPath;
+  }
+
+  /**
+   * The untracked paths of a worktree shown by override, read from that
+   * worktree: the store's statuses describe the repository in front, and a
+   * delete confirmation built from them would call an untracked file
+   * restorable. Null when the read failed, which the caller treats as "do not
+   * delete".
+   */
+  async function untrackedIn(repo: string): Promise<Set<string> | null> {
+    try {
+      const shown = await invoke<FileStatus[]>("cmd_get_status", { repoPath: repo });
+      return new Set(shown.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Asks for a name and creates the empty file `toPath(name)` through the
    * create-only command, which never replaces anything. A name the listing
    * already holds is refused in the dialog; one the listing has not shown but
@@ -1098,8 +1169,7 @@
    * path, or null when cancelled or failed.
    */
   async function promptAndCreate(
-    repo: string,
-    target: MutationTarget,
+    scope: MutationScope,
     parentDir: string,
     prompt: { title: string; message: string; placeholder: string; confirmLabel: string },
     toPath: (name: string) => string,
@@ -1114,9 +1184,9 @@
         validate: (value) => newPathProblem(value, parentDir, withAncestors(listedPaths)),
       });
       if (!name?.trim()) return null;
-      if (repo !== $repoStore.currentPath) return null;
+      if (!stillShowing(scope)) return null;
       const path = toPath(name.trim());
-      const outcome = await repoStore.createFile(path, target);
+      const outcome = await repoStore.createFile(path, scope.target, scope.repoPath);
       if (outcome.ok) return path;
       const typedError = readFileWriteError(outcome.cause);
       // `surfaced` false: the store judged it the expected refusal for this path.
@@ -1132,13 +1202,12 @@
 
   async function createNewFile(parentDir: string = "") {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
     // The repository the prompt is raised for, held across it.
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    const scope = mutationScope();
+    if (!scope) return;
+    const repo = scope.repo;
     const created = await promptAndCreate(
-      repo,
-      target,
+      scope,
       parentDir,
       {
         title: "New file",
@@ -1150,18 +1219,17 @@
     );
     if (!created) return;
     await loadFiles(repo, true);
-    chooseFile(created);
+    chooseMutated(created, scope.repoPath);
   }
 
   async function createNewFolder(parentDir: string = "") {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
     // The repository the prompt is raised for, held across it.
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    const scope = mutationScope();
+    if (!scope) return;
+    const repo = scope.repo;
     const created = await promptAndCreate(
-      repo,
-      target,
+      scope,
       parentDir,
       {
         title: "New folder",
@@ -1182,9 +1250,9 @@
    */
   async function movePath(row: FileRow) {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    const scope = mutationScope();
+    if (!scope) return;
+    const repo = scope.repo;
     const answer = await askText({
       title: row.kind === "dir" ? "Rename or move folder" : "Rename or move file",
       message: `New repository-relative path for ${row.path}`,
@@ -1193,14 +1261,16 @@
     });
     const to = answer?.trim().replace(/\/+$/, "");
     if (!to || to === row.path) return;
-    const moved = await repoStore.movePath(row.path, to, target);
+    const moved = await repoStore.movePath(row.path, to, scope.target, scope.repoPath);
     if (!reportFailure(moved, "Couldn't move it")) return;
     // The mutation ran in the repository asked about; what follows reads the
-    // one in front.
-    if (repo !== $repoStore.currentPath) return;
-    const selected = $repoStore.selectedFilePath;
+    // one this panel shows now.
+    if (!stillShowing(scope)) return;
+    // The store's selection belongs to the repository in front, not to a
+    // worktree shown by override.
+    const selected = scope.repoPath === null ? $repoStore.selectedFilePath : null;
     await loadFiles(repo, true);
-    if (row.kind === "file") chooseFile(to);
+    if (row.kind === "file") chooseMutated(to, scope.repoPath);
     else if (selected && isAtOrUnder(selected, row.path)) chooseFile(remapPath(selected, row.path, to));
   }
 
@@ -1211,45 +1281,73 @@
    */
   async function deletePath(row: FileRow) {
     closeContextMenu();
-    const repo = $repoStore.currentPath;
-    const target = repoStore.captureTarget();
-    if (!repo || !target) return;
+    const scope = mutationScope();
+    if (!scope) return;
+    const repo = scope.repo;
     const untracked = new Set(
-      $repoStore.statuses.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path),
+      statuses.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path),
     );
+    // That set is the repository in front. A worktree shown by override is
+    // asked for its own, and nothing is deleted when it cannot say: an
+    // untracked file is removed with `git clean`, which cannot be undone.
+    const lostForGood = scope.repoPath === null ? untracked : await untrackedIn(repo);
+    if (!lostForGood) {
+      reportFailure(
+        { ok: false, error: "Its status could not be read, so nothing was deleted.", surfaced: false },
+        "Couldn't delete it",
+      );
+      return;
+    }
+    if (!stillShowing(scope)) return;
     const confirmed = await askConfirm({
       title: row.kind === "dir" ? "Delete folder" : "Delete file",
-      message: describeDelete(row.path, row.kind === "dir" ? "dir" : "file", files, untracked),
+      message: describeDelete(row.path, row.kind === "dir" ? "dir" : "file", files, lostForGood),
       confirmLabel: "Delete",
       destructive: true,
     });
-    if (!confirmed || repo !== $repoStore.currentPath) return;
-    const deleted = await repoStore.deletePath(row.path, target);
-    if (!reportFailure(deleted, "Couldn't delete it")) return;
-    if (repo !== $repoStore.currentPath) return;
+    if (!confirmed || !stillShowing(scope)) return;
+    const deleted = await repoStore.deletePath(row.path, scope.target, scope.repoPath);
+    if (!reportFailure(deleted, "Couldn't delete it")) {
+      // A delete can fail part way, and nothing else reloads another
+      // worktree's listing.
+      if (scope.repoPath !== null && stillShowing(scope)) await loadFiles(repo, true);
+      return;
+    }
+    if (!stillShowing(scope)) return;
     const outcome = deleted.output;
-    const selected = $repoStore.selectedFilePath;
+    // The store's selection belongs to the repository in front, not to a
+    // worktree shown by override.
+    const selected = scope.repoPath === null ? $repoStore.selectedFilePath : null;
     if (selected && isAtOrUnder(selected, row.path) && typeof onSelectFile !== "function") {
       repoStore.selectFilePath(null);
     }
     await loadFiles(repo, true);
     if (outcome?.left_behind) {
-      repoStore.setError(`${row.path} still holds ignored files, which Waylode does not delete.`);
+      const leftBehind = `${row.path} still holds ignored files, which Waylode does not delete.`;
+      // The store's error belongs to the repository in front. A worktree
+      // shown by override says it here instead of filing it on that one.
+      if (scope.repoPath === null) repoStore.setError(leftBehind);
+      else toastStore.warning(leftBehind);
     }
   }
 
   async function stageFile(path: string) {
     closeContextMenu();
+    // The store's index actions run on the repository in front; a worktree
+    // shown by override offers none of them.
+    if (isOverrideRepo) return;
     return await repoStore.stageFile(path);
   }
 
   async function unstageFile(path: string) {
     closeContextMenu();
+    if (isOverrideRepo) return;
     return await repoStore.unstageFile(path);
   }
 
   async function discardFile(path: string) {
     closeContextMenu();
+    if (isOverrideRepo) return;
     // The repository this file belongs to, held across the confirm.
     const target = repoStore.captureTarget();
     const confirmed = await askConfirm({
@@ -1260,6 +1358,34 @@
     if (!confirmed) return;
     const outcome = await repoStore.discardChanges(path, target);
     reportFailure(outcome, "Couldn't discard the changes");
+  }
+
+  // Only the open checkout's changes are listed: a tree of another folder offers no discard.
+  let discardableCount = $derived(
+    effectiveStatuses.filter((s) => hasUnstagedChanges(s)).length,
+  );
+  let untrackedCount = $derived(
+    effectiveStatuses.filter((s) => isUntrackedStatusCode(s.status_code)).length,
+  );
+
+  /** The agents at work, by path. The Mavi store loads only here, so the panel does not pull it into boot. */
+  async function editingAgents(repo: string) {
+    const { maviStore } = await import("../../mavi/store.svelte");
+    return new Map(maviStore.touchedIn(repo).map((e) => [e.path, e]));
+  }
+
+  async function discardBatch(newOnly: boolean) {
+    closeContextMenu();
+    const shownPath = effectiveRepoPath;
+    if (!shownPath) return;
+    await runBatchDiscard({
+      store: { ...repoStore, discardShown: repoStore.discardChangesBatch },
+      ask: askConfirm,
+      say: toastStore.add,
+      shownPath,
+      newOnly,
+      agentByPath: () => editingAgents(shownPath),
+    });
   }
 
   async function openInSystem(filePath: string) {
@@ -1522,6 +1648,30 @@
       >
         <FolderPlus size={13} />
       </button>
+      {#if discardableCount > 0}
+        <button
+          type="button"
+          onclick={() => discardBatch(false)}
+          title="Discard all working-tree changes"
+          aria-label="Discard all working-tree changes"
+          class="gp-icon-btn text-danger"
+          data-size="sm"
+        >
+          <Undo2 size={13} />
+        </button>
+      {/if}
+      {#if untrackedCount > 0}
+        <button
+          type="button"
+          onclick={() => discardBatch(true)}
+          title="Delete new files"
+          aria-label="Delete new files"
+          class="gp-icon-btn text-danger"
+          data-size="sm"
+        >
+          <Trash2 size={13} />
+        </button>
+      {/if}
       {/if}
       <button
         type="button"
@@ -2151,7 +2301,7 @@
           <span>Open SVG Code</span>
         </button>
       {:else}
-        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { chooseFile(row.path); repoStore.setActiveTab('code', 'explorer'); closeContextMenu(); }}>
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { chooseFile(row.path); if (!isOverrideRepo) repoStore.setActiveTab('code', 'explorer'); closeContextMenu(); }}>
           <FileCode size={13} class="text-accent" />
           <span>Open in viewer</span>
         </button>
@@ -2181,16 +2331,18 @@
           {/if}
         {/if}
 
-        <div class="gp-menu-sep" role="separator"></div>
+        {#if !isOverrideRepo}
+          <div class="gp-menu-sep" role="separator"></div>
 
-        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('history', 'diff'); closeContextMenu(); }}>
-          <Layers size={13} class="text-info" />
-          <span>View in diff tab</span>
-        </button>
-        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('code', 'blame'); closeContextMenu(); }}>
-          <GitCommit size={13} class="text-accent" />
-          <span>View Git blame</span>
-        </button>
+          <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('history', 'diff'); closeContextMenu(); }}>
+            <Layers size={13} class="text-info" />
+            <span>View in diff tab</span>
+          </button>
+          <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('code', 'blame'); closeContextMenu(); }}>
+            <GitCommit size={13} class="text-accent" />
+            <span>View Git blame</span>
+          </button>
+        {/if}
 
         <div class="gp-menu-sep" role="separator"></div>
 

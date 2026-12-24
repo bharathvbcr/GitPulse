@@ -706,12 +706,17 @@ pub fn spend_summary_in_dir(
             action: Some("session.usage".to_string()),
             ..Default::default()
         };
-        let Some(page) =
-            query_readonly_page(&repo_str, &query, MAX_LEDGER_READ_BYTES).map_err(|e| {
-                CommandError::plain(format!("Could not read ledger for spend summary: {e}"))
-            })?
-        else {
-            break;
+        let page = match query_readonly_page(&repo_str, &query, MAX_LEDGER_READ_BYTES) {
+            Ok(Some(page)) => page,
+            Ok(None) => break,
+            // A ledger file whose schema is not written yet (its first open is
+            // still creating it) records nothing: zero spend, not a failure.
+            Err(e) if e.code == "not_initialised" => break,
+            Err(e) => {
+                return Err(CommandError::plain(format!(
+                    "Could not read ledger for spend summary: {e}"
+                )))
+            }
         };
         if page.events.is_empty() {
             break;
@@ -1003,6 +1008,25 @@ mod tests {
         assert_eq!(src, "models.dev_cache");
         let updated = resolve_model_pricing(&cached, Some("claude-sonnet-4-6"), "claude");
         assert_eq!(updated.input_per_m_usd, 2.0);
+    }
+
+    #[test]
+    fn a_ledger_file_with_no_schema_yet_is_zero_spend_not_an_unreadable_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = crate::test_support::git_repo();
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let ledger = crate::ledger::ledger_path(&repo_str);
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(&ledger, b"").unwrap();
+
+        let summary = spend_summary_in_dir(&repo_str, Some(dir.path()), None, None)
+            .expect("nothing recorded is zero spend");
+        assert_eq!(summary.total_input_tokens, 0);
     }
 
     #[test]

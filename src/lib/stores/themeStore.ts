@@ -112,6 +112,21 @@ export function createThemeStore() {
     }
   }
 
+  // Another window of this app (a detached pane) writes the preference to the
+  // shared localStorage. The `storage` event fires only in the other windows,
+  // so following it never writes back. A removed key means "system".
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEY) return;
+      const next = event.newValue ?? "system";
+      if (next !== "light" && next !== "dark" && next !== "system") return;
+      if (next === preference) return;
+      preference = next;
+      preferenceState.set(preference);
+      resolveTo(preference === "system" ? systemTheme() : preference);
+    });
+  }
+
   return {
     subscribe,
     preferenceState: { subscribe: preferenceState.subscribe },

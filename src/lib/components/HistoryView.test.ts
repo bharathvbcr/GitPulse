@@ -122,8 +122,12 @@ describe("HistoryView", () => {
     expect(history).toContain("filterStore.setSearch(next)");
     expect(history).toContain("filterStore.selectBranch(null)");
     expect(history).toContain('providePageSearchScope("history:diff")');
-    // The list segment keeps its own context bar, on Graph only.
-    expect(history).toContain('<ViewContextBar label="Graph list">');
+    // The list segment keeps its own context bar, on Graph only. The search
+    // tools of the Commits list are what it must not fold into the header.
+    expect(history).toContain('<ViewContextBar label="Graph list" stays={list === "commits" ? commitSearchTools : undefined}>');
+    const bar = history.slice(history.indexOf("<ViewContextBar"), history.indexOf("</ViewContextBar>"));
+    expect(bar).not.toContain("Pickaxe");
+    expect(bar).not.toContain("COARSEN_MODES");
   });
 
   it("keeps the commit filter in sight on every section it narrows", () => {

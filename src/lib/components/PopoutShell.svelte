@@ -5,6 +5,9 @@
   import { onMount } from "svelte";
   import Logo from "./Logo.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import PromptModal from "./PromptModal.svelte";
+  import ToastContainer from "./ToastContainer.svelte";
+  import Tooltip from "./Tooltip.svelte";
   import { repoStore } from "../stores/repoStore";
   import { parsePopoutQuery } from "../windowing/popout";
 
@@ -57,4 +60,11 @@
       />
     {/if}
   </main>
+  <!-- The diff and terminal ask before discarding, closing or pasting, and
+       report failures: without these hosts a popout's prompt never appears. -->
+  <ToastContainer />
+  <Tooltip />
+  <div data-waylode-protected="true" class="contents">
+    <PromptModal />
+  </div>
 {/if}

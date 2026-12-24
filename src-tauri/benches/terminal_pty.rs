@@ -156,6 +156,8 @@ mod imp {
                     Err(_) => panic!("the 16 MiB flood did not finish in {DEADLINE:?}"),
                 }
             }
+            // In-process events can bring the last output right after the exit.
+            super::common::env::wait_until(DEADLINE, || seen.bytes_of(&id) >= FLOOD_BYTES);
             let elapsed = started.elapsed();
             (seen.bytes_of(&id), seen.messages_of(&id), elapsed)
         };

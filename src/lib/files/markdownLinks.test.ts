@@ -10,6 +10,7 @@ import {
   handleMarkdownClick,
   handleMarkdownKeydown,
   MARKDOWN_ID_PREFIX,
+  parseLineFragment,
   resolveMarkdownLink,
   type MarkdownClickContext,
   type MarkdownNote,
@@ -69,7 +70,13 @@ describe("resolveMarkdownLink", () => {
       path: "docs/guide/Wiki Link.md",
       fragment: null,
     });
-    expect(resolveMarkdownLink("a.md?plain=1#L3", note)).toEqual({ kind: "file", path: "docs/guide/a.md", fragment: "L3" });
+    expect(resolveMarkdownLink("a.md?plain=1#L3", note)).toEqual({
+      kind: "file",
+      path: "docs/guide/a.md",
+      fragment: null,
+      line: 3,
+      column: null,
+    });
     const atRoot = { repoPath: "/work/repo", path: "README.md" };
     expect(resolveMarkdownLink("docs/a.md", atRoot)).toEqual({ kind: "file", path: "docs/a.md", fragment: null });
   });
@@ -141,6 +148,44 @@ function context(overrides: Partial<MarkdownClickContext> = {}): MarkdownClickCo
     ...overrides,
   };
 }
+
+/**
+ * `src/main.rs#L10` opened the file at its top: the fragment was carried as
+ * a section, and no source file has sections.
+ */
+describe("links to a line", () => {
+  it("reads GitHub's line fragments, and nothing else, as a line", () => {
+    expect(parseLineFragment("L10")).toEqual({ line: 10, column: null });
+    expect(parseLineFragment("L10C3")).toEqual({ line: 10, column: 3 });
+    expect(parseLineFragment("L10-L20")).toEqual({ line: 10, column: null });
+    expect(parseLineFragment("L10C3-L12C5")).toEqual({ line: 10, column: 3 });
+    // A heading "L10" slugs to lower case, so it stays a section.
+    for (const section of ["l10", "L", "L0", "L10x", "Line10", "L-3", "L10-", "L99999999999", ""]) {
+      expect(parseLineFragment(section), section).toBeNull();
+    }
+  });
+
+  it("resolves a line link to the file and the line, with no section", () => {
+    expect(resolveMarkdownLink("../../src/main.rs#L10-L20", note)).toEqual({
+      kind: "file",
+      path: "src/main.rs",
+      fragment: null,
+      line: 10,
+      column: null,
+    });
+    expect(resolveMarkdownLink("setup.md#install", note)).toEqual({
+      kind: "file",
+      path: "docs/guide/setup.md",
+      fragment: "install",
+    });
+  });
+
+  it("hands the line to the host on click, and titles the link with it", () => {
+    const ctx = context();
+    handleMarkdownClick(event(element({ href: "../../src/main.rs#L10C3" }, ["a[href]"])), ctx);
+    expect(ctx.openFile).toHaveBeenCalledWith("src/main.rs", null, { line: 10, column: 3 });
+  });
+});
 
 describe("handleMarkdownClick", () => {
   it("loads a withheld remote picture only when it is clicked, and only for network addresses", () => {

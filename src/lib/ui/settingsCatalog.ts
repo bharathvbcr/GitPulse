@@ -108,6 +108,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "terminal-sessions", section: "agents", label: "Terminal sessions open at once", keywords: "terminal sessions shells tabs pty open at once concurrent parallel many limit capacity maximum console agent tabs task terminals" },
   { id: "keep-terminals", section: "agents", label: "Keep managed agent runs running when Waylode quits", keywords: "terminal host ptyd keep running survive quit crash restart detach reattach background sessions agents persist outlive managed manvi codex claude runs adopt" },
   { id: "agent-shell-reads", section: "agents", label: "Allow agents to read repository shell outputs", keywords: "terminal shell output read inspect mcp agent logs errors stdout scrollback user shells opt in" },
+  { id: "compiler-cache", section: "agents", label: "Compiler cache for agent terminals", keywords: "compiler cache rust cargo rustc wrapper sccache build dependencies disk clear worktree" },
   { id: "agent-setting-sources", section: "agents", label: "Claude Code settings files", keywords: "claude settings sources setting-sources project local user settings.json settings.local.json hooks allow list permissions repository trust power advanced" },
   { id: "agent-models", section: "agents", label: "Agent models", keywords: "model models claude antigravity agy codex grok opus sonnet haiku fable opusplan gemini effort reasoning thinking fallback advisor routing --model --effort --fallback-model advisorModel" },
   { id: "custom-launchers", section: "agents", label: "Custom CLI launchers", keywords: "custom cli launchers tools.json byo acp opencode gemini goose cursor agent harness" },
@@ -381,6 +382,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "terminal gpu webgl hardware acceleration renderer rendering draw cpu performance glitch shell console",
   },
   {
+    id: "terminal-rust-engine",
+    section: "appearance",
+    label: "Rust terminal engine",
+    keywords: "terminal rust engine xterm renderer worker thread smooth scrolling fast memory performance shell console",
+  },
+  {
     id: "terminal-smooth-wheel",
     section: "appearance",
     label: "Smooth mouse-wheel scrolling",
@@ -616,7 +623,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "agent-isolation",
     section: "agents",
     label: "Runtime isolation level",
-    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
+    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress commit signing sign gpg openpgp ssh key",
   },
   {
     id: "trusted-folders",
@@ -803,6 +810,13 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
   },
   {
+    id: "terminal-browser",
+    section: "terminal",
+    label: "Browser: only open local addresses",
+    keywords: "browser session pane web website internet url localhost loopback local only limit restrict block allow any site enterprise team policy security",
+    requires: "macos",
+  },
+  {
     id: "profiles-presets",
     section: "profiles",
     label: "Workspace presets",
@@ -819,6 +833,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     section: "updates",
     label: "Check now",
     keywords: "update manual check release version now",
+  },
+  {
+    id: "licences",
+    section: "updates",
+    label: "Open-source licences",
+    keywords: "about notice notices credits third-party licence licenses license mit apache tern xterm tauri copyright",
   },
 ];
 
@@ -878,6 +898,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalAgentComposer",
     "terminalSmoothWheel",
     "terminalGpu",
+    "terminalRustEngine",
     "terminalScreenReader",
   ],
   graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
@@ -909,7 +930,7 @@ export function isSectionModified(
         !prefs.statusBarWidgets.manvi
       );
     case "terminal":
-      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu;
+      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu || !prefs.terminalRustEngine;
     case "appearance":
       return (
         prefs.accent !== "blue" ||

@@ -40,6 +40,7 @@ fn pop(path: &Path, oid: &str) -> Result<(), crate::ipc_error::CommandError> {
 
 #[test]
 fn adv_pop_restores_untracked_files_stashed_with_u() {
+    let _env = bind_env_owned(env_serial());
     let dir = base_repo();
     let p = dir.path();
     std::fs::write(p.join("new.txt"), "untracked").unwrap();
@@ -57,6 +58,7 @@ fn adv_pop_restores_untracked_files_stashed_with_u() {
 
 #[test]
 fn adv_pop_leaves_index_changes_unstaged_like_plain_pop() {
+    let _env = bind_env_owned(env_serial());
     let dir = base_repo();
     let p = dir.path();
     std::fs::write(p.join("a.txt"), "staged").unwrap();
@@ -69,6 +71,7 @@ fn adv_pop_leaves_index_changes_unstaged_like_plain_pop() {
 
 #[test]
 fn adv_pop_with_untracked_collision_reports_error_and_keeps_entry() {
+    let _env = bind_env_owned(env_serial());
     let dir = base_repo();
     let p = dir.path();
     std::fs::write(p.join("new.txt"), "stashed").unwrap();
@@ -88,6 +91,7 @@ fn adv_pop_with_untracked_collision_reports_error_and_keeps_entry() {
 
 #[test]
 fn adv_pop_mismatch_error_is_typed_stale_stash() {
+    let _env = bind_env_owned(env_serial());
     let dir = base_repo();
     let p = dir.path();
     std::fs::write(p.join("a.txt"), "c").unwrap();

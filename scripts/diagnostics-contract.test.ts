@@ -50,8 +50,22 @@ function declaredBinaries(): Array<{ name: string; path: string }> {
   );
 }
 
+/**
+ * `waylode-rustc` stands in for rustc: cargo reads its stderr as the compiler's,
+ * and the process logger mirrors to stderr. So it has no logger, and is held to
+ * staying that way.
+ */
+const STANDS_IN_FOR_RUSTC = "waylode-rustc";
+
 describe("every shipped binary is wired for diagnostics", () => {
-  const binaries = declaredBinaries();
+  const declared = declaredBinaries();
+  const binaries = declared.filter(({ name }) => name !== STANDS_IN_FOR_RUSTC);
+
+  it("keeps the compiler stand-in quiet", () => {
+    const entry = declared.find(({ name }) => name === STANDS_IN_FOR_RUSTC);
+    expect(entry, "the exemption names a binary that exists").toBeTruthy();
+    expect(production(repo(`src-tauri/${entry?.path}`))).not.toMatch(/logging::/);
+  });
 
   it("finds the binaries at all", () => {
     // Without this the loop below passes vacuously on a parser change.
@@ -61,6 +75,7 @@ describe("every shipped binary is wired for diagnostics", () => {
       "waylode-mcp",
       "waylode-ptyd",
       "wayloded",
+      "wl",
     ]);
   });
 

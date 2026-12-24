@@ -130,4 +130,12 @@ describe("LivePulseDashboard", () => {
       expect(functionBody(source, fn)).toContain(`return await ${call};`);
     }
   });
+
+  it("runs both batch buttons through the one discard flow, for the open checkout", () => {
+    const batch = functionBody(source, "discardBatch");
+    expect(batch).toContain("runBatchDiscard({");
+    expect(batch).toContain("shownPath: $currentRepoPath,");
+    expect(source).toContain("discardBatch(false)");
+    expect(source).toContain("discardBatch(true)");
+  });
 });

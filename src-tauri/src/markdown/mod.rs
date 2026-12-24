@@ -487,7 +487,7 @@ mod tests {
         assert!(render("![in](thumb.png)", Some((folder_str, "SHORTS.md"))).is_err());
 
         // Opening the folder registers it; relative images inside it embed while escapes are withheld.
-        let _ = crate::engine::folder_browse::list_folder_files(folder_str).unwrap();
+        let _ = crate::engine::folder_browse::list_folder_files(folder_str, &|_, _| true).unwrap();
         let rendered = render(
             "![in](thumb.png) ![out](../secret.png) ![abs](/etc/hosts)",
             Some((folder_str, "SHORTS.md")),

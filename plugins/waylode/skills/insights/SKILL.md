@@ -11,9 +11,9 @@ metadata:
 
 # Waylode insights
 
-Waylode's `waylode-mcp` server exposes **87 canonical tools** (**74 `waylode_*`** + **13 `devmap_*`**) and **4 MCP Prompts** (**47** read-only tools with `readOnlyHint: true`, and **40** mutating tools — **33** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 13 embedded `devmap_*` tools and expose only the **74 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
+Waylode's `waylode-mcp` server exposes **105 canonical tools** (**92 `waylode_*`** + **13 `devmap_*`**) and **4 MCP Prompts** (**60** read-only tools with `readOnlyHint: true`, and **45** mutating tools — **36** non-destructive and **9** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 13 embedded `devmap_*` tools and expose only the **92 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
 
-Read-only tools never touch git or task state: they create and migrate nothing. All mutating and destructive tools except the host-wide `waylode_awake_session` require the repository to be **trusted** in Waylode, and git mutations additionally run through `harness::guard_command`. `waylode_awake_session` has no repository to trust; instead it is refused until the person turns on the `awake` tool family (`"mcp": {"awake": true}` in `tools.json`), which starts off. Read-only tools also answer a repository that is *inert* (its own Git setup runs no program), except the agent-to-agent reads (`waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`) and the task board's reads (`waylode_list_tasks`, `waylode_get_task`), which need trust. A trust refusal (`REPOSITORY_TRUST_REQUIRED` or `untrusted_repository`) is the person's step: relay its text, do not retry, and never run `waylode-mcp trust` yourself. Destructive tools (`waylode_delete_task`, `waylode_merge_tasks`, `waylode_worktree_prune`, `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_checkpoint_restore`, `waylode_session_teardown`) are marked `destructiveHint: true`.
+Read-only tools never touch git or task state: they create and migrate nothing. All mutating and destructive tools except the host-wide `waylode_awake_session` require the repository to be **trusted** in Waylode, and git mutations additionally run through `harness::guard_command`. `waylode_awake_session` has no repository to trust; instead it is refused until the person turns on the `awake` tool family (`"mcp": {"awake": true}` in `tools.json`), which starts off. Read-only tools also answer a repository that is *inert* (its own Git setup runs no program), except the agent-to-agent reads (`waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`) and the task board's reads (`waylode_list_tasks`, `waylode_get_task`) and `waylode_stack_restack`, the Best-of-N reads and the pull request reads, which need trust. A trust refusal (`REPOSITORY_TRUST_REQUIRED` or `untrusted_repository`) is the person's step: relay its text, do not retry, and never run `waylode-mcp trust` yourself. Destructive tools (`waylode_delete_task`, `waylode_merge_tasks`, `waylode_worktree_prune`, `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_checkpoint_restore`, `waylode_session_teardown`, `waylode_pr_merge`, `waylode_pr_execute_plan`) are marked `destructiveHint: true`.
 
 It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process DevMap). Policy and managed agent hosting go through **Manvi**, not this server.
 
@@ -35,7 +35,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_change_context` | Inspect one worktree's branch, dirty files, and parked merge/rebase before editing |
 | `waylode_collision_risk` | Overlapping dirty files across worktrees and shared checkouts (`path` for single-file pre-edit checks) |
 | `waylode_active_changes` | Detailed uncommitted file list across worktrees |
-| `waylode_merge_conflicts` | Pairwise ODB-quarantined conflict matrix (`clean`, `conflict` with paths, `unknown`; `truncated` above 64 pairs) |
+| `waylode_merge_conflicts` | Pairwise ODB-quarantined conflict matrix (`items` lists `conflict` with paths and `unknown`, `clean` is a count; `not_tried` counts pairs the time ran out for; `truncated` above 8128 pairs) |
 | `waylode_status` | Narrower status snapshot (ledger + worktrees + codeintel) |
 | `waylode_ledger_events` | Policy verdicts and recorded mutations |
 | `waylode_provenance` | Verification freshness for a commit (`verified`, `confidence`, `verification.verdict`, `landed_on_base`, `ahead`, `behind`) |
@@ -56,10 +56,16 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 
 | Tool | Kind | Purpose |
 | --- | --- | --- |
-| `waylode_worktree_radar`, `waylode_worktree_inbox`, `waylode_stack_info` | read | 3-layer collision radar, lane bus reader (`next_since_seq`), and branch stack topology |
-| `waylode_worktree_create`, `waylode_worktree_switch`, `waylode_worktree_isolate`, `waylode_worktree_overlay_sync`, `waylode_worktree_commit`, `waylode_stack_restack`, `waylode_land_proposals` | write | Create/switch/isolate worktrees, sync DevMap overlays, scoped secret-gated commits, ODB stack restack, and conflict land proposals |
+| `waylode_worktree_radar`, `waylode_worktree_inbox`, `waylode_stack_info`, `waylode_stack_restack` | read | 3-layer collision radar, lane bus reader (`next_since_seq`), branch stack topology, and a stack restack proposal (changes nothing; the person restacks) |
+| `waylode_worktree_create`, `waylode_worktree_switch`, `waylode_worktree_isolate`, `waylode_worktree_overlay_sync`, `waylode_worktree_commit`, `waylode_land_proposals` | write | Create/switch/isolate worktrees, sync DevMap overlays, scoped secret-gated commits, and conflict land proposals |
 | `waylode_worktree_claim`, `waylode_worktree_release`, `waylode_worktree_send_message` | write | Pre-edit file/symbol lane claims, release, and lane bus notices |
-| `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_worktree_prune`, `waylode_checkpoint_restore` | destructive | Single-branch guarded merge, batched `LandQueue` merge, 6-point verified prune, and checkpoint/op-snapshot restore |
+| `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_worktree_prune`, `waylode_checkpoint_restore` | destructive | Single-branch guarded merge, batched `LandQueue` merge, 6-point verified prune, and turn checkpoint restore |
+
+### Best-of-N races (read-only, via `wayloded --listen`)
+
+| Tool | When |
+| --- | --- |
+| `waylode_best_of_n_list`, `waylode_best_of_n_compare` | A repository's races with their status, and one race's candidates side by side. A person starts, verifies, promotes and cancels races in Waylode (**Tasks > Campaigns & Races**); no tool does, and calls that try are refused |
 
 ### A2A peer messaging and structured inbox (see `waylode:a2a`)
 
@@ -78,7 +84,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_kickoff_agent` | write | Provision isolated worktree (`isolate_worktree: true`) and launch a terminal or Manvi managed run (`permission_mode` default `"edit"`) for a task |
 | `waylode_terminal_spawn`, `waylode_terminal_exec`, `waylode_terminal_wait`, `waylode_terminal_read`, `waylode_terminal_send`, `waylode_terminal_close`, `waylode_terminal_list`, `waylode_terminal_open_file` | write/read | Option A scoped child terminal/agent orchestration and split-pane file preview |
 | `waylode_session_teardown` | destructive | Safely wind down single or idle repo sessions, stop managed runs, deregister peers, and release lanes (`dry_run: true` first) |
-| `waylode_browser_open` | write | Open/reload a loopback URL (`localhost`, `127.0.0.0/8`, `[::1]`) in Waylode's Browser pane (macOS) |
+| `waylode_browser_open` | write | Open/reload a loopback URL (`localhost`, `127.0.0.0/8`, `[::1]`) in Waylode's Browser pane (macOS); the person opens other pages themselves |
 | `waylode_awake_session` | write | Start, extend, or end the running app's host-wide Keep Awake session (`action`: `start`/`extend`/`end`, optional `duration_secs`, `auto_agents`, `screen_awake`) over its single-instance mailbox; macOS only, refused when Waylode is not running or while the `awake` tool family is off (the default), and not repository-scoped |
 
 ### MCP Prompts (user-invocable templates)

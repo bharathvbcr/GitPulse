@@ -20,6 +20,7 @@ set -eu
 
 REPO="${WAYLODE_REPO:-bharathvbcr/GitPulse}"
 CHANNEL="stable"
+CHANNEL_CHOSEN=0
 VERSION=""
 PREFIX="${WAYLODE_PREFIX:-$HOME/.local}"
 LOCKFILE="${WAYLODE_SUITE_LOCK:-}"
@@ -27,7 +28,7 @@ LOCKFILE_BUNDLE="${WAYLODE_SUITE_LOCK_BUNDLE:-}"
 DRY_RUN=0
 ALLOW_UNVERIFIED_CHECKSUMS=0
 
-SUITE_BINARIES="wl wayloded waylode-mcp waylode-hook waylode-ptyd devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account"
+SUITE_BINARIES="wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account"
 
 usage() {
   cat <<'EOF'
@@ -58,6 +59,7 @@ while [ "$#" -gt 0 ]; do
     --channel)
       [ "$#" -ge 2 ] || die "--channel requires a value"
       CHANNEL="$2"
+      CHANNEL_CHOSEN=1
       shift 2
       ;;
     --version)
@@ -790,12 +792,31 @@ if [ "$CHANNEL" = "preview" ]; then
 else
   PERSISTED_CHANNEL="oss-stable"
 fi
-CFG_DIR="${WAYLODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/waylode}"
-mkdir -p "$CFG_DIR"
-CHANNEL_TMP="${CFG_DIR}/.channel.json.tmp.$$"
-umask 077
-printf '{"channel":"%s"}\n' "$PERSISTED_CHANNEL" > "$CHANNEL_TMP"
-mv "$CHANNEL_TMP" "${CFG_DIR}/channel.json"
+# The folder Waylode itself reads (src-tauri/src/path_layout.rs, config_dir).
+case "$OS" in
+  Darwin) DEFAULT_CFG_DIR="$HOME/Library/Application Support/Waylode" ;;
+  *) DEFAULT_CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/waylode" ;;
+esac
+[ -z "${WAYLODE_HOME:-}" ] || DEFAULT_CFG_DIR="${WAYLODE_HOME}/config"
+CFG_DIR="${WAYLODE_CONFIG_DIR:-$DEFAULT_CFG_DIR}"
+SAVED_CHANNEL=""
+[ ! -f "${CFG_DIR}/channel.json" ] || SAVED_CHANNEL="$(cat "${CFG_DIR}/channel.json")"
+case "$SAVED_CHANNEL" in
+  # Waylode Labs reads the same file ("preview" is its older name), and leaving
+  # Labs asks for a confirmation in the app. Never do it from here.
+  *labs*|*preview*) KEEP_CHANNEL=1
+    printf 'Kept the Labs update channel already saved in %s; change it in Waylode.\n' "${CFG_DIR}/channel.json" ;;
+  # A reinstall that names no channel keeps the one already chosen in Waylode.
+  ?*) KEEP_CHANNEL=$((1 - CHANNEL_CHOSEN)) ;;
+  *) KEEP_CHANNEL=0 ;;
+esac
+if [ "$KEEP_CHANNEL" -eq 0 ]; then
+  mkdir -p "$CFG_DIR"
+  CHANNEL_TMP="${CFG_DIR}/.channel.json.tmp.$$"
+  umask 077
+  printf '{"channel":"%s"}\n' "$PERSISTED_CHANNEL" > "$CHANNEL_TMP"
+  mv "$CHANNEL_TMP" "${CFG_DIR}/channel.json"
+fi
 
 printf 'Installed %d Waylode suite binaries into %s (Sigstore + SHA-256 verified).\n' "$STAGED_COUNT" "$BIN_DIR"
 printf 'Ensure %s is on your PATH. Waylode did not edit your shell rc files.\n' "$BIN_DIR"

@@ -108,8 +108,19 @@ fn marker(line: &str, minimum: usize) -> Option<(u8, usize)> {
     (tail.is_empty() || tail.starts_with(' ') || tail.starts_with('\t')).then_some((first, width))
 }
 
-/// Whether a line of `content`, read as characters of `width` bytes, is a marker.
-fn has_marker_line(content: &[u8], marker_size: usize, width: usize, big_endian: bool) -> bool {
+/// How a text file may be written: bytes per character, and whether the highest
+/// comes first. One byte covers UTF-8, Latin-1 and the like, and the markers Git
+/// itself writes into any file. An editor saves UTF-16 and UTF-32 ones two or
+/// four bytes wide, with or without a byte order mark.
+const ENCODINGS: [(usize, bool); 5] = [(1, false), (2, false), (2, true), (4, false), (4, true)];
+
+/// The lines of `content`, read as characters of `width` bytes, that are markers.
+fn marker_lines(
+    content: &[u8],
+    marker_size: usize,
+    (width, big_endian): (usize, bool),
+) -> Vec<&[u8]> {
+    let mut found = Vec::new();
     let end = content.len() / width;
     let ascii = |at: usize| -> Option<u8> {
         let unit = content.get(at * width..(at + 1) * width)?;
@@ -130,6 +141,7 @@ fn has_marker_line(content: &[u8], marker_size: usize, width: usize, big_endian:
         0
     };
     while line < end {
+        let newline = (line..end).find(|&at| ascii(at) == Some(b'\n'));
         if let Some(kind @ (b'<' | b'>' | b'|')) = ascii(line) {
             let after = (line..end)
                 .find(|&at| ascii(at) != Some(kind))
@@ -140,15 +152,12 @@ fn has_marker_line(content: &[u8], marker_size: usize, width: usize, big_endian:
                 _ => after == end,
             };
             if ends && after - line >= marker_size {
-                return true;
+                found.push(&content[line * width..newline.unwrap_or(end) * width]);
             }
         }
-        line = match (line..end).find(|&at| ascii(at) == Some(b'\n')) {
-            Some(newline) => newline + 1,
-            None => end,
-        };
+        line = newline.map_or(end, |newline| newline + 1);
     }
-    false
+    found
 }
 
 fn marker_diagnostics(content: &str, minimum: usize) -> Vec<String> {
@@ -441,16 +450,25 @@ impl ConflictResolver {
         if !(1..=256).contains(&marker_size) {
             return Err("Invalid conflict marker width");
         }
-        // One byte per character covers UTF-8, Latin-1 and the like, and the
-        // markers Git itself writes into any file. An editor saves UTF-16 and
-        // UTF-32 ones two or four bytes wide, with or without a byte order mark.
-        if [(1, false), (2, false), (2, true), (4, false), (4, true)]
+        if ENCODINGS
             .into_iter()
-            .any(|(width, big_endian)| has_marker_line(content, marker_size, width, big_endian))
+            .any(|encoding| !marker_lines(content, marker_size, encoding).is_empty())
         {
             return Err("Resolution still contains conflict markers; repair them before saving");
         }
         Ok(())
+    }
+
+    /// Whether every marker line of `side` was in `base` already, in the same
+    /// order: text the file is about, such as a test that writes out a conflict,
+    /// rather than something a merge left behind.
+    pub fn marker_lines_are_in_base(base: &[u8], side: &[u8], marker_size: usize) -> bool {
+        ENCODINGS.into_iter().all(|encoding| {
+            let mut base = marker_lines(base, marker_size, encoding).into_iter();
+            marker_lines(side, marker_size, encoding)
+                .into_iter()
+                .all(|line| base.any(|known| known == line))
+        })
     }
 
     /// Preview: resolved chunks become their chosen content; unresolved chunks

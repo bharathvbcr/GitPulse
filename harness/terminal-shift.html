@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Terminal rows between two positions</title></head>
+  <body style="margin:0;background:#141a29;color:#ccc">
+    <div id="stage" style="width:700px;height:420px;margin:24px"></div>
+    <pre id="result" style="font:12px ui-monospace,monospace;white-space:pre-wrap;padding:12px">Loading…</pre>
+    <script type="module">
+      import { createChecks } from "./checks.ts";
+      const errors = [];
+      addEventListener("error", (event) => errors.push(event.message));
+      addEventListener("unhandledrejection", (event) => errors.push(String(event.reason)));
+      const { results, check, stopped } = createChecks();
+      try {
+        const { shiftChecks } = await import("./terminalShiftChecks.ts");
+        await shiftChecks(document.getElementById("stage"), check);
+      } catch (error) { stopped(error); }
+      document.getElementById("result").textContent = results.map((row) => `${row.pass ? "PASS" : "FAIL"} ${row.name}`).join("\n");
+      document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors, diagnostics: "[]" }));
+      const report = new URLSearchParams(location.search).get("report");
+      if (report?.startsWith("/__gp_result/")) await fetch(report, { method: "POST", body: document.documentElement.outerHTML });
+    </script>
+  </body>
+</html>

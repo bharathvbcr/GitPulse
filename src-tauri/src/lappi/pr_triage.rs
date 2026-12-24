@@ -747,7 +747,7 @@ pub(super) fn record_pr_outcome_gated<'a>(
 ///
 /// Test-only: production records outcomes through `record_pr_triage_outcome`,
 /// which reaches `observe_pr_observed_action` behind the recording gate.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn observe_pr_action(
     store: Option<&Store>,
     pending: &PendingIndex,
@@ -1220,33 +1220,32 @@ fn filter_collisions(
     }
 }
 
+/// The paths changed between two commits, or `None` when git could not say.
 fn local_diff_paths(
     repo: &Path,
     base_oid: &str,
     head_oid: &str,
     cache: &mut BTreeMap<(String, String), BTreeSet<String>>,
-) -> BTreeSet<String> {
+) -> Option<BTreeSet<String>> {
     let key = (base_oid.to_string(), head_oid.to_string());
     if let Some(existing) = cache.get(&key) {
-        return existing.clone();
+        return Some(existing.clone());
     }
     let range = format!("{base_oid}...{head_oid}");
     let paths = git_text(repo, &["diff", "--name-only", &range])
-        .ok()
-        .map(|raw| {
-            raw.lines()
-                .map(normalize_rel_path)
-                .filter(|p| !p.is_empty())
-                .collect::<BTreeSet<_>>()
-        })
-        .unwrap_or_default();
+        .ok()?
+        .lines()
+        .map(normalize_rel_path)
+        .filter(|p| !p.is_empty())
+        .collect::<BTreeSet<_>>();
     cache.insert(key, paths.clone());
-    paths
+    Some(paths)
 }
 
 /// Overlap between this PR's changed paths and every other locally fetched PR
 /// ref (`refs/waylode/pr/<n>/head`, `refs/remotes/pr/<n>`), each diffed against
-/// the same base. Scans at most [`MAX_STACK_SCAN_PRS`] peers.
+/// the same base. Scans at most [`MAX_STACK_SCAN_PRS`] peers. A peer that git
+/// could not compare is not counted as scanned and leaves the answer partial.
 fn collect_stack_conflicts(
     repo: &Path,
     changed_paths: &[String],
@@ -1280,8 +1279,11 @@ fn collect_stack_conflicts(
             truncated = true;
             break;
         }
+        let Some(peer_paths) = local_diff_paths(repo, base_oid, other_oid, peer_diff_cache) else {
+            truncated = true;
+            continue;
+        };
         scanned_prs = scanned_prs.saturating_add(1);
-        let peer_paths = local_diff_paths(repo, base_oid, other_oid, peer_diff_cache);
         let mut overlap: Vec<String> = peer_paths
             .into_iter()
             .filter(|p| path_set.contains(p.as_str()))
@@ -1484,6 +1486,12 @@ fn compute_deterministic_risk(
         }
         reasons.push("Worktree collision scan was partial; verify sibling worktrees.".to_string());
     }
+    if stack_conflicts.truncated {
+        reasons.push(format!(
+            "Compared with {} other locally fetched PR(s), not with all of them.",
+            stack_conflicts.scanned_prs
+        ));
+    }
     if reasons.is_empty() {
         reasons.push(
             "No worktree collisions or high-impact blast radius detected locally.".to_string(),
@@ -1565,4 +1573,37 @@ fn build_redacted_advisor_context(
         bytes = serde_json::to_vec(&minimal).unwrap_or_else(|_| b"{}".to_vec());
     }
     bytes
+}
+
+#[cfg(test)]
+mod stack_scan_tests {
+    use super::*;
+    use crate::test_support::{git_in, git_repo, git_stdout, write};
+
+    /// Git has no such commit as the peer's, so whether the two pull requests
+    /// share a file is not known. That is not the same as sharing none.
+    #[test]
+    fn a_peer_that_could_not_be_compared_leaves_the_scan_partial() {
+        let dir = git_repo();
+        let repo = dir.path();
+        write(repo, "a.txt", "a\n");
+        git_in(repo, &["add", "a.txt"]);
+        git_in(repo, &["commit", "-q", "-m", "base"]);
+        let base = git_stdout(repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let peers = BTreeMap::from([(7u64, ("refs/pr/7".to_string(), "1".repeat(40)))]);
+        let changed = ["a.txt".to_string()];
+
+        let summary = collect_stack_conflicts(
+            repo,
+            &changed,
+            Some(&base),
+            None,
+            Some(1),
+            &peers,
+            &mut BTreeMap::new(),
+        );
+        assert!(summary.truncated);
+        assert_eq!(summary.scanned_prs, 0);
+        assert_eq!(summary.conflicting_prs, 0);
+    }
 }

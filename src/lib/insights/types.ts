@@ -369,6 +369,7 @@ export interface ChangeImpactSummary {
   walk_incomplete?: string;
   indexed_head?: string;
   stacked_overlay: boolean;
+  freshness?: ChangeContextBlastFreshness;
 }
 
 /**
@@ -449,7 +450,7 @@ export interface ChangeContext {
   impact: ChangeImpactSummary | null;
   impact_ok: boolean;
   impact_error: string;
-  /** Opt-in bounded DevMap blast summary; omitted unless `include_blast: true`. */
+  /** Legacy bounded DevMap blast projection derived from `impact`; omitted unless `include_blast: true`. */
   blast?: ChangeContextBlast;
   /** Whether the opt-in blast probe ran cleanly; omitted unless `include_blast: true`. */
   blast_ok?: boolean;
@@ -494,7 +495,7 @@ export interface McpInfo {
  * `unknown` is never to be read as `clean`.
  */
 export type MergeCandidate =
-  | { state: "clean"; tree: string }
+  | { state: "clean"; tree?: string }
   | { state: "conflict"; paths: string[]; paths_total: number }
   | { state: "unknown"; reason: string };
 
@@ -515,6 +516,8 @@ export interface MergeConflicts {
   worktrees: number;
   pairs_total: number;
   pairs_checked: number;
+  /** How many of `unknown` the time ran out for before a merge was begun. */
+  not_tried: number;
   /** Distinct-HEAD pairs proven path-disjoint from a verified common base and skipped before ODB merge-tree. */
   disjoint_skipped: number;
   same_head_pairs: number;
@@ -523,5 +526,9 @@ export interface MergeConflicts {
   unknown: number;
   /** True when `pairs_checked + disjoint_skipped < pairs_total`: the counts are a floor. */
   truncated: boolean;
+  /**
+   * The pairs that conflict or are unknown. Clean ones are only counted, so a
+   * pair that is not here merges cleanly only if `truncated` is false.
+   */
   items: PairVerdict[];
 }

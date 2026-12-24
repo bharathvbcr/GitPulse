@@ -27,6 +27,8 @@ const file = "src/app.ts";
 const splitFile = "src/split.ts";
 let splitDisk = { text: "alpha\n", base: "6:s000" };
 const splitSaves = [];
+// A note with a link to that file, for a pane that shows notes.
+const noteFile = "docs/note.md";
 const unexpected = [], saves = [], blobReads = [], searches = [], blameReads = [];
 // While set, a file read answers only once this promise settles.
 let blobGate = null;
@@ -59,7 +61,10 @@ mockIPC((cmd, args) => {
     // The quick lens asks for the symbols around the cursor; this fixture has no code index.
     case "cmd_get_head_id": return "a".repeat(40);
     case "cmd_codeintel_symbols_for_file": return { available: false, head_matches: false, file_path: args.filePath, requested_head_sha: args.headSha, items: [], reason: "no code index in this fixture" };
-    case "cmd_get_file_blob": if (args.filePath === splitFile) return splitBlob(); blobReads.push(args); if (blobFails) throw new Error("unreadable by fixture"); if (blobGate) return blobGate.then(() => blob()); return blob();
+    case "cmd_markdown_render": return { html: '<p><a href="../src/split.ts">the split file</a></p>', headings: [], frontmatter: [], omittedBytes: 0 };
+    case "cmd_docs_backlinks": return [];
+    case "cmd_resolve_path_target": return { exists: true, targetKind: "file", canonicalPath: `${root}/${args.path}`, folderPath: null, fileName: null, gitRoot: root, relativeToGitRoot: args.path };
+    case "cmd_get_file_blob": if (args.filePath === noteFile) return { path: noteFile, is_binary: false, is_image: false, mime: "text/markdown", text: "[the split file](../src/split.ts)\n", base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "33:note" }; if (args.filePath === splitFile) return splitBlob(); blobReads.push(args); if (blobFails) throw new Error("unreadable by fixture"); if (blobGate) return blobGate.then(() => blob()); return blob();
     case "cmd_write_file_content":
       if (args.filePath === splitFile) {
         splitSaves.push(args);
@@ -112,6 +117,12 @@ const { results, check, stopped } = createChecks();
 const wait = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (test, label) => { const end = Date.now() + 8000; while (!test() && Date.now() < end) await wait(); if (!test()) throw new Error("Timed out: " + label); };
 const host = document.getElementById("host");
+/** Sets the pane's width and waits until the viewer has laid itself out for it. */
+const setPaneWidth = async width => {
+  host.style.width = width; await tick();
+  await until(() => (host.querySelector("[data-pane-layout]")?.dataset.paneLayout === "compact") === (width !== ""), `the layout for a pane width of ${width || "the whole window"}`);
+  await wait(120);
+};
 // A label matches a button whose text starts with it as a whole word: "Edit" (and "Edit ⌘E")
 // but not the header's "Editor", which hands the file to an external editor.
 const button = label => [...host.querySelectorAll("button")].find(el => { const text = el.textContent.trim(); return text.startsWith(label) && !/^[\p{L}\p{N}]/u.test(text.slice(label.length)); });
@@ -515,7 +526,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
   check("and focuses the box", () => document.activeElement === searchBox());
   check("and the request is spent, so a later remount does not steal focus", () => get(lens.explorerLens).searchFocusPending === false);
 
-  host.style.width = "600px"; await wait(120);
+  await setPaneWidth("600px");
   check("(setup) a 600px pane is the compact layout", () => host.querySelector("[data-pane-layout]")?.dataset.paneLayout === "compact");
   hideToggle()?.click(); await tick(); await wait();
   await remountWithSearchRequested();
@@ -533,7 +544,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
   // The column leaves through the panel slide outro, which ends on a later frame.
   await until(() => !rail(), "the search column has left");
   check("a hit in the selected file brings the editor forward on a compact layout", () => editorShown() && !rail());
-  host.style.width = ""; await wait(120);
+  await setPaneWidth("");
   lens.resetExplorerLens();
 
   // --- Docked left Sidebar Explorer suppresses duplicate inner ExplorerRail ---
@@ -611,7 +622,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
     // On a compact layout the toolbar opens Live pulse as a transient peek.
     // The card's own Hide is still an explicit choice: widening the window
     // afterwards must not bring it back.
-    host.style.width = "600px"; await wait(160);
+    await setPaneWidth("600px");
     check("(setup) a 600px pane is the compact layout with no side card", () =>
       host.querySelector("[data-pane-layout]")?.dataset.paneLayout === "compact" && !card());
     pulseToggle().click(); await tick();
@@ -620,7 +631,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
     await until(() => !card(), "the compact Live pulse leaves");
     await wait(60);
     const focusAfterHide = document.activeElement;
-    host.style.width = ""; await wait(160);
+    await setPaneWidth("");
     check("a Live pulse hidden from its card on a compact layout stays hidden once there is room", () =>
       !card() && JSON.parse(localStorage.getItem("gitpulse.explorer.livePulse") ?? "{}").visible === false);
     check("Hide hands focus to the toolbar toggle that brings it back", () => focusAfterHide === pulseToggle());
@@ -684,7 +695,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
     await doubleClick(row("third.ts"));
     app = mount(Viewer, { target: host });
     await until(() => Boolean(tabFor(third)), "the remounted Explorer shows the tab");
-    await wait(80);
+    await until(() => !isPreview(third), "the pin asked for earlier lands");
     check("a pin asked for before the Explorer page mounted lands once it does", () => !isPreview(third) && Boolean(tabFor(other)));
 
     await unmount(sidebar); side.remove();
@@ -732,7 +743,9 @@ const type = async value => { const area = textarea(); area.value = value; area.
     [...menu().querySelectorAll("button")].find(b => b.textContent.trim() === "Try again").click(); await tick();
     await until(() => items().length > 0, "Try again reads it");
     check("and Try again reads it again", () => items().length === 2);
-    menu().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await tick(); await wait(120);
+    menu().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await tick();
+    // Through its exit transition again, see above.
+    await until(() => !menu(), "Escape closes the history menu");
     check("Escape closes the menu", () => !menu());
   }
 
@@ -943,6 +956,59 @@ const type = async value => { const area = textarea(); area.value = value; area.
     check("and clears the banner in both hosts", () => !banner() && !splitBanner());
 
     await unmount(pane2); splitHost.remove(); await tick();
+  }
+
+  // --- A pane in the terminal dock opens files itself ---
+  // The Code page stands on another file throughout: a choice made in the pane
+  // must show there and must not move the page the reader is not looking at.
+  {
+    const Host = (await import("./FilePaneHost.svelte")).default;
+    const dock = document.createElement("div");
+    dock.style.cssText = "position:fixed;right:0;top:0;width:900px;height:420px;display:flex;flex-direction:column;background:#0b0f19";
+    document.body.append(dock);
+    splitDisk = { text: "alpha\nbeta\ngamma\n", base: "17:dock" };
+    const chosen = [];
+    const onChoose = (path, line) => chosen.push([path, line]);
+    const codePage = () => get(repoStore).selectedFilePath;
+    repoStore.selectFilePath(file); await tick();
+
+    const notePane = mount(Host, { target: dock, props: { repoPath: root, first: noteFile, onChoose } });
+    await until(() => dock.querySelector(".gp-markdown a[href]"), "the note's link is on screen");
+    dock.querySelector(".gp-markdown a[href]").click();
+    await until(() => chosen.length > 0 || codePage() !== file, "the link opened something").catch(() => {});
+    await wait(120);
+    check("a link in a note opens in the pane that shows the note, and the Code page stays where it is", () => {
+      if (codePage() === file && chosen.length === 1 && chosen[0][0] === splitFile) return true;
+      throw new Error(`the pane was asked for ${JSON.stringify(chosen)}; the Code page is on ${codePage()}`);
+    });
+    await until(() => /gamma/.test(dock.textContent), "the pane shows the linked file").catch(() => {});
+    check("and the pane shows the linked file", () => /gamma/.test(dock.textContent));
+    await unmount(notePane); await tick();
+
+    listing = [file, splitFile];
+    const treePane = mount(Host, { target: dock, props: { repoPath: root, first: splitFile, explorer: true, onChoose } });
+    const field = () => dock.querySelector("[data-file-tree] input, input[type='text'], input[type='search']");
+    await until(() => field() && /gamma/.test(dock.textContent) && dock.textContent.includes("app.ts"), "the pane's file tree and file are on screen");
+    field().focus(); field().value = `${splitFile}:3`; field().dispatchEvent(new Event("input", { bubbles: true })); await tick();
+    field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await until(() => dock.textContent.includes("Ln 3, Col 1"), "the pane lands on line 3").catch(() => {});
+    check("a line typed after a file name in the pane's file tree is the line the pane shows", () => {
+      if (dock.textContent.includes("Ln 3, Col 1")) return true;
+      throw new Error(`the pane says ${/Ln \d+, Col \d+/.exec(dock.textContent)?.[0]}; asked for ${JSON.stringify(chosen.at(-1))}; waiting: ${JSON.stringify(get(revealRequest))}`);
+    });
+    check("and no line request is left waiting for another viewer", () => get(revealRequest) === null);
+    check("while the Code page stays on its file", () => codePage() === file);
+    const ownField = () => host.querySelector("input[type='text']");
+    if (ownField()) {
+      ownField().focus(); ownField().value = `${file}:2`; ownField().dispatchEvent(new Event("input", { bubbles: true })); await tick();
+      ownField().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    }
+    await until(() => host.textContent.includes("Ln 2, Col 1"), "the Code page lands on line 2").catch(() => {});
+    check("a line typed in the Code page's own file tree still lands on that page", () => {
+      if (host.textContent.includes("Ln 2, Col 1")) return true;
+      throw new Error(`field ${Boolean(ownField())}; the page says ${/Ln \d+, Col \d+/.exec(host.textContent)?.[0]}`);
+    });
+    await unmount(treePane); dock.remove(); listing = [file]; await tick();
   }
 
   // --- Raster MediaViewer zoomed overflow: top-left reachable without clipping ---

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { askConfirm } from "../stores/modalStore";
@@ -19,6 +20,7 @@ import {
   refreshToolCapability,
   saveToolConfig,
   setExternalToolDisabled,
+  prebuiltNote,
   toolStatusSummary,
   uninstallExternalTool,
   verifyTool,
@@ -50,6 +52,33 @@ function status(partial: Partial<ToolStatus>): ToolStatus {
 beforeEach(() => {
   vi.mocked(invoke).mockReset();
   vi.mocked(askConfirm).mockReset().mockResolvedValue(false);
+});
+
+describe("prebuiltNote", () => {
+  const prebuilt = (available: boolean) => ({
+    rung: "prebuilt_release" as const,
+    available,
+    block: available ? null : "this version of Waylode cannot check signed downloads",
+    command: null,
+    cost: "seconds",
+  });
+
+  it("says why no ready-made download is offered when the tool can be built instead", () => {
+    expect(prebuiltNote(status({ install_ready: true, ladder: [prebuilt(false)] }))).toBe(
+      "this version of Waylode cannot check signed downloads",
+    );
+  });
+
+  it("says nothing when one is offered, or when install_block already names it", () => {
+    expect(prebuiltNote(status({ install_ready: true, ladder: [prebuilt(true)] }))).toBeNull();
+    expect(prebuiltNote(status({ install_ready: false, ladder: [prebuilt(false)] }))).toBeNull();
+    expect(prebuiltNote(status({ install_ready: true }))).toBeNull();
+  });
+
+  it("is shown in the Settings row", () => {
+    const panel = readFileSync(new URL("../components/ExternalToolsPanel.svelte", import.meta.url), "utf8");
+    expect(panel).toMatch(/\{:else if !compact && prebuiltNote\(row\)\}[\s\S]*?\{prebuiltNote\(row\)\}/);
+  });
 });
 
 describe("toolStatusSummary", () => {
