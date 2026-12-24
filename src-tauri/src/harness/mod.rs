@@ -1548,156 +1548,6 @@ fn resolve_existing_prefix_and_tail_inner(path: &Path) -> (PathBuf, bool) {
     (resolved, ok)
 }
 
-/// Whether a path segment holds a shell glob or brace character: the shell, not this
-/// guard, decides which name such a segment becomes.
-fn has_glob_meta(s: &str) -> bool {
-    s.contains(['*', '?', '[', ']', '{', '}'])
-}
-
-/// One position of a parsed segment glob: `*`, or the set of bytes (ASCII case folded) that
-/// a literal character, `?` or `[...]` accepts there.
-#[derive(Clone, Copy)]
-enum GlobTok {
-    Star,
-    Set([u64; 4]),
-}
-
-fn glob_set_add(set: &mut [u64; 4], byte: u8) {
-    let b = byte.to_ascii_lowercase();
-    set[usize::from(b >> 6)] |= 1u64 << (b & 63);
-}
-
-/// Parses one path-segment glob (`*`, `?`, `[...]`); every other byte, a brace included, is
-/// itself. Work and output are linear in the pattern.
-fn parse_segment_glob(pat: &[u8]) -> Vec<GlobTok> {
-    let mut out = Vec::with_capacity(pat.len());
-    let mut pi = 0usize;
-    while pi < pat.len() {
-        match pat[pi] {
-            b'*' => {
-                if !matches!(out.last(), Some(GlobTok::Star)) {
-                    out.push(GlobTok::Star);
-                }
-                pi += 1;
-            }
-            b'?' => {
-                out.push(GlobTok::Set([u64::MAX; 4]));
-                pi += 1;
-            }
-            b'[' => {
-                // A `]` right after the opening (or after `!`/`^`) is a member, not the end.
-                let body_start = match pat.get(pi + 1) {
-                    Some(b'!' | b'^') => pi + 2,
-                    _ => pi + 1,
-                };
-                let search_from = (body_start + 1).min(pat.len());
-                let Some(rel_close) = pat[search_from..].iter().position(|&b| b == b']') else {
-                    // Unclosed bracket: the shell reads a literal `[`.
-                    let mut set = [0u64; 4];
-                    glob_set_add(&mut set, b'[');
-                    out.push(GlobTok::Set(set));
-                    pi += 1;
-                    continue;
-                };
-                let close = search_from + rel_close;
-                let body = &pat[body_start..close];
-                let mut set = [0u64; 4];
-                let mut ci = 0usize;
-                while ci < body.len() {
-                    if ci + 2 < body.len() && body[ci + 1] == b'-' {
-                        for b in body[ci]..=body[ci + 2] {
-                            glob_set_add(&mut set, b);
-                        }
-                        ci += 3;
-                    } else {
-                        glob_set_add(&mut set, body[ci]);
-                        ci += 1;
-                    }
-                }
-                if body_start == pi + 2 {
-                    for word in &mut set {
-                        *word = !*word;
-                    }
-                }
-                out.push(GlobTok::Set(set));
-                pi = close + 1;
-            }
-            b => {
-                let mut set = [0u64; 4];
-                glob_set_add(&mut set, b);
-                out.push(GlobTok::Set(set));
-                pi += 1;
-            }
-        }
-    }
-    out
-}
-
-/// Whether two parsed segment globs can match one same name. Walks the pairs of positions
-/// reachable in both, so the cost is the product of the two lengths whatever the patterns
-/// hold: nothing is expanded and nothing backtracks.
-fn segment_globs_intersect(a: &[GlobTok], b: &[GlobTok]) -> bool {
-    let width = b.len() + 1;
-    let mut seen = vec![false; (a.len() + 1) * width];
-    let mut stack = vec![(0usize, 0usize)];
-    seen[0] = true;
-    while let Some((i, j)) = stack.pop() {
-        if i == a.len() && j == b.len() {
-            return true;
-        }
-        let mut next = [None, None, None];
-        match (a.get(i), b.get(j)) {
-            (Some(GlobTok::Star), other) => {
-                next[0] = Some((i + 1, j));
-                if other.is_some() {
-                    next[1] = Some((i, j + 1));
-                }
-            }
-            (other, Some(GlobTok::Star)) => {
-                next[0] = Some((i, j + 1));
-                if other.is_some() {
-                    next[1] = Some((i + 1, j));
-                }
-            }
-            (Some(GlobTok::Set(x)), Some(GlobTok::Set(y)))
-                if x.iter().zip(y).any(|(l, r)| l & r != 0) =>
-            {
-                next[2] = Some((i + 1, j + 1));
-            }
-            _ => {}
-        }
-        for (ni, nj) in next.into_iter().flatten() {
-            let slot = ni * width + nj;
-            if !seen[slot] {
-                seen[slot] = true;
-                stack.push((ni, nj));
-            }
-        }
-    }
-    false
-}
-
-/// Whether path segment `comp` is, or is a shell glob that can expand to, a name `target`
-/// covers, ignoring ASCII case. `target` is a protected name or a family of them written with
-/// `*` (`hooks.*`, `settings*.json`), so `.git/hook[s]`, `.gitpulse/*.json` and
-/// `.waylode/?ooks.toml` are read as the protected names the shell may turn them into.
-///
-/// As in the shell, a leading `*`, `?` or `[` does not match a leading `.`, so `rm *.json`
-/// is not read as a write to `.mcp.json`. Braces are literal here: the whole word is
-/// brace-expanded first by [`brace_expand_word`], because a brace group may span a `/`.
-fn component_matches_or_globs(comp: &str, target: &str) -> bool {
-    if !has_glob_meta(comp) && !target.contains('*') {
-        return comp.eq_ignore_ascii_case(target);
-    }
-    if target.starts_with('.') && comp.starts_with(['*', '?', '[']) {
-        return false;
-    }
-    segment_globs_intersect(
-        &parse_segment_glob(comp.as_bytes()),
-        &parse_segment_glob(target.as_bytes()),
-    )
-}
-
 /// Longest word [`brace_expand_word`] will expand, and the most words it will produce
 /// (intermediate ones counted). A word past either is not expanded at all.
 const BRACE_EXPANSION_MAX_WORD_BYTES: usize = 4096;
@@ -1850,46 +1700,44 @@ fn components_match_protected_target(
     }
     // `.git/hooks` or `.git/hooks/*` anywhere in path (covers repo, submodules, linked worktree hooks).
     for win in parts.windows(2) {
-        if component_matches_or_globs(&win[0], ".git")
-            && component_matches_or_globs(&win[1], "hooks")
-        {
+        if win[0].eq_ignore_ascii_case(".git") && win[1].eq_ignore_ascii_case("hooks") {
             return Some(".git/hooks/*");
         }
     }
     // `.claude/settings*.json` in `.claude` directory.
     for win in parts.windows(2) {
-        if component_matches_or_globs(&win[0], ".claude")
-            && component_matches_or_globs(&win[1], "settings*.json")
-        {
-            return Some(".claude/settings*.json");
+        if win[0].eq_ignore_ascii_case(".claude") {
+            let lower = win[1].to_ascii_lowercase();
+            if lower.starts_with("settings") && lower.ends_with(".json") {
+                return Some(".claude/settings*.json");
+            }
         }
     }
     // `.mcp.json` at repository root (avoid blocking e.g. `plugins/waylode/.mcp.json`).
-    if repo_relative && parts.len() == 1 && component_matches_or_globs(&parts[0], ".mcp.json") {
+    if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
         return Some(".mcp.json");
     }
     // `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`,
     // `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`, `.devcouncil/harness-grants.json`
     // (declarative CI / hook / grant-ledger configs must not be modified by agents).
     for win in parts.windows(2) {
-        if component_matches_or_globs(&win[0], ".waylode") {
-            if component_matches_or_globs(&win[1], "capability-grants.json") {
+        if win[0].eq_ignore_ascii_case(".waylode") {
+            let lower = win[1].to_ascii_lowercase();
+            if lower == "capability-grants.json" {
                 return Some(".waylode/capability-grants.json");
             }
-            if component_matches_or_globs(&win[1], "ci.toml")
-                || component_matches_or_globs(&win[1], "hooks.*")
-            {
+            if lower == "ci.toml" || lower.starts_with("hooks.") {
                 return Some(".waylode/ci.toml");
             }
         }
-        if component_matches_or_globs(&win[0], ".gitpulse")
-            && (component_matches_or_globs(&win[1], "ci.toml")
-                || component_matches_or_globs(&win[1], "hooks.*"))
-        {
-            return Some(".gitpulse/hooks.*");
+        if win[0].eq_ignore_ascii_case(".gitpulse") {
+            let lower = win[1].to_ascii_lowercase();
+            if lower == "ci.toml" || lower.starts_with("hooks.") {
+                return Some(".gitpulse/hooks.*");
+            }
         }
-        if component_matches_or_globs(&win[0], ".devcouncil")
-            && component_matches_or_globs(&win[1], "harness-grants.json")
+        if win[0].eq_ignore_ascii_case(".devcouncil")
+            && win[1].eq_ignore_ascii_case("harness-grants.json")
         {
             return Some(".devcouncil/harness-grants.json");
         }
@@ -1960,6 +1808,24 @@ fn pattern_reaches_protected_target(parts: &[String], repo_relative: bool) -> Op
                 && files.iter().any(|file| shell_pattern_matches(last, file))
         })
         .map(|(name, _)| *name)
+        .or_else(|| {
+            (shell_pattern_matches(folder, ".claude") && pattern_reaches_a_settings_file(last))
+                .then_some(".claude/settings*.json")
+        })
+}
+
+/// Whether `pattern` could name a `settings*.json`, the family a literal path is
+/// refused under: some leading part of it matches `settings`, and it ends `.json`.
+fn pattern_reaches_a_settings_file(pattern: &str) -> bool {
+    // A longer pattern has been counted as matching already.
+    if pattern.len() > MAX_PATTERN_BYTES {
+        return true;
+    }
+    let pattern = pattern.to_ascii_lowercase();
+    pattern.strip_suffix(".json").is_some_and(|stem| {
+        stem.char_indices()
+            .any(|(at, c)| shell_pattern_matches(&stem[..at + c.len_utf8()], "settings"))
+    })
 }
 
 /// Bounds on the work one command can ask for. The hook has a time limit, and a
@@ -2100,10 +1966,10 @@ fn protected_target_by(
         return None;
     }
     if !trimmed.contains('{') {
-        return is_protected_literal_or_glob_path(repo_path, trimmed);
+        return protected_word_by(repo_path, trimmed, judge);
     }
     // The word as written (a file may be named with braces), then what the shell makes of it.
-    if let Some(hit) = is_protected_literal_or_glob_path(repo_path, trimmed) {
+    if let Some(hit) = protected_word_by(repo_path, trimmed, judge) {
         return Some(hit);
     }
     let Some(words) = brace_expand_word(trimmed) else {
@@ -2111,11 +1977,15 @@ fn protected_target_by(
     };
     words
         .iter()
-        .find_map(|word| is_protected_literal_or_glob_path(repo_path, word))
+        .find_map(|word| protected_word_by(repo_path, word, judge))
 }
 
-/// [`is_protected_agent_write_path`] for one word whose braces, if any, are literal.
-fn is_protected_literal_or_glob_path(repo_path: &str, trimmed: &str) -> Option<&'static str> {
+/// [`protected_target_by`] for one word whose braces, if any, are literal.
+fn protected_word_by(
+    repo_path: &str,
+    trimmed: &str,
+    judge: fn(&[String], bool) -> Option<&'static str>,
+) -> Option<&'static str> {
     let normalized_raw = trimmed.replace('\\', "/");
     let raw_path = Path::new(&normalized_raw);
     let repo = Path::new(repo_path);
@@ -5184,10 +5054,13 @@ mod security_hardening_tests {
                 .join(",")
         );
         let hostile = format!("touch {}/hooks/x", group.repeat(4));
-        let stars = format!("touch .git/{}b/x", "*a".repeat(2000));
+        let stars = format!("touch .git/{}b/x", "*a".repeat(100));
+        // Longer than any name, so refused without being matched.
+        let endless = format!("touch .git/{}b/x", "*a".repeat(2000));
         let started = std::time::Instant::now();
         assert!(command_protected_write_target(root_str, &hostile).is_some());
         assert!(command_protected_write_target(root_str, &stars).is_none());
+        assert!(command_protected_write_target(root_str, &endless).is_some());
         assert!(
             is_protected_agent_write_path(root_str, &format!("{}/hooks/x", group.repeat(4)))
                 .is_some()

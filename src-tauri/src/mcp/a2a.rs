@@ -388,6 +388,25 @@ pub(crate) fn reach_desktop_agent_deliver(
     prompt: Option<String>,
     task_id: Option<String>,
 ) -> Option<Result<Value, String>> {
+    reach_desktop_agent_deliver_as(
+        repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id, None,
+    )
+}
+
+/// [`reach_desktop_agent_deliver`] with the caller's terminal session token, which
+/// only a teardown request carries ([`reach_desktop_teardown`]).
+#[allow(clippy::too_many_arguments)]
+fn reach_desktop_agent_deliver_as(
+    repo_root: &str,
+    peer_id: &str,
+    msg_id: &str,
+    spawn: Option<String>,
+    provider: Option<String>,
+    branch: Option<String>,
+    prompt: Option<String>,
+    task_id: Option<String>,
+    caller_token: Option<String>,
+) -> Option<Result<Value, String>> {
     let profile = crate::browser::profile_dir()?;
     let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
     let req = crate::desktop::instance::Request::AgentDeliver {
@@ -402,6 +421,7 @@ pub(crate) fn reach_desktop_agent_deliver(
         branch,
         prompt,
         task_id,
+        caller_token,
     };
     Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
 }

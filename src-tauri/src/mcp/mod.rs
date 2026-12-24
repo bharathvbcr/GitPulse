@@ -8455,22 +8455,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: RepoArgs = parse(name, arguments)?;
             let report = crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
                 .map_err(CommandError::into_message)?;
-            Ok(json!({
-                "ok": true,
-                "repo_path": a.repo_path,
-                "worktrees_scanned": report.worktrees_scanned,
-                "worktrees_unscanned": report.worktrees_unscanned,
-                "lanes_registered": report.lanes_registered,
-                "csr_graph_available": report.csr_graph_available,
-                "semantic_unchecked": report.semantic_unchecked,
-                "csr_generation": report.csr_generation,
-                "claim_conflicts": report.claim_conflicts,
-                "semantic_conflicts": report.semantic_conflicts,
-                "odb_merge_conflicts": report.odb_merge_conflicts,
-                "truncated": report.truncated,
-                // Depends on zc/fix-engine 9b404787 (RadarReport::scan_errors).
-                "scan_errors": report.scan_errors
-            }))
+            Ok(worktree_radar_payload(&a.repo_path, &report))
         }
         #[cfg(feature = "research-watchdog")]
         "waylode_watchdog_status" => {
@@ -9187,6 +9172,7 @@ fn worktree_radar_payload(
         "worktrees_unscanned": report.worktrees_unscanned,
         "lanes_registered": report.lanes_registered,
         "csr_graph_available": report.csr_graph_available,
+        "semantic_unchecked": report.semantic_unchecked,
         "csr_generation": report.csr_generation,
         "claim_conflicts": report.claim_conflicts,
         "semantic_conflicts": report.semantic_conflicts,
@@ -19942,6 +19928,8 @@ mod tests {
             odb_merge_conflicts: Vec::new(),
             truncated: false,
             scan_errors: Vec::new(),
+            semantic_unchecked: None,
+            gate_verdict: None,
         };
         assert_eq!(worktree_radar_payload("/repo", &clean)["ok"], true);
 

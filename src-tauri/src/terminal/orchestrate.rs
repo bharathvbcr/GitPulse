@@ -5792,6 +5792,7 @@ pub(crate) fn teardown_idle_repo_sessions(
 ) -> Result<Value, String> {
     let repo_buf = canonical_trusted_repo(repo_path)?;
     let canonical_repo = repo_buf.to_string_lossy().into_owned();
+    authorize_teardown_session(state, &canonical_repo, caller_session_id, caller_token)?;
     let candidates: Vec<(String, bool, bool, String, String, String)> = {
         let inner = state.orchestration.lock();
         inner
@@ -7972,7 +7973,7 @@ pub(crate) mod tests {
             let spawned = execute(&state, &ui, idle_shell_spawn(&repo, &token)).unwrap();
             let child = spawned["child_session_id"].as_str().unwrap().to_owned();
             send_line(&state, &repo, &token, &child, "echo ready").expect("sent at the prompt");
-            let _ = close_repo_session(&state, &ui, &repo, &child, None, true);
+            let _ = close_repo_session(&state, &ui, &repo, &child, None, None, true);
         });
     }
 
@@ -8010,7 +8011,7 @@ pub(crate) mod tests {
                 "the prompt that follows the answer is taken"
             );
             assert_eq!(std::fs::read_to_string(home.join("answer")).unwrap(), "n");
-            let _ = close_repo_session(&state, &ui, &repo, &child, None, true);
+            let _ = close_repo_session(&state, &ui, &repo, &child, None, None, true);
         });
     }
 
@@ -8042,7 +8043,7 @@ pub(crate) mod tests {
                 "the prompt that follows the answer is taken"
             );
             assert_eq!(std::fs::read_to_string(home.join("answer")).unwrap(), "n");
-            let _ = close_repo_session(&state, &ui, &repo, &child, None, true);
+            let _ = close_repo_session(&state, &ui, &repo, &child, None, None, true);
         });
     }
 
@@ -8082,7 +8083,7 @@ pub(crate) mod tests {
                 }),
                 "the shell was closed again"
             );
-            let _ = close_repo_session(&state, &ui, &repo, &child, None, true);
+            let _ = close_repo_session(&state, &ui, &repo, &child, None, None, true);
         });
     }
 
@@ -8118,7 +8119,7 @@ pub(crate) mod tests {
                 Duration::from_secs(35) + FIRST_PROMPT_WAIT
             );
             execute(&state, &ui, call).expect("typed at the prompt");
-            let _ = close_repo_session(&state, &ui, &repo, &child, None, true);
+            let _ = close_repo_session(&state, &ui, &repo, &child, None, None, true);
         });
     }
 
@@ -9482,7 +9483,7 @@ pub(crate) mod tests {
             assert!(err.contains("child_state_unseen"), "{name}: {err}");
         }
         key("ctrl+c").expect("interrupt");
-        let _ = close_repo_session(&state, &ui, &repo, &child, None, true);
+        let _ = close_repo_session(&state, &ui, &repo, &child, None, None, true);
     }
 
     #[cfg(unix)]
@@ -9506,7 +9507,7 @@ pub(crate) mod tests {
         write_input_with_origin(&state, &child, b"set +m\rsleep 60 &\r", InputOrigin::Human)
             .expect("typed");
         assert!(at_line(false), "the job shares the shell's group");
-        let _ = close_repo_session(&state, &ui, &repo, &child, None, true);
+        let _ = close_repo_session(&state, &ui, &repo, &child, None, None, true);
     }
 
     #[test]
@@ -9549,10 +9550,11 @@ pub(crate) mod tests {
         register_idle_child(&state, &repo, "term-100-b", "shell");
         register_idle_child(&state, &repo, "term-100-c", "claude");
         unseen(|| {
-            let err = close_repo_session(&state, &ui, &repo, "term-100-b", None, false)
+            let err = close_repo_session(&state, &ui, &repo, "term-100-b", None, None, false)
                 .expect_err("a shell that may be running something");
             assert!(err.contains("command currently running"), "{err}");
-            let swept = teardown_idle_repo_sessions(&state, &ui, &repo, None, false, true).unwrap();
+            let swept =
+                teardown_idle_repo_sessions(&state, &ui, &repo, None, None, false, true).unwrap();
             assert_eq!(swept["closed_terminals"], json!(["term-100-c"]), "{swept}");
             assert_eq!(
                 swept["skipped_terminals"],
@@ -9645,11 +9647,11 @@ pub(crate) mod tests {
                 || refused.contains("human_typing_active"),
             "{refused}"
         );
-        let busy = close_repo_session(&state, &ui, &repo, &child, None, false).unwrap_err();
+        let busy = close_repo_session(&state, &ui, &repo, &child, None, None, false).unwrap_err();
         assert!(busy.contains("command currently running"), "{busy}");
         send("", Some("ctrl+c")).expect("an interrupt is still sent");
         assert!(runs(false), "ctrl+c ends ping");
-        close_repo_session(&state, &ui, &repo, &child, None, false).expect("idle, it closes");
+        close_repo_session(&state, &ui, &repo, &child, None, None, false).expect("idle, it closes");
     }
 
     #[test]

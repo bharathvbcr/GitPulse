@@ -177,6 +177,20 @@ struct HostLoadPulseGate {
     suppressed: std::sync::atomic::AtomicBool,
 }
 
+/// Who would hear a `host-load-pulse` now.
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PulseAudience {
+    /// The main window is on screen: every change is delivered.
+    OnScreen,
+    /// The window is hidden or minimized but its WebView lives. Nobody reads
+    /// the meters, yet the page's idle shedder frees memory on a pressure
+    /// change in exactly this state, so those still go out.
+    Hidden,
+    /// The WebView is hibernated or absent: nothing is listening.
+    Asleep,
+}
+
 #[cfg(feature = "gui")]
 impl HostLoadPulseGate {
     fn new() -> Self {
@@ -188,6 +202,15 @@ impl HostLoadPulseGate {
     }
 
     fn on_tick<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>, pulse: sysload::HostLoadPulse) {
+        self.deliver(app, pulse, host_load_pulse_audience(app));
+    }
+
+    fn deliver<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        pulse: sysload::HostLoadPulse,
+        audience: PulseAudience,
+    ) {
         use std::sync::atomic::Ordering;
         use tauri::Emitter as _;
 
@@ -197,27 +220,31 @@ impl HostLoadPulseGate {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pulse);
 
-        if should_emit_host_load_pulse(app) {
-            self.suppressed.store(false, Ordering::Release);
-            let should_emit = {
-                let mut guard = self
-                    .last_emitted
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if sysload::should_emit_pulse(guard.as_ref(), &pulse) {
-                    *guard = Some(pulse);
-                    true
-                } else {
-                    false
-                }
+        // Hidden counts as suppressed even when this pulse goes out: the ones
+        // after it may not, and showing the window catches up on them.
+        self.suppressed
+            .store(audience != PulseAudience::OnScreen, Ordering::Release);
+        let should_emit = {
+            let mut guard = self
+                .last_emitted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let wanted = match audience {
+                PulseAudience::OnScreen => sysload::should_emit_pulse(guard.as_ref(), &pulse),
+                PulseAudience::Hidden => guard
+                    .as_ref()
+                    .is_none_or(|last| last.pressure != pulse.pressure),
+                PulseAudience::Asleep => false,
             };
-            if should_emit {
-                if let Err(error) = app.emit("host-load-pulse", pulse) {
-                    log::debug!(target: "host_load", "pulse not delivered: {error}");
-                }
+            if wanted {
+                *guard = Some(pulse);
             }
-        } else {
-            self.suppressed.store(true, Ordering::Release);
+            wanted
+        };
+        if should_emit {
+            if let Err(error) = app.emit("host-load-pulse", pulse) {
+                log::debug!(target: "host_load", "pulse not delivered: {error}");
+            }
         }
     }
 
@@ -225,7 +252,7 @@ impl HostLoadPulseGate {
         use std::sync::atomic::Ordering;
         use tauri::Emitter as _;
 
-        if !should_emit_host_load_pulse(app) {
+        if host_load_pulse_audience(app) != PulseAudience::OnScreen {
             return false;
         }
         if !self.suppressed.swap(false, Ordering::AcqRel) {
@@ -257,26 +284,26 @@ fn host_load_pulse_gate() -> &'static HostLoadPulseGate {
 }
 
 #[cfg(feature = "gui")]
-fn should_emit_host_load_pulse<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+fn host_load_pulse_audience<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> PulseAudience {
     use tauri::Manager as _;
 
     if sysload::sampler::is_app_hibernated() {
-        return false;
+        return PulseAudience::Asleep;
     }
     if app
         .try_state::<desktop::DesktopState>()
         .is_some_and(|desktop| desktop.hibernation.is_hibernated_or_absent())
     {
-        return false;
+        return PulseAudience::Asleep;
     }
     if let Some(window) = app.get_webview_window("main") {
         if window.is_visible().is_ok_and(|visible| !visible)
             || window.is_minimized().is_ok_and(|minimized| minimized)
         {
-            return false;
+            return PulseAudience::Hidden;
         }
     }
-    true
+    PulseAudience::OnScreen
 }
 
 /// Emits one immediate catch-up `host-load-pulse` if pulses were suppressed
@@ -1562,6 +1589,38 @@ mod host_load_pulse_tests {
         // Calling catch-up again without another suppressed tick is a no-op.
         assert!(!gate.emit_catchup(app.handle()));
         assert_eq!(received.load(Ordering::SeqCst), 2);
+    }
+
+    /// The page's idle shedder acts on critical pressure while the window is
+    /// hidden, so that change is delivered then; the meters' own are not.
+    #[test]
+    fn a_hidden_window_still_hears_of_a_pressure_change() {
+        let app = tauri::test::mock_builder()
+            .build(context())
+            .expect("mock app");
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        app.listen("host-load-pulse", move |_event| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let gate = HostLoadPulseGate::new();
+        let send = |pulse, audience| {
+            gate.deliver(app.handle(), pulse, audience);
+            received.load(Ordering::SeqCst)
+        };
+        let mut pulse = sample_pulse();
+        pulse.pressure = sysload::PressureInput::Normal;
+        assert_eq!(send(pulse, PulseAudience::OnScreen), 1);
+
+        pulse.cpu_pct = Some(97.0);
+        assert_eq!(send(pulse, PulseAudience::Hidden), 1, "a meter moved");
+        pulse.pressure = sysload::PressureInput::Critical;
+        assert_eq!(send(pulse, PulseAudience::Hidden), 2, "pressure rose");
+        assert_eq!(send(pulse, PulseAudience::Hidden), 2, "said once");
+
+        pulse.pressure = sysload::PressureInput::Normal;
+        assert_eq!(send(pulse, PulseAudience::Asleep), 2, "nobody listens");
+        assert!(gate.suppressed.load(Ordering::SeqCst));
     }
 }
 

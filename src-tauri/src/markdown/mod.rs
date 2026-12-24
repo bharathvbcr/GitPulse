@@ -343,7 +343,7 @@ mod tests {
         std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
         std::fs::write(vault.join("Note.md"), source).unwrap();
         let vault_str = vault.to_str().unwrap();
-        let _ = crate::engine::folder_browse::list_folder_files(vault_str).unwrap();
+        let _ = crate::engine::folder_browse::list_folder_files(vault_str, &|_, _| true).unwrap();
         render(source, Some((vault_str, "Note.md"))).unwrap()
     }
 
@@ -609,7 +609,7 @@ Keep %%text%% and ^block-id and ^[inline] and #tag and ==hi== and [[Wiki]].
         std::fs::write(vault.join("Note.md"), "# Note\n").unwrap();
         let vault_str = vault.to_str().unwrap();
 
-        let _ = crate::engine::folder_browse::list_folder_files(vault_str).unwrap();
+        let _ = crate::engine::folder_browse::list_folder_files(vault_str, &|_, _| true).unwrap();
         let source = "\
 Visible %%hidden%% ==hi== #topic [[Other]] ^blk
 
@@ -653,7 +653,7 @@ Visible %%hidden%% ==hi== #topic [[Other]] ^blk
         std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
         std::fs::write(vault.join("markdown-kitchen-sink.md"), &source).unwrap();
         let vault_str = vault.to_str().unwrap();
-        let _ = crate::engine::folder_browse::list_folder_files(vault_str).unwrap();
+        let _ = crate::engine::folder_browse::list_folder_files(vault_str, &|_, _| true).unwrap();
         let rendered = render(&source, Some((vault_str, "markdown-kitchen-sink.md"))).unwrap();
         let actual = format!("{}\n", serde_json::to_string_pretty(&rendered).unwrap());
         let fixture = harness.join("markdownRender.fixture.json");

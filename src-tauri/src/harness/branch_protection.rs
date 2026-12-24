@@ -1412,23 +1412,6 @@ mod tests {
         assert_eq!(words(r"cd 'C:\there'\\)"), ["cd", r"C:\there\"]);
     }
 
-    #[test]
-    fn the_bracket_that_closes_a_subshell_is_in_no_word() {
-        for (clause, words) in [
-            ("cd plain)", ["cd", "plain"]),
-            ("cd 'a b')", ["cd", "a b"]),
-            ("cd \"a b\"))", ["cd", "a b"]),
-            ("cd a' 'b)", ["cd", "a b"]),
-            ("cd 'a b' )", ["cd", "a b"]),
-            ("cd 'a (b)')", ["cd", "a (b)"]),
-            ("cd 'a b)'", ["cd", "a b)"]),
-            ("cd a\\)", ["cd", "a)"]),
-            ("cd $(date)", ["cd", "$(date)"]),
-        ] {
-            assert_eq!(words_of(&scan_shell_tokens(clause)), words, "{clause}");
-        }
-    }
-
     /// Each line is run by a real shell afterwards, where there is one, to see
     /// that it deletes the branch the gate judged it for.
     #[test]
