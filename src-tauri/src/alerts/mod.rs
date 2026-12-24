@@ -60,9 +60,10 @@ const SNAPSHOT_WRITE_GAP: Duration = Duration::from_millis(100);
 const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024;
 static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Default location of [`STATE_SNAPSHOT_NAME`] in GitPulse's config directory.
+/// Default location of [`STATE_SNAPSHOT_NAME`] in Waylode's state directory,
+/// brought over from its configuration directory when it is still there.
 pub fn default_state_snapshot_path() -> Option<PathBuf> {
-    Some(crate::path_layout::state_dir()?.join(STATE_SNAPSHOT_NAME))
+    crate::path_layout::resolve_state_entry(STATE_SNAPSHOT_NAME)
 }
 
 /// Maximum distinct subagents tracked per parent session in [`HubSessionState`].

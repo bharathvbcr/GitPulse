@@ -67,10 +67,107 @@ export interface ReplayBundleExport {
   bundle_json: string;
 }
 
+/** Mirrors Rust engine::best_of_n::MaviCandidateLauncher::resolve_backend. */
+export const BEST_OF_N_PROVIDERS = ["claude", "codex"] as const;
+
+export type BestOfNProvider = (typeof BEST_OF_N_PROVIDERS)[number];
+
+/** Returns true when `value` matches a backend supported by `MaviCandidateLauncher`. */
+export function isBestOfNProvider(value: string): value is BestOfNProvider {
+  return (BEST_OF_N_PROVIDERS as readonly string[]).includes(value);
+}
+
 export interface BestOfNCandidateSpec {
   label: string;
-  provider: string;
+  provider: BestOfNProvider;
   model: string | null;
+}
+
+export interface CandidatePromotionState {
+  /** True only when the candidate completed and passed CI verification. */
+  canPromote: boolean;
+  /**
+   * True when the candidate finished without passing CI, allowing an explicit
+   * user-confirmed override (`requireCiPass: false`). Never true for in-flight,
+   * promoted, or retired candidates, or for a run that failed with no CI verdict.
+   */
+  canOverrideCi: boolean;
+  /** Short tooltip explaining why standard promotion is disabled, or null when ready. */
+  reason: string | null;
+}
+
+/**
+ * Mirrors the backend promotion gate in `promote_winner` so the UI disables
+ * ineligible candidates up front instead of letting users click through to a
+ * rejected or accidental merge.
+ */
+export function getCandidatePromotionState(candidate: {
+  status: CandidateStatus;
+  ci_passed: boolean | null;
+}): CandidatePromotionState {
+  if (candidate.status === "completed") {
+    if (candidate.ci_passed === true) {
+      return { canPromote: true, canOverrideCi: false, reason: null };
+    }
+    if (candidate.ci_passed === false) {
+      return {
+        canPromote: false,
+        canOverrideCi: true,
+        reason: "CI failed — fix and re-verify, or use Override CI",
+      };
+    }
+    return {
+      canPromote: false,
+      canOverrideCi: true,
+      reason: "Run Verify CI and pass checks before promoting",
+    };
+  }
+  switch (candidate.status) {
+    case "provisioned":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate has not started running yet",
+      };
+    case "running":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Wait for candidate run to finish before promoting",
+      };
+    case "verifying":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "CI verification is currently in progress",
+      };
+    case "failed":
+      // A failed Verify CI also sets this status; a run that failed has no CI verdict.
+      if (candidate.ci_passed === false) {
+        return {
+          canPromote: false,
+          canOverrideCi: true,
+          reason: "CI failed — fix and re-verify, or use Override CI",
+        };
+      }
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate run failed and cannot be promoted",
+      };
+    case "promoted":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate has already been promoted",
+      };
+    case "retired":
+      return {
+        canPromote: false,
+        canOverrideCi: false,
+        reason: "Candidate worktree has been retired",
+      };
+  }
 }
 
 export interface BestOfNCandidateResult {
@@ -86,9 +183,15 @@ export interface BestOfNCandidateResult {
   insertions: number;
   deletions: number;
   dirty_files?: number;
+  /** The lane's files could not all be looked at, so `dirty_files` may be too low. */
+  dirty_unknown?: boolean;
   duration_ms: number;
   cost_usd: number;
   score: number;
+  /** Refs that keep the lane's work after it was retired, oldest first. */
+  saved_refs?: string[];
+  /** Uncommitted and untracked files those refs hold. */
+  saved_files?: number;
 }
 
 export interface BestOfNRaceView {
@@ -134,6 +237,8 @@ export interface RetiredCandidateOutcome {
   worktree_removed: boolean;
   branch_deleted: boolean;
   error: string | null;
+  saved_refs?: string[];
+  saved_files?: number;
 }
 
 /** Mirrors Rust engine::best_of_n::PromotionReport. */
@@ -155,7 +260,8 @@ export interface BestOfNPromoteResponse {
 /**
  * Formats a [`PromotionReport`] into a user-facing status notice (with
  * `commits_merged` and target branch) plus an optional warning when
- * `removal_error` or `branch_error` indicates incomplete teardown.
+ * `removal_error` or `branch_error` indicates incomplete teardown, or a losing
+ * lane could not be retired.
  */
 export function formatPromotionOutcome(
   raceTitle: string,
@@ -173,8 +279,29 @@ export function formatPromotionOutcome(
   if (branchError) {
     warnings.push(`Branch cleanup warning: ${branchError}`);
   }
+  for (const lane of report.retired) {
+    if (lane.error) {
+      warnings.push(`${lane.candidate_id}: ${lane.error}`);
+    }
+  }
   const warning = warnings.length > 0 ? warnings.join(" ") : null;
   return { notice, warning };
+}
+
+/**
+ * What the comparison table says about a lane's uncommitted files, or null when
+ * it was checked and has none.
+ */
+export function uncommittedLabel(
+  row: Pick<ComparisonRow, "dirty_files" | "dirty_unknown">,
+): string | null {
+  const count = row.dirty_files ?? 0;
+  if (row.dirty_unknown) {
+    return count > 0
+      ? `At least ${count} uncommitted, not all files could be checked`
+      : "Couldn't check for uncommitted files";
+  }
+  return count > 0 ? `${count} uncommitted` : null;
 }
 
 /** Mirrors Rust engine::best_of_n::MIN_RACE_CANDIDATES. */
@@ -204,6 +331,8 @@ export interface ComparisonRow {
   insertions: number;
   deletions: number;
   dirty_files?: number;
+  /** The lane's files could not all be looked at, so `dirty_files` may be too low. */
+  dirty_unknown?: boolean;
   duration_ms: number;
   cost_usd: number;
   score: number;
@@ -278,11 +407,13 @@ export function promoteBestOfNWinner(
   repoPath: string,
   raceId: string,
   candidateId: string,
+  requireCiPass?: boolean,
 ): Promise<BestOfNPromoteResponse> {
   return invoke<BestOfNPromoteResponse>("cmd_best_of_n_promote", {
     repoPath,
     raceId,
     candidateId,
+    ...(requireCiPass !== undefined ? { requireCiPass } : {}),
   });
 }
 
@@ -322,11 +453,13 @@ export function getBestOfNCandidateCompareFiles(
   repoPath: string,
   from: string,
   to: string,
+  worktreePath?: string,
 ): Promise<CompareFiles> {
   return invoke<CompareFiles>("cmd_get_compare_files", {
     repoPath,
     from,
     to,
+    ...(worktreePath ? { worktreePath } : {}),
   });
 }
 
@@ -335,12 +468,14 @@ export function getBestOfNCandidateCompareDiff(
   from: string,
   to: string,
   filePath?: string,
+  worktreePath?: string,
 ): Promise<DiffPayload> {
   return invoke<DiffPayload>("cmd_get_compare_diff", {
     repoPath,
     from,
     to,
     ...(filePath ? { filePath } : {}),
+    ...(worktreePath ? { worktreePath } : {}),
   });
 }
 
@@ -407,16 +542,24 @@ export function formatDurationMs(ms: number): string {
 
 /**
  * Normalizes candidate specifications before invoking `startBestOfNRace`,
- * trimming labels/providers and converting blank model strings to `null`.
+ * trimming labels, trimming/lowercasing and validating providers against
+ * `BEST_OF_N_PROVIDERS` (matching `MaviCandidateLauncher::resolve_backend`),
+ * and converting blank model strings to `null`.
  */
 export function normalizeCandidateSpecs(
-  specs: readonly BestOfNCandidateSpec[],
+  specs: readonly { label: string; provider: string; model: string | null }[],
 ): BestOfNCandidateSpec[] {
   return specs.map((spec) => {
     const trimmedModel = spec.model?.trim() ?? "";
+    const normalizedProvider = spec.provider.trim().toLowerCase();
+    if (!isBestOfNProvider(normalizedProvider)) {
+      throw new Error(
+        `Unsupported Best-of-N provider "${spec.provider.trim() || "(empty)"}". Supported providers: ${BEST_OF_N_PROVIDERS.join(", ")}.`,
+      );
+    }
     return {
       label: spec.label.trim(),
-      provider: spec.provider.trim(),
+      provider: normalizedProvider,
       model: trimmedModel.length > 0 ? trimmedModel : null,
     };
   });
@@ -465,6 +608,7 @@ export function syncMatrixWithRaceUpdate(
           insertions: cand.insertions,
           deletions: cand.deletions,
           dirty_files: cand.dirty_files ?? row.dirty_files ?? 0,
+          dirty_unknown: cand.dirty_unknown ?? row.dirty_unknown ?? false,
           duration_ms: cand.duration_ms,
           cost_usd: cand.cost_usd,
           score: cand.score,

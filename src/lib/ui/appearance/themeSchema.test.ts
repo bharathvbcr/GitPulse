@@ -432,3 +432,11 @@ describe("exportTheme", () => {
     expect(exported.ok && exported.theme.schema).toBe(THEME_SCHEMA_ID);
   });
 });
+
+describe("validateTheme: terminal colour maps", () => {
+  it("keeps the named ANSI colours and rejects a value that is not a colour", () => {
+    const result = validateTheme({ ...MINIMAL, ansi: { red: "#ff0000" } });
+    expect(result.ok && result.theme.ansi).toEqual({ red: "#ff0000" });
+    expect(paths({ ...MINIMAL, ansi: { red: "not-a-colour" } })).toEqual(["ansi.red"]);
+  });
+});

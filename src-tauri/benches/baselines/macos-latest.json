@@ -2714,58 +2714,28 @@
         }
       }
     },
-    "worktree_cache_budget": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+    "work_snapshot_50_worktrees": {
+      "commit": "a917dc6490117ce92365b3ed4968ca3955222338",
       "smoke": true,
-      "cpu_count": 3,
+      "cpu_count": 18,
       "load1": null,
       "rows": {
-        "baseline_uncapped_100_branches": {
+        "legacy double scan (dirty + collision_risk, 50 wt)": {
           "n": 3,
           "time_gated": false,
           "min_ns": 1,
           "counters": {
-            "branches": 100
+            "overlaps": 1,
+            "status_scans": 100
           }
         },
-        "baseline_uncapped_10_branches": {
+        "single_pass build_work_snapshot (50 wt)": {
           "n": 3,
           "time_gated": false,
           "min_ns": 1,
           "counters": {
-            "branches": 10
-          }
-        },
-        "baseline_uncapped_50_branches": {
-          "n": 3,
-          "time_gated": false,
-          "min_ns": 1,
-          "counters": {
-            "branches": 50
-          }
-        },
-        "budgeted_lru_100_branches": {
-          "n": 3,
-          "time_gated": false,
-          "min_ns": 1,
-          "counters": {
-            "branches": 100
-          }
-        },
-        "budgeted_lru_10_branches": {
-          "n": 3,
-          "time_gated": false,
-          "min_ns": 1,
-          "counters": {
-            "branches": 10
-          }
-        },
-        "budgeted_lru_50_branches": {
-          "n": 3,
-          "time_gated": false,
-          "min_ns": 1,
-          "counters": {
-            "branches": 50
+            "overlaps": 1,
+            "status_scans": 50
           }
         }
       }

@@ -17,9 +17,9 @@
 //!
 //! Every limit is a typed skip ([`SkipReason`]), never a silent omission: a
 //! file over the per-file cap, a file the byte budget could not hold, a file
-//! that could not be read, and everything past the time limit. A file whose
-//! bytes are binary is read like any other, as the commit gate reads a staged
-//! binary blob, so a key cannot pass here and fail there.
+//! that could not be read, a database file, and everything past the time limit.
+//! Any other file whose bytes are binary is read like the rest, as the commit
+//! gate reads a staged binary blob, so a key cannot pass here and fail there.
 
 use super::{note_scan_completed, BlobLines, SkipReason, Tally};
 use crate::engine::git_cli::git;
@@ -180,7 +180,9 @@ pub fn scan_worktree(repo: &Path, limits: WorktreeLimits) -> Result<WorktreeScan
             continue;
         }
         let size = meta.len();
-        if size > limits.file_bytes {
+        if crate::fs_entry::is_database_path(&full) {
+            tally.skip(&file.path, SkipReason::Database, Some(size));
+        } else if size > limits.file_bytes {
             tally.skip(&file.path, SkipReason::Oversized, Some(size));
         } else if size > budget_left {
             tally.skip(&file.path, SkipReason::BudgetExhausted, Some(size));

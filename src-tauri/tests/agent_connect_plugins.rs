@@ -1,6 +1,8 @@
 //! Integration tests for unified offline plugin installation in `agent_connect`
 //! and the canonical OS-aware Rust setup prompt builder.
 
+mod common;
+
 use std::ffi::OsString;
 use waylode_lib::agent_connect::{
     apply, build_plan, build_setup_prompt_for_os, AgentCommand, CliRun, CliRunner, CommandMode,
@@ -45,6 +47,7 @@ fn sample_plan(mcp: &str, hook: &str) -> ConnectPlan {
 
 #[test]
 fn windows_setup_prompt_uses_powershell_and_offline_plugins() {
+    common::unmetered_spawns();
     let plan = sample_plan(
         r"C:\Program Files\Waylode's App\waylode-mcp.exe",
         r"C:\Program Files\Waylode's App\waylode-hook.exe",
@@ -82,6 +85,7 @@ fn windows_setup_prompt_uses_powershell_and_offline_plugins() {
 
 #[test]
 fn posix_setup_prompt_uses_shell_quote_and_offline_plugins_first() {
+    common::unmetered_spawns();
     let plan = sample_plan("/My Apps/it's/waylode-mcp", "/My Apps/it's/waylode-hook");
     let prompt = build_setup_prompt_for_os(&plan, PromptOs::Posix);
 
@@ -116,6 +120,7 @@ fn posix_setup_prompt_uses_shell_quote_and_offline_plugins_first() {
 
 #[test]
 fn default_connect_options_keep_include_plugins_false() {
+    common::unmetered_spawns();
     let opts = ConnectOptions::default();
     assert!(!opts.include_plugins);
     assert_eq!(opts.plugin_operation, None);
@@ -123,6 +128,7 @@ fn default_connect_options_keep_include_plugins_false() {
 
 #[test]
 fn include_plugins_plan_and_apply_installs_offline_cursor_bundle() {
+    common::unmetered_spawns();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let bundle = dir.path().join("Waylode.app/Contents/MacOS");
@@ -190,6 +196,7 @@ fn include_plugins_plan_and_apply_installs_offline_cursor_bundle() {
 
 #[test]
 fn include_plugins_fails_closed_when_path_missing_or_plugin_dir_unowned() {
+    common::unmetered_spawns();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let bundle = dir.path().join("Waylode.app/Contents/MacOS");
@@ -238,7 +245,8 @@ fn include_plugins_fails_closed_when_path_missing_or_plugin_dir_unowned() {
 
     let shadow_bin = dir.path().join("shadow-bin");
     std::fs::create_dir_all(&shadow_bin).unwrap();
-    std::fs::write(shadow_bin.join("waylode-mcp"), b"#!/bin/sh\n# stale").unwrap();
+    let shadow = format!("waylode-mcp{}", std::env::consts::EXE_SUFFIX);
+    std::fs::write(shadow_bin.join(shadow), b"#!/bin/sh\n# stale").unwrap();
     let shadowed_path = std::env::join_paths([&shadow_bin, &local_bin]).unwrap();
     let shadowed_env = ConnectEnv {
         path_env: Some(shadowed_path),

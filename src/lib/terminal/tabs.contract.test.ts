@@ -99,6 +99,13 @@ describe("session notification defaults", () => {
       rustDefaults[key] = value.trim() === "true" ? true : value.trim() === "false" ? false
         : value.trim() === "None" ? null : value.trim();
     }
+    // Keys a newer version wrote are kept in a flattened map. Flattened and
+    // empty, it puts no key on the wire, so the default has no `extra` there.
+    expect(toolConfig).toMatch(
+      /pub struct SessionAlertSettings \{[^}]*#\[serde\(flatten, default\)\]\s*pub extra: serde_json::Map</,
+    );
+    expect(rustDefaults.extra).toBe("serde_json::Map::new()");
+    delete rustDefaults.extra;
     expect(rustDefaults).toEqual({ ...DEFAULT_SESSION_ALERT_SETTINGS });
   });
 });

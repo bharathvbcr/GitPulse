@@ -14,7 +14,7 @@
 //! GitPulse does not tokenise the command line. `hooks::judge_command` hands the
 //! raw string to the Manvi harness (`check_command_in_scope`), and quoting, pipes and
 //! `--project-root` are Manvi's to read. So the decision pinned here is the
-//! decision of the *hook with no harness*: `GITPULSE_MANVI_BIN` names a file that
+//! decision of the *hook with no harness*: `WAYLODE_MANVI_BIN` names a file that
 //! does not exist, so the result does not depend on whether this machine has
 //! Manvi. With no harness every line gets the same answer: no `permissionDecision`
 //! (the host's own permission rules run) and a `systemMessage` saying the command
@@ -24,7 +24,7 @@
 //! `path.outside_root` for a write whose `--project-root` is outside the repository)
 //! is what the card observed on 2026-11-18 in an interactive session. It is
 //! NOT pinned by the default run. The `#[ignore]`d test at the bottom asks it of a
-//! real harness (run it with `GITPULSE_MANVI_BIN=<manvi>`); on the machine this
+//! real harness (run it with `WAYLODE_MANVI_BIN=<manvi>`); on the machine this
 //! was written on it did not reproduce the refusal: see that test.
 
 mod common;
@@ -114,11 +114,10 @@ impl World {
         let mut child = Command::new(HOOK)
             .arg("command-gate")
             .env(waylode_lib::logging::LOG_DIR_ENV, &self.logs)
-            .env("HOME", &self.home)
+            .envs(hermetic_env::profile_vars(&self.home))
             .env("TMPDIR", self.home.join("tmp"))
-            .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("GITPULSE_TOOL_CONFIG", self.home.join("tools.json"))
-            .env("GITPULSE_MANVI_BIN", manvi)
+            .env("WAYLODE_MANVI_BIN", manvi)
             .env_remove("GITPULSE_LEASE_BIN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -224,7 +223,7 @@ fn with_no_harness_every_dev_tool_call_and_gitpulse_mcp_line_is_unjudged_and_say
 }
 
 /// The card's observation, asked of a real harness. Ignored: it needs a
-/// `manvi` binary (`GITPULSE_MANVI_BIN`), and its answers are the harness's,
+/// `manvi` binary (`WAYLODE_MANVI_BIN` or `GITPULSE_MANVI_BIN`), and its answers are the harness's,
 /// not GitPulse's. Pinned against the Manvi installed on the machine this was
 /// written on (version stamp unknown), so a different Manvi can move it.
 ///
@@ -243,12 +242,12 @@ fn with_no_harness_every_dev_tool_call_and_gitpulse_mcp_line_is_unjudged_and_say
 ///   seen in an interactive session, so a bound checkout or another Manvi build
 ///   may produce it; neither is reproduced here.
 #[test]
-#[ignore = "needs GITPULSE_MANVI_BIN naming a manvi build; answers are the harness's"]
+#[ignore = "needs WAYLODE_MANVI_BIN (or GITPULSE_MANVI_BIN) naming a manvi build; answers are the harness's"]
 fn with_manvi_dev_tool_call_is_admitted_silently_except_an_outside_project_root() {
     let world = World::new();
-    let manvi = PathBuf::from(
-        std::env::var("GITPULSE_MANVI_BIN").expect("GITPULSE_MANVI_BIN names the harness"),
-    );
+    let (_, manvi) = hermetic_env::manvi_under_test()
+        .expect("WAYLODE_MANVI_BIN or GITPULSE_MANVI_BIN names the harness");
+    let manvi = PathBuf::from(manvi);
     let serial = hermetic_env::env_serial();
     let _home = hermetic_env::bind_env(&serial).set("HOME", &world.home);
     for trusted in [false, true] {

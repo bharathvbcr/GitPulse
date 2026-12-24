@@ -7,8 +7,8 @@ use std::process::Command as StdCommand;
 use std::time::Instant;
 use waylode_lib::analyzer::LocCounter;
 use waylode_lib::diff::{
-    compute_word_diff, ConflictResolver, DiffLineType, FilePatch, PatchBuilder, UnifiedDiffHunk,
-    UnifiedDiffLine,
+    compute_word_diff, ConflictResolver, DiffLineType, FilePatch, IndexEntry, PatchBuilder,
+    UnifiedDiffHunk, UnifiedDiffLine,
 };
 use waylode_lib::engine::{GitReader, GitWriter};
 use waylode_lib::graph::{LaneSolver, RawCommitNode};
@@ -98,7 +98,9 @@ fn selective_staging_applies_a_valid_patch_to_the_index() {
     };
     PatchBuilder::validate_file_patch(&file_patch).expect("patch must validate");
     let patch = PatchBuilder::build_selective_patch(&file_patch, true);
-    GitWriter::apply_patch_to_index(repo.path().to_str().unwrap(), &patch)
+    // The id of the base file's content, as a diff would show it.
+    let shown = IndexEntry::shown_by(&file_patch, true, "83021ca");
+    GitWriter::apply_patch_to_index(repo.path().to_str().unwrap(), &patch, &shown)
         .expect("apply patch to index");
 
     let staged = StdCommand::new("git")

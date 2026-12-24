@@ -446,16 +446,21 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_github_pr_cluster, cmd_github_pr_plan_dry_run, and
     // cmd_github_pr_execute_plan.
     // 524 with cmd_resolve_repo_paths_batch (the boot coordinator's one-call path resolution).
-    // 525 with cmd_set_task_planned_symbols (structured dc-store planned_symbols write endpoint).
-    // 533 with the 7 cmd_updater_* commands; 535 on main with
-    // cmd_fetch_prune_tags_preview and cmd_host_load_history;
-    // 538 on main with cmd_browser_settings, cmd_browser_settings_save, and
-    // post-land auto-restack; 531 after pruning the 7 dead non-updater commands
-    // (cmd_research_runtime_status, cmd_docs_rename, cmd_docs_status,
-    // cmd_non_standard_ref_inventory, cmd_isolation_resign_and_push_lane,
-    // cmd_best_of_n_record_run, cmd_ledger_status).
+    // 533 with branch force-move and orphan creation (cmd_force_move_branch,
+    // cmd_create_orphan_branch) and the repository config panel (cmd_list_repo_config,
+    // cmd_set_repo_config, cmd_unset_repo_config, cmd_read_git_exclude, cmd_write_git_exclude).
+    // 535 with cmd_fetch_prune_tags_preview (which tags a pruning fetch would delete)
+    // and cmd_host_load_history.
+    // 540 with cmd_land_queue_status, cmd_post_land_restacks, cmd_undo_post_land_restack,
+    // cmd_acknowledge_post_land_restack and cmd_set_post_land_restack.
+    // 542 with cmd_plan_restack and cmd_restack_unavailable, asked before a restack by hand.
+    // 535 after pruning 7 commands nothing in the UI reached (cmd_research_runtime_status,
+    // cmd_docs_rename, cmd_docs_status, cmd_non_standard_ref_inventory,
+    // cmd_isolation_resign_and_push_lane, cmd_best_of_n_record_run, cmd_ledger_status).
+    // 537 with cmd_browser_settings and cmd_browser_settings_save (whether Browser
+    // sessions open any website or local addresses only).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(531);
+    expect(found.size).toBe(537);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

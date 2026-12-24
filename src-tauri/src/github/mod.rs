@@ -856,8 +856,27 @@ fn check_state_is_failure(state: &str) -> bool {
 fn check_state_is_pending(state: &str) -> bool {
     matches!(
         state,
-        "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING"
+        "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING" | "REQUESTED"
     )
+}
+
+/// The terminal states that do not block. `SKIPPED` and `NEUTRAL` are
+/// non-blocking by GitHub's own rules; a state in none of the three lists is
+/// one we do not know and must never read as passing. `COMPLETED` is such a one:
+/// it is a status, read only when the check has no conclusion.
+fn check_state_is_passing(state: &str) -> bool {
+    matches!(state, "SUCCESS" | "NEUTRAL" | "SKIPPED")
+}
+
+/// A string property of a check entry, with `null` and `""` read as absent: a
+/// CheckRun in progress carries an empty conclusion, and the fallback to
+/// `status` must still happen.
+fn check_str<'a>(check: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    check
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn summarize_checks(value: &Option<serde_json::Value>) -> String {
@@ -875,11 +894,9 @@ fn summarize_checks(value: &Option<serde_json::Value>) -> String {
     let mut failed = false;
     let mut unknown = false;
     for check in &checks {
-        let state = check
-            .get("state")
-            .or_else(|| check.get("conclusion"))
-            .or_else(|| check.get("status"))
-            .and_then(|s| s.as_str())
+        let state = check_str(check, "state")
+            .or_else(|| check_str(check, "conclusion"))
+            .or_else(|| check_str(check, "status"))
             .unwrap_or("")
             .to_ascii_uppercase();
         if state.is_empty() {
@@ -890,9 +907,9 @@ fn summarize_checks(value: &Option<serde_json::Value>) -> String {
             failed = true;
         } else if check_state_is_pending(&state) {
             pending = true;
+        } else if !check_state_is_passing(&state) {
+            unknown = true;
         }
-        // SUCCESS / NEUTRAL / SKIPPED / COMPLETED fall through as passing:
-        // a rollup of only those genuinely has nothing red or in flight.
     }
     if failed {
         "failure".into()
@@ -2965,7 +2982,7 @@ fn classify_check_bucket(status: &str, conclusion: &str) -> String {
         "pending".into()
     } else if matches!(effective, "SKIPPED" | "NEUTRAL") {
         "skipping".into()
-    } else if matches!(effective, "SUCCESS" | "COMPLETED") {
+    } else if check_state_is_passing(effective) {
         "pass".into()
     } else {
         "unknown".into()
@@ -2990,21 +3007,13 @@ pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun
             .and_then(Value::as_str)
             .map(sanitize_gh_title)
             .unwrap_or_default();
-        let raw_status = entry
-            .get("status")
-            .and_then(Value::as_str)
+        let raw_status = check_str(entry, "status")
             .unwrap_or("")
             .to_ascii_uppercase();
-        let raw_conclusion = entry
-            .get("conclusion")
-            .and_then(Value::as_str)
+        let raw_conclusion = check_str(entry, "conclusion")
             .unwrap_or("")
             .to_ascii_uppercase();
-        let raw_state = entry
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_uppercase();
+        let raw_state = check_str(entry, "state").unwrap_or("").to_ascii_uppercase();
 
         // StatusContext entries only carry `state` (`SUCCESS`, `FAILURE`, `PENDING`, `ERROR`).
         let (status, conclusion) = if raw_status.is_empty() && raw_conclusion.is_empty() {
@@ -3444,33 +3453,144 @@ pub fn build_radar_check_request(
     let total_conflicts = claim_count + semantic_count + odb_confirmed;
     let incomplete = report.truncated || !report.scan_errors.is_empty() || odb_unknown > 0;
 
-    let (title, summary) = if total_conflicts > 0 {
-        (
-            format!("Collision radar detected {total_conflicts} conflict(s)"),
-            format!(
-                "Active parallel-agent collisions found: {odb_confirmed} ODB merge, \
-                 {claim_count} claim, {semantic_count} semantic across {} scanned worktree(s).",
-                report.worktrees_scanned
-            ),
-        )
-    } else if incomplete {
-        (
-            "Collision radar scan was incomplete".to_string(),
-            format!(
-                "No conflicts found in scanned worktrees, but scan was incomplete \
-                 (truncated={}, scan_errors={}, unknown_odb={odb_unknown}).",
-                report.truncated,
-                report.scan_errors.len()
-            ),
-        )
+    let (title, summary, check_conclusion, status_state) = if let Some(ref verdict) =
+        report.gate_verdict
+    {
+        let effective_fail_on_incomplete = options.fail_on_incomplete || verdict.fail_on_incomplete;
+        let blocking = verdict.blocking_conflicts;
+        let advisory = verdict.advisory_conflicts;
+        let verdict_incomplete = verdict.incomplete || incomplete;
+        let is_failed = matches!(
+            verdict.decision,
+            crate::engine::agent_bus::RadarGateDecision::Fail
+        ) || blocking > 0;
+        let is_incomplete = !is_failed
+            && (matches!(
+                verdict.decision,
+                crate::engine::agent_bus::RadarGateDecision::Incomplete
+            ) || verdict_incomplete);
+
+        let fail_on_label = if verdict.fail_on.is_empty() {
+            "none".to_string()
+        } else {
+            verdict.fail_on.join(", ")
+        };
+
+        let (t, s) = if is_failed {
+            (
+                format!("Collision radar detected {blocking} blocking conflict(s)"),
+                format!(
+                    "Blocking parallel-agent collisions for fail-on [{fail_on_label}]: \
+                     {blocking} blocking, {advisory} advisory ({odb_confirmed} ODB merge, \
+                     {claim_count} claim, {semantic_count} semantic) across {} scanned worktree(s).",
+                    report.worktrees_scanned
+                ),
+            )
+        } else if is_incomplete {
+            (
+                "Collision radar scan was incomplete".to_string(),
+                format!(
+                    "No blocking conflicts for fail-on [{fail_on_label}] ({advisory} advisory), \
+                     but scan was incomplete (truncated={}, scan_errors={}, unknown_odb={odb_unknown}).",
+                    report.truncated,
+                    report.scan_errors.len()
+                ),
+            )
+        } else if advisory > 0 {
+            (
+                format!("Collision radar passed ({advisory} advisory conflict(s))"),
+                format!(
+                    "No blocking collisions for fail-on [{fail_on_label}]; {advisory} advisory \
+                     conflict(s) ({odb_confirmed} ODB merge, {claim_count} claim, \
+                     {semantic_count} semantic) across {} scanned worktree(s).",
+                    report.worktrees_scanned
+                ),
+            )
+        } else {
+            (
+                "Collision radar clean".to_string(),
+                format!(
+                    "No claim, semantic, or ODB merge collisions across {} scanned worktree(s).",
+                    report.worktrees_scanned
+                ),
+            )
+        };
+
+        let conclusion = if is_failed {
+            "failure"
+        } else if is_incomplete {
+            if effective_fail_on_incomplete {
+                "failure"
+            } else {
+                "neutral"
+            }
+        } else {
+            "success"
+        };
+        let state = if is_failed {
+            "failure"
+        } else if is_incomplete {
+            if effective_fail_on_incomplete {
+                "failure"
+            } else {
+                "error"
+            }
+        } else {
+            "success"
+        };
+        (t, s, conclusion, state)
     } else {
-        (
-            "Collision radar clean".to_string(),
-            format!(
-                "No claim, semantic, or ODB merge collisions across {} scanned worktree(s).",
-                report.worktrees_scanned
-            ),
-        )
+        let (t, s) = if total_conflicts > 0 {
+            (
+                format!("Collision radar detected {total_conflicts} conflict(s)"),
+                format!(
+                    "Active parallel-agent collisions found: {odb_confirmed} ODB merge, \
+                     {claim_count} claim, {semantic_count} semantic across {} scanned worktree(s).",
+                    report.worktrees_scanned
+                ),
+            )
+        } else if incomplete {
+            (
+                "Collision radar scan was incomplete".to_string(),
+                format!(
+                    "No conflicts found in scanned worktrees, but scan was incomplete \
+                     (truncated={}, scan_errors={}, unknown_odb={odb_unknown}).",
+                    report.truncated,
+                    report.scan_errors.len()
+                ),
+            )
+        } else {
+            (
+                "Collision radar clean".to_string(),
+                format!(
+                    "No claim, semantic, or ODB merge collisions across {} scanned worktree(s).",
+                    report.worktrees_scanned
+                ),
+            )
+        };
+        let conclusion = if total_conflicts > 0 {
+            "failure"
+        } else if incomplete {
+            if options.fail_on_incomplete {
+                "failure"
+            } else {
+                "neutral"
+            }
+        } else {
+            "success"
+        };
+        let state = if total_conflicts > 0 {
+            "failure"
+        } else if incomplete {
+            if options.fail_on_incomplete {
+                "failure"
+            } else {
+                "error"
+            }
+        } else {
+            "success"
+        };
+        (t, s, conclusion, state)
     };
 
     let mut details_lines = Vec::new();
@@ -3531,22 +3651,11 @@ pub fn build_radar_check_request(
 
     let (endpoint, payload) = match target {
         RadarCheckTarget::CheckRun => {
-            let conclusion = if total_conflicts > 0 {
-                "failure"
-            } else if incomplete {
-                if options.fail_on_incomplete {
-                    "failure"
-                } else {
-                    "neutral"
-                }
-            } else {
-                "success"
-            };
             let mut body = serde_json::json!({
                 "name": name,
                 "head_sha": sha,
                 "status": "completed",
-                "conclusion": conclusion,
+                "conclusion": check_conclusion,
                 "output": {
                     "title": title,
                     "summary": summary,
@@ -3566,22 +3675,11 @@ pub fn build_radar_check_request(
             )
         }
         RadarCheckTarget::CommitStatus => {
-            let state = if total_conflicts > 0 {
-                "failure"
-            } else if incomplete {
-                if options.fail_on_incomplete {
-                    "failure"
-                } else {
-                    "error"
-                }
-            } else {
-                "success"
-            };
             // GitHub Commit Status description has a 140-character limit.
             let description = truncate_chars(&summary, 140);
             let mut body = serde_json::json!({
                 "context": name,
-                "state": state,
+                "state": status_state,
                 "description": description,
             });
             if let Some(url) = options
@@ -3869,6 +3967,31 @@ pub enum PrMergeMethod {
     Rebase,
 }
 
+/// Side of a pull-request diff an inline review comment attaches to, matching
+/// the GitHub REST Pull Request Reviews API (`LEFT` for deletions, `RIGHT` for
+/// additions and context lines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrReviewCommentSide {
+    #[serde(rename = "LEFT")]
+    Left,
+    #[serde(rename = "RIGHT")]
+    Right,
+}
+
+/// One line- or range-anchored inline comment submitted with a pull-request
+/// review via `gh api repos/{owner}/{repo}/pulls/{number}/reviews`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviewComment {
+    pub path: String,
+    pub line: u32,
+    pub side: PrReviewCommentSide,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_side: Option<PrReviewCommentSide>,
+}
+
 /// An outward-facing pull-request action. Every variant publishes something
 /// on GitHub, so the frontend confirms each one before sending it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3893,6 +4016,14 @@ pub enum PrAction {
         number: u64,
         verdict: PrReviewVerdict,
         body: String,
+        /// Head commit SHA the inline comments were anchored against. Pinned so
+        /// GitHub rejects stale diffs rather than attaching to an unseen head.
+        #[serde(default)]
+        commit_id: Option<String>,
+        /// Line- or range-anchored inline comments published atomically with
+        /// the review via `gh api` when non-empty.
+        #[serde(default)]
+        comments: Vec<PrReviewComment>,
     },
     /// Merges only if the head is still `head_oid` (`--match-head-commit`).
     Merge {
@@ -3961,11 +4092,35 @@ pub fn pr_action_argv(
             number,
             verdict,
             body,
+            commit_id,
+            comments,
         } => {
             if *number == 0 {
                 return Err("Invalid pull request number".into());
             }
             validate_gh_body("Review", body)?;
+            if !comments.is_empty() {
+                validate_batched_review(commit_id.as_deref(), comments)?;
+                let endpoint = format!(
+                    "repos/{}/{}/pulls/{number}/reviews",
+                    remote.owner, remote.name
+                );
+                let mut api_args = vec![
+                    "gh".to_string(),
+                    "api".to_string(),
+                    "--method".to_string(),
+                    "POST".to_string(),
+                    "-H".to_string(),
+                    "Accept: application/vnd.github+json".to_string(),
+                    "-H".to_string(),
+                    "X-GitHub-Api-Version: 2022-11-28".to_string(),
+                    endpoint,
+                    "--input".to_string(),
+                    "-".to_string(),
+                ];
+                api_args.extend(api_host_flags(remote));
+                return Ok(api_args);
+            }
             let flag = match verdict {
                 PrReviewVerdict::Approve => "--approve",
                 PrReviewVerdict::RequestChanges => "--request-changes",
@@ -4020,19 +4175,237 @@ pub fn pr_action_argv(
     Ok(args)
 }
 
-/// Runs an argv [`pr_action_argv`] built — the same value the gate judged,
-/// never a rebuild of it.
-pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, CommandError> {
-    let repo = validate_repo(repo_path)?;
-    if argv.first().map(String::as_str) != Some("gh")
-        || argv.get(1).map(String::as_str) != Some("pr")
-    {
+fn validate_batched_review(
+    commit_id: Option<&str>,
+    comments: &[PrReviewComment],
+) -> Result<(), CommandError> {
+    if let Some(oid) = commit_id {
+        if !matches!(oid.len(), 40 | 64) || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Review commit_id must be a valid commit SHA".into());
+        }
+    }
+    for comment in comments {
+        let path = comment.path.trim();
+        if path.is_empty() || path.starts_with('/') {
+            return Err("Inline review comment path must be a relative file path".into());
+        }
+        if path
+            .chars()
+            .any(|c| c.is_control() || BIDI_OVERRIDE_CHARS.contains(&c))
+        {
+            return Err("Inline review comment path must not contain control characters".into());
+        }
+        if comment.line == 0 {
+            return Err("Inline review comment line must be at least 1".into());
+        }
+        if let Some(start_line) = comment.start_line {
+            if start_line == 0 || start_line >= comment.line {
+                return Err(
+                    "Inline review comment start_line must be at least 1 and less than line".into(),
+                );
+            }
+        }
+        if comment.body.trim().is_empty() {
+            return Err("Inline review comment body must not be empty".into());
+        }
+        validate_gh_body("Inline review comment", &comment.body)?;
+    }
+    Ok(())
+}
+
+/// Serializes the JSON request body piped to `gh api --input -` when a
+/// [`PrAction`] submits inline review comments, or returns `Ok(None)` when the
+/// action uses `gh pr` CLI flags alone.
+pub fn pr_action_stdin(action: &PrAction) -> Result<Option<Vec<u8>>, CommandError> {
+    let PrAction::Review {
+        verdict,
+        body,
+        commit_id,
+        comments,
+        ..
+    } = action
+    else {
+        return Ok(None);
+    };
+    if comments.is_empty() {
+        return Ok(None);
+    }
+    validate_gh_body("Review", body)?;
+    validate_batched_review(commit_id.as_deref(), comments)?;
+    let event = match verdict {
+        PrReviewVerdict::Approve => "APPROVE",
+        PrReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+        PrReviewVerdict::Comment => "COMMENT",
+    };
+    let serialized_comments: Vec<Value> = comments
+        .iter()
+        .map(|comment| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("path".into(), Value::String(comment.path.clone()));
+            obj.insert("line".into(), Value::Number(comment.line.into()));
+            obj.insert(
+                "side".into(),
+                serde_json::to_value(comment.side).unwrap_or(Value::String("RIGHT".into())),
+            );
+            obj.insert("body".into(), Value::String(comment.body.clone()));
+            if let Some(start_line) = comment.start_line {
+                obj.insert("start_line".into(), Value::Number(start_line.into()));
+                let start_side = comment.start_side.unwrap_or(comment.side);
+                obj.insert(
+                    "start_side".into(),
+                    serde_json::to_value(start_side).unwrap_or(Value::String("RIGHT".into())),
+                );
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    let mut payload = serde_json::Map::new();
+    payload.insert("event".into(), Value::String(event.into()));
+    payload.insert("body".into(), Value::String(body.clone()));
+    if let Some(oid) = commit_id.as_deref().filter(|s| !s.is_empty()) {
+        payload.insert("commit_id".into(), Value::String(oid.to_string()));
+    }
+    payload.insert("comments".into(), Value::Array(serialized_comments));
+    let bytes = serde_json::to_vec(&Value::Object(payload))
+        .map_err(|e| format!("could not serialize pull request review payload: {e}"))?;
+    Ok(Some(bytes))
+}
+
+fn is_valid_github_slug_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_pr_reviews_endpoint(endpoint: &str) -> bool {
+    if endpoint.contains('?') || endpoint.contains('#') || endpoint.contains('\\') {
+        return false;
+    }
+    let parts: Vec<&str> = endpoint.split('/').collect();
+    if parts.len() != 6 {
+        return false;
+    }
+    parts[0] == "repos"
+        && is_valid_github_slug_segment(parts[1])
+        && is_valid_github_slug_segment(parts[2])
+        && parts[3] == "pulls"
+        && !parts[4].is_empty()
+        && parts[4].chars().all(|c| c.is_ascii_digit())
+        && parts[4].parse::<u64>().ok().is_some_and(|n| n > 0)
+        && parts[5] == "reviews"
+}
+
+fn validate_pr_action_argv(argv: &[String], has_stdin: bool) -> Result<bool, CommandError> {
+    if argv.first().map(String::as_str) != Some("gh") {
         return Err("Not a pull-request command".into());
     }
+    match argv.get(1).map(String::as_str) {
+        Some("pr") => Ok(false),
+        Some("api") => {
+            let mut saw_method_post = false;
+            let mut saw_input_stdin = false;
+            let mut endpoint: Option<&str> = None;
+            let mut idx = 2;
+            while idx < argv.len() {
+                match argv[idx].as_str() {
+                    "--method" => {
+                        if saw_method_post || argv.get(idx + 1).map(String::as_str) != Some("POST")
+                        {
+                            return Err("Unsupported gh api pull-request review method".into());
+                        }
+                        saw_method_post = true;
+                        idx += 2;
+                    }
+                    "--input" => {
+                        if saw_input_stdin || argv.get(idx + 1).map(String::as_str) != Some("-") {
+                            return Err("Unsupported gh api pull-request review input".into());
+                        }
+                        saw_input_stdin = true;
+                        idx += 2;
+                    }
+                    "-H" => {
+                        let Some(header) = argv.get(idx + 1) else {
+                            return Err("Missing gh api header value".into());
+                        };
+                        if header.trim().is_empty() {
+                            return Err("Empty gh api header value".into());
+                        }
+                        idx += 2;
+                    }
+                    "--hostname" => {
+                        let Some(host) = argv.get(idx + 1) else {
+                            return Err("Missing gh api hostname value".into());
+                        };
+                        if host.trim().is_empty() || host.starts_with('-') {
+                            return Err("Invalid gh api hostname value".into());
+                        }
+                        idx += 2;
+                    }
+                    token if token.starts_with('-') => {
+                        return Err(format!(
+                            "Unsupported gh api flag in pull-request action: {token}"
+                        )
+                        .into());
+                    }
+                    token => {
+                        if endpoint.is_some() || !is_pr_reviews_endpoint(token) {
+                            return Err("Not a pull-request review API endpoint".into());
+                        }
+                        endpoint = Some(token);
+                        idx += 1;
+                    }
+                }
+            }
+            if !saw_method_post || !saw_input_stdin || endpoint.is_none() || !has_stdin {
+                return Err("Incomplete gh api pull-request review command".into());
+            }
+            Ok(true)
+        }
+        _ => Err("Not a pull-request command".into()),
+    }
+}
+
+/// Runs an argv [`pr_action_argv`] built — the same value the gate judged,
+/// never a rebuild of it. Accepts either `gh pr ...` or a scoped `gh api`
+/// pull-request reviews POST with JSON stdin bytes.
+pub fn run_pr_action(
+    repo_path: &str,
+    argv: &[String],
+    stdin: Option<&[u8]>,
+) -> Result<String, CommandError> {
+    let is_api_review =
+        validate_pr_action_argv(argv, stdin.is_some_and(|bytes| !bytes.is_empty()))?;
+    let repo = validate_repo(repo_path)?;
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
     let refs: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    if is_api_review {
+        let stdin_bytes = stdin.ok_or("Missing JSON payload for pull-request review")?;
+        let out = capture_command_with_stdin(
+            "gh",
+            &refs,
+            Some(&repo),
+            Duration::from_secs(120),
+            &[],
+            stdin_bytes,
+        )?;
+        if !out.success {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(bounded_error(detail).into());
+        }
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) {
+            if let Some(url) = parsed.get("html_url").and_then(Value::as_str) {
+                return Ok(url.trim().to_string());
+            }
+        }
+        return Ok(String::new());
+    }
     let stdout = run_command_in("gh", &refs, Duration::from_secs(120), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
@@ -4935,6 +5308,81 @@ mod tests {
         assert_eq!(summarize_checks(&mixed), "unknown");
     }
 
+    /// Regression: an unrecognized state used to fall through as passing, and a
+    /// JSON `null` conclusion hid the `status` that says the run is in flight.
+    #[test]
+    fn unrecognized_and_null_check_states_fail_closed() {
+        let bogus = Some(serde_json::json!([{"status": "COMPLETED", "conclusion": "BOGUS_STATE"}]));
+        assert_eq!(summarize_checks(&bogus), "unknown");
+        let bogus_beside_pass = Some(serde_json::json!([
+            {"conclusion": "SUCCESS"},
+            {"state": "MYSTERY"}
+        ]));
+        assert_eq!(summarize_checks(&bogus_beside_pass), "unknown");
+        let in_progress = Some(serde_json::json!([{"status": "IN_PROGRESS", "conclusion": null}]));
+        assert_eq!(summarize_checks(&in_progress), "pending");
+        let requested = Some(serde_json::json!([{"status": "REQUESTED", "conclusion": null}]));
+        assert_eq!(summarize_checks(&requested), "pending");
+        let all_null = Some(serde_json::json!([{"status": null, "conclusion": null}]));
+        assert_eq!(summarize_checks(&all_null), "unknown");
+        for conclusion in [serde_json::Value::Null, serde_json::json!("")] {
+            let ended = Some(serde_json::json!([
+                {"status": "COMPLETED", "conclusion": conclusion},
+                {"status": "COMPLETED", "conclusion": "SUCCESS"}
+            ]));
+            assert_eq!(summarize_checks(&ended), "unknown", "{conclusion}");
+        }
+        let skipped_neutral = Some(serde_json::json!([
+            {"status": "COMPLETED", "conclusion": "SKIPPED"},
+            {"status": "COMPLETED", "conclusion": "NEUTRAL"},
+            {"status": "COMPLETED", "conclusion": "SUCCESS"}
+        ]));
+        assert_eq!(summarize_checks(&skipped_neutral), "success");
+    }
+
+    /// The list of checks and the summary above it read the same states the same way.
+    #[test]
+    fn a_completed_check_with_no_conclusion_is_not_a_pass() {
+        let bucket = |check: serde_json::Value| {
+            parse_check_runs(&Some(serde_json::json!([check])))[0]
+                .bucket
+                .clone()
+        };
+        for conclusion in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!(" "),
+        ] {
+            let check = serde_json::json!({"status": "COMPLETED", "conclusion": conclusion});
+            assert_eq!(bucket(check), "unknown", "{conclusion}");
+        }
+        for (check, expected) in [
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "SUCCESS"}),
+                "pass",
+            ),
+            (serde_json::json!({"state": "SUCCESS"}), "pass"),
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "NEUTRAL"}),
+                "skipping",
+            ),
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "STALE"}),
+                "fail",
+            ),
+            (
+                serde_json::json!({"status": "IN_PROGRESS", "conclusion": ""}),
+                "pending",
+            ),
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "NEW"}),
+                "unknown",
+            ),
+        ] {
+            assert_eq!(bucket(check.clone()), expected, "{check}");
+        }
+    }
+
     #[test]
     fn test_parse_ghes_https_url() {
         // Parsing is host-agnostic: any git host with owner/repo parses.
@@ -5058,6 +5506,8 @@ mod tests {
             number: 12,
             verdict: PrReviewVerdict::Approve,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert_eq!(
             pr_action_argv(&acme(), &review, None).unwrap(),
@@ -5071,10 +5521,13 @@ mod tests {
                 "acme/gitpulse"
             ]
         );
+        assert!(pr_action_stdin(&review).unwrap().is_none());
         let changes = PrAction::Review {
             number: 12,
             verdict: PrReviewVerdict::RequestChanges,
             body: "-- not a flag".into(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert_eq!(
             pr_action_argv(&acme(), &changes, None).unwrap(),
@@ -5139,6 +5592,8 @@ mod tests {
             number: 3,
             verdict: PrReviewVerdict::Comment,
             body: " ".into(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert!(pr_action_argv(&acme(), &comment, None)
             .unwrap_err()
@@ -5147,6 +5602,8 @@ mod tests {
             number: 0,
             verdict: PrReviewVerdict::Approve,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert!(pr_action_argv(&acme(), &zero, None).is_err());
         for head_oid in ["", "HEAD", &"g".repeat(40), &"a".repeat(39)] {
@@ -5168,7 +5625,172 @@ mod tests {
             validate_issue_payload("", "", &[]).unwrap_err(),
             "Issue title must not be empty"
         );
-        assert!(run_pr_action("/nonexistent", &["gh".into(), "issue".into()]).is_err());
+        assert!(run_pr_action("/nonexistent", &["gh".into(), "issue".into()], None).is_err());
+    }
+
+    #[test]
+    fn pr_action_batched_review_builds_gh_api_argv_and_json_payload() {
+        let oid = "b".repeat(40);
+        let action = PrAction::Review {
+            number: 148,
+            verdict: PrReviewVerdict::RequestChanges,
+            body: String::new(),
+            commit_id: Some(oid.clone()),
+            comments: vec![
+                PrReviewComment {
+                    path: "src/auth.ts".into(),
+                    line: 11,
+                    side: PrReviewCommentSide::Right,
+                    body: "Use typed DomainError here".into(),
+                    start_line: None,
+                    start_side: None,
+                },
+                PrReviewComment {
+                    path: "src/auth.ts".into(),
+                    line: 18,
+                    side: PrReviewCommentSide::Left,
+                    body: "Preserve null check".into(),
+                    start_line: Some(15),
+                    start_side: Some(PrReviewCommentSide::Left),
+                },
+            ],
+        };
+        let argv = pr_action_argv(&acme(), &action, None).unwrap();
+        assert_eq!(
+            argv,
+            [
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "X-GitHub-Api-Version: 2022-11-28",
+                "repos/acme/gitpulse/pulls/148/reviews",
+                "--input",
+                "-"
+            ]
+        );
+        assert!(!argv.iter().any(|arg| arg == "--repo"));
+
+        let ghes = GitHubRepoRef {
+            host: "git.corp.example".into(),
+            owner: "acme".into(),
+            name: "gitpulse".into(),
+        };
+        let ghes_argv = pr_action_argv(&ghes, &action, None).unwrap();
+        assert_eq!(
+            &ghes_argv[ghes_argv.len() - 2..],
+            ["--hostname", "git.corp.example"]
+        );
+
+        let stdin_bytes = pr_action_stdin(&action).unwrap().expect("stdin payload");
+        let parsed: Value = serde_json::from_slice(&stdin_bytes).unwrap();
+        assert_eq!(parsed["event"], "REQUEST_CHANGES");
+        assert_eq!(parsed["body"], "");
+        assert_eq!(parsed["commit_id"], oid);
+        let comments = parsed["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), 2);
+        assert_eq!(comments[0]["path"], "src/auth.ts");
+        assert_eq!(comments[0]["line"], 11);
+        assert_eq!(comments[0]["side"], "RIGHT");
+        assert!(comments[0].get("start_line").is_none());
+        assert_eq!(comments[1]["start_line"], 15);
+        assert_eq!(comments[1]["start_side"], "LEFT");
+        assert_eq!(comments[1]["line"], 18);
+        assert_eq!(comments[1]["side"], "LEFT");
+    }
+
+    #[test]
+    fn run_pr_action_accepts_scoped_reviews_api_and_rejects_arbitrary_paths() {
+        let valid_argv: Vec<String> = [
+            "gh",
+            "api",
+            "--method",
+            "POST",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "X-GitHub-Api-Version: 2022-11-28",
+            "repos/acme/gitpulse/pulls/42/reviews",
+            "--input",
+            "-",
+            "--hostname",
+            "git.corp.example",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(validate_pr_action_argv(&valid_argv, true).unwrap());
+        // run_pr_action accepts the valid argv and proceeds to repo validation.
+        let err = run_pr_action("/nonexistent", &valid_argv, Some(b"{}")).unwrap_err();
+        assert!(
+            !err.contains("Not a pull-request") && !err.contains("Unsupported gh api"),
+            "expected repo validation error, got: {err:?}"
+        );
+
+        let rejected_cases: &[&[&str]] = &[
+            &[
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/gitpulse/issues/42/comments",
+                "--input",
+                "-",
+            ],
+            &[
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/gitpulse/pulls/42/merge",
+                "--input",
+                "-",
+            ],
+            &[
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/gitpulse/pulls/42/reviews/1/dismissals",
+                "--input",
+                "-",
+            ],
+            &[
+                "gh",
+                "api",
+                "--method",
+                "DELETE",
+                "repos/acme/gitpulse/pulls/42/reviews",
+                "--input",
+                "-",
+            ],
+            &[
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/gitpulse/pulls/42/reviews?extra=1",
+                "--input",
+                "-",
+            ],
+            &["gh", "api", "--method", "POST", "user", "--input", "-"],
+        ];
+        for case in rejected_cases {
+            let argv: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_pr_action_argv(&argv, true).is_err(),
+                "expected rejection for {case:?}"
+            );
+            assert!(
+                run_pr_action("/nonexistent", &argv, Some(b"{}")).is_err(),
+                "expected run_pr_action rejection for {case:?}"
+            );
+        }
+        // Missing stdin is also rejected.
+        assert!(validate_pr_action_argv(&valid_argv, false).is_err());
     }
 
     /// The action enum's wire shape is what the frontend sends.
@@ -7610,6 +8232,7 @@ mod non_ascii_tail_tests {
             odb_merge_conflicts: Vec::new(),
             truncated: false,
             scan_errors: Vec::new(),
+            gate_verdict: None,
         };
         let opts = RadarCheckOptions::default();
 
@@ -7692,6 +8315,64 @@ mod non_ascii_tail_tests {
         )
         .expect("colliding commit status");
         assert_eq!(fail_cs.payload["state"], "failure");
+
+        // 2b. Report with `gate_verdict` from `--fail-on odb`: advisory claim/semantic conflicts
+        //     publish as `success` without failing the PR check.
+        let mut advisory_only = base_report.clone();
+        advisory_only.claim_conflicts.push(ClaimConflict {
+            agent_a: "alice".into(),
+            branch_a: "feat/a".into(),
+            agent_b: "bob".into(),
+            branch_b: "feat/b".into(),
+            overlapping_files: vec!["src/main.rs".into()],
+            overlapping_symbols: vec!["run".into()],
+        });
+        advisory_only.semantic_conflicts.push(SemanticLaneConflict {
+            worktree_a: "/tmp/a".into(),
+            branch_a: Some("feat/a".into()),
+            worktree_b: "/tmp/b".into(),
+            branch_b: Some("feat/b".into()),
+            relation: "caller_callee_1hop".into(),
+            direct_dirty_node_overlap: 0,
+            caller_callee_linked_nodes: 1,
+        });
+        advisory_only.gate_verdict = Some(crate::engine::agent_bus::RadarGateVerdict {
+            fail_on: vec!["odb".to_string()],
+            fail_on_incomplete: false,
+            failed_layers: Vec::new(),
+            blocking_conflicts: 0,
+            advisory_conflicts: 2,
+            blocking_by_layer: crate::engine::agent_bus::RadarLayerCounts::default(),
+            advisory_by_layer: crate::engine::agent_bus::RadarLayerCounts {
+                claim: 1,
+                semantic: 1,
+                odb: 0,
+            },
+            incomplete: false,
+            decision: crate::engine::agent_bus::RadarGateDecision::Pass,
+        });
+        let adv_cr = build_radar_check_request(
+            &remote,
+            sha,
+            &advisory_only,
+            RadarCheckTarget::CheckRun,
+            &opts,
+        )
+        .expect("advisory check run");
+        assert_eq!(adv_cr.payload["conclusion"], "success");
+        assert!(adv_cr.payload["output"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("advisory"));
+        let adv_cs = build_radar_check_request(
+            &remote,
+            sha,
+            &advisory_only,
+            RadarCheckTarget::CommitStatus,
+            &opts,
+        )
+        .expect("advisory commit status");
+        assert_eq!(adv_cs.payload["state"], "success");
 
         // 3. Incomplete report -> `neutral` / `error` by default, `failure` when fail_on_incomplete=true.
         let mut incomplete = base_report;
@@ -7782,6 +8463,7 @@ mod non_ascii_tail_tests {
             }],
             truncated: false,
             scan_errors: Vec::new(),
+            gate_verdict: None,
         };
         let opts = RadarCheckOptions::default();
 

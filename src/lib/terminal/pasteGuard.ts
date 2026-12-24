@@ -87,11 +87,12 @@ export type InsertPlan =
  */
 export function planInsert(raw: string, session: { bracketed: boolean; shell: boolean }): InsertPlan {
   const text = stripPasteMarkers(raw);
-  if (!/[\r\n]/.test(text)) {
-    return { kind: session.shell && session.bracketed ? "paste" : "input", text };
-  }
+  // First, whatever the shape: a dropped file's name can hold ESC or Ctrl+C.
   if (text.match(CONTROL)) {
     return { kind: "refuse", reason: "The text holds control characters, which would act on the session instead of being typed into it." };
+  }
+  if (!/[\r\n]/.test(text)) {
+    return { kind: session.shell && session.bracketed ? "paste" : "input", text };
   }
   if (!session.bracketed) {
     return {

@@ -15,6 +15,7 @@ import {
   defaultTitle,
   commentOnIssue,
   crashHeadline,
+  crashSummary,
   footerLines,
   isQuietCrash,
   loadPreflight,
@@ -494,5 +495,15 @@ describe("the confirmation step", () => {
     const d = deps();
     await commentOnIssue(d as CrashDeps, view(), 42);
     expect(d.comment).toHaveBeenCalledWith({ signature: SIG, issueNumber: 42, body: comment });
+  });
+});
+
+describe("crashSummary", () => {
+  it("says a recovered panic kept running, and an unrecovered one did not", () => {
+    const recovered = crashSummary({ kind: "panic", recovered: true });
+    expect(recovered).toContain("kept running");
+    const fatal = crashSummary({ kind: "panic", recovered: false });
+    expect(fatal).not.toContain("kept running");
+    expect(fatal).not.toBe(recovered);
   });
 });

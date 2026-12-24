@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::fixture::{git, trust_repo};
-use common::{interleave, Case, Report, Sample};
+use common::{cpu_snapshot, interleave, Case, Report, Sample};
 use waylode_lib::engine::git_reader::GitReader;
 use waylode_lib::graph::RefScope;
 use waylode_lib::idle_trim::{current_rss_bytes, run_idle_trim_core};
@@ -37,25 +37,18 @@ fn emit_phase_marker(phase: &str) {
     }
 }
 
+/// This process's own CPU time. A platform that cannot read it has no figure to
+/// report as idle.
+fn self_cpu() -> Duration {
+    cpu_snapshot()
+        .expect("idle_trim_soak needs a platform that reports CPU time")
+        .self_cpu
+}
+
 fn seed_keep_awake_db(dir: &Path) -> PathBuf {
     let db = dir.join("workbench-soak.sqlite");
     let _state = WorkbenchState::bench_for_profile(&db);
     db
-}
-
-fn self_cpu_us() -> u64 {
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    if rc != 0 {
-        return 0;
-    }
-    let user = (usage.ru_utime.tv_sec as u64)
-        .saturating_mul(1_000_000)
-        .saturating_add(usage.ru_utime.tv_usec as u64);
-    let sys = (usage.ru_stime.tv_sec as u64)
-        .saturating_mul(1_000_000)
-        .saturating_add(usage.ru_stime.tv_usec as u64);
-    user.saturating_add(sys)
 }
 
 fn build_tab_repo(root: &std::path::Path, idx: usize) -> PathBuf {
@@ -131,11 +124,11 @@ fn main() {
     report.extend(noise_rows);
 
     let workbench_db = seed_keep_awake_db(temp.path());
-    let sampler_root = temp.path().to_path_buf();
     let repos_pre = repos.clone();
     let repos_post = repos.clone();
     let db_pre = workbench_db.clone();
-    let sampler_root_pre = sampler_root.clone();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let sampler_root_pre = temp.path().to_path_buf();
     let tick_interval = soak / (SOAK_TICKS as u32);
 
     let cases = vec![
@@ -152,7 +145,7 @@ fn main() {
             let active_watchers = watchers.len() as u64;
             emit_phase_marker("pre_hibernation");
             let rss_before = current_rss_bytes();
-            let cpu_before = self_cpu_us();
+            let cpu_before = self_cpu();
             let started = Instant::now();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let mut sensor = OsSensor::new(&sampler_root_pre);
@@ -177,7 +170,7 @@ fn main() {
                 std::thread::sleep(tick_interval);
             }
             let elapsed = started.elapsed();
-            let cpu_delta_us = self_cpu_us().saturating_sub(cpu_before);
+            let cpu_delta_us = self_cpu().saturating_sub(cpu_before).as_micros();
             drop(watchers);
             let idle_cpu_pct = if elapsed.as_micros() > 0 {
                 (cpu_delta_us as f64 / elapsed.as_micros() as f64) * 100.0
@@ -212,11 +205,11 @@ fn main() {
                 "expected os_allocator_trimmed=true on Linux/macOS"
             );
             emit_phase_marker("post_hibernation");
-            let cpu_before = self_cpu_us();
+            let cpu_before = self_cpu();
             let soak_start = Instant::now();
             std::thread::sleep(soak);
             let soak_elapsed = soak_start.elapsed();
-            let cpu_delta_us = self_cpu_us().saturating_sub(cpu_before);
+            let cpu_delta_us = self_cpu().saturating_sub(cpu_before).as_micros();
             let rss_after = current_rss_bytes();
             let idle_cpu_pct = if soak_elapsed.as_micros() > 0 {
                 (cpu_delta_us as f64 / soak_elapsed.as_micros() as f64) * 100.0

@@ -1,6 +1,6 @@
 # MCP and Agents
 
-`waylode-mcp` (legacy alias `gitpulse-mcp`) is Waylode's control plane for coding agents. Its read tools (`readOnlyHint: true`) never mutate git or task state: they never check out a branch, write a repository file, or take a task lease. Its writes are strictly restricted to the task-board tools, the `waylode_worktree_*` lifecycle and lane-coordination tools, and the PR/checkpoint/session tools below, all gated behind explicit repository trust (`repository_trust::require`) and the Manvi policy harness (`harness::guard_command` for git mutations). Legacy `gitpulse_*` tool calls canonicalize to `waylode_*` before schema validation, and setting `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the 84 deprecated `gitpulse_*` aliases in `tools/list` when a host requires explicit listing.
+`waylode-mcp` (legacy alias `gitpulse-mcp`) is Waylode's control plane for coding agents. Its read tools (`readOnlyHint: true`) never mutate git or task state: they never check out a branch, write a repository file, or take a task lease. Its writes are strictly restricted to the task-board tools, the `waylode_worktree_*` lifecycle and lane-coordination tools, and the PR/checkpoint/session tools below, all gated behind explicit repository trust (`repository_trust::require`) and the Manvi policy harness (`harness::guard_command` for git mutations). Legacy `gitpulse_*` tool calls canonicalize to `waylode_*` before schema validation, and setting `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the 92 deprecated `gitpulse_*` aliases in `tools/list` when a host requires explicit listing.
 
 It exposes Waylode-owned surfaces (worktrees, ledger, collisions) and selected **DevCouncil** modules (in-process DevMap code graph, task/lease reads). Policy and agent hosting go through **Manvi**, not this server.
 
@@ -119,7 +119,7 @@ One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/GitPu
 
 ## Tools
 
-Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **97 tools** on `main` (`84 waylode_*` + `13 devmap_*`, or 84 with `WAYLODE_MCP_NO_DEVMAP=1`); all 84 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
+Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **105 tools** on `main` (`92 waylode_*` + `13 devmap_*`, or 92 with `WAYLODE_MCP_NO_DEVMAP=1`); all 92 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
 
 | Tool | When |
 | --- | --- |
@@ -129,7 +129,7 @@ Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **97 tools
 | `waylode_change_context` | About to edit one worktree |
 | `waylode_collision_risk` | Parallel agents or several worktrees |
 | `waylode_active_changes` | File list, not just counts |
-| `waylode_merge_conflicts` | Whether the worktrees' committed work would merge, pair by pair (`clean`, `conflict` with paths, `unknown` with a reason; detached worktrees included). Read-only: the merge runs in an object quarantine deleted afterwards. `ok: false` with `truncated` above 64 pairs: the counts are a floor |
+| `waylode_merge_conflicts` | Whether the worktrees' committed work would merge, pair by pair (`items` lists the pairs that are `conflict`, with paths, or `unknown`, with a reason; `clean` counts the others; detached worktrees included). Read-only: the merge runs in an object quarantine deleted afterwards. `ok: false` with `truncated` above 8128 pairs: the counts are a floor, and a pair that is not listed may be unchecked |
 | `waylode_ledger_events` | Policy verdicts and recorded mutations |
 | `waylode_task_view` | DevCouncil tasks/leases, when a store exists |
 | `waylode_codeintel_search`, `waylode_codeintel_impact`, `waylode_codeintel_dependencies`, `waylode_codeintel_trace`, `waylode_codeintel_dead_symbols`, `waylode_codeintel_suspects`, `waylode_codeintel_blast` | In-process DevMap code graph (`StackedStore` zero-copy worktree readers via `stack_lease.json`, sealed `0444` `base.sqlite`, and lazy `delta.sqlite`; legacy `base_store_ref.json` is retired and refused), including working-tree/revision-range change-set blast radius (`waylode_codeintel_blast`). The same graph is also served by the 13 `devmap_*` tools on this server: `devmap_status`, `devmap_search`, `devmap_dependencies`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_clones`, `devmap_preview`, `devmap_explore`, `devmap_affected_tests`, `devmap_ask_evidence`, and `devmap_blast`. `devmap_preview` intentionally returns `available: false` in `waylode-mcp` (*"preview requires the parse frontend; gitpulse-mcp is parser-free. Use `devmap preview` or the global `devmap mcp` server"*). |
@@ -139,7 +139,7 @@ Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **97 tools
 | `waylode_worktree_merge` / `waylode_worktree_merge_batch` / `_prune`, `waylode_land_proposals` | Destructive (`destructiveHint: true`), trust- and harness-gated integration and cleanup: single-lane ODB-quarantined squash or merge-commit (`waylode_worktree_merge`), DevMap-planned AIMD batched Land Queue landing of 1..=32 parallel worktree lanes into `target_branch` with optional `verify_in_scratch` (`waylode_worktree_merge_batch`), conflict resolution proposal management under `refs/gitpulse/proposals/` (`waylode_land_proposals`), and 6-point verified worktree/branch pruning (`waylode_worktree_prune`). By default (`remove_worktree: true`) merge then tears down the source worktree and branch, if the branch has not moved and the worktree is still clean. That teardown terminates any process still running inside the worktree, with no opt-in, and a failed termination is not reported; pass `remove_worktree: false` to keep the worktree. Prune skips worktrees with a live process inside unless `reap_processes: true` opts in |
 | `waylode_pr_list`, `waylode_pr_view`, `waylode_pr_checks`, `waylode_pr_preflight`, `waylode_pr_triage`, `waylode_pr_order`, `waylode_merge_queue_plan` | Read-only PR and merge-queue inspection/planning: list PRs with CI/review metadata (`waylode_pr_list`), view single-PR metadata and Check Runs (`waylode_pr_view`), inspect Check Runs and optional failure annotations/logs (`waylode_pr_checks`), run local-first preflight checks in an `ObjectQuarantine` (`waylode_pr_preflight`), run local-first single or batch risk triage (`waylode_pr_triage`), compute cross-PR conflict and DevMap topological merge order (`waylode_pr_order`), and plan N-by-N local merge queues across 1..=32 branches/worktrees (`waylode_merge_queue_plan`) |
 | `waylode_pr_create`, `waylode_pr_review`, `waylode_pr_merge` | Trust- and harness-gated GitHub PR mutations via `gh`: create a PR from the current branch without pushing implicitly (`waylode_pr_create`), submit an approve/comment/request_changes review (`waylode_pr_review`), and merge a PR pinned to `head_oid` with `--match-head-commit` and fail-closed local preflight (`waylode_pr_merge`) |
-| `waylode_turn_checkpoints`, `waylode_checkpoint_restore` | Inspect opt-in turn checkpoints under `refs/gitpulse/turns/` (`waylode_turn_checkpoints`) and restore a turn checkpoint (recording a pre-restore `refs/gitpulse/ops/` undo snapshot first) or list/undo Git op snapshots via CAS (`waylode_checkpoint_restore`) |
+| `waylode_turn_checkpoints`, `waylode_checkpoint_restore` | Inspect opt-in turn checkpoints under `refs/gitpulse/turns/` (`waylode_turn_checkpoints`) and restore a turn checkpoint (recording a pre-restore `refs/gitpulse/ops/` undo snapshot first) or list Git op snapshots (`waylode_checkpoint_restore`); undoing a whole operation is left to a person in the app |
 | `waylode_list_tasks` / `_get_task` | Read the Waylode task board and a task's brief |
 | `waylode_add_task` / `_import_tasks` / `_complete_task` | Trust-gated task-board writes: file a task, import a `tasks/` folder, mark the launched task done |
 | `waylode_delete_task` / `_merge_tasks` | Destructive board writes (both end in the store's soft delete) and annotated `destructiveHint: true` |
@@ -186,3 +186,10 @@ It serves no MCP requests (that is `waylode-mcp`'s job) and never takes a lease.
 - `waylode_pr_plan_dry_run`: Run a dry-run merge plan across clustered pull requests without mutating the working tree.
 - `waylode_pr_execute_plan`: Execute a verified PR merge plan with preflight guards.
 - `waylode_set_task_symbols`: Persist structured planned symbol scopes for a task in `dc-store`.
+
+### Best-of-N Race Tools (via `wayloded --listen`)
+
+- `waylode_best_of_n_list`: List a trusted repository's Best-of-N races and their status.
+- `waylode_best_of_n_compare`: Compare a race's candidates, with uncommitted changes and verification status.
+
+A person starts, verifies, promotes and cancels races in Waylode, under **Tasks > Campaigns & Races**. Over MCP, the daemon and `wl best-of-n` those actions are always refused.

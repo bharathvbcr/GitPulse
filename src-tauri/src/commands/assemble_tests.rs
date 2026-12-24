@@ -482,7 +482,7 @@ fn ledger_commands_resolve_a_linked_worktree_to_the_family_anchor() {
         Some(true),
     ))
     .expect("combined sync from linked worktree");
-    assert_eq!(synced.status.path, status.path);
+    assert_eq!(synced.status.path, sync.status.path);
     assert_eq!(synced.events.len(), 1);
     assert_eq!(synced.events[0].id, events[0].id);
     assert_eq!(synced.events[0].repo_path, main_path.to_string_lossy());

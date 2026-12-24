@@ -177,6 +177,9 @@ fn run_tui(sessions: usize, frames: usize, writes: usize) -> (Vec<Tally>, Durati
         assert_eq!(exit["exit_code"], 0, "{exit}");
     }
     let elapsed = started.elapsed();
+    // Whatever is missing or too much after this, the callers' own counts say.
+    let expected = expected_tui_bytes(frames, writes);
+    common::output_arrived(|| ids.iter().all(|id| received(&tallies, id) >= expected));
     let all = tallies.lock().unwrap();
     let per_session = ids
         .iter()
@@ -419,35 +422,41 @@ fn output_gathered_when_the_process_exits_is_delivered_before_the_exit() {
         .unwrap();
     let state = common::terminals();
     let _cleanup = TerminalCleanup(state.clone());
-    let tallies = counting(&app, &state);
-    let exited = exits(&app);
+    // The view of the session that runs now.
+    let watched: Arc<Mutex<Arc<Mutex<Received>>>> = Arc::default();
+    let (exit_sent, exited) = mpsc::channel();
+    {
+        let watched = watched.clone();
+        app.listen("terminal-exit", move |event| {
+            let view = watched.lock().unwrap().clone();
+            // What the view had when the exit came, not what it has later.
+            let seen = view.lock().unwrap();
+            let _ = exit_sent.send((
+                serde_json::from_str::<serde_json::Value>(event.payload()).unwrap(),
+                seen.bytes.clone(),
+                seen.ended_after.is_some(),
+            ));
+        });
+    }
     let dir = repo();
     for size in [
         1usize, 511, 512, 700, 4096, 16383, 16384, 16385, 40000, 65535, 65536, 65537, 150000,
     ] {
-        let id = spawn(
-            &app,
-            &state,
-            &dir,
-            vec![
-                "-c".into(),
-                format!("stty raw -echo; perl -e 'syswrite(STDOUT, \"z\" x {size})'"),
-            ],
-        );
-        let exit = exited.recv_timeout(Duration::from_secs(30)).unwrap();
+        // Through a view's channel. In-process events do not keep the order this
+        // is about: the last output can be handed over after the exit.
+        let (viewer, sink) = Viewer::new(&state, true);
+        *watched.lock().unwrap() = viewer.received.clone();
+        let script = format!("stty raw -echo; perl -e 'syswrite(STDOUT, \"z\" x {size})'");
+        let id = spawn_for(&app, &state, &dir, script, sink);
+        viewer.bind(&id);
+        let (exit, content, ended) = exited.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(exit["id"], id.as_str(), "{size}: {exit}");
         assert!(exit["error"].is_null(), "{size}: {exit}");
-        // The exit event is emitted after the reader's last event, on the same
-        // thread, so everything is already counted when it arrives.
-        let got = tallies
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .unwrap_or_default();
-        let zeros = got.content.iter().filter(|b| **b == b'z').count();
+        assert!(ended, "{size}: the exit overtook the end of the output");
+        let zeros = content.iter().filter(|b| **b == b'z').count();
         assert_eq!(zeros, size, "{size}: output lost or duplicated around exit");
         assert!(
-            got.content
+            content
                 .iter()
                 .all(|b| *b == b'z' || *b == b'\r' || *b == b'\n'),
             "{size}: unexpected bytes"

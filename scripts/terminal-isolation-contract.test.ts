@@ -27,7 +27,8 @@ function rustFiles(dir: string): string[] {
 
 /** Source with `#[cfg(test)]` modules dropped, so test fixtures do not count. */
 function productionSource(file: string): string {
-  const text = readFileSync(file, "utf8");
+  // A test module in a file of its own is one line near the top. What follows it counts.
+  const text = readFileSync(file, "utf8").replace(/#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+;/g, "");
   const marker = text.indexOf("#[cfg(test)]");
   return marker === -1 ? text : text.slice(0, marker);
 }

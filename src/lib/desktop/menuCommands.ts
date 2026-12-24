@@ -9,6 +9,7 @@ import { toastStore } from "../stores/toastStore";
 import { askText, askConfirm } from "../stores/modalStore";
 import { actionConsequence, actionLabel, isDestructive, type OperationAction } from "../repos/operation";
 import { checkForAppUpdate, describeUpdateCheck } from "../updates/updateCheck";
+import { canUpdateInPlace, getUpdaterChannelStatus } from "../updates/updaterClient";
 import { copyText } from "./clipboard";
 import { openExternal } from "./openExternal";
 import { revealRepository } from "./openInShell";
@@ -186,14 +187,24 @@ export async function checkUpdatesFromMenu(): Promise<void> {
     return;
   }
   if (result.updateAvailable) {
-    toastStore.action(status.message, "View release", async () => {
-      try {
-        await openExternal(result.releaseUrl);
-        interfaceStore.dismissUpdateVersion(result.latestVersion);
-      } catch (error) {
-        toastStore.error(formatError(error));
-        return false;
-      }
-    }, 12000);
+    const channelStatus = await Promise.resolve(getUpdaterChannelStatus()).catch(() => null);
+    if (canUpdateInPlace(channelStatus)) {
+      toastStore.action(status.message, "Open Updates", () => {
+        const target = typeof window !== "undefined" ? window : globalThis;
+        target.dispatchEvent?.(
+          new CustomEvent("waylode:open-settings", { detail: { section: "updates" } }),
+        );
+      }, 12000);
+    } else {
+      toastStore.action(status.message, "View release", async () => {
+        try {
+          await openExternal(result.releaseUrl);
+          interfaceStore.dismissUpdateVersion(result.latestVersion);
+        } catch (error) {
+          toastStore.error(formatError(error));
+          return false;
+        }
+      }, 12000);
+    }
   } else toastStore.success(status.message);
 }

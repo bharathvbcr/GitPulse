@@ -610,8 +610,8 @@ fn live_gate_rename(
 
 /// What the REAL Manvi sidecar round trip costs a hub rename, against the
 /// simulated arms of `docs_rename_benchmark`, on the same 5,000-note hub
-/// corpus. Needs a real `manvi`: `GITPULSE_MANVI_BIN` (or
-/// `GITPULSE_BENCH_MANVI`) names it. The sidecar runs under the test build's
+/// corpus. Needs a real `manvi`: `WAYLODE_MANVI_BIN` or `GITPULSE_MANVI_BIN` names
+/// it, and `GITPULSE_BENCH_MANVI` overrides both. The sidecar runs under the test build's
 /// hermetic HOME and profile, never the user's.
 ///
 /// Per round, in rotating order: a no-op gate (0 ms, production workers: the
@@ -620,17 +620,18 @@ fn live_gate_rename(
 /// rename-free passes that time every sidecar call (`check_file` alone, no
 /// ledger record) at 1 and at production workers. Reports the min of `RUNS`.
 ///
-/// `GITPULSE_MANVI_BIN=$(command -v manvi) cargo test --release
+/// `WAYLODE_MANVI_BIN=$(command -v manvi) cargo test --release
 /// --manifest-path src-tauri/Cargo.toml --lib
 /// docs::rename_tests::docs_rename_live_sidecar_benchmark -- --ignored --nocapture`
 #[test]
-#[ignore = "needs a real manvi (GITPULSE_MANVI_BIN); a measurement, not a check"]
+#[ignore = "needs a real manvi (WAYLODE_MANVI_BIN or GITPULSE_MANVI_BIN); a measurement, not a check"]
 fn docs_rename_live_sidecar_benchmark() {
     use std::time::Instant;
     const RUNS: usize = 5;
     let manvi = std::env::var("GITPULSE_BENCH_MANVI")
-        .or_else(|_| std::env::var("GITPULSE_MANVI_BIN"))
-        .expect("GITPULSE_MANVI_BIN names the manvi to measure");
+        .ok()
+        .or_else(|| crate::test_support::env::manvi_under_test().map(|(_, path)| path))
+        .expect("WAYLODE_MANVI_BIN or GITPULSE_MANVI_BIN names the manvi to measure");
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     let serial = crate::harness::sidecar::test_serial();
     let _binary = crate::harness::sidecar::bind_test_binary(&serial, manvi.clone());
@@ -877,20 +878,21 @@ fn state_repo(name: &'static str, planned: Option<&[String]>, ledger_events: usi
 /// than inferred, and every verdict is classified so a sidecar that
 /// short-circuited would show as one rule rather than as speed.
 ///
-/// `GITPULSE_MANVI_BIN=$(command -v manvi) cargo test --release
+/// `WAYLODE_MANVI_BIN=$(command -v manvi) cargo test --release
 /// --manifest-path src-tauri/Cargo.toml --lib
 /// docs::rename_tests::docs_rename_realistic_state_benchmark -- --ignored --nocapture`
 #[cfg(unix)]
 #[test]
-#[ignore = "needs a real manvi (GITPULSE_MANVI_BIN); a measurement, not a check"]
+#[ignore = "needs a real manvi (WAYLODE_MANVI_BIN or GITPULSE_MANVI_BIN); a measurement, not a check"]
 fn docs_rename_realistic_state_benchmark() {
     use std::collections::BTreeMap;
     use std::time::Instant;
     const RUNS: usize = 5;
     const LEDGER_EVENTS: usize = 20_000;
     let manvi = std::env::var("GITPULSE_BENCH_MANVI")
-        .or_else(|_| std::env::var("GITPULSE_MANVI_BIN"))
-        .expect("GITPULSE_MANVI_BIN names the manvi to measure");
+        .ok()
+        .or_else(|| crate::test_support::env::manvi_under_test().map(|(_, path)| path))
+        .expect("WAYLODE_MANVI_BIN or GITPULSE_MANVI_BIN names the manvi to measure");
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     let serial = crate::harness::sidecar::test_serial();
     let scratch = tempfile::tempdir().unwrap();

@@ -46,7 +46,7 @@
   }
 
   const customizableBindings = $derived.by(() => {
-    const _state = $keymapStore;
+    void $keymapStore; // tracked so rebinds re-derive this list
     const os = $hostPlatform.os;
     return UNIFIED_ACTION_CATALOG.filter(
       (spec) => !spec.feature || featureReason(spec.feature, $featureStore.disabled) === undefined,
@@ -146,7 +146,7 @@
   // rebinds and unbinds appear immediately; static entries cover only surface-local
   // or OS-level bindings outside the managed catalog.
   function shortcutCategories(os: HostOS): ShortcutCategory[] {
-    const _state = $keymapStore;
+    void $keymapStore; // tracked so rebinds re-derive this list
     const derivedViewRows = [
       ...viewShortcutRows(os, $featureStore.disabled),
     ].map((row) => ({
@@ -165,7 +165,13 @@
         description: "Toggle dark / light appearance",
       },
     ];
-    const gitRows = liveRowsForCategories(["Git"], os);
+    const gitRows = [
+      ...liveRowsForCategories(["Git"], os),
+      // The Repository menu binds Push on macOS only (`macos_only_accel` in menu.rs).
+      ...(os === "macos"
+        ? [{ keys: shortcutKeyLabels(["⌘", "⇧", "U"], os), description: "Push to remote (Repository menu)" }]
+        : []),
+    ];
     const diffRows = [
       ...liveRowsForCategories(["Diff"], os),
       ...[

@@ -52,7 +52,9 @@ afterEach(() => {
 });
 
 describe("check-edition-parity (GitPulse Primary)", () => {
-  it("passes on the current GitPulse checkout in --mode primary with zero absent rows", () => {
+  // Reads and scans every source file in the checkout: 5.4 s on a Windows
+  // runner, past the 5 s default.
+  it("passes on the current GitPulse checkout in --mode primary with zero absent rows", { timeout: 60_000 }, () => {
     const result = collect({ mode: "primary" });
     const { ok, summary } = summarize(result.rows);
     expect(ok, summary).toBe(true);
@@ -512,6 +514,8 @@ describe("check-edition-parity (GitPulse Primary)", () => {
   // 20). So the vendored constants are held to that declaration, and the crate
   // version plays no part.
   describe("vendored dc-store constants against schema-versions/v1.json", () => {
+    // Fixed on purpose: the crate and the declaration are both invented here and
+    // compared only with each other.
     const seed = (
       root: string,
       opts: { version?: string; schema?: string | null; workbench?: string | null; manifest?: string | null },

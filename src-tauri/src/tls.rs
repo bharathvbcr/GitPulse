@@ -24,8 +24,18 @@ pub(crate) fn client_config() -> Result<Arc<rustls::ClientConfig>, String> {
             loaded.errors
         );
     }
-    client_config_from_roots(loaded.certs, &format!("{:?}", loaded.errors))
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut certs = loaded.certs;
+    #[cfg(test)]
+    certs.extend(TEST_ROOTS.lock().unwrap().iter().cloned());
+    client_config_from_roots(certs, &format!("{:?}", loaded.errors))
 }
+
+/// Roots a test adds so the real client can reach its own local TLS server.
+/// Compiled into test builds only.
+#[cfg(test)]
+pub(crate) static TEST_ROOTS: std::sync::Mutex<Vec<rustls::pki_types::CertificateDer<'static>>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Builds a `reqwest::ClientBuilder` backed by the shared rustls (`ring` + OS roots)
 /// TLS configuration. Required because `reqwest` is compiled with `rustls-no-provider`.

@@ -72,6 +72,9 @@ describe("SidebarViewSwitch", () => {
       expect(tag).toMatch(/class="[^"]*\bjustify-center\b/);
       expect(tag).toMatch(/class="[^"]*\bflex-1\b/);
       expect(tag).toMatch(/class="[^"]*\bh-7\b/);
+      // Important, or the Mac's wider liquid-tab padding wins and the tabs
+      // outgrow the narrowest sidebar (harness/sidebar-graph.html measures it).
+      expect(tag).toMatch(/class="[^"]*(?<=[\s"])px-2!(?=[\s"])/);
     }
   });
 

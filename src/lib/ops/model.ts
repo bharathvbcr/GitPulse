@@ -246,6 +246,8 @@ export interface OpUndoOutcome {
   restored_refs: number;
   head_before: string | null;
   head_after: string | null;
+  /** The branches that stay as they are, each with the reason. */
+  kept: string[];
 }
 
 export interface NonStandardRefSample {

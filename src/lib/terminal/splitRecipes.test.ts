@@ -43,7 +43,7 @@ describe("splitRecipes", () => {
     expect(recipe?.name).toBe("Dev + Tests");
     expect(recipe?.panes).toEqual([
       { slot: 0, label: "Planner", launcher: "claude" },
-      { slot: 1, label: "Tests", launcher: "shell", initialCommand: "cargo test" },
+      { slot: 1, label: "Tests", launcher: "shell", initialCommand: "cargo test", runs: true },
       { slot: 2, label: "Logs", launcher: "shell" },
     ]);
 
@@ -64,6 +64,16 @@ describe("splitRecipes", () => {
         b: { kind: "leaf", paneId: "new-3" },
       },
     });
+  });
+
+  it("does not take a command for a known one in a recipe that does not say so", () => {
+    // Saved before: the command may have been read from a screen.
+    const pane = (slot: number, extra: object) => ({ slot, label: "a", launcher: "shell", initialCommand: "make", ...extra });
+    const [recipe] = sanitizeSavedSplitRecipes([{
+      id: "r", name: "old", createdAt: 1, panes: [pane(0, {}), pane(1, { runs: true }), pane(2, { runs: "yes" })],
+      tree: { kind: "branch", direction: "row", ratio: 0.5, a: { kind: "leaf", slot: 0 }, b: { kind: "leaf", slot: 1 } },
+    }]);
+    expect(recipe.panes.map((p) => p.runs)).toEqual([undefined, true, undefined]);
   });
 
   it("persists and sanitizes imported recipes", () => {

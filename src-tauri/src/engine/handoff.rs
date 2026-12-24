@@ -20,6 +20,7 @@ use crate::engine::git_cli::{
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
 };
+use crate::harness::{GateArgv, HostCommand};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -403,6 +404,28 @@ impl PrivateIndex {
         git_with_index(repo, &self.0, &full, b"")
             .map_err(crate::ipc_error::CommandError::into_message)
     }
+
+    /// Runs a command that reads NUL-separated `paths` from its standard input.
+    fn git_on_paths(&self, repo: &Path, args: &[&str], paths: &[String]) -> Result<(), String> {
+        let mut full: Vec<&str> = STAGING_FLAGS.to_vec();
+        full.extend_from_slice(args);
+        let mut names = Vec::new();
+        for path in paths {
+            names.extend_from_slice(path.as_bytes());
+            names.push(0);
+        }
+        git_with_index(repo, &self.0, &full, &names)
+            .map(drop)
+            .map_err(crate::ipc_error::CommandError::into_message)
+    }
+
+    /// Writes what is staged here as a tree and removes the index.
+    fn into_tree(self, repo: &Path) -> Result<String, String> {
+        let tree_out = self.git(repo, &["write-tree"])?;
+        let tree = String::from_utf8_lossy(&tree_out).trim().to_string();
+        oid("tree id", &tree)?;
+        Ok(tree)
+    }
 }
 
 impl Drop for PrivateIndex {
@@ -571,11 +594,15 @@ fn vet_snapshot_files(repo: &Path, files: &[String], force_ignored: bool) -> Res
 ///
 /// A file that is new and staged but never committed is not tracked at HEAD, so `add -u` misses
 /// it; name it in `files`. The files are vetted first by [`vet_snapshot_files`].
-pub fn snapshot_work(
+///
+/// `gate` judges the one command that changes the repository, as it runs: the
+/// `update-ref` that makes the reference. Refused, nothing points at the commit.
+pub(crate) fn snapshot_work(
     repo: &Path,
     handoff_id: &str,
     files: &[String],
     force_ignored: bool,
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), String>,
 ) -> Result<WorkSnapshot, String> {
     validate_handoff_id(handoff_id)?;
     let base = head_oid(repo)?;
@@ -603,14 +630,40 @@ pub fn snapshot_work(
         args.extend(specs.iter().map(String::as_str));
         index.git(repo, &args)?;
     }
-    let tree_out = index.git(repo, &["write-tree"])?;
-    let tree = String::from_utf8_lossy(&tree_out).trim().to_string();
-    oid("tree id", &tree)?;
-    drop(index);
-
+    let tree = index.into_tree(repo)?;
     let message = format!("waylode handoff {handoff_id}\n\nWaylode-Handoff: {handoff_id}\n");
+    let commit = commit_snapshot_tree(repo, &tree, &base, &message)?;
+
+    let create = create_ref_argv(&reference, &commit);
+    gate(&create.line())?;
+    let created =
+        git_captured(repo, &create.args()).map_err(crate::ipc_error::CommandError::into_message)?;
+    if !created.success {
+        return Err(format!(
+            "cannot create {reference}: {}",
+            String::from_utf8_lossy(&created.stderr)
+                .chars()
+                .take(500)
+                .collect::<String>()
+        ));
+    }
+    Ok(WorkSnapshot {
+        base_oid: base,
+        work_ref: reference,
+        work_oid: commit,
+    })
+}
+
+/// Commits `tree` as a child of `base` under Waylode's own identity, so it needs no `user.name`,
+/// signs nothing and runs no commit hook. No ref holds the commit yet.
+pub(crate) fn commit_snapshot_tree(
+    repo: &Path,
+    tree: &str,
+    base: &str,
+    message: &str,
+) -> Result<String, String> {
     let mut commit_args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
-    commit_args.extend(["commit-tree", &tree, "-p", &base, "-F", "-"]);
+    commit_args.extend(["commit-tree", tree, "-p", base, "-F", "-"]);
     let commit_run = git_captured_with_stdin(repo, &commit_args, message.as_bytes())
         .map_err(crate::ipc_error::CommandError::into_message)?;
     if !commit_run.success {
@@ -626,31 +679,63 @@ pub fn snapshot_work(
         .trim()
         .to_string();
     oid("commit id", &commit)?;
+    Ok(commit)
+}
 
-    let created = git_captured(
-        repo,
-        &[
-            "update-ref",
-            &reference,
-            &commit,
-            absent_oid_for_len(base.len()),
-        ],
-    )
-    .map_err(crate::ipc_error::CommandError::into_message)?;
-    if !created.success {
-        return Err(format!(
-            "cannot create {reference}: {}",
-            String::from_utf8_lossy(&created.stderr)
-                .chars()
-                .take(500)
-                .collect::<String>()
-        ));
+/// The arguments that create `reference` at `commit`, and fail when it exists already.
+pub(crate) fn create_ref_argv(reference: &str, commit: &str) -> HostCommand {
+    HostCommand::git(["update-ref"])
+        .reference(reference)
+        .oid(commit)
+        .oid(absent_oid_for_len(commit.len()))
+}
+
+/// Which paths of a worktree [`tree_of_paths`] takes, and how.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PathsToTake {
+    /// Files on the disk, taken as they are there.
+    pub present: Vec<String>,
+    /// Paths that are no file on the disk any more. One that `base` does not
+    /// have either is left out, which is not an error.
+    pub absent: Vec<String>,
+    /// The worktree has a sparse checkout, so a file can be outside of it.
+    pub sparse: bool,
+}
+
+/// Writes `base` with the worktree's current state of `paths` as a tree, without touching the
+/// worktree, its index or its branch. Unlike [`snapshot_work`] it takes exactly the paths it is
+/// given and vets nothing: the caller has. A path Git ignores is taken too, so name only paths
+/// `git status` listed. A present path Git cannot find fails the whole tree.
+pub(crate) fn tree_of_paths(
+    worktree: &Path,
+    base: &str,
+    paths: &PathsToTake,
+) -> Result<String, String> {
+    let index = PrivateIndex::new(worktree)?;
+    index.git(worktree, &["read-tree", base])?;
+    // First, so that a file which took the place of a folder can go in.
+    if !paths.absent.is_empty() {
+        let remove = ["update-index", "--force-remove", "-z", "--stdin"];
+        index.git_on_paths(worktree, &remove, &paths.absent)?;
     }
-    Ok(WorkSnapshot {
-        base_oid: base,
-        work_ref: reference,
-        work_oid: commit,
-    })
+    if !paths.present.is_empty() {
+        let mut add = vec!["--literal-pathspecs", "add", "--force"];
+        // Git before 2.34 does not know the option, and does not need it.
+        if paths.sparse {
+            add.push("--sparse");
+        }
+        add.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+        index.git_on_paths(worktree, &add, &paths.present)?;
+    }
+    index.into_tree(worktree)
+}
+
+/// Writes what the index file `index` holds as a tree, through a copy, so the index itself is
+/// not touched. Unresolved conflicts have no tree and are an error.
+pub(crate) fn tree_of_index(repo: &Path, index: &Path) -> Result<String, String> {
+    let copy = PrivateIndex::new(repo)?;
+    std::fs::copy(index, &copy.0).map_err(|e| format!("could not read the index: {e}"))?;
+    copy.into_tree(repo)
 }
 
 /// Drops a handoff ref after a failed post, so no snapshot is kept for a handoff nobody received.
@@ -1008,6 +1093,16 @@ pub fn spawn_report(spawn_requested: bool, delivery_outcome: Option<&str>) -> Sp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`snapshot_work`] under a gate that allows everything.
+    fn snapshot(
+        repo: &Path,
+        id: &str,
+        files: &[String],
+        force_ignored: bool,
+    ) -> Result<WorkSnapshot, String> {
+        snapshot_work(repo, id, files, force_ignored, &mut |_| Ok(()))
+    }
     use crate::engine::agent_bus::{post_thread_message, MessageOrigin};
     use crate::test_support::git_in;
 
@@ -1193,7 +1288,7 @@ mod tests {
         let (status_before, staged_before) = (status(), staged());
         let head_before = head_oid(root).unwrap();
 
-        let snap = snapshot_work(root, "ho-snap", &["new.txt".to_string()], false).unwrap();
+        let snap = snapshot(root, "ho-snap", &["new.txt".to_string()], false).unwrap();
         assert_eq!(snap.base_oid, head_before);
         assert_eq!(snap.work_ref, "refs/waylode/handoffs/ho-snap");
         assert_eq!(
@@ -1239,7 +1334,7 @@ mod tests {
         );
 
         // A handoff id is used once.
-        let again = snapshot_work(root, "ho-snap", &[], false).unwrap_err();
+        let again = snapshot(root, "ho-snap", &[], false).unwrap_err();
         assert!(again.contains("already exists"), "{again}");
         drop_work_ref(root, "ho-snap");
         assert!(run_ok(root, &["rev-parse", "--verify", "--quiet", &snap.work_ref]).is_err());
@@ -1251,7 +1346,7 @@ mod tests {
         let (dir, _repo) = repo_with_commit();
         for bad in ["../outside", "/abs/path", ".git/config"] {
             assert!(
-                snapshot_work(dir.path(), "ho-bad", &[bad.to_string()], false).is_err(),
+                snapshot(dir.path(), "ho-bad", &[bad.to_string()], false).is_err(),
                 "{bad}"
             );
         }
@@ -1262,7 +1357,7 @@ mod tests {
         .is_err());
         let empty = tempfile::tempdir().unwrap();
         git_in(empty.path(), &["init", "-q", "-b", "main"]);
-        let err = snapshot_work(empty.path(), "ho-none", &[], false).unwrap_err();
+        let err = snapshot(empty.path(), "ho-none", &[], false).unwrap_err();
         assert!(err.contains("no commit yet"), "{err}");
         assert_eq!(try_head_oid(empty.path()), None);
     }
@@ -1309,7 +1404,7 @@ mod tests {
         std::fs::create_dir(root.join("sub")).unwrap();
         let try_snapshot = |files: &[&str], force: bool| {
             let owned: Vec<String> = files.iter().map(|f| (*f).to_string()).collect();
-            snapshot_work(root, "ho-vet", &owned, force)
+            snapshot(root, "ho-vet", &owned, force)
         };
         assert!(try_snapshot(&["server.pem"], true)
             .unwrap_err()
@@ -1344,11 +1439,11 @@ mod tests {
                 name
             })
             .collect();
-        let err = snapshot_work(root, "ho-vet", &many, false).unwrap_err();
+        let err = snapshot(root, "ho-vet", &many, false).unwrap_err();
         assert!(err.contains("files"), "{err}");
         let big = usize::try_from(MAX_SNAPSHOT_BYTES).unwrap() + 1;
         std::fs::write(root.join("big.bin"), vec![0u8; big]).unwrap();
-        let err = snapshot_work(root, "ho-vet", &["big.bin".to_string()], false).unwrap_err();
+        let err = snapshot(root, "ho-vet", &["big.bin".to_string()], false).unwrap_err();
         assert!(err.contains("bytes"), "{err}");
         assert!(
             run_ok(root, &["for-each-ref", "refs/waylode/handoffs/"])
@@ -1362,7 +1457,7 @@ mod tests {
     fn stale_handoff_refs_are_swept_by_age_and_fresh_ones_kept() {
         let (dir, _repo) = repo_with_commit();
         let root = dir.path();
-        let snap = snapshot_work(root, "ho-old", &[], false).unwrap();
+        let snap = snapshot(root, "ho-old", &[], false).unwrap();
         let now = i64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1386,8 +1481,8 @@ mod tests {
     fn the_sweep_keeps_the_ref_of_a_handoff_that_is_still_open_whatever_its_age() {
         let (dir, _repo) = repo_with_commit();
         let root = dir.path();
-        let open = snapshot_work(root, "ho-open", &[], false).unwrap();
-        let ended = snapshot_work(root, "ho-ended", &[], false).unwrap();
+        let open = snapshot(root, "ho-open", &[], false).unwrap();
+        let ended = snapshot(root, "ho-ended", &[], false).unwrap();
         let now = i64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

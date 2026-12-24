@@ -548,10 +548,8 @@ struct Inner {
     leaving: AtomicBool,
     /// What is wrong with the host, said plainly, when something is.
     trouble: Mutex<Vec<String>>,
-    /// Hosts of other protocols that still hold sessions, as the last probe
-    /// found them (`probe_other_protocols`), including the ones that could not
-    /// be listed. Replaced, not appended to, by every probe.
-    legacy: Mutex<Vec<super::legacy::LegacyHostReport>>,
+    /// The hosts earlier versions left running, as they were last found.
+    earlier: earlier::Earlier,
     /// Permanent host-directory initialization failure; every connect refuses
     /// immediately without attempting socket setup or falling back in-process.
     unavailable: Option<String>,
@@ -621,7 +619,7 @@ impl HostClient {
                 stall_ms: AtomicU64::new(0),
                 leaving: AtomicBool::new(false),
                 trouble: Mutex::default(),
-                legacy: Mutex::default(),
+                earlier: Default::default(),
                 unavailable: None,
                 #[cfg(test)]
                 starter: None,
@@ -662,7 +660,7 @@ impl HostClient {
                 stall_ms: AtomicU64::new(0),
                 leaving: AtomicBool::new(false),
                 trouble: Mutex::new(vec![reason.clone()]),
-                legacy: Mutex::default(),
+                earlier: Default::default(),
                 unavailable: Some(reason),
                 #[cfg(test)]
                 starter: None,
@@ -700,7 +698,7 @@ impl HostClient {
                 stall_ms: AtomicU64::new(0),
                 leaving: AtomicBool::new(false),
                 trouble: Mutex::default(),
-                legacy: Mutex::default(),
+                earlier: Default::default(),
                 unavailable: None,
                 starter: Some(Arc::new(starter)),
                 orchestration,
@@ -728,41 +726,72 @@ impl HostClient {
     /// What is wrong with the host, if anything: version skew, a host that
     /// would not start. Empty when nothing is known to be wrong.
     pub fn trouble(&self) -> Vec<String> {
-        lock(&self.inner.trouble).clone()
+        let mut trouble = lock(&self.inner.trouble).clone();
+        trouble.extend(self.inner.earlier.notes());
+        trouble
     }
 
-    /// Hosts of another protocol that still hold sessions, as the last
-    /// connection found them: each with its sessions when they could be
-    /// listed, or why they could not. Empty before a connection has probed and
-    /// when no such host exists. An idle other-protocol host is not here: it is
-    /// asked to exit.
+    /// Hosts of earlier versions that hold sessions, or may, as they were last
+    /// found: each with its sessions when they could be listed, or why they
+    /// could not. Empty before a connection has asked and when no such host
+    /// exists. An idle one is not here: it is asked to exit.
     pub fn legacy_hosts(&self) -> Vec<super::legacy::LegacyHostReport> {
-        lock(&self.inner.legacy).clone()
+        self.inner.earlier.hosts()
     }
 
-    /// `legacy_hosts()` asked again: every recorded host is re-inspected, so a
-    /// session stopped since the last probe is no longer listed. A host that
-    /// exited with its last session leaves the record (`after_rescan`). The
-    /// sockets are asked without the record locked.
+    /// [`Self::legacy_hosts`] and whether there may be others, once they were
+    /// asked for the connection that is open now. `None` when that took longer
+    /// than `within`: then nothing is known of them yet.
+    pub(crate) fn earlier_hosts(
+        &self,
+        within: Duration,
+    ) -> Result<Option<(Vec<super::legacy::LegacyHostReport>, bool)>, String> {
+        self.inner.ensure_connected()?;
+        Ok(self
+            .inner
+            .earlier
+            .wait(within)
+            .then(|| self.inner.earlier.hosts_and_unknown()))
+    }
+
+    /// `legacy_hosts()` asked again, for a person who waits: a session stopped
+    /// since is no longer listed, a host that exited leaves the record, and one
+    /// that could not be asked has another chance to answer.
     pub fn legacy_rescan(&self) -> Vec<super::legacy::LegacyHostReport> {
-        let before = self.legacy_hosts();
-        let after: Vec<_> = before
-            .into_iter()
-            .filter_map(|report| {
-                let dir = report.socket.parent().unwrap_or(&self.inner.config.dir);
-                let status = report
-                    .status
-                    .after_rescan(super::legacy::inspect(dir, report.protocol))?;
-                Some(super::legacy::LegacyHostReport { status, ..report })
-            })
-            .collect();
-        *lock(&self.inner.legacy) = after.clone();
-        after
+        self.inner.rescan()
+    }
+
+    /// [`Self::legacy_rescan`], and whether an earlier host may hold more than is
+    /// listed because a folder could not be looked in. `None` when all of it took
+    /// longer than `within`; what it finds later is recorded all the same.
+    pub(crate) fn earlier_hosts_now(
+        &self,
+        within: Duration,
+    ) -> Option<(Vec<super::legacy::LegacyHostReport>, bool)> {
+        let inner = Arc::clone(&self.inner);
+        let (tell, told) = mpsc::channel();
+        let spawned = crate::supervisor::spawn_one_of_many(
+            "terminal-earlier-ask",
+            "earlier terminal hosts",
+            move || {
+                if inner.earlier.wait(earlier::WAIT) {
+                    inner.rescan();
+                    let _ = tell.send(inner.earlier.hosts_and_unknown());
+                }
+            },
+        );
+        if let Err(error) = spawned {
+            log::warn!(target: "terminal", "earlier terminal hosts could not be asked: {error}");
+        }
+        told.recv_timeout(within).ok()
     }
 
     fn legacy_dirs_for(&self, protocol: u32) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        for report in lock(&self.inner.legacy)
+        for report in self
+            .inner
+            .earlier
+            .hosts()
             .iter()
             .filter(|report| report.protocol == protocol)
         {
@@ -773,7 +802,8 @@ impl HostClient {
                 }
             }
         }
-        if dirs.is_empty() {
+        // The host of this protocol there is this app's own, not an earlier one.
+        if dirs.is_empty() && protocol != PROTOCOL {
             dirs.push(self.inner.config.dir.clone());
         }
         dirs
@@ -839,9 +869,12 @@ impl HostClient {
     }
 
     /// Connects (starting the host if nothing answers), adopts what it holds
-    /// and records what ended while this app was away.
+    /// and records what ended while this app was away. Then waits, bounded, for
+    /// the hosts of earlier versions, which a call for a terminal does not.
     pub fn connect(&self) -> Result<(), String> {
-        self.inner.ensure_connected().map(|_| ())
+        self.inner.ensure_connected()?;
+        self.inner.earlier.wait(earlier::WAIT);
+        Ok(())
     }
 
     /// The app is quitting and leaving every session running: the connection
@@ -1263,13 +1296,13 @@ impl HostClient {
         output: OutputSink,
     ) -> Option<TerminalSpawned> {
         let conn = self.conn().ok()?;
-        let (session, slot) = {
+        let (session, slot, was_viewed) = {
             let mut proxies = lock(&self.inner.proxies);
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
-            proxy.viewed = true;
-            (id.clone(), proxy.output.clone())
+            let was_viewed = std::mem::replace(&mut proxy.viewed, true);
+            (id.clone(), proxy.output.clone(), was_viewed)
         };
         let previous = slot.current();
         slot.replace(output);
@@ -1289,14 +1322,25 @@ impl HostClient {
             .and_then(|value| {
                 serde_json::from_value::<Option<TerminalSpawned>>(value).map_err(|e| e.to_string())
             });
+        // Not taken over: the session is as it was, so another view can still
+        // attach it, and its reset screen is read again from the transcript.
+        let undo = || {
+            slot.replace(previous);
+            if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                proxy.viewed = was_viewed;
+            }
+            self.inner
+                .orchestration
+                .mark_needs_transcript_refresh(&session);
+        };
         match attached {
             Ok(Some(spawned)) if spawned.id == session => Some(spawned),
             Ok(other) => {
-                slot.replace(previous);
+                undo();
                 other
             }
             Err(error) => {
-                slot.replace(previous);
+                undo();
                 log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
                 None
             }
@@ -1562,11 +1606,12 @@ impl Inner {
             }
         };
         let (mut conn, hello) = self.open_with_hello(stream)?;
-        // On a same-protocol app upgrade, an idle host from an older build is
+        // On a same-protocol app upgrade, an idle host from another build (one
+        // that does not say it encrypts is older, whatever its version) is
         // retired and replaced immediately so patched daemon binaries take
         // effect without waiting for a reboot; one holding live sessions stays
         // up so no terminal is killed, and surfaces a non-fatal notice.
-        if hello.build != crate::updates::CURRENT_VERSION {
+        if hello.build != crate::updates::CURRENT_VERSION || !hello.encrypts_saved_output {
             if hello.sessions == 0 {
                 let stale_build = hello.build.clone();
                 let stale_pid = hello.pid;
@@ -1613,11 +1658,17 @@ impl Inner {
                 }
             } else {
                 self.note_trouble(format!(
-                    "The terminal host from Waylode {} (pid {}) is still running {} active session(s); this app is {}. It will refresh once those sessions end.",
+                    "The terminal host from {}Waylode {} (pid {}) is still running {} active session(s); this app is {}. It will refresh once those sessions end.{}",
+                    if hello.build == crate::updates::CURRENT_VERSION {
+                        "an earlier build of "
+                    } else {
+                        ""
+                    },
                     hello.build,
                     hello.pid,
                     hello.sessions,
-                    crate::updates::CURRENT_VERSION
+                    crate::updates::CURRENT_VERSION,
+                    saves_plain_text(&hello)
                 ));
             }
         }
@@ -1633,6 +1684,7 @@ impl Inner {
             // Nothing is vouched for on a connection that has not listed,
             // whatever an earlier one listed: its loss may not have been seen.
             lock(&self.vouched).revoke();
+            self.earlier.connection_opened();
             *current = Some(conn.clone());
         }
         let limit = self.limit.load(Ordering::Acquire);
@@ -1653,13 +1705,13 @@ impl Inner {
                 if retry && !self.leaving.load(Ordering::Acquire) {
                     self.retry_adoption();
                 }
+            } else {
+                // The connection stays in use.
+                self.ask_earlier_hosts();
             }
             return Err(trouble);
         }
-        self.probe_other_protocols();
-        if let Some(events) = self.events() {
-            events.host_adopted();
-        }
+        self.ask_earlier_hosts();
         Ok(conn)
     }
 
@@ -2462,146 +2514,6 @@ impl Inner {
             }
         }
     }
-
-    /// Hosts of other protocol versions in the host directory: one with no
-    /// sessions is asked to go; one with sessions is left running, reported in
-    /// `trouble()` (this version cannot attach to them), and recorded for
-    /// `legacy_hosts()` with whatever the frozen dialect for its protocol could
-    /// list of what it holds.
-    fn probe_other_protocols(&self) {
-        self.probe_other_protocols_for(PROTOCOL);
-    }
-
-    /// `probe_other_protocols` for an app that speaks `current`: the protocol
-    /// is a parameter so a test can be the app of a later protocol without
-    /// this build bumping its own.
-    fn probe_other_protocols_for(&self, current: u32) {
-        let legacy_dir = if super::default_dir().as_ref() == Some(&self.config.dir) {
-            super::legacy_dir().filter(|dir| *dir != self.config.dir)
-        } else {
-            None
-        };
-        self.probe_other_protocols_in(current, legacy_dir.as_deref());
-    }
-
-    fn probe_other_protocols_in(&self, current: u32, legacy_dir: Option<&std::path::Path>) {
-        let mut legacy = Vec::new();
-        let dir = self.config.dir.as_path();
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten().take(64) {
-                let name = entry.file_name();
-                let Some(protocol) = name.to_str().and_then(super::socket_protocol) else {
-                    continue;
-                };
-                if protocol == current {
-                    continue;
-                }
-                let path = entry.path();
-                let mut holds = |hello_build: &str, pid: u32, sessions: usize| {
-                    // Asked first: what the message promises depends on whether
-                    // the sessions could be listed (and so are in Sessions).
-                    let status = super::legacy::inspect(dir, protocol);
-                    let listed = matches!(status, super::legacy::LegacyStatus::Listed { .. });
-                    self.note_trouble(skew(current, protocol, hello_build, pid, sessions, listed));
-                    legacy.push(super::legacy::LegacyHostReport {
-                        protocol,
-                        socket: path.clone(),
-                        status,
-                    });
-                };
-                match probe(
-                    &path,
-                    Request::Hello {
-                        protocol: current,
-                        build: crate::updates::CURRENT_VERSION.to_owned(),
-                    },
-                )
-                .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
-                {
-                    Ok(hello) if hello.sessions == 0 => {
-                        match probe(&path, Request::Retire).and_then(|value| {
-                            serde_json::from_value::<Retired>(value).map_err(|e| e.to_string())
-                        }) {
-                            Ok(Retired { retired: true, .. }) => {
-                                log::info!(target: "terminal", "an idle terminal host of protocol {protocol} (build {}) was asked to exit", hello.build)
-                            }
-                            Ok(Retired { sessions, .. }) => {
-                                holds(&hello.build, hello.pid, sessions)
-                            }
-                            Err(error) => {
-                                log::warn!(target: "terminal", "an idle terminal host of protocol {protocol} did not retire: {error}")
-                            }
-                        }
-                    }
-                    Ok(hello) => holds(&hello.build, hello.pid, hello.sessions),
-                    // Nothing listening: a socket a dead host left. Not ours to
-                    // delete; its own next start replaces it.
-                    Err(error) => {
-                        log::debug!(target: "terminal", "no terminal host answers at {}: {error}", path.display())
-                    }
-                }
-            }
-        }
-        // The pre-rename `GitPulse/pty-host/` directory, when it is not this
-        // app's own: live sessions started before the GitPulse -> Waylode
-        // rename stay discoverable under Legacy Sessions. Every socket there is
-        // looked at, the current protocol's too, each greeted in its own
-        // protocol (`probe_legacy_dir_for`).
-        if let Some(legacy_dir) = legacy_dir.filter(|dir| *dir != self.config.dir) {
-            self.probe_legacy_dir_for(legacy_dir, current, &mut legacy);
-        }
-        *lock(&self.legacy) = legacy;
-    }
-
-    /// Probes a legacy `pty-host/` directory read-only, passing each socket's
-    /// own parsed protocol in `Request::Hello` so older protocol hosts (e.g.
-    /// protocol-4 `gitpulse-ptyd`) do not reject the handshake.
-    pub(crate) fn probe_legacy_dir_for(
-        &self,
-        legacy_dir: &std::path::Path,
-        current: u32,
-        legacy: &mut Vec<super::legacy::LegacyHostReport>,
-    ) {
-        let Ok(entries) = std::fs::read_dir(legacy_dir) else {
-            return;
-        };
-        for entry in entries.flatten().take(64) {
-            let name = entry.file_name();
-            let Some(protocol) = name.to_str().and_then(super::socket_protocol) else {
-                continue;
-            };
-            let path = entry.path();
-            if let Ok(hello) = probe(
-                &path,
-                Request::Hello {
-                    protocol,
-                    build: crate::updates::CURRENT_VERSION.to_owned(),
-                },
-            )
-            .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
-            {
-                if hello.sessions == 0 {
-                    let _ = try_retire_idle_socket(&path);
-                } else {
-                    let status = super::legacy::inspect(legacy_dir, protocol);
-                    let listed = matches!(status, super::legacy::LegacyStatus::Listed { .. });
-                    self.note_trouble(skew(
-                        current,
-                        protocol,
-                        &hello.build,
-                        hello.pid,
-                        hello.sessions,
-                        listed,
-                    ));
-                    legacy.push(super::legacy::LegacyHostReport {
-                        protocol,
-                        socket: path,
-                        status,
-                    });
-                }
-            }
-        }
-    }
 }
 
 /// Why one hello did not introduce this app.
@@ -2624,12 +2536,23 @@ impl HelloFailure {
     }
 }
 
-/// Waits, at most two seconds, until nothing accepts on `socket`: the host
-/// that held it has exited, so a new one can bind it.
+/// Waits, at most two seconds, until nothing accepts on `socket` and nobody
+/// holds this protocol's host lock. A retiring host closes its socket
+/// first, then writes out its transcripts, and gives up the lock last; a host
+/// started before that finds the lock taken and exits.
 fn wait_for_socket_gone(socket: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(2);
+    let lock_file = super::lock_name(PROTOCOL);
+    let lock_free = || {
+        socket.parent().is_none_or(|dir| {
+            matches!(
+                crate::daemon_lock::running_in(&super::lock_dirs(dir), &lock_file),
+                Ok(None)
+            )
+        })
+    };
     while Instant::now() < deadline {
-        if UnixStream::connect(socket).is_err() {
+        if UnixStream::connect(socket).is_err() && lock_free() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -2639,57 +2562,102 @@ fn wait_for_socket_gone(socket: &std::path::Path) {
 /// Sends `Request::Retire` to a terminal host socket and returns `true` when
 /// the host confirmed retirement (`sessions == 0` and no connected app).
 pub(crate) fn try_retire_idle_socket(path: &std::path::Path) -> bool {
-    probe(path, Request::Retire)
-        .and_then(|value| serde_json::from_value::<Retired>(value).map_err(|e| e.to_string()))
-        .is_ok_and(|retired| retired.retired)
+    probe(path, Request::Retire, PROBE_DEADLINE)
+        .ok()
+        .and_then(|value| serde_json::from_value::<Retired>(value).ok())
+        .is_some_and(|retired| retired.retired)
 }
 
-fn skew(
-    current: u32,
-    protocol: u32,
-    build: &str,
-    pid: u32,
-    sessions: usize,
-    listed: bool,
-) -> String {
+/// What to add of another build's host that keeps its sessions, unless it says
+/// that it saves their output encrypted. Its version does not tell: there are
+/// builds of 0.2.0-beta.2 from before it did.
+fn saves_plain_text(hello: &Hello) -> &'static str {
+    if hello.encrypts_saved_output {
+        ""
+    } else {
+        " Until then it may save what they print on this computer unencrypted, passwords and tokens included."
+    }
+}
+
+fn skew(current: u32, protocol: u32, hello: &Hello, sessions: usize, listed: bool) -> String {
+    let Hello { build, pid, .. } = hello;
     let head = format!(
-        "A terminal host from another Waylode version (protocol {protocol}, build {build}, pid {pid}) is still running {sessions} session(s). This version speaks protocol {current}"
+        "A terminal host from another Waylode version (protocol {protocol}, build {build}, pid {pid}) is still running {sessions} session(s). {}",
+        if protocol == current {
+            "This app runs a host of its own".to_owned()
+        } else {
+            format!("This version speaks protocol {current}")
+        }
     );
+    let plain = saves_plain_text(hello);
     if listed {
         format!(
-            "{head}: they are listed under Sessions, where they can be stopped or their output read, but cannot be typed into or shown in a tab. They keep running until they end or you stop them."
+            "{head}: they are listed under Sessions, where they can be stopped or their output read, but cannot be typed into or shown in a tab. They keep running until they end or you stop them.{plain}"
         )
     } else {
         format!(
-            "{head} and could not list them, so they cannot be shown; they keep running until they end or that host is stopped."
+            "{head} and could not list them, so they cannot be shown; they keep running until they end or that host is stopped.{plain}"
         )
+    }
+}
+
+/// Why a host this app will not use gave no answer to one request.
+#[derive(Debug)]
+enum ProbeError {
+    /// Nothing listens at the socket, or there is none.
+    Gone(String),
+    /// It answered, and the answer was no.
+    Refused(String),
+    /// It is there, or may be, and gave no usable answer in time.
+    Failed(String),
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gone(why) | Self::Refused(why) | Self::Failed(why) => f.write_str(why),
+        }
     }
 }
 
 /// One request on a connection of its own, for a host this app will not use.
-fn probe(path: &std::path::Path, request: Request) -> Result<serde_json::Value, String> {
-    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(PROBE_DEADLINE))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(PROBE_DEADLINE))
-        .map_err(|e| e.to_string())?;
-    proto::write_frame(&mut stream, &Envelope { id: 1, request }, &[])
-        .map_err(|e| e.to_string())?;
+fn probe(
+    path: &std::path::Path,
+    request: Request,
+    within: Duration,
+) -> Result<serde_json::Value, ProbeError> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound, TimedOut, WouldBlock};
+    let failed = |error: std::io::Error| {
+        ProbeError::Failed(match error.kind() {
+            TimedOut | WouldBlock => format!("it gave no answer in {within:.0?}"),
+            _ => error.to_string(),
+        })
+    };
+    let mut stream = UnixStream::connect(path).map_err(|error| match error.kind() {
+        NotFound | ConnectionRefused => ProbeError::Gone(error.to_string()),
+        _ => failed(error),
+    })?;
+    // macOS refuses these on a socket whose peer has already hung up; the read
+    // then returns what it sent, or the end, at once.
+    let _ = stream.set_read_timeout(Some(within));
+    let _ = stream.set_write_timeout(Some(within));
+    proto::write_frame(&mut stream, &Envelope { id: 1, request }, &[]).map_err(failed)?;
     let (header, _) = proto::read_frame(&mut stream)
-        .map_err(|e| e.to_string())?
-        .ok_or("the host closed the connection without answering")?;
+        .map_err(failed)?
+        .ok_or_else(|| {
+            ProbeError::Failed("the host closed the connection without answering".into())
+        })?;
     // Read loosely: a host of another protocol frames replies its own way
     // beyond the frozen fields.
-    let reply: serde_json::Value = proto::decode(&header).map_err(|e| e.to_string())?;
+    let reply: serde_json::Value =
+        proto::decode(&header).map_err(|error| ProbeError::Failed(error.to_string()))?;
     if let Some(error) = reply.get("error").and_then(|e| e.as_str()) {
-        return Err(error.to_owned());
+        return Err(ProbeError::Refused(error.to_owned()));
     }
     reply
         .get("ok")
         .cloned()
-        .ok_or_else(|| "the host's answer carried nothing".into())
+        .ok_or_else(|| ProbeError::Failed("the host's answer carried nothing".into()))
 }
 
 /// Reads the host's frames. Replies are resolved here and nothing else is
@@ -2785,6 +2753,13 @@ fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<Un
 pub(crate) fn registry_holds(state: &crate::terminal::TerminalSessions, key: &str) -> Option<bool> {
     state.host.holds_session(key)
 }
+
+#[path = "client_earlier.rs"]
+mod earlier;
+
+#[cfg(test)]
+#[path = "client_earlier_tests.rs"]
+pub(crate) mod earlier_tests;
 
 #[cfg(test)]
 #[path = "client_tests.rs"]
