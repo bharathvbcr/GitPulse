@@ -36,7 +36,7 @@
   import { copyImageBlob, copyText } from "../../desktop/clipboard";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { describeError } from "../../ui/copy/describeFailure";
-  import { consumeReveal, REVEAL_TTL_MS, revealRequest } from "../../files/revealRequests";
+  import { consumeReveal, REVEAL_TTL_MS, revealIsFor, revealRequest } from "../../files/revealRequests";
   import {
     fileSearchControl,
     triggerFileSearch,
@@ -86,6 +86,7 @@
     onDraftChange,
     onRequestDiscard,
     revealTarget = null,
+    revealScope = null,
     onSendSelectionToAgent,
   }: {
     filePath: string;
@@ -109,6 +110,8 @@
     onDraftChange?: (newContent: string, sourceContent: string) => void;
     onRequestDiscard?: () => Promise<boolean>;
     revealTarget?: { line: number | null; column?: number | null; seq: number } | null;
+    /** Which viewer this is to `revealRequests`; null on the Code page. */
+    revealScope?: string | null;
     onSendSelectionToAgent?: (reference: string) => void;
   } = $props();
 
@@ -230,7 +233,7 @@
         setMode(matched.mode, false);
         if (matched.mode === "preview") {
           lastHandledRevealSeq = Math.max(lastHandledRevealSeq, revealTarget?.seq ?? 0);
-          consumeReveal(file);
+          consumeReveal(file, undefined, revealScope);
         }
       }
     });
@@ -269,9 +272,9 @@
       const now = Date.now();
       const isStoreRevealExpired = req !== null && now - req.at > REVEAL_TTL_MS;
       if (isStoreRevealExpired) {
-        consumeReveal(file, now);
+        consumeReveal(file, now, revealScope);
       }
-      const hasStoreReveal = req !== null && !isStoreRevealExpired && req.path === file;
+      const hasStoreReveal = !isStoreRevealExpired && revealIsFor(req, file, revealScope);
       if (!hasFreshTarget && !hasStoreReveal) return;
       if (hasFreshTarget && target) {
         lastHandledRevealSeq = target.seq;
@@ -1539,6 +1542,7 @@
           {onDraftChange}
           {onRequestDiscard}
           {revealTarget}
+          {revealScope}
           {onSendSelectionToAgent}
         />
       </div>
@@ -1573,6 +1577,7 @@
             {onDraftChange}
             {onRequestDiscard}
             {revealTarget}
+          {revealScope}
             {onSendSelectionToAgent}
           />
         </div>

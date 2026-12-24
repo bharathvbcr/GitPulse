@@ -37,6 +37,7 @@ export type PanelSource =
   | "rebase"
   | "remotes"
   | "submodules"
+  | "stash-backups"
   | "config"
   | "exclude"
   | "conflict"

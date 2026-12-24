@@ -797,6 +797,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                     sessions: host.session_count(),
                     // With no key nothing is saved at all.
                     encrypts_saved_output: true,
+                    reports_prompts: true,
                 }),
             );
             if protocol != PROTOCOL {

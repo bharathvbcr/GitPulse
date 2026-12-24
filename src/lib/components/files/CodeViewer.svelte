@@ -48,7 +48,7 @@
     resolveSymbolDefinition,
     type FileSymbolIntelligence,
   } from "../../codeintel/inlineNavigation";
-  import { requestReveal, consumeReveal, goToLineTarget, revealRequest } from "../../files/revealRequests";
+  import { requestReveal, consumeReveal, goToLineTarget, revealIsFor, revealRequest } from "../../files/revealRequests";
   import { portal } from "../../dom/portal";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { LAYERS } from "../../ui/layers";
@@ -89,6 +89,7 @@
     onDraftChange,
     onRequestDiscard,
     revealTarget = null,
+    revealScope = null,
     onSendSelectionToAgent,
     agentSend,
   }: {
@@ -108,6 +109,8 @@
     onRequestDiscard?: () => Promise<boolean>;
     /** Pane-local line reveal target (used by `TerminalFilePane` so split panes never collide on the global `revealRequest` store). */
     revealTarget?: { line: number | null; column?: number | null; seq: number } | null;
+    /** Which viewer this is to `revealRequests`; null on the Code page. */
+    revealScope?: string | null;
     /**
      * Inserts text (`@path#Lstart-Lend` for `⌘L`, a fenced block for `⌘⇧L`) into an
      * agent terminal, unsubmitted. `checkout` is the checkout of this file, so
@@ -889,8 +892,8 @@
     // open (a hit in the palette or Search for the shown file) re-runs the
     // effect; `consumeReveal` alone reads the slot untracked.
     const pending = $revealRequest;
-    if (!path || lineCount === 0 || !pending || pending.path !== path) return;
-    const target = consumeReveal(path);
+    if (!path || lineCount === 0 || !revealIsFor(pending, path, revealScope)) return;
+    const target = consumeReveal(path, undefined, revealScope);
     if (!target) return;
     // A reference can name a line past the end of the file it was written
     // about; clamp rather than refuse, so the file still opens near the mark.

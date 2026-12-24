@@ -576,3 +576,41 @@ describe("WorktreesPanel live merge-train stream and post-land restack", () => {
   });
 });
 
+
+describe("WorktreesPanel move and repair actions", () => {
+  const between = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to));
+
+  it("repairs through the store, after naming the folders that get a .git file", () => {
+    const { body } = render(WorktreesPanel);
+    expect(body).toContain('aria-label="Repair worktree links"');
+    expect(source).not.toContain('"cmd_repair_worktree"');
+    const fn = between("async function repairLinks", "async function repair()");
+    const [asked, agreed, repaired] = ["cmd_worktree_repair_preview", "repairQuestion(moved, preview)", "repoStore.repairWorktree("].map((part) => fn.indexOf(part));
+    expect(asked).toBeGreaterThan(-1);
+    expect(agreed).toBeGreaterThan(asked);
+    expect(repaired).toBeGreaterThan(agreed);
+    expect(fn).toContain("if (!agreed) return false;");
+    expect(fn).toContain("repairWorktree({ moved, getsGitFile: preview.gets_git_file }, target, true)");
+  });
+
+  it("asks for unsaved edits before it moves anything, and takes the tab along", () => {
+    expect(source).toContain('data-testid="worktree-move-form"');
+    expect(source).not.toContain('"cmd_move_worktree"');
+    const fn = between("async function submitMove", "async function create()");
+    expect(fn.indexOf("unsavedIn(wt.path)")).toBeLessThan(fn.indexOf("repoStore.moveWorktree("));
+    expect(fn).toContain("await afterRelocation(outcome.output);");
+    expect(between("async function afterRelocation", "async function repairLinks")).toContain("followRelocation(");
+  });
+
+  it("asks where a missing worktree is now instead of moving it", () => {
+    const fn = between("async function submitMove", "async function create()");
+    expect(fn).toMatch(/if \(wt\.is_prunable\) \{\s+const moved = \{ recorded: wt\.path, now_at: destinationPath \};/);
+    expect(source).toContain("Name the folder it is in now.");
+  });
+
+  it("acts on the repository the form was opened in", () => {
+    const fn = between("async function submitMove", "async function create()");
+    expect(fn).toContain("const target = moveTarget;");
+    expect(fn).not.toContain("captureTarget()");
+  });
+});

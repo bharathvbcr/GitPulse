@@ -653,6 +653,33 @@ pub(crate) fn transfer_file_claims_with_holders(
     Ok(normalized_files.len())
 }
 
+/// Gives the live claims on files of a moved worktree its new place. The rows
+/// are appended again as of now; the old ones run out on their own. `repo_path`
+/// is a checkout of the repository that is still there.
+pub(crate) fn follow_moved_worktree(
+    repo_path: &Path,
+    moved: &crate::engine::worktree_move::Relocated,
+    now_ms: u64,
+) -> Result<(), String> {
+    if !admitted(repo_path)? {
+        return Ok(());
+    }
+    let store = store_path(&git_common(repo_path)?);
+    let live = read_store(&store, now_ms, DEFAULT_TTL_MS, DEFAULT_CAP)?;
+    let mut carried = Vec::new();
+    for mut claim in live.rows {
+        if !moved.carry(&mut claim.worktree) {
+            continue;
+        }
+        if let Some(cwd) = &mut claim.cwd {
+            moved.carry(cwd);
+        }
+        claim.ts_ms = now_ms;
+        carried.push(claim);
+    }
+    append_claims(&store, &carried, DEFAULT_CAP, DEFAULT_TTL_MS, now_ms)
+}
+
 pub fn append_claim(
     store: &Path,
     claim: &FileClaim,

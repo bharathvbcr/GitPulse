@@ -105,6 +105,8 @@ fn sample_campaign(repo: &Path) -> CampaignDag {
                 error: None,
                 started_at_ms: None,
                 finished_at_ms: None,
+                branch: None,
+                worktree_path: None,
             },
             CampaignNode {
                 id: "node-b".to_string(),
@@ -119,6 +121,8 @@ fn sample_campaign(repo: &Path) -> CampaignDag {
                 error: None,
                 started_at_ms: None,
                 finished_at_ms: None,
+                branch: None,
+                worktree_path: None,
             },
         ],
         created_at_ms: 1_700_000_000_000,

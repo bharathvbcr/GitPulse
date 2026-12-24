@@ -530,6 +530,13 @@ fn update_in_worktree(
     number: u64,
     gate: Gate<'_>,
 ) -> Result<Option<String>, PrWorktreeError> {
+    if let Err(refused) = crate::engine::git_writer::GitWriter::refuse_autostash_loss(
+        cwd,
+        crate::engine::git_writer::Autostash::Merge,
+        "The branch was not updated",
+    ) {
+        return Ok(Some(refused.into_message()));
+    }
     let pull = format!("pull/{number}/head");
     match judged_git_network(
         cwd,
@@ -915,6 +922,36 @@ fn same_path(left: &Path, right: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An existing pull request worktree may hold the person's own work.
+    #[test]
+    fn updating_a_worktree_refuses_an_autostash_over_swapped_places() {
+        use crate::test_support::{git_in, git_repo};
+        let dir = git_repo();
+        let root = dir.path();
+        std::fs::write(root.join("p"), "base\n").unwrap();
+        git_in(root, &["add", "p"]);
+        git_in(root, &["commit", "-q", "-m", "base"]);
+        git_in(root, &["config", "merge.autostash", "true"]);
+        std::fs::remove_file(root.join("p")).unwrap();
+        std::fs::create_dir(root.join("p")).unwrap();
+        std::fs::write(root.join("p/kept"), "nowhere else\n").unwrap();
+
+        let gate = |_: &str, _: &GateArgv<'_>| -> Result<(), String> {
+            panic!("refused before any git command is proposed")
+        };
+        let reason = update_in_worktree(root, "unused", "origin", 1, &gate)
+            .unwrap_or_else(|_| panic!("a refusal is a reason, not an error"))
+            .expect("the branch must not be updated");
+        assert!(
+            reason.starts_with("The branch was not updated. With autostash on, p is now a folder"),
+            "{reason}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("p/kept")).unwrap(),
+            "nowhere else\n"
+        );
+    }
     #[cfg(unix)]
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicUsize, Ordering};

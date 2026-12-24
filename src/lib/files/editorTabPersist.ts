@@ -164,3 +164,23 @@ export function savePersistedEditorTabs(
     return false;
   }
 }
+
+/** Gives the open files of a repository whose folder moved its new path. */
+export function movePersistedEditorTabs(
+  from: string,
+  to: string,
+  storage: StorageLike | null = browserStorage(),
+): void {
+  const [old, next] = [repoKey(from), repoKey(to)];
+  if (!storage || !old || !next || old === next) return;
+  const blob = readBlob(storage);
+  const tabs = blob.repos[old];
+  if (!tabs) return;
+  delete blob.repos[old];
+  blob.repos[next] = tabs;
+  try {
+    storage.setItem(EDITOR_TAB_STORAGE_KEY, JSON.stringify(blob));
+  } catch {
+    /* no room: the files open again from the tree */
+  }
+}

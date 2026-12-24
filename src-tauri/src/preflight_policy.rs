@@ -762,6 +762,7 @@ mod tests {
             truncated: false,
             scan_errors: Vec::new(),
             scope_source: PreflightScopeSource::Explicit,
+            semantic_unchecked: None,
             inferred_files: vec!["src/lib.rs".into()],
             inferred_symbols: Vec::new(),
             policy_decision: PreflightGateDecision::Allow,

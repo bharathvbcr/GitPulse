@@ -700,7 +700,7 @@ fn pr_execute_plan_refuses_an_untrusted_repo_on_every_surface() {
     common::unmetered_spawns();
     let (_dir, repo, plan_hash) = untrusted_repo_with_plan_inputs();
     let repo_str = repo.to_str().unwrap().to_string();
-    let receipt = format!("approve plan {}", &plan_hash[..12]);
+    let receipt = format!("approve plan {plan_hash}");
     let pins = std::collections::BTreeMap::from([(1u64, "b".repeat(40))]);
 
     // IPC: the desktop command.
@@ -713,6 +713,7 @@ fn pr_execute_plan_refuses_an_untrusted_repo_on_every_surface() {
         None,
         None,
         None,
+        Default::default(),
         Some(pins.clone()),
         Some(0),
         None,

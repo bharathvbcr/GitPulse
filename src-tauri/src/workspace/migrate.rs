@@ -723,6 +723,21 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
 /// Approvals are not moved: each covers the directory a person approved, so the repository
 /// asks again at its new place, and an "always ask" stays as it is.
 pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
+    rebind(opts, false)
+}
+
+/// [`rebind_workspace`] for the DevMap index of a worktree that has just moved
+/// to `opts.new_root`, and nothing else. The caller holds its writer lock.
+pub(crate) fn rebind_moved_index(opts: &RebindOptions) -> Result<(), String> {
+    if find_all_devmap_sqlites(&opts.new_root).is_empty()
+        && !stack_lease_path(&opts.new_root).exists()
+    {
+        return Ok(());
+    }
+    rebind(opts, true).map(|_| ())
+}
+
+fn rebind(opts: &RebindOptions, index_only: bool) -> Result<RebindReport, String> {
     if opts.old_root.as_os_str().is_empty() || !opts.old_root.is_absolute() {
         return Err(format!(
             "`--old-root` must be an absolute path, got {}",
@@ -766,8 +781,14 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
     let mut staged_swaps: Vec<(PathBuf, PathBuf, Option<u32>, bool)> = Vec::new();
 
     // 1. workbench.sqlite
-    let workbench_live = crate::workbench::board_adoption::settled_board_in(&opts.config_dir)?;
-    if workbench_live.exists() {
+    let workbench_live = if index_only {
+        None
+    } else {
+        Some(crate::workbench::board_adoption::settled_board_in(
+            &opts.config_dir,
+        )?)
+    };
+    if let Some(workbench_live) = workbench_live.filter(|board| board.exists()) {
         let staged = staging.path().join("workbench.sqlite");
         snapshot_sqlite(&workbench_live, &staged)?;
         verify_sqlite_integrity(&staged)?;
@@ -779,7 +800,7 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
 
     // 2. ledger.sqlite
     let ledger_live = new_root.join(".devcouncil").join("ledger.sqlite");
-    if ledger_live.exists() {
+    if !index_only && ledger_live.exists() {
         let staged = staging.path().join("ledger.sqlite");
         snapshot_sqlite(&ledger_live, &staged)?;
         verify_sqlite_integrity(&staged)?;
@@ -795,7 +816,7 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
     let term_db_live = opts
         .config_dir
         .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
-    let has_term_db = term_db_live.exists();
+    let has_term_db = !index_only && term_db_live.exists();
     if has_term_db {
         let staged = staging
             .path()
@@ -812,7 +833,7 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
     let term_live = opts
         .config_dir
         .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
-    if term_live.exists() {
+    if !index_only && term_live.exists() {
         let staged = staging.path().join("terminal-sessions.v1.jsonl");
         let updated = rebind_terminal_sessions_staged(&term_live, &staged, &old_root, &new_root)?;
         // Beside a database this file holds older copies of the same rows.

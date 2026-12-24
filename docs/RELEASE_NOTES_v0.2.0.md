@@ -61,6 +61,7 @@ These are the most important changes. Several of them stop Waylode from removing
 - **Less work in the background** when nothing is happening. **Keep Awake** (macOS) still starts at once.
 - **Trusted folders.** You can trust every repository in a folder at once. A repository whose Git settings start no program opens without a question on macOS and Linux; anything that runs its code still asks.
 - **Turn off what you do not need.** Views and features can be hidden or switched off in Settings.
+- **A code map in another format says so.** If an older version built it, Waylode offers **Rebuild**. If a newer one built it, Waylode asks you to update. The collision radar and the launch check say when they did not check symbols because a code map could not be read.
 
 ### Fixed on Windows
 

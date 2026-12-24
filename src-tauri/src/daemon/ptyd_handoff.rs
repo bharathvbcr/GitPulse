@@ -417,6 +417,7 @@ mod tests {
                                     pid: std::process::id(),
                                     sessions: 1,
                                     encrypts_saved_output: true,
+                                    reports_prompts: false,
                                 };
                                 let _ = proto::write_frame(
                                     &mut stream,

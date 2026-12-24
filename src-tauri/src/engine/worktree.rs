@@ -17,7 +17,7 @@ use crate::engine::git_cli::{
 use crate::engine::git_writer::is_full_oid;
 use crate::engine::git_writer::validate_oid_or_revision;
 use crate::engine::git_writer::validate_ref_name;
-use crate::engine::git_writer::{GitWriter, MergeMode, SquashFailure};
+use crate::engine::git_writer::{Autostash, GitWriter, MergeMode, SquashFailure};
 use crate::engine::index_notes::{
     has_submodule_repositories, index_notes, named, submodule_advice, submodules_may_hold_work,
 };
@@ -4354,7 +4354,7 @@ fn scan_worktree(
 
 use std::collections::HashMap;
 
-fn validate_target_path(target: &str) -> Result<(), String> {
+pub(super) fn validate_target_path(target: &str) -> Result<(), String> {
     if target.is_empty() || target.contains('\0') || target.starts_with('-') {
         return Err("Invalid worktree path".into());
     }
@@ -4425,7 +4425,7 @@ fn beside_gits_own_files(git_dir: &Path, place: &Path) -> bool {
 /// checkout's agent settings. The place is read from the disk, so it is where
 /// the folder will be, whatever the path is called. Asked right before git
 /// starts; a folder replaced after that is not seen.
-fn refuse_misplaced_worktree(target: &str) -> Result<(), CommandError> {
+pub(super) fn refuse_misplaced_worktree(target: &str) -> Result<(), CommandError> {
     let refused = |why: &str| {
         Err(CommandError::plain(format!(
             "Waylode will not create a worktree at {target}: {why}"
@@ -7634,6 +7634,7 @@ fn in_checkout_merge(
             },
         })?;
     } else {
+        GitWriter::refuse_autostash_loss(repo, Autostash::Merge, "Nothing was merged")?;
         let fast_forward = merge_teardown_argv(branch, false);
         let fast_forward: Vec<&str> = fast_forward.iter().map(String::as_str).collect();
         gate(&GateArgv::plain_args(&fast_forward))?;
@@ -7672,6 +7673,8 @@ fn squash_merge_with_message_locked(
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<(), SquashFailure> {
     GitWriter::require_commit_identity(repo).map_err(SquashFailure::Merge)?;
+    GitWriter::refuse_autostash_loss(repo, Autostash::Merge, "Nothing was merged")
+        .map_err(SquashFailure::Merge)?;
     let merge = GitWriter::merge_argv(branch, MergeMode::Squash);
     gate(&GateArgv::plain_args(&merge)).map_err(SquashFailure::Merge)?;
     git_text(repo, &merge).map_err(SquashFailure::Conflict)?;
@@ -7792,7 +7795,7 @@ fn failed_merge_error(
 /// that directory cannot be resolved, the nearest one above it that can is: a
 /// record may name its worktree relative to itself, and that path is only the
 /// same as any other once its `..` are resolved.
-fn lane_identity(path: &Path) -> PathBuf {
+pub(super) fn lane_identity(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
     let mut at = path;
     while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
@@ -7836,7 +7839,7 @@ pub(crate) fn remove_own_worktree_record(
 
 /// The directories of `<common>/worktrees` (one record per linked worktree)
 /// with the path each one's `gitdir` file points at, which is `<worktree>/.git`.
-fn worktree_records(repo: &Path) -> Result<Vec<(PathBuf, PathBuf)>, CommandError> {
+pub(super) fn worktree_records(repo: &Path) -> Result<Vec<(PathBuf, PathBuf)>, CommandError> {
     let records = resolve_git_common_dir(repo)?.join("worktrees");
     let listing = std::fs::read_dir(&records)
         .map_err(|e| format!("could not read {}: {e}", records.display()))?;
@@ -8814,7 +8817,7 @@ const VANISHED_WALK_RETRIES: usize = 8;
 /// Whether `path` is confirmed absent (NotFound, not any other error and not
 /// a symlink's target). The one check that lets a NotFound from a delete count
 /// as "already removed".
-fn path_is_gone(path: &Path) -> bool {
+pub(super) fn path_is_gone(path: &Path) -> bool {
     matches!(std::fs::symlink_metadata(path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
@@ -9765,6 +9768,20 @@ pub fn unlock_worktree_argv(target_path: &str) -> HostCommand {
 
 pub fn prune_worktree_argv() -> HostCommand {
     HostCommand::git(["worktree", "prune", "--expire", "now"])
+}
+
+pub fn move_worktree_argv(source_path: &str, destination_path: &str) -> HostCommand {
+    HostCommand::git(["worktree", "move"])
+        .path(&plain_path_text(source_path))
+        .path(&plain_path_text(destination_path))
+}
+
+pub fn repair_worktree_argv(paths: &[String]) -> HostCommand {
+    let mut cmd = HostCommand::git(["worktree", "repair"]);
+    for path in paths {
+        cmd = cmd.path(&plain_path_text(path));
+    }
+    cmd
 }
 
 /// `git worktree list --porcelain -z`, the exact line [`read_worktree_entries`]
@@ -11570,6 +11587,53 @@ mod tests {
     use super::*;
     use crate::procguard::LockedSpawn;
     use std::path::PathBuf;
+
+    /// The teardown's merges run in the main checkout, and refuse under
+    /// autostash where a file and a folder changed places.
+    #[test]
+    fn the_teardown_merges_refuse_an_autostash_over_swapped_places() {
+        use crate::test_support::{git_in, git_repo};
+        let dir = git_repo();
+        let root = dir.path();
+        std::fs::write(root.join("p"), "base\n").unwrap();
+        git_in(root, &["add", "p"]);
+        git_in(root, &["commit", "-q", "-m", "base"]);
+        git_in(root, &["branch", "side"]);
+        git_in(root, &["config", "merge.autostash", "true"]);
+        std::fs::remove_file(root.join("p")).unwrap();
+        std::fs::create_dir(root.join("p")).unwrap();
+        std::fs::write(root.join("p/kept"), "nowhere else\n").unwrap();
+
+        // The merge, the squash, and the squash with a message of its own.
+        for (squash, message) in [(false, None), (true, None), (true, Some("msg"))] {
+            let mut asked = 0;
+            let error = in_checkout_merge(
+                &mut |_| {
+                    asked += 1;
+                    Ok(())
+                },
+                root,
+                "side",
+                "main",
+                "unused",
+                squash,
+                message,
+            )
+            .unwrap_err();
+            let MergeTeardownError::Refused { message: why } = error else {
+                panic!("squash={squash} {message:?}: not a refusal");
+            };
+            assert!(
+                why.starts_with("Nothing was merged. With autostash on, p is now a folder"),
+                "{why}"
+            );
+            assert_eq!(asked, 0, "refused before any git command was proposed");
+            assert_eq!(
+                std::fs::read_to_string(root.join("p/kept")).unwrap(),
+                "nowhere else\n"
+            );
+        }
+    }
 
     fn lane(
         agent: &str,
@@ -24338,6 +24402,28 @@ mod scan_once_adversarial_tests {
         assert!(
             !diff_stamp::contains_worktree(&linked_dir),
             "linked sibling worktree must be evicted from diff_stamp"
+        );
+    }
+
+    #[test]
+    fn move_and_repair_worktree_argv_parity() {
+        let move_cmd = move_worktree_argv("/tmp/wt-src", "/tmp/wt-dst");
+        assert!(move_cmd.vouched());
+        assert_eq!(
+            &*move_cmd.line(),
+            &["git", "worktree", "move", "/tmp/wt-src", "/tmp/wt-dst"]
+        );
+
+        let repair_empty = repair_worktree_argv(&[]);
+        assert!(repair_empty.vouched());
+        assert_eq!(&*repair_empty.line(), &["git", "worktree", "repair"]);
+
+        let repair_paths = vec!["/tmp/wt-a".to_string(), "/tmp/wt-b".to_string()];
+        let repair_cmd = repair_worktree_argv(&repair_paths);
+        assert!(repair_cmd.vouched());
+        assert_eq!(
+            &*repair_cmd.line(),
+            &["git", "worktree", "repair", "/tmp/wt-a", "/tmp/wt-b"]
         );
     }
 }

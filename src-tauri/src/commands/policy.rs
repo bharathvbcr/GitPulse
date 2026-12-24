@@ -38,13 +38,22 @@ pub(super) fn guard(
 /// Proof that a person acted in the desktop app. Only this layer makes one, and
 /// only the app's own window reaches this layer: phones, runners, MCP and the
 /// hooks each have their own way in. It lets a command Waylode built be marked
-/// as Waylode's own ([`crate::harness::HostRoute`]).
+/// as Waylode's own ([`crate::harness::HostRoute`]), and a merge plan ignore
+/// guessed dependencies ([`crate::github::orchestrate::RequestedDependencyPolicy`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppAction(());
 
 /// The route of a command run because a person clicked something.
 pub(super) fn app_route() -> crate::harness::HostRoute {
     crate::harness::HostRoute::App(AppAction(()))
+}
+
+/// The rule a person picked in the app for which dependencies hold a pull
+/// request back.
+pub(super) fn app_dependency_policy(
+    policy: crate::github::orchestrate::PrDependencyPolicy,
+) -> crate::github::orchestrate::RequestedDependencyPolicy {
+    crate::github::orchestrate::RequestedDependencyPolicy::chosen_in_app(AppAction(()), policy)
 }
 
 /// The app's route, for a test outside this layer that stands in for a click.

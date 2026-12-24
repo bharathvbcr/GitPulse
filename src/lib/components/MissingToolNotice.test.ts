@@ -49,6 +49,30 @@ describe("MissingToolNotice", () => {
     expect(body).not.toContain("Set up code map");
   });
 
+  it("map built by an older version: offers Rebuild, not a first build", () => {
+    onboardingStore.status.set(tools(true));
+    const body = html({
+      graph: { available: false, index_state: "schema_mismatch", recovery_command: "devmap build --manifest" },
+    });
+    expect(body).toContain('data-gap="old_format"');
+    expect(body).toContain("built by an older version");
+    expect(body).toContain("Rebuild");
+    expect(body).not.toContain("has no code map yet");
+    expect(body).not.toContain("Build index");
+  });
+
+  it("map built by a newer version: says to update and offers no button", () => {
+    onboardingStore.status.set(tools(true));
+    const body = html({
+      graph: { available: false, index_state: "schema_mismatch", recovery_command: null },
+      otherText: "Suspects unavailable",
+    });
+    expect(body).toContain('data-gap="new_format"');
+    expect(body).toContain("Update the code map tool or Waylode");
+    expect(body).not.toContain("<button");
+    expect(body).not.toContain("Rebuild");
+  });
+
   it("index present: renders no notice and no install prompt", () => {
     onboardingStore.status.set(tools(false));
     const body = html({ graph: { available: true } });

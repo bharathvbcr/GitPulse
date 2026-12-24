@@ -1517,19 +1517,43 @@ fn admit_and_spawn(
     Ok((child, guard, permit, deadline))
 }
 
-/// A long-lived child process with piped stdio and a single held [`SpawnPermit`].
+/// A long-lived child process with piped stdio and at most one [`SpawnPermit`].
 ///
-/// Consumes one concurrency slot and one rate token from [`SpawnGate`] for its
-/// entire lifetime. Dropping it closes stdin and kills + reaps the process
+/// Spends one rate token from [`SpawnGate`] when it starts, and holds one
+/// concurrency slot from then on, except between [`Self::rest`] and
+/// [`Self::resume`]. Dropping it closes stdin and kills + reaps the process
 /// group via [`crate::procguard::Registration`] before releasing the permit.
 pub(crate) struct StreamingChild {
     child: std::process::Child,
     guard: crate::procguard::Registration,
     reaped: bool,
-    _permit: super::gate::SpawnPermit<'static>,
+    gate: &'static SpawnGate,
+    permit: Option<super::gate::SpawnPermit<'static>>,
 }
 
 impl StreamingChild {
+    #[cfg(all(test, unix))]
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Gives the slot back while the child waits for its next request. It does
+    /// no work then, and its owner may need the slot for another command: on a
+    /// machine that gives a class one slot, that command would otherwise wait
+    /// for this child until its deadline.
+    pub(crate) fn rest(&mut self) {
+        self.permit = None;
+    }
+
+    /// Takes a slot again before the next request, waiting up to `timeout`.
+    /// Does nothing for a child that holds one.
+    pub(crate) fn resume(&mut self, label: &str, timeout: Duration) -> Result<(), CommandError> {
+        if self.permit.is_none() {
+            self.permit = Some(self.gate.resume(label, timeout)?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
         self.child.stdin.take()
     }
@@ -1617,20 +1641,15 @@ pub(crate) fn spawn_streaming(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let result = admit_and_spawn(
-        cmd,
-        label,
-        RunOptions::new(timeout),
-        &(),
-        spawn_gate(),
-        &|| {},
-    );
+    let gate = spawn_gate();
+    let result = admit_and_spawn(cmd, label, RunOptions::new(timeout), &(), gate, &|| {});
     match result {
         Ok((child, guard, permit, _deadline)) => Ok(StreamingChild {
             child,
             guard,
             reaped: false,
-            _permit: permit,
+            gate,
+            permit: Some(permit),
         }),
         Err(err) => {
             if !is_cancellation(&err) {

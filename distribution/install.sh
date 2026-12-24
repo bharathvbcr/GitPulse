@@ -28,7 +28,7 @@ LOCKFILE_BUNDLE="${WAYLODE_SUITE_LOCK_BUNDLE:-}"
 DRY_RUN=0
 ALLOW_UNVERIFIED_CHECKSUMS=0
 
-SUITE_BINARIES="wl wayloded waylode-mcp waylode-hook waylode-ptyd devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account"
+SUITE_BINARIES="wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account"
 
 usage() {
   cat <<'EOF'

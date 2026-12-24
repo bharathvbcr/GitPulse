@@ -1415,7 +1415,7 @@ fn mentions_git_mutation<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
         .flat_map(|text| text.split(is_boundary))
         .filter(|word| !word.is_empty())
     {
-        if word == "git" || word.ends_with("/git") {
+        if is_git_word(word) {
             (seen_git, verb_seen) = (true, false);
         } else if seen_git {
             if MUTATING_SUBCOMMANDS.contains(&word) {
@@ -1441,9 +1441,13 @@ fn is_boundary(c: char) -> bool {
 
 /// Whether any word of `command` is `git` at all.
 fn mentions_git(command: &str) -> bool {
-    command
-        .split(is_boundary)
-        .any(|word| word == "git" || word.ends_with("/git"))
+    command.split(is_boundary).any(is_git_word)
+}
+
+/// `git`, or a path to it. `=git` is read as git.
+fn is_git_word(word: &str) -> bool {
+    let word = word.strip_prefix('=').unwrap_or(word);
+    word == "git" || word.ends_with("/git")
 }
 
 /// Where a command line aims its commit-making git runs, relative to

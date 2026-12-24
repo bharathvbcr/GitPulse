@@ -15,6 +15,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import { bytesToBase64, MAX_CLIPBOARD_IMAGE_BYTES } from "../terminal/clipboardImage";
+import { pageLine } from "../terminal/agentPromptText";
 
 /** Where a pane sits, in window points from the content area's top-left. */
 export interface PaneBounds {
@@ -353,17 +354,27 @@ export function lastAddress(): string {
 }
 
 /**
- * Keeps `url` for the next session's address bar. This one is written to disk,
- * so a website's sign-in, query and fragment, which can carry tokens, are left
- * out; a local server's address is kept whole.
+ * What of `url` may be written to disk, or null when nothing of it is kept. A
+ * website's sign-in, query and fragment can carry tokens and are left out; a
+ * local server's address is kept whole.
  */
-export function rememberAddress(url: string): void {
+export function storableAddress(url: string): string | null {
   try {
     const { origin, pathname } = new URL(url);
     // `about:blank` has no origin to keep, and nothing worth offering again.
-    if (origin === "null") return;
+    if (origin === "null") return null;
     const kept = isLoopbackUrl(url) ? url : origin + pathname;
-    if (kept.length <= MAX_EVENT_TEXT) globalThis.localStorage?.setItem(LAST_ADDRESS_KEY, kept);
+    return kept.length <= MAX_EVENT_TEXT ? kept : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps `url` for the next session's address bar ({@link storableAddress}). */
+export function rememberAddress(url: string): void {
+  try {
+    const kept = storableAddress(url);
+    if (kept !== null) globalThis.localStorage?.setItem(LAST_ADDRESS_KEY, kept);
   } catch {
     /* A convenience only: a session works the same without it. */
   }
@@ -479,14 +490,6 @@ export function paneShown(state: {
   );
 }
 
-function sanitizeInlineToken(raw: string, maxChars: number): string {
-  return raw
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxChars);
-}
-
 /**
  * Formats an inspected DOM element and its cropped screenshot path into a
  * single-line multimodal `@path` prompt reference for `claude` / `agy`.
@@ -494,10 +497,10 @@ function sanitizeInlineToken(raw: string, maxChars: number): string {
 export function formatPickedElementReference(pngPath: string, pick: BrowserElementPick): string {
   const cleanPath = pngPath.replace(/[\x00-\x1f\x7f]+/g, "").trim();
   const formattedPath = /\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath;
-  const cleanUrl = sanitizeInlineToken(pick.url, 512).replace(/[\[\]]/g, "");
-  const cleanSelector = (sanitizeInlineToken(pick.selector || pick.tag || "element", 128) || "element")
+  const cleanUrl = pageLine(pick.url, 512, "%40").replace(/[\[\]]/g, "");
+  const cleanSelector = (pageLine(pick.selector || pick.tag || "element", 128) || "element")
     .replace(/[<>[\]]/g, "");
-  const cleanText = sanitizeInlineToken(pick.text, 140).replace(/"/g, "'");
+  const cleanText = pageLine(pick.text, 140).replace(/"/g, "'");
   const textPart = cleanText ? ` "${cleanText}"` : "";
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
   return `@${formattedPath} [${urlPart}<${cleanSelector}>${textPart}] `;

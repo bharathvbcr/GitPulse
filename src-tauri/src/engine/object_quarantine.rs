@@ -130,6 +130,10 @@ pub enum MergeCandidate {
     Unknown { reason: String },
 }
 
+/// Git's own words when two commits have no ancestor in common. It is part of the
+/// reason in [`MergeCandidate::Unknown`] then.
+pub(crate) const UNRELATED_HISTORIES: &str = "refusing to merge unrelated histories";
+
 /// A scratch object directory that is deleted when this value is dropped.
 #[derive(Debug)]
 pub struct ObjectQuarantine {
@@ -532,30 +536,6 @@ impl MergeTreeStream {
         }
     }
 
-    /// Resolves `head_or_ref` if it is not already a full object name, then
-    /// merges it against full OID `base` via the stream.
-    pub(crate) fn merge_candidate_or_resolve(
-        &mut self,
-        base: &str,
-        head_or_ref: &str,
-    ) -> MergeCandidate {
-        let resolved = if is_object_name(head_or_ref) {
-            head_or_ref.to_string()
-        } else {
-            match without_lazy_fetch(|| {
-                resolve_commit(&self.repo, head_or_ref, self.batch_deadline)
-            }) {
-                Ok(oid) => oid,
-                Err(e) => {
-                    return MergeCandidate::Unknown {
-                        reason: e.into_message(),
-                    };
-                }
-            }
-        };
-        self.merge_candidate(base, &resolved)
-    }
-
     fn merge_stream_step(
         &mut self,
         base: Option<&str>,
@@ -635,6 +615,8 @@ impl MergeTreeStream {
             .and_then(|status| status.code())
             .unwrap_or(-1);
         let stderr = read_bounded_stderr(live.stderr.take());
+        // Gives the slot back before the single merge below asks for one.
+        drop(live);
         let trimmed = stderr.trim();
         if status_code == 129
             || matches!(
@@ -914,7 +896,6 @@ pub(crate) fn conflict_of(paths: &[Vec<u8>]) -> MergeCandidate {
 /// Parses a `--messages` conflict-group path count strictly as a bounded
 /// `usize` (`<= MAX_MESSAGE_PATH_COUNT`), rejecting negative numbers, signs,
 /// whitespace, non-digits, and counts above 1024.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_merge_tree_message_count(field: &[u8]) -> Result<usize, QuarantineError> {
     if field.is_empty() || !field.iter().all(u8::is_ascii_digit) {
         return Err(QuarantineError::Git(
@@ -1079,8 +1060,14 @@ fn merge_resolved(repo: &Path, base: &str, head: &str, deadline: Instant) -> Mer
     }
 }
 
-/// The full commit name `operand` names in `repo`.
-fn resolve_commit(repo: &Path, operand: &str, deadline: Instant) -> Result<String, CommandError> {
+/// The full commit name `operand` names in `repo`. This starts a git process, so
+/// a caller that merges over a [`MergeTreeStream`] asks before it opens one: the
+/// stream holds a process slot for as long as it is open.
+pub(crate) fn resolve_commit(
+    repo: &Path,
+    operand: &str,
+    deadline: Instant,
+) -> Result<String, CommandError> {
     if operand.is_empty() || operand.starts_with('-') {
         return Err(format!("{operand:?} is not a commit name").into());
     }

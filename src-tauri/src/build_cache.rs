@@ -7,7 +7,7 @@
 //! `target/` cloning must skip the build directory (`"anchor build in progress"`),
 //! which otherwise forces parallel coding agents into cold rebuilds or `.cargo-lock`
 //! contention. `build_cache` implements a two-stage Blake3 content-addressed
-//! `RUSTC_WRAPPER` cache stored under `<git-common-dir>/gitpulse/build-cache/`:
+//! `RUSTC_WRAPPER` cache stored in a per-user folder ([`default_build_cache_dir`]):
 //!
 //! 1. **Stage 1 (Direct Key)**: Hashes the compiler toolchain identity (`rustc -vV`),
 //!    normalized `rustc` flags (stripping worktree-local `--out-dir`, `-L`, and
@@ -26,21 +26,31 @@
 //!    (`clonefile(2)` on macOS, `FICLONE` on Linux, atomic staged fallback),
 //!    rewrite `.d` paths for the current worktree, and rewrite JSON `"artifact"`
 //!    notifications on stderr so Cargo's pipelined compilation stays coherent.
+//!
+//! Never cached, and handed to rustc untouched: probes, build scripts, `--test`,
+//! stdin input, `-o`, `-C incremental`, profile-guided and coverage builds, `dylib`,
+//! `cdylib` and `staticlib` crates, `--sysroot`, `-Z` flags, a custom target file,
+//! a nested compiler wrapper, a short option not known completely, a proc-macro
+//! with its own linker or linker arguments, arguments that are not UTF-8, any proc-macro not on
+//! [`rules::PURE_PROC_MACROS`] as read from the registry, and everything when the cache folder is not
+//! private to this user.
 
+use crate::engine::cow_clone::reflink_copy_file;
+use crate::engine::process::capture_command;
+use crate::procguard::LockedSpawn;
 use devmap_query::{blake3_hash, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use waylode_lib::engine::cow_clone::reflink_copy_file;
-use waylode_lib::engine::process::capture_command;
 
-/// Environment variable overriding `<git-common-dir>/gitpulse/build-cache`.
+/// Environment variable overriding [`default_build_cache_dir`].
 pub const ENV_BUILD_CACHE_DIR: &str = "WAYLODE_BUILD_CACHE_DIR";
 /// Legacy environment variable for [`ENV_BUILD_CACHE_DIR`].
 pub const LEGACY_ENV_BUILD_CACHE_DIR: &str = "GITPULSE_BUILD_CACHE_DIR";
@@ -49,6 +59,10 @@ pub const LEGACY_ENV_BUILD_CACHE_DIR: &str = "GITPULSE_BUILD_CACHE_DIR";
 pub const ENV_WORKTREE_ROOT: &str = "WAYLODE_WORKTREE_ROOT";
 /// Legacy environment variable for [`ENV_WORKTREE_ROOT`].
 pub const LEGACY_ENV_WORKTREE_ROOT: &str = "GITPULSE_WORKTREE_ROOT";
+
+/// Set for agent terminals: the wrapper passes through while the switch in
+/// Settings is off, including in terminals opened before it was turned off.
+pub const ENV_HONOR_SWITCH: &str = "WAYLODE_BUILD_CACHE_SWITCH";
 
 /// Default maximum cache size used by `cache-stats --prune` when `--max-bytes` is omitted (4 GiB).
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -77,31 +91,11 @@ const MAX_EXPANDED_ARGS: usize = 65_536;
 /// whose target file is already Blake3-verified in `DirectManifest::deps`.
 const COMPILE_ONLY_OUT_DIR_SENTINEL: &str = "$GITPULSE_COMPILE_ONLY_OUT_DIR";
 
-/// Sentinel recorded in `DirectManifest::env_deps["CARGO_MANIFEST_DIR"]` ONLY when
-/// every proc-macro extern is on [`PURE_AST_PROC_MACRO_ALLOWLIST`] and a lexical token
+/// Stands for the worktree in the stage-1 key's `CARGO_MANIFEST_DIR`, ONLY when
+/// every proc-macro extern is on [`rules::PURE_PROC_MACROS`] and a lexical token
 /// scan proves the crate's `.rs` files contain zero `CARGO_MANIFEST_DIR` literals and
 /// zero non-`OUT_DIR` `include*!` macros (`F14` / `OQ4`).
 const COMPILE_ONLY_MANIFEST_DIR_SENTINEL: &str = "$GITPULSE_COMPILE_ONLY_MANIFEST_DIR";
-
-/// Strict allowlist of pure-AST proc-macro crates proven not to read files relative to
-/// `std::env::var("CARGO_MANIFEST_DIR")` behind `rustc`'s `.d` dep-info tracker.
-const PURE_AST_PROC_MACRO_ALLOWLIST: &[&str] = &[
-    "serde_derive",
-    "thiserror_impl",
-    "tokio_macros",
-    "async_trait",
-    "clap_derive",
-    "tracing_attributes",
-    "strum_macros",
-    "paste",
-    "bytemuck_derive",
-    "zerocopy_derive",
-    "derive_more",
-    "derive_more_impl",
-    "num_derive",
-    "pin_project_internal",
-    "futures_macro",
-];
 
 /// Facade crates whose re-exported proc-macros read filesystem state relative to
 /// `CARGO_MANIFEST_DIR` (e.g., `.sqlx/`, `tauri.conf.json`, embedded asset trees)
@@ -122,10 +116,17 @@ const IMPURE_MACRO_FACADE_DENYLIST: &[&str] = &[
     "dotenvy_macro",
 ];
 
+mod rules;
+#[cfg(all(test, unix))]
+mod rules_run_tests;
+
+/// Set when the wrapper has handed over to the person's own, so that one which
+/// comes back here is not handed over again.
+const ENV_HANDED_OVER: &str = "WAYLODE_BUILD_CACHE_HANDED_OVER";
+
 const BUILD_CACHE_SUBDIR: &str = "gitpulse/build-cache";
 const STATS_FILE: &str = "stats.json";
 const STATS_LOCK_FILE: &str = ".stats.lock";
-const COMPILERS_FILE: &str = "compilers.json";
 
 /// Persistent hit/miss/reflink counters stored in `<cache_dir>/stats.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -164,18 +165,6 @@ pub struct BuildCacheReport {
     pub pruned_blobs: usize,
     pub pruned_manifests: usize,
     pub pruned_bytes: u64,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct CompilerIdCache {
-    entries: BTreeMap<String, CompilerIdRecord>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CompilerIdRecord {
-    size: u64,
-    mtime_ns: u128,
-    vv_blake3: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -245,21 +234,89 @@ fn unique_temp_path(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{file_name}.gp-tmp-{pid}-{nanos}-{seq}"))
 }
 
-/// Resolves `<git-common-dir>/gitpulse/build-cache` for a repository or worktree.
-pub fn resolve_build_cache_dir(repo_or_worktree: &Path) -> Result<PathBuf, String> {
+/// The cache folder: `WAYLODE_BUILD_CACHE_DIR`, or `build-cache` in Waylode's
+/// state folder. It is per user and outside every repository.
+pub fn resolve_build_cache_dir(_repo_or_worktree: &Path) -> Result<PathBuf, String> {
     if let Some(explicit) =
-        waylode_lib::env_compat::var_compat(ENV_BUILD_CACHE_DIR, LEGACY_ENV_BUILD_CACHE_DIR)
+        crate::env_compat::var_compat(ENV_BUILD_CACHE_DIR, LEGACY_ENV_BUILD_CACHE_DIR)
     {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+            return rules::absolute_cache_dir(trimmed);
         }
     }
-    resolve_repo_build_cache_dir(repo_or_worktree)
+    default_build_cache_dir()
 }
 
-/// Resolves `<git-common-dir>/gitpulse/build-cache` directly from Git metadata,
-/// ignoring process environment overrides.
+/// The folder Settings shows and clears: the default, whatever the environment
+/// of this process names.
+pub fn default_build_cache_dir() -> Result<PathBuf, String> {
+    crate::path_layout::state_dir()
+        .map(|state| state.join("build-cache"))
+        .ok_or_else(|| "no state folder for the compiler cache".to_string())
+}
+
+/// What the app shows about the compiler cache.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CompilerCacheStatus {
+    pub enabled: bool,
+    pub path: String,
+    pub bytes: u64,
+    pub cap_bytes: u64,
+    pub entries: usize,
+    pub hits: u64,
+    pub misses: u64,
+    /// At its cap: nothing more is stored until a person clears it.
+    pub full: bool,
+}
+
+/// Size and counters of the cache at `dir`. A folder that does not exist yet is
+/// empty; one that cannot be read is an error, never an empty cache.
+pub fn status_of(dir: &Path, enabled: bool) -> Result<CompilerCacheStatus, String> {
+    let mut status = CompilerCacheStatus {
+        enabled,
+        path: dir.to_string_lossy().into_owned(),
+        bytes: 0,
+        cap_bytes: DEFAULT_MAX_CACHE_BYTES,
+        entries: 0,
+        hits: 0,
+        misses: 0,
+        full: false,
+    };
+    if !dir.try_exists().map_err(|e| e.to_string())? {
+        return Ok(status);
+    }
+    let report = inspect_or_prune_cache(dir, false, None)?;
+    status.bytes = report.total_blob_bytes;
+    status.entries = report.manifest_count;
+    status.hits = report.counters.hits;
+    status.misses = report.counters.misses;
+    status.full = report.counters.bytes_stored >= DEFAULT_MAX_CACHE_BYTES;
+    Ok(status)
+}
+
+/// Deletes what the cache put in `dir`, and nothing else that may be there.
+/// Only for a person who asked: no schedule and no build calls this.
+pub fn clear(dir: &Path) -> Result<(), String> {
+    if !dir.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let _guard = acquire_stats_lock(dir).ok_or("the compiler cache is busy; try again")?;
+    let gone = |result: std::io::Result<()>| match result {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    };
+    for folder in ["direct", "blobs"] {
+        gone(fs::remove_dir_all(dir.join(folder)))?;
+    }
+    for file in [STATS_FILE, "stats.json.corrupt"] {
+        gone(fs::remove_file(dir.join(file)))?;
+    }
+    Ok(())
+}
+
+/// `<git-common-dir>/gitpulse/build-cache`. The campaign state file lives beside
+/// it.
 pub fn resolve_repo_build_cache_dir(repo_or_worktree: &Path) -> Result<PathBuf, String> {
     let out = capture_command(
         "git",
@@ -331,7 +388,7 @@ fn acquire_stats_lock(cache_dir: &Path) -> Option<StatsLockGuard> {
         return None;
     }
     let lock_path = cache_dir.join(STATS_LOCK_FILE);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_millis(200);
     let mut sleep_ms = 1u64;
     loop {
         match OpenOptions::new()
@@ -368,6 +425,11 @@ fn update_counters(cache_dir: &Path, f: impl FnOnce(&mut BuildCacheCounters)) {
     let Some(_guard) = acquire_stats_lock(cache_dir) else {
         return;
     };
+    update_counters_locked(cache_dir, f);
+}
+
+/// The caller holds the stats lock.
+fn update_counters_locked(cache_dir: &Path, f: impl FnOnce(&mut BuildCacheCounters)) {
     let stats_path = cache_dir.join(STATS_FILE);
     let mut counters: BuildCacheCounters = match read_json_bounded(&stats_path) {
         Ok(c) => c,
@@ -394,6 +456,9 @@ pub fn inspect_or_prune_cache(
     max_bytes: Option<u64>,
 ) -> Result<BuildCacheReport, String> {
     let _guard = acquire_stats_lock(cache_dir);
+    if prune && _guard.is_none() {
+        return Err("build cache stats lock is busy; skipping prune".to_string());
+    }
     // A corrupt or oversize stats file is an error, never an all-zero report: zero
     // counters would read as "an empty cache that never hit".
     let counters: BuildCacheCounters = read_json_bounded(&cache_dir.join(STATS_FILE))?;
@@ -492,6 +557,11 @@ pub fn inspect_or_prune_cache(
                 manifests = kept_manifests;
             }
         }
+    }
+
+    // The size the wrapper measures its cap by is what is left after a prune.
+    if pruned_bytes > 0 {
+        update_counters_locked(cache_dir, |c| c.bytes_stored = total_blob_bytes);
     }
 
     Ok(BuildCacheReport {
@@ -616,83 +686,19 @@ fn hash_file_blake3(path: &Path) -> Result<(String, u64), String> {
     Ok((blake3_hash(&bytes), len))
 }
 
-fn resolve_executable_path(program: &Path) -> PathBuf {
-    if program.is_absolute() || program.components().count() > 1 {
-        return program.to_path_buf();
-    }
-    if let Some(path_os) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_os) {
-            let candidate = dir.join(program);
-            if candidate.is_file() {
-                return candidate;
-            }
-            #[cfg(windows)]
-            if program.extension().is_none() {
-                let exe = dir.join(format!("{}.exe", program.to_string_lossy()));
-                if exe.is_file() {
-                    return exe;
-                }
-            }
-        }
-    }
-    program.to_path_buf()
-}
-
-fn compiler_identity_digest(cache_dir: &Path, rustc: &Path) -> Result<String, String> {
-    let resolved = resolve_executable_path(rustc);
-    let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
-    let toolchain_env = std::env::var("RUSTUP_TOOLCHAIN").unwrap_or_default();
-    let key = if toolchain_env.is_empty() {
-        canon.to_string_lossy().into_owned()
-    } else {
-        format!("{}#toolchain={toolchain_env}", canon.to_string_lossy())
-    };
-    let meta =
-        fs::metadata(&canon).map_err(|e| format!("cannot stat rustc {}: {e}", canon.display()))?;
-    let size = meta.len();
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-
-    let compilers_path = cache_dir.join(COMPILERS_FILE);
-    if let Ok(cache) = read_json_bounded::<CompilerIdCache>(&compilers_path) {
-        if let Some(hit) = cache.entries.get(&key) {
-            if hit.size == size && hit.mtime_ns == mtime_ns {
-                return Ok(hit.vv_blake3.clone());
-            }
-        }
-    }
-
-    let out = Command::new(&canon)
+/// Digest of what the compiler says it is, asked of it on every invocation.
+///
+/// It is run exactly as cargo named it, so that rustup's choice of toolchain
+/// applies.
+fn compiler_identity_digest(rustc: &Path) -> Result<String, String> {
+    let out = Command::new(rustc)
         .arg("-vV")
-        .output()
+        .output_locked()
         .map_err(|e| format!("failed to run rustc -vV: {e}"))?;
-    if !out.status.success() {
-        return Err("rustc -vV exited non-zero".to_string());
+    if !out.status.success() || !out.stdout.starts_with(b"rustc ") {
+        return Err(format!("{} -vV did not answer as rustc", rustc.display()));
     }
-    let vv_blake3 = blake3_hash(&out.stdout);
-
-    if let Some(_guard) = acquire_stats_lock(cache_dir) {
-        let mut cache: CompilerIdCache = read_json_bounded(&compilers_path).unwrap_or_default();
-        if cache.entries.len() < 64 {
-            cache.entries.insert(
-                key,
-                CompilerIdRecord {
-                    size,
-                    mtime_ns,
-                    vv_blake3: vv_blake3.clone(),
-                },
-            );
-            if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
-                let _ = write_atomic(&compilers_path, &bytes);
-            }
-        }
-    }
-
-    Ok(vv_blake3)
+    Ok(blake3_hash(&out.stdout))
 }
 
 /// Parses a `rustc`-generated Makefile `.d` dep-info file, including `\ `-escaped
@@ -717,8 +723,11 @@ pub fn parse_dep_info(text: &str) -> ParsedDepInfo {
         let trimmed_end = raw_line.trim_end_matches('\r');
         // Count trailing backslashes: odd count means line continuation.
         let trailing_bs = trimmed_end.chars().rev().take_while(|&c| c == '\\').count();
-        if trailing_bs % 2 == 1 {
-            current.push_str(&trimmed_end[..trimmed_end.len() - 1]);
+        let continued = trimmed_end
+            .strip_suffix('\\')
+            .filter(|_| trailing_bs % 2 == 1);
+        if let Some(head) = continued {
+            current.push_str(head);
             current.push(' ');
         } else {
             current.push_str(trimmed_end);
@@ -737,11 +746,8 @@ pub fn parse_dep_info(text: &str) -> ParsedDepInfo {
     let mut files = Vec::new();
 
     for line in logical_lines {
-        let Some(rhs) = split_makefile_rule_rhs(&line) else {
-            continue;
-        };
-        for dep in split_makefile_escaped_words(rhs) {
-            if !dep.is_empty() && seen.insert(dep.clone()) {
+        for dep in rules::dep_rule_words(&line) {
+            if seen.insert(dep.clone()) {
                 files.push(dep);
             }
         }
@@ -772,65 +778,6 @@ fn unescape_env_dep(raw: &str) -> String {
     out
 }
 
-fn split_makefile_rule_rhs(line: &str) -> Option<&str> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b':' {
-            // Skip Windows drive letter prefix like `C:\...`
-            if i == 1 && bytes[0].is_ascii_alphabetic() && bytes.get(2) == Some(&b'\\') {
-                i += 1;
-                continue;
-            }
-            let after = &line[i + 1..];
-            if after.is_empty() {
-                return Some("");
-            }
-            if after.starts_with(char::is_whitespace) {
-                return Some(after.trim_start());
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn split_makefile_escaped_words(rhs: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut chars = rhs.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c.is_whitespace() {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        if c == '\\' {
-            match chars.peek().copied() {
-                Some(' ') | Some('#') | Some(':') | Some('\\') => {
-                    cur.push(chars.next().unwrap());
-                }
-                _ => cur.push('\\'),
-            }
-        } else if c == '$' && chars.peek() == Some(&'$') {
-            chars.next();
-            cur.push('$');
-        } else {
-            cur.push(c);
-        }
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    words
-}
-
 #[derive(Debug)]
 enum Classification {
     Probe,
@@ -853,6 +800,8 @@ struct CacheableInvocation {
     native_libs: Vec<NativeLib>,
     /// Absolute `-L native=` / `-L all=` / bare `-L` directories searched for them.
     native_search_dirs: Vec<PathBuf>,
+    /// Cargo's registry sources, where a proc-macro must come from to be trusted.
+    registry_src: Option<PathBuf>,
 }
 
 /// One `-l` native library request.
@@ -969,26 +918,33 @@ fn resolve_bare_extern_candidates(crate_name: &str, dep_search_dirs: &[PathBuf])
     matches
 }
 
-fn is_allowed_pure_proc_macro(crate_name: &str, path: &Path) -> bool {
+fn is_allowed_pure_proc_macro(crate_name: &str, path: &Path, registry_src: Option<&Path>) -> bool {
     let norm = crate_name.replace('-', "_");
     if IMPURE_MACRO_FACADE_DENYLIST.contains(&norm.as_str()) {
         return false;
     }
-    if !PURE_AST_PROC_MACRO_ALLOWLIST.contains(&norm.as_str()) {
+    if !rules::is_listed(&norm) {
         return false;
     }
     if let Some(stem) = extract_crate_stem_from_artifact(path) {
-        if IMPURE_MACRO_FACADE_DENYLIST.contains(&stem.as_str())
-            || !PURE_AST_PROC_MACRO_ALLOWLIST.contains(&stem.as_str())
-        {
+        if IMPURE_MACRO_FACADE_DENYLIST.contains(&stem.as_str()) || stem != norm {
             return false;
         }
     }
-    true
+    // The dep-info cargo left beside the macro says which sources it was built
+    // from.
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let dep_info = path.with_file_name(format!("{}.d", stem.trim_start_matches("lib")));
+    let (Some(registry_src), Ok(text)) = (registry_src, fs::read_to_string(dep_info)) else {
+        return false;
+    };
+    rules::from_inspected_package(&norm, &parse_dep_info(&text).files, registry_src)
 }
 
 /// True ONLY when every proc-macro dynamic library (`--extern` or bare `--extern`) is on
-/// [`PURE_AST_PROC_MACRO_ALLOWLIST`] and no known impure macro facade (`sqlx`, `tauri`,
+/// [`rules::PURE_PROC_MACROS`] and no known impure macro facade (`sqlx`, `tauri`,
 /// `include_dir`, `rust_embed`, ...) is linked.
 fn has_only_pure_ast_proc_macros(inv: &CacheableInvocation) -> bool {
     for (raw_name, path) in &inv.extern_files {
@@ -1002,7 +958,9 @@ fn has_only_pure_ast_proc_macros(inv: &CacheableInvocation) -> bool {
             }
         }
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-        if is_proc_macro_dylib_ext(ext) && !is_allowed_pure_proc_macro(&crate_name, path) {
+        if is_proc_macro_dylib_ext(ext)
+            && !is_allowed_pure_proc_macro(&crate_name, path, inv.registry_src.as_deref())
+        {
             return false;
         }
     }
@@ -1023,7 +981,9 @@ fn has_only_pure_ast_proc_macros(inv: &CacheableInvocation) -> bool {
         }
         for cand in &candidates {
             let ext = cand.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if is_proc_macro_dylib_ext(ext) && !is_allowed_pure_proc_macro(&crate_name, cand) {
+            if is_proc_macro_dylib_ext(ext)
+                && !is_allowed_pure_proc_macro(&crate_name, cand, inv.registry_src.as_deref())
+            {
                 return false;
             }
         }
@@ -1150,7 +1110,10 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
     let Ok(expanded) = expand_rustc_response_files(raw_args, cwd) else {
         return Classification::Passthrough;
     };
-    let args = &expanded;
+    let Some(split) = rules::split_options(&expanded) else {
+        return Classification::Passthrough;
+    };
+    let args = &split;
     if args.is_empty() {
         return Classification::Probe;
     }
@@ -1331,7 +1294,7 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
             let Some(val) = args.get(i + 1) else {
                 return Classification::Passthrough;
             };
-            if is_uncacheable_codegen_flag(val) {
+            if rules::is_uncacheable_codegen_flag(val) {
                 return Classification::Passthrough;
             }
             if let Some(ef) = val.strip_prefix("extra-filename=") {
@@ -1341,19 +1304,6 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
             normalized_flags.push(val.clone());
             i += 2;
             continue;
-        }
-        if let Some(val) = arg.strip_prefix("-C") {
-            if !val.is_empty() {
-                if is_uncacheable_codegen_flag(val) {
-                    return Classification::Passthrough;
-                }
-                if let Some(ef) = val.strip_prefix("extra-filename=") {
-                    extra_filename = ef.to_string();
-                }
-                normalized_flags.push(arg.clone());
-                i += 1;
-                continue;
-            }
         }
         // Check positional `.rs` input file.
         if !arg.starts_with('-')
@@ -1432,6 +1382,7 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
     }
 
     Classification::Cacheable(Box::new(CacheableInvocation {
+        registry_src: cargo_home().map(|home| home.join("registry").join("src")),
         crate_name,
         extra_filename,
         out_dir,
@@ -1443,13 +1394,6 @@ fn classify_rustc_args(raw_args: &[String], cwd: &Path) -> Classification {
         native_libs,
         native_search_dirs,
     }))
-}
-
-fn is_uncacheable_codegen_flag(val: &str) -> bool {
-    val.starts_with("incremental=")
-        || val.starts_with("profile-generate")
-        || val.starts_with("profile-use")
-        || val.starts_with("instrument-coverage")
 }
 
 fn normalize_manifest_dir_for_stage1(
@@ -1486,7 +1430,7 @@ fn compute_stage1_direct_key(
     cargo_manifest_dir: Option<&str>,
 ) -> Result<String, String> {
     let mut material = Vec::with_capacity(4096);
-    material.extend_from_slice(b"gitpulse-rustc-v1\n");
+    material.extend_from_slice(b"gitpulse-rustc-v2\n");
     material.extend_from_slice(compiler_vv_blake3.as_bytes());
     material.push(b'\n');
 
@@ -1592,6 +1536,10 @@ fn compute_stage1_direct_key(
                         | "DEBUG"
                         | "TARGET"
                         | "HOST"
+                        | "RUSTC_BOOTSTRAP"
+                        | "MACOSX_DEPLOYMENT_TARGET"
+                        | "IPHONEOS_DEPLOYMENT_TARGET"
+                        | "SDKROOT"
                 )
         })
         .collect();
@@ -2203,42 +2151,6 @@ fn check_tokens_manifest_dir_safe(tokens: &[RustLexToken]) -> bool {
     true
 }
 
-fn is_crate_manifest_dir_safe(input_rs: &Path, dep_files: &[String], cwd: &Path) -> bool {
-    let mut rs_paths: Vec<PathBuf> = Vec::new();
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let push_rs = |p: PathBuf, seen: &mut BTreeSet<PathBuf>, rs_paths: &mut Vec<PathBuf>| {
-        if p.extension().and_then(|s| s.to_str()) != Some("rs") {
-            return;
-        }
-        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-        if seen.insert(canon.clone()) {
-            rs_paths.push(canon);
-        }
-    };
-
-    push_rs(input_rs.to_path_buf(), &mut seen, &mut rs_paths);
-    for raw in dep_files {
-        let p = PathBuf::from(raw);
-        let abs = if p.is_absolute() { p } else { cwd.join(p) };
-        push_rs(abs, &mut seen, &mut rs_paths);
-    }
-    if rs_paths.is_empty() {
-        return false;
-    }
-    for rs_path in rs_paths {
-        let Ok(src) = fs::read_to_string(&rs_path) else {
-            return false;
-        };
-        let Ok(tokens) = lex_rust_simple_tokens(&src) else {
-            return false;
-        };
-        if !check_tokens_manifest_dir_safe(&tokens) {
-            return false;
-        }
-    }
-    true
-}
-
 const MAX_STAGE1_SOURCE_SCAN_FILES: usize = 512;
 const MAX_STAGE1_SOURCE_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -2322,7 +2234,7 @@ fn is_stage1_manifest_dir_safe(input_rs: &Path, cargo_manifest_dir: Option<&str>
     true
 }
 
-fn dep_info_proc_macros_all_pure(dep_files: &[String]) -> bool {
+fn dep_info_proc_macros_all_pure(dep_files: &[String], registry_src: Option<&Path>) -> bool {
     for raw in dep_files {
         let p = Path::new(raw);
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -2332,7 +2244,7 @@ fn dep_info_proc_macros_all_pure(dep_files: &[String]) -> bool {
         let Some(stem) = extract_crate_stem_from_artifact(p) else {
             return false;
         };
-        if !is_allowed_pure_proc_macro(&stem, p) {
+        if !is_allowed_pure_proc_macro(&stem, p, registry_src) {
             return false;
         }
     }
@@ -2354,7 +2266,7 @@ fn classify_dep_scope(
             cwd.join(p)
         }
     };
-    let canon = fs::canonicalize(&dep_path).unwrap_or(dep_path);
+    let canon = fs::canonicalize(&dep_path).unwrap_or_else(|_| dep_path.clone());
     let canon_out = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
     if canon.starts_with(&canon_out) {
         return None;
@@ -2377,9 +2289,11 @@ fn classify_dep_scope(
             ));
         }
     }
+    // Outside is decided on the resolved path and recorded as written, so that
+    // a later check follows any link again instead of its old target.
     Some((
-        canon.clone(),
-        DepPathScope::ExternalAbs(canon.to_string_lossy().into_owned()),
+        canon,
+        DepPathScope::ExternalAbs(dep_path.to_string_lossy().into_owned()),
     ))
 }
 
@@ -2399,10 +2313,8 @@ fn verify_stage2_manifest(
     manifest: &DirectManifest,
     cargo_out_dir: Option<&Path>,
     worktree_root_canon: Option<&Path>,
-    worktree_root_raw: Option<&Path>,
     cargo_manifest_dir: Option<&str>,
 ) -> bool {
-    let sentinel_prefix = format!("{COMPILE_ONLY_MANIFEST_DIR_SENTINEL}/");
     for (k, expected) in &manifest.env_deps {
         if k == "OUT_DIR" && expected.as_deref() == Some(COMPILE_ONLY_OUT_DIR_SENTINEL) {
             if cargo_out_dir.is_none() {
@@ -2410,23 +2322,8 @@ fn verify_stage2_manifest(
             }
             continue;
         }
+        // The value `env!` read is compared as it is.
         if k == "CARGO_MANIFEST_DIR" {
-            if let Some(exp) = expected.as_deref() {
-                if exp == COMPILE_ONLY_MANIFEST_DIR_SENTINEL || exp.starts_with(&sentinel_prefix) {
-                    let Some(actual_mdir) = cargo_manifest_dir else {
-                        return false;
-                    };
-                    let norm_actual = normalize_manifest_dir_for_stage1(
-                        actual_mdir,
-                        worktree_root_canon,
-                        worktree_root_raw,
-                    );
-                    if norm_actual != exp {
-                        return false;
-                    }
-                    continue;
-                }
-            }
             if cargo_manifest_dir != expected.as_deref() {
                 return false;
             }
@@ -2451,39 +2348,8 @@ fn verify_stage2_manifest(
     true
 }
 
-/// True when `c` could continue a path component, so a match followed by it is a
-/// longer name (`lane-10`), not the prefix `lane-1`.
-fn continues_path_component(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '-' | '_' | '.')
-}
-
-/// Replaces `from` with `to` where `from` ends at a path boundary: end of text or a
-/// character that cannot continue a component.
-fn replace_path_prefix(input: &str, from: &str, to: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(at) = rest.find(from) {
-        let after = &rest[at + from.len()..];
-        out.push_str(&rest[..at]);
-        if after.chars().next().is_some_and(continues_path_component) {
-            out.push_str(from);
-        } else {
-            out.push_str(to);
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
 fn rewrite_path_prefixes_in_str(input: &str, replacements: &[(&str, &str)]) -> String {
-    let mut out = input.to_string();
-    for (from, to) in replacements {
-        if !from.is_empty() && from != to && out.contains(from) {
-            out = replace_path_prefix(&out, from, to);
-        }
-    }
-    out
+    rules::replace_prefixes(input, replacements, rules::Text::Value)
 }
 
 fn rewrite_json_strings(value: &mut Value, replacements: &[(&str, &str)]) {
@@ -2551,6 +2417,15 @@ fn stage_verified_blob(
 ) -> Result<StagedBlob, String> {
     let tmp = unique_temp_path(dst_path);
     let res = reflink_copy_file(blob_path, &tmp).map_err(|e| e.into_message())?;
+    // An output restored now is dated now, as after a real compile.
+    let touched = fs::File::options()
+        .write(true)
+        .open(&tmp)
+        .and_then(|f| f.set_modified(SystemTime::now()));
+    if let Err(e) = touched {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot stamp restored {}: {e}", dst_path.display()));
+    }
     let verdict = hash_file_blake3(&tmp).and_then(|(digest, len)| {
         if digest == expected_digest && len == expected_size {
             Ok(())
@@ -2574,7 +2449,8 @@ fn stage_verified_blob(
 fn store_blob_from(src_path: &Path, cache_dir: &Path) -> Result<(String, u64, bool), String> {
     let (digest, size) = hash_file_blake3(src_path)?;
     let blob_path = blob_path_for(cache_dir, &digest)?;
-    if blob_path.is_file() {
+    // An entry that no longer holds its own bytes is written again.
+    if matches!(hash_file_blake3(&blob_path), Ok((have, _)) if have == digest) {
         return Ok((digest, size, false));
     }
     if let Some(parent) = blob_path.parent() {
@@ -2680,9 +2556,7 @@ fn collect_emitted_artifacts(
 /// (and macOS `/var/folders` vs `/private/var/folders` aliases) match cleanly in both
 /// Stage 1 normalization and `.d` / stderr path rewriting.
 fn detect_worktree_roots(cwd: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
-    if let Some(raw) =
-        waylode_lib::env_compat::var_compat(ENV_WORKTREE_ROOT, LEGACY_ENV_WORKTREE_ROOT)
-    {
+    if let Some(raw) = crate::env_compat::var_compat(ENV_WORKTREE_ROOT, LEGACY_ENV_WORKTREE_ROOT) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
@@ -2691,74 +2565,284 @@ fn detect_worktree_roots(cwd: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
             return (Some(abs), Some(canon));
         }
     }
-    let Some(out) = capture_command(
-        "git",
-        &["rev-parse", "--show-toplevel"],
-        Some(cwd),
-        Duration::from_secs(3),
-        &[],
-    )
-    .ok() else {
+    let Some(top) = rules::worktree_root(cwd) else {
         return (None, None);
     };
-    if !out.success {
-        return (None, None);
-    }
-    let top = out.stdout_text();
-    let trimmed = top.trim();
-    if trimmed.is_empty() {
-        (None, None)
-    } else {
-        let p = PathBuf::from(trimmed);
-        let abs = if p.is_absolute() { p } else { cwd.join(p) };
-        let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-        (Some(abs), Some(canon))
-    }
+    let canon = fs::canonicalize(&top).unwrap_or_else(|_| top.clone());
+    (Some(top), Some(canon))
 }
 
-fn passthrough_rustc(rustc: &Path, args: &[String]) -> i32 {
-    match Command::new(rustc).args(args).status() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(e) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "waylode-rustc: failed to execute {}: {e}",
-                rustc.display()
-            );
-            1
+/// Becomes rustc. On Unix this is `exec`: the same process id, so signals, the
+/// exit status, stdio and cargo's jobserver descriptors need no forwarding.
+fn passthrough_rustc(rustc: &OsStr, args: &[OsString], env: Option<(&str, &str)>) -> i32 {
+    let mut cmd = Command::new(rustc);
+    cmd.args(args);
+    cmd.envs(env);
+    #[cfg(unix)]
+    let failed = {
+        use std::os::unix::process::CommandExt;
+        cmd.exec()
+    };
+    #[cfg(not(unix))]
+    let failed = match cmd.status_locked() {
+        Ok(status) => return status.code().unwrap_or(1),
+        Err(e) => e,
+    };
+    let _ = writeln!(
+        std::io::stderr(),
+        "waylode-rustc: failed to execute {}: {failed}",
+        Path::new(rustc).display()
+    );
+    1
+}
+
+/// Why this invocation must go to rustc untouched, or `None` when the cache may
+/// answer it. Everything here is something neither key stage covers.
+fn cache_refusal(rustc_args: &[String], inv: &CacheableInvocation) -> Option<&'static str> {
+    // `RUSTC_WORKSPACE_WRAPPER` (clippy): the first argument is the real rustc.
+    if rustc_args.first().is_some_and(|first| {
+        !first.starts_with('-') && Path::new(first).file_stem() == Some(OsStr::new("rustc"))
+    }) {
+        return Some("another compiler wrapper is nested inside this one");
+    }
+    let mut previous = "";
+    for arg in &inv.normalized_flags {
+        let value_of = |flag: &str| {
+            if previous == flag {
+                Some(arg.as_str())
+            } else {
+                arg.strip_prefix(flag)
+                    .and_then(|rest| rest.strip_prefix('='))
+            }
+        };
+        // Linked products are rustc's. A proc-macro is still cached.
+        if value_of("--crate-type").is_some_and(|v| {
+            v.split(',')
+                .any(|t| matches!(t, "dylib" | "cdylib" | "staticlib"))
+        }) {
+            return Some("linked crate type");
+        }
+        if value_of("--target").is_some_and(|v| v.ends_with(".json")) {
+            return Some("custom target specification file");
+        }
+        if arg.starts_with("--sysroot") || arg.starts_with("-Z") {
+            return Some("unstable flag or explicit sysroot");
+        }
+        previous = arg;
+    }
+    if rules::links_a_proc_macro_its_own_way(&inv.normalized_flags) {
+        return Some("a proc-macro linked with the build's own linker or arguments");
+    }
+    // Only the proc-macros on the list.
+    if !has_only_pure_ast_proc_macros(inv) {
+        return Some("a proc-macro that is not known to read only its input");
+    }
+    None
+}
+
+/// Runs rustc for a miss. stderr is forwarded as it arrives, because cargo starts
+/// dependents on the `rmeta` notice rustc writes there, and is kept (up to one
+/// byte past the manifest's cap) for the entry.
+fn compile_and_capture(
+    rustc: &Path,
+    args: &[String],
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    let mut child = Command::new(rustc)
+        .args(args)
+        .stderr(std::process::Stdio::piped())
+        .spawn_locked()?;
+    let mut kept = Vec::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let mut out = std::io::stderr();
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let _ = out.write_all(&buf[..n]);
+                    let _ = out.flush();
+                    let room = (MAX_STORED_STDERR_BYTES + 1).saturating_sub(kept.len());
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
         }
     }
+    Ok((child.wait()?, kept))
 }
 
-/// Entrypoint logic for `waylode-rustc <rustc> [args...]`.
-pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
-    let Some((rustc_str, rustc_args)) = wrapper_args.split_first() else {
+/// The exit status to report for `status`. A compiler killed by a signal takes
+/// this process down with the same one, so cargo reports what happened.
+fn exit_as(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            // SAFETY: resetting a disposition and raising on this process take
+            // no pointers.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(1)
+}
+
+/// The cache folder, created for this user alone. A folder other accounts may
+/// write is refused.
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(dir).map_err(|e| e.to_string())?;
+        // SAFETY: `geteuid` takes nothing and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if meta.uid() != me || meta.mode() & 0o022 != 0 {
+            return Err(format!("{} is not private to this user", dir.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Entrypoint of `waylode-rustc <rustc> [args...]`. Arguments that are not UTF-8
+/// cannot be keyed, so they go to rustc as they came.
+pub fn run_rustc_wrapper(wrapper_args: &[OsString]) -> i32 {
+    let Some((rustc_os, rustc_os_args)) = wrapper_args.split_first() else {
         let _ = writeln!(
             std::io::stderr(),
             "usage: waylode-rustc <path-to-rustc> [rustc-args...]"
         );
         return 2;
     };
-    let rustc = Path::new(rustc_str);
-    let cwd = match std::env::current_dir() {
-        Ok(d) => d,
-        Err(_) => return passthrough_rustc(rustc, rustc_args),
+    let through = || passthrough_rustc(rustc_os, rustc_os_args, None);
+    or_through(|| cached_rustc(rustc_os, rustc_os_args), through)
+}
+
+fn cargo_home() -> Option<PathBuf> {
+    let set = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+    set("CARGO_HOME").map(PathBuf::from).or_else(|| {
+        let home = set("HOME").or_else(|| set("USERPROFILE"))?;
+        Some(PathBuf::from(home).join(".cargo"))
+    })
+}
+
+fn read_cargo_config(file: &Path) -> Option<rules::CargoConfig> {
+    let text = fs::read_to_string(file).ok()?;
+    let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
+    let mut config = rules::CargoConfig {
+        rustc_wrapper: doc
+            .get("build")
+            .and_then(|build| build.as_table_like())
+            .and_then(|build| build.get("rustc-wrapper"))
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
+        include: Vec::new(),
+    };
+    if let Some(include) = doc.get("include") {
+        if let Some(one) = include.as_str() {
+            config.include.push(one.to_owned());
+        } else if let Some(many) = include.as_array() {
+            for entry in many {
+                let path = entry.as_str().or_else(|| {
+                    entry
+                        .as_inline_table()
+                        .and_then(|table| table.get("path"))
+                        .and_then(|path| path.as_str())
+                });
+                config.include.extend(path.map(str::to_owned));
+            }
+        }
+    }
+    Some(config)
+}
+
+/// The person's own wrapper for the build this compile belongs to; see
+/// [`rules::persons_wrapper`]. `PWD` is what the shell that started cargo set.
+fn persons_configured_wrapper() -> Option<PathBuf> {
+    let pwd = std::env::var_os("PWD").map(PathBuf::from);
+    let wrapper = rules::persons_wrapper(
+        std::env::var_os("CARGO_BUILD_RUSTC_WRAPPER"),
+        pwd.as_deref(),
+        cargo_home().as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        &read_cargo_config,
+    )?;
+    let me = std::env::current_exe().and_then(fs::canonicalize).ok();
+    (fs::canonicalize(&wrapper)
+        .ok()
+        .is_none_or(|theirs| Some(theirs) != me))
+    .then_some(wrapper)
+}
+
+/// Runs `cached`; if the cache logic panics, the build is rustc's to decide.
+/// A compile that had already started is run again, which rewrites its outputs.
+fn or_through(cached: impl FnOnce() -> i32, through: impl FnOnce() -> i32) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(cached)).unwrap_or_else(|_| through())
+}
+
+/// [`run_rustc_wrapper`] with the cache.
+fn cached_rustc(rustc_os: &OsString, rustc_os_args: &[OsString]) -> i32 {
+    let through = || passthrough_rustc(rustc_os, rustc_os_args, None);
+    // Set by an agent terminal: we are here because Waylode set RUSTC_WRAPPER,
+    // which outranks what the person configured, so theirs is run from here.
+    if let Some(settings) = std::env::var_os(ENV_HONOR_SWITCH) {
+        if std::env::var_os(ENV_HANDED_OVER).is_none() {
+            if let Some(theirs) = persons_configured_wrapper() {
+                let mut args = vec![rustc_os.clone()];
+                args.extend_from_slice(rustc_os_args);
+                let handed = Some((ENV_HANDED_OVER, "1"));
+                return passthrough_rustc(theirs.as_os_str(), &args, handed);
+            }
+        }
+        if !crate::tool_config::compiler_cache_enabled_at(Path::new(&settings)) {
+            return through();
+        }
+    }
+    let text: Option<Vec<String>> = rustc_os_args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect();
+    let Some(rustc_args) = text else {
+        return through();
+    };
+    let rustc_args = rustc_args.as_slice();
+    let rustc = Path::new(rustc_os);
+    let Ok(cwd) = std::env::current_dir() else {
+        return through();
     };
     let Ok(cache_dir) = resolve_build_cache_dir(&cwd) else {
-        return passthrough_rustc(rustc, rustc_args);
+        return through();
     };
+    if ensure_private_dir(&cache_dir).is_err() {
+        return through();
+    }
 
     let inv = match classify_rustc_args(rustc_args, &cwd) {
         Classification::Probe => {
             update_counters(&cache_dir, |c| c.probes += 1);
-            return passthrough_rustc(rustc, rustc_args);
+            return through();
         }
         Classification::Passthrough => {
             update_counters(&cache_dir, |c| c.passthroughs += 1);
-            return passthrough_rustc(rustc, rustc_args);
+            return through();
         }
         Classification::Cacheable(c) => *c,
     };
+    if cache_refusal(rustc_args, &inv).is_some() {
+        update_counters(&cache_dir, |c| c.passthroughs += 1);
+        return through();
+    }
 
     let (worktree_root_raw, worktree_root_canon) = detect_worktree_roots(&cwd);
     let cargo_out_dir = std::env::var("OUT_DIR")
@@ -2769,11 +2853,11 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
         .ok()
         .filter(|s| !s.trim().is_empty());
 
-    let compiler_vv = match compiler_identity_digest(&cache_dir, rustc) {
+    let compiler_vv = match compiler_identity_digest(rustc) {
         Ok(v) => v,
         Err(_) => {
             update_counters(&cache_dir, |c| c.passthroughs += 1);
-            return passthrough_rustc(rustc, rustc_args);
+            return through();
         }
     };
 
@@ -2787,7 +2871,7 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
         Ok(k) => k,
         Err(_) => {
             update_counters(&cache_dir, |c| c.passthroughs += 1);
-            return passthrough_rustc(rustc, rustc_args);
+            return through();
         }
     };
 
@@ -2802,7 +2886,6 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
                 &manifest,
                 cargo_out_dir.as_deref(),
                 worktree_root_canon.as_deref(),
-                worktree_root_raw.as_deref(),
                 cargo_manifest_dir.as_deref(),
             ) {
                 match try_restore_cached_outputs(
@@ -2828,30 +2911,14 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
             ));
         }
     }
-    if let Some(e) = &restore_failure {
-        note(&format!("cache entry unusable, rebuilding: {e}"));
-    }
-
-    // Cache miss: execute real `rustc` while capturing stdout/stderr so we can both
-    // replay output verbatim and persist stderr diagnostics/artifact lines on success.
+    // Miss: the real compile. A compiler that cannot be started this way is
+    // started the plain way, which reports why.
     let compile_started = SystemTime::now();
-    let output = match Command::new(rustc).args(rustc_args).output() {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "waylode-rustc: failed to execute {}: {e}",
-                rustc.display()
-            );
-            return 1;
-        }
+    let Ok((status, stderr_bytes)) = compile_and_capture(rustc, rustc_args) else {
+        return through();
     };
 
-    let _ = std::io::stdout().write_all(&output.stdout);
-    let _ = std::io::stderr().write_all(&output.stderr);
-
-    let code = output.status.code().unwrap_or(1);
-    if code != 0 {
+    if !status.success() {
         update_counters(&cache_dir, |c| {
             c.misses += 1;
             if stage2_invalidated {
@@ -2861,7 +2928,7 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
                 c.restore_failures += 1;
             }
         });
-        return code;
+        return exit_as(status);
     }
 
     // A compile that succeeded is never failed because the cache could not keep it;
@@ -2882,20 +2949,15 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
             cargo_out_dir.as_deref(),
             worktree_root_canon.as_deref(),
             worktree_root_raw.as_deref(),
-            cargo_manifest_dir.as_deref(),
-            &output.stderr,
+            &stderr_bytes,
             compile_started,
         ),
         Err(e) => Err(e),
     };
     let store_failed = stored.is_err();
-    let new_blob_bytes = match stored {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            note(&format!("outputs not cached: {e}"));
-            0
-        }
-    };
+    // Nothing is printed for a refused store: the compile's own stderr is all
+    // cargo sees. The counters carry it.
+    let new_blob_bytes = stored.unwrap_or(0);
 
     update_counters(&cache_dir, |c| {
         c.misses += 1;
@@ -2912,12 +2974,6 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
     });
 
     0
-}
-
-/// One diagnostic line from the wrapper. Printed only for a cache problem, so a
-/// healthy build stays silent.
-fn note(msg: &str) {
-    let _ = writeln!(std::io::stderr(), "waylode-rustc: {msg}");
 }
 
 /// The stage-1 key covers the entry file, every `--extern` artifact, native libraries
@@ -3007,10 +3063,23 @@ fn try_restore_cached_outputs(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let mut raw_pairs: Vec<(&str, &str)> = Vec::with_capacity(6);
+    // Another unit's output lies under the profile folder, not under this one's.
+    let profile =
+        |dir: &str| rules::profile_dir(Path::new(dir)).map(|p| p.to_string_lossy().into_owned());
+    let cur_profile = profile(&cur_out_str);
+    let recorded_profiles = [
+        profile(&manifest.recorded_out_dir),
+        manifest.recorded_out_dir_canon.as_deref().and_then(profile),
+    ];
+    let mut raw_pairs: Vec<(&str, &str)> = Vec::with_capacity(8);
     raw_pairs.push((manifest.recorded_out_dir.as_str(), cur_out_str.as_str()));
     if let Some(ref rec_out_canon) = manifest.recorded_out_dir_canon {
         raw_pairs.push((rec_out_canon.as_str(), cur_out_str.as_str()));
+    }
+    if let Some(ref cur_profile) = cur_profile {
+        for rec in recorded_profiles.iter().flatten() {
+            raw_pairs.push((rec.as_str(), cur_profile.as_str()));
+        }
     }
     if !cur_cargo_out_str.is_empty() {
         if let Some(ref rec_cargo_out) = manifest.recorded_cargo_out_dir {
@@ -3028,9 +3097,7 @@ fn try_restore_cached_outputs(
             raw_pairs.push((rec_wt_raw.as_str(), cur_wt_preferred.as_str()));
         }
     }
-    // Sort longest `from` prefix first so child `out_dir` / `OUT_DIR` paths are always
-    // rewritten before parent `worktree_root` prefixes regardless of symlink length.
-    raw_pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    // The first pair for a folder stands: an output folder over the checkout.
     let mut replacements: Vec<(&str, &str)> = Vec::with_capacity(raw_pairs.len());
     for (from, to) in raw_pairs {
         if !from.is_empty() && !replacements.iter().any(|(seen, _)| *seen == from) {
@@ -3038,7 +3105,9 @@ fn try_restore_cached_outputs(
         }
     }
 
-    let rewritten_dep = rewrite_path_prefixes_in_str(&manifest.dep_info_text, &replacements);
+    // A hit requires every env value but `OUT_DIR` to be what it is here.
+    let rewritten_dep =
+        rules::rewrite_dep_info(&manifest.dep_info_text, &replacements, &["OUT_DIR"]);
     let dep_dst = current_out_dir.join(&manifest.dep_file_name);
     write_atomic(&dep_dst, rewritten_dep.as_bytes()).map_err(|e| e.to_string())?;
 
@@ -3065,7 +3134,6 @@ fn store_successful_compile(
     cargo_out_dir: Option<&Path>,
     worktree_root_canon: Option<&Path>,
     worktree_root_raw: Option<&Path>,
-    cargo_manifest_dir: Option<&str>,
     stderr_bytes: &[u8],
     compile_started: SystemTime,
 ) -> Result<u64, String> {
@@ -3074,6 +3142,12 @@ fn store_successful_compile(
             "stderr is {} bytes (cap {MAX_STORED_STDERR_BYTES}); the manifest would exceed the {MAX_JSON_STATE_BYTES} byte read cap",
             stderr_bytes.len()
         ));
+    }
+    // A full cache takes nothing more. Nothing is deleted to make room: that
+    // is a person's choice.
+    let kept: BuildCacheCounters = read_json_bounded(&cache_dir.join(STATS_FILE))?;
+    if kept.bytes_stored >= DEFAULT_MAX_CACHE_BYTES {
+        return Err("the cache is full".to_string());
     }
     let (Some((dep_file_name, dep_path)), emitted) = collect_emitted_artifacts(
         &inv.out_dir,
@@ -3106,6 +3180,49 @@ fn store_successful_compile(
             cargo_out_dir,
             worktree_root_canon,
         ) {
+            let build_out = cargo_out_dir.and_then(|dir| fs::canonicalize(dir).ok());
+            match (&scope, worktree_root_canon) {
+                // Without a root the key holds this checkout's own absolute paths.
+                (DepPathScope::ExternalAbs(_), Some(root)) => {
+                    let folders: Vec<&Path> = [Some(root), build_out.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    if rules::reached_from(Path::new(raw_dep), &folders) {
+                        return Err(format!(
+                            "dependency {raw_dep} is outside the checkout but reached from it"
+                        ));
+                    }
+                }
+                (DepPathScope::ExternalAbs(_), None) => {}
+                // Recorded by where it lands under the folder, which a link on
+                // the way could later change.
+                (inside, root) => {
+                    let (folder, spellings) = match inside {
+                        DepPathScope::CargoBuildOutRel(_) => {
+                            (build_out.as_deref(), [cargo_out_dir, build_out.as_deref()])
+                        }
+                        _ => (root, [worktree_root_raw, root]),
+                    };
+                    // A restore rewrites these spellings and no others.
+                    let spellings: Vec<&str> = spellings
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Path::to_str)
+                        .collect();
+                    if Path::new(raw_dep).is_absolute()
+                        && !rules::spelled_under(raw_dep, &spellings)
+                    {
+                        return Err(format!(
+                            "dependency {raw_dep} is spelled in a way a restore would not rewrite"
+                        ));
+                    }
+                    let written = cwd.join(raw_dep);
+                    if folder.is_none_or(|folder| rules::passes_a_link(&written, folder)) {
+                        return Err(format!("dependency {raw_dep} is read through a link"));
+                    }
+                }
+            }
             let mtime = fs::metadata(&resolved_path)
                 .and_then(|m| m.modified())
                 .map_err(|e| format!("cannot stat dependency {}: {e}", resolved_path.display()))?;
@@ -3134,24 +3251,9 @@ fn store_successful_compile(
         );
     }
 
-    let pure_proc_macros =
-        has_only_pure_ast_proc_macros(inv) && dep_info_proc_macros_all_pure(&parsed.files);
-    if let Some(mdir) = cargo_manifest_dir {
-        if !pure_proc_macros {
-            // Impure or unknown proc-macros may read `CARGO_MANIFEST_DIR` without emitting
-            // `# env-dep:CARGO_MANIFEST_DIR` in `.d`; pin the raw directory in Stage 2 too.
-            parsed
-                .env_deps
-                .insert("CARGO_MANIFEST_DIR".to_string(), Some(mdir.to_string()));
-        } else if matches!(parsed.env_deps.get("CARGO_MANIFEST_DIR"), Some(Some(_)))
-            && is_crate_manifest_dir_safe(&inv.input_rs, &parsed.files, cwd)
-        {
-            let norm_mdir =
-                normalize_manifest_dir_for_stage1(mdir, worktree_root_canon, worktree_root_raw);
-            parsed
-                .env_deps
-                .insert("CARGO_MANIFEST_DIR".to_string(), Some(norm_mdir));
-        }
+    // Dep-info can name a proc-macro the command line did not.
+    if !dep_info_proc_macros_all_pure(&parsed.files, inv.registry_src.as_deref()) {
+        return Err("a proc-macro that is not known to read only its input".to_string());
     }
 
     let mut recorded_artifacts = Vec::with_capacity(emitted.len());
@@ -3220,8 +3322,7 @@ fn store_successful_compile(
 /// Resolves the path to the sibling `waylode-rustc` binary next to `waylode-worktree`
 /// (or via `WAYLODE_RUSTC_BIN` / `GITPULSE_RUSTC_BIN` / sibling fallback).
 pub fn resolve_waylode_rustc_bin() -> Result<PathBuf, String> {
-    if let Some(explicit) =
-        waylode_lib::env_compat::var_compat("WAYLODE_RUSTC_BIN", "GITPULSE_RUSTC_BIN")
+    if let Some(explicit) = crate::env_compat::var_compat("WAYLODE_RUSTC_BIN", "GITPULSE_RUSTC_BIN")
     {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {
@@ -3280,6 +3381,12 @@ fn find_uplifted_bin(start: &Path, exe_name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_in_the_cache_hands_the_build_to_rustc() {
+        assert_eq!(or_through(|| panic!("cache bug"), || 7), 7);
+        assert_eq!(or_through(|| 3, || 7), 3);
+    }
 
     #[test]
     fn parse_dep_info_handles_spaces_continuations_phony_rules_and_env_deps() {
@@ -3485,6 +3592,34 @@ mod tests {
         assert_eq!(parse_native_search_dir("framework=/f", cwd), None);
     }
 
+    /// Leaves beside `dylib` the dep-info of a build from `registry`'s `package`.
+    fn inspected(dylib: &Path, registry: &Path, package: &str) {
+        let source = registry.join("index").join(package).join("src/lib.rs");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "// macro").unwrap();
+        let stem = dylib.file_stem().unwrap().to_str().unwrap();
+        fs::write(
+            dylib.with_file_name(format!("{}.d", stem.trim_start_matches("lib"))),
+            format!("{}: {}\n", dylib.display(), source.display()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_listed_name_counts_only_for_the_inspected_registry_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let registry = root.join("registry/src");
+        let dylib = root.join("libserde_derive-0123abcd.dylib");
+        fs::write(&dylib, b"macro").unwrap();
+        let pure = || is_allowed_pure_proc_macro("serde_derive", &dylib, Some(&registry));
+        assert!(!pure(), "no dep-info beside it");
+        inspected(&dylib, &registry, "serde_derive-1.0.229");
+        assert!(pure());
+        inspected(&dylib, &root.join("work"), "serde_derive-1.0.229");
+        assert!(!pure(), "built from somewhere else");
+    }
+
     #[test]
     fn pure_ast_proc_macros_share_stage1_and_stage2_across_worktrees_and_invalidate_on_dylib_change(
     ) {
@@ -3505,6 +3640,9 @@ mod tests {
         let clap_dylib = host_deps.join("libclap_derive-89ef0123.dylib");
         fs::write(&serde_dylib, b"serde-derive-v1-bytes").unwrap();
         fs::write(&clap_dylib, b"clap-derive-v1-bytes").unwrap();
+        let registry = root.join("registry/src");
+        inspected(&serde_dylib, &registry, "serde_derive-1.0.229");
+        inspected(&clap_dylib, &registry, "clap_derive-4.6.7");
 
         let mk_inv = |wt: &Path| {
             let args = vec![
@@ -3524,7 +3662,10 @@ mod tests {
                 "crates/demo/src/lib.rs".to_string(),
             ];
             match classify_rustc_args(&args, wt) {
-                Classification::Cacheable(c) => *c,
+                Classification::Cacheable(mut c) => {
+                    c.registry_src = Some(registry.clone());
+                    *c
+                }
                 other => panic!("expected Cacheable, got {other:?}"),
             }
         };
@@ -3573,18 +3714,9 @@ mod tests {
             "mutated proc-macro dylib bytes must invalidate Stage 1 key"
         );
 
-        // Stage 2 sentinel verification succeeds across sibling worktrees for the same crate path
-        // and rejects mismatched crate subdirectories.
-        let norm_sentinel = normalize_manifest_dir_for_stage1(&mdir_a, Some(&wt_a), Some(&wt_a));
-        assert_eq!(
-            norm_sentinel,
-            format!(
-                "{COMPILE_ONLY_MANIFEST_DIR_SENTINEL}/{}",
-                Path::new("crates").join("demo").display()
-            )
-        );
+        // Stage 2 compares the value `env!` read as it is.
         let mut env_deps = BTreeMap::new();
-        env_deps.insert("CARGO_MANIFEST_DIR".to_string(), Some(norm_sentinel));
+        env_deps.insert("CARGO_MANIFEST_DIR".to_string(), Some(mdir_a.clone()));
         let manifest = DirectManifest {
             schema_version: 1,
             crate_name: "demo".to_string(),
@@ -3607,18 +3739,103 @@ mod tests {
         assert!(verify_stage2_manifest(
             &manifest,
             None,
-            Some(&wt_b),
-            Some(&wt_b),
-            Some(&mdir_b)
+            Some(&wt_a),
+            Some(&mdir_a)
         ));
-        let wrong_mdir = wt_b.join("crates/other").to_string_lossy().into_owned();
         assert!(!verify_stage2_manifest(
             &manifest,
             None,
             Some(&wt_b),
-            Some(&wt_b),
-            Some(&wrong_mdir)
+            Some(&mdir_b)
         ));
+    }
+
+    #[test]
+    fn clearing_removes_the_cache_and_leaves_other_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        assert_eq!(status_of(&dir, true).unwrap().bytes, 0);
+        clear(&dir).unwrap();
+        fs::create_dir_all(dir.join("blobs/ab")).unwrap();
+        fs::write(dir.join("blobs/ab/entry"), b"12345").unwrap();
+        fs::write(dir.join("notes.txt"), b"mine").unwrap();
+        update_counters(&dir, |c| c.bytes_stored = DEFAULT_MAX_CACHE_BYTES);
+        let before = status_of(&dir, true).unwrap();
+        assert_eq!(before.bytes, 5);
+        assert!(before.full);
+        clear(&dir).unwrap();
+        let after = status_of(&dir, true).unwrap();
+        assert_eq!((after.bytes, after.full), (0, false));
+        assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn what_the_key_does_not_cover_is_never_cached() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out").to_string_lossy().into_owned();
+        let refusal = |first: &[&str], extra: &[&str]| {
+            let mut args: Vec<String> = first.iter().map(|a| a.to_string()).collect();
+            args.extend(
+                [
+                    "--crate-name",
+                    "demo",
+                    "--emit=dep-info,link",
+                    "--out-dir",
+                    &out,
+                ]
+                .map(str::to_string),
+            );
+            args.extend(extra.iter().map(|a| a.to_string()));
+            args.push("src/lib.rs".to_string());
+            match classify_rustc_args(&args, tmp.path()) {
+                Classification::Cacheable(inv) => cache_refusal(&args, &inv),
+                other => panic!("expected Cacheable, got {other:?}"),
+            }
+        };
+        assert_eq!(refusal(&[], &["--crate-type", "lib"]), None);
+        assert_eq!(refusal(&[], &["--crate-type=proc-macro"]), None);
+        for linked in ["dylib", "cdylib", "staticlib", "lib,cdylib"] {
+            assert!(
+                refusal(&[], &["--crate-type", linked]).is_some(),
+                "{linked}"
+            );
+        }
+        let lib = ["--crate-type", "lib"];
+        for extra in [
+            &["--target", "specs/board.json"][..],
+            &["--sysroot=/opt/custom"][..],
+            &["-Zshare-generics=y"][..],
+            &["--extern", "askama_derive=/deps/libaskama_derive-1a.so"][..],
+        ] {
+            assert!(
+                refusal(&[], &[&lib[..], extra].concat()).is_some(),
+                "{extra:?}"
+            );
+        }
+        assert_eq!(
+            refusal(
+                &[],
+                &[&lib[..], &["--target", "aarch64-apple-darwin"]].concat()
+            ),
+            None
+        );
+        assert!(
+            refusal(&["/toolchain/bin/rustc"], &lib).is_some(),
+            "a nested workspace wrapper"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_folder_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state/build-cache");
+        ensure_private_dir(&dir).unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "created for this user alone: {mode:o}");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ensure_private_dir(&dir).is_err());
     }
 
     #[test]
@@ -3699,9 +3916,10 @@ mod tests {
             );
         }
 
-        assert!(!dep_info_proc_macros_all_pure(&[custom_dylib
-            .to_string_lossy()
-            .into_owned()]));
+        assert!(!dep_info_proc_macros_all_pure(
+            &[custom_dylib.to_string_lossy().into_owned()],
+            None
+        ));
     }
 
     #[test]

@@ -132,6 +132,55 @@ describe("the picture", () => {
     expect(screen(canvas.gl!)[0]).toBe("2");
   });
 
+  /** One terminal that has drawn its first picture, and a page that gives no frame unless told to. */
+  async function drawn() {
+    const t = await start({ beats: false });
+    holdTime();
+    const canvas = t.open();
+    t.write("$ ");
+    t.tell({ t: "beat", id: null });
+    vi.advanceTimersByTime(1000);
+    return { ...t, canvas, key: () => t.tell({ t: "key", id: 1, key: "a", code: "KeyA", mods: 0, seq: 0 }), first: passes(canvas) };
+  }
+
+  it("shows the echo of a key without waiting for the page's frame", async () => {
+    const t = await drawn();
+    t.key();
+    vi.advanceTimersByTime(5);
+    t.write("a");
+    expect([passes(t.canvas) - t.first, screen(t.canvas.gl!)[0]]).toEqual([1, "$ a"]);
+  });
+
+  it("leaves output that no key asked for to the page's frame", async () => {
+    const t = await drawn();
+    t.write("a");
+    expect(passes(t.canvas)).toBe(t.first);
+    t.tell({ t: "beat", id: null });
+    expect(screen(t.canvas.gl!)[0]).toBe("$ a");
+  });
+
+  it("takes only the first short output soon after a key for its echo", async () => {
+    const t = await drawn();
+    t.key();
+    for (const text of ["1", "2", "3"]) { vi.advanceTimersByTime(7); t.write(text); }
+    expect([passes(t.canvas) - t.first, screen(t.canvas.gl!)[0]]).toEqual([1, "$ 1"]);
+    t.tell({ t: "beat", id: null });
+    expect(screen(t.canvas.gl!)[0]).toBe("$ 123");
+    vi.advanceTimersByTime(1000);
+    const before = passes(t.canvas);
+    t.key();
+    t.write("x".repeat(1025));
+    expect(passes(t.canvas)).toBe(before);
+    t.tell({ t: "beat", id: null });
+    vi.advanceTimersByTime(1000);
+    const after = passes(t.canvas);
+    t.key();
+    vi.advanceTimersByTime(80);
+    const waited = passes(t.canvas);
+    t.write("late");
+    expect([waited, passes(t.canvas)]).toEqual([after, after]);
+  });
+
   it("is never empty after the box changed: it is drawn in the same task", async () => {
     const t = await start({ beats: false });
     holdTime();
