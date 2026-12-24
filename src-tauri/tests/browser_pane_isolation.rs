@@ -46,6 +46,14 @@
 //! 11. **An agent's request.** A `Request::Browse`, handed to the app's own
 //!     `desktop::answer_forwarded` as the single-instance mailbox does, reaches
 //!     the page as the `gitpulse-browse` event the frontend listens for.
+//! 12. **Location.** A page that asks for the location is refused. On its own
+//!     page and last, because WebKit asks nobody while a page is hidden: the
+//!     answer then never comes, and no other step may wait for it. So this
+//!     step shows the window, and it does that only in CI; elsewhere it says
+//!     that the answer was not checked.
+//!
+//! Each page names its step in its report, so a step reads only its own page's
+//! report and never a late one from a page that was there before.
 //!
 //! The test builds without the `custom-protocol` feature, so Tauri runs in
 //! its dev mode (`tauri::is_dev()`), the mode in which `devUrl` is Local. The
@@ -100,9 +108,11 @@ mod mac {
     const B: &str = "pane-b";
     const REPORT_WAIT: Duration = Duration::from_secs(20);
 
-    /// One page for every probe; `data-who` says which side it is.
+    /// One page for every probe; `data-who` says which side it is, and the
+    /// address which step it was opened for.
     const PROBE: &str = r#"<script>
 (async () => {
+  const step = new URLSearchParams(location.search).get('step') || '';
   const who = document.documentElement.dataset.who;
   if (who === 'main') { try { localStorage.setItem('gp-browser-probe', 'main-wrote'); } catch (e) {} }
   const r = { who, origin: location.origin };
@@ -121,26 +131,36 @@ mod mac {
     r.ipcFetch = 'reached ' + res.status;
   } catch (e) { r.ipcFetch = 'failed: ' + String(e); }
   try { r.storage = localStorage.getItem('gp-browser-probe'); } catch (e) { r.storage = 'error: ' + e; }
-  if (who !== 'main') {
-    r.location = await new Promise((done) => {
-      if (!navigator.geolocation) return done('absent');
-      const unanswered = setTimeout(() => done('unanswered'), 8000);
-      const said = (answer) => { clearTimeout(unanswered); done(answer); };
-      navigator.geolocation.getCurrentPosition(
-        () => said('granted'), (e) => said('refused ' + e.code), { timeout: 5000 });
-    });
-  }
-  await fetch('/report', { method: 'POST', body: JSON.stringify(r) });
+  await fetch('/report?step=' + step, { method: 'POST', body: JSON.stringify(r) });
 })();
+</script>"#;
+
+    /// Asks for the location. It says first that it runs, then what it was
+    /// answered. It has no clock of its own: a hidden page's timers are slowed.
+    const LOCATION: &str = r#"<!doctype html><meta charset=utf-8><title>location</title><script>
+const say = (r) => fetch('/report?step=location', { method: 'POST', body: JSON.stringify(r) });
+say({ who: 'location', visibility: document.visibilityState }).then(() => {
+  const answered = (answer) => say({ who: 'location-answer', answer, visibility: document.visibilityState });
+  if (!navigator.geolocation) return answered('absent');
+  navigator.geolocation.getCurrentPosition(() => answered('granted'), (e) => answered('refused ' + e.code));
+});
 </script>"#;
 
     fn page(who: &str) -> String {
         format!("<!doctype html><html data-who={who}><meta charset=utf-8><title>{who}</title>{PROBE}</html>")
     }
 
-    /// A loopback HTTP server: `/main` and `/child` serve the probe, a POST to
-    /// `/report` hands its body to the receiver.
-    fn serve() -> (u16, Receiver<String>) {
+    /// What a page posted to `/report?step=...`.
+    struct Report {
+        step: String,
+        /// The text, or why there is no whole one: a page that is left or
+        /// closed while it sends leaves a request without its body.
+        body: Result<String, String>,
+    }
+
+    /// A loopback HTTP server: `/main` and `/child` serve the probe, `/location`
+    /// the page that asks for it, and a POST to `/report` goes to the receiver.
+    fn serve() -> (u16, Receiver<Report>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
         let port = listener.local_addr().unwrap().port();
         let (sent, received) = mpsc::channel();
@@ -153,7 +173,7 @@ mod mac {
         (port, received)
     }
 
-    fn answer(mut stream: TcpStream, reports: Sender<String>) {
+    fn answer(mut stream: TcpStream, reports: Sender<Report>) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -185,17 +205,36 @@ mod mac {
             .unwrap_or(0)
             .min(1024 * 1024);
         let mut body = buf[head_end..].to_vec();
+        let mut cut_off = None;
         while body.len() < length {
             match stream.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Ok(0) => cut_off = Some("the page closed the connection".to_owned()),
+                Err(e) => cut_off = Some(e.to_string()),
+                Ok(n) => {
+                    body.extend_from_slice(&chunk[..n]);
+                    continue;
+                }
             }
+            break;
         }
-        let (status, content) = match (method, path) {
+        let (route, step) = path.split_once("?step=").unwrap_or((path, ""));
+        let (status, content) = match (method, route) {
             ("GET", "/main") => ("200 OK", page("main")),
             ("GET", "/child") => ("200 OK", page("child")),
+            ("GET", "/location") => ("200 OK", LOCATION.to_owned()),
             ("POST", "/report") => {
-                let _ = reports.send(String::from_utf8_lossy(&body).into_owned());
+                let body = match cut_off {
+                    None if length > 0 => Ok(String::from_utf8_lossy(&body).into_owned()),
+                    None => Err("it was sent empty".to_owned()),
+                    Some(why) => Err(format!(
+                        "{} of {length} bytes came, then: {why}",
+                        body.len()
+                    )),
+                };
+                let _ = reports.send(Report {
+                    step: step.to_owned(),
+                    body,
+                });
                 ("204 No Content", String::new())
             }
             _ => ("404 Not Found", String::new()),
@@ -208,13 +247,36 @@ mod mac {
         );
     }
 
-    fn report(from: &Receiver<String>, who: &str) -> Result<Value, String> {
-        let deadline = Instant::now() + REPORT_WAIT;
+    /// The next report of `who`, from a page of the app itself.
+    fn report(from: &Receiver<Report>, who: &str) -> Result<Value, String> {
+        report_of(from, who, "", REPORT_WAIT)
+    }
+
+    /// The next report of `who` from the page opened for `step`. A report from
+    /// another step's page is late, says nothing about this one, and is named
+    /// and left out.
+    fn report_of(
+        from: &Receiver<Report>,
+        who: &str,
+        step: &str,
+        wait: Duration,
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let text = from
+            let report = from
                 .recv_timeout(left)
-                .map_err(|_| format!("no report from the {who} page within {REPORT_WAIT:?}"))?;
+                .map_err(|_| format!("no report from the {who} page within {wait:?}"))?;
+            if report.step != step {
+                println!(
+                    "  note a late report from the page of step {:?} is left out",
+                    report.step
+                );
+                continue;
+            }
+            let text = report
+                .body
+                .map_err(|why| format!("the {who} page's report did not arrive whole: {why}"))?;
             let value: Value = serde_json::from_str(&text)
                 .map_err(|e| format!("{who} report is not JSON: {e}: {text}"))?;
             if value["who"] == who {
@@ -323,15 +385,29 @@ mod mac {
 
     fn scenario(
         app: &AppHandle,
-        main_reports: &Receiver<String>,
+        main_reports: &Receiver<Report>,
         other_port: u16,
-        other_reports: &Receiver<String>,
+        other_reports: &Receiver<Report>,
         dev_origin: &str,
     ) -> Check {
         let mut check = Check {
             failures: Vec::new(),
         };
         check.fact(format!("tauri::is_dev() = {}", tauri::is_dev()));
+
+        // The server's own check: a report cut off in the middle is an error
+        // that says so, never an empty report.
+        let cut = TcpStream::connect(("127.0.0.1", other_port)).and_then(|mut stream| {
+            stream.write_all(b"POST /report?step=cut HTTP/1.1\r\nContent-Length: 9\r\n\r\n{\"w")
+        });
+        let told = report_of(other_reports, "cut", "cut", REPORT_WAIT);
+        check.that(
+            cut.is_ok()
+                && told
+                    .as_ref()
+                    .is_err_and(|e| e.contains("did not arrive whole: 3 of 9 bytes")),
+            format!("server: a report cut off is an error of its own (got {told:?})"),
+        );
 
         // 1. Control: Tauri's own webview reaches Rust.
         match report(main_reports, "main") {
@@ -359,7 +435,7 @@ mod mac {
         let events: Arc<Mutex<Vec<PaneEvent>>> = Arc::default();
         let collected = events.clone();
         let sink: EventSink = Arc::new(move |event| collected.lock().unwrap().push(event));
-        let child_url = format!("{dev_origin}child");
+        let child_url = format!("{dev_origin}child?step=pane");
         let opened = on_main(app, move |app| {
             let main = app.get_webview_window("main").expect("main window");
             let baseline = subview_count(content_view(&main));
@@ -385,7 +461,7 @@ mod mac {
                 return check;
             }
         };
-        match report(main_reports, "child") {
+        match report_of(main_reports, "child", "pane", REPORT_WAIT) {
             Ok(r) => {
                 check.fact(format!("pane page (devUrl origin): {r}"));
                 check.that(
@@ -393,14 +469,6 @@ mod mac {
                     "pane: loaded on the devUrl origin",
                 );
                 no_route(&mut check, "pane on devUrl origin", &r);
-                // 1 is PERMISSION_DENIED. wry has no location handler to set,
-                // so this is WebKit's answer to a request nobody takes. The test
-                // program holds no location permission of its own, so this says
-                // nothing about the installed app.
-                check.that(
-                    r["location"] == "refused 1",
-                    format!("pane: the location is refused (got {})", r["location"]),
-                );
                 check.that(
                     r["storage"].is_null(),
                     format!(
@@ -482,7 +550,7 @@ mod mac {
         }
 
         // 4. A second loopback origin that is not devUrl.
-        let other = format!("http://127.0.0.1:{other_port}/child");
+        let other = format!("http://127.0.0.1:{other_port}/child?step=second");
         let loaded = on_main(app, move |_| {
             browser::with_webview(A, |w| w.load_url(&other))
                 .map_err(|e| e.to_string())?
@@ -492,7 +560,7 @@ mod mac {
             loaded.is_ok(),
             format!("navigate to the second origin: {loaded:?}"),
         );
-        match report(other_reports, "child") {
+        match report_of(other_reports, "child", "second", REPORT_WAIT) {
             Ok(r) => {
                 check.fact(format!("pane page (second origin): {r}"));
                 no_route(&mut check, "pane on a non-devUrl origin", &r);
@@ -564,7 +632,7 @@ mod mac {
             "events: the refused navigation was reported as refused",
         );
         check.that(
-            of_a(&|e| matches!(e, PageEvent::Loaded { url } if url.ends_with(&format!("{other_port}/child")))),
+            of_a(&|e| matches!(e, PageEvent::Loaded { url } if url.ends_with(&format!("{other_port}/child?step=second")))),
             "events: the second origin's load was reported as loaded",
         );
         check.that(
@@ -633,8 +701,8 @@ mod mac {
 
         // 7. Two panes at once, on the devUrl origin and on another.
         let (url_a, url_b) = (
-            format!("{dev_origin}child"),
-            format!("http://127.0.0.1:{other_port}/child"),
+            format!("{dev_origin}child?step=two"),
+            format!("http://127.0.0.1:{other_port}/child?step=two"),
         );
         let both = on_main(app, move |app| {
             let main = app.get_webview_window("main").expect("main window");
@@ -670,7 +738,7 @@ mod mac {
             ("pane A (devUrl origin)", main_reports, "child"),
             ("pane B (second origin)", other_reports, "child"),
         ] {
-            match report(reports, who) {
+            match report_of(reports, who, "two", REPORT_WAIT) {
                 Ok(r) => no_route(&mut check, &format!("two panes, {side}"), &r),
                 Err(e) => check.that(false, format!("two panes, {side}: {e}")),
             }
@@ -993,6 +1061,48 @@ mod mac {
                 format!("browse: the page did not start listening: {e}"),
             ),
         }
+
+        // 12. The location, last and on a page of its own (see the module docs).
+        let url = format!("{dev_origin}location?step=location");
+        let opened = on_main(app, move |app| {
+            let main = app.get_webview_window("main").expect("main window");
+            browser::open(&main, "location", &url, SMALL, None).map_err(|e| e.to_string())
+        });
+        let ran =
+            opened.and_then(|()| report_of(main_reports, "location", "location", REPORT_WAIT));
+        match ran {
+            Ok(r) => check.fact(format!("location: its page runs, {}", r["visibility"])),
+            Err(e) => {
+                check.that(false, format!("location: {e}"));
+                return check;
+            }
+        }
+        // Nobody sits at a CI machine, so the window may be shown there.
+        if std::env::var_os("CI").is_none() {
+            check.fact("location: NOT CHECKED, WebKit asks only for a page on the screen and this window stays off it");
+            return check;
+        }
+        let show = |visible: bool| {
+            on_main(app, move |app| {
+                let main = app.get_webview_window("main").expect("main window");
+                if visible { main.show() } else { main.hide() }.map_err(|e| e.to_string())
+            })
+        };
+        let answer = show(true)
+            .and_then(|()| report_of(main_reports, "location-answer", "location", REPORT_WAIT));
+        let hidden = show(false);
+        match answer {
+            // 1 is PERMISSION_DENIED: wry's webview has no handler for the
+            // question, so WebKit refuses it. The test program holds no
+            // location permission of its own, so this says nothing about what
+            // macOS would answer the installed app.
+            Ok(r) => check.that(
+                r["answer"] == "refused 1",
+                format!("location: a page's request is refused (got {r})"),
+            ),
+            Err(e) => check.that(false, format!("location: {e}")),
+        }
+        check.that(hidden.is_ok(), "location: the window is hidden again");
         check
     }
 
