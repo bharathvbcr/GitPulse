@@ -12,6 +12,10 @@
   import { copyText } from "../desktop/clipboard";
   import { askConfirm, askText } from "../stores/modalStore";
   import {
+    confirmCloseGroup as closeGroupConfirm,
+    promptRenameGroup as renameGroupPrompt,
+  } from "../repos/groupActions";
+  import {
     normalizeGroupName,
     type GroupHeaderItem,
     type StackHeaderItem,
@@ -251,29 +255,12 @@
 
   async function promptRenameGroup(group: string) {
     closeGroupMenu();
-    const next = await askText({
-      title: `Rename group "${group}"`,
-      message: "Enter a new name for this tab group:",
-      placeholder: group,
-      initialValue: group,
-      confirmLabel: "Rename",
-    });
-    if (next !== null) {
-      repoStore.renameGroup(group, next);
-    }
+    await renameGroupPrompt(group);
   }
 
   async function confirmCloseGroup(group: string, count: number) {
     closeGroupMenu();
-    const confirmed = await askConfirm({
-      title: `Close group "${group}"`,
-      message: `Close all ${count} repository ${count === 1 ? "tab" : "tabs"} in "${group}"?`,
-      confirmLabel: "Close group tabs",
-      destructive: true,
-    });
-    if (confirmed) {
-      repoStore.closeGroup(group);
-    }
+    await closeGroupConfirm(group, count);
   }
 
   async function confirmCloseOtherGroups(keepGroup: string) {

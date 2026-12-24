@@ -32,6 +32,10 @@
   } from "@lucide/svelte";
   import { isPromptOpen } from "../stores/modalStore";
   import {
+    confirmCloseGroup as closeGroupConfirm,
+    promptRenameGroup as renameGroupPrompt,
+  } from "../repos/groupActions";
+  import {
     computeTabLayout,
     normalizeGroupName,
     type GroupHeaderItem,
@@ -457,6 +461,19 @@
     groupMenu = null;
     stackMenu = null;
     stripMenu = null;
+  }
+
+  // The header's F2 / Delete / middle-click act without the context menu,
+  // whose chunk may never have loaded; close it if it is open, as the menu's
+  // own rows do.
+  async function promptRenameGroup(group: string) {
+    closeGroupMenu();
+    await renameGroupPrompt(group);
+  }
+
+  async function confirmCloseGroup(group: string, count: number) {
+    closeGroupMenu();
+    await closeGroupConfirm(group, count);
   }
 
   function onGroupContext(e: MouseEvent | KeyboardEvent, group: string) {
