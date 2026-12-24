@@ -1215,7 +1215,7 @@
     const target = repoStore.captureTarget();
     if (!repo || !target) return;
     const untracked = new Set(
-      $repoStore.statuses.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path),
+      statuses.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path),
     );
     const confirmed = await askConfirm({
       title: row.kind === "dir" ? "Delete folder" : "Delete file",

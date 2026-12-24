@@ -675,6 +675,15 @@ impl AcpClient {
             .collect()
     }
 
+    /// The child's pid, which is also its process group, while it is unreaped.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(_, registration)| registration.pid())
+    }
+
     /// Shuts down the ACP child process (if spawned) and closes pending calls.
     pub async fn shutdown(&self) {
         self.shared.closed.store(true, Ordering::Release);

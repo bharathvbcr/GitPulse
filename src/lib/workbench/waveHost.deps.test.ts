@@ -25,6 +25,8 @@ const mocks = vi.hoisted(() => ({
   createWavePersister: vi.fn(),
   startWave: vi.fn(),
   resumeWave: vi.fn(),
+  endWave: vi.fn(),
+  clearUnreadable: vi.fn(),
   mergeVerifiedAttempt: vi.fn(),
   mergeVerifiedAttemptBatch: vi.fn(),
   normalizeCheckout: vi.fn(),
@@ -51,8 +53,8 @@ vi.mock("../insights/client", () => ({
 vi.mock("../ipc/invoke", () => ({ invoke: mocks.invoke }));
 vi.mock("./readiness", () => ({ checkTasksReadiness: mocks.checkTasksReadiness }));
 vi.mock("../tasks/scopes", () => ({ loadTaskScopes: mocks.loadTaskScopes }));
-vi.mock("./waveStore", () => ({ findActiveWave: mocks.findActiveWave, createWavePersister: mocks.createWavePersister }));
-vi.mock("./waveLaunch", () => ({ startWave: mocks.startWave, resumeWave: mocks.resumeWave }));
+vi.mock("./waveStore", () => ({ findActiveWave: mocks.findActiveWave, createWavePersister: mocks.createWavePersister, endWave: mocks.endWave, clearUnreadable: mocks.clearUnreadable, encodeWave: (record: unknown) => JSON.stringify(record) }));
+vi.mock("./waveLaunch", () => ({ startWave: mocks.startWave, resumeWave: mocks.resumeWave, stoppedWave: (record: object) => ({ ...record, state: "cancelled" }) }));
 vi.mock("./attemptWorktree", () => ({
   mergeVerifiedAttempt: mocks.mergeVerifiedAttempt,
   mergeVerifiedAttemptBatch: mocks.mergeVerifiedAttemptBatch,
@@ -65,7 +67,8 @@ vi.mock("./taskHandoff", async (importOriginal) => ({
 }));
 
 import { WorkbenchError } from "./client";
-import { beginWave, currentWave, resumeActiveWave, taskApi, waveDeps } from "./waveHost";
+import { beginWave, currentWave, leftoverWave, resumeLeftover, stopLeftover, taskApi, waveDeps } from "./waveHost";
+import { waveRunning } from "./waveActivity";
 import type { WaveDeps, WaveRunner } from "./waveLaunch";
 
 const live = () => new AbortController().signal;
@@ -378,46 +381,120 @@ describe("the wave's view of worktrees", () => {
   });
 });
 
-describe("resuming after a restart", () => {
-  it("finds nothing to resume when the board holds no running wave, and says whether the look was complete", async () => {
-    mocks.findActiveWave.mockResolvedValue({ record: null, complete: false });
+/** A board that still says wave `w` is running, on the cards of its two members. */
+function leftRunning() {
+  const record = { id: "w", repositoryId: "repo-1", maxPriority: 2, members: [{ taskId: "a", title: "Card a", runId: "run-a", phase: "ready" }, { taskId: "b", title: "Card b", runId: "run-b", phase: "launching" }] };
+  mocks.findActiveWave.mockResolvedValue({ record, cards: ["a", "b"], unreadable: [], complete: true });
+  mocks.createWavePersister.mockReturnValue(async () => {});
+  mocks.getTask.mockImplementation(async (id: string) => ({ id, title: `Task ${id}` }));
+  mocks.getTaskRun.mockImplementation(async (id: string) => {
+    if (id === "run-a") return { cwd: "/wt/a" };
+    throw new WorkbenchError("not_found", "no such run");
+  });
+  mocks.invoke.mockResolvedValue([{ path: "/wt/a", branch: "gitpulse/a", head: "c".repeat(40) }]);
+  return record;
+}
+
+describe("a wave left running waits for the person", () => {
+  it("finds nothing when the board holds no running wave, and says whether the look was complete", async () => {
+    mocks.findActiveWave.mockResolvedValue({ record: null, cards: [], unreadable: [], complete: false });
     expect(currentWave()).toBeNull();
-    expect(await resumeActiveWave()).toEqual({ runner: null, complete: false });
+    expect(await leftoverWave()).toEqual({ left: null, unreadable: [], complete: false });
   });
 
-  it("continues the wave a restart left running, holding the members it already has", async () => {
+  it("only shows it: each task's title, branch and commit as they are now, and nothing is run or written", async () => {
+    const record = leftRunning();
+    const { left, complete } = await leftoverWave();
+    expect(complete).toBe(true);
+    expect(left).toEqual({
+      record,
+      members: [
+        { taskId: "a", title: "Task a", phase: "ready", branch: "gitpulse/a", head: "c".repeat(40), note: "", read: true },
+        { taskId: "b", title: "Task b", phase: "launching", branch: null, head: null, note: "No run of it is recorded.", read: true },
+      ],
+    });
+    expect(currentWave()).toBeNull();
+    for (const effect of ["resumeWave", "startWave", "createWavePersister", "endWave", "putTask", "prepareTaskRun", "startPreparedAttempt", "runVerification", "mergeVerifiedAttempt", "mergeVerifiedAttemptBatch"] as const) {
+      expect(mocks[effect], effect).not.toHaveBeenCalled();
+    }
+    expect(mocks.invoke.mock.calls.map((call) => call[0])).toEqual(["cmd_list_worktrees"]);
+  });
+
+  it("is still shown when its repository or its worktrees cannot be read, and says so", async () => {
+    leftRunning();
+    mocks.normalizeCheckout.mockReturnValue("");
+    const { left } = await leftoverWave();
+    expect(left!.members[0]).toMatchObject({ title: "Task a", branch: null, head: null });
+    expect(left!.members[0].note).toMatch(/branch couldn't be read/);
+    mocks.normalizeCheckout.mockReturnValue("/repo");
+    mocks.invoke.mockResolvedValue([]);
+    expect((await leftoverWave()).left!.members[0].note).toBe("Its worktree is no longer there.");
+  });
+
+  it("neither resumes nor stops a wave that changed after it was shown", async () => {
+    const record = leftRunning();
+    const { left } = await leftoverWave();
+    mocks.findActiveWave.mockResolvedValue({ record: { ...record, members: [record.members[0]] }, cards: ["a"], unreadable: [], complete: true });
+    await expect(resumeLeftover(left!)).rejects.toThrow(/changed after it was shown/);
+    await expect(stopLeftover(left!)).rejects.toThrow(/changed after it was shown/);
+    mocks.findActiveWave.mockResolvedValue({ record: null, cards: [], unreadable: [], complete: true });
+    await expect(resumeLeftover(left!)).rejects.toThrow(/changed after it was shown/);
+    expect(mocks.resumeWave).not.toHaveBeenCalled();
+    expect(mocks.endWave).not.toHaveBeenCalled();
+    expect(currentWave()).toBeNull();
+  });
+
+  it("is ended by Stop on the cards that carry its mark, and nothing is resumed", async () => {
+    const record = leftRunning();
+    mocks.findActiveWave.mockResolvedValue({ record, cards: ["a"], unreadable: [], complete: true });
+    await stopLeftover((await leftoverWave()).left!);
+    expect(mocks.endWave).toHaveBeenCalledWith(taskApi, { ...record, state: "cancelled" }, ["a"]);
+    expect(mocks.resumeWave).not.toHaveBeenCalled();
+    expect(currentWave()).toBeNull();
+  });
+
+  it("goes on when the person resumes it, holding the members it already has; a second click begins nothing", async () => {
     const resumed = runner("done");
-    const record = { id: "w", repositoryId: "repo-1", maxPriority: 2, members: [{ taskId: "a" }, { taskId: "b" }] };
-    mocks.findActiveWave.mockResolvedValue({ record, complete: true });
-    mocks.createWavePersister.mockReturnValue(async () => {});
+    const record = leftRunning();
     mocks.resumeWave.mockResolvedValue(resumed);
-    expect(await resumeActiveWave()).toEqual({ runner: resumed, complete: true });
+    const { left } = await leftoverWave();
+    const [first, second] = await Promise.allSettled([resumeLeftover(left!), resumeLeftover(left!)]);
+    expect(first).toEqual({ status: "fulfilled", value: resumed });
+    expect(second).toMatchObject({ status: "rejected", reason: new Error("A wave is already running. Stop it before starting another.") });
     expect(mocks.createWavePersister).toHaveBeenCalledWith(expect.anything(), ["a", "b"]);
+    expect(mocks.resumeWave).toHaveBeenCalledTimes(1);
     expect(mocks.resumeWave).toHaveBeenCalledWith(record, expect.anything());
     expect(currentWave()).toBe(resumed);
   });
 });
 
-describe("starting and resuming the one wave", () => {
+describe("starting the one wave", () => {
   it("refuses to start beside another wave on the board, or when the board was not read far enough", async () => {
-    mocks.findActiveWave.mockResolvedValueOnce({ record: { id: "w" }, complete: true });
+    mocks.findActiveWave.mockResolvedValueOnce({ record: { id: "w" }, cards: ["a"], unreadable: [], complete: true });
     await expect(beginWave({ repositoryId: "repo-1", n: 1, waves: 1 })).rejects.toThrow(/before a restart is still marked running/);
-    mocks.findActiveWave.mockResolvedValueOnce({ record: null, complete: false });
+    mocks.findActiveWave.mockResolvedValueOnce({ record: null, cards: [], unreadable: [], complete: false });
     await expect(beginWave({ repositoryId: "repo-1", n: 1, waves: 1 })).rejects.toThrow(/couldn't be read far enough/);
+    mocks.findActiveWave.mockResolvedValueOnce({ record: null, cards: [], unreadable: [{ taskId: "a", title: "A", label: "wave:w" }], complete: true });
+    await expect(beginWave({ repositoryId: "repo-1", n: 1, waves: 1 })).rejects.toThrow(/can't be read\. Stop it before starting another/);
     expect(mocks.startWave).not.toHaveBeenCalled();
+    expect(waveRunning()).toBe(false);
   });
 
-  it("adopts a started wave as the window's current one, refuses a second while it runs, then resumes it as is", async () => {
+  it("adopts a started wave as the window's current one, refuses a second while it runs, and never offers it as one left behind", async () => {
     const started = runner("running");
-    mocks.findActiveWave.mockResolvedValue({ record: null, complete: true });
+    mocks.findActiveWave.mockResolvedValue({ record: null, cards: [], unreadable: [], complete: true });
     mocks.createWavePersister.mockReturnValue(async () => {});
     mocks.startWave.mockResolvedValue(started);
     const input = { repositoryId: "repo-1", n: 2, waves: 1, maxPriority: 1 };
     expect(await beginWave(input)).toBe(started);
     expect(currentWave()).toBe(started);
+    expect(waveRunning()).toBe(true);
     expect(mocks.startWave).toHaveBeenCalledWith(input, expect.objectContaining({ verifyLimit: 2 }));
 
     await expect(beginWave(input)).rejects.toThrow(/already running/);
-    expect(await resumeActiveWave()).toEqual({ runner: started, complete: true });
+    // The board says it is running, because it is: it goes on, and the panel has nothing to ask.
+    leftRunning();
+    expect(await leftoverWave()).toEqual({ left: null, unreadable: [], complete: true });
+    expect(currentWave()).toBe(started);
   });
 });

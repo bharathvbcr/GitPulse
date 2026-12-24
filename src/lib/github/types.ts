@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { ForgeRepoRef } from "../forge/client";
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
 
 export type { ReleaseInfo };
@@ -409,18 +410,6 @@ export interface PullRequestDiff {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
-/** Mirrors `ForgeKind` in src-tauri/src/github/forge/mod.rs. */
-export type ForgeKind = "github" | "gitlab" | "bitbucket";
-
-/** Mirrors `ForgeRepoRef` in src-tauri/src/github/forge/mod.rs. */
-export interface ForgeRepoRef {
-  kind: ForgeKind;
-  host: string;
-  owner: string;
-  name: string;
-  full_path: string;
-}
-
 /** Mirrors `PrPlanActionKind` in src-tauri/src/github/orchestrate.rs. */
 export type PrPlanActionKind =
   | "merge"
@@ -594,6 +583,19 @@ export interface PrExecuteResult {
   refusal?: PrExecutionRefusal;
 }
 
+/** Mirrors `PrReviewCommentSide` in src-tauri/src/github/mod.rs. */
+export type PrReviewCommentSide = "LEFT" | "RIGHT";
+
+/** Mirrors `PrReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PrReviewComment {
+  path: string;
+  line: number;
+  side: PrReviewCommentSide;
+  body: string;
+  start_line?: number;
+  start_side?: PrReviewCommentSide;
+}
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | {
@@ -605,7 +607,14 @@ export type PrAction =
       override_preflight?: boolean;
       override_reason?: string;
     }
-  | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
+  | {
+      kind: "review";
+      number: number;
+      verdict: PrReviewVerdict;
+      body: string;
+      commit_id?: string;
+      comments?: PrReviewComment[];
+    }
   | {
       kind: "merge";
       number: number;

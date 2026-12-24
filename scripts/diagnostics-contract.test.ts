@@ -61,6 +61,7 @@ describe("every shipped binary is wired for diagnostics", () => {
       "waylode-mcp",
       "waylode-ptyd",
       "wayloded",
+      "wl",
     ]);
   });
 

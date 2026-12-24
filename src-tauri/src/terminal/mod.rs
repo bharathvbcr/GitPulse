@@ -12,7 +12,7 @@ use crate::engine::git_cli::{sandbox_join, sandbox_join_canonical, validate_repo
 use crate::engine::process::{
     extended_child_path, resolve_spawn_program_with, run_captured, RunOutcome,
 };
-use crate::harness::{guard_command, PolicyVerdict};
+use crate::harness::{guard_command, is_git_program, normalized_program, PolicyVerdict};
 use crate::ipc_error::CommandError;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 pub mod console_context;
@@ -597,6 +597,31 @@ pub fn new_shared_telemetry() -> SharedSessionTelemetry {
     ))
 }
 
+/// The pipes that attach a sandboxed session's network. Only Linux has them.
+#[cfg(target_os = "linux")]
+type SandboxPipes = crate::isolation::os_sandbox::BwrapSlirpPipes;
+#[cfg(not(target_os = "linux"))]
+type SandboxPipes = std::convert::Infallible;
+
+/// Runs `spawn` with the child's ends of `pipes` inheritable, and closes our
+/// copies whatever came of it. Called under the inheritance lock, so no other
+/// child can take them.
+fn offer<T>(
+    pipes: Option<&mut SandboxPipes>,
+    spawn: impl FnOnce() -> T,
+) -> Result<T, CommandError> {
+    #[cfg(target_os = "linux")]
+    if let Some(pipes) = pipes {
+        let offered = pipes.make_child_ends_inheritable();
+        let spawned = offered.map(|()| spawn()).map_err(CommandError::plain);
+        pipes.close_child_ends();
+        return spawned;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pipes;
+    Ok(spawn())
+}
+
 /// A session's PTY master. `None` once its console was closed because the
 /// shell had exited (Windows: see `close_console_when_the_shell_exits`); a
 /// resize or a size read then answers that the terminal has closed. On Unix it
@@ -609,6 +634,9 @@ const MASTER_CLOSED: &str = "the terminal has closed";
 struct SessionEntry {
     master: SharedMaster,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Bracketed-paste state of the input stream, across chunked writes.
+    #[cfg(unix)]
+    paste_state: Arc<Mutex<input::PasteState>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     dead: Arc<AtomicBool>,
     flow: Arc<OutputFlow>,
@@ -734,7 +762,69 @@ struct ContainerLaneState {
 impl Drop for ContainerLaneState {
     fn drop(&mut self) {
         if !self.preserve_on_drop {
-            let _ = std::fs::remove_dir_all(&self.lane_root);
+            remove_container_lane_files(&self.lane_root);
+        }
+    }
+}
+
+/// The clone a container lane works in, and its signing helper: all Waylode
+/// puts in a lane's folder.
+const CONTAINER_LANE_WORKSPACE: &str = "workspace";
+const CONTAINER_LANE_SIGNING: &str = "signing";
+
+/// Removes what Waylode put in a lane's folder, then the folder if that leaves
+/// it empty. Anything else in it is somebody's.
+fn remove_container_lane_files(lane_root: &std::path::Path) {
+    for ours in [CONTAINER_LANE_WORKSPACE, CONTAINER_LANE_SIGNING] {
+        let _ = std::fs::remove_dir_all(lane_root.join(ours));
+    }
+    match std::fs::remove_dir(lane_root) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => log::warn!(
+            target: "terminal",
+            "container lane folder '{}' was kept: {error}",
+            lane_root.display()
+        ),
+        _ => {}
+    }
+}
+
+/// The folder of a container lane that is still starting. Dropping it undoes
+/// the start, so every early return does.
+struct StartingContainerLane(Option<std::path::PathBuf>);
+
+impl StartingContainerLane {
+    /// Makes the folder, in one step that fails if anything is at the path. A
+    /// folder that is already there belongs to another start of the same lane,
+    /// or holds what a lane or a person left, and undoing this start would
+    /// delete it.
+    fn claim(lane_root: std::path::PathBuf, lane_id: &str) -> Result<Self, CommandError> {
+        lane_root
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::create_dir(&lane_root))
+            .map_err(|error| {
+                CommandError::plain(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "container lane folder '{}' already exists; resolve or remove it before reusing lane '{lane_id}'",
+                        lane_root.display()
+                    )
+                } else {
+                    format!("failed to create container lane dir: {error}")
+                })
+            })?;
+        Ok(Self(Some(lane_root)))
+    }
+
+    /// The lane has started: its folder is the running lane's to remove.
+    fn started(mut self) -> std::path::PathBuf {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for StartingContainerLane {
+    fn drop(&mut self) {
+        if let Some(lane_root) = self.0.take() {
+            remove_container_lane_files(&lane_root);
         }
     }
 }
@@ -1338,6 +1428,9 @@ fn clock_ms() -> u64 {
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// How long the ledger's reconcile waits for the hosts of earlier versions.
+const EARLIER_HOSTS_WAIT: Duration = Duration::from_secs(10);
+
 /// What older-protocol hosts hold, for the ledger's startup reconcile. An older
 /// host whose socket has nothing behind it is gone (its sessions died with it);
 /// one that is refused, failed or has no dialect here could not be asked.
@@ -1359,7 +1452,10 @@ pub(crate) fn foreign_holds(reports: &[LegacyHostReport]) -> session_ledger::For
             LegacyStatus::NoCompat => {
                 let lock_free = report.socket.parent().is_some_and(|dir| {
                     matches!(
-                        crate::daemon_lock::running_named(dir, &host::lock_name(report.protocol)),
+                        crate::daemon_lock::running_in(
+                            &host::lock_dirs(dir),
+                            &host::lock_name(report.protocol)
+                        ),
                         Ok(None)
                     )
                 });
@@ -1771,29 +1867,49 @@ impl TerminalSessions {
         if self.leaves_sessions_running() {
             return 0;
         }
+        let mut own = std::collections::HashSet::new();
         if self.host_pid().is_some() {
-            let _ = list_sessions(self);
+            if let Ok(listed) = list_sessions(self) {
+                own.extend(listed.into_iter().map(|session| session.id));
+            }
         }
-        self.session_ledger.mark_app_quit()
+        self.session_ledger.mark_app_quit_with(&own)
     }
 
     /// Reconciles leftover `Running` rows on startup against currently live PTYs.
     ///
-    /// When the host cannot be asked this changes nothing and leaves
+    /// The hosts of earlier versions are asked first, and waited for: what they
+    /// run is not lost. When a host cannot be asked this changes nothing and leaves
     /// [`session_ledger::SessionLedger::reconcile_pending`] set, so the view says
     /// the ledger is unreconciled; the host's next successful connect retries
     /// (`SessionEvents::host_adopted`, bounded by `MAX_RECONCILE_RETRIES`).
     pub fn reconcile_session_ledger(&self) -> usize {
+        self.reconcile_session_ledger_within(EARLIER_HOSTS_WAIT)
+    }
+
+    pub(crate) fn reconcile_session_ledger_within(&self, within: Duration) -> usize {
         let _gate = self.session_ledger.reconcile_gate();
+        let foreign = match self.earlier_holds(within) {
+            Ok(Some(foreign)) => foreign,
+            Ok(None) => {
+                log::warn!(target: "terminal", "session ledger reconciliation waits for the terminal hosts of earlier versions");
+                return 0;
+            }
+            Err(error) => {
+                log::warn!(target: "terminal", "skipping session ledger reconciliation because the terminal host could not be reached: {error}");
+                return 0;
+            }
+        };
+        // Before the listing: a session started after it is not judged by it.
+        let known = self.session_ledger.running_terminal_ids();
         match list_sessions(self) {
             Ok(listed) => {
                 let live_ids: std::collections::HashSet<String> =
                     listed.into_iter().map(|s| s.id).collect();
-                // Sessions an older-protocol host still runs are alive too: a
-                // row for one is never `lost`, and so never offered for reopen.
-                let foreign = foreign_holds(&self.legacy_hosts());
+                // Sessions an earlier host still runs are alive too: a row for
+                // one is never `lost`, and so never offered for reopen.
                 self.session_ledger
-                    .reconcile_startup_with(&live_ids, &foreign)
+                    .settle(&live_ids, &foreign, Some(&known))
             }
             Err(error) => {
                 log::warn!(
@@ -1803,6 +1919,49 @@ impl TerminalSessions {
                 0
             }
         }
+    }
+
+    /// What the hosts of earlier versions hold, asked for the open connection.
+    /// `None` when they have not all been asked within `within`.
+    #[cfg(unix)]
+    fn earlier_holds(
+        &self,
+        within: Duration,
+    ) -> Result<Option<session_ledger::ForeignHolds>, String> {
+        let asked = self.host.earlier_hosts(within)?;
+        Ok(asked.map(|(hosts, unknown)| {
+            let mut holds = foreign_holds(&hosts);
+            holds.unverified |= unknown;
+            holds
+        }))
+    }
+
+    #[cfg(not(unix))]
+    fn earlier_holds(
+        &self,
+        _within: Duration,
+    ) -> Result<Option<session_ledger::ForeignHolds>, String> {
+        Ok(Some(foreign_holds(&[])))
+    }
+
+    /// Judges again the sessions the ledger left to earlier hosts, now that more
+    /// is known of those. Returns whether there were any.
+    pub fn resettle_session_ledger(&self) -> bool {
+        let _gate = self.session_ledger.reconcile_gate();
+        let left = self.session_ledger.elsewhere_ids();
+        // One that never completed is owed whole, and judges these as well.
+        if left.is_empty() || self.session_ledger.reconcile_pending() {
+            return false;
+        }
+        let Ok(Some(foreign)) = self.earlier_holds(Duration::ZERO) else {
+            return false;
+        };
+        let Ok(listed) = list_sessions(self) else {
+            return false;
+        };
+        let live = listed.into_iter().map(|s| s.id).collect();
+        self.session_ledger.settle(&live, &foreign, Some(&left));
+        true
     }
 
     /// The reconcile a later host connect owes: `None` when none is owed or the
@@ -2536,69 +2695,6 @@ impl Drop for SessionSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.id);
-        unregister_active_session_cwd(&self.id);
-    }
-}
-
-/// Process-wide map of active PTY session IDs to their canonicalized working
-/// repository roots. Checked by `cow_clone` LRU eviction so an active agent
-/// session's worktree `target/` directory is never evicted mid-flight.
-static ACTIVE_SESSION_CWDS: std::sync::OnceLock<Mutex<HashMap<String, std::path::PathBuf>>> =
-    std::sync::OnceLock::new();
-
-fn active_session_cwds() -> &'static Mutex<HashMap<String, std::path::PathBuf>> {
-    ACTIVE_SESSION_CWDS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn register_active_session_cwd(session_id: &str, root: &std::path::Path) {
-    let canonical =
-        crate::engine::process::canonicalize_plain(root).unwrap_or_else(|_| root.to_path_buf());
-    active_session_cwds()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(session_id.to_owned(), canonical);
-}
-
-fn unregister_active_session_cwd(session_id: &str) {
-    active_session_cwds()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(session_id);
-}
-
-/// Returns `true` if any active PTY session in this process is rooted at or
-/// inside `worktree`.
-pub(crate) fn has_active_session_in(worktree: &std::path::Path) -> bool {
-    let canonical = crate::engine::process::canonicalize_plain(worktree)
-        .unwrap_or_else(|_| worktree.to_path_buf());
-    active_session_cwds()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .values()
-        .any(|cwd| cwd == &canonical || cwd.starts_with(&canonical) || canonical.starts_with(cwd))
-}
-
-#[cfg(test)]
-pub(crate) struct ActiveSessionCwdGuard {
-    id: String,
-}
-
-#[cfg(test)]
-impl ActiveSessionCwdGuard {
-    pub(crate) fn new(worktree: &std::path::Path) -> Self {
-        let id = format!(
-            "test-active-session-{}",
-            SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        register_active_session_cwd(&id, worktree);
-        Self { id }
-    }
-}
-
-#[cfg(test)]
-impl Drop for ActiveSessionCwdGuard {
-    fn drop(&mut self) {
-        unregister_active_session_cwd(&self.id);
     }
 }
 
@@ -4700,6 +4796,82 @@ pub fn session_transcript(
     }
 }
 
+/// The task runs that the terminal hosts of earlier versions have.
+#[derive(Debug, Default)]
+pub(crate) struct EarlierRuns {
+    pub(crate) listed: std::collections::HashSet<String>,
+    /// Not every such host could be asked, so there may be others.
+    pub(crate) unknown: bool,
+}
+
+/// The longest that asking the hosts of earlier versions again may take, all of
+/// them together. A window gives up on a start after 15 s and on a request to
+/// the task board after 30 s.
+const ASK_EARLIER_AGAIN: Duration = Duration::from_secs(6);
+
+/// Asks the hosts of earlier versions now: what they listed before may have ended
+/// since. All that is not known within `within` is unknown.
+#[cfg(unix)]
+fn earlier_hosts_now(state: &TerminalSessions, within: Duration) -> (Vec<LegacyHostReport>, bool) {
+    let (hosts, unknown) = state
+        .host
+        .earlier_hosts_now(within)
+        .unwrap_or((Vec::new(), true));
+    let unverified = foreign_holds(&hosts).unverified;
+    (hosts, unknown || unverified)
+}
+
+#[cfg(not(unix))]
+fn earlier_hosts_now(_: &TerminalSessions, _: Duration) -> (Vec<LegacyHostReport>, bool) {
+    (Vec::new(), false)
+}
+
+pub(crate) fn earlier_runs(state: &TerminalSessions) -> EarlierRuns {
+    earlier_runs_within(state, ASK_EARLIER_AGAIN)
+}
+
+fn earlier_runs_within(state: &TerminalSessions, within: Duration) -> EarlierRuns {
+    let (hosts, unknown) = earlier_hosts_now(state, within);
+    #[cfg(unix)]
+    let listed = hosts
+        .into_iter()
+        .filter_map(|host| match host.status {
+            host::legacy::LegacyStatus::Listed { sessions, .. } => Some(sessions),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|session| session.run_id)
+        .collect();
+    #[cfg(not(unix))]
+    let listed = {
+        drop(hosts);
+        std::collections::HashSet::new()
+    };
+    EarlierRuns { listed, unknown }
+}
+
+/// Refuses to start a second agent on a conversation whose session the ledger left
+/// to the host of an earlier version. That host is asked now: the ledger's answer
+/// may be old. One that lists the session is not overruled; one that cannot be
+/// asked is, when the person confirmed it.
+fn refuse_running_elsewhere(
+    state: &TerminalSessions,
+    resumes: &session_ledger::Resumes,
+) -> Result<(), &'static str> {
+    let left = state.session_ledger.left_elsewhere(resumes);
+    if left.is_empty() {
+        return Ok(());
+    }
+    let (hosts, unknown) = earlier_hosts_now(state, ASK_EARLIER_AGAIN);
+    if !foreign_holds(&hosts).held.is_disjoint(&left) {
+        return Err(session_ledger::OLDER_HOST_REASON);
+    }
+    if unknown && !resumes.acknowledged {
+        return Err(session_ledger::UNVERIFIED_HOST_REASON);
+    }
+    Ok(())
+}
+
 /// Whether the terminal host still holds the PTY session of `run_id`, dead or not.
 ///
 /// Unlike `attach_tracked_session`, a session whose child has already exited still
@@ -5081,7 +5253,8 @@ impl Takeover {
         );
         // What the ring holds was drawn at the size the PTY had until now.
         if changed_size {
-            self.size_mark.note_resize();
+            self.size_mark
+                .note_resize(bounded_pty_size(rows, cols).cols);
         }
         Ok(self.spawned)
     }
@@ -5225,20 +5398,32 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
     cols: u16,
     output: OutputSink,
 ) -> Option<TerminalSpawned> {
-    let takeover = engine
+    let (takeover, session_id, entry_rows, entry_cols) = engine
         .lock_sessions()
         .values()
         .find(|s| s.tracked_run.as_deref() == Some(run_id) && !s.dead.load(Ordering::Acquire))
-        .map(Takeover::of)?;
+        .map(|s| {
+            (
+                Takeover::of(s),
+                s.spawned.id.clone(),
+                s.rows.clone(),
+                s.cols.clone(),
+            )
+        })?;
     // The caller brings its own channel, so even a session a view still holds
     // is taken over: the channel the lost launch response went with belongs to
     // a call that never learned this session's id, and what it was sent will
     // never be shown or repaid. A fresh window, the ring and a repaint are what
     // a view that starts here needs.
-    takeover
+    let spawned = takeover
         .hand_to(output, rows, cols, true, engine.output_stall())
         .inspect_err(|error| log::warn!(target: "terminal", "a task terminal could not be taken over: {error}"))
-        .ok()
+        .ok()?;
+    let size = bounded_pty_size(rows, cols);
+    entry_rows.store(size.rows, Ordering::Release);
+    entry_cols.store(size.cols, Ordering::Release);
+    engine.orchestration.resize(&session_id, rows, cols);
+    Some(spawned)
 }
 
 /// Has the program redraw at the size it already has: what a view that
@@ -5720,6 +5905,9 @@ pub(crate) fn spawn_at_with_isolation(
 
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
     let (repo, start) = place.resolve()?;
+    if let Some(resumes) = &hints.resumes {
+        refuse_running_elsewhere(state, resumes).map_err(CommandError::plain)?;
+    }
     // An agent CLI or any orchestrated child is a launch the load governor may
     // refuse under severe memory pressure; the user's own interactive shell
     // (no program and not orchestrated) is never gated.
@@ -6195,27 +6383,14 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 )));
             }
             let lane_root = crate::isolation::git_boundary::default_container_lane_root(&lane_id);
-            let clone_dir = lane_root.join("workspace");
-            if clone_dir.exists() {
-                return Err(CommandError::plain(format!(
-                    "container lane workspace '{}' already exists; resolve or remove it before reusing lane '{lane_id}'",
-                    clone_dir.display()
-                )));
-            }
-            std::fs::create_dir_all(&lane_root).map_err(|e| {
-                CommandError::plain(format!("failed to create container lane dir: {e}"))
-            })?;
-            let isolated_git = match crate::isolation::git_boundary::prepare_isolated_shallow_clone(
+            let clone_dir = lane_root.join(CONTAINER_LANE_WORKSPACE);
+            let starting = StartingContainerLane::claim(lane_root.clone(), &lane_id)?;
+            let isolated_git = crate::isolation::git_boundary::prepare_isolated_shallow_clone(
                 &repo,
                 &clone_dir,
                 &lane_branch,
-            ) {
-                Ok(lane) => lane,
-                Err(err) => {
-                    let _ = std::fs::remove_dir_all(&lane_root);
-                    return Err(CommandError::plain(err));
-                }
-            };
+            )
+            .map_err(CommandError::plain)?;
 
             let git_common_dir = spec
                 .git_common_dir
@@ -6232,21 +6407,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             let mut extra_ro_mounts: Vec<String> = Vec::new();
             if spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&spec.egress, env.as_ref());
-                let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()
-                    .inspect_err(|_| {
-                        let _ = std::fs::remove_dir_all(&lane_root);
-                    })?;
-                let proxy = match spawn_egress_proxy_thread(
+                let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()?;
+                let proxy = spawn_egress_proxy_thread(
                     spec.egress.clone(),
                     secrets,
                     proxy_auth_token.clone(),
-                ) {
-                    Ok(proxy) => proxy,
-                    Err(err) => {
-                        let _ = std::fs::remove_dir_all(&lane_root);
-                        return Err(CommandError::plain(err));
-                    }
-                };
+                )
+                .map_err(CommandError::plain)?;
                 let gateway_url = format!(
                     "http://waylode:{}@{}",
                     proxy_auth_token,
@@ -6269,7 +6436,6 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if let Some(ref tx) = proxy_shutdown {
                             let _ = tx.send(());
                         }
-                        let _ = std::fs::remove_dir_all(&lane_root);
                     })?;
                 let host_signer =
                     match crate::isolation::git_signing_broker::HostSigner::from_host_git_config(
@@ -6280,16 +6446,14 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                             if let Some(tx) = proxy_shutdown {
                                 let _ = tx.send(());
                             }
-                            let _ = std::fs::remove_dir_all(&lane_root);
                             return Err(CommandError::plain(err));
                         }
                     };
-                let signing_dir = lane_root.join("signing");
+                let signing_dir = lane_root.join(CONTAINER_LANE_SIGNING);
                 if let Err(err) = write_container_signing_helper(&signing_dir) {
                     if let Some(tx) = proxy_shutdown {
                         let _ = tx.send(());
                     }
-                    let _ = std::fs::remove_dir_all(&lane_root);
                     return Err(CommandError::plain(err));
                 }
                 let broker = match spawn_signing_broker_thread(
@@ -6307,7 +6471,6 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if let Some(tx) = proxy_shutdown {
                             let _ = tx.send(());
                         }
-                        let _ = std::fs::remove_dir_all(&lane_root);
                         return Err(CommandError::plain(err));
                     }
                 };
@@ -6348,14 +6511,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 if let Some(tx) = signing_broker_shutdown {
                     let _ = tx.send(());
                 }
-                let _ = std::fs::remove_dir_all(&lane_root);
                 return Err(CommandError::plain(err));
             }
             container_lane = Some(Arc::new(ContainerLaneGuard::new(ContainerLaneState {
                 runtime: backend.kind(),
                 lane_id: lane_id.clone(),
                 isolated_git,
-                lane_root,
+                lane_root: starting.started(),
                 proxy_shutdown,
                 signing_broker_shutdown,
                 preserve_on_drop: false,
@@ -6546,25 +6708,16 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // substituted, and the inheritance lock is what keeps a concurrent spawn
     // from stealing this child's pipe ends while `FD_CLOEXEC` is still being
     // set in two non-atomic `fcntl` calls.
+    #[cfg(target_os = "linux")]
+    let ends = slirp_pending.as_mut().map(|(pipes, _)| pipes);
+    #[cfg(not(target_os = "linux"))]
+    let ends = None;
     let spawn_result =
         crate::repository_trust::require_unsubstitutable_dir(&repo).and_then(|_anchored| {
-            crate::procguard::with_inheritance_lock(|| {
-                #[cfg(target_os = "linux")]
-                if let Some((ref pipes, _)) = slirp_pending {
-                    if let Err(err) = pipes.make_child_ends_inheritable() {
-                        return Err(CommandError::plain(err));
-                    }
-                }
-                let res = pair
-                    .slave
-                    .spawn_command(cmd)
-                    .map_err(|error| format!("Failed to spawn process '{shell}': {error}"))
-                    .map_err(CommandError::from);
-                #[cfg(target_os = "linux")]
-                if let Some((ref mut pipes, _)) = slirp_pending {
-                    pipes.close_child_ends();
-                }
-                res
+            use crate::procguard::with_inheritance_lock;
+            let spawned = with_inheritance_lock(|| offer(ends, || pair.slave.spawn_command(cmd)))?;
+            spawned.map_err(|error| {
+                CommandError::from(format!("Failed to spawn process '{shell}': {error}"))
             })
         });
     #[cfg(target_os = "linux")]
@@ -6662,6 +6815,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let ring = Arc::new(Mutex::new(ring::Ring::for_session(
         &engine.ring_taps,
         &session_id,
+        size.cols,
     )));
     let telemetry = engine
         .orchestration
@@ -6687,6 +6841,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let entry = SessionEntry {
         master: master.clone(),
         writer: writer_arc,
+        #[cfg(unix)]
+        paste_state: Arc::new(Mutex::new(input::PasteState::default())),
         child: child.clone(),
         dead: dead.clone(),
         flow: output_flow.clone(),
@@ -6754,7 +6910,6 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             return Err(format!("Terminal session '{session_id}' already exists").into());
         }
         guard.insert(session_id.clone(), entry);
-        register_active_session_cwd(&session_id, &repo);
     }
 
     // Reader thread: streams output to the session's view through its output sink.
@@ -7741,6 +7896,12 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
             })
             .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?
     };
+    #[cfg(unix)]
+    let paste_state = engine
+        .lock_sessions()
+        .get(session_id)
+        .map(|session| session.paste_state.clone())
+        .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?;
     note_erase_input(data);
     // Only human keystrokes dismiss a standing permission dialog; agent/peer
     // writes are already refused while one is open and must never clear it.
@@ -7756,7 +7917,7 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
     }
     #[cfg(unix)]
     {
-        input::write(&writer, &dead, data)
+        input::write_with_paste_state(&writer, &dead, &paste_state, data)
     }
     #[cfg(not(unix))]
     {
@@ -7834,7 +7995,7 @@ pub(in crate::terminal) fn engine_resize_session(
     if entry_rows.load(Ordering::Acquire) != size.rows
         || entry_cols.load(Ordering::Acquire) != size.cols
     {
-        entry_mark.note_resize();
+        entry_mark.note_resize(size.cols);
     }
     entry_rows.store(size.rows, Ordering::Release);
     entry_cols.store(size.cols, Ordering::Release);
@@ -8781,28 +8942,6 @@ pub(crate) fn validate_argv_bounds(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn normalized_program(program: &str) -> String {
-    let lower = program.to_ascii_lowercase();
-    lower
-        .strip_suffix(".exe")
-        .or_else(|| lower.strip_suffix(".cmd"))
-        .or_else(|| lower.strip_suffix(".bat"))
-        .unwrap_or(&lower)
-        .to_string()
-}
-
-/// Whether argv[0] names git: the program's file name, either path separator
-/// accepted, folded by [`normalized_program`] (lower-case, `.exe`/`.cmd`/`.bat`
-/// stripped), so `git`, `/usr/bin/GIT`, `C:\Git\bin\git.exe` and `git.cmd` all
-/// are.
-pub(crate) fn is_git_program(program: &str) -> bool {
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    // Windows resolves `git.` and `git ` to `git.exe`, so trailing dots and
-    // spaces are not part of the name. Unix has no such rule; gating there is
-    // over-gating, which fails closed.
-    normalized_program(name.trim_end_matches(['.', ' '])) == "git"
-}
-
 fn has_parent_or_absolute_path(value: &str) -> bool {
     let candidate = value.split_once('=').map_or(value, |(_, rhs)| rhs);
     if candidate.is_empty() || candidate.starts_with('-') {
@@ -8821,6 +8960,74 @@ fn command_is_one_of(args: &[String], allowed: &[&str]) -> bool {
     args.get(1)
         .map(|arg| allowed.contains(&arg.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+/// Whether an allowed `go` or `cargo` command carries a flag that makes it run a
+/// program the allowlist never saw. For go (one or two dashes): `-exec`, `-toolexec`,
+/// `-overlay`, and the tool flag lists, except `-ldflags` holding only flags known to
+/// name nothing ([`go_ldflags_are_plain`]). For cargo: `--config`, which can set a
+/// runner or a compiler wrapper, and `-Z`, alone or bundled behind other short flags
+/// (`-qZ`). `cargo tarpaulin --config` names tarpaulin's own settings file, and what
+/// follows `--` in `cargo test` goes to the test binary.
+fn toolchain_args_name_a_program(program: &str, args: &[String]) -> bool {
+    let subcommand = args.get(1).map(String::as_str);
+    let mut rest = args.iter().skip(1).map(String::as_str);
+    while let Some(arg) = rest.next() {
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg, None),
+        };
+        if program == "cargo" {
+            if arg == "--" && subcommand == Some("test") {
+                return false;
+            }
+            // `-rZx` is `-r -Zx`, but in `-pZed` the rest is a value: only a flag that takes
+            // one ends the bundle, so an unknown letter does not hide the `Z`.
+            let unstable = name
+                .strip_prefix('-')
+                .filter(|short| !short.starts_with('-'))
+                .and_then(|short| short.split_once('Z'))
+                .is_some_and(|(before, _)| !before.contains(['p', 'j', 'F', 'C']));
+            if unstable || (name == "--config" && subcommand != Some("tarpaulin")) {
+                return true;
+            }
+            continue;
+        }
+        match name.strip_prefix("--").or_else(|| name.strip_prefix('-')) {
+            Some("exec" | "toolexec" | "overlay" | "gcflags" | "asmflags" | "gccgoflags") => {
+                return true
+            }
+            Some("ldflags") => {
+                let flags = value.or_else(|| rest.next()).unwrap_or_default();
+                if !go_ldflags_are_plain(flags) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether every linker flag is one that names no program or file: `-s`, `-w`, and
+/// `-X importpath.name=value`. Anything else, quoting included, is not.
+fn go_ldflags_are_plain(flags: &str) -> bool {
+    let mut words = flags.split_whitespace();
+    let mut any = false;
+    while let Some(word) = words.next() {
+        any = true;
+        let assignment = match word {
+            "-s" | "-w" => continue,
+            "-X" => words.next(),
+            _ => word.strip_prefix("-X="),
+        };
+        if !assignment.is_some_and(|a| {
+            !a.starts_with('-') && a.contains('=') && !a.contains(['"', '\'', '\\'])
+        }) {
+            return false;
+        }
+    }
+    any
 }
 
 /// `go test ...` or `go -C <dir> test ...`. `-C` must be first (see `go help`).
@@ -9449,6 +9656,12 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
     // spelling has been pinned to a known-safe exact path.
     let repo_local = repo_local_program(&spelled);
     let program = repo_local.unwrap_or(spelled.as_str()).to_string();
+    if matches!(program.as_str(), "go" | "cargo") && toolchain_args_name_a_program(&program, args) {
+        return Err(format!(
+            "MANVI {} action refused: a flag that makes {program} run another program is not allowed",
+            kind.label()
+        ));
+    }
     let allowed = match program.as_str() {
         "npm" | "pnpm" | "yarn" | "bun" => node_package_command_allowed(args, kind),
         "npx" => {
@@ -12322,6 +12535,76 @@ mod tests {
     }
 
     #[test]
+    fn manvi_actions_refuse_go_and_cargo_flags_that_run_another_program() {
+        let argv = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        for line in [
+            "go test -exec ./evil.sh ./...",
+            "go test --exec=./evil.sh ./...",
+            "go test -toolexec=./evil.sh ./...",
+            "go -C backend test -overlay=x.json ./...",
+            "go test -ldflags=-extld=./evil.sh ./...",
+            "go test --gcflags=-x ./...",
+            "go test -asmflags -x ./...",
+            "go test -gccgoflags=-x ./...",
+            "cargo test --config target.runner='x'",
+            "cargo test -Z unstable-options",
+            "cargo test -qZunstable-options",
+            "cargo test -rZunstable-options",
+            "cargo test -hqrvZunstable-options",
+            "cargo --config=evil.toml test",
+        ] {
+            for kind in [ManviActionKind::Health, ManviActionKind::Coverage] {
+                assert!(validate_manvi_action(&argv(line), kind).is_err(), "{line}");
+            }
+        }
+        for line in [
+            "go test -run TestExec ./...",
+            "go test -ldflags=-w ./...",
+            "go test -ldflags -w ./...",
+            "cargo test --workspace",
+            "cargo test -- --config x -Z unstable-options",
+        ] {
+            for kind in [ManviActionKind::Health, ManviActionKind::Coverage] {
+                validate_manvi_action(&argv(line), kind).expect(line);
+            }
+        }
+        validate_manvi_action(
+            &argv("cargo tarpaulin --config tarpaulin.toml"),
+            ManviActionKind::Coverage,
+        )
+        .expect("tarpaulin's own settings file");
+        let ldflags = |flags: &str| {
+            let args = ["go", "test", "-ldflags", flags, "./..."].map(str::to_owned);
+            validate_manvi_action(&args, ManviActionKind::Health)
+        };
+        for flags in ["-s -w", "-X main.version=1.2", "-w -X=main.v=1"] {
+            ldflags(flags).expect(flags);
+        }
+        for flags in [
+            "",
+            "-w -extld=./evil.sh",
+            "-extld ./evil.sh",
+            "-X main.v=1 -extldflags=-fuse-ld=./evil",
+            "-X -extld=./evil.sh",
+            "-X 'main.v=1 -extld=./evil.sh'",
+            "all=-w",
+            "-linkmode=external",
+        ] {
+            assert!(ldflags(flags).is_err(), "{flags:?}");
+        }
+        for line in [
+            "cargo --config x.toml tarpaulin",
+            "cargo clippy -- -Zunstable-options",
+            "cargo tarpaulin -Z x",
+        ] {
+            assert!(
+                validate_manvi_action(&argv(line), ManviActionKind::Coverage).is_err(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn manvi_health_actions_allow_remediation_and_verification_shapes() {
         for argv in [
             vec!["npm".into(), "audit".into(), "fix".into()],
@@ -12370,6 +12653,34 @@ mod tests {
                 .expect_err("an allowed keyword must not bless a different executable/task");
             assert!(err.contains("allowlist"), "{argv:?}: {err}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_attach_tracked_session_syncs_recorded_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_script(&state, dir.path(), "sleep 300".into());
+        let (entry_rows, entry_cols) = {
+            let mut sessions = state.test_engine.lock_sessions();
+            let entry = sessions.get_mut(&spawned.id).unwrap();
+            entry.tracked_run = Some("run-tracked-size".into());
+            (entry.rows.clone(), entry.cols.clone())
+        };
+        let reattached = super::engine_attach_tracked_session(
+            &state.test_engine,
+            "run-tracked-size",
+            40,
+            120,
+            discard(),
+        );
+        assert_eq!(
+            reattached.as_ref().map(|s| s.id.as_str()),
+            Some(spawned.id.as_str())
+        );
+        assert_eq!(entry_rows.load(Ordering::Acquire), 40);
+        assert_eq!(entry_cols.load(Ordering::Acquire), 120);
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
     }
 
     /// The virtualenv interpreter is the one program GitPulse executes that
@@ -15772,6 +16083,21 @@ mod tests {
         (state, ledger, spawned.id)
     }
 
+    /// Who the ledger file, not the memory in front of it, says closed `id`.
+    #[cfg(unix)]
+    fn stored_closer(ledger: &session_ledger::SessionLedger, id: &str) -> Option<String> {
+        ledger.flush_deferred();
+        rusqlite::Connection::open(ledger.path().unwrap())
+            .unwrap()
+            .query_row(
+                "SELECT closed_by FROM session_ledger_rows WHERE terminal_id = ?1 \
+                 ORDER BY seq DESC LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     #[cfg(unix)]
     fn is_listed(state: &TerminalSessions, id: &str) -> bool {
         list_sessions(state)
@@ -15808,10 +16134,10 @@ mod tests {
             assert_eq!(record["origin"], origin.as_str());
             assert_eq!(record["launcher"], "claude");
             assert!(record["repo"].as_str().unwrap().ends_with("repo"));
-            let stored = std::fs::read_to_string(ledger.path().unwrap()).unwrap();
-            assert!(
-                stored.contains(&format!("\"closed_by\":\"{}\"", origin.as_str())),
-                "ledger row lacks closed_by={origin}: {stored}"
+            assert_eq!(
+                stored_closer(&ledger, &id).as_deref(),
+                Some(origin.as_str()),
+                "the ledger row lacks closed_by={origin}"
             );
         }
     }
@@ -15846,10 +16172,9 @@ mod tests {
             .filter(|l| l.contains("kill_skipped_protected"))
             .count();
         assert_eq!(skipped, 4, "every skip is recorded");
-        assert!(
-            !std::fs::read_to_string(ledger.path().unwrap())
-                .unwrap()
-                .contains("closed_by"),
+        assert_eq!(
+            stored_closer(&ledger, &id),
+            None,
             "a skipped close is not the session's closer"
         );
         // A direct close of that one tab still works, and so does quit.
@@ -16228,6 +16553,107 @@ mod tests {
         );
     }
 
+    /// Starts a container lane in a repository with no commit, so its clone
+    /// fails: no container command runs. Returns the refusal and the lane's
+    /// folder, which `before` can fill first.
+    fn failed_container_lane(
+        before: impl FnOnce(&std::path::Path),
+    ) -> (tempfile::TempDir, std::path::PathBuf, String) {
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, EgressMode, EgressPolicy, IsolationPosture, IsolationSpawnSpec,
+            ResourceLimits, SandboxOwner,
+        };
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let lanes = tmp.path().join("lanes");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONTAINER_LANE_ROOT", lanes.to_str().unwrap());
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        let root = lanes.join("lane-7");
+        before(&root);
+        let spec = IsolationSpawnSpec {
+            posture: IsolationPosture::Container,
+            owner: SandboxOwner::OciContainer,
+            runtime: ContainerRuntimeKind::Docker,
+            egress: EgressPolicy {
+                mode: EgressMode::Open,
+                allowed_domains: vec![],
+                deny_raw_ips: true,
+                inject_credential_origins: vec![],
+                credential_bindings: vec![],
+            },
+            limits: ResourceLimits::default(),
+            repo_root: Some(repo.to_string_lossy().into_owned()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: Some("lane-7".into()),
+            provider: None,
+            egress_proxy_addr: None,
+            egress_proxy_bridge_socket: None,
+            degraded_reason: None,
+            slirp4netns_verified: false,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
+        };
+        let started = super::engine_start_session(
+            &super::Engine::default(),
+            SpawnRequest {
+                session_id: "term-7-1".into(),
+                place: super::Place::Repo {
+                    repo_path: repo.to_string_lossy().into_owned(),
+                    start_dir: None,
+                },
+                rows: 24,
+                cols: 80,
+                program: None,
+                args: None,
+                env: None,
+                run_id: None,
+                parent_session_id: None,
+                child_launcher: None,
+                child_title: None,
+                token_hash_hex: None,
+                isolation: Some(spec),
+            },
+            OutputSink::from_fn(|_, _| Ok(())),
+            Arc::new(RecordedEvents::default()),
+            None,
+        );
+        let Err(error) = started else {
+            panic!("a lane with nothing to clone started");
+        };
+        (tmp, root, error.into_message())
+    }
+
+    /// The lane's folder can be there already, without a `workspace`: another
+    /// start that has not cloned yet, or files somebody left.
+    #[test]
+    fn a_failed_container_lane_keeps_a_folder_it_did_not_make() {
+        let (_tmp, root, error) = failed_container_lane(|root| {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("notes.txt"), "work").unwrap();
+        });
+        assert!(root.join("notes.txt").is_file(), "deleted: {error}");
+        assert!(error.contains("already exists"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_container_lane_removes_the_folder_it_made() {
+        let (_tmp, root, error) = failed_container_lane(|_| {});
+        assert!(
+            error.contains("rev-parse"),
+            "the clone step failed: {error}"
+        );
+        assert!(!root.exists(), "{error}");
+        assert!(root.parent().unwrap().is_dir());
+    }
+
     #[test]
     fn finalize_container_lane_git_preserves_dirty_clone_and_cleans_clean_clone() {
         let tmp = tempfile::tempdir().unwrap();
@@ -16350,14 +16776,16 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let mut bwrap_child = crate::procguard::with_inheritance_lock(|| {
-            pipes.make_child_ends_inheritable().unwrap();
-            // Already serialized under procguard::with_inheritance_lock.
-            #[allow(clippy::disallowed_methods)]
-            let res = cmd.spawn();
-            pipes.close_child_ends();
-            res
-        })
+        let mut bwrap_child = crate::procguard::spawn_handing_over(
+            &mut cmd,
+            &mut pipes,
+            |pipes| {
+                pipes
+                    .make_child_ends_inheritable()
+                    .map_err(std::io::Error::other)
+            },
+            BwrapSlirpPipes::close_child_ends,
+        )
         .unwrap();
 
         let guard = attach_slirp4netns(pipes, &proxy_addr, DEFAULT_SLIRP4NETNS_TIMEOUT).unwrap();

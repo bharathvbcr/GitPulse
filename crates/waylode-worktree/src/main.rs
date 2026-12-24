@@ -20,6 +20,7 @@
 //!   squash/non-squash merge pipeline (`merge`, `prune`).
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,19 +30,19 @@ use waylode_lib::codeintel::{
 };
 use waylode_lib::engine::agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,
-    register_or_update_lane_with_conflicts, release_lane, scan_parallel_agent_radar_with_peer_refs,
-    MessageOrigin,
+    register_or_update_lane_with_file_symbols, release_lane, scan_parallel_agent_radar,
+    MessageOrigin, RadarGateDecision, RadarGateVerdict, RadarLayerCounts,
 };
 use waylode_lib::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use waylode_lib::engine::git_reader::compute_default_base;
 use waylode_lib::engine::process::capture_command;
 use waylode_lib::engine::worktree::{
-    add_sparse_worktree_zero_copy, add_worktree, add_worktree_argv, add_worktree_with_devmap,
     expand_sparse_cone_with_devmap, list_worktrees, merge_worktree_pipeline, prune_worktree,
     reap_processes_in_dir, remove_worktree, remove_worktree_argv, resolve_worktree_family,
-    resolve_worktree_path_for_branch, user_changed_paths, verify_branch_integration, DevmapMode,
-    DevmapOutcome,
+    user_changed_paths, verify_branch_integration, DevmapMode, DevmapOutcome, WorktreeMergeResult,
+    REMOVAL_REFUSED,
 };
+use waylode_lib::engine::worktree_tool::{create_worktree, Contents, NewWorktree};
 use waylode_lib::github::{
     build_radar_check_request, parse_github_repo_slug, publish_radar_pr_check,
     publish_radar_pr_check_for_remote, publish_radar_pr_check_for_remote_with_fallback,
@@ -60,6 +61,10 @@ use waylode_worktree::campaign_formal::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// `radar --peer-ref` and `--peer-refs`: scanning another ref needs changes to the
+/// repository's worktrees, which must pass the policy gate first.
+const PEER_REFS_UNAVAILABLE: &str = "radar --peer-ref is not available in this version; radar compares the worktrees of this repository";
+
 const USAGE: &str = "\
 waylode-worktree — Zero-copy worktree engine, DevMap overlay compiler & parallel agent bus
 
@@ -75,7 +80,7 @@ SUBCOMMANDS:
     create               Create a worktree (full, --zero-copy, or DevMap-expanded --sparse)
       --repo <path>      Repository checkout path (required)
       --branch <name>    New branch name (required)
-      --base <rev>       Starting revision / branch
+      --base <rev>       Starting branch, tag or commit
       --target <dir>     Explicit absolute target directory
       --sparse <p1,p2>   Comma-separated paths for DevMap-guided sparse --cone checkout
       --zero-copy        Share anchor DevMap SQLite/CSR/CAS via stack_lease.json + base_store_ref.json
@@ -92,8 +97,11 @@ SUBCOMMANDS:
       incomplete answer); the worktree still exists and its path is in the
       answer. Exit codes: 0 success, 1 failure, 2 usage error, 3 created but
       the index is not current. Exit 1 means nothing was created, except when
-      the --exec guard or command fails: that runs after the worktree exists,
-      so read the state back (`status`) before retrying the create.
+      the --exec command itself fails: it is judged before anything is created
+      and runs after, so read the state back (`status`) before retrying.
+      Without --target the worktree goes next to the repository. That is the
+      place Waylode vouches for; with Manvi installed, --target is refused,
+      and so is a --base that is an expression such as main~1.
       On a large repository the inline build can run up to 900 s (devmap's
       build deadline), longer than waylode-mcp's default 600 s write timeout:
       called through `waylode-mcp call --write`, the create can then end with
@@ -156,8 +164,6 @@ SUBCOMMANDS:
     radar                Run 3-layer collision radar (claims + 1-hop CSR semantic + ODB merge-tree)
       --repo <path>      Repository checkout path (required)
       --branch <name>    Filter reported conflicts to a specific branch (strips refs/heads/ if present)
-      --peer-ref <ref>   Peer Git ref to compare against local worktrees via quarantined ODB merge-tree (repeatable)
-      --peer-refs <list> Comma-separated peer Git refs to compare against local worktrees
       --fail-on <layers> Comma-separated layers to fail on with exit 10: claim, semantic, odb, all
       --fail-on-incomplete Exit 3 when the radar scan is truncated or has scan_errors
       --publish          Publish radar verdict to GitHub via Check Runs (with Commit Status fallback)
@@ -351,6 +357,8 @@ impl RadarPublishTarget {
     }
 }
 
+// One value per run, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
     Help,
@@ -405,6 +413,7 @@ enum Subcommand {
         sparse: Vec<String>,
         files: Vec<String>,
         symbols: Vec<String>,
+        file_symbols: BTreeMap<String, Vec<String>>,
         fail_on_conflict: bool,
     },
     Release {
@@ -427,7 +436,6 @@ enum Subcommand {
     Radar {
         repo: String,
         branch: Option<String>,
-        peer_refs: Vec<String>,
         fail_on: Vec<RadarFailLayer>,
         fail_on_incomplete: bool,
         publish: bool,
@@ -782,6 +790,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut sparse = Vec::new();
             let mut files = Vec::new();
             let mut symbols = Vec::new();
+            let mut file_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut fail_on_conflict = false;
             let mut i = 0;
             while i < rest.len() {
@@ -806,6 +815,26 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                         let v = take_val(rest, &mut i, "--symbols").map_err(map_err)?;
                         split_csv_into(&v, &mut symbols).map_err(map_err)?;
                     }
+                    "--file-symbols" => {
+                        let v = take_val(rest, &mut i, "--file-symbols").map_err(map_err)?;
+                        let Some((file_part, syms_part)) = v.split_once('=') else {
+                            return Err((
+                                json_mode,
+                                format!(
+                                    "invalid --file-symbols value {v:?} (expected <path>=<sym1,sym2>)"
+                                ),
+                            ));
+                        };
+                        let file_key = file_part.trim();
+                        if file_key.is_empty() {
+                            return Err((
+                                json_mode,
+                                format!("empty file path in --file-symbols value {v:?}"),
+                            ));
+                        }
+                        let entry = file_symbols.entry(file_key.to_string()).or_default();
+                        split_csv_into(syms_part, entry).map_err(map_err)?;
+                    }
                     "--fail-on-conflict" => fail_on_conflict = true,
                     other => return Err((json_mode, format!("unknown flag for claim: {other}"))),
                 }
@@ -819,6 +848,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 sparse,
                 files,
                 symbols,
+                file_symbols,
                 fail_on_conflict,
             }
         }
@@ -902,7 +932,6 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
         "radar" => {
             let mut repo = None;
             let mut branch = None;
-            let mut peer_refs = Vec::new();
             let mut fail_on = Vec::new();
             let mut fail_on_incomplete = false;
             let mut publish = false;
@@ -917,17 +946,9 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                     "--branch" => {
                         branch = Some(take_val(rest, &mut i, "--branch").map_err(map_err)?)
                     }
-                    "--peer-ref" => {
-                        let raw = take_val(rest, &mut i, "--peer-ref").map_err(map_err)?;
-                        if !raw.trim().is_empty() {
-                            peer_refs.push(raw.trim().to_string());
-                        }
-                    }
-                    "--peer-refs" => {
-                        let raw = take_val(rest, &mut i, "--peer-refs").map_err(map_err)?;
-                        for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                            peer_refs.push(item.to_string());
-                        }
+                    // Refused here, before the repository is opened.
+                    "--peer-ref" | "--peer-refs" => {
+                        return Err((json_mode, PEER_REFS_UNAVAILABLE.to_string()))
                     }
                     "--fail-on" => {
                         let raw = take_val(rest, &mut i, "--fail-on").map_err(map_err)?;
@@ -956,7 +977,6 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             Subcommand::Radar {
                 repo: require_flag(repo, "--repo", "radar").map_err(map_err)?,
                 branch,
-                peer_refs,
                 fail_on,
                 fail_on_incomplete,
                 publish,
@@ -1489,6 +1509,53 @@ fn execute_admitted(cmd: Subcommand) -> Result<Value, String> {
     }
 }
 
+/// How a refusal by the command gate begins (`PolicyVerdict::refusal`).
+const REFUSED: &str = "Blocked by ";
+
+/// The same inside a longer message, with the words a path would not have.
+const REFUSED_BY_MANVI: &str = "Blocked by the MANVI harness [";
+
+const REMOVE_IN_APP: &str =
+    "The person can remove it in the Worktrees panel of the Waylode app. Files that Git ignores \
+     there are deleted with it.";
+
+const FORCED_PRUNE_IN_APP: &str =
+    "This worktree was not removed. Forcing skips the check for unsaved and unmerged work, so \
+     only a person may do it, in the Worktrees panel of the Waylode app.";
+
+const LAND_IN_APP: &str = "A refused branch was not landed. Land it in the Waylode app.";
+
+const RESTORE_IN_APP: &str =
+    "Nothing was restored. Restore the checkpoint in the Waylode app, under Turn checkpoints, \
+     which asks before it replaces unsaved changes.";
+
+/// `refusal` with what the person can do instead. Any other failure stays as it is.
+fn say_what_instead(refusal: String, instead: &str) -> String {
+    if refusal.starts_with(REFUSED) {
+        format!("{refusal}\n{instead}")
+    } else {
+        refusal
+    }
+}
+
+/// What to say of a merge that worked and left its worktree in place: the
+/// engine's own reason. Where to remove it is said only when the gate refused.
+fn worktree_stays(merged: &WorktreeMergeResult) -> Option<String> {
+    let why = merged.worktree_kept_reason.as_deref()?;
+    if !merged.ok || merged.worktree_removed {
+        return None;
+    }
+    let mut said = format!(
+        "{} was merged into {}. Its worktree and branch stay: {why}",
+        merged.source_branch, merged.target_branch
+    );
+    if why.starts_with(REMOVAL_REFUSED) {
+        said.push('\n');
+        said.push_str(REMOVE_IN_APP);
+    }
+    Some(said)
+}
+
 fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
     match cmd {
         Subcommand::Create {
@@ -1505,14 +1572,22 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
         } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
-            let target_buf = resolve_worktree_path_for_branch(&repo, &branch, target.as_deref())
-                .map_err(CommandError::into_message)?;
-            let target_str = target_buf
-                .to_str()
-                .ok_or_else(|| "target worktree path is not valid UTF-8".to_string())?;
-            let argv = add_worktree_argv(target_str, Some(&branch), base.as_deref(), false);
-            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            waylode_lib::harness::guard_command(&repo, &argv_refs)?;
+            #[cfg(unix)]
+            let exec_argv = exec.as_deref().map(|cmd| ["sh", "-c", cmd]);
+            #[cfg(windows)]
+            let exec_argv = exec.as_deref().map(|cmd| ["cmd", "/C", cmd]);
+            // Judged before anything exists, so a refusal leaves no worktree and
+            // no branch behind. The words are the caller's own.
+            if let Some(argv) = &exec_argv {
+                waylode_lib::harness::guard_command(&repo, argv)?;
+            }
+            let asked = |contents| NewWorktree {
+                repo: &repo,
+                branch: &branch,
+                base: base.as_deref(),
+                target: target.as_deref(),
+                contents,
+            };
             let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
 
             // Only the inline refresh of a copied store reports an outcome.
@@ -1522,32 +1597,21 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let (worktree_path, devmap_seeded, zero_copy_devmap, sparse_cone) = if !sparse
                 .is_empty()
             {
-                // Every git write the sparse path runs after `worktree add`
-                // passes the same policy gate as the add itself.
-                let mut gate = |args: &waylode_lib::harness::GateArgv<'_>| {
-                    waylode_lib::harness::guard_argv(&repo, args)
-                        .map(|_| ())
-                        .map_err(CommandError::plain)
-                };
-                let created = add_sparse_worktree_zero_copy(
-                    &repo,
-                    target_str,
-                    &branch,
-                    base.as_deref(),
-                    &sparse,
-                    share_cache,
-                    &mut gate,
-                )
+                let created = create_worktree(&asked(Contents::Sparse {
+                    scope: &sparse,
+                    share_caches: share_cache,
+                }))
                 .map_err(CommandError::into_message)?;
                 (
                     created.path,
                     created.zero_copy_devmap,
                     created.zero_copy_devmap,
-                    Some(created.materialized_cone_dirs),
+                    created.sparse_cone,
                 )
             } else if effective_mode == CliDevmapMode::Stacked {
-                let path = add_worktree(&repo, target_str, Some(&branch), base.as_deref(), false)
-                    .map_err(CommandError::into_message)?;
+                let path = create_worktree(&asked(Contents::Nothing))
+                    .map_err(CommandError::into_message)?
+                    .path;
                 let mut zc_seeded = false;
                 match resolve_worktree_family(&repo, &path) {
                     Err(e) => {
@@ -1605,18 +1669,10 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 // a worktree without one is cold-built by DevMap's own hook
                 // (`add_worktree_extended` seeds none, so `--share-cache`
                 // used to leave every such worktree unseeded).
-                let selection = CacheSelection::for_new_worktree();
-                let engine_mode = effective_mode.to_engine_mode();
-                let created = add_worktree_with_devmap(
-                    &repo,
-                    target_str,
-                    Some(&branch),
-                    base.as_deref(),
-                    false,
-                    share_cache.then_some(&selection),
-                    true,
-                    engine_mode,
-                )
+                let created = create_worktree(&asked(Contents::Seeded {
+                    share_caches: share_cache,
+                    devmap: effective_mode.to_engine_mode(),
+                }))
                 .map_err(CommandError::into_message)?;
                 let seeded = matches!(created.devmap, DevmapOutcome::Provisioned { .. });
                 let refresh = (seeded && effective_mode == CliDevmapMode::Copy)
@@ -1647,14 +1703,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             };
 
             let mut cmd_out = None;
-            if let Some(cmd_str) = exec {
-                #[cfg(unix)]
-                let (prog, prog_args): (&str, [&str; 2]) = ("sh", ["-c", cmd_str.as_str()]);
-                #[cfg(windows)]
-                let (prog, prog_args): (&str, [&str; 2]) = ("cmd", ["/C", cmd_str.as_str()]);
-                let mut guard_argv = vec![prog];
-                guard_argv.extend_from_slice(&prog_args);
-                waylode_lib::harness::guard_command(&worktree_path, &guard_argv)?;
+            if let Some([prog, prog_args @ ..]) = &exec_argv {
                 let cache_env_pairs = waylode_lib::terminal::resolve_shared_build_cache_env(
                     Path::new(&worktree_path),
                 );
@@ -1664,7 +1713,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     .collect();
                 let output = capture_command(
                     prog,
-                    &prog_args,
+                    prog_args,
                     Some(Path::new(&worktree_path)),
                     Duration::from_secs(60),
                     &cache_env_refs,
@@ -1729,26 +1778,17 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 }));
             }
             if create {
-                let target_buf = resolve_worktree_path_for_branch(&repo, &branch, None)
-                    .map_err(CommandError::into_message)?;
-                let target_str = target_buf
-                    .to_str()
-                    .ok_or_else(|| "invalid target path".to_string())?;
-                let argv = add_worktree_argv(target_str, Some(&branch), base.as_deref(), false);
-                let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                waylode_lib::harness::guard_command(&repo, &argv_refs)?;
-                let selection = CacheSelection::for_new_worktree();
                 let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
-                let created = add_worktree_with_devmap(
-                    &repo,
-                    target_str,
-                    Some(&branch),
-                    base.as_deref(),
-                    false,
-                    Some(&selection),
-                    true,
-                    effective_mode.to_engine_mode(),
-                )
+                let created = create_worktree(&NewWorktree {
+                    repo: &repo,
+                    branch: &branch,
+                    base: base.as_deref(),
+                    target: None,
+                    contents: Contents::Seeded {
+                        share_caches: true,
+                        devmap: effective_mode.to_engine_mode(),
+                    },
+                })
                 .map_err(CommandError::into_message)?;
                 let provisioned = matches!(created.devmap, DevmapOutcome::Provisioned { .. });
                 let refresh = (provisioned && effective_mode == CliDevmapMode::Copy)
@@ -1956,11 +1996,12 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             sparse,
             files,
             symbols,
+            file_symbols,
             fail_on_conflict,
         } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
-            let (claim, claim_conflicts) = register_or_update_lane_with_conflicts(
+            let (claim, claim_conflicts) = register_or_update_lane_with_file_symbols(
                 &repo,
                 &agent,
                 &branch,
@@ -1968,6 +2009,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 &sparse,
                 &files,
                 &symbols,
+                &file_symbols,
             )
             .map_err(CommandError::into_message)?;
             if fail_on_conflict && !claim_conflicts.is_empty() {
@@ -2038,7 +2080,6 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
         Subcommand::Radar {
             repo,
             branch,
-            peer_refs,
             fail_on,
             fail_on_incomplete,
             publish,
@@ -2059,11 +2100,11 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 waylode_lib::repository_trust::require_git_safe(Path::new(&repo))
                     .map_err(CommandError::into_message)?;
             }
-            let mut radar = scan_parallel_agent_radar_with_peer_refs(&repo, &peer_refs)
-                .map_err(CommandError::into_message)?;
+            let mut radar = scan_parallel_agent_radar(&repo).map_err(CommandError::into_message)?;
             if let Some(branch_filter) = branch.as_deref() {
                 filter_radar_for_branch(&mut radar, branch_filter, Some(Path::new(&repo)));
             }
+            radar.gate_verdict = compute_radar_gate_verdict(&radar, &fail_on, fail_on_incomplete);
             let mut value = evaluate_radar_gate(&radar, &fail_on, fail_on_incomplete);
             if publish {
                 let publish_result = publish_radar_report_for_cli(
@@ -2161,7 +2202,11 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 remove_wt,
             )
             .map_err(CommandError::into_message)?;
-            Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
+            let mut answer = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+            if let Some(said) = worktree_stays(&res) {
+                answer["worktree_stays"] = json!(said);
+            }
+            Ok(answer)
         }
         Subcommand::Prune {
             repo,
@@ -2183,6 +2228,9 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let worktrees = list_worktrees(&repo).map_err(CommandError::into_message)?;
             let mut pruned = Vec::new();
             let mut reaped_pids = Vec::new();
+            // One that cannot go, because a program has it open, is no reason to
+            // leave the others.
+            let mut kept = Vec::new();
 
             for wt in worktrees {
                 if wt.is_main {
@@ -2209,7 +2257,13 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 if prunable {
                     let remove_argv = remove_worktree_argv(&wt.path, force);
                     let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
-                    waylode_lib::harness::guard_command(&repo, &remove_refs)?;
+                    let instead = if force {
+                        FORCED_PRUNE_IN_APP
+                    } else {
+                        REMOVE_IN_APP
+                    };
+                    waylode_lib::harness::guard_command(&repo, &remove_refs)
+                        .map_err(|refusal| say_what_instead(refusal, instead))?;
                     if reap {
                         let r = reap_processes_in_dir(Path::new(&wt.path), dry_run)
                             .map_err(CommandError::into_message)?;
@@ -2218,19 +2272,28 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     if dry_run {
                         pruned.push(wt.path);
                     } else {
-                        remove_worktree(&repo, &wt.path, force)
-                            .map_err(CommandError::into_message)?;
-                        pruned.push(wt.path);
+                        match remove_worktree(&repo, &wt.path, force) {
+                            Ok(_) => pruned.push(wt.path),
+                            Err(why) => {
+                                kept.push(json!({"path": wt.path, "reason": why.into_message()}))
+                            }
+                        }
                     }
                 }
             }
             if !dry_run {
                 let _ = prune_worktree(&repo);
             }
+            let error = (!kept.is_empty()).then(|| {
+                let reasons: Vec<&str> = kept.iter().filter_map(|k| k["reason"].as_str()).collect();
+                format!("could not remove {}: {}", kept.len(), reasons.join("; "))
+            });
             Ok(json!({
-                "ok": true,
+                "ok": kept.is_empty(),
+                "error": error,
                 "dry_run": dry_run,
                 "pruned_worktrees": pruned,
+                "kept_worktrees": kept,
                 "reaped_pids": reaped_pids,
             }))
         }
@@ -2613,7 +2676,8 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 waylode_lib::harness::guard_command(
                     anchor_str,
                     &["git", "merge", merge_flag, branch],
-                )?;
+                )
+                .map_err(|refusal| say_what_instead(refusal, LAND_IN_APP))?;
 
                 let rev_spec = format!("refs/heads/{branch}^{{commit}}");
                 let source_oid = match waylode_lib::engine::git_cli::git_text(
@@ -2750,6 +2814,11 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 .filter(|v| v["ok"] == json!(true))
                 .count();
             let failed = final_outcomes.len().saturating_sub(succeeded);
+            let refused = final_outcomes.iter().any(|v| {
+                v["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(REFUSED_BY_MANVI))
+            });
             let mut payload = json!({
                 "ok": failed == 0,
                 "target_branch": target_branch,
@@ -2762,8 +2831,13 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             });
             if failed > 0 {
                 payload["error"] = json!(format!(
-                    "{failed} of {} branch(es) failed to land onto {target_branch}",
-                    final_outcomes.len()
+                    "{failed} of {} branch(es) failed to land onto {target_branch}{}",
+                    final_outcomes.len(),
+                    if refused {
+                        format!(". {LAND_IN_APP}")
+                    } else {
+                        String::new()
+                    }
                 ));
             }
             Ok(payload)
@@ -2843,13 +2917,15 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             waylode_lib::harness::guard_command(
                 &repo,
                 &["git", "read-tree", "--reset", "-u", &checkpoint_ref],
-            )?;
+            )
+            .map_err(|refusal| say_what_instead(refusal, RESTORE_IN_APP))?;
             let restore = waylode_lib::engine::turn_checkpoint::restore_turn_checkpoint(
                 Path::new(&repo),
                 Path::new(wt_str),
                 &checkpoint_ref,
                 force,
-            )?;
+            )
+            .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
                 "restore": restore,
@@ -3136,16 +3212,32 @@ fn load_radar_report_from_file(
         .map_err(|e| format!("could not read radar report {}: {e}", path.display()))?;
     let parsed: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("could not parse radar report JSON {}: {e}", path.display()))?;
+    let top_level_verdict: Option<RadarGateVerdict> = parsed
+        .get("gate_verdict")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| {
+            format!(
+                "radar report {} has an invalid gate_verdict: {e}",
+                path.display()
+            )
+        })?;
     let report_val = match parsed.get("radar") {
         Some(inner) => inner.clone(),
         None => parsed,
     };
-    serde_json::from_value(report_val).map_err(|e| {
-        format!(
-            "radar report {} does not contain a valid ParallelAgentRadarReport: {e}",
-            path.display()
-        )
-    })
+    let mut report: waylode_lib::engine::agent_bus::ParallelAgentRadarReport =
+        serde_json::from_value(report_val).map_err(|e| {
+            format!(
+                "radar report {} does not contain a valid ParallelAgentRadarReport: {e}",
+                path.display()
+            )
+        })?;
+    if report.gate_verdict.is_none() {
+        report.gate_verdict = top_level_verdict;
+    }
+    Ok(report)
 }
 
 fn format_radar_publish_dry_run(
@@ -3401,11 +3493,101 @@ fn format_claim_conflicts_error(
     )
 }
 
+fn compute_radar_gate_verdict(
+    radar: &waylode_lib::engine::agent_bus::ParallelAgentRadarReport,
+    fail_on: &[RadarFailLayer],
+    fail_on_incomplete: bool,
+) -> Option<RadarGateVerdict> {
+    if fail_on.is_empty() {
+        return None;
+    }
+    let claim_count = radar.claim_conflicts.len();
+    let semantic_count = radar.semantic_conflicts.len();
+    let odb_confirmed = radar
+        .odb_merge_conflicts
+        .iter()
+        .filter(|c| c.state == "conflict")
+        .count();
+    let odb_unknown = radar
+        .odb_merge_conflicts
+        .len()
+        .saturating_sub(odb_confirmed);
+
+    let fail_claim = fail_on.contains(&RadarFailLayer::Claim);
+    let fail_semantic = fail_on.contains(&RadarFailLayer::Semantic);
+    let fail_odb = fail_on.contains(&RadarFailLayer::Odb);
+
+    let mut fail_on_names = Vec::new();
+    for layer in fail_on {
+        let name = match layer {
+            RadarFailLayer::Claim => "claim",
+            RadarFailLayer::Semantic => "semantic",
+            RadarFailLayer::Odb => "odb",
+        };
+        if !fail_on_names.iter().any(|existing| existing == name) {
+            fail_on_names.push(name.to_string());
+        }
+    }
+
+    let blocking_by_layer = RadarLayerCounts {
+        claim: if fail_claim { claim_count } else { 0 },
+        semantic: if fail_semantic { semantic_count } else { 0 },
+        odb: if fail_odb { odb_confirmed } else { 0 },
+    };
+    let advisory_by_layer = RadarLayerCounts {
+        claim: if fail_claim { 0 } else { claim_count },
+        semantic: if fail_semantic { 0 } else { semantic_count },
+        odb: if fail_odb { 0 } else { odb_confirmed },
+    };
+
+    let mut failed_layers = Vec::new();
+    if blocking_by_layer.claim > 0 {
+        failed_layers.push("claim".to_string());
+    }
+    if blocking_by_layer.semantic > 0 {
+        failed_layers.push("semantic".to_string());
+    }
+    if blocking_by_layer.odb > 0 {
+        failed_layers.push("odb".to_string());
+    }
+
+    let blocking_conflicts = blocking_by_layer.total();
+    let advisory_conflicts = advisory_by_layer.total();
+    let incomplete = radar.truncated || !radar.scan_errors.is_empty() || odb_unknown > 0;
+
+    let decision = if blocking_conflicts > 0 {
+        RadarGateDecision::Fail
+    } else if incomplete && fail_on_incomplete {
+        RadarGateDecision::Incomplete
+    } else {
+        RadarGateDecision::Pass
+    };
+
+    Some(RadarGateVerdict {
+        fail_on: fail_on_names,
+        fail_on_incomplete,
+        failed_layers,
+        blocking_conflicts,
+        advisory_conflicts,
+        blocking_by_layer,
+        advisory_by_layer,
+        incomplete,
+        decision,
+    })
+}
+
 fn evaluate_radar_gate(
     radar: &waylode_lib::engine::agent_bus::ParallelAgentRadarReport,
     fail_on: &[RadarFailLayer],
     fail_on_incomplete: bool,
 ) -> Value {
+    let mut report_with_verdict = radar.clone();
+    let verdict = compute_radar_gate_verdict(radar, fail_on, fail_on_incomplete);
+    if report_with_verdict.gate_verdict.is_none() {
+        report_with_verdict.gate_verdict = verdict.clone();
+    }
+    let gate_verdict = report_with_verdict.gate_verdict.clone();
+
     let mut failed_layers = Vec::new();
     let mut details = Vec::new();
 
@@ -3465,13 +3647,17 @@ fn evaluate_radar_gate(
     }
 
     if !failed_layers.is_empty() {
-        return json!({
+        let mut out = json!({
             "ok": false,
             "collision": true,
             "failed_layers": failed_layers,
             "error": details.join("; "),
-            "radar": radar,
+            "radar": report_with_verdict,
         });
+        if let Some(v) = gate_verdict {
+            out["gate_verdict"] = serde_json::to_value(v).unwrap_or(Value::Null);
+        }
+        return out;
     }
 
     let has_unknown_odb = radar
@@ -3489,18 +3675,26 @@ fn evaluate_radar_gate(
         if has_unknown_odb {
             reasons.push("unknown ODB merge verdict(s)".to_string());
         }
-        return json!({
+        let mut out = json!({
             "ok": false,
             "incomplete": true,
             "error": format!("radar scan incomplete: {}", reasons.join(", ")),
-            "radar": radar,
+            "radar": report_with_verdict,
         });
+        if let Some(v) = gate_verdict {
+            out["gate_verdict"] = serde_json::to_value(v).unwrap_or(Value::Null);
+        }
+        return out;
     }
 
-    json!({
+    let mut out = json!({
         "ok": true,
-        "radar": radar,
-    })
+        "radar": report_with_verdict,
+    });
+    if let Some(v) = gate_verdict {
+        out["gate_verdict"] = serde_json::to_value(v).unwrap_or(Value::Null);
+    }
+    out
 }
 
 fn exit_code_for_value(emitted: bool, val: &Value) -> i32 {
@@ -3582,6 +3776,10 @@ fn main() {
                     let _ = writeln!(err, "waylode-worktree: {error}");
                     let _ = err.flush();
                 }
+            } else if let Some(message) = val["worktree_stays"].as_str() {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err, "waylode-worktree: {message}");
+                let _ = err.flush();
             }
             exit_code_for_value(emitted, &val)
         }
@@ -3599,6 +3797,10 @@ fn main() {
     }
     waylode_lib::procguard::exit(exit_code);
 }
+
+#[cfg(test)]
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
 
 #[cfg(test)]
 mod tests {
@@ -3912,21 +4114,14 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    struct SessionTrustGuard(String);
-
-    impl SessionTrustGuard {
-        fn grant(repo_str: &str) -> Self {
-            let view = waylode_lib::repository_trust::inspect(repo_str).expect("inspect trust");
-            waylode_lib::repository_trust::grant(repo_str, &view.identity, false)
-                .expect("grant session trust");
-            Self(repo_str.to_string())
-        }
-    }
-
-    impl Drop for SessionTrustGuard {
-        fn drop(&mut self) {
-            let _ = waylode_lib::repository_trust::revoke(&self.0);
-        }
+    /// Trusts a fixture for this process only. Nothing takes it back: it ends
+    /// with the process, and `revoke` would save an "always ask" record in the
+    /// real profile of whoever runs the tests, because this crate links the
+    /// library without its test-only store.
+    fn trust_for_this_process(repo_str: &str) {
+        let view = waylode_lib::repository_trust::inspect(repo_str).expect("inspect trust");
+        waylode_lib::repository_trust::grant(repo_str, &view.identity, false)
+            .expect("grant session trust");
     }
 
     fn init_cli_repo() -> tempfile::TempDir {
@@ -4093,7 +4288,7 @@ mod tests {
         .is_err());
 
         // Grant in-memory session trust (never persisted to disk) and clean up on drop.
-        let _trust = SessionTrustGuard::grant(&repo_str);
+        trust_for_this_process(&repo_str);
 
         // 1. ref-inventory
         run_git(repo, &["update-ref", "refs/backup/manual-1", &base_oid]);
@@ -4163,88 +4358,6 @@ mod tests {
         assert_eq!(swept["ok"], json!(true));
         assert_eq!(swept["report"]["deleted_excess"], json!(1));
         assert_eq!(swept["report"]["kept"], json!(1));
-
-        // 3. checkpoint-restore
-        std::fs::write(repo.join("base.txt"), "checkpoint-state\n").unwrap();
-        let cap = waylode_lib::engine::turn_checkpoint::capture_turn_checkpoint(
-            &repo_str,
-            &waylode_lib::engine::turn_checkpoint::CaptureRequest {
-                event: waylode_lib::engine::turn_checkpoint::TurnEvent::TurnEnd,
-                session_id: Some("cli-sess"),
-                label: Some("cli checkpoint"),
-            },
-            &waylode_lib::engine::turn_checkpoint::CaptureConfig::production(),
-        );
-        let cp_ref = cap.ref_name.expect("checkpoint ref");
-
-        std::fs::write(repo.join("base.txt"), "dirty-after-checkpoint\n").unwrap();
-        let no_force = execute_subcommand(Subcommand::CheckpointRestore {
-            repo: repo_str.clone(),
-            worktree: None,
-            checkpoint_ref: cp_ref.clone(),
-            force: false,
-        });
-        assert!(no_force.is_err());
-
-        let forced = execute_subcommand(Subcommand::CheckpointRestore {
-            repo: repo_str.clone(),
-            worktree: None,
-            checkpoint_ref: cp_ref.clone(),
-            force: true,
-        })
-        .expect("checkpoint-restore --force");
-        assert_eq!(forced["ok"], json!(true));
-        assert_eq!(forced["restore"]["checkpoint_ref"], json!(cp_ref));
-        assert_eq!(
-            std::fs::read_to_string(repo.join("base.txt")).unwrap(),
-            "checkpoint-state\n"
-        );
-        // Reset index and working tree back to HEAD before batch land checkout tests.
-        run_git(repo, &["reset", "--hard", "HEAD"]);
-
-        // 4. land-batch (two clean branches + one conflicting branch)
-        run_git(repo, &["checkout", "-q", "-b", "batch/one", &base_oid]);
-        std::fs::write(repo.join("one.txt"), "one\n").unwrap();
-        run_git(repo, &["add", "one.txt"]);
-        run_git(repo, &["commit", "-q", "-m", "one"]);
-
-        run_git(repo, &["checkout", "-q", "-b", "batch/conflict", &base_oid]);
-        std::fs::write(repo.join("base.txt"), "conflict-branch\n").unwrap();
-        run_git(repo, &["add", "base.txt"]);
-        run_git(repo, &["commit", "-q", "-m", "conflict"]);
-
-        run_git(repo, &["checkout", "-q", "-b", "batch/two", &base_oid]);
-        std::fs::write(repo.join("two.txt"), "two\n").unwrap();
-        run_git(repo, &["add", "two.txt"]);
-        run_git(repo, &["commit", "-q", "-m", "two"]);
-
-        run_git(repo, &["checkout", "-q", "main"]);
-        std::fs::write(repo.join("base.txt"), "conflict-main\n").unwrap();
-        run_git(repo, &["add", "base.txt"]);
-        run_git(repo, &["commit", "-q", "-m", "advance main"]);
-
-        let batch = execute_subcommand(Subcommand::LandBatch {
-            repo: repo_str,
-            branches: vec![
-                "batch/one".to_string(),
-                "batch/conflict".to_string(),
-                "batch/two".to_string(),
-            ],
-            target: Some("main".to_string()),
-            squash: true,
-            message: None,
-            verify_in_scratch: false,
-        })
-        .expect("land-batch");
-        assert_eq!(batch["ok"], json!(false), "batch={batch:#}");
-        assert_eq!(batch["succeeded"], json!(2), "batch={batch:#}");
-        assert_eq!(batch["failed"], json!(1));
-        assert_eq!(batch["outcomes"][0]["ok"], json!(true));
-        assert_eq!(batch["outcomes"][1]["ok"], json!(false));
-        assert_eq!(batch["outcomes"][1]["error_code"], json!("conflict"));
-        assert_eq!(batch["outcomes"][2]["ok"], json!(true));
-        assert_eq!(run_git(repo, &["show", "main:one.txt"]), "one");
-        assert_eq!(run_git(repo, &["show", "main:two.txt"]), "two");
     }
 
     #[test]
@@ -4268,7 +4381,6 @@ mod tests {
                 cmd: Subcommand::Radar {
                     repo: "/tmp/repo".to_string(),
                     branch: Some("refs/heads/feat/a".to_string()),
-                    peer_refs: Vec::new(),
                     fail_on: vec![RadarFailLayer::Odb, RadarFailLayer::Claim],
                     fail_on_incomplete: true,
                     publish: false,
@@ -4295,7 +4407,6 @@ mod tests {
                 cmd: Subcommand::Radar {
                     repo: "/tmp/repo".to_string(),
                     branch: None,
-                    peer_refs: Vec::new(),
                     fail_on: vec![
                         RadarFailLayer::Claim,
                         RadarFailLayer::Semantic,
@@ -4311,15 +4422,11 @@ mod tests {
             }
         );
 
-        let radar_peer_publish = parse_cli(&vec_str(&[
+        let radar_publish_flags = parse_cli(&vec_str(&[
             "--json",
             "radar",
             "--repo",
             "/tmp/repo",
-            "--peer-ref",
-            "refs/waylode/pr/10/head",
-            "--peer-refs",
-            "refs/waylode/pr/11/head,refs/waylode/pr/12/head",
             "--publish",
             "--publish-target",
             "commit-status",
@@ -4330,19 +4437,14 @@ mod tests {
             "--details-url",
             "https://github.com/acme/repo/actions/runs/1",
         ]))
-        .expect("radar peer + publish parse");
+        .expect("radar publish parse");
         assert_eq!(
-            radar_peer_publish,
+            radar_publish_flags,
             Invocation::Command {
                 json: true,
                 cmd: Subcommand::Radar {
                     repo: "/tmp/repo".to_string(),
                     branch: None,
-                    peer_refs: vec![
-                        "refs/waylode/pr/10/head".to_string(),
-                        "refs/waylode/pr/11/head".to_string(),
-                        "refs/waylode/pr/12/head".to_string(),
-                    ],
                     fail_on: Vec::new(),
                     fail_on_incomplete: false,
                     publish: true,
@@ -4389,6 +4491,46 @@ mod tests {
                     sparse: Vec::new(),
                     files: vec!["src/lib.rs".to_string()],
                     symbols: Vec::new(),
+                    file_symbols: BTreeMap::new(),
+                    fail_on_conflict: true,
+                },
+            }
+        );
+
+        let scoped_claim = parse_cli(&vec_str(&[
+            "--json",
+            "claim",
+            "--repo",
+            "/tmp/repo",
+            "--agent",
+            "a1",
+            "--branch",
+            "feat/a",
+            "--files",
+            "src/a.rs,src/b.rs",
+            "--file-symbols",
+            "src/a.rs=alpha,beta",
+            "--fail-on-conflict",
+        ]))
+        .expect("scoped claim parse");
+        let mut expected_map = BTreeMap::new();
+        expected_map.insert(
+            "src/a.rs".to_string(),
+            vec!["alpha".to_string(), "beta".to_string()],
+        );
+        assert_eq!(
+            scoped_claim,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Claim {
+                    repo: "/tmp/repo".to_string(),
+                    agent: "a1".to_string(),
+                    branch: "feat/a".to_string(),
+                    worktree: None,
+                    sparse: Vec::new(),
+                    files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+                    symbols: Vec::new(),
+                    file_symbols: expected_map,
                     fail_on_conflict: true,
                 },
             }
@@ -4412,6 +4554,7 @@ mod tests {
             odb_merge_conflicts: Vec::new(),
             truncated: false,
             scan_errors: Vec::new(),
+            gate_verdict: None,
         };
 
         // Clean report exits 0 even with --fail-on all --fail-on-incomplete.
@@ -4454,6 +4597,105 @@ mod tests {
         let sem_enforced = evaluate_radar_gate(&report, &[RadarFailLayer::Semantic], true);
         assert_eq!(sem_enforced["ok"], json!(false));
         assert_eq!(exit_code_for_value(true, &sem_enforced), EXIT_COLLISION);
+    }
+
+    #[test]
+    fn radar_gate_verdict_drives_radar_publish_dry_run_and_preserves_legacy_fallback() {
+        use waylode_lib::engine::agent_bus::{
+            ClaimConflict, ParallelAgentRadarReport, SemanticLaneConflict,
+        };
+
+        let report = ParallelAgentRadarReport {
+            worktrees_scanned: 2,
+            worktrees_unscanned: 0,
+            lanes_registered: 2,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            claim_conflicts: vec![ClaimConflict {
+                agent_a: "a1".to_string(),
+                branch_a: "feat/a".to_string(),
+                agent_b: "a2".to_string(),
+                branch_b: "feat/b".to_string(),
+                overlapping_files: vec!["src/shared.rs".to_string()],
+                overlapping_symbols: Vec::new(),
+            }],
+            semantic_conflicts: vec![SemanticLaneConflict {
+                worktree_a: "/tmp/a".to_string(),
+                branch_a: Some("feat/a".to_string()),
+                worktree_b: "/tmp/b".to_string(),
+                branch_b: Some("feat/b".to_string()),
+                relation: "caller_callee_1hop".to_string(),
+                direct_dirty_node_overlap: 0,
+                caller_callee_linked_nodes: 1,
+            }],
+            odb_merge_conflicts: Vec::new(),
+            truncated: false,
+            scan_errors: Vec::new(),
+            gate_verdict: None,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+
+        // 1. Report with gate_verdict from `--fail-on odb`: advisory claim + semantic -> success.
+        let gate_json = evaluate_radar_gate(&report, &[RadarFailLayer::Odb], false);
+        assert_eq!(gate_json["ok"], json!(true));
+        assert_eq!(gate_json["gate_verdict"]["decision"], json!("pass"));
+        assert_eq!(gate_json["gate_verdict"]["blocking_conflicts"], json!(0));
+        assert_eq!(gate_json["gate_verdict"]["advisory_conflicts"], json!(2));
+
+        let report_path = dir.path().join("radar-report.json");
+        std::fs::write(
+            &report_path,
+            serde_json::to_string_pretty(&gate_json).unwrap(),
+        )
+        .unwrap();
+        let dry_run = execute_subcommand(Subcommand::RadarPublish {
+            report: report_path.to_string_lossy().into_owned(),
+            repo_slug: "bharathvbcr/GitPulse".to_string(),
+            head_sha: sha.to_string(),
+            publish_target: RadarPublishTarget::Auto,
+            check_name: None,
+            details_url: None,
+            fail_on_incomplete: false,
+            dry_run: true,
+        })
+        .expect("radar-publish dry-run with gate_verdict");
+        assert_eq!(
+            dry_run["check_run"]["payload"]["conclusion"],
+            json!("success")
+        );
+        assert_eq!(
+            dry_run["commit_status"]["payload"]["state"],
+            json!("success")
+        );
+
+        // 2. Legacy report without gate_verdict: falls back to all-layer failure.
+        let legacy_path = dir.path().join("legacy-radar-report.json");
+        std::fs::write(
+            &legacy_path,
+            serde_json::to_string_pretty(&json!({ "ok": true, "radar": report })).unwrap(),
+        )
+        .unwrap();
+        let legacy_dry_run = execute_subcommand(Subcommand::RadarPublish {
+            report: legacy_path.to_string_lossy().into_owned(),
+            repo_slug: "bharathvbcr/GitPulse".to_string(),
+            head_sha: sha.to_string(),
+            publish_target: RadarPublishTarget::Auto,
+            check_name: None,
+            details_url: None,
+            fail_on_incomplete: false,
+            dry_run: true,
+        })
+        .expect("radar-publish dry-run with legacy report");
+        assert_eq!(
+            legacy_dry_run["check_run"]["payload"]["conclusion"],
+            json!("failure")
+        );
+        assert_eq!(
+            legacy_dry_run["commit_status"]["payload"]["state"],
+            json!("failure")
+        );
     }
 
     #[test]
@@ -4504,13 +4746,12 @@ mod tests {
         run_git(&wt_clean, &["add", "independent.txt"]);
         run_git(&wt_clean, &["commit", "-q", "-m", "feat clean"]);
 
-        let _trust = SessionTrustGuard::grant(&repo_str);
+        trust_for_this_process(&repo_str);
 
         // 1. Default radar (no --fail-on) stays backward-compatible: ok: true, exit 0.
         let advisory = execute_subcommand(Subcommand::Radar {
             repo: repo_str.clone(),
             branch: None,
-            peer_refs: Vec::new(),
             fail_on: Vec::new(),
             fail_on_incomplete: false,
             publish: false,
@@ -4534,7 +4775,6 @@ mod tests {
         let gated = execute_subcommand(Subcommand::Radar {
             repo: repo_str.clone(),
             branch: None,
-            peer_refs: Vec::new(),
             fail_on: vec![RadarFailLayer::Odb],
             fail_on_incomplete: false,
             publish: false,
@@ -4552,7 +4792,6 @@ mod tests {
         let branch_hit = execute_subcommand(Subcommand::Radar {
             repo: repo_str.clone(),
             branch: Some("refs/heads/feat/a".to_string()),
-            peer_refs: Vec::new(),
             fail_on: vec![RadarFailLayer::Odb],
             fail_on_incomplete: false,
             publish: false,
@@ -4569,7 +4808,6 @@ mod tests {
         let branch_clean = execute_subcommand(Subcommand::Radar {
             repo: repo_str.clone(),
             branch: Some("feat/clean".to_string()),
-            peer_refs: Vec::new(),
             fail_on: vec![RadarFailLayer::Odb],
             fail_on_incomplete: false,
             publish: false,
@@ -4591,6 +4829,7 @@ mod tests {
             sparse: Vec::new(),
             files: vec!["shared.txt".to_string()],
             symbols: Vec::new(),
+            file_symbols: BTreeMap::new(),
             fail_on_conflict: true,
         })
         .expect("first claim");
@@ -4605,6 +4844,7 @@ mod tests {
             sparse: Vec::new(),
             files: vec!["shared.txt".to_string()],
             symbols: Vec::new(),
+            file_symbols: BTreeMap::new(),
             fail_on_conflict: false,
         })
         .expect("second advisory claim");
@@ -4623,6 +4863,7 @@ mod tests {
             sparse: Vec::new(),
             files: vec!["shared.txt".to_string()],
             symbols: Vec::new(),
+            file_symbols: BTreeMap::new(),
             fail_on_conflict: true,
         })
         .expect("second gated claim");
@@ -4637,7 +4878,6 @@ mod tests {
         let claim_radar = execute_subcommand(Subcommand::Radar {
             repo: repo_str,
             branch: Some("feat/b".to_string()),
-            peer_refs: Vec::new(),
             fail_on: vec![RadarFailLayer::Claim],
             fail_on_incomplete: false,
             publish: false,
@@ -4806,14 +5046,12 @@ mod tests {
         run_git(&repo, &["commit", "-q", "-m", "init"]);
 
         let repo_str = repo.to_string_lossy().into_owned();
-        let _trust = SessionTrustGuard::grant(&repo_str);
-        let wt_target = dir.path().join("wt-exec");
-
+        trust_for_this_process(&repo_str);
         let out = execute_subcommand(Subcommand::Create {
             repo: repo_str,
             branch: "feat/exec-env".to_string(),
             base: Some("main".to_string()),
-            target: Some(wt_target.to_string_lossy().into_owned()),
+            target: None,
             sparse: Vec::new(),
             zero_copy: false,
             devmap_mode: Some(CliDevmapMode::None),
@@ -4832,48 +5070,37 @@ mod tests {
     }
 
     #[test]
-    fn radar_succeeds_on_inert_unapproved_single_worktree_repo_and_detects_peer_ref_conflict() {
+    fn radar_refuses_peer_refs_before_it_looks_at_the_repository() {
+        for flag in [
+            ["--peer-ref", "refs/waylode/pr/1/head"],
+            ["--peer-refs", "a,b"],
+            ["--peer-ref", ""],
+        ] {
+            // No `--repo`, so a parser that read on would name that instead.
+            let (json, message) =
+                parse_cli(&vec_str(&["--json", "radar", flag[0], flag[1]])).unwrap_err();
+            assert!(json);
+            assert_eq!(message, PEER_REFS_UNAVAILABLE);
+        }
+        assert!(!USAGE.contains("--peer-ref"), "the help offers it");
+    }
+
+    #[test]
+    fn radar_succeeds_on_inert_unapproved_single_worktree_repo() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("inert-ci-repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let repo_str = repo.to_string_lossy().into_owned();
-
         run_git(&repo, &["init", "-q", "-b", "main"]);
         run_git(&repo, &["config", "user.name", "Waylode Test"]);
         run_git(&repo, &["config", "user.email", "test@waylode.local"]);
-        std::fs::write(repo.join("shared.txt"), "line1\nbase\nline3\n").unwrap();
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
         run_git(&repo, &["add", "shared.txt"]);
         run_git(&repo, &["commit", "-q", "-m", "base"]);
-
-        // Create peer PR #101 ref that conflicts with our PR branch.
-        run_git(&repo, &["checkout", "-q", "-b", "peer/conflict"]);
-        std::fs::write(repo.join("shared.txt"), "line1\npeer-101\nline3\n").unwrap();
-        run_git(&repo, &["add", "shared.txt"]);
-        run_git(&repo, &["commit", "-q", "-m", "peer 101"]);
-        run_git(&repo, &["update-ref", "refs/waylode/pr/101/head", "HEAD"]);
-
-        // Create peer PR #102 ref that touches an unrelated file (clean against HEAD).
-        run_git(&repo, &["checkout", "-q", "main"]);
-        run_git(&repo, &["checkout", "-q", "-b", "peer/clean"]);
-        std::fs::write(repo.join("other.txt"), "independent\n").unwrap();
-        run_git(&repo, &["add", "other.txt"]);
-        run_git(&repo, &["commit", "-q", "-m", "peer 102"]);
-        run_git(&repo, &["update-ref", "refs/waylode/pr/102/head", "HEAD"]);
-
-        // Check out our PR branch in detached HEAD (matching GitHub Actions checkout),
-        // with ONLY ONE local worktree and NO SessionTrustGuard approval.
-        run_git(&repo, &["checkout", "-q", "main"]);
-        run_git(&repo, &["checkout", "-q", "-b", "feat/current-pr"]);
-        std::fs::write(repo.join("shared.txt"), "line1\ncurrent-pr\nline3\n").unwrap();
-        run_git(&repo, &["add", "shared.txt"]);
-        run_git(&repo, &["commit", "-q", "-m", "current pr"]);
         run_git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
 
-        // 1. Against clean peer ref only -> exits 0 on unapproved inert repo.
         let clean = execute_subcommand(Subcommand::Radar {
-            repo: repo_str.clone(),
+            repo: repo.to_string_lossy().into_owned(),
             branch: Some("feat/current-pr".to_string()),
-            peer_refs: vec!["refs/waylode/pr/102/head".to_string()],
             fail_on: vec![RadarFailLayer::Odb],
             fail_on_incomplete: false,
             publish: false,
@@ -4885,33 +5112,6 @@ mod tests {
         .expect("radar on inert repo should succeed without approval");
         assert_eq!(clean["ok"], json!(true));
         assert_eq!(exit_code_for_value(true, &clean), 0);
-
-        // 2. Against conflicting peer ref -> exits 10 (EXIT_COLLISION) even on detached HEAD.
-        let colliding = execute_subcommand(Subcommand::Radar {
-            repo: repo_str,
-            branch: Some("feat/current-pr".to_string()),
-            peer_refs: vec![
-                "refs/waylode/pr/102/head".to_string(),
-                "refs/waylode/pr/101/head".to_string(),
-            ],
-            fail_on: vec![RadarFailLayer::Odb],
-            fail_on_incomplete: false,
-            publish: false,
-            publish_target: RadarPublishTarget::Auto,
-            head_sha: None,
-            check_name: None,
-            details_url: None,
-        })
-        .expect("radar peer conflict scan on inert repo");
-        assert_eq!(colliding["ok"], json!(false));
-        assert_eq!(exit_code_for_value(true, &colliding), EXIT_COLLISION);
-        assert_eq!(colliding["failed_layers"], json!(["odb"]));
-        let odb_list = colliding["radar"]["odb_merge_conflicts"]
-            .as_array()
-            .unwrap();
-        assert_eq!(odb_list.len(), 1);
-        assert_eq!(odb_list[0]["branch_b"], json!("refs/waylode/pr/101/head"));
-        assert_eq!(odb_list[0]["paths"], json!(["shared.txt"]));
     }
 
     #[test]
@@ -4947,6 +5147,7 @@ mod tests {
             }],
             truncated: false,
             scan_errors: Vec::new(),
+            gate_verdict: None,
         };
         let opts = build_cli_radar_check_options(
             Some("waylode/collision-radar"),

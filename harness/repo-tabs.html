@@ -278,6 +278,9 @@
           // ---- the switcher ---------------------------------------------
           switcher("GitPulse").click();
           await settle();
+          // The tab menus are their own chunk: the first one opened draws once it lands.
+          for (let i = 0; i < 100 && !menu(); i += 1) await wait(20);
+          await settle();
           check("the switcher opens a menu of the repository's checkouts", () =>
             !!menu() && $$("[data-stack-member-row]", menu()).length === 3);
           check("the switcher trigger reports its open state", () =>
@@ -958,6 +961,9 @@
             groupRow()?.getAttribute("aria-haspopup") === "menu" && !!$("svg", groupRow()) && words(groupRow()) === "Add to group");
           groupRow().click();
           await settle(); await wait(20);
+          // The picker is its own chunk too. Focus must follow it in however late it lands.
+          for (let i = 0; i < 100 && !$("[data-group-new]", repoMenu()); i += 1) await wait(20);
+          await wait(20);
           const pickerLabels = items(repoMenu()).map(words);
           check("its page lists every open group, the tab's parent folder and a new group", () =>
             pickerLabels.includes("operations") && !!$('[data-group-choice="operations"]', repoMenu()) &&

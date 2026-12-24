@@ -18,6 +18,10 @@
  * - launch two tasks whose declared file scopes overlap, or whose scope is
  *   unknown: an unreadable scope collides with everything, never with nothing.
  * - retry a refused launch, or launch a task the wave already attempted.
+ * - carry on by itself after a restart: a record read back from the board waits
+ *   until the person resumes or stops it (`waveHost.ts`).
+ * - merge on a verdict from before a restart: a resume goes back to each
+ *   member's run and verifies it again, at the commit its worktree is at then.
  * - relaunch a claimed run after a restart: the run's id and request id are
  *   recorded before the preparation is sent, so a resume adopts the run if it
  *   exists and repeats the same idempotent preparation if it does not.
@@ -475,7 +479,27 @@ export async function startWave(input: { repositoryId: string; n: number; waves:
   return drive(record, deps, true);
 }
 
-/** Continues a persisted wave after a restart. A wave that is not running is returned as it was. */
+const STOPPED_NOTE = "Stopped by the person; no further task was launched or merged.";
+const INTERRUPTED_MERGE = "Interrupted while merging; check the branch before merging again.";
+const STOPPED_BEFORE_GATE = "The wave was stopped before the merge was re-verified; check the main worktree.";
+
+/** The record of a wave left running once the person stops it instead of resuming it. Nothing is launched, verified or merged for it. */
+export function stoppedWave(record: WaveRecord): WaveRecord {
+  const members = record.members.map((m): WaveMember => {
+    if (TERMINAL.has(m.phase)) return m;
+    if (m.phase === "merging") return { ...m, phase: "held", detail: INTERRUPTED_MERGE };
+    if (m.phase === "verifying_merge") return { ...m, phase: "held", detail: `${m.detail} ${STOPPED_BEFORE_GATE}`.trim() };
+    return { ...m, phase: "stopped", detail: m.detail || STOPPED_NOTE };
+  });
+  return { ...record, state: "cancelled", note: STOPPED_NOTE, members, seq: record.seq + 1 };
+}
+
+/**
+ * Continues a persisted wave after a restart, once the person asked for it. A
+ * wave that is not running is returned as it was. A member recorded as verified,
+ * or as being verified, starts over from its run: it merges only on a verdict
+ * reached now.
+ */
 export function resumeWave(record: WaveRecord, deps: WaveDeps): Promise<WaveRunner> {
   return drive(record, deps, false);
 }
@@ -491,9 +515,15 @@ function gateFault(verdict: VerdictRead | null, why: string, tip: string): strin
 async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise<WaveRunner> {
   // A merge interrupted by a restart may or may not have happened; it is never repeated blind.
   // A member left in `verifying_merge` did merge: it stays there, and its gate runs again.
-  let record = fresh ? start : { ...start, members: start.members.map((m) => (m.phase === "merging" ? { ...m, phase: "held" as MemberPhase, detail: "Interrupted while merging; check the branch before merging again." } : m)) };
   // A merge cut off by a restart may have conflicted and been rolled back, or landed: its outcome is unknown, and every member behind it was cut from the same base.
   const interrupted = !fresh && start.state === "running" ? start.members.find((m) => m.phase === "merging") : undefined;
+  const readBack = (m: WaveMember): WaveMember => {
+    if (m.phase === "merging") return { ...m, phase: "held", detail: INTERRUPTED_MERGE };
+    // Behind an interrupted merge nothing goes on: the loop holds these and halts the wave.
+    if (start.state === "running" && !interrupted && (m.phase === "ready" || m.phase === "verifying")) return { ...m, phase: "running", head: null };
+    return m;
+  };
+  let record = fresh ? start : { ...start, members: start.members.map(readBack) };
   const abort = new AbortController();
   const limiter = new Limiter(Math.max(1, Math.floor(deps.verifyLimit) || 1));
   const inflight = new Map<string, Promise<void>>();
@@ -677,7 +707,6 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     inflight.set(m.taskId, settled);
   };
 
-  const cancelledNote = "Stopped by the person; no further task was launched or merged.";
   let pendingHaltReason: string | null = null;
 
   /**
@@ -695,7 +724,7 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     // Every exit below is ONE write that carries the gate outcome with the member's move out of
     // `verifying_merge`, so no record ever holds a terminal member without it, or a halt without its member.
     if (cancelled) {
-      await settle(held("The wave was stopped before the merge was re-verified; check the main worktree."), "cancelled", cancelledNote);
+      await settle(held(STOPPED_BEFORE_GATE), "cancelled", STOPPED_NOTE);
       return;
     }
     const tip = landed.mergeAfter, base = landed.mergeBefore;
@@ -717,7 +746,7 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
       catch (cause) { return { m, verdict: null, why: message(cause) }; }
     }));
     if (cancelled) {
-      await settle(held("The wave was stopped before the merge was re-verified; check the main worktree."), "cancelled", cancelledNote);
+      await settle(held(STOPPED_BEFORE_GATE), "cancelled", STOPPED_NOTE);
       return;
     }
     const faults = results.flatMap((r) => { const fault = gateFault(r.verdict, r.why, tip); return fault ? [{ m: r.m, fault }] : []; });
@@ -864,7 +893,7 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
         if (fatal.raised) throw fatal.cause;
         // A merge that has no gate outcome yet comes first, after a restart as after a merge.
         if (record.members.some((m) => m.phase === "verifying_merge")) { await gateMerge(); continue; }
-        if (cancelled) { await stopTerminal("cancelled", "Stopped by the person; no further task was launched or merged."); break; }
+        if (cancelled) { await stopTerminal("cancelled", STOPPED_NOTE); break; }
         // Phases advance one member at a time so every transition is persisted before the next effect;
         // verifications are only started here and settle on their own, up to the host's limit.
         for (const m of record.members) {
@@ -885,7 +914,7 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
       }
     } catch (cause) {
       if (cancelled && record.state === "running") {
-        try { await stopTerminal("cancelled", "Stopped by the person; no further task was launched or merged."); } catch { /* the record below still says what happened */ }
+        try { await stopTerminal("cancelled", STOPPED_NOTE); } catch { /* the record below still says what happened */ }
       }
       if (record.state === "running") {
         try { await save({ state: "failed", note: `The wave stopped because its state couldn't be kept or read: ${message(cause)}` }); } catch { record = { ...record, state: "failed", note: `The wave stopped and its state couldn't be saved: ${message(cause)}` }; }

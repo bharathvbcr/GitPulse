@@ -121,7 +121,7 @@ pub(crate) const MANAGED_VENV_DIR: &str = VENV_DIR_NAMES[0];
 ///
 /// The Windows entries are cased and suffixed the way the interpreter is
 /// really named on disk; the gate compares them after
-/// [`crate::terminal::normalized_program`] has folded case and stripped the
+/// [`crate::harness::normalized_program`] has folded case and stripped the
 /// executable suffix.
 pub(crate) const VENV_PYTHON_RELPATHS: &[&str] = &[
     ".venv/bin/python",
@@ -167,7 +167,7 @@ pub(crate) fn repo_local_program(normalized: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::normalized_program;
+    use crate::harness::normalized_program;
 
     /// The planner reaches for [`managed_venv_python`] when it creates a
     /// virtualenv and for [`VENV_PYTHON_RELPATHS`] when it discovers one. If

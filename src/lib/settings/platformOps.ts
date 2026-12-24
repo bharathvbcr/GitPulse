@@ -87,10 +87,8 @@ export function previewWorkspaceImport(
 
 export function exportDiagnosticsBundle(
   repoPath?: string | null,
-  outputPath?: string | null,
 ): Promise<DiagnosticsBundleReceipt> {
   return invoke<DiagnosticsBundleReceipt>("cmd_export_diagnostics_bundle", {
     repoPath: repoPath?.trim() ? repoPath.trim() : null,
-    outputPath: outputPath?.trim() ? outputPath.trim() : null,
   });
 }

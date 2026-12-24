@@ -64,6 +64,8 @@ function decodeMember(value: unknown): WaveMember | null {
   return decoded;
 }
 
+const hasRecord = (logs: string | undefined): boolean => (logs ?? "").split("\n").some((line) => line.startsWith(WAVE_MARK));
+
 /** The record in a card's logs, or null when there is none or it is not a record this build can trust. */
 export function decodeWave(logs: string | undefined): WaveRecord | null {
   if (!logs) return null;
@@ -138,16 +140,43 @@ export function createWavePersister(api: WaveTaskApi, held: Iterable<string> = [
   };
 }
 
-export interface ActiveWave { record: WaveRecord | null; complete: boolean }
+/** Ends a wave nobody is running: `record` replaces the one on `cards`, the cards marked with it, and they lose its label. No other card is written. */
+export async function endWave(api: WaveTaskApi, record: WaveRecord, cards: readonly string[]): Promise<void> {
+  const label = waveLabel(record.id), line = encodeWave(record);
+  for (const taskId of cards) {
+    await stamp(api, taskId, (task) => ({ labels: task.labels.filter((entry) => entry !== label), logs: withLine(task.logs, line) }));
+  }
+}
+
+/** A card marked with a wave whose record this build cannot read: a damaged line, or one from a newer build. */
+export interface UnreadableWave { taskId: string; title: string; label: string }
+
+/** Takes the mark off cards whose wave cannot be read. The line stays in the logs, quoted, so nothing that was written is lost. */
+export async function clearUnreadable(api: WaveTaskApi, cards: readonly UnreadableWave[]): Promise<void> {
+  for (const { taskId, label } of cards) {
+    await stamp(api, taskId, (task) => {
+      if (decodeWave(task.logs)) throw new Error("The wave on the board changed after it was shown. Look at it again, then resume or stop it.");
+      const logs = (task.logs ?? "").split("\n").map((line) => (line.startsWith(WAVE_MARK) ? `> ${line}` : line)).join("\n");
+      return { labels: task.labels.filter((entry) => entry !== label), logs };
+    });
+  }
+}
+
+/** `cards`: the ones seen marked with the wave. */
+export interface ActiveWave { record: WaveRecord | null; cards: readonly string[]; unreadable: readonly UnreadableWave[]; complete: boolean }
 
 /**
- * The running wave a restart should continue, found by its label among the
- * cards that can carry it. `complete` is false when a page cap or a failed
- * read kept some cards unseen, so "no wave" is never claimed from a partial look.
+ * The wave a restart left marked running, found by its label among the cards
+ * that can carry it. This is what the board says; to go on with it takes the
+ * person. A label without a record is no wave. A record that is there but
+ * cannot be read is named in `unreadable`, never passed over. `complete` is
+ * false when a page cap or a failed read kept some cards unseen, so "no wave" is
+ * never claimed from a partial look.
  */
 export async function findActiveWave(api: WaveTaskApi): Promise<ActiveWave> {
   let complete = true;
-  const found = new Map<string, WaveRecord>();
+  const found = new Map<string, { record: WaveRecord; cards: string[] }>();
+  const unreadable: UnreadableWave[] = [];
   for (const status of ["in_progress", "ready", "backlog", "review"] as const) {
     let cursor: string | undefined;
     for (let page = 0; page < DISCOVERY_PAGES; page += 1) {
@@ -155,18 +184,26 @@ export async function findActiveWave(api: WaveTaskApi): Promise<ActiveWave> {
       for (const card of result.items) {
         const label = card.labels.find((entry) => entry.startsWith(WAVE_LABEL_PREFIX));
         if (!label) continue;
-        const record = decodeWave((await api.getTask(card.id)).logs);
-        // The label is only on a card of a running wave. A record this build cannot read (a phase from a newer build, a damaged line) may be that wave: it is never "no wave".
-        if (!record) { complete = false; continue; }
+        const { logs } = await api.getTask(card.id);
+        const record = decodeWave(logs);
+        if (!record) {
+          // Read once per card, although a card that moves between two reads can be listed twice.
+          if (hasRecord(logs) && !unreadable.some((entry) => entry.taskId === card.id)) unreadable.push({ taskId: card.id, title: card.title, label });
+          continue;
+        }
         if (record.state !== "running" || waveLabel(record.id) !== label) continue;
-        const best = found.get(record.id);
-        if (!best || record.seq > best.seq) found.set(record.id, record);
+        const seen = found.get(record.id);
+        if (!seen) found.set(record.id, { record, cards: [card.id] });
+        else {
+          if (!seen.cards.includes(card.id)) seen.cards.push(card.id);
+          if (record.seq > seen.record.seq) seen.record = record;
+        }
       }
       if (!result.has_more || !result.next_cursor) break;
       cursor = result.next_cursor;
       if (page === DISCOVERY_PAGES - 1) complete = false;
     }
   }
-  const newest = [...found.values()].sort((a, b) => b.seq - a.seq)[0];
-  return { record: newest ?? null, complete };
+  const newest = [...found.values()].sort((a, b) => b.record.seq - a.record.seq)[0];
+  return { record: newest?.record ?? null, cards: newest?.cards ?? [], unreadable, complete };
 }

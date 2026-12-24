@@ -31,6 +31,7 @@
     BellRing,
   } from "@lucide/svelte";
   import { isPromptOpen } from "../stores/modalStore";
+  import { confirmCloseGroup, promptRenameGroup } from "../repos/groupPrompts";
   import {
     computeTabLayout,
     normalizeGroupName,
@@ -694,11 +695,13 @@
     }
     if (e.key === "F2") {
       e.preventDefault();
+      closeGroupMenu();
       void promptRenameGroup(info.group);
       return;
     }
     if (e.key === "Delete") {
       e.preventDefault();
+      closeGroupMenu();
       void confirmCloseGroup(info.group, info.tabCount);
       return;
     }
@@ -1225,6 +1228,7 @@
         onauxclick={(e) => {
           if (e.button === 1) {
             e.preventDefault();
+            closeGroupMenu();
             void confirmCloseGroup(info.group, info.tabCount);
           }
         }}

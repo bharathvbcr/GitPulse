@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><title>Waylode terminal engine throughput</title></head>
+<body><pre id="result"></pre>
+<script type="module">
+  import { Terminal } from "@xterm/xterm";
+  import { CORPORA, messages } from "./engineCorpora.ts";
+  import { loadEngine } from "../src/lib/terminal/rust/engine.ts";
+  import wasmUrl from "../src/lib/terminal/rust/waylode_term.wasm?url";
+  const params = new URL(location.href).searchParams;
+  const rounds = Number(params.get("rounds") ?? 7);
+  const mib = Number(params.get("mib") ?? 4);
+  const [cols, rows, scrollback] = [120, 40, 5000];
+  const results = [], errors = [], out = [];
+  try {
+    const arms = [{ name: "xterm", open() { const t = new Terminal({ cols, rows, scrollback, allowProposedApi: true }); return { feed: (m) => t._core.writeSync(m), close: () => t.dispose() }; } }];
+    // The module the app ships, through the calls the worker makes for a write.
+    arms.push({ name: "rust", async open() {
+      const engine = await loadEngine(wasmUrl);
+      const { x } = engine;
+      const pane = x.pane_open(cols, rows, scrollback);
+      return { feed(m) { x.pane_feed(pane, engine.put(m), 0); }, close() { x.pane_close(pane); }, bytes: () => x.memory.buffer.byteLength,
+        rowBytes: () => { const held = engine.state(pane).baseY; return held ? x.pane_history_bytes(pane) / held : null; } };
+    } });
+    for (const corpus of CORPORA) {
+      const data = messages(corpus, mib * 1048576, cols, rows);
+      const bytes = data.reduce((n, m) => n + m.length, 0);
+      for (let round = 0; round < rounds; round += 1) {
+        for (let k = 0; k < arms.length; k += 1) {
+          const arm = arms[(k + round) % arms.length];
+          const t = await arm.open();
+          const began = performance.now();
+          for (const m of data) t.feed(m);
+          const ms = performance.now() - began;
+          out.push({ corpus, arm: arm.name, round, mibs: bytes / 1048576 / (ms / 1000), memory: t.bytes?.() ?? null, rowBytes: t.rowBytes?.() ?? null });
+          t.close();
+          await new Promise((r) => setTimeout(r, 5));
+        }
+      }
+    }
+    results.push({ name: "every arm ran", pass: true });
+  } catch (error) { errors.push(String(error?.stack ?? error)); }
+  document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors, diagnostics: JSON.stringify(out) }));
+  await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+</script></body></html>

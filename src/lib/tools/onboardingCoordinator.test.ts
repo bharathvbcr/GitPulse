@@ -321,14 +321,15 @@ describe("onboarding overlay coordinator", () => {
     expect(coach).toContain('{#if $activeSurface === "coach-mark"}');
     expect(coach).not.toContain("{#if !isSeen}");
 
-    // ProductTour.svelte agents-setup step routes Set up optional tools and Advanced setup through leaveForTools.
+    // Mid-tour, tool setup must not defer the tour: the coordinator hides it behind the wizard and restores it.
+    // Only the final step's button leaves the tour.
     const agentsSection = tour.slice(
       tour.indexOf('{:else if step === "agents-setup"}'),
       tour.indexOf('{:else if step === "permissions"}'),
     );
-    expect(agentsSection).toContain('onclick={leaveForTools}>Set up optional tools</button>');
-    expect(agentsSection).toContain('onclick={leaveForTools}>Advanced setup…</button>');
-    expect(agentsSection).not.toContain("onclick={onTools}");
+    expect(agentsSection).toContain('onclick={onTools}>Set up optional tools</button>');
+    expect(agentsSection).toContain('onclick={onTools}>Advanced setup…</button>');
+    expect(agentsSection).not.toContain("onclick={leaveForTools}");
 
     // Coordinator must never statically import ProductTour.svelte or SetupWizard.svelte.
     expect(coordinator).not.toMatch(/^\s*import\s+[^;]*ProductTour\.svelte/m);

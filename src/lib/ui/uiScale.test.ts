@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   applyUiScale,
+  nativeZoomSetter,
   MAX_UI_SCALE,
   MIN_UI_SCALE,
   normalizeUiScale,
@@ -96,5 +97,20 @@ describe("the stylesheet contract the fallback depends on", () => {
       "--ui-font-scale",
     );
     expect(css).toMatch(/html\s*\{[^}]*font-size:\s*calc\([^)]*--ui-font-scale/);
+  });
+});
+
+describe("nativeZoomSetter", () => {
+  it("is absent outside Tauri, and otherwise zooms the current webview", async () => {
+    const setZoom = vi.fn(async () => {});
+    vi.doMock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ setZoom }) }));
+    try {
+      await expect(nativeZoomSetter(false)).resolves.toBeNull();
+      const zoom = await nativeZoomSetter(true);
+      await zoom!(1.25);
+      expect(setZoom).toHaveBeenCalledExactlyOnceWith(1.25);
+    } finally {
+      vi.doUnmock("@tauri-apps/api/webview");
+    }
   });
 });

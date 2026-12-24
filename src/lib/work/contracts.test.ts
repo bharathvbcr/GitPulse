@@ -256,3 +256,28 @@ describe("validateWorkResponse", () => {
     expect(() => validateWorkResponse("cmd_work_snapshot", badTrunc)).toThrow("cmd_work_snapshot: invalid response");
   });
 });
+
+describe("validateWorkResponse rows", () => {
+  const ledger = [{ id: 1, task_id: null, worktree_path: "/w", verdict_json: null }];
+  const github = (run: Record<string, unknown>) => ({
+    available: true, error: null, runs_error: null, pull_requests: [],
+    workflow_runs: [{ name: "ci", title: "t", head_branch: "main", status: "completed", conclusion: "", url: "", created_at: "", id: 4, ...run }],
+  });
+  const grants = (scope: unknown) => ({ available: true, error: null, grants: [{ scope }] });
+  const risk = (entity: unknown) => ({
+    ok: true, truncated: false, error: "", overlapping_files: 1, worktrees_involved: 2, scanned_worktrees: 2, unscanned_worktrees: 0,
+    failed_worktrees: 0, shared_worktree_files: 0, sessions_ok: true, sessions_error: "", shared_worktrees: [],
+    items: [{ path: "a.ts", worktrees: [], entity }],
+  });
+  const contended = (lines: unknown) => ({ path: "a.ts", kind: "contended_line", reason: "both edit", contended_lines: lines });
+
+  it.each([
+    ["cmd_ledger_tail", ledger, [{ ...ledger[0], id: "1" }]],
+    ["cmd_github_context", github({}), github({ id: -1.5 })],
+    ["cmd_grants_view", grants({ task_id: "T" }), grants({})],
+    ["cmd_collision_risk", risk(contended([[1, 2]])), risk(contended([[1]]))],
+  ])("%s accepts a well-formed row and refuses a damaged one", (command, good, bad) => {
+    expect(() => validateWorkResponse(command, good)).not.toThrow();
+    expect(() => validateWorkResponse(command, bad)).toThrow(/invalid response/);
+  });
+});

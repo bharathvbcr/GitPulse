@@ -50,6 +50,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     settings: [
       "terminal-screen-reader",
       "terminal-gpu",
+      "terminal-rust-engine",
       "terminal-option-as-meta",
       "terminal-smooth-wheel",
       "terminal-copy-on-select",
@@ -86,6 +87,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },
   { section: "terminal", label: "Font & scrollback", settings: ["terminal-type"] },
   { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
+  { section: "terminal", label: "Browser", settings: ["terminal-browser"] },
   { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
   { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
 
@@ -170,6 +172,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "awake", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
 
   { section: "updates", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
+  { section: "updates", label: "About", settings: ["licences"] },
 ];
 
 /** One group as the reader can see it right now: only the settings still on screen. */

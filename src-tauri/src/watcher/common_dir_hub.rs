@@ -19,11 +19,13 @@
 //! - `refs/remotes/*` (non-lock): routed by branch interest and coalesced.
 //! - `refs/tags/*` (non-lock), `packed-refs*`, `reftable/*` (non-lock):
 //!   coalesced shared ref bursts.
+//! - `refs/stash`, a linked worktree added or removed (`worktrees/<name>`), and
+//!   its `HEAD`: every open worktree shows these.
 //! - `config`, `<common_dir>` root events, `need_rescan()`, backend errors, and
 //!   pathless events: unconditional `FailOpenImmediate` to every live subscriber.
 //! - Every other path under `<common_dir>` (`*.lock` outside `packed-refs.lock`,
-//!   `objects/*`, `logs/*`, `worktrees/*`, `hooks/*`, `info/*`, `modules/*`, and
-//!   unrecognized git metadata): classified as `Ignore` and dropped in `O(1)`
+//!   `objects/*`, `logs/*`, the rest of `worktrees/*`, `hooks/*`, `info/*`,
+//!   `modules/*`, and unrecognized git metadata): classified as `Ignore` and dropped in `O(1)`
 //!   before subscriber delivery.
 //!
 //! Allowlist boundary: any future Git ref backend beyond loose `refs/`,
@@ -36,10 +38,12 @@ use super::debouncer::{
 };
 use super::filter::EventFilter;
 use super::linux_budget::{
-    plan_linux_common_dir_watches, LinuxInotifyBudget, DEFAULT_LINUX_INOTIFY_BUDGET,
+    plan_linux_common_dir_watches, plan_linux_worktrees_watch, LinuxInotifyBudget,
+    DEFAULT_LINUX_INOTIFY_BUDGET,
 };
 use crate::supervisor::lock_or_recover;
-use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::ModifyKind;
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -240,6 +244,7 @@ enum PathClass {
 /// `EventFilter::is_ignorable_common_dir_event` never treats worktree-root
 /// paths as ignorable `<common_dir>` noise.
 fn classify_common_dir_path(
+    kind: &EventKind,
     path: &Path,
     common_dir: &Path,
     common_canonical: Option<&Path>,
@@ -278,7 +283,26 @@ fn classify_common_dir_path(
                 PathClass::Shared(SharedBurstKind::Reftable)
             }
         }
+        // One write per stash command, checkout or `git worktree add`/`remove`.
+        // Every command in a linked worktree touches its folder there too, so
+        // for the folder only coming and going counts.
+        "worktrees"
+            if parts.len() <= 2
+                && matches!(
+                    kind,
+                    EventKind::Any
+                        | EventKind::Create(_)
+                        | EventKind::Remove(_)
+                        | EventKind::Modify(ModifyKind::Name(_))
+                ) =>
+        {
+            PathClass::FailOpenImmediate
+        }
+        "worktrees" if parts.len() == 3 && parts[2] == "HEAD" && !kind.is_access() => {
+            PathClass::FailOpenImmediate
+        }
         "refs" if parts.len() >= 2 => match parts[1] {
+            "stash" if parts.len() == 2 && !kind.is_access() => PathClass::FailOpenImmediate,
             "heads" if parts.len() >= 3 => {
                 let last = *parts.last().unwrap_or(&"");
                 if last.is_empty() || last.ends_with(".lock") {
@@ -342,7 +366,7 @@ pub(crate) fn classify_common_dir_event(
     let mut saw_non_ignore = false;
 
     for path in &event.paths {
-        match classify_common_dir_path(path, common_dir, common_canonical) {
+        match classify_common_dir_path(&event.kind, path, common_dir, common_canonical) {
             PathClass::Ignore => continue,
             PathClass::FailOpenImmediate => return CommonDirEventKind::FailOpenImmediate,
             PathClass::LooseBranch(branch) => {
@@ -577,6 +601,8 @@ pub(crate) struct HubEntry {
     watcher: Mutex<Option<RecommendedWatcher>>,
     linux_budget: Arc<LinuxInotifyBudget>,
     linux_descriptors: AtomicUsize,
+    /// What the watch on a `worktrees` folder made later reserved.
+    linux_worktrees: AtomicUsize,
     degradation: Mutex<Option<WatchDegradation>>,
 }
 
@@ -597,6 +623,7 @@ impl HubEntry {
             watcher: Mutex::new(None),
             linux_budget,
             linux_descriptors: AtomicUsize::new(0),
+            linux_worktrees: AtomicUsize::new(0),
             degradation: Mutex::new(None),
         }
     }
@@ -666,6 +693,9 @@ impl HubEntry {
             let mut watcher = match RecommendedWatcher::new(
                 move |res| {
                     if let Some(entry) = weak.upgrade() {
+                        if matches!(&res, Ok(event) if entry.brings_worktrees_folder(event)) {
+                            entry.watch_new_worktrees_folder();
+                        }
                         entry.handle_event(res);
                     }
                 },
@@ -773,6 +803,62 @@ impl HubEntry {
         };
         *guard = Some(watcher);
         Ok(())
+    }
+
+    /// Git makes `<common_dir>/worktrees` for the first linked worktree and
+    /// removes it with the last.
+    fn brings_worktrees_folder(&self, event: &Event) -> bool {
+        matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) && event
+            .paths
+            .iter()
+            .any(|path| *path == self.common_dir.join("worktrees"))
+    }
+
+    /// Watches that folder on Linux, where the watch on `<common_dir>` does not
+    /// reach into folders made later. On a thread of its own: the watcher waits
+    /// for the one that delivers its events.
+    fn watch_new_worktrees_folder(self: &Arc<Self>) {
+        let entry = Arc::clone(self);
+        let started = crate::supervisor::spawn_once(
+            "worktrees-folder-watch",
+            "worktrees folder watch",
+            move || {
+                let mut guard = lock_or_recover(&entry.watcher);
+                let Some(watcher) = guard.as_mut() else {
+                    return;
+                };
+                let left = entry.linux_budget.remaining();
+                let plan = plan_linux_worktrees_watch(&entry.common_dir, left)
+                    .filter(|(_, _, cost)| entry.linux_budget.try_reserve(*cost));
+                let Some((path, mode, cost)) = plan else {
+                    if entry.common_dir.join("worktrees").is_dir() {
+                        entry.record_inotify_degradation("no watch is left for linked worktrees");
+                    }
+                    return;
+                };
+                match watcher.watch(&path, mode) {
+                    // The folder this replaces is gone, and its watch with it.
+                    Ok(()) => {
+                        let before = entry.linux_worktrees.swap(cost, Ordering::AcqRel);
+                        entry.linux_budget.release(before);
+                    }
+                    Err(error) => {
+                        entry.linux_budget.release(cost);
+                        if is_inotify_watch_limit_error(&error) {
+                            entry.record_inotify_degradation(&error.to_string());
+                        } else {
+                            log::warn!(target: "watcher", "cannot watch {}: {error}", path.display());
+                        }
+                    }
+                }
+            },
+        );
+        if let Err(error) = started {
+            log::warn!(target: "watcher", "cannot watch new linked worktrees: {error}");
+        }
     }
 
     /// Routes one native event from `<common_dir>` to matching live subscribers.
@@ -924,7 +1010,8 @@ impl HubEntry {
     fn stop_watcher(&self) {
         let old = lock_or_recover(&self.watcher).take();
         drop(old);
-        let descriptors = self.linux_descriptors.swap(0, Ordering::AcqRel);
+        let descriptors = self.linux_descriptors.swap(0, Ordering::AcqRel)
+            + self.linux_worktrees.swap(0, Ordering::AcqRel);
         self.linux_budget.release(descriptors);
     }
 }
@@ -1577,7 +1664,12 @@ mod tests {
             "objects/ab/1234567890abcdef",
             "logs/HEAD",
             "logs/refs/heads/branch-a",
+            "worktrees/wt-2",
             "worktrees/wt-2/index",
+            "worktrees/wt-2/HEAD.lock",
+            "worktrees/wt-2/logs/HEAD",
+            "refs/stash.lock",
+            "logs/refs/stash",
             "hooks/post-commit",
             "info/exclude",
             "modules/sub/HEAD",
@@ -1613,6 +1705,150 @@ mod tests {
         // `packed-refs.lock` remains allowlisted under PackedRefs.
         let packed_stats = entry.handle_event_at(write_event(common.join("packed-refs.lock")), t0);
         assert_eq!(packed_stats.delivered, 3);
+    }
+
+    /// As in beta 1: the stash list and the worktree list are on screen in every
+    /// open worktree of the repository.
+    #[test]
+    fn a_stash_and_a_linked_worktree_coming_going_or_switching_reach_everyone() {
+        use notify::event::{CreateKind, RemoveKind, RenameMode};
+        let common = Path::new("/repo/.git");
+        let moved = |kind: EventKind, rel: &str| {
+            classify_common_dir_event(&Event::new(kind).add_path(common.join(rel)), common, None)
+        };
+        let write = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
+        for (kind, rel) in [
+            (write, "refs/stash"),
+            (EventKind::Remove(RemoveKind::File), "refs/stash"),
+            (EventKind::Create(CreateKind::Folder), "worktrees"),
+            (EventKind::Create(CreateKind::Folder), "worktrees/wt-2"),
+            (EventKind::Remove(RemoveKind::Folder), "worktrees/wt-2"),
+            (write, "worktrees/wt-2/HEAD"),
+            (
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                "worktrees/wt-2/HEAD",
+            ),
+        ] {
+            assert_eq!(
+                moved(kind, rel),
+                CommonDirEventKind::FailOpenImmediate,
+                "{kind:?} {rel}"
+            );
+        }
+        let read = EventKind::Access(notify::event::AccessKind::Any);
+        for rel in ["refs/stash", "worktrees/wt-2", "worktrees/wt-2/HEAD"] {
+            assert_eq!(moved(read, rel), CommonDirEventKind::Ignore, "{rel}");
+        }
+    }
+
+    /// The first linked worktree makes the folder the others go into, after the
+    /// watch began; and again when the last one was removed.
+    #[test]
+    fn worktrees_are_seen_when_there_were_none_at_the_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let common = temp.path().canonicalize().unwrap().join(".git");
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        let budget = Arc::new(LinuxInotifyBudget::new(64));
+        let entry = Arc::new(HubEntry::with_budget(common.clone(), Arc::clone(&budget)));
+        let (hits, _interest, _keep) = add_test_subscriber(&entry, 1, RefInterest::default());
+        entry.start_watcher().unwrap();
+        let sees = |what: &str, act: &mut dyn FnMut(usize)| {
+            // An act is repeated until seen: the watch is made on another thread.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let before = hits.load(Ordering::SeqCst);
+            for attempt in 0.. {
+                act(attempt);
+                std::thread::sleep(Duration::from_millis(300));
+                if hits.load(Ordering::SeqCst) != before {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{what}");
+            }
+            // Whatever else the act caused is not taken for the next one's.
+            std::thread::sleep(Duration::from_millis(700));
+        };
+        for round in 0..2 {
+            let first = common.join("worktrees/first");
+            sees("the first worktree", &mut |_| {
+                let _ = std::fs::remove_dir_all(common.join("worktrees"));
+                std::fs::create_dir_all(&first).unwrap();
+            });
+            sees("a later worktree", &mut |attempt| {
+                std::fs::create_dir(common.join(format!("worktrees/{round}-{attempt}"))).unwrap();
+            });
+            sees("its HEAD", &mut |attempt| {
+                std::fs::write(first.join("HEAD"), attempt.to_string()).unwrap();
+            });
+        }
+        entry.stop_watcher();
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// The parts of it that run on every system: there the live test above also
+    /// passes without them.
+    #[test]
+    fn a_worktrees_folder_made_later_is_planned_watched_and_released() {
+        use notify::event::{CreateKind, DataChange, RemoveKind, RenameMode};
+        let temp = tempfile::tempdir().unwrap();
+        let common = temp.path().canonicalize().unwrap().join(".git");
+        std::fs::create_dir_all(&common).unwrap();
+        let worktrees = common.join("worktrees");
+        let budget = Arc::new(LinuxInotifyBudget::new(64));
+        let entry = Arc::new(HubEntry::with_budget(common.clone(), Arc::clone(&budget)));
+
+        let brings = |kind: EventKind, path: &Path| {
+            entry.brings_worktrees_folder(&Event::new(kind).add_path(path.to_path_buf()))
+        };
+        let created = EventKind::Create(CreateKind::Folder);
+        let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::To));
+        assert!(brings(created, &worktrees) && brings(renamed, &worktrees));
+        assert!(!brings(created, &worktrees.join("one")));
+        assert!(!brings(created, &common.join("refs")));
+        assert!(!brings(EventKind::Remove(RemoveKind::Folder), &worktrees));
+        let written = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        assert!(!brings(written, &worktrees));
+
+        assert_eq!(plan_linux_worktrees_watch(&common, 64), None);
+        std::fs::create_dir_all(worktrees.join("one")).unwrap();
+        assert_eq!(plan_linux_worktrees_watch(&common, 0), None);
+        let whole = (worktrees.clone(), RecursiveMode::Recursive, 2);
+        assert_eq!(plan_linux_worktrees_watch(&common, 64), Some(whole));
+        let top = (worktrees.clone(), RecursiveMode::NonRecursive, 1);
+        assert_eq!(plan_linux_worktrees_watch(&common, 1), Some(top));
+
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let before = {
+            std::fs::rename(&worktrees, temp.path().join("away")).unwrap();
+            entry.start_watcher().unwrap();
+            let used = budget.used();
+            std::fs::rename(temp.path().join("away"), &worktrees).unwrap();
+            used
+        };
+        entry.watch_new_worktrees_folder();
+        wait_for("the watch", &|| budget.used() == before + 2);
+        // The folder went and came again, larger: the old count is given back.
+        std::fs::create_dir(worktrees.join("two")).unwrap();
+        entry.watch_new_worktrees_folder();
+        wait_for("the new count", &|| budget.used() == before + 3);
+        assert!(entry.degradation().is_none());
+        entry.stop_watcher();
+        assert_eq!(budget.used(), 0);
+
+        // With no watch left it is said, as for the others.
+        let entry = Arc::new(HubEntry::with_budget(
+            common,
+            Arc::new(LinuxInotifyBudget::new(0)),
+        ));
+        entry.start_watcher().unwrap();
+        entry.watch_new_worktrees_folder();
+        wait_for("the degradation", &|| entry.degradation().is_some());
+        entry.stop_watcher();
     }
 
     #[test]

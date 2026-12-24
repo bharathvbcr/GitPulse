@@ -48,6 +48,10 @@ const NOT_PAYLOADS = new Set(["Result", "Vec", "Option", "String", "HashMap", "B
  */
 const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   [
+    "PostLandRestackMode",
+    { reason: "unit enum, not a struct: cmd_set_post_land_restack answers with the saved mode; enum-variant-contract.test.ts compares its variants with the TypeScript union of the same name" },
+  ],
+  [
     "TranscriptRead",
     { reason: "internally tagged enum, not a struct; parseSavedTranscript in src/lib/terminal/savedTranscript.ts refuses any shape but the known states (found, missing, unreadable, reused, unavailable), pinned by savedTranscript.test.ts and the Rust proto round-trip test" },
   ],
@@ -107,6 +111,7 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["MaviAttachmentInfo", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/mavi/types.ts and built field by field in src-tauri/src/mavi/wire.rs" }],
   ["FeaturesView", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/features/featureStore.ts and read field by field in adopt(), pinned by featureStore.test.ts and the Rust tool_config features_* tests" }],
   ["ManviStatus", { reason: "`manvi use --json` read-out; carries a serde(skip) typed selection and a nested selection union a field-for-field row cannot express" }],
+  ["MergeQueuePlanReport", { reason: "declared in the vendored devmap-query crate (merge_queue.rs), not in src-tauri/src; the MergeQueuePlanReport in src/lib/workbench/attemptWorktree.ts is a deliberate subset that leaves out the freshness envelope, conflict_matrix and advisory_links the panel does not read, which a field-for-field row reports as drift" }],
   ["MergeTeardownError", { reason: "internally tagged enum (`code`) the struct checker does not model; mirrored in src/lib/branches/types.ts and read by src/lib/branches/mergeTeardown.ts, pinned by the Rust contract test the_result_and_every_error_serialize_to_the_contract_shape" }],
   ["PeerInboxPending", { reason: "the TS PeerInboxPending in src/lib/terminal/peerInbox.ts is the camelCase result of parsePeerInboxPending, which reads each snake_case key (wakes, auto_wake) and drops any wake that names no message, pinned by peerInbox.test.ts and the Rust desktop::peer_wake tests. A CONTRACTS row would report the renaming as drift." }],
   ["PreflightReport", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],

@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createSplitPublisher, isPlainId, livePeerIdsByTerminal, messageSplitAgent, newPanelKey, reachableAgentsByGroup, splitPublishPayload, startSplitPeersPolling } from "./splitPeers";
 import type { SplitBranch, SplitGroup, SplitNode } from "./splitTree";
+import panelPayload from "./splitPublish.fixture.json";
 
 /** A right-leaning chain of branches over `panes`, in order. */
 function chain(id: string, panes: string[]): SplitNode {
@@ -18,6 +19,13 @@ function group(id: string, panes: string[]): SplitGroup {
 }
 
 describe("splitPublishPayload", () => {
+  it("builds the groups the backend's SplitGroupInput reads (shared fixture)", () => {
+    // src-tauri/src/commands/terminals.rs deserializes this same file; Tauri does not rename
+    // fields of nested structs, so a spelling change on either side must fail one of the two.
+    const payload = splitPublishPayload([group("g-1", ["p1", "p2"])], { p1: "s-a", p2: "s-b" });
+    expect(payload.groups).toEqual(panelPayload.groups);
+  });
+
   it("lists every session once and each group's panes in order", () => {
     const payload = splitPublishPayload(
       [group("g1", ["t1", "t2", "t3"]), group("g2", ["t4", "t5"])],

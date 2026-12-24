@@ -74,7 +74,7 @@ fn a_hook_that_judged_a_command_leaves_no_state_directory() {
             .env(waylode_lib::logging::LOG_DIR_ENV, &logs)
             .env("HOME", home.path())
             .env("TMPDIR", tmp.path())
-            .env("GITPULSE_MANVI_BIN", &manvi)
+            .env("WAYLODE_MANVI_BIN", &manvi)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

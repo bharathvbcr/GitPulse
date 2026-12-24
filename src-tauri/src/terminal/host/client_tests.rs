@@ -176,6 +176,7 @@ fn serve(
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: 1,
+                    encrypts_saved_output: true,
                 })
             }
             Request::List => {
@@ -667,6 +668,47 @@ fn probing_also_discovers_and_controls_legacy_ptyd_in_legacy_dir() {
     client.legacy_kill(4, "term-live").unwrap();
 }
 
+/// A host of this very protocol in the folder of an earlier version is not this
+/// app's own: it is listed, read and stopped there, beside other earlier folders.
+#[test]
+fn a_host_of_this_protocol_in_an_earlier_folder_is_listed_and_stopped_there() {
+    use crate::terminal::host::legacy::{LegacyError, LegacyStatus};
+    let own = FakeHost::start();
+    let earlier = FakeHost::start();
+    *earlier.listed.lock().unwrap() = vec!["term-earlier".to_owned()];
+    let older = FakeHost::start_on(5);
+    let client = HostClient::new(own.config());
+
+    // With no earlier host on record a stop must not reach this app's own.
+    assert!(matches!(
+        client.legacy_kill(PROTOCOL, "term-live"),
+        Err(LegacyError::Unreachable(_))
+    ));
+    assert_eq!(own.accepts(), 0);
+
+    client
+        .inner
+        .probe_other_protocols_in(PROTOCOL, [earlier.dir.path(), older.dir.path()]);
+    let hosts = client.legacy_hosts();
+    assert_eq!(hosts.len(), 2, "{hosts:?}");
+    assert_eq!(hosts[0].protocol, PROTOCOL);
+    assert!(hosts[0].socket.starts_with(earlier.dir.path()));
+    assert!(matches!(
+        &hosts[0].status,
+        LegacyStatus::Listed { sessions, .. } if sessions.len() == 1 && sessions[0].id == "term-earlier"
+    ));
+    assert_eq!(hosts[1].protocol, 5);
+    let trouble = client.trouble();
+    assert!(
+        trouble
+            .iter()
+            .any(|t| t.contains("This app runs a host of its own: they are listed under Sessions")),
+        "{trouble:?}"
+    );
+    client.legacy_kill(PROTOCOL, "term-earlier").unwrap();
+    assert_eq!(own.accepts(), 0, "this app's own host was never asked");
+}
+
 #[test]
 fn probing_recovers_and_controls_protocol_5_gitpulse_ptyd_in_legacy_dir() {
     use crate::terminal::host::legacy::LegacyStatus;
@@ -853,6 +895,7 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
                                     build: "0.1.9-legacy".to_owned(),
                                     pid: std::process::id(),
                                     sessions: 1,
+                                    encrypts_saved_output: true,
                                 })
                                 .unwrap(),
                             ),
@@ -903,17 +946,17 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
         log_dir: None,
     };
     let client = HostClient::new(cfg);
-    let mut reports = Vec::new();
     client
         .inner
-        .probe_legacy_dir_for(legacy_dir.path(), PROTOCOL, &mut reports);
+        .probe_other_protocols_in(PROTOCOL, [legacy_dir.path()]);
+    let reports = client.legacy_hosts();
 
     stop.store(true, Ordering::Release);
     let _ = server.join();
 
     assert!(
         !saw_wrong_protocol.load(Ordering::Acquire),
-        "probe_legacy_dir_for must send socket protocol 4, not current PROTOCOL"
+        "an earlier folder's host must be greeted with its own protocol 4, not current PROTOCOL"
     );
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert_eq!(reports[0].protocol, 4);

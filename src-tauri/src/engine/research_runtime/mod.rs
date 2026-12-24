@@ -229,20 +229,6 @@ pub fn runtime_status(repo_path: Option<&Path>) -> ResearchRuntimeStatus {
     }
 }
 
-/// Desktop IPC status command reporting compiled features, active runtime env
-/// guards, and soak ledger counts for all five registered research prototypes.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_research_runtime_status(
-    repo_path: Option<String>,
-) -> Result<ResearchRuntimeStatus, crate::ipc_error::IpcError> {
-    crate::commands::off_thread(move || {
-        let path = repo_path.as_deref().map(Path::new);
-        Ok(runtime_status(path))
-    })
-    .await
-}
-
 /// The study a soak trial record belongs to: its id and the cargo feature that
 /// compiles it in.
 #[cfg(any(

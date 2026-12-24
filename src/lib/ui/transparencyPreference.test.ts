@@ -181,3 +181,21 @@ describe("installTransparencyPreference", () => {
     expect(() => stop()).not.toThrow();
   });
 });
+
+describe("a source that cannot be subscribed to", () => {
+  it("still reads the value once, and stopping it is safe", async () => {
+    const root = new FakeRoot();
+    const report = vi.fn();
+    const stop = await installTransparencyPreference({
+      read: async () => display("reduced", 1),
+      subscribe: async () => {
+        throw new Error("no events");
+      },
+      target: root,
+      report,
+    } as unknown as TransparencySource);
+    expect(report).toHaveBeenCalledWith(expect.stringContaining("no events"));
+    expect(root.stamp).toBe(REDUCED);
+    expect(() => stop()).not.toThrow();
+  });
+});

@@ -15,9 +15,12 @@
 //!   and rebound via `devmap_store::seed::rebind_staged`)
 //! - `stack_lease.json` + `stack/base.sqlite` (+ optional `base.sqlite.csr`, `delta.sqlite`),
 //!   verified by content `sha256` and byte length on unpack
-//! - `repository-trust-v1/` portable trust key + signed repository grant
 //! - Optional local refs metadata when `--include-refs` is passed (never bundles
 //!   raw Git object history)
+//!
+//! Trust does not travel. An approval covers the directory a person approved, and an
+//! archive is whatever its author made it, so a pack holds no approval and no key, and
+//! unpacking one leaves the repository to be approved where it landed.
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -45,7 +48,10 @@ pub enum PackEntryKind {
     StackBaseSqlite,
     StackBaseCsr,
     StackDeltaSqlite,
+    /// The writer's trust-signing key. Packs made between 2026-12-19 and 2026-12-21 hold
+    /// one; it is never installed.
     TrustPortableKey,
+    /// An approval from those packs, never installed either.
     TrustPortableGrant,
     LocalRefsJson,
 }
@@ -104,6 +110,8 @@ pub struct UnpackReport {
     pub restored_entries: Vec<String>,
     pub rebound_terminal_rows: usize,
     pub includes_refs: bool,
+    /// Trust entries the archive held, none of which was installed.
+    pub trust_entries_ignored: usize,
 }
 
 fn now_unix_secs() -> u64 {
@@ -240,73 +248,21 @@ fn make_staging_dir(prefix: &str, parent: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn set_private_file_mode(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
+/// The folder a store file must stay in: `folder`, or the state directory when
+/// `DEVMAP_HOME` keeps that outside the repository.
+pub(crate) fn store_folder(repo_root: &Path, folder: &Path, dest: &Path) -> PathBuf {
+    if dest.starts_with(folder) {
+        folder.to_path_buf()
+    } else {
+        devmap_extract::paths::state_dir(repo_root)
     }
 }
 
-fn set_readonly_file_mode(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o444))
-            .map_err(|e| format!("cannot seal {}: {e}", path.display()))
-    }
-    #[cfg(not(unix))]
-    {
-        let mut perms = fs::metadata(path)
-            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
-            .permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(path, perms).map_err(|e| format!("cannot seal {}: {e}", path.display()))
-    }
-}
-
-fn set_writable_if_exists(path: &Path) {
-    if !path.exists() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        if let Ok(meta) = fs::metadata(path) {
-            let mut perms = meta.permissions();
-            // On non-Unix platforms (Windows) `set_readonly(false)` only clears
-            // the read-only attribute; Unix permissions are handled above.
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
-        }
-    }
-}
-
-fn install_file_atomic(staged: &Path, dest: &Path) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    }
-    set_writable_if_exists(dest);
-    let tmp = dest.with_file_name(format!(
-        ".{}.unpack-{}",
-        dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id()
-    ));
-    fs::copy(staged, &tmp).map_err(|e| format!("cannot stage {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("cannot install {}: {e}", dest.display())
-    })
+/// Installs one staged file, through the write every import shares.
+fn install(folder: &Path, staged: &Path, dest: &Path, mode: Option<u32>) -> Result<(), String> {
+    let mut source =
+        File::open(staged).map_err(|e| format!("cannot open {}: {e}", staged.display()))?;
+    crate::fs_entry::install_inside(folder, dest, &mut source, mode)
 }
 
 /// Pack all Waylode, DevMap, and Manvi workspace state for a repository into
@@ -352,7 +308,7 @@ pub fn pack_workspace(opts: &PackOptions) -> Result<PackReport, String> {
             };
 
         // 1. Workbench database (Manvi/Waylode profile store)
-        let workbench_src = opts.profile_dir.join("workbench.sqlite");
+        let workbench_src = crate::workbench::board_adoption::settled_board_in(&opts.profile_dir)?;
         if workbench_src.is_file() {
             let dst = stage.join("workbench.sqlite");
             snapshot_sqlite(&workbench_src, &dst)?;
@@ -449,40 +405,7 @@ pub fn pack_workspace(opts: &PackOptions) -> Result<PackReport, String> {
             }
         }
 
-        // 6. Portable repository trust key + grant
-        let trust_root = opts.profile_dir.join("repository-trust-v1");
-        if trust_root.is_dir() {
-            if let Ok(Some((key_path, grant_path))) =
-                crate::repository_trust::ensure_portable_grant_in(&trust_root, &repo_canon)
-            {
-                if key_path.is_file() {
-                    let dst_key = stage.join("portable-trust-key.v1");
-                    fs::copy(&key_path, &dst_key)
-                        .map_err(|e| format!("cannot copy trust key: {e}"))?;
-                    add_staged(
-                        PackEntryKind::TrustPortableKey,
-                        "repository-trust-v1/portable-trust-key.v1",
-                        dst_key,
-                    )?;
-                }
-                if grant_path.is_file() {
-                    let grant_name = grant_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("portable.portable-repo.json");
-                    let dst_grant = stage.join(grant_name);
-                    fs::copy(&grant_path, &dst_grant)
-                        .map_err(|e| format!("cannot copy trust grant: {e}"))?;
-                    add_staged(
-                        PackEntryKind::TrustPortableGrant,
-                        &format!("repository-trust-v1/{grant_name}"),
-                        dst_grant,
-                    )?;
-                }
-            }
-        }
-
-        // 7. Optional local refs metadata (no raw Git object packs)
+        // 6. Optional local refs metadata (no raw Git object packs)
         if opts.include_refs {
             let refs = collect_local_refs(&common_git_dir);
             let dst_refs = stage.join("refs.json");
@@ -579,8 +502,15 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
             opts.dest_repo_path.display()
         )
     })?;
-    let common_git_dir = crate::portable_repo_id::resolve_common_git_dir_fs(&dest_canon)
-        .ok_or_else(|| format!("{} is not a Git repository checkout", dest_canon.display()))?;
+    // Both sides have to agree: a `.git` file can name any repository, and what this writes
+    // there, its ID first, would replace that repository's own.
+    let common_git_dir = devmap_extract::paths::registered_common_git_dir(&dest_canon)
+        .ok_or_else(|| {
+            format!(
+                "{} is not a checkout that its Git directory knows; unpack into a repository or one of its worktrees",
+                dest_canon.display()
+            )
+        })?;
 
     // Guardrail: never silently overwrite an existing live workspace without
     // explicit `--force` confirmation.
@@ -757,19 +687,67 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                 .map_err(|e| format!("cannot write rebound stack_lease.json: {e}"))?;
         }
 
+        let devmap_dest = devmap_extract::paths::store_path(&dest_canon);
+        let lease_dest = devmap_extract::paths::stack_lease_path(&dest_canon);
+        let delta_dest = devmap_extract::paths::stack_delta_path(&dest_canon);
+        let stack_dir_dest = lease_dest.parent().unwrap_or(&dest_canon).join("stack");
+        // Each kind of entry has one place, whatever name the archive gives it, and all of
+        // them are looked at before the first is written.
+        let mut places = Vec::with_capacity(extracted.len());
+        for (entry, _) in &extracted {
+            let (folder, dest) = match entry.kind {
+                PackEntryKind::WorkbenchSqlite => (
+                    &opts.profile_dir,
+                    crate::workbench::board_adoption::board_in(&opts.profile_dir),
+                ),
+                PackEntryKind::TerminalSessionsSqlite => (
+                    &opts.profile_dir,
+                    opts.profile_dir
+                        .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE),
+                ),
+                PackEntryKind::TerminalSessionsJsonl => (
+                    &opts.profile_dir,
+                    // Installed as the database it is converted to: a profile
+                    // that has one never reads the older file again.
+                    opts.profile_dir
+                        .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE),
+                ),
+                PackEntryKind::LedgerSqlite => {
+                    (&dest_canon, dest_canon.join(".devcouncil/ledger.sqlite"))
+                }
+                PackEntryKind::LocalRefsJson => (
+                    &dest_canon,
+                    dest_canon.join(".devcouncil/unpacked-refs.json"),
+                ),
+                PackEntryKind::DevmapSqlite => (&dest_canon, devmap_dest.clone()),
+                PackEntryKind::StackBaseSqlite => (&dest_canon, stack_dir_dest.join("base.sqlite")),
+                PackEntryKind::StackBaseCsr => {
+                    (&dest_canon, stack_dir_dest.join("base.sqlite.csr"))
+                }
+                PackEntryKind::StackDeltaSqlite => (&dest_canon, delta_dest.clone()),
+                PackEntryKind::StackLeaseJson => (&dest_canon, lease_dest.clone()),
+                PackEntryKind::TrustPortableKey | PackEntryKind::TrustPortableGrant => {
+                    places.push(None);
+                    continue;
+                }
+            };
+            let folder = store_folder(&dest_canon, folder, &dest);
+            crate::fs_entry::check_inside(&folder, &dest)?;
+            places.push(Some((folder, dest)));
+        }
+
         // Phase 2: Anchor the portable repository ID in destination `<common_git_dir>/waylode-repo-id`.
         crate::portable_repo_id::write_for_common_dir(&common_git_dir, &manifest.repo_id)?;
 
         // Phase 3: Atomically install verified staged artifacts into destination.
         let mut restored_entries = Vec::new();
         let mut rebound_terminal_rows = 0usize;
-        let trust_root = opts.profile_dir.join("repository-trust-v1");
-        let devmap_dest = devmap_extract::paths::store_path(&dest_canon);
-        let lease_dest = devmap_extract::paths::stack_lease_path(&dest_canon);
-        let delta_dest = devmap_extract::paths::stack_delta_path(&dest_canon);
-        let stack_dir_dest = lease_dest.parent().unwrap_or(&dest_canon).join("stack");
-
-        for (entry, path) in &extracted {
+        let mut trust_entries_ignored = 0usize;
+        for ((entry, path), place) in extracted.iter().zip(&places) {
+            let Some((folder, dest)) = place else {
+                trust_entries_ignored += 1;
+                continue;
+            };
             match entry.kind {
                 PackEntryKind::WorkbenchSqlite => {
                     // Rebind work_repositories.identity_key from the source host or
@@ -790,13 +768,11 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                         }
                         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                     }
-                    let dest = opts.profile_dir.join("workbench.sqlite");
-                    install_file_atomic(path, &dest)?;
+                    install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::LedgerSqlite => {
-                    let dest = dest_canon.join(".devcouncil").join("ledger.sqlite");
-                    install_file_atomic(path, &dest)?;
+                    install(folder, path, dest, None)?;
                     let _ = crate::ledger::migrate_ledger_to_portable(
                         &dest_canon.to_string_lossy(),
                         &[dest_canon.as_path()],
@@ -811,16 +787,8 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                             Some(&manifest.source_repo_root),
                             &dest_canon,
                         )?;
-                    let dest = opts
-                        .profile_dir
-                        .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
-                    install_file_atomic(path, &dest)?;
-                    for suffix in ["-wal", "-shm"] {
-                        let mut os = dest.as_os_str().to_os_string();
-                        os.push(suffix);
-                        let _ = fs::remove_file(PathBuf::from(os));
-                    }
-                    set_private_file_mode(&dest);
+                    install(folder, path, dest, Some(0o600))?;
+                    remove_sqlite_logs(dest);
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::TerminalSessionsJsonl => {
@@ -831,52 +799,36 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
                             Some(&manifest.source_repo_root),
                             &dest_canon,
                         )?;
-                    let dest = opts.profile_dir.join("terminal-sessions.v1.jsonl");
-                    install_file_atomic(path, &dest)?;
+                    let converted = path.with_extension("converted.sqlite");
+                    crate::terminal::session_ledger::convert_jsonl_to_sqlite(path, &converted)?;
+                    verify_sqlite_quick_check(&converted)?;
+                    install(folder, &converted, dest, Some(0o600))?;
+                    remove_sqlite_logs(dest);
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::DevmapSqlite => {
-                    install_file_atomic(path, &devmap_dest)?;
+                    install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::StackBaseSqlite => {
-                    let dest = stack_dir_dest.join("base.sqlite");
-                    install_file_atomic(path, &dest)?;
-                    set_readonly_file_mode(&dest)?;
+                    install(folder, path, dest, Some(0o444))?;
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::StackBaseCsr => {
-                    let dest = stack_dir_dest.join("base.sqlite.csr");
-                    install_file_atomic(path, &dest)?;
-                    set_readonly_file_mode(&dest)?;
+                    install(folder, path, dest, Some(0o444))?;
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::StackDeltaSqlite => {
-                    install_file_atomic(path, &delta_dest)?;
+                    install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
                 PackEntryKind::StackLeaseJson => {
-                    install_file_atomic(path, &lease_dest)?;
+                    install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
-                PackEntryKind::TrustPortableKey => {
-                    let dest = trust_root.join("portable-trust-key.v1");
-                    install_file_atomic(path, &dest)?;
-                    set_private_file_mode(&dest);
-                    restored_entries.push(entry.rel_path.clone());
-                }
-                PackEntryKind::TrustPortableGrant => {
-                    let dest = crate::repository_trust::portable_repository_record(
-                        &trust_root,
-                        &manifest.repo_id,
-                    );
-                    install_file_atomic(path, &dest)?;
-                    set_private_file_mode(&dest);
-                    restored_entries.push(entry.rel_path.clone());
-                }
+                PackEntryKind::TrustPortableKey | PackEntryKind::TrustPortableGrant => {}
                 PackEntryKind::LocalRefsJson => {
-                    let dest = dest_canon.join(".devcouncil").join("unpacked-refs.json");
-                    install_file_atomic(path, &dest)?;
+                    install(folder, path, dest, None)?;
                     restored_entries.push(entry.rel_path.clone());
                 }
             }
@@ -888,11 +840,22 @@ pub fn unpack_workspace(opts: &UnpackOptions) -> Result<UnpackReport, String> {
             restored_entries,
             rebound_terminal_rows,
             includes_refs: manifest.includes_refs,
+            trust_entries_ignored,
         })
     })();
 
     let _ = fs::remove_dir_all(&stage);
     result
+}
+
+/// Removes the logs a replaced database left beside it, which must not be
+/// replayed over the one just installed.
+fn remove_sqlite_logs(db_path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(os));
+    }
 }
 
 #[cfg(test)]
@@ -963,21 +926,22 @@ mod tests {
         let git_a = make_git_dir(&repo_a);
         let repo_a_canon = repo_a.canonicalize().unwrap();
 
-        // 1. Trust repo A so a signed portable trust token & key are generated.
+        // 1. Trust repo A, which must not make anything the archive holds trusted.
         let trust_a = profile_a.join("repository-trust-v1");
         fs::create_dir_all(&trust_a).unwrap();
         repository_trust::grant_in_store_for_test(&trust_a, &repo_a_canon).unwrap();
-        let portable_id = crate::portable_repo_id::read_for_common_dir(&git_a).unwrap();
+        let portable_id = crate::portable_repo_id::ensure_for_common_dir(&git_a).unwrap();
 
         // 2. Seed workbench.sqlite, ledger.sqlite, terminal-sessions.v1.jsonl, devmap.sqlite,
         //    and stacked base.sqlite + stack_lease.json.
         seed_valid_sqlite(
-            &profile_a.join("workbench.sqlite"),
+            &crate::workbench::board_adoption::board_in(&profile_a),
             "CREATE TABLE work_repositories (id TEXT PRIMARY KEY, identity_key TEXT);
              INSERT INTO work_repositories VALUES ('r1', 'placeholder');",
         );
         {
-            let conn = Connection::open(profile_a.join("workbench.sqlite")).unwrap();
+            let conn =
+                Connection::open(crate::workbench::board_adoption::board_in(&profile_a)).unwrap();
             conn.execute(
                 "UPDATE work_repositories SET identity_key = ?1 WHERE id = 'r1'",
                 [&portable_id],
@@ -1097,29 +1061,38 @@ mod tests {
             Some(portable_id.as_str())
         );
 
-        // Verify portable trust admits Repo B without prompting.
-        #[cfg(unix)]
-        {
-            let trust_b = profile_b.join("repository-trust-v1");
-            assert!(
-                repository_trust::trusted_by_store_at(&trust_b, repo_b_canon.to_str().unwrap())
-                    .unwrap(),
-                "unpacked portable trust token must admit Repo B without prompting"
-            );
-        }
+        // Trust does not travel: Repo B is a directory nobody approved, and the archive
+        // holds neither the grant nor any key.
+        let trust_b = profile_b.join("repository-trust-v1");
+        assert!(
+            !repository_trust::trusted_by_store_at(&trust_b, repo_b_canon.to_str().unwrap())
+                .unwrap(),
+            "an unpacked repository asks"
+        );
+        assert!(
+            !trust_b.exists(),
+            "unpack writes nothing to the trust store"
+        );
+        assert!(
+            !pack_report.entries.iter().any(|e| e.contains("trust")),
+            "{:?}",
+            pack_report.entries
+        );
 
         // Verify terminal session row was rebound to Repo B.
-        let term_b = fs::read_to_string(profile_b.join("terminal-sessions.v1.jsonl")).unwrap();
-        let parsed_row: serde_json::Value = serde_json::from_str(term_b.trim()).unwrap();
-        assert_eq!(
-            parsed_row["repo_path"].as_str().unwrap(),
-            repo_b_canon.to_string_lossy()
-        );
-        assert!(parsed_row["start_dir"].is_null());
-        assert_eq!(
-            parsed_row["cwd"].as_str().unwrap(),
-            repo_b_canon.join("crates/app").to_string_lossy()
-        );
+        let sessions_b = profile_b.join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+        let (repo_path, start_dir, cwd): (String, Option<String>, String) =
+            Connection::open(&sessions_b)
+                .unwrap()
+                .query_row(
+                    "SELECT repo_path, start_dir, cwd FROM session_ledger_rows",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+        assert_eq!(repo_path, repo_b_canon.to_string_lossy());
+        assert_eq!(start_dir, None);
+        assert_eq!(cwd, repo_b_canon.join("crates/app").to_string_lossy());
 
         // Verify unpacked devmap.sqlite was rebound to Repo B.
         let devmap_b = devmap_extract::paths::store_path(&repo_b_canon);
@@ -1128,6 +1101,8 @@ mod tests {
             store_b.latest_repo_root().unwrap().as_deref(),
             Some(repo_b_canon.to_string_lossy().as_ref())
         );
+        // Windows lets nobody replace a database that is still open.
+        drop(store_b);
 
         // Verify unpacked refs JSON exists.
         assert!(repo_b_canon
@@ -1223,7 +1198,7 @@ mod tests {
             "expected SQLite integrity refusal, got: {err}"
         );
         // Live destination must remain untouched.
-        assert!(!profile_b.join("workbench.sqlite").exists());
+        assert!(!crate::workbench::board_adoption::board_in(&profile_b).exists());
 
         // Now test tampered StackLease base.sqlite sha256 mismatch.
         let lease_a = devmap_extract::paths::stack_lease_path(&repo_a_canon);
@@ -1271,6 +1246,241 @@ mod tests {
             "expected StackLease sha256 refusal, got: {err}"
         );
         assert!(!devmap_extract::paths::stack_lease_path(&repo_b).exists());
+    }
+
+    /// An archive that says its destination is trusted, signed by a key it brings along:
+    /// what a stranger could send, and what `workspace pack` itself wrote until 2026-12-21.
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_cannot_trust_its_destination_or_replace_the_key() {
+        use ed25519_dalek::Signer;
+        use std::os::unix::fs::PermissionsExt;
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        make_git_dir(&repo);
+        fs::write(
+            repo.join(".git/config"),
+            "[core]\n\thooksPath = hooks-elsewhere\n",
+        )
+        .unwrap();
+        let repo = repo.canonicalize().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        make_git_dir(&elsewhere);
+        let identity: serde_json::Value = serde_json::from_str(
+            &repository_trust::inspect(elsewhere.to_str().unwrap())
+                .unwrap()
+                .identity,
+        )
+        .unwrap();
+
+        let repo_id = "repo:11111111-2222-4333-8444-555555555556";
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let signature = key.sign(format!("waylode-portable-trust-v1\n{repo_id}\n1").as_bytes());
+        let grant = serde_json::json!({
+            "version": 2,
+            "repository": identity["common_dir"],
+            "approved": identity["checkout"],
+            "portable": {
+                "version": 1,
+                "repo_id": repo_id,
+                "issuer_pubkey_hex": hex(key.verifying_key().as_bytes()),
+                "signature_hex": hex(&signature.to_bytes()),
+                "issued_at": 1,
+            },
+        })
+        .to_string();
+        let payloads = [
+            (
+                PackEntryKind::TrustPortableKey,
+                "repository-trust-v1/portable-trust-key.v1",
+                hex(&[9; 32]),
+            ),
+            (
+                PackEntryKind::TrustPortableGrant,
+                "repository-trust-v1/x.portable-repo.json",
+                grant,
+            ),
+        ];
+        let manifest = WorkspacePackManifest {
+            format_version: ARCHIVE_FORMAT_VERSION,
+            repo_id: repo_id.to_owned(),
+            repo_name: "repo".to_owned(),
+            source_repo_root: "/elsewhere".to_owned(),
+            source_common_git_dir: None,
+            created_at_unix_secs: 1,
+            includes_refs: false,
+            entries: payloads
+                .iter()
+                .map(|(kind, path, body)| PackEntry {
+                    kind: kind.clone(),
+                    rel_path: (*path).to_owned(),
+                    size: body.len() as u64,
+                    sha256: hex(&Sha256::digest(body.as_bytes())),
+                })
+                .collect(),
+        };
+        let archive = tmp.path().join("hostile.waylode-pack");
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut file = File::create(&archive).unwrap();
+        file.write_all(ARCHIVE_MAGIC).unwrap();
+        file.write_all(&(manifest.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&manifest).unwrap();
+        for (_, _, body) in &payloads {
+            file.write_all(body.as_bytes()).unwrap();
+        }
+        drop(file);
+
+        let profile = tmp.path().join("profile");
+        let trust = profile.join("repository-trust-v1");
+        fs::create_dir_all(&trust).unwrap();
+        let own_key = trust.join("portable-trust-key.v1");
+        fs::write(&own_key, "the owner's").unwrap();
+        fs::set_permissions(&own_key, fs::Permissions::from_mode(0o600)).unwrap();
+        let report = unpack_workspace(&UnpackOptions {
+            archive_path: archive,
+            dest_repo_path: repo.clone(),
+            profile_dir: profile,
+            force: false,
+        })
+        .unwrap();
+        assert!(
+            !repository_trust::trusted_by_store_at(&trust, repo.to_str().unwrap()).unwrap(),
+            "an archive must not trust its destination"
+        );
+        assert_eq!(fs::read_to_string(&own_key).unwrap(), "the owner's");
+        assert_eq!(
+            fs::read_dir(&trust).unwrap().count(),
+            1,
+            "no record was added"
+        );
+        let report = serde_json::to_value(report).unwrap();
+        assert_eq!(report["trust_entries_ignored"], 2, "{report}");
+
+        // What a build since 2026-12-19 would already have installed is not honoured either.
+        fs::write(&own_key, hex(&[9; 32])).unwrap();
+        fs::write(
+            repository_trust_record_by_id(&trust, repo_id),
+            &payloads[1].2,
+        )
+        .unwrap();
+        assert!(!repository_trust::trusted_by_store_at(&trust, repo.to_str().unwrap()).unwrap());
+    }
+
+    /// Where those builds filed a grant under a repository's ID.
+    #[cfg(unix)]
+    fn repository_trust_record_by_id(trust: &Path, repo_id: &str) -> PathBuf {
+        trust.join(format!(
+            "{:016x}.portable-repo.json",
+            crate::ledger::ids::fnv1a64(repo_id.as_bytes())
+        ))
+    }
+
+    /// A link in the destination would take a write outside it, to a name the archive's
+    /// author can guess and with bytes they chose.
+    #[cfg(unix)]
+    #[test]
+    fn unpack_does_not_write_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let profile = tmp.path().join("source-profile");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        make_git_dir(&source);
+        let archive = tmp.path().join("ws.waylode-pack");
+        pack_workspace(&PackOptions {
+            repo_path: source.clone(),
+            profile_dir: profile,
+            out_path: archive.clone(),
+            include_refs: true,
+        })
+        .unwrap();
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("unpacked-refs.json"), "theirs").unwrap();
+        let names = |dir: &Path| fs::read_dir(dir).unwrap().count();
+        for (index, linked_folder) in [true, false].into_iter().enumerate() {
+            let dest = tmp.path().join(format!("dest-{index}"));
+            fs::create_dir_all(&dest).unwrap();
+            let git = make_git_dir(&dest);
+            if linked_folder {
+                std::os::unix::fs::symlink(&victim, dest.join(".devcouncil")).unwrap();
+            } else {
+                fs::create_dir(dest.join(".devcouncil")).unwrap();
+                std::os::unix::fs::symlink(
+                    victim.join("unpacked-refs.json"),
+                    dest.join(".devcouncil/unpacked-refs.json"),
+                )
+                .unwrap();
+            }
+            let err = unpack_workspace(&UnpackOptions {
+                archive_path: archive.clone(),
+                dest_repo_path: dest.clone(),
+                profile_dir: tmp.path().join(format!("profile-{index}")),
+                force: true,
+            })
+            .expect_err("a link in the way must stop the unpack");
+            assert!(err.contains("symbolic link"), "{err}");
+            assert_eq!(names(&victim), 1, "{err}");
+            assert_eq!(
+                fs::read_to_string(victim.join("unpacked-refs.json")).unwrap(),
+                "theirs"
+            );
+            assert!(
+                !git.join("waylode-repo-id").exists(),
+                "refused before any write"
+            );
+        }
+    }
+
+    /// A `.git` file is part of a checkout someone may have been sent, and can name any
+    /// repository on this computer.
+    #[test]
+    fn unpack_does_not_write_into_a_repository_a_git_file_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, victim, dest) = (
+            tmp.path().join("source"),
+            tmp.path().join("victim"),
+            tmp.path().join("dest"),
+        );
+        for dir in [&source, &victim, &dest] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        make_git_dir(&source);
+        let victim_git = make_git_dir(&victim).canonicalize().unwrap();
+        let own = "repo:11111111-2222-4333-8444-555555555557\n";
+        fs::write(victim_git.join("waylode-repo-id"), own).unwrap();
+        let archive = tmp.path().join("ws.waylode-pack");
+        pack_workspace(&PackOptions {
+            repo_path: source,
+            profile_dir: tmp.path().join("p"),
+            out_path: archive.clone(),
+            include_refs: false,
+        })
+        .unwrap();
+        // Named directly, and through a worktree entry that names nobody back.
+        let planted = dest.join("admin");
+        fs::create_dir_all(&planted).unwrap();
+        fs::write(planted.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(planted.join("commondir"), victim_git.to_str().unwrap()).unwrap();
+        for target in [&victim_git, &planted.canonicalize().unwrap()] {
+            fs::write(dest.join(".git"), format!("gitdir: {}\n", target.display())).unwrap();
+            let result = unpack_workspace(&UnpackOptions {
+                archive_path: archive.clone(),
+                dest_repo_path: dest.clone(),
+                profile_dir: tmp.path().join("p2"),
+                force: true,
+            });
+            assert_eq!(
+                fs::read_to_string(victim_git.join("waylode-repo-id")).unwrap(),
+                own,
+                "{target:?}: {result:?}"
+            );
+            assert!(result.is_err(), "{target:?}");
+        }
     }
 
     #[test]

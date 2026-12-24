@@ -557,7 +557,7 @@ pub fn build_work_snapshot_with_collision_deadline(
 mod tests {
     use super::*;
     use crate::test_support::git_in;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn make_multi_worktree_fixture(
         linked_count: usize,
@@ -597,6 +597,16 @@ mod tests {
         }
 
         (dir, main_canon, worktrees)
+    }
+
+    /// The entry for `worktree`. A worktree is listed as Git names it, which on Windows is
+    /// not how `canonicalize` spells the same directory.
+    fn listed<'a, T>(by_path: &'a HashMap<String, T>, worktree: &str) -> Option<&'a T> {
+        let worktree = crate::engine::process::canonicalize_plain(Path::new(worktree)).ok()?;
+        by_path
+            .iter()
+            .find(|(path, _)| Path::new(path) == worktree)
+            .map(|(_, value)| value)
     }
 
     #[test]
@@ -716,9 +726,7 @@ mod tests {
         assert_eq!(snap_ops.failed, 0);
         assert!(!snap_ops.truncated);
         assert_eq!(
-            snap_ops
-                .by_path
-                .get(&wt3.to_string_lossy().into_owned())
+            listed(&snap_ops.by_path, &wt3.to_string_lossy())
                 .and_then(|o| o.as_ref())
                 .map(|o| o.kind),
             Some(crate::engine::repo_op::OperationKind::Merge)
@@ -728,11 +736,11 @@ mod tests {
         let snap_binds = snap.bindings.value.as_ref().unwrap();
         assert_eq!(snap_binds.by_path, ind_bindings);
         assert_eq!(
-            snap_binds.by_path.get(&wt1).map(String::as_str),
+            listed(&snap_binds.by_path, &wt1).map(String::as_str),
             Some("TASK-ALPHA")
         );
         assert_eq!(
-            snap_binds.by_path.get(&wt2).map(String::as_str),
+            listed(&snap_binds.by_path, &wt2).map(String::as_str),
             Some("TASK-BETA")
         );
         assert_eq!(snap_binds.failed, 0);

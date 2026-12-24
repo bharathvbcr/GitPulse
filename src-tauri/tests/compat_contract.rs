@@ -9,19 +9,22 @@
 //! directly and produces verdicts identical to the canonical golden vectors
 //! and live DevCouncil companion binaries (`devmap`, `dcstore`).
 
+mod common;
+
 use std::path::Path;
 
-use serde::Deserialize;
 use waylode_lib::tool_install::compat::{
     verify_binary, COMPAT_MANIFEST_DIGEST, EMBEDDED_MANIFEST_JSON, ENV_COMPAT_BINARY,
 };
 
-#[derive(Debug, Deserialize)]
+#[cfg(unix)]
+#[derive(Debug, serde::Deserialize)]
 struct GoldenFile {
     vectors: Vec<GoldenVector>,
 }
 
-#[derive(Debug, Deserialize)]
+#[cfg(unix)]
+#[derive(Debug, serde::Deserialize)]
 struct GoldenVector {
     id: String,
     binary: String,
@@ -37,6 +40,7 @@ struct GoldenVector {
 
 #[test]
 fn embedded_manifest_matches_shared_contracts() {
+    common::unmetered_spawns();
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let v1_disk = std::fs::read_to_string(
         repo_root.join("packages/shared-contracts/schema-versions/v1.json"),
@@ -60,14 +64,13 @@ fn embedded_manifest_matches_shared_contracts() {
 #[cfg(unix)]
 #[test]
 fn golden_vectors_match_embedded_verifier_without_dc_compat() {
+    common::unmetered_spawns();
     use std::os::unix::fs::PermissionsExt;
 
-    let prev_compat = std::env::var(ENV_COMPAT_BINARY).ok();
-    let prev_path = std::env::var("PATH").ok();
-    unsafe {
-        std::env::remove_var(ENV_COMPAT_BINARY);
-        std::env::set_var("PATH", "");
-    }
+    let serial = common::env::env_serial();
+    let _env = common::env::bind_env(&serial)
+        .remove(ENV_COMPAT_BINARY)
+        .set("PATH", "");
 
     let vectors_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../protocols/schema-versions/compat-golden-vectors.json");
@@ -121,22 +124,15 @@ fn golden_vectors_match_embedded_verifier_without_dc_compat() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
-    if let Some(v) = prev_compat {
-        unsafe { std::env::set_var(ENV_COMPAT_BINARY, v) };
-    }
-    if let Some(v) = prev_path {
-        unsafe { std::env::set_var("PATH", v) };
-    }
 }
 
 #[test]
 fn live_companion_binaries_verify_without_dc_compat() {
-    let prev_compat = std::env::var(ENV_COMPAT_BINARY).ok();
-    let prev_path = std::env::var("PATH").ok();
-    unsafe {
-        std::env::remove_var(ENV_COMPAT_BINARY);
-        std::env::set_var("PATH", "");
-    }
+    common::unmetered_spawns();
+    let serial = common::env::env_serial();
+    let _env = common::env::bind_env(&serial)
+        .remove(ENV_COMPAT_BINARY)
+        .set("PATH", "");
 
     let devmap_bin = std::env::var("WAYLODE_LIVE_DEVMAP_BIN").ok().or_else(|| {
         let cand =
@@ -166,12 +162,5 @@ fn live_companion_binaries_verify_without_dc_compat() {
             "expected live dcstore to be compatible, got: {:?}",
             res
         );
-    }
-
-    if let Some(v) = prev_compat {
-        unsafe { std::env::set_var(ENV_COMPAT_BINARY, v) };
-    }
-    if let Some(v) = prev_path {
-        unsafe { std::env::set_var("PATH", v) };
     }
 }

@@ -1273,7 +1273,6 @@ fn answer_command_line() -> Option<Vec<String>> {
 }
 
 fn main() {
-    waylode_lib::cred_broker::declare_broker_reader();
     // Agent and scheduled work: shed before the app the user is looking at is
     // deferred, on every thread this process starts. First, so no thread has
     // already been given the app's default.
@@ -1286,6 +1285,8 @@ fn main() {
     // And from the per-user spawn budget every GitPulse process shares, before
     // any spawn builds the gate.
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    // A flag as well, asked when a credential is first read.
+    waylode_lib::cred_broker::declare_broker_reader();
     // Both switches above only set a flag. Everything below logs, spawns or
     // arms a handler, and none of it applies to printing a usage line.
     let command = answer_command_line();
@@ -1678,7 +1679,10 @@ fn find_tool<'a>(catalog: &'a [Value], name: &str) -> Result<&'a Value, String> 
     catalog
         .iter()
         .find(|tool| tool["name"] == canonical.as_ref())
-        .ok_or_else(|| format!("unknown tool {name:?}; `waylode-mcp tools` lists them"))
+        .ok_or_else(|| {
+            mcp::person_only_refusal(canonical.as_ref())
+                .unwrap_or_else(|| format!("unknown tool {name:?}; `waylode-mcp tools` lists them"))
+        })
 }
 
 /// A tool runs without `--write` only when it declares itself read-only.
@@ -2853,6 +2857,10 @@ mod cli_tests {
             (&["call"][..], "needs a tool name"),
             (&["call", "--write"], "needs a tool name"),
             (&["call", "waylode_nope"], "unknown tool"),
+            (
+                &["call", "waylode_best_of_n_start", "--write"],
+                "a person starts and decides races",
+            ),
             (&["call", "waylode_status", "--yes"], "unknown option"),
             (&["call", "waylode_status", "repo_path"], "key=value"),
             (&["describe"], "exactly one"),

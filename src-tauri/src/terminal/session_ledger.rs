@@ -25,7 +25,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -90,6 +90,10 @@ pub struct TerminalResume {
     pub session_id: String,
     #[serde(default)]
     pub fork: bool,
+    /// The person was told that an older terminal host could not be asked whether
+    /// it still runs this conversation, and reopens it regardless.
+    #[serde(default)]
+    pub acknowledge_uncertain: bool,
 }
 
 /// Recovery row projected to the frontend "Reopen N agents" banner and Health.
@@ -108,6 +112,10 @@ pub struct SessionLedgerOffer {
     pub end_state: SessionEndState,
     pub signal: Option<String>,
     pub resumable: bool,
+    /// Not `resumable` only because an older terminal host could not be asked
+    /// whether it still runs this: a person may reopen it once told so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
     pub reason: Option<String>,
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +138,10 @@ pub struct SessionLedgerView {
     /// empty offer list is then "not known", not "nothing to recover".
     #[serde(default)]
     pub reconcile_pending: bool,
+    /// Why nothing of this run is saved: the list could not be opened. Absent
+    /// while saving works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_saved: Option<String>,
 }
 
 /// What hosts other than the current one hold, as startup reconcile needs it.
@@ -328,6 +340,8 @@ pub struct SpawnHints {
     pub native_id: Option<String>,
     pub mode: Option<String>,
     pub reopen_row_id: Option<String>,
+    /// The earlier conversation it continues, unless as a fork.
+    pub resumes: Option<Resumes>,
     /// The logical launcher, named by the caller that chose it. It is never
     /// read back from the spawned program, whose name says nothing about what
     /// the caller meant it to be (an ssh tab for a remote agent is a Claude
@@ -336,6 +350,15 @@ pub struct SpawnHints {
     pub launcher: Option<super::session_identity::Launcher>,
     /// Where the session runs. Absent means this Mac.
     pub placement: Option<super::session_identity::Placement>,
+}
+
+/// A conversation a new session continues, by its id and the row it was found in.
+#[derive(Debug, Clone, Default)]
+pub struct Resumes {
+    pub conversation: String,
+    pub row_id: Option<String>,
+    /// See [`TerminalResume::acknowledge_uncertain`]. Never set for an agent.
+    pub acknowledged: bool,
 }
 
 struct LedgerState {
@@ -379,7 +402,26 @@ impl PendingFlush {
             std::mem::take(&mut self.delete_ids),
         )
     }
+
+    /// Puts back what a failed write took. A change queued for the same row in
+    /// the meantime is newer and wins.
+    fn requeue(&mut self, upsert_ids: HashSet<String>, delete_ids: HashSet<String>) {
+        for id in upsert_ids {
+            if !self.delete_ids.contains(&id) {
+                self.upsert_ids.insert(id);
+            }
+        }
+        for id in delete_ids {
+            if !self.upsert_ids.contains(&id) {
+                self.delete_ids.insert(id);
+            }
+        }
+    }
 }
+
+/// How long the flusher waits after a write that failed, so a database that
+/// stays unwritable is retried without a busy loop.
+const FLUSH_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Thread-safe, bounded durable store for hosted terminal tab recovery rows.
 ///
@@ -416,6 +458,8 @@ pub struct SessionLedger {
     /// (or may hold) them: terminal id to the reason shown. Rebuilt on every
     /// reconcile, never persisted.
     elsewhere: Mutex<HashMap<String, &'static str>>,
+    /// Sessions that were `running` when the ledger opened: an earlier app's.
+    carried: HashSet<String>,
 }
 
 impl Drop for SessionLedger {
@@ -470,6 +514,7 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            carried: HashSet::new(),
         }
     }
 
@@ -482,7 +527,17 @@ impl SessionLedger {
         let _ = crate::path_layout::resolve_state_entry(SESSION_LEDGER_FILE);
         match crate::path_layout::resolve_state_entry(SESSION_LEDGER_DB_FILE) {
             Some(path) => Self::open(path),
-            None => Self::in_memory(),
+            None => {
+                let error = "there is no folder to keep it in; set HOME".to_string();
+                log::warn!(target: "terminal", "the session ledger is not saved: {error}");
+                let ledger = Self::in_memory();
+                ledger
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .load_error = Some(error);
+                ledger
+            }
         }
     }
 
@@ -528,7 +583,11 @@ impl SessionLedger {
                         deferred_deletes.extend(evicted.iter().map(|e| entry_row_id(e).to_owned()));
                     }
                 }
-                (Some(Arc::new(Mutex::new(loaded.conn))), entries, None)
+                (
+                    Some(Arc::new(Mutex::new(loaded.conn))),
+                    entries,
+                    loaded.import_error,
+                )
             }
             Err(error) => {
                 log::warn!(
@@ -539,7 +598,7 @@ impl SessionLedger {
                 (None, Vec::new(), Some(error))
             }
         };
-
+        let carried = running_ids(&entries);
         let ledger = Self {
             path: Some(db_path),
             state: Arc::new(RwLock::new(LedgerState {
@@ -557,6 +616,7 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            carried,
         };
 
         if !deferred_upserts.is_empty() || !deferred_deletes.is_empty() {
@@ -1217,8 +1277,16 @@ impl SessionLedger {
 
     /// Marks every non-withdrawn `Running` row as [`SessionEndState::AppQuit`]
     /// synchronously and commits them in a single SQLite transaction before
-    /// teardown sends `SIGHUP`.
+    /// teardown sends `SIGHUP`. A session that runs on another host, or may, does
+    /// not end with this app: its row stays `running`, and the next launch asks
+    /// that host again.
     pub fn mark_app_quit(&self) -> usize {
+        self.mark_app_quit_with(&HashSet::new())
+    }
+
+    /// [`Self::mark_app_quit`], given the sessions this app's own host lists:
+    /// they end with it, also when the ledger was never reconciled.
+    pub fn mark_app_quit_with(&self, own: &HashSet<String>) -> usize {
         let (count, dirty_ids) = {
             let mut guard = self
                 .state
@@ -1247,9 +1315,17 @@ impl SessionLedger {
                 dirty_ids.extend(confirm_reopen(&mut guard.entries, &id));
             }
             dirty_ids.extend(settle_reopens(&mut guard.entries, now));
+            let elsewhere = self.elsewhere_ids();
+            let unsettled = self.reconcile_pending();
             for entry in &mut guard.entries {
                 let Entry::Valid(row) = entry else { continue };
                 if row.withdrawn || row.end_state != SessionEndState::Running {
+                    continue;
+                }
+                if row.terminal_id.as_deref().is_some_and(|id| {
+                    elsewhere.contains(id)
+                        || (unsettled && self.carried.contains(id) && !own.contains(id))
+                }) {
                     continue;
                 }
                 row.end_state = SessionEndState::AppQuit;
@@ -1479,6 +1555,74 @@ impl SessionLedger {
         live_terminal_ids: &HashSet<String>,
         foreign: &ForeignHolds,
     ) -> usize {
+        self.settle(live_terminal_ids, foreign, None)
+    }
+
+    /// The sessions of rows that are `running` now.
+    pub fn running_terminal_ids(&self) -> HashSet<String> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        running_ids(&guard.entries)
+    }
+
+    /// The sessions the last reconcile left to another host.
+    pub fn elsewhere_ids(&self) -> HashSet<String> {
+        self.elsewhere
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Why the row is not this app's to reopen, when the last reconcile left its
+    /// session to another host.
+    fn elsewhere_reason(&self, row: &StoredRow) -> Option<&'static str> {
+        if row.withdrawn || row.end_state != SessionEndState::Running {
+            return None;
+        }
+        self.elsewhere
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(row.terminal_id.as_deref()?)
+            .copied()
+    }
+
+    /// The terminals of the conversation `resumes` that the last reconcile left to
+    /// another host.
+    pub(crate) fn left_elsewhere(&self, resumes: &Resumes) -> HashSet<String> {
+        let named = |row: &StoredRow| {
+            resumes.row_id.as_deref() == Some(row.row_id.as_str())
+                || conversation_key(row)
+                    .is_some_and(|(_, id)| id.eq_ignore_ascii_case(&resumes.conversation))
+        };
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Valid(row) if named(row) && self.elsewhere_reason(row).is_some() => {
+                    row.terminal_id.clone()
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// [`Self::reconcile_startup_with`] for the sessions in `only`, when given:
+    /// a caller names those it knew before it asked for `live_terminal_ids`, so
+    /// one started since is not taken for lost.
+    pub fn settle(
+        &self,
+        live_terminal_ids: &HashSet<String>,
+        foreign: &ForeignHolds,
+        only: Option<&HashSet<String>>,
+    ) -> usize {
         let (count, dirty_ids, elsewhere) = {
             let mut guard = self
                 .state
@@ -1499,6 +1643,12 @@ impl SessionLedger {
             for entry in &mut guard.entries {
                 let Entry::Valid(row) = entry else { continue };
                 if row.withdrawn || row.end_state != SessionEndState::Running {
+                    continue;
+                }
+                let named = |ids: &HashSet<String>| {
+                    row.terminal_id.as_deref().is_none_or(|id| ids.contains(id))
+                };
+                if !only.is_none_or(named) {
                     continue;
                 }
                 let still_alive = row
@@ -1664,7 +1814,11 @@ impl SessionLedger {
                         } else if row.last_error.take().is_some() {
                             dirty_id = Some(row.row_id.clone());
                         }
-                        found = Some(project_valid_row_with_status(row, check));
+                        let offer = project_valid_row_with_status(row, check);
+                        found = Some(match self.elsewhere_reason(row) {
+                            Some(reason) => offer_elsewhere(offer, reason),
+                            None => offer,
+                        });
                         break;
                     }
                     _ => {}
@@ -1735,17 +1889,30 @@ impl SessionLedger {
                 _ => None,
             })
             .collect();
-        let elsewhere = self
-            .elsewhere
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         let mut offers = Vec::new();
         if let Some(err) = &guard.load_error {
             offers.push(project_corrupt_row("corrupt-ledger-file", err));
         }
         // Cache repeated (provider, session_id) transcript filesystem probes within one view build.
         let mut cache: HashMap<(String, String), conversation::Transcript> = HashMap::new();
+        let mut offer_of = |row: &StoredRow| {
+            project_valid_row(row, |prov, sid| {
+                conversation::check_session_resumability_with(
+                    prov,
+                    Some(sid),
+                    Path::new(&row.cwd),
+                    |p, s| {
+                        let key = (p.to_owned(), s.to_owned());
+                        if let Some(hit) = cache.get(&key) {
+                            return clone_transcript(hit);
+                        }
+                        let fresh = probe(p, s);
+                        cache.insert(key, clone_transcript(&fresh));
+                        fresh
+                    },
+                )
+            })
+        };
         // One offer per conversation: the newest row of any state wins, and a
         // conversation that is running again offers nothing. A conversation
         // continued in a later tab that then ended cleanly, or was closed,
@@ -1774,21 +1941,12 @@ impl SessionLedger {
                     if is_failed_reopen(row) {
                         continue;
                     }
-                    // Alive on a host this one is not: shown, never reopenable
-                    // (a second copy would resume the same conversation twice).
-                    if !row.withdrawn && row.end_state == SessionEndState::Running {
-                        if let Some(reason) =
-                            row.terminal_id.as_deref().and_then(|id| elsewhere.get(id))
-                        {
-                            offers.push(project_valid_row_with_status(
-                                row,
-                                conversation::ProviderResumability {
-                                    resumable: false,
-                                    reason: Some((*reason).to_owned()),
-                                },
-                            ));
-                            continue;
+                    // Alive on a host this one is not, or perhaps: shown.
+                    if let Some(reason) = self.elsewhere_reason(row) {
+                        if !reopening.contains(row.row_id.as_str()) {
+                            offers.push(offer_elsewhere(offer_of(row), reason));
                         }
+                        continue;
                     }
                     let newest = conversation_key(row).is_none_or(|key| taken.insert(key));
                     if !newest
@@ -1798,23 +1956,7 @@ impl SessionLedger {
                     {
                         continue;
                     }
-                    let offer = project_valid_row(row, |prov, sid| {
-                        conversation::check_session_resumability_with(
-                            prov,
-                            Some(sid),
-                            Path::new(&row.cwd),
-                            |p, s| {
-                                let key = (p.to_owned(), s.to_owned());
-                                if let Some(hit) = cache.get(&key) {
-                                    return clone_transcript(hit);
-                                }
-                                let fresh = probe(p, s);
-                                cache.insert(key, clone_transcript(&fresh));
-                                fresh
-                            },
-                        )
-                    });
-                    offers.push(offer);
+                    offers.push(offer_of(row));
                 }
             }
         }
@@ -1828,6 +1970,7 @@ impl SessionLedger {
             reopenable_count,
             unreadable_count,
             reconcile_pending: self.reconcile_pending(),
+            not_saved: guard.load_error.clone().filter(|_| self.db.is_none()),
         }
     }
 
@@ -1939,9 +2082,10 @@ impl SessionLedger {
         let state = self.state.clone();
         let pending_flush = self.pending_flush.clone();
         let path_for_log = self.path.clone();
-        match std::thread::Builder::new()
-            .name("session-ledger-flusher".into())
-            .spawn(move || loop {
+        match crate::supervisor::spawn_one_of_many(
+            "session-ledger-flusher",
+            "session-ledger-flusher",
+            move || loop {
                 {
                     let (lock, cvar) = &*pending_flush;
                     let mut pending = lock
@@ -1956,8 +2100,28 @@ impl SessionLedger {
                         break;
                     }
                 }
-                flush_dirty_to_sqlite(&db, &state, &pending_flush, [], [], path_for_log.as_deref());
-            }) {
+                if !flush_dirty_to_sqlite(
+                    &db,
+                    &state,
+                    &pending_flush,
+                    [],
+                    [],
+                    path_for_log.as_deref(),
+                ) {
+                    // Closing makes its own last attempt after this thread ends.
+                    let (lock, cvar) = &*pending_flush;
+                    let pending = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let (pending, _) = cvar
+                        .wait_timeout_while(pending, FLUSH_RETRY_DELAY, |p| !p.shutdown)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if pending.shutdown {
+                        break;
+                    }
+                }
+            },
+        ) {
             Ok(handle) => {
                 *slot = Some(handle);
             }
@@ -2131,6 +2295,18 @@ fn settle_reopens(entries: &mut [Entry], now: u64) -> Vec<String> {
     dirty
 }
 
+fn running_ids(entries: &[Entry]) -> HashSet<String> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Valid(row) if !row.withdrawn && row.end_state == SessionEndState::Running => {
+                row.terminal_id.clone()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn is_offer_end_state(state: SessionEndState) -> bool {
     matches!(
         state,
@@ -2197,6 +2373,7 @@ fn project_corrupt_row(row_id: &str, detail: &str) -> SessionLedgerOffer {
         end_state: SessionEndState::Unreadable,
         signal: None,
         resumable: false,
+        unverified: false,
         reason: Some("unreadable".to_owned()),
         last_error: Some(detail.to_owned()),
         title: None,
@@ -2362,10 +2539,22 @@ fn project_valid_row_with_status(
         end_state: row.end_state,
         signal: row.signal.clone(),
         resumable: status.resumable,
+        unverified: false,
         reason,
         last_error: row.last_error.clone(),
         title: row.title.clone(),
         parent_row_id: row.parent_row_id.clone(),
+    }
+}
+
+/// The offer of a session left to another host for `reason`: a second copy would
+/// resume the same conversation twice.
+fn offer_elsewhere(offer: SessionLedgerOffer, reason: &str) -> SessionLedgerOffer {
+    SessionLedgerOffer {
+        unverified: offer.resumable && reason == UNVERIFIED_HOST_REASON,
+        resumable: false,
+        reason: Some(reason.to_owned()),
+        ..offer
     }
 }
 
@@ -2587,11 +2776,25 @@ fn load_entries(path: &Path) -> Result<(Vec<Entry>, Vec<Entry>), String> {
         }
         Err(error) => return Err(format!("could not stat {}: {error}", path.display())),
     }
-    let contents = fs::read_to_string(path)
-        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let contents =
+        fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
     let mut entries = Vec::new();
     let mut seen_corrupt: HashSet<String> = HashSet::new();
-    for (idx, line) in contents.lines().enumerate() {
+    for (idx, raw) in contents.split(|byte| *byte == b'\n').enumerate() {
+        let line = match std::str::from_utf8(raw) {
+            Ok(line) => line,
+            Err(error) => {
+                let lossy = String::from_utf8_lossy(raw);
+                let trimmed = lossy.trim();
+                let row_id = unique_corrupt_id(idx, trimmed, &mut seen_corrupt);
+                entries.push(Entry::Corrupt {
+                    row_id,
+                    raw_line: sanitize_raw_line(trimmed),
+                    detail: format!("line {} is not valid UTF-8: {error}", idx + 1),
+                });
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -2818,6 +3021,8 @@ struct LoadedSqliteStore {
     entries: Vec<Entry>,
     imported_legacy: bool,
     repaired_during_import: usize,
+    /// Why the JSONL ledger could not be imported, if it could not.
+    import_error: Option<String>,
 }
 
 fn resolve_db_and_legacy_paths(requested: &Path) -> (PathBuf, Option<PathBuf>) {
@@ -2878,7 +3083,7 @@ fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
 fn ensure_private_sqlite_files(db_path: &Path) -> Result<(), String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if !db_path.exists() {
-        let file = OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
@@ -3077,6 +3282,63 @@ fn upsert_entry_stmt(stmt: &mut rusqlite::Statement<'_>, entry: &Entry) -> Resul
     Ok(())
 }
 
+fn decode_sqlite_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
+    let row_id: String = r.get(0)?;
+    let entry_kind: String = r.get(1)?;
+    let schema_v: i64 = r.get(2)?;
+    match entry_kind.as_str() {
+        "valid" => {
+            let end_state_raw: String = r.get(12)?;
+            let end_state = str_to_end_state(&end_state_raw).unwrap_or(SessionEndState::Lost);
+            let closed_by_raw: Option<String> = r.get(19)?;
+            let closed_by = closed_by_raw.as_deref().and_then(str_to_kill_origin);
+            let started_at: i64 = r.get::<_, Option<i64>>(10)?.unwrap_or(0);
+            let ended_at: Option<i64> = r.get(11)?;
+            Ok(Entry::Valid(Box::new(StoredRow {
+                v: u32::try_from(schema_v).unwrap_or(LEDGER_SCHEMA_VERSION),
+                row_id,
+                terminal_id: r.get(3)?,
+                launcher: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                native_id: r.get(5)?,
+                repo_path: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                start_dir: r.get(7)?,
+                cwd: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                mode: r.get(9)?,
+                started_at: u64::try_from(started_at).unwrap_or(0),
+                ended_at: ended_at.and_then(|v| u64::try_from(v).ok()),
+                end_state,
+                signal: r.get(13)?,
+                exit_code: r.get(14)?,
+                last_error: r.get(15)?,
+                title: r.get(16)?,
+                title_pinned: r.get::<_, i64>(17)? != 0,
+                withdrawn: r.get::<_, i64>(18)? != 0,
+                closed_by,
+                protected: r.get::<_, i64>(20)? != 0,
+                resume_unconfirmed: r.get::<_, i64>(21)? != 0,
+                resumes_row_id: r.get(22)?,
+                parent_row_id: r.get(23)?,
+                repo_id: r.get(24)?,
+                start_dir_rel: r.get(25)?,
+                cwd_rel: r.get(26)?,
+            })))
+        }
+        "unsupported_version" => Ok(Entry::UnsupportedVersion {
+            row_id,
+            version: u32::try_from(schema_v).unwrap_or(u32::MAX),
+            raw_line: r.get::<_, Option<String>>(27)?.unwrap_or_default(),
+            detail: r.get::<_, Option<String>>(28)?.unwrap_or_default(),
+        }),
+        _ => Ok(Entry::Corrupt {
+            row_id,
+            raw_line: r.get::<_, Option<String>>(27)?.unwrap_or_default(),
+            detail: r.get::<_, Option<String>>(28)?.unwrap_or_default(),
+        }),
+    }
+}
+
+/// Every saved row, oldest first. A row that cannot be decoded is listed as
+/// unreadable; it does not keep the others from being read.
 fn load_sqlite_entries(conn: &Connection) -> Result<Vec<Entry>, String> {
     let mut stmt = conn
         .prepare(
@@ -3085,73 +3347,89 @@ fn load_sqlite_entries(conn: &Connection) -> Result<Vec<Entry>, String> {
                 repo_path, start_dir, cwd, mode, started_at, ended_at, end_state,
                 signal, exit_code, last_error, title, title_pinned, withdrawn,
                 closed_by, protected, resume_unconfirmed, resumes_row_id, parent_row_id,
-                repo_id, start_dir_rel, cwd_rel, raw_line, detail
+                repo_id, start_dir_rel, cwd_rel, raw_line, detail, seq
              FROM session_ledger_rows
              ORDER BY seq ASC",
         )
         .map_err(|e| format!("cannot prepare session ledger query: {e}"))?;
     let rows = stmt
         .query_map([], |r| {
-            let row_id: String = r.get(0)?;
-            let entry_kind: String = r.get(1)?;
-            let schema_v: i64 = r.get(2)?;
-            match entry_kind.as_str() {
-                "valid" => {
-                    let end_state_raw: String = r.get(12)?;
-                    let end_state =
-                        str_to_end_state(&end_state_raw).unwrap_or(SessionEndState::Lost);
-                    let closed_by_raw: Option<String> = r.get(19)?;
-                    let closed_by = closed_by_raw.as_deref().and_then(str_to_kill_origin);
-                    let started_at: i64 = r.get::<_, Option<i64>>(10)?.unwrap_or(0);
-                    let ended_at: Option<i64> = r.get(11)?;
-                    Ok(Entry::Valid(Box::new(StoredRow {
-                        v: u32::try_from(schema_v).unwrap_or(LEDGER_SCHEMA_VERSION),
-                        row_id,
-                        terminal_id: r.get(3)?,
-                        launcher: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                        native_id: r.get(5)?,
-                        repo_path: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                        start_dir: r.get(7)?,
-                        cwd: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
-                        mode: r.get(9)?,
-                        started_at: u64::try_from(started_at).unwrap_or(0),
-                        ended_at: ended_at.and_then(|v| u64::try_from(v).ok()),
-                        end_state,
-                        signal: r.get(13)?,
-                        exit_code: r.get(14)?,
-                        last_error: r.get(15)?,
-                        title: r.get(16)?,
-                        title_pinned: r.get::<_, i64>(17)? != 0,
-                        withdrawn: r.get::<_, i64>(18)? != 0,
-                        closed_by,
-                        protected: r.get::<_, i64>(20)? != 0,
-                        resume_unconfirmed: r.get::<_, i64>(21)? != 0,
-                        resumes_row_id: r.get(22)?,
-                        parent_row_id: r.get(23)?,
-                        repo_id: r.get(24)?,
-                        start_dir_rel: r.get(25)?,
-                        cwd_rel: r.get(26)?,
-                    })))
+            Ok(decode_sqlite_row(r).unwrap_or_else(|error| {
+                let seq: i64 = r.get(29).unwrap_or_default();
+                Entry::Corrupt {
+                    row_id: r.get(0).unwrap_or_else(|_| format!("unreadable-row-{seq}")),
+                    raw_line: String::new(),
+                    detail: format!("saved session row {seq} could not be read: {error}"),
                 }
-                "unsupported_version" => Ok(Entry::UnsupportedVersion {
-                    row_id,
-                    version: u32::try_from(schema_v).unwrap_or(u32::MAX),
-                    raw_line: r.get::<_, Option<String>>(27)?.unwrap_or_default(),
-                    detail: r.get::<_, Option<String>>(28)?.unwrap_or_default(),
-                }),
-                _ => Ok(Entry::Corrupt {
-                    row_id,
-                    raw_line: r.get::<_, Option<String>>(27)?.unwrap_or_default(),
-                    detail: r.get::<_, Option<String>>(28)?.unwrap_or_default(),
-                }),
-            }
+            }))
         })
         .map_err(|e| format!("cannot query session ledger rows: {e}"))?;
     let mut entries = Vec::new();
     for item in rows {
-        entries.push(item.map_err(|e| format!("cannot decode session ledger row: {e}"))?);
+        entries.push(item.map_err(|e| format!("cannot read session ledger row: {e}"))?);
     }
     Ok(entries)
+}
+
+/// Imports the JSONL ledger in one transaction and returns how many rows were
+/// repaired. Its rows go before any the database has: an earlier launch may have
+/// saved sessions while the import failed, and the newest row speaks for a
+/// conversation.
+fn import_legacy_jsonl(
+    conn: &mut Connection,
+    legacy_path: &Path,
+    archive: Option<&RotatingJsonl>,
+) -> Result<usize, String> {
+    let (mut entries, evicted) = load_entries(legacy_path)?;
+    let repaired = repair_unobserved_entries(&mut entries).len();
+    let unreadable = entries
+        .iter()
+        .chain(&evicted)
+        .filter(|entry| matches!(entry, Entry::Corrupt { .. }))
+        .count();
+    if unreadable > 0 {
+        log::warn!(
+            target: "terminal",
+            "{unreadable} unreadable line(s) of {} were skipped; the file is left as it is",
+            legacy_path.display()
+        );
+    }
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("cannot begin legacy import transaction: {e}"))?;
+    let last_saved: Option<i64> = tx
+        .query_row("SELECT MAX(seq) FROM session_ledger_rows", [], |row| {
+            row.get(0)
+        })
+        .map_err(|e| format!("cannot query session ledger rows: {e}"))?;
+    {
+        let mut stmt = tx
+            .prepare_cached(UPSERT_ROW_SQL)
+            .map_err(|e| format!("cannot prepare import upsert: {e}"))?;
+        for entry in &entries {
+            upsert_entry_stmt(&mut stmt, entry)?;
+        }
+    }
+    if let Some(last_saved) = last_saved {
+        tx.execute(
+            "UPDATE session_ledger_rows
+             SET seq = seq + (SELECT MAX(seq) FROM session_ledger_rows)
+             WHERE seq <= ?1",
+            [last_saved],
+        )
+        .map_err(|e| format!("cannot reorder session ledger rows: {e}"))?;
+    }
+    tx.execute(
+        "INSERT INTO session_ledger_meta (key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = '1'",
+        [META_LEGACY_JSONL_IMPORTED],
+    )
+    .map_err(|e| format!("cannot record legacy import marker: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("cannot commit legacy import transaction: {e}"))?;
+    archive_evicted(archive, &evicted);
+    Ok(repaired)
 }
 
 fn open_or_init_sqlite_store(
@@ -3201,36 +3479,28 @@ fn open_or_init_sqlite_store(
 
     let mut imported_legacy = false;
     let mut repaired_during_import = 0usize;
+    let mut import_error = None;
 
     if !already_imported {
         if let Some(legacy_path) = legacy_jsonl_path {
             if fs::symlink_metadata(legacy_path).is_ok() {
-                let (mut imported_entries, evicted) = load_entries(legacy_path)?;
-                archive_evicted(archive, &evicted);
-                let repaired_ids = repair_unobserved_entries(&mut imported_entries);
-                repaired_during_import = repaired_ids.len();
-
-                let tx = conn
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(|e| format!("cannot begin legacy import transaction: {e}"))?;
-                {
-                    let mut stmt = tx
-                        .prepare_cached(UPSERT_ROW_SQL)
-                        .map_err(|e| format!("cannot prepare import upsert: {e}"))?;
-                    for entry in &imported_entries {
-                        upsert_entry_stmt(&mut stmt, entry)?;
+                match import_legacy_jsonl(&mut conn, legacy_path, archive) {
+                    Ok(repaired) => {
+                        repaired_during_import = repaired;
+                        imported_legacy = true;
+                    }
+                    // This run's sessions are still saved, and the import is
+                    // tried again at the next launch.
+                    Err(error) => {
+                        log::warn!(
+                            target: "terminal",
+                            "the earlier session list {} was not imported and is left as it is: {error}",
+                            legacy_path.display()
+                        );
+                        import_error = Some(error);
                     }
                 }
-                tx.execute(
-                    "INSERT INTO session_ledger_meta (key, value) VALUES (?1, '1')
-                     ON CONFLICT(key) DO UPDATE SET value = '1'",
-                    [META_LEGACY_JSONL_IMPORTED],
-                )
-                .map_err(|e| format!("cannot record legacy import marker: {e}"))?;
-                tx.commit()
-                    .map_err(|e| format!("cannot commit legacy import transaction: {e}"))?;
                 tighten_sqlite_sidecar_permissions(db_path);
-                imported_legacy = true;
             }
         }
     }
@@ -3241,9 +3511,12 @@ fn open_or_init_sqlite_store(
         entries,
         imported_legacy,
         repaired_during_import,
+        import_error,
     })
 }
 
+/// Writes every queued row and the extra ones in one transaction. `false` when
+/// the write failed, in which case all of them are queued again.
 fn flush_dirty_to_sqlite(
     db: &Mutex<Connection>,
     state: &RwLock<LedgerState>,
@@ -3251,7 +3524,7 @@ fn flush_dirty_to_sqlite(
     extra_upserts: impl IntoIterator<Item = String>,
     extra_deletes: impl IntoIterator<Item = String>,
     path_for_log: Option<&Path>,
-) {
+) -> bool {
     // Lock order: `db` -> `pending_flush` (brief) -> `state.read()` (brief) -> SQLite I/O.
     // Neither `state` nor `pending_flush` is ever held across SQLite disk I/O.
     let mut conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3271,7 +3544,7 @@ fn flush_dirty_to_sqlite(
         delete_ids.insert(id);
     }
     if upsert_ids.is_empty() && delete_ids.is_empty() {
-        return;
+        return true;
     }
 
     // Snapshot the latest in-memory version of only the dirty rows so a
@@ -3331,16 +3604,62 @@ fn flush_dirty_to_sqlite(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<unknown>".to_owned())
         );
-    } else if let Some(path) = path_for_log {
+        // Nothing was written: the rows stay queued for the next write.
+        pending_flush
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requeue(upsert_ids, delete_ids);
+        return false;
+    }
+    if let Some(path) = path_for_log {
         tighten_sqlite_sidecar_permissions(path);
     }
+    true
+}
+
+/// Opens a staged ledger database. It may come from someone else's archive, so
+/// nothing its schema names may run with this connection's rights.
+fn open_staged_ledger(db_path: &Path) -> Result<Connection, String> {
+    let conn =
+        Connection::open(db_path).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .and_then(|_| {
+            conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA cell_size_check = ON;")
+        })
+        .map_err(|e| format!("cannot configure {}: {e}", db_path.display()))?;
+    Ok(conn)
+}
+
+/// Builds the SQLite ledger an archived `terminal-sessions.v1.jsonl` stands for
+/// at `db_path`, which must not exist yet. A profile that already has a SQLite
+/// ledger never reads a JSONL file again, so installing the file would restore
+/// nothing.
+pub(crate) fn convert_jsonl_to_sqlite(jsonl_path: &Path, db_path: &Path) -> Result<(), String> {
+    let store = open_or_init_sqlite_store(db_path, Some(jsonl_path), None)?;
+    if let Some(error) = store.import_error {
+        return Err(error);
+    }
+    // One file is installed, so nothing may be left in the write-ahead log. Out
+    // of WAL mode, like every other installed store, a mere read of it leaves no
+    // `-wal` and `-shm` beside it either; the app turns WAL on when it opens it.
+    let mode: String = store
+        .conn
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .map_err(|e| format!("cannot checkpoint {}: {e}", db_path.display()))?;
+    if mode != "delete" {
+        return Err(format!(
+            "cannot checkpoint {}: it is in use",
+            db_path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Validates a staged SQLite session ledger file's schema version and row
 /// versions (`workspace/migrate.rs` export/import).
 pub(crate) fn validate_sqlite_session_ledger(db_path: &Path) -> Result<i64, String> {
-    let conn =
-        Connection::open(db_path).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    let conn = open_staged_ledger(db_path)?;
     let user_version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|e| format!("cannot read user_version of {}: {e}", db_path.display()))?;
@@ -3380,8 +3699,7 @@ pub(crate) fn rebind_sqlite_file_for_repo(
     let new_root_str = new_repo_root
         .to_str()
         .ok_or_else(|| "destination repository path is not valid UTF-8".to_owned())?;
-    let mut conn =
-        Connection::open(db_path).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    let mut conn = open_staged_ledger(db_path)?;
     let entries = load_sqlite_entries(&conn)?;
     let mut updated_entries: Vec<Entry> = Vec::new();
     for entry in entries {
@@ -3463,8 +3781,7 @@ pub(crate) fn rebind_sqlite_prefixes(
     new_root: &Path,
 ) -> Result<usize, String> {
     validate_sqlite_session_ledger(db_path)?;
-    let mut conn =
-        Connection::open(db_path).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    let mut conn = open_staged_ledger(db_path)?;
     let entries = load_sqlite_entries(&conn)?;
     let mut updated_entries: Vec<Entry> = Vec::new();
     for entry in entries {
@@ -5167,19 +5484,108 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_write_keeps_its_rows_queued() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SESSION_LEDGER_SCHEMA_SQL).unwrap();
+        conn.execute_batch(
+            "INSERT INTO session_ledger_meta (key, value) VALUES ('probe', '1');
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        let db = Mutex::new(conn);
+        let state = RwLock::new(LedgerState {
+            entries: Vec::new(),
+            load_error: None,
+            early_exits: std::collections::VecDeque::new(),
+        });
+        let pending = (Mutex::new(PendingFlush::default()), Condvar::new());
+        pending
+            .0
+            .lock()
+            .unwrap()
+            .enqueue([], ["row-queued".to_owned()]);
+
+        let extra = ["row-now".to_owned()];
+        assert!(!flush_dirty_to_sqlite(
+            &db,
+            &state,
+            &pending,
+            [],
+            extra,
+            None
+        ));
+        let kept = pending.0.lock().unwrap().delete_ids.clone();
+        assert_eq!(
+            kept,
+            HashSet::from(["row-queued".to_owned(), "row-now".to_owned()])
+        );
+
+        db.lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = OFF;")
+            .unwrap();
+        assert!(flush_dirty_to_sqlite(&db, &state, &pending, [], [], None));
+        assert!(pending.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_requeued_row_does_not_undo_a_newer_change() {
+        let mut pending = PendingFlush::default();
+        pending.enqueue(["back".to_owned()], ["gone".to_owned()]);
+        pending.requeue(
+            HashSet::from(["gone".to_owned()]),
+            HashSet::from(["back".to_owned()]),
+        );
+        assert_eq!(pending.upsert_ids, HashSet::from(["back".to_owned()]));
+        assert_eq!(pending.delete_ids, HashSet::from(["gone".to_owned()]));
+    }
+
+    #[test]
+    fn an_archived_jsonl_becomes_a_ledger_that_opens_with_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl_path = dir.path().join("archived.jsonl");
+        let staged = dir.path().join("staged.sqlite");
+        fs::write(
+            &jsonl_path,
+            format!(
+                r#"{{"v":1,"row_id":"row-quit","terminal_id":"t-quit","launcher":"codex","native_id":"{UUID_2}","repo_path":"/r","start_dir":null,"cwd":"/r","mode":null,"started_at":20,"ended_at":30,"end_state":"app_quit","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
+            ) + "\n",
+        )
+        .unwrap();
+        convert_jsonl_to_sqlite(&jsonl_path, &staged).unwrap();
+        validate_sqlite_session_ledger(&staged).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            assert!(
+                !sqlite_sidecar_path(&staged, suffix).exists(),
+                "reading it left a {suffix} file"
+            );
+        }
+
+        // Only the one file is installed.
+        let profile = tempfile::tempdir().unwrap();
+        let live = profile.path().join(SESSION_LEDGER_DB_FILE);
+        fs::copy(&staged, &live).unwrap();
+        let ledger = SessionLedger::open(&live);
+        assert!(ledger
+            .raw_states()
+            .iter()
+            .any(|(id, _, _)| id == "row-quit"));
+    }
+
+    #[test]
     fn legacy_jsonl_imports_once_and_preserves_corrupt_and_valid_rows() {
         let dir = tempfile::tempdir().unwrap();
         let jsonl_path = dir.path().join(SESSION_LEDGER_FILE);
         let db_path = dir.path().join(SESSION_LEDGER_DB_FILE);
         let repo = dir.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        let repo_str = repo.to_string_lossy();
+        let repo_json = serde_json::to_string(&repo.to_string_lossy()).unwrap();
 
         let unobserved_line = format!(
-            r#"{{"v":1,"row_id":"row-unobs","terminal_id":"t-unobs","launcher":"claude","native_id":"{UUID_1}","repo_path":"{repo_str}","start_dir":null,"cwd":"{repo_str}","mode":null,"started_at":10,"ended_at":15,"end_state":"exited_clean","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
+            r#"{{"v":1,"row_id":"row-unobs","terminal_id":"t-unobs","launcher":"claude","native_id":"{UUID_1}","repo_path":{repo_json},"start_dir":null,"cwd":{repo_json},"mode":null,"started_at":10,"ended_at":15,"end_state":"exited_clean","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
         );
         let quit_line = format!(
-            r#"{{"v":1,"row_id":"row-quit","terminal_id":"t-quit","launcher":"codex","native_id":"{UUID_2}","repo_path":"{repo_str}","start_dir":null,"cwd":"{repo_str}","mode":null,"started_at":20,"ended_at":30,"end_state":"app_quit","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
+            r#"{{"v":1,"row_id":"row-quit","terminal_id":"t-quit","launcher":"codex","native_id":"{UUID_2}","repo_path":{repo_json},"start_dir":null,"cwd":{repo_json},"mode":null,"started_at":20,"ended_at":30,"end_state":"app_quit","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
         );
         let corrupt_line = "{bad-json";
         fs::write(
@@ -5218,6 +5624,146 @@ mod tests {
                 .unreadable_count,
             1
         );
+    }
+
+    /// A line as the app wrote it: the folder encoded as JSON, so that a
+    /// backslash in it is escaped.
+    fn legacy_line(row_id: &str, native_id: &str, repo: &str) -> String {
+        let repo = serde_json::to_string(repo).unwrap();
+        format!(
+            r#"{{"v":1,"row_id":"{row_id}","terminal_id":"t-{row_id}","launcher":"claude","native_id":"{native_id}","repo_path":{repo},"start_dir":null,"cwd":{repo},"mode":null,"started_at":20,"ended_at":30,"end_state":"app_quit","signal":null,"exit_code":null,"last_error":null,"withdrawn":false}}"#
+        )
+    }
+
+    fn row_ids(ledger: &SessionLedger) -> Vec<String> {
+        ledger
+            .raw_states()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect()
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped_and_counted_and_the_rest_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl_path = dir.path().join(SESSION_LEDGER_FILE);
+        let db_path = dir.path().join(SESSION_LEDGER_DB_FILE);
+        let repo = dir.path().to_string_lossy().into_owned();
+        let mut old = legacy_line("row-a", UUID_1, &repo).into_bytes();
+        old.extend_from_slice(b"\n{\"v\":1,\"title\":\"\xff\xfe\"}\n");
+        old.extend_from_slice(legacy_line("row-b", UUID_2, &repo).as_bytes());
+        old.push(b'\n');
+        fs::write(&jsonl_path, &old).unwrap();
+
+        let ledger = SessionLedger::open(&db_path);
+        let view = ledger.view_with(|_, _| Transcript::Found);
+        assert_eq!(view.not_saved, None);
+        assert_eq!(view.unreadable_count, 1);
+        let spawned = ledger.record_spawn(spawn_spec("t-new", "claude", None, dir.path(), None));
+        drop(ledger);
+        assert_eq!(fs::read(&jsonl_path).unwrap(), old, "the old file is kept");
+
+        let ids = row_ids(&SessionLedger::open(&db_path));
+        for id in ["row-a", "row-b", spawned.as_str()] {
+            assert!(ids.iter().any(|known| known == id), "{id} not in {ids:?}");
+        }
+    }
+
+    /// Read on every system, so that a Windows folder is not only tested there.
+    #[test]
+    fn a_folder_keeps_its_spelling_through_the_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = [
+            r"C:\Users\ada\new\repo",
+            r"\\server\share\repo",
+            r"\\?\C:\repo",
+            "/home/ada/a \"quoted\" folder",
+        ];
+        let lines: Vec<String> = folders
+            .iter()
+            .enumerate()
+            .map(|(i, folder)| {
+                let line = legacy_line(&format!("row-{i}"), UUID_1, folder);
+                let row: StoredRow = serde_json::from_str(&line).unwrap();
+                serde_json::to_string(&row).unwrap()
+            })
+            .collect();
+        fs::write(dir.path().join(SESSION_LEDGER_FILE), lines.join("\n")).unwrap();
+
+        let ledger = SessionLedger::open(dir.path().join(SESSION_LEDGER_DB_FILE));
+        let state = ledger.state.read().unwrap();
+        let kept: Vec<(&str, &str)> = state
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Valid(row) => Some((row.repo_path.as_str(), row.cwd.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kept, folders.map(|folder| (folder, folder)));
+    }
+
+    /// The import fails as a whole (the path is a folder): this run is saved all
+    /// the same, and a later import puts the older rows first.
+    #[test]
+    fn a_failed_import_does_not_stop_saving_and_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl_path = dir.path().join(SESSION_LEDGER_FILE);
+        let db_path = dir.path().join(SESSION_LEDGER_DB_FILE);
+        fs::create_dir(&jsonl_path).unwrap();
+
+        let ledger = SessionLedger::open(&db_path);
+        let view = ledger.view_with(|_, _| Transcript::Found);
+        assert_eq!(view.not_saved, None);
+        assert_eq!(view.unreadable_count, 1, "the person is told");
+        let spawned = ledger.record_spawn(spawn_spec("t-new", "claude", None, dir.path(), None));
+        drop(ledger);
+
+        fs::remove_dir(&jsonl_path).unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        fs::write(&jsonl_path, legacy_line("row-a", UUID_1, &repo)).unwrap();
+        assert_eq!(
+            row_ids(&SessionLedger::open(&db_path)),
+            ["row-a".to_string(), spawned]
+        );
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_opened_is_said_and_the_file_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(SESSION_LEDGER_DB_FILE);
+        let garbage = b"this is not a database, but it is somebody's file\n".repeat(200);
+        fs::write(&db_path, &garbage).unwrap();
+
+        let ledger = SessionLedger::open(&db_path);
+        let view = ledger.view_with(|_, _| Transcript::Found);
+        assert!(view.not_saved.is_some_and(|why| !why.is_empty()));
+        ledger.record_spawn(spawn_spec("t-new", "claude", None, dir.path(), None));
+        drop(ledger);
+        assert_eq!(fs::read(&db_path).unwrap(), garbage);
+    }
+
+    #[test]
+    fn one_undecodable_saved_row_does_not_hide_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(SESSION_LEDGER_DB_FILE);
+        let ledger = SessionLedger::open(&db_path);
+        let bad = ledger.record_spawn(spawn_spec("t-1", "claude", None, dir.path(), None));
+        let good = ledger.record_spawn(spawn_spec("t-2", "claude", None, dir.path(), None));
+        drop(ledger);
+        Connection::open(&db_path)
+            .unwrap()
+            .execute(
+                "UPDATE session_ledger_rows SET title = x'fffe' WHERE row_id = ?1",
+                [&bad],
+            )
+            .unwrap();
+
+        let ledger = SessionLedger::open(&db_path);
+        let view = ledger.view_with(|_, _| Transcript::Found);
+        assert_eq!(view.not_saved, None);
+        assert_eq!(view.unreadable_count, 1);
+        assert!(row_ids(&ledger).contains(&good));
     }
 
     #[test]

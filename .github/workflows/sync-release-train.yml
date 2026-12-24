@@ -59,6 +59,7 @@ jobs:
           CONTRACTS_MANIFEST_DIGEST: ${{ github.event.client_payload.contracts_manifest_digest || '' }}
           SCHEMA_VERSIONS_DIGEST: ${{ github.event.client_payload.schema_versions_digest || '' }}
           RELEASE_TRAIN_DIGEST: ${{ github.event.client_payload.release_train_digest || '' }}
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         run: |
           set -euo pipefail
           case "$UPSTREAM_TAG" in
@@ -119,6 +120,18 @@ jobs:
               throw new Error(`Fail-closed: ${entry.repo}@${tag} missing required assets: ${missing.join(", ")}`);
             }
           NODE
+          if [[ "$UPSTREAM_REPO" == "DevCouncil" || "$UPSTREAM_REPO" == "Manvi" ]]; then
+            if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
+              echo "::error::WAYLODE_SIDECAR_VERIFYING_KEYS is empty — cannot verify signed sidecar manifest for ${UPSTREAM_REPO}@${UPSTREAM_TAG}."
+              exit 1
+            fi
+            if [[ "$UPSTREAM_REPO" == "DevCouncil" ]]; then
+              node scripts/sync-sidecar-manifest.mjs --devmap-tag "$UPSTREAM_TAG"
+            else
+              node scripts/sync-sidecar-manifest.mjs --manvi-tag "$UPSTREAM_TAG"
+            fi
+            node scripts/sync-sidecar-manifest.mjs --check
+          fi
           node scripts/gen-docs.mjs
           node scripts/gen-docs.mjs --check
 
@@ -138,7 +151,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
-          git add protocols/ packages/shared-contracts/ README.md docs/ contracts/ src-tauri/src/tool_install/release.rs
+          git add protocols/ packages/shared-contracts/ README.md docs/ contracts/ src-tauri/src/tool_install/release.rs waylode-dist-manifest.json
           git commit -s -m "chore(release-train): sync stack contracts and docs for ${UPSTREAM_REPO} ${UPSTREAM_TAG}"
           auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git -c "http.https://github.com/.extraheader=${auth_header}" push origin "HEAD:refs/heads/${branch}"
