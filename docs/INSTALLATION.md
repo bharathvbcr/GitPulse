@@ -381,6 +381,8 @@ could check its signature. When it has no key for that, Setup, Settings and
 Waylode checks whether a helper you installed another way runs and fits this version,
 not who made it.
 
+To build every component from source and wire up the MCP servers, see [Build from source](BUILD_FROM_SOURCE.md).
+
 A missing tool is reported as unavailable. A missing policy check is **unchecked**,
 not a successful policy verdict. See [Module integration](MODULE_INTEGRATION.md)
 and [Security](SECURITY.md).

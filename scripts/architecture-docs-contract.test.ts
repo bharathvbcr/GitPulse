@@ -91,17 +91,12 @@ describe("architecture documentation contract", () => {
     expect(architecture).not.toContain("Tokio is present, but transitively through Tauri");
   });
 
-  it("does not name Tokio in the backend diagrams alongside a real dependency", () => {
-    for (const [name, source] of [
-      ["ARCHITECTURE.md", architecture],
-      ["README.md", readme],
-    ] as const) {
-      const diagram = /subgraph Backend\["[^"]*"\]/.exec(source)?.[0] ?? "";
-      expect(diagram, `${name} must have a backend subgraph`).not.toBe("");
-      expect(diagram, `${name} diagram must not imply a direct Tokio dependency`).not.toContain(
-        "Tokio",
-      );
-    }
+  it("does not name Tokio in the backend diagram alongside a real dependency", () => {
+    const diagram = /subgraph Backend\["[^"]*"\]/.exec(architecture)?.[0] ?? "";
+    expect(diagram, "ARCHITECTURE.md must have a backend subgraph").not.toBe("");
+    expect(diagram, "ARCHITECTURE.md diagram must not imply a direct Tokio dependency").not.toContain(
+      "Tokio",
+    );
   });
 
   it("points at the real off-thread mechanism", () => {

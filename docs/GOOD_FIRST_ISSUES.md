@@ -36,17 +36,17 @@ selection that skips the `Coverage floor` gate says so in the summary instead of
 printing a clean result.
 **Verify:** extend `scripts/ci-local.test.ts`, then `bun run test scripts/ci-local.test.ts`.
 
-### E2 · A contract that the README's `ci:local` scope stays true 🟢
+### E2 · A contract that the documented `ci:local` scope stays true 🟢
 **Labels:** `documentation`, `area: ci`
 
-The README row for `bun run ci:local` lists what it does and does not run. Nothing
+The CONTRIBUTING row for `bun run ci:local` lists what it does and does not run. Nothing
 checks it: a gate added to `scripts/ci-local.mjs` (or a CI job added to
 `.github/workflows/`) leaves the row wrong. Add a test beside
 `scripts/documented-counts-contract.test.ts` that reads `GATES` and fails when
-the README names a command no gate runs, or when a workflow job such as
+CONTRIBUTING names a command no gate runs, or when a workflow job such as
 `bun audit` or `go vet` is claimed as covered by `ci:local`.
 
-**Done when:** the test fails against a README that claims `cargo deny` is
+**Done when:** the test fails against a CONTRIBUTING.md that claims `cargo deny` is
 covered, and passes today.
 **Verify:** `bun run test scripts/documented-counts-contract.test.ts`.
 

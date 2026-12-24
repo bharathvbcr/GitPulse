@@ -324,7 +324,7 @@ function renderGitpulseReadmeReleaseStatus(manifest) {
 }
 
 /** @param {StackManifest} manifest */
-function renderGitpulseReadmeManviInstall(manifest) {
+function renderGitpulseBuildManviInstall(manifest) {
   const manvi = manifest.repos.Manvi;
   return [
     `4. Install Manvi (\`manvi\` policy harness, workbench host, and managed agent runner):`,
@@ -473,8 +473,12 @@ export function getTargetsForRepo(repoName, manifest) {
           sections: [
             ["gitpulse-readme-download-link", renderGitpulseReadmeDownloadLink(manifest)],
             ["gitpulse-readme-release-status", renderGitpulseReadmeReleaseStatus(manifest)],
-            ["gitpulse-readme-manvi-install", renderGitpulseReadmeManviInstall(manifest)],
           ],
+        },
+        {
+          relPath: "docs/BUILD_FROM_SOURCE.md",
+          style: "html",
+          sections: [["gitpulse-build-manvi-install", renderGitpulseBuildManviInstall(manifest)]],
         },
         {
           relPath: "docs/INSTALLATION.md",
@@ -622,16 +626,19 @@ export function checkStaleClaims(repoName, root, manifest) {
           `README.md: links to unpublished release tag ${gp.target_tag} (latest published tag is ${gp.published_tag})`,
         );
       }
+    }
+    const build = readIfExists("docs/BUILD_FROM_SOURCE.md");
+    if (build) {
       if (!manvi.go_mod.has_replace_directives) {
-        if (/fails for the same `replace` reason/.test(readme)) {
+        if (/fails for the same `replace` reason/.test(build)) {
           issues.push(
-            `README.md: falsely claims Manvi/manvi/go.mod has replace directives (manvi/go.mod uses pinned pseudo-versions with zero replace directives)`,
+            `docs/BUILD_FROM_SOURCE.md: falsely claims Manvi/manvi/go.mod has replace directives (manvi/go.mod uses pinned pseudo-versions with zero replace directives)`,
           );
         }
       }
-      if (dc.go_mod.has_replace_directives && !/go install …@latest` fails here because the module has a `replace` line/.test(readme)) {
+      if (dc.go_mod.has_replace_directives && !/go install …@latest` fails here because the module has a `replace` line/.test(build)) {
         issues.push(
-          `README.md: missing required note on DevCouncil's local gusset replace directive in backend/go_orchestrator/go.mod`,
+          `docs/BUILD_FROM_SOURCE.md: missing required note on DevCouncil's local gusset replace directive in backend/go_orchestrator/go.mod`,
         );
       }
     }

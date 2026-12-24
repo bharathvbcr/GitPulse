@@ -18,7 +18,7 @@ describe("performance docs contract", () => {
   });
 
   it("labels every commit-graph-summary row with explicit smoke (N=3) or full mode across tracked docs", () => {
-    const docs = ["README.md", "docs/FEATURES.md", "docs/PERFORMANCE.md"];
+    const docs = ["docs/FEATURES.md", "docs/PERFORMANCE.md"];
     for (const rel of docs) {
       const content = readFileSync(path.join(REPO_ROOT, rel), "utf8");
       const blockMatch =
