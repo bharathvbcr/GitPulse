@@ -13,6 +13,8 @@
  * not scroll the next note the user happens to open.
  */
 
+import type { MarkdownNote } from "./markdownLinks";
+
 /** Long enough for the file read and render; short enough to be gone after. */
 export const PENDING_ANCHOR_TTL_MS = 5000;
 
@@ -54,4 +56,61 @@ export function openFileAtAnchor(
 ): void {
   requestAnchor(repoPath, path, fragment);
   select(path);
+}
+
+/** What a link in a note names: a file, and a section or a line in it. */
+export interface LinkedFileTarget {
+  path: string;
+  /** A section of the target note; null when the link named none, or named a line. */
+  fragment: string | null;
+  /** 1-based line, for a `#L10` link. */
+  line?: number | null;
+  column?: number | null;
+}
+
+/**
+ * How a pane opens a file itself (the Code page, a terminal file pane, a
+ * detached preview). It returns why it left the file shut, when it did.
+ */
+export type NoteFileHost = (path: string, line: number | null, column: number | null) => string | void;
+
+/** Where a file link in a rendered note may open. */
+export interface LinkedFileRoutes {
+  /** The pane showing the note, when it opens files itself. */
+  host?: NoteFileHost | null;
+  /** The repository the Code page is on: the route for a note no pane hosts. */
+  codeRepoPath: string;
+  openInCode: (path: string, line: number | null, column: number | null) => void;
+}
+
+/**
+ * Opens the file a link in `note` names, in the pane that shows the note.
+ *
+ * A note is read in several panes, and each holds its own file: the Code page
+ * through `repoStore`, a terminal file pane through its tab, a detached
+ * preview through its window. A link that always selected the file on the
+ * Code page changed a page the reader was not looking at and left the pane
+ * they clicked in where it was, so the host comes first. Without one the Code
+ * page is the route, and only for its own repository: `selectFilePath` acts
+ * on the active tab, and a note from another checkout must not open a
+ * same-named file there.
+ *
+ * A link to a line carries no section, so no anchor waits for it.
+ *
+ * Returns what to tell the reader when nothing opened, otherwise `null`.
+ */
+export function openLinkedFile(note: MarkdownNote, target: LinkedFileTarget, routes: LinkedFileRoutes): string | null {
+  const line = target.line ?? null;
+  const column = line === null ? null : (target.column ?? null);
+  const fragment = line === null ? target.fragment : null;
+  if (routes.host) {
+    requestAnchor(note.repoPath, target.path, fragment);
+    const refusal = routes.host(target.path, line, column) || null;
+    // Nothing will render this file, so nothing may scroll for it.
+    if (refusal) requestAnchor(note.repoPath, target.path, null);
+    return refusal;
+  }
+  if (routes.codeRepoPath !== note.repoPath) return "Switch to this note's repository to open its files.";
+  openFileAtAnchor((path) => routes.openInCode(path, line, column), note.repoPath, target.path, fragment);
+  return null;
 }
