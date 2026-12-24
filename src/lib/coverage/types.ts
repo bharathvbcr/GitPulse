@@ -19,6 +19,11 @@ export interface CoverageFamilyStatus {
   tool_ready: boolean;
   tool_detail: string;
   duration_hint: string;
+  /**
+   * How `suggested_commands` relate: every one in order, or alternatives.
+   * Absent on a report cached before the scanner published it.
+   */
+  command_mode?: "all" | "first_success";
 }
 
 export interface CoverageArtifact {
