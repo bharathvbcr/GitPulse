@@ -11,7 +11,6 @@ import {
   sanitizeHiddenRepositories,
   toggleHiddenRepository,
 } from "./taskHiddenRepositories";
-import { emptyFacet } from "./taskOrganize";
 import { parseTaskQuery } from "./taskQuery";
 import { planSearch } from "./taskSearchPlan";
 
@@ -119,13 +118,13 @@ describe("planSearch with hidden repositories", () => {
   const repos = [{ id: "repo-0", name: "GitPulse", identity_key: "local:/g/.git" }];
 
   it("reads one candidate set so a hidden repository's tasks never count as the column's", () => {
-    const plan = planSearch({ kind: "global" }, parseTaskQuery(""), emptyFacet(), repos, true, true);
+    const plan = planSearch({ kind: "global" }, parseTaskQuery(""), repos, true, true);
     expect(plan.mode).toBe("search");
     expect(plan.scope).toEqual({ kind: "global" });
-    expect(plan.word).toBeNull();
+    expect(plan.words).toEqual([]);
   });
 
   it("browses columns as before when nothing is hidden", () => {
-    expect(planSearch({ kind: "global" }, parseTaskQuery(""), emptyFacet(), repos, true, false).mode).toBe("browse");
+    expect(planSearch({ kind: "global" }, parseTaskQuery(""), repos, true, false).mode).toBe("browse");
   });
 });

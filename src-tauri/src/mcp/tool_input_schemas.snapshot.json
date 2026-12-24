@@ -2771,11 +2771,23 @@
         "minLength": 1,
         "type": "string"
       },
+      "label": {
+        "description": "Only tasks carrying exactly this label (case-sensitive). Keep the same label when paging with cursor (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
       "limit": {
         "description": "Maximum tasks to return (default 50, max 200)",
         "maximum": 200,
         "minimum": 1,
         "type": "integer"
+      },
+      "query": {
+        "description": "Only tasks whose title or description holds every word, each as a word prefix (\"auth crash\" matches \"authentication crashes\"); plain words, no filters or OR. Keep the same query when paging with cursor (at most 512 characters)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",

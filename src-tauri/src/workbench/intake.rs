@@ -1765,6 +1765,15 @@ pub(crate) fn import_briefs(
     })
 }
 
+/// What an agent narrows a task listing to, beside status and side.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TaskFilter<'a> {
+    /// Words the store's full-text index must find in the title or description, each as a prefix.
+    pub query: Option<&'a str>,
+    /// One exact label.
+    pub label: Option<&'a str>,
+}
+
 /// Board tasks for a repository, for an agent. Never registers anything.
 ///
 /// `items.list` without `archived` reads both sides (workbench schema 11), so
@@ -1778,6 +1787,7 @@ pub(crate) fn list_tasks(
     archived: bool,
     limit: u64,
     cursor: Option<&str>,
+    filter: TaskFilter<'_>,
 ) -> Result<Value, WorkbenchError> {
     let local = resolve_for_agent(repo_path)?;
     let Some(repository) = find(store, &local.identity)? else {
@@ -1799,6 +1809,14 @@ pub(crate) fn list_tasks(
     }
     if let Some(cursor) = cursor {
         input["cursor"] = json!(cursor);
+    }
+    // A blank query would list everything, and a blank label is refused by the
+    // store; both read as "not given".
+    if let Some(text) = filter.query.map(str::trim).filter(|text| !text.is_empty()) {
+        input["query"] = json!(text);
+    }
+    if let Some(label) = filter.label.filter(|label| !label.trim().is_empty()) {
+        input["label"] = json!(label);
     }
     let page = query(store, "items.list", &input.to_string())?;
     let items = page["items"]
