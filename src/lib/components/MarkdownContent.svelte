@@ -11,11 +11,10 @@
    * follows one. A link GitPulse will not open says why, inline.
    */
   import "../styles/markdown.css";
-  import { get } from "svelte/store";
   import { openExternal } from "../desktop/openExternal";
   import { copyText } from "../desktop/clipboard";
-  import { repoStore } from "../stores/repoStore";
-  import { openFileAtAnchor } from "../files/pendingAnchor";
+  import { openLinkFromNote } from "../files/openNoteFile";
+  import type { NoteFileHost } from "../files/pendingAnchor";
   import {
     findFragmentTarget,
     handleMarkdownClick,
@@ -28,41 +27,46 @@
     html,
     note = null,
     class: className = "",
+    onOpenFile = undefined,
   }: {
     html: string;
     /** Where the note lives; `null` for text that is not a file. */
     note?: MarkdownNote | null;
     class?: string;
+    /**
+     * Opens another file of the note's checkout in the pane showing the note;
+     * it returns why it did not, when it did not. Omitted, a file link opens
+     * on the Code page.
+     */
+    onOpenFile?: NoteFileHost;
   } = $props();
 
   let container: HTMLDivElement | undefined = $state();
   let notice = $state<string | null>(null);
   const prepared = $derived(prepareRenderedMarkdown(html, note));
 
+  /** Counts link clicks and documents, so a late answer cannot speak for an earlier one. */
+  let opening = 0;
+
   $effect(() => {
     // A notice describes the document it was raised on.
     void prepared;
+    opening += 1;
     notice = null;
   });
 
-  function openFile(path: string, fragment: string | null) {
+  async function openFile(path: string, fragment: string | null, at?: { line: number; column: number | null }) {
     if (!note || !container) return;
-    if (path === note.path) {
+    if (path === note.path && !at) {
       const target = fragment ? findFragmentTarget(container, fragment) : null;
       if (fragment && !target) notice = `This document has no section "${fragment}".`;
       (target ?? container).scrollIntoView({ behavior: "smooth", block: "start" });
       return;
     }
-    // `selectFilePath` acts on the active repository tab; a note from another
-    // checkout must not open a same-named file in this one.
-    const state = get(repoStore);
-    const activePath = state.openTabs.find((tab) => tab.id === state.activeTabId)?.path ?? "";
-    if (activePath !== note.repoPath) {
-      notice = "Switch to this note's repository to open its files.";
-      return;
-    }
-    openFileAtAnchor((target) => repoStore.selectFilePath(target), note.repoPath, path, fragment);
-    repoStore.setActiveTab("code");
+    const ticket = ++opening;
+    const target = { path, fragment, line: at?.line ?? null, column: at?.column ?? null };
+    const refusal = await openLinkFromNote(note, target, onOpenFile);
+    if (refusal && ticket === opening) notice = refusal;
   }
 
   function onActivate(event: MouseEvent) {
@@ -74,7 +78,7 @@
       container,
       note,
       openExternal,
-      openFile,
+      openFile: (path, fragment, at) => void openFile(path, fragment, at),
       copy: copyText,
       report: (message) => (notice = message),
     });
