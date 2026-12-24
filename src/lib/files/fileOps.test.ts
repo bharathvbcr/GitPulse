@@ -38,7 +38,7 @@ describe("describeDelete", () => {
     // must not make the dialog understate what cannot be undone.
     const reported = new Set(["dir/new.ts", "dir/deep/secret.env", "dir/notes.md", "dir-old/x.ts", "elsewhere.ts"]);
     const message = describeDelete("dir", "dir", files, reported);
-    expect(message).toContain("Delete the folder dir and the 5 files in it?");
+    expect(message).toContain("Delete the folder dir and at least 5 files in it?");
     expect(message).not.toContain("it shows here");
     expect(message).toContain("Tracked (2 files): removed with git rm and staged");
     expect(message).toContain("Untracked (3 files, 2 not shown in this list): removed with git clean");

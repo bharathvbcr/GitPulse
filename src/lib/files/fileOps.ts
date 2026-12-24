@@ -30,6 +30,8 @@ export function remapPath(selected: string, from: string, to: string): string {
  * the listing holds: the backend removes every untracked file it finds under
  * the path, and a listing that is capped, held or older than the status read
  * shows fewer. Those it does not show are counted and said to be unlisted.
+ * A listing shown to be behind may also miss tracked files, so the total is
+ * then given as a minimum.
  */
 export function describeDelete(
   path: string,
@@ -45,7 +47,7 @@ export function describeDelete(
   const lines = [
     kind === "dir"
       ? unlisted > 0
-        ? `Delete the folder ${path} and the ${plural(kept + lost, "file")} in it?`
+        ? `Delete the folder ${path} and at least ${plural(kept + lost, "file")} in it?`
         : `Delete the folder ${path} and the ${plural(kept + lost, "file")} it shows here?`
       : `Delete ${path}?`,
   ];

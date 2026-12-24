@@ -86,5 +86,11 @@ describe("RunnersPanel", () => {
     expect(refuse).toBeGreaterThan(session.indexOf("const attachTo = attachPending;"));
     expect(refuse).toBeLessThan(session.indexOf("return Promise.resolve(adopted);"));
     expect(refuse).toBeLessThan(session.indexOf('invoke<TerminalSpawned>("cmd_terminal_spawn"'));
+    // The exported restart and Resume refuse before the lifecycle closes the
+    // live session, so a refusal never leaves the tab disconnected and blank.
+    const early = "if (runnerAdopted && attachPending === null) { warning = RUNNER_NO_RESTART; return";
+    expect(session.split(early).length - 1).toBe(2);
+    const exported = session.indexOf("export function restart() {");
+    expect(session.indexOf(early, exported)).toBeLessThan(session.indexOf("void lifecycle?.restart();", exported));
   });
 });

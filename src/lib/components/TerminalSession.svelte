@@ -2014,6 +2014,7 @@
   async function resumeEnded(): Promise<ResumeOutcome> {
     const id = resumeOffer;
     if (!id || disposed || !lifecycle) return "failed";
+    if (runnerAdopted && attachPending === null) { warning = RUNNER_NO_RESTART; return "failed"; }
     withdrawOffer();
     resumeOverride = id;
     return lifecycle.restart();
@@ -2413,7 +2414,12 @@
     await handBackFocus();
   }
 
-  export function restart() { void lifecycle?.restart(); }
+  export function restart() {
+    // Refuse before the lifecycle closes the live session and clears its
+    // output: the spawn guard alone would leave the tab disconnected.
+    if (runnerAdopted && attachPending === null) { warning = RUNNER_NO_RESTART; return; }
+    void lifecycle?.restart();
+  }
 
   /** Asks the person to trust the refused checkout, then starts again; a decline leaves the row as it was. */
   async function trustAndRestart() {
