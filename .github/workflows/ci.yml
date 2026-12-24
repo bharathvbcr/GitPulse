@@ -210,8 +210,11 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'macos-latest' }}
         # Unattended: the runner may make its window key, which WebKit needs
         # before it matches `:focus` (scripts/webkit-regressions.swift).
+        # One node process serves every page in turn, and at the default of
+        # about 2 GB on this runner it ran out of heap on the last of them.
         env:
           GITPULSE_WEBKIT_TAKE_FOCUS: "1"
+          NODE_OPTIONS: --max-old-space-size=4096
         run: bun run test:webkit:all
 
       - name: Frontend Vite Build
