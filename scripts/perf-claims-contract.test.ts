@@ -13,11 +13,16 @@ import { describe, expect, it } from "vitest";
  * the archived pre-fix section in docs/PERFORMANCE.md intact.
  */
 const PERF_CLAIM_DOCS = [
-  "README.md",
   "docs/FEATURES.md",
   "docs/WHY_WAYLODE.md",
   "docs/VIEW_REFERENCE.md",
 ] as const;
+
+/** The README links to the docs above and cites no timing, but a stale figure must not return to it. */
+const STALE_FIGURE_DOCS = ["README.md", ...PERF_CLAIM_DOCS] as const;
+
+/** Docs that carry the one-off APFS copy-on-write measurement. */
+const COW_OBSERVATION_DOCS = ["docs/FEATURES.md", "docs/WHY_WAYLODE.md"] as const;
 
 const BASELINE_PATH = "src-tauri/benches/baselines/local-macos-aarch64.json";
 const TOLERANCE_MS = 0.5;
@@ -78,7 +83,7 @@ describe("published performance claims match committed baselines", () => {
     }
   });
 
-  it.each(PERF_CLAIM_DOCS)("%s never cites the superseded 41 ms lane-solve figure", (doc) => {
+  it.each(STALE_FIGURE_DOCS)("%s never cites the superseded 41 ms lane-solve figure", (doc) => {
     const text = read(doc);
     const stale = [...text.matchAll(/(?:~|about\s+)?\b41(?:\.07)?\s*ms\b/gi)].map((m) => m[0]);
     expect(stale, `${doc} still cites superseded 41 ms figure: ${stale.join(", ")}`).toEqual([]);
@@ -164,15 +169,18 @@ function extractStageClaims(text: string, stage: "assemble" | "serialize" | "dec
     },
   );
 
-  it("distinguishes single manual observations from automated baselines in README and ARCHITECTURE", () => {
-    const readme = read("README.md");
-    const cowLines = readme.split("\n").filter((line) => line.includes("1.8 MB"));
-    expect(cowLines.length).toBeGreaterThanOrEqual(2);
-    for (const line of cowLines) {
-      expect(
-        line,
-        "README 1.8 MB APFS CoW observation must be qualified as a single manual observation",
-      ).toMatch(/single manual observation/i);
+  it("distinguishes single manual observations from automated baselines in product docs and ARCHITECTURE", () => {
+    for (const doc of COW_OBSERVATION_DOCS) {
+      const cowLines = read(doc)
+        .split("\n")
+        .filter((line) => line.includes("1.8 MB"));
+      expect(cowLines.length, `${doc} no longer cites the 1.8 MB observation`).toBeGreaterThan(0);
+      for (const line of cowLines) {
+        expect(
+          line,
+          `${doc} 1.8 MB APFS CoW observation must be qualified as a single manual observation`,
+        ).toMatch(/single manual observation/i);
+      }
     }
 
     const arch = read("docs/ARCHITECTURE.md");

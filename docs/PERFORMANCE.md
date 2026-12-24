@@ -312,7 +312,7 @@ the change:
 The four previously failing guard crates, the `uncommitted` harness
 (128/128), clippy, fmt, svelte-check and Chrome `browser:all` are green.
 
-Not covered by `ci:local` at all: see the README's `ci:local` row (no `bun
+Not covered by `ci:local` at all: see the `ci:local` row in CONTRIBUTING.md (no `bun
 audit`, `cargo deny`, Go jobs, scheduled workflows, or Linux/Windows builds).
 
 ## Earlier validation and remaining gates

@@ -181,6 +181,15 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    neighbours from DevMap (*Whale Sonic*) across dirty worktrees, and a quarantined `git merge-tree` over committed work.
    `waylode_collision_risk` lists files dirty in more than one worktree; pass `path` to ask about one file
    before the first edit, because a clean worktree sees no overlap on its own.
+
+   To enforce the radar locally or in CI, use the `waylode-worktree` CLI:
+   - `waylode-worktree radar --fail-on claim,semantic,odb --branch <name> --fail-on-incomplete` (or `--fail-on all`) and
+     `waylode-worktree claim --fail-on-conflict` exit `10` on a collision. An incomplete scan exits `3`. Without
+     these flags a collision still exits `0`.
+   - This repository's `.githooks/pre-push` runs `waylode-worktree radar --fail-on odb,claim` on branch pushes.
+     `WAYLODE_SKIP_RADAR_HOOK=1` or `git push --no-verify` skips it.
+   - `waylode-worktree radar --publish` posts the verdict on a commit as the `waylode/collision-radar` Check Run or
+     Commit Status through `gh api`, without hosted Waylode servers.
 3. **Claim.** Before editing in a parallel lane, an agent calls `waylode_worktree_claim` with the files
    and symbols it intends to change, checks `waylode_worktree_inbox` for notices, and calls
    `waylode_worktree_release` when done. A card's planned files are claimed when its run starts. In a shared

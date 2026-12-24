@@ -375,6 +375,8 @@ Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) t
 
 Waylode resolves `devmap` and `manvi` from `WAYLODE_DEVMAP_BIN` / `WAYLODE_MANVI_BIN` (and legacy `GITPULSE_*_BIN`), saved tool configuration, `~/.local/bin`, `~/.cargo/bin`, `~/go/bin`, and `PATH`. Tool installation is separate from GitHub authentication and provider setup.
 
+To build every component from source and wire up the MCP servers, see [Build from source](BUILD_FROM_SOURCE.md).
+
 A missing tool is reported as unavailable. A missing policy check is **unchecked**,
 not a successful policy verdict. See [Module integration](MODULE_INTEGRATION.md)
 and [Security](SECURITY.md).
