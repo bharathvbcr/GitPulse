@@ -901,6 +901,11 @@ fn diff_output_is_bounded_and_redacted() {
 #[cfg(unix)]
 #[test]
 fn a_fifo_a_symlink_an_unreadable_and_a_huge_file_among_the_untracked_do_not_stall_or_leak() {
+    if !crate::test_support::mode_000_denies(
+        "a_fifo_a_symlink_an_unreadable_and_a_huge_file_among_the_untracked_do_not_stall_or_leak",
+    ) {
+        return;
+    }
     use std::os::unix::fs::{symlink, PermissionsExt};
     let dir = init();
     let root = dir.path();

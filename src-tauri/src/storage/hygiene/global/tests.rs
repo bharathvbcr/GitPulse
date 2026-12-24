@@ -861,6 +861,11 @@ fn dropped_locks_release_even_while_a_duplicated_descriptor_is_alive() {
 #[cfg(unix)]
 #[test]
 fn inaccessible_repository_contents_make_the_global_inventory_incomplete() {
+    if !crate::test_support::mode_000_denies(
+        "inaccessible_repository_contents_make_the_global_inventory_incomplete",
+    ) {
+        return;
+    }
     let (_temp, cleaner, root) = fixture();
     let r = repo(&root, "repo");
     let hidden = r.join(".hidden");
@@ -886,6 +891,11 @@ fn inaccessible_repository_contents_make_the_global_inventory_incomplete() {
 #[cfg(unix)]
 #[test]
 fn an_unreadable_artifact_tree_is_dropped_while_a_readable_one_stays_a_candidate() {
+    if !crate::test_support::mode_000_denies(
+        "an_unreadable_artifact_tree_is_dropped_while_a_readable_one_stays_a_candidate",
+    ) {
+        return;
+    }
     let (_temp, cleaner, root) = fixture();
     let r = repo(&root, "repo");
     fs::write(r.join(".gitignore"), "target/\n").unwrap();
@@ -1038,6 +1048,11 @@ fn every_candidate_from_an_unread_repository_is_filtered_out() {
 #[cfg(unix)]
 #[test]
 fn an_unreadable_directory_beside_an_artifact_tree_does_not_veto_it() {
+    if !crate::test_support::mode_000_denies(
+        "an_unreadable_directory_beside_an_artifact_tree_does_not_veto_it",
+    ) {
+        return;
+    }
     let _serial = crate::storage::hygiene::tests::serial();
     let (temp, _old, root) = fixture();
     let mut service = Cleaner::new(
@@ -1216,6 +1231,11 @@ fn an_unreadable_directory_beside_an_artifact_tree_does_not_veto_it() {
 #[cfg(unix)]
 #[test]
 fn an_unreadable_directory_inside_an_artifact_tree_keeps_it_ineligible() {
+    if !crate::test_support::mode_000_denies(
+        "an_unreadable_directory_inside_an_artifact_tree_keeps_it_ineligible",
+    ) {
+        return;
+    }
     let _serial = crate::storage::hygiene::tests::serial();
     let (temp, _old, root) = fixture();
     let mut service = Cleaner::new(
@@ -1524,6 +1544,11 @@ fn a_truncated_repository_scan_still_cleans_a_tree_that_was_read_in_full() {
 #[cfg(unix)]
 #[test]
 fn a_workspace_whose_every_tree_was_cut_short_refuses_instead_of_reporting_success() {
+    if !crate::test_support::mode_000_denies(
+        "a_workspace_whose_every_tree_was_cut_short_refuses_instead_of_reporting_success",
+    ) {
+        return;
+    }
     let _serial = crate::storage::hygiene::tests::serial();
     let (temp, _old, root) = fixture();
     let mut service = Cleaner::new(
@@ -3867,6 +3892,11 @@ fn long_lived_data_is_reported_and_never_a_candidate_or_removed() {
 #[cfg(unix)]
 #[test]
 fn a_cut_short_long_lived_walk_is_a_floor_and_leaves_the_approval_alone() {
+    if !crate::test_support::mode_000_denies(
+        "a_cut_short_long_lived_walk_is_a_floor_and_leaves_the_approval_alone",
+    ) {
+        return;
+    }
     let _serial = crate::storage::hygiene::tests::serial();
     let (_temp, cleaner, _root, repo, _scratch) = long_lived_fixture();
     let without = cleaner.inventory().unwrap();
@@ -4307,6 +4337,11 @@ fn a_partly_removed_candidate_is_charged_and_the_next_one_meets_the_cap() {
 #[cfg(unix)]
 #[test]
 fn a_folder_gitpulse_may_not_read_does_not_stop_the_scopes_being_approved() {
+    if !crate::test_support::mode_000_denies(
+        "a_folder_gitpulse_may_not_read_does_not_stop_the_scopes_being_approved",
+    ) {
+        return;
+    }
     let _serial = crate::storage::hygiene::tests::serial();
     let (_temp, cleaner, targets) = one_session_cleaner(&["target-a"]);
     let claude_dir = targets[0]

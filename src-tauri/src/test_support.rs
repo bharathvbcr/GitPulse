@@ -267,6 +267,57 @@ fn process_is_alive(_pid: u32) -> bool {
 #[cfg(test)]
 pub(crate) use env::{coverage_relaxed, wait_until};
 
+/// Whether this process is actually refused what mode bits deny.
+///
+/// A test that makes a path mode `000` to stand for "unreadable" proves
+/// nothing when the process can read it anyway: root (or any process with
+/// `CAP_DAC_OVERRIDE` / `CAP_DAC_READ_SEARCH`) ignores the bits, which is how
+/// CI containers and cloud sandboxes run. Probed once, on a directory of its
+/// own made mode `000`: enforced when listing it fails. A probe that cannot be
+/// set up answers `true`, so such a test runs and fails loudly instead of
+/// being skipped on a guess.
+#[cfg(all(test, unix))]
+pub(crate) fn permission_denial_is_enforced() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    static ENFORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENFORCED.get_or_init(|| {
+        let Ok(dir) = TempDir::new() else {
+            return true;
+        };
+        let probe = dir.path().join("mode-000");
+        if fs::create_dir(&probe).is_err()
+            || fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).is_err()
+        {
+            return true;
+        }
+        let denied = fs::read_dir(&probe).is_err();
+        // Restored so the temporary directory can be removed.
+        let _ = fs::set_permissions(&probe, fs::Permissions::from_mode(0o700));
+        denied
+    })
+}
+
+/// [`permission_denial_is_enforced`], and when it is not, a line on stderr
+/// naming the test that is skipped and why. Use as
+/// `if !crate::test_support::mode_000_denies("name") { return; }`.
+#[cfg(all(test, unix))]
+pub(crate) fn mode_000_denies(test: &str) -> bool {
+    let enforced = permission_denial_is_enforced();
+    if !enforced {
+        eprintln!(
+            "skipping {test}: this process reads mode-000 paths anyway (root or \
+             CAP_DAC_OVERRIDE), so an unreadable path cannot be made here"
+        );
+    }
+    enforced
+}
+
+/// Off Unix there are no mode bits for a test to set, so nothing is skipped.
+#[cfg(all(test, not(unix)))]
+pub(crate) fn mode_000_denies(_test: &str) -> bool {
+    true
+}
+
 /// Runs `cmd` to completion inside `budget` through the engine's bounded
 /// runner (process group killed at the deadline, output capped) and panics
 /// naming `label` when it does not finish: a fixture's helper process that

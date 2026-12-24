@@ -607,6 +607,11 @@ fn denials_older_than_the_window_stop_counting() {
 
 #[test]
 fn state_that_cannot_be_trusted_falls_back_to_a_plain_refusal_never_an_allow() {
+    if !crate::test_support::mode_000_denies(
+        "state_that_cannot_be_trusted_falls_back_to_a_plain_refusal_never_an_allow",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let now = SystemTime::now();
     // The state path is a regular file.
