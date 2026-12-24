@@ -864,6 +864,39 @@ fn is_default_idle_memory_mode(mode: &IdleMemoryMode) -> bool {
     *mode == IdleMemoryMode::default()
 }
 
+/// What a Browser session may open (`browser` in `tools.json`).
+///
+/// `local_only` is off by default: a session opens any `http` or `https`
+/// address. On, only this machine's own addresses open
+/// (`browser::policy::check_loopback`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSettings {
+    #[serde(default)]
+    pub local_only: bool,
+}
+
+impl BrowserSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A block this cannot read is read as `local_only`: a limit somebody asked for
+/// must not be lifted by a typo in it.
+fn lenient_browser<'de, D>(deserializer: D) -> Result<BrowserSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "unreadable browser block, browser sessions stay on local addresses: {error}"
+        );
+        BrowserSettings { local_only: true }
+    }))
+}
+
 /// What the pressure-relief supervisor (`sysload::relief`, load-governor card
 /// 4) does when memory pressure bears down on agent trees. Stored as the
 /// top-level key `host_load_supervisor`, host-wide: a repository override is
@@ -2701,6 +2734,14 @@ pub struct ToolConfig {
         skip_serializing_if = "is_default_shared_checkout_guard"
     )]
     pub cross_worktree_claim_guard: SharedCheckoutGuardMode,
+    /// Whether Browser sessions are limited to this machine's own addresses.
+    /// Off by default.
+    #[serde(
+        default,
+        deserialize_with = "lenient_browser",
+        skip_serializing_if = "BrowserSettings::is_default"
+    )]
+    pub browser: BrowserSettings,
     #[serde(default)]
     pub desktop_chrome: DesktopChromeSettings,
     #[serde(default)]
@@ -2829,6 +2870,7 @@ impl Default for ToolConfig {
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
             cross_worktree_claim_guard: SharedCheckoutGuardMode::default(),
+            browser: BrowserSettings::default(),
             desktop_chrome: DesktopChromeSettings::default(),
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
@@ -4311,14 +4353,22 @@ fn parse_config(text: &str) -> Result<ToolConfig, String> {
     Ok(cfg)
 }
 
+/// The saved config, or the default when there is no file. A file that may be
+/// there but cannot be reached is an error, not the default: it may hold a
+/// limit somebody set.
 fn read_disk(path: &Path) -> Result<ToolConfig, String> {
-    if path.is_file() {
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        parse_config(&text)
-    } else {
-        Ok(ToolConfig::default())
+    use std::io::ErrorKind;
+    match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => return Ok(ToolConfig::default()),
+        Ok(_) => {}
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(ToolConfig::default());
+        }
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
     }
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_config(&text)
 }
 
 pub fn load_or_default() -> ToolConfig {
@@ -4906,6 +4956,10 @@ fn confirm_executable_changes(
 /// new binary or source root makes GitPulse run that code, so each new
 /// location is confirmed by `confirm` (the OS dialog in production) before
 /// anything is written; a refusal writes nothing.
+///
+/// The page sends back a whole config it may have read a while ago, so the
+/// `browser` block stays as it is on disk: only [`save_browser_settings`]
+/// changes it, and an old copy cannot lift the limit.
 pub fn save_confirmed(
     config: &ToolConfig,
     confirm: &dyn Fn(&str, &str) -> bool,
@@ -4919,7 +4973,10 @@ pub fn save_confirmed(
     ) {
         return Err("Automatic restacking was not turned on: the change was not confirmed".into());
     }
-    save(config)
+    save_with(config, |path, next| {
+        next.browser =
+            read_disk(path).map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
+    })
 }
 
 /// Asks before automatic restacking is turned on. It rewrites branches, so the
@@ -5001,6 +5058,15 @@ pub fn update<T>(edit: impl FnOnce(&mut ToolConfig) -> Result<T, String>) -> Res
 
 /// Replaces the whole config under the same locks as [`update`].
 pub fn save(config: &ToolConfig) -> Result<PathBuf, String> {
+    save_with(config, |_, _| {})
+}
+
+/// [`save`], after `prepare` has adjusted the copy to write from what is on
+/// disk at that moment.
+fn save_with(
+    config: &ToolConfig,
+    prepare: impl FnOnce(&Path, &mut ToolConfig),
+) -> Result<PathBuf, String> {
     let path = config_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -5010,7 +5076,9 @@ pub fn save(config: &ToolConfig) -> Result<PathBuf, String> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _cross_process = FileLock::acquire(&path)?;
-    write_locked(&path, config)?;
+    let mut next = config.clone();
+    prepare(&path, &mut next);
+    write_locked(&path, &next)?;
     Ok(path)
 }
 
@@ -5752,6 +5820,23 @@ pub fn save_idle_memory_settings(next: IdleMemorySettings) -> Result<IdleMemoryS
 /// Saves idle memory efficiency mode atomically to `tools.json`.
 pub fn save_idle_memory_mode(mode: IdleMemoryMode) -> Result<IdleMemoryMode, String> {
     Ok(save_idle_memory_settings(IdleMemorySettings { mode })?.mode)
+}
+
+/// What Browser sessions may open. A `tools.json` that cannot be read keeps them
+/// on local addresses, since it may hold that limit.
+pub fn browser_settings() -> BrowserSettings {
+    load()
+        .map(|cfg| cfg.browser)
+        .unwrap_or(BrowserSettings { local_only: true })
+}
+
+/// Saves what Browser sessions may open; returns what is now in force.
+pub fn save_browser_settings(next: BrowserSettings) -> Result<BrowserSettings, String> {
+    update(|cfg| {
+        cfg.browser = next;
+        Ok(())
+    })?;
+    Ok(browser_settings())
 }
 
 /// Stored lid-closed Keep Awake settings, or safe defaults.
@@ -8173,6 +8258,89 @@ mod tests {
             fs::write(path, r#"{"host_load_supervisor": 7}"#).unwrap();
             invalidate_cache();
             assert_eq!(host_load_supervisor(), SupervisorMode::Act);
+        });
+    }
+
+    #[test]
+    fn browser_sessions_open_any_site_unless_limited_and_an_unreadable_limit_holds() {
+        with_temp_config(|path| {
+            assert!(!browser_settings().local_only, "open by default");
+
+            let on = BrowserSettings { local_only: true };
+            assert_eq!(save_browser_settings(on).unwrap(), on);
+            invalidate_cache();
+            assert_eq!(browser_settings(), on);
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["browser"]["local_only"], true);
+
+            save_browser_settings(BrowserSettings::default()).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert!(stored.get("browser").is_none(), "the default is omitted");
+
+            for raw in [r#""yes""#, "true", r#"{"local_only":"yes"}"#] {
+                write_raw(
+                    path,
+                    &format!(r#"{{"version":1,"host_load":{{"enabled":false}},"browser":{raw}}}"#),
+                );
+                assert!(
+                    browser_settings().local_only,
+                    "{raw} must not lift the limit"
+                );
+                assert!(
+                    !host_load_settings().enabled,
+                    "an unreadable browser block ({raw}) must not discard other settings"
+                );
+            }
+
+            write_raw(path, "{ not json");
+            assert!(
+                browser_settings().local_only,
+                "an unreadable file must not lift it"
+            );
+        });
+    }
+
+    #[test]
+    fn a_page_saving_an_old_config_does_not_change_the_browser_limit() {
+        with_temp_config(|path| {
+            let old = load().unwrap();
+            save_browser_settings(BrowserSettings { local_only: true }).unwrap();
+            save_confirmed(&old, &|_, _| true).unwrap();
+            invalidate_cache();
+            assert!(browser_settings().local_only, "an old copy lifted it");
+
+            let limited = load().unwrap();
+            save_browser_settings(BrowserSettings::default()).unwrap();
+            save_confirmed(&limited, &|_, _| true).unwrap();
+            assert!(!browser_settings().local_only, "an old copy set it");
+
+            write_raw(path, "{ not json");
+            save_confirmed(&old, &|_, _| true).unwrap();
+            assert!(
+                browser_settings().local_only,
+                "replacing an unreadable file must not lift it"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_cannot_be_reached_is_an_error_and_keeps_the_browser_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        with_temp_config(|path| {
+            save_browser_settings(BrowserSettings { local_only: true }).unwrap();
+            let dir = path.parent().unwrap();
+            let before = fs::metadata(dir).unwrap().permissions();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads through any mode, so there is nothing to check then.
+            let blocked = fs::metadata(path).is_err();
+            invalidate_cache();
+            let (loaded, limited) = (load(), browser_settings().local_only);
+            fs::set_permissions(dir, before).unwrap();
+            assert!(!blocked || loaded.is_err(), "read as an untouched config");
+            assert!(limited);
         });
     }
 

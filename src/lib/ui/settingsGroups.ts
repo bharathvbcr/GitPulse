@@ -87,6 +87,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },
   { section: "terminal", label: "Font & scrollback", settings: ["terminal-type"] },
   { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
+  { section: "terminal", label: "Browser", settings: ["terminal-browser"] },
   { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
   { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
 

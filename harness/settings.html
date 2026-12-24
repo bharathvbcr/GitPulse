@@ -1132,8 +1132,8 @@
           check("the licences of what Waylode is built from can be read in the app", () => ["Tauri", "Stencil Labs, Inc.", "Christopher Jeffrey", "Permission is hereby granted"].every((part) => licences.querySelector("[data-licences]")?.textContent.includes(part)));
           tab("terminal").click();
           await wait(400);
-          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Font & scrollback|Input & rendering");
-          check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input"].every((id) =>
+          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Font & scrollback|Input & rendering|Browser");
+          check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input", "terminal-browser"].every((id) =>
             [...panel("terminal").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === id)?.querySelector(".gp-card"))));
           await typeSearch("voiceover");
           check("a search for one Terminal card shows only that card", !panel("terminal").hidden

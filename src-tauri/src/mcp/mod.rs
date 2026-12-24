@@ -28,7 +28,7 @@
 //! all behind the repository trust gate (`repository_trust::require`) and
 //! `harness::guard_command` (for git mutations). Four tools act on the running
 //! app over its single-instance mailbox: `waylode_browser_open` opens a
-//! Browser session on a loopback URL in a trusted repository's dock, and
+//! Browser session on a web page in a trusted repository's dock, and
 //! `waylode_terminal_spawn`, `waylode_terminal_open_file`, and
 //! `waylode_terminal_send` drive Option A parent->child terminal sessions and
 //! split file panes authenticated by `GITPULSE_SESSION_TOKEN`. Destructive tools (`waylode_delete_task`,
@@ -1120,7 +1120,7 @@ tool_args! {
     struct BrowserOpenArgs {
         repo_path: String = repo_spec(),
         url: String = Spec::bytes(
-            "A local dev server URL: http or https to localhost, 127.0.0.0/8 or [::1]",
+            "The http or https address to open; only localhost, 127.0.0.0/8 or [::1] when the person limited browser sessions to local addresses",
             1,
             crate::browser::MAX_URL_CHARS,
         ),
@@ -4317,8 +4317,8 @@ fn build_tools() -> Vec<Value> {
         ),
         mutating_tool(
             "waylode_browser_open",
-            "Open a browser session on a local dev server",
-            "Ask the running GitPulse (macOS) to open a Browser session on a loopback URL (localhost, 127.0.0.0/8, [::1]) in this repository's terminal dock, for the person to see the page; a session already on that URL is brought forward instead of opened again. GitPulse and the repository come to the front. Opens only: it cannot read, drive or close the page. Refused when GitPulse is not running, the repository is not trusted, or the URL is not loopback",
+            "Open a browser session on a web page",
+            "Ask the running GitPulse (macOS) to open a Browser session on an http or https address (a local dev server or a website) in this repository's terminal dock, for the person to see the page; a session already on that URL is brought forward instead of opened again. GitPulse and the repository come to the front. Opens only: it cannot read, drive or close the page. Refused when GitPulse is not running, the repository is not trusted, or the person limited browser sessions to local addresses and the URL is not one",
             BrowserOpenArgs::properties(),
             &BrowserOpenArgs::required(),
             json!({
@@ -7663,7 +7663,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
                 .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
             let repo = root.to_string_lossy().into_owned();
-            let url = crate::browser::policy::check_loopback(a.url.trim())?.to_string();
+            let url =
+                crate::browser::policy::check_url(a.url.trim(), crate::browser::policy::reach())?
+                    .to_string();
             let profile = crate::browser::profile_dir()
                 .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
             crate::browser::ask_app_to_browse(&profile, &repo, &url)?;
@@ -13627,13 +13629,15 @@ mod tests {
                 }
                 other => panic!("the app received {other:?}"),
             }
-            let remote = handle_tool_call(
+            let file_url = handle_tool_call(
                 "waylode_browser_open",
-                &json!({ "repo_path": wt_repo, "url": "https://example.com/" }),
+                &json!({ "repo_path": wt_repo, "url": "file:///etc/passwd" }),
             );
             assert!(
-                remote.as_ref().is_err_and(|e| e.contains("loopback")),
-                "a remote URL is refused: {remote:?}"
+                file_url
+                    .as_ref()
+                    .is_err_and(|e| e.contains("only http and https")),
+                "a file is refused: {file_url:?}"
             );
 
             // Attach an in-process terminal orchestrator to the same hermetic

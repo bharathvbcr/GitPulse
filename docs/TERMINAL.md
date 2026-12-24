@@ -262,17 +262,23 @@ IME composition and the shell's ordinary Ctrl+F binding are preserved.
 
 ## Browser sessions
 
-On macOS, **Browser** is also a session type: a tab that shows a local dev
-server's page, for looking at the UI you (or an agent) are building next to its
-terminal. Choose it in **New session type** and press **+**, use **New browser**
+On macOS, **Browser** is also a session type: a tab that shows a web page, for
+looking at the UI you (or an agent) are building next to its terminal, or at the
+documentation for it. Choose it in **New session type** and press **+**, use **New browser**
 in an empty dock, or run *New Browser Session* from the command palette. Type an
-address — `localhost:5173`, a bare port such as `3000`, or a full
-`http://127.0.0.1:8080/` URL — and press **Open**; **Back**, **Forward** and
+address — `localhost:5173`, a bare port such as `3000`, a website such as
+`example.com` (taken as `https://`), or a full URL — and press **Open**; **Back**, **Forward** and
 **Reload** sit beside it, and the page's title names the tab.
 
-- **Local addresses only.** Anything that is not `localhost`, `127.0.0.0/8` or
-  `::1` is refused, including a remote frame inside a local page, and the
-  session says which address it blocked.
+- **Any website, or local addresses only.** Any `http` or `https` address opens.
+  Turn on **Settings → Terminal → Browser → Only open local addresses** to refuse
+  anything that is not `localhost`, `127.0.0.0/8` or `::1`, including a remote
+  frame inside a local page; the session says which address it blocked. The
+  setting is on every plan, covers agents' requests too, and applies to the next
+  page loaded.
+- **What a website cannot do here.** Links that open a new window, downloads, and
+  the camera and microphone are refused, and sign-ins are gone when the session
+  closes. Use **↗** for those.
 - **No access to Waylode.** The page runs in its own webview with no route to
   Waylode's commands and its own non-persistent storage
   ([Security](SECURITY.md#browser-sessions-pages-with-no-route-to-waylode)).
@@ -303,12 +309,13 @@ address — `localhost:5173`, a bare port such as `3000`, or a full
   read for addresses. A server outside the terminal's processes (a container,
   a tmux server) gets no chip; type its address instead.
 - **Nothing answering is said.** A page opened or loaded at an address nothing
-  listens on says so instead of staying blank (the web view reports no failed
-  load, so the session checks the port first); **Try again** (or **Reload**)
+  listens on, or a website whose name is not found, says so instead of staying
+  blank (the web view reports no failed load, so the session checks first; a
+  website that takes over 2 seconds to check is simply loaded); **Try again** (or **Reload**)
   loads the address again once the server is up. A server that answers with an error page shows
   that page.
 - **Agents can open one.** An agent calls the `waylode_browser_open` (legacy alias `gitpulse_browser_open`) MCP tool
-  with a trusted repository and a local address; Waylode comes to the front,
+  with a trusted repository and an address; Waylode comes to the front,
   opens that repository and its dock, and shows the page — reusing, and
   reloading, a session already on that address, so an agent that edits and
   asks again shows the change. Requests from several agents wait their turn,
