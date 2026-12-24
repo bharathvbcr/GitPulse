@@ -76,7 +76,7 @@ describe("RunnersPanel", () => {
   it("does not restart a runner's tab as a local session", () => {
     const session = readFileSync(join(here, "..", "TerminalSession.svelte"), "utf8");
     // Only a runner's session is handed over with its acknowledgement.
-    expect(session).toContain("const runnerAdopted = untrack(() => Boolean(attachSpawned));");
+    expect(session).toContain("const runnerAdopted = untrack(() => Boolean(attachSpawned) || isRunnerSession(attachSessionId));");
     // Restart is disabled and says why,
     expect(session).toContain("onclick={restart} disabled={!!taskRunId || runnerAdopted}");
     expect(session).toContain(': runnerAdopted ? RUNNER_NO_RESTART : "Restart this terminal"');
