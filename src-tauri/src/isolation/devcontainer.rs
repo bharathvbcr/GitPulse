@@ -10,8 +10,10 @@
 //!   `--net=host`/`--network=container:*`, `--pid=host`, `--ipc=host`/`--uts=host`/`--userns=host`,
 //!   `--cap-add=ALL`/dangerous caps, `securityOpt` unconfined, `docker.sock`/`podman.sock`,
 //!   all `default_protected_home_rel_paths()`, `..` mount traversal (`${localWorkspaceFolder}/../...`),
-//!   `.git` admin mounts, host system directories under any spelling (`//etc`, `/private/etc`,
-//!   `/run`, `/proc/...`), and mounts no source can be read from.
+//!   `.git` admin mounts, host system directories under their non-normalised and common alias
+//!   spellings (`//etc`, `/private/etc`, `/run`, `/proc/...`; the alias table is not
+//!   exhaustive, and any other out-of-workspace bind follows `strict`), and mounts the gate
+//!   cannot read. A well-formed tmpfs or anonymous volume in `mounts` is reported as a warning.
 //! - Under `strict == true`, blocks non-safe-subset directives (`onCreateCommand`,
 //!   `updateContentCommand`, `postStartCommand`, `postAttachCommand`, `containerEnv`,
 //!   `dockerComposeFile`, `service`, `workspaceMount` outside workspace, unrecognized
@@ -260,11 +262,14 @@ fn has_path_traversal(source: &str) -> bool {
 }
 
 /// True when any segment of `source` is a `.git` directory, so the mount would hand the
-/// container hooks, config or object storage that run or are trusted on the host.
+/// container hooks, config or object storage that run or are trusted on the host. Windows
+/// drops trailing dots and spaces from a name and answers to the 8.3 alias `git~1`, so those
+/// spellings count too.
 fn has_git_admin_segment(source: &str) -> bool {
-    source
-        .split(['/', '\\'])
-        .any(|segment| segment.trim().eq_ignore_ascii_case(".git"))
+    source.split(['/', '\\']).any(|segment| {
+        let name = segment.trim().trim_end_matches(['.', ' ']);
+        name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1")
+    })
 }
 
 /// Host directories whose bind mount is hard-blocked, together with everything below them
@@ -369,6 +374,9 @@ fn extract_mount_sources(mount: &MountSpec) -> Vec<(String, Option<String>)> {
             }
             let mut source = None;
             let mut mtype = None;
+            // `type=` or a target key marks the `--mount` long form, which has no
+            // `source:target` reading: `type=tmpfs,target=/tmp:exec` names no host path.
+            let mut is_long_form = false;
             for part in s.split(',') {
                 if let Some((k, v)) = part.split_once('=') {
                     let key = k.trim().to_ascii_lowercase();
@@ -377,10 +385,13 @@ fn extract_mount_sources(mount: &MountSpec) -> Vec<(String, Option<String>)> {
                         source = Some(val);
                     } else if key == "type" {
                         mtype = Some(val.to_ascii_lowercase());
+                        is_long_form = true;
+                    } else if matches!(key.as_str(), "target" | "dst" | "destination") {
+                        is_long_form = true;
                     }
                 }
             }
-            if source.is_none() {
+            if source.is_none() && !is_long_form {
                 let trimmed = s.trim();
                 let bytes = trimmed.as_bytes();
                 let search_from = if bytes.len() >= 3
@@ -441,15 +452,13 @@ fn is_valid_sourceless_mount(vol_val: &str) -> bool {
         return false;
     }
     if trimmed.contains('=') {
-        if trimmed.contains(':') {
-            return false;
-        }
-        let mut is_sourceless_type = false;
+        // `--mount` defaults to `type=volume`, so `target=/data` alone is an anonymous volume.
+        let mut is_sourceless_type = true;
         let mut has_target = false;
         let mut has_source = false;
         for part in trimmed.split(',') {
             let Some((k, v)) = part.split_once('=') else {
-                if part.trim().is_empty() {
+                if part.trim().is_empty() || part.contains(':') {
                     return false;
                 }
                 continue;
@@ -457,6 +466,18 @@ fn is_valid_sourceless_mount(vol_val: &str) -> bool {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if val.is_empty() {
+                return false;
+            }
+            // The long form has no `source:target` reading, so the only colon it can carry is
+            // the drive letter of a Windows container target.
+            let is_target = matches!(key.as_str(), "target" | "dst" | "destination");
+            let bytes = val.as_bytes();
+            let is_drive_path = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/')
+                && !val[2..].contains(':');
+            if key.contains(':') || (val.contains(':') && !(is_target && is_drive_path)) {
                 return false;
             }
             match key.as_str() {
@@ -479,7 +500,8 @@ fn is_valid_sourceless_mount(vol_val: &str) -> bool {
 }
 
 /// Whether a `mounts` entry that names no host path is a well-formed tmpfs or anonymous
-/// volume, as opposed to an entry the gate could not read.
+/// volume, as opposed to an entry the gate could not read. The object form must state its
+/// type, as the devcontainer schema requires, and a `source` that is not text is unreadable.
 fn is_valid_sourceless_mount_spec(mount: &MountSpec) -> bool {
     match mount {
         MountSpec::Str(s) => is_valid_sourceless_mount(s),
@@ -496,28 +518,27 @@ fn is_valid_sourceless_mount_spec(mount: &MountSpec) -> bool {
             let has_target = ["target", "dst", "destination"]
                 .iter()
                 .any(|key| text(key).is_some());
-            is_sourceless_type && has_target
+            let source_is_absent_or_text = ["source", "src"]
+                .iter()
+                .all(|key| matches!(map.get(*key), None | Some(Value::Null | Value::String(_))));
+            is_sourceless_type && has_target && source_is_absent_or_text
         }
     }
 }
 
-/// The finding for a mount no host path could be read from: a well-formed source-less mount
-/// follows `strict`, anything else fails closed.
+/// The finding for a `mounts` or `workspaceMount` entry no host path could be read from. A
+/// well-formed tmpfs or anonymous volume reaches no host path, so it is reported as a warning
+/// whatever `strict` is, as a named volume is admitted in both modes; anything else fails
+/// closed.
 fn sourceless_mount_finding(
     field: &str,
     value: String,
     valid_sourceless: bool,
-    strict: bool,
 ) -> DevcontainerFinding {
     let (severity, reason) = if !valid_sourceless {
         (
             FindingSeverity::Block,
             "unparseable container mount is blocked",
-        )
-    } else if strict {
-        (
-            FindingSeverity::Block,
-            "source-less container mount is outside the auto-admitted safe subset",
         )
     } else {
         (
@@ -971,7 +992,6 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
                     "workspaceMount",
                     wm.clone(),
                     is_valid_sourceless_mount(wm),
-                    strict,
                 ));
             }
             for (source, mtype) in sources {
@@ -1002,7 +1022,6 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
                 "mounts",
                 value,
                 is_valid_sourceless_mount_spec(mount),
-                strict,
             ));
         }
         for (source, mtype) in sources {
@@ -1289,6 +1308,7 @@ mod tests {
             r#"{ "image": "ubuntu:24.04", "runArgs": ["-v", "unparseable-mount"] }"#,
             r#"{ "image": "ubuntu:24.04", "runArgs": ["-vunparseable-mount"] }"#,
             r#"{ "image": "ubuntu:24.04", "runArgs": ["--volume=unparseable-mount"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["--mount", "type=tmpfs,target=/tmp:exec"] }"#,
             r#"{ "image": "ubuntu:24.04", "runArgs": ["--mount=type=bind,target=/host"] }"#,
             r#"{ "image": "ubuntu:24.04", "build": { "options": ["-v="] } }"#,
         ];
@@ -1503,6 +1523,9 @@ mod tests {
             "${localWorkspaceFolder}/./.GIT/commondir",
             "C:\\\\repo\\\\.git\\\\hooks",
             "/home/alice/project/.git",
+            "${localWorkspaceFolder}/.git.",
+            "${localWorkspaceFolder}/.git. ./hooks",
+            "${localWorkspaceFolder}/GIT~1/config",
         ];
         for src in sources {
             let json = format!(
@@ -1588,6 +1611,9 @@ mod tests {
             r#"{ "image": "u", "mounts": ["type=bind,target=/tmp/x"] }"#,
             r#"{ "image": "u", "mounts": ["source=,target=/tmp/x,type=bind"] }"#,
             r#"{ "image": "u", "mounts": ["not a mount"] }"#,
+            r#"{ "image": "u", "mounts": [{ "type": "volume", "target": "/x", "source": 7 }] }"#,
+            r#"{ "image": "u", "mounts": ["type=tmpfs,target=/tmp:exec"] }"#,
+            r#"{ "image": "u", "mounts": ["target=/data:ro"] }"#,
             r#"{ "image": "u", "workspaceMount": "type=bind,target=/workspace" }"#,
         ];
         for fixture in unparseable {
@@ -1617,23 +1643,40 @@ mod tests {
             r#"{ "image": "u", "mounts": [{ "type": "tmpfs", "target": "/tmp" }] }"#,
             r#"{ "image": "u", "mounts": [{ "type": "volume", "target": "/data" }] }"#,
             r#"{ "image": "u", "mounts": [{ "source": "", "type": "volume", "target": "/data" }] }"#,
+            r#"{ "image": "u", "mounts": ["type=tmpfs,target=/tmp,tmpfs-size=1g"] }"#,
+            r#"{ "image": "u", "mounts": [{ "type": "volume", "target": "/workspace/node_modules" }] }"#,
+            r#"{ "image": "u", "mounts": ["target=/data"] }"#,
+            r#"{ "image": "u", "mounts": ["type=volume,target=C:\\data"] }"#,
+            r#"{ "image": "u", "workspaceMount": "type=tmpfs,target=/workspace" }"#,
         ];
         for fixture in fixtures {
             let spec = parse_devcontainer_jsonc(fixture).unwrap();
-            let non_strict = evaluate_devcontainer(&spec, false);
-            assert!(
-                non_strict.admitted,
-                "a tmpfs or anonymous volume should only warn when strict = false: {fixture}, {:?}",
-                non_strict.findings
-            );
-            assert!(
-                non_strict
-                    .findings
-                    .iter()
-                    .any(|f| f.field == "mounts" && f.severity == FindingSeverity::Warn),
-                "a source-less mount must not be skipped silently: {fixture}"
-            );
-            assert!(!evaluate_devcontainer(&spec, true).admitted, "{fixture}");
+            // A tmpfs or anonymous volume reaches no host path, so it never refuses the
+            // launch (which audits with strict = true), but it is still reported.
+            for strict in [false, true] {
+                let audit = evaluate_devcontainer(&spec, strict);
+                assert!(
+                    audit.admitted,
+                    "a tmpfs or anonymous volume should only warn (strict={strict}): {fixture}, {:?}",
+                    audit.findings
+                );
+                assert_eq!(
+                    audit.findings.len(),
+                    1,
+                    "a source-less mount must be reported once, not skipped: {fixture}, {:?}",
+                    audit.findings
+                );
+                let finding = &audit.findings[0];
+                assert_eq!(finding.severity, FindingSeverity::Warn, "{fixture}");
+                assert_eq!(
+                    finding.reason,
+                    "source-less container mount is outside the auto-admitted safe subset"
+                );
+                assert!(
+                    finding.field == "mounts" || finding.field == "workspaceMount",
+                    "{fixture}"
+                );
+            }
         }
     }
 
