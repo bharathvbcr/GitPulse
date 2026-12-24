@@ -5934,7 +5934,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               printTo(id, `\x1b[2J\x1b[H${id} before the view, round ${round}${`\r\n${(round % 2 ? "M" : ".").repeat(38)}`.repeat(5)}`);
               const drawn = await until(() => ink() > 0 && dark() === !!(round % 2), 3000);
               wasDark.set(id, !!(round % 2));
-              if (!shown || !held || !drawn || pane().dataset.engine !== "rust") still.push([id, shown, held, drawn, pane()?.dataset.engine, before, ink()]);
+              if (!shown || !held || !drawn || pane()?.dataset.engine !== "rust") still.push([id, shown, held, drawn, pane()?.dataset.engine, before, ink()]);
             }
             return still;
           };
