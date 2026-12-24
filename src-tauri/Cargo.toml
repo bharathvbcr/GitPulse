@@ -670,6 +670,20 @@ test = false
 # on macOS.
 debug = "line-tables-only"
 
+# Dependencies (never this crate) built at opt-level 1: SQLite, tree-sitter, gix
+# and the hashers run several times faster in tests and `tauri dev`, while an
+# edit still recompiles this crate unoptimized. Debug assertions and overflow
+# checks stay on. Measured on a 4-core Linux container (2026-12-24, private
+# targets, 3 jobs, `cargo test --lib --no-run`, then each filter 3 times at
+# 2 test threads): dependency phase 164 s -> 545 s (CPU 484 s -> 1593 s), cold
+# total about 490 s -> 867 s, edit-then-rebuild 60 s -> 59 s, target dir
+# 8.5 GB -> 9.0 GB; `ledger::` 190 s -> 61 s, the `codeintel::` binary start
+# 13.8 s -> 9.7 s, `graph::` 0.64 s -> 0.60 s. The dependency build is paid once
+# per lockfile or toolchain change (CI restores it from rust-cache); the test
+# time is saved on every run.
+[profile.dev.package."*"]
+opt-level = 1
+
 [profile.release]
 # Thin LTO: cross-crate optimization at a fraction of fat-LTO link time.
 lto = "thin"

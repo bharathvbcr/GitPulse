@@ -91,6 +91,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   macOS permission checks ran on the async workers every other command shares;
   an open folder dialog held one for as long as it was open.
 
+- **Development builds optimize dependencies (`opt-level = 1`).** Tests that lean on
+  SQLite, tree-sitter or gix run about 3× faster (the ledger tests 190 s to 61 s);
+  an edit still rebuilds the app crate unoptimized, in the same time. A cold
+  dependency build takes about 6 minutes longer, once per lockfile or toolchain
+  change.
+
 ### Fixed
 
 - **A release tag named `undefined` no longer counts as the release of every
