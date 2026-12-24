@@ -66,6 +66,10 @@ pub enum SkipReason {
     BudgetExhausted,
     /// Git could not produce its bytes.
     Unreadable,
+    /// A database file on disk, which is not opened
+    /// ([`crate::fs_entry::names_database`]). A staged or pushed one is read
+    /// from git's copy and is not skipped.
+    Database,
     /// Commits past the most one push scan reads.
     CommitLimit,
     /// Not reached before the scan's time limit.
@@ -81,6 +85,7 @@ impl SkipReason {
             Self::Oversized => "larger than the scan reads",
             Self::BudgetExhausted => "past the scan's byte budget",
             Self::Unreadable => "could not be read",
+            Self::Database => "a database file, which the scan does not open",
             Self::CommitLimit => "past the scan's commit limit",
             Self::TimeLimit => "past the scan's time limit",
             Self::Unsupported => "a change the scan cannot isolate",

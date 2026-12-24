@@ -133,3 +133,28 @@ describe("where the header uses it", () => {
     expect(bar).toContain("bind:this={trailing}");
   });
 });
+
+describe("swapRow settles once", () => {
+  const run = () => {
+    const animation = { cancel: vi.fn(), onfinish: null as null | (() => void), oncancel: null as null | (() => void) };
+    const done = vi.fn();
+    const element = { animate: vi.fn(() => animation) } as unknown as HTMLElement;
+    swapRow(element, false, done, FULL);
+    return { animation, done };
+  };
+
+  it("applies the end state on finish, releases the animation, and not again on its cancel", () => {
+    const { animation, done } = run();
+    expect(done).not.toHaveBeenCalled();
+    animation.onfinish!();
+    expect(animation.cancel).toHaveBeenCalledTimes(1);
+    animation.oncancel!();
+    expect(done).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies the end state when cancelled mid-way", () => {
+    const { animation, done } = run();
+    animation.oncancel!();
+    expect(done).toHaveBeenCalledTimes(1);
+  });
+});

@@ -119,7 +119,8 @@ export const UNIFIED_ACTION_CATALOG: readonly KeybindingSpec[] = [
   // Agents & Triage
   { id: "agent.next", label: "Next agent", description: "Cycle to next agent session", category: "Agents & Triage", scope: "global", defaultMac: "⌘]", defaultOther: "Ctrl+]", defaultConfig: "CmdOrCtrl+]" },
   { id: "agent.prev", label: "Previous agent", description: "Cycle to previous agent session", category: "Agents & Triage", scope: "global", defaultMac: "⌘[", defaultOther: "Ctrl+[", defaultConfig: "CmdOrCtrl+[" },
-  { id: "agent.next_urgent", label: "Next urgent agent", description: "Jump to next agent needing input", category: "Agents & Triage", scope: "global", defaultMac: "⌘⇧U", defaultOther: "Ctrl+Shift+U", defaultConfig: "CmdOrCtrl+Shift+U" },
+  // Not ⌘⇧U: on macOS that is the Repository menu's Push (the owner's assignment, 2026-12-07).
+  { id: "agent.next_urgent", label: "Next urgent agent", description: "Jump to next agent needing input", category: "Agents & Triage", scope: "global", defaultMac: "⌘⇧J", defaultOther: "Ctrl+Shift+J", defaultConfig: "CmdOrCtrl+Shift+J" },
   { id: "focus.toggle", label: "Toggle Agent Focus", description: "Hide secondary views and focus Work + Mavi + Dock", category: "Agents & Triage", scope: "global", defaultMac: "⌘⇧Z", defaultOther: "Ctrl+Shift+Z", defaultConfig: "CmdOrCtrl+Shift+Z" },
   { id: "mavi.approve", label: "Approve Mavi request", description: "Approve active Mavi permission prompt", category: "Agents & Triage", scope: "global", defaultMac: "⌘Enter", defaultOther: "Ctrl+Enter", defaultConfig: "CmdOrCtrl+Enter" },
   { id: "mavi.deny", label: "Deny Mavi request", description: "Deny active Mavi permission prompt", category: "Agents & Triage", scope: "global", defaultMac: "⌘⌫", defaultOther: "Ctrl+Backspace", defaultConfig: "CmdOrCtrl+Backspace" },
@@ -474,6 +475,10 @@ export function overrideProblem(
   const onlyPrimary = (meta !== ctrl) && !alt && !shift;
   if (onlyPrimary && RESERVED_PRIMARY_LETTERS.has(key)) {
     return "reserved for quit, close window and text editing";
+  }
+  // The menu fires as well as the webview, so any action here would push too.
+  if ((meta !== ctrl) && shift && !alt && key === "u") {
+    return "reserved: Cmd+Shift+U is Push in the macOS menu, Ctrl+Shift+U starts Unicode entry on Linux";
   }
   const canonical = canonicalChordKey(parsed);
   const owner = owners.get(canonical);

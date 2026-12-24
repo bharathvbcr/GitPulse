@@ -13,7 +13,7 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 const dcstore = process.argv[2] || process.env.GITPULSE_WORKBENCH_TEST_DCSTORE || `${process.env.HOME}/.local/bin/dcstore`;
-const manvi = process.argv[3] || process.env.GITPULSE_WORKBENCH_TEST_MANVI || process.env.GITPULSE_MANVI_BIN || `${process.env.HOME}/.local/bin/manvi`;
+const manvi = process.argv[3] || process.env.GITPULSE_WORKBENCH_TEST_MANVI || process.env.WAYLODE_MANVI_BIN || process.env.GITPULSE_MANVI_BIN || `${process.env.HOME}/.local/bin/manvi`;
 const previewScript = fileURLToPath(new URL("./workbench-preview.mjs", import.meta.url));
 const chrome = process.env.CHROME_BIN || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const profile = await mkdtemp(join(tmpdir(), "gp-wb-chrome-"));

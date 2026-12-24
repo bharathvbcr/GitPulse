@@ -399,7 +399,7 @@
                           </div>
                           <textarea
                             class="gp-field-multi w-full min-h-12 text-xs"
-                            placeholder="Write review note for the agent…"
+                            placeholder="Write a review comment…"
                             aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
                             bind:value={draftNote}
                             onkeydown={(e) => {

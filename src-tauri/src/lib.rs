@@ -192,9 +192,16 @@ impl<R: tauri::Runtime> engine::land_queue::TrainEventSink for TauriTrainEventSi
 /// Attaches the desktop Tauri event sink to the global Land Queue registry.
 #[cfg(feature = "gui")]
 fn attach_land_queue_event_sink<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    engine::land_queue::global_land_queue().set_event_sink(Some(std::sync::Arc::new(
-        TauriTrainEventSink { app: app.clone() },
-    )));
+    let receiver = std::sync::Arc::new(TauriTrainEventSink { app: app.clone() });
+    match engine::land_queue::QueuedTrainEventSink::new(receiver) {
+        Ok(sink) => {
+            engine::land_queue::global_land_queue().set_event_sink(Some(std::sync::Arc::new(sink)))
+        }
+        Err(error) => log::error!(
+            target: "land_queue",
+            "live merge-train events are off, because their thread did not start: {error}"
+        ),
+    }
 }
 
 /// Starts the app's host-load sampler, emitting each tick's pulse as
@@ -288,24 +295,50 @@ fn install_lease_links() {
     }
 }
 
+/// Brings the GitPulse profile over before anything opens the Waylode one, asks
+/// when that did not work, and says once what was left behind. `Err` when the
+/// app must not start.
 #[cfg(feature = "gui")]
-fn prompt_blocked_profile_migration(reason: &str) -> bool {
+fn carry_over_profile(identifier: &str) -> Result<(), String> {
+    tool_config::migrate_profile_dir(Some(identifier), ask_about_profile_migration)?;
+    if let Some(notice) =
+        path_layout::config_dir().and_then(|profile| tool_config::take_migration_notice(&profile))
+    {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Info)
+            .set_title("Waylode — Your GitPulse Folder Was Left as It Is")
+            .set_description(&notice)
+            .show();
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gui")]
+fn ask_about_profile_migration(
+    problem: &tool_config::MigrationProblem,
+) -> tool_config::MigrationAnswer {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
-    let message = format!(
-        "Waylode cannot carry over your existing GitPulse profile while a legacy GitPulse process is still running ({reason}).\n\nClose GitPulse (including any running GitPulse terminal host or background daemon), then choose Retry — or Quit so Waylode does not create an empty profile."
-    );
+    let question = problem.question();
+    let [yes, no, quit] = question.choices;
     let result = MessageDialog::new()
         .set_level(MessageLevel::Warning)
-        .set_title("Waylode — Finish Closing GitPulse")
-        .set_description(&message)
-        .set_buttons(MessageButtons::OkCancelCustom(
-            "Retry".to_string(),
-            "Quit".to_string(),
+        .set_title(question.title)
+        .set_description(&question.message)
+        .set_buttons(MessageButtons::YesNoCancelCustom(
+            yes.0.into(),
+            no.0.into(),
+            quit.0.into(),
         ))
         .show();
-    matches!(result, MessageDialogResult::Ok | MessageDialogResult::Yes)
-        || matches!(result, MessageDialogResult::Custom(ref label) if label == "Retry")
+    match result {
+        MessageDialogResult::Yes => yes.1,
+        MessageDialogResult::No => no.1,
+        MessageDialogResult::Custom(label) if label == yes.0 => yes.1,
+        MessageDialogResult::Custom(label) if label == no.0 => no.1,
+        _ => quit.1,
+    }
 }
+
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -350,18 +383,11 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
     // Carry over legacy GitPulse/ -> Waylode/ profile data ONLY after
     // single-instance ownership is established and gated to the shipped bundle
     // identifier so `tauri dev` / unbundled binaries never touch real user data.
-    // If a live legacy process blocks migration, never boot into an empty
-    // `Waylode/` profile (which would cause permanent `TargetAlreadyExists`
-    // lockout on later launches).
+    // If it cannot be brought over, never boot into an empty `Waylode/` profile
+    // unless the person chose that.
     #[cfg(target_os = "macos")]
-    if let Err(reason) = tool_config::migrate_profile_dir(
-        Some(desktop::identity_migration::SHIPPED_IDENTIFIER),
-        prompt_blocked_profile_migration,
-    ) {
-        log::error!(
-            target: "setup",
-            "aborting startup to prevent empty-profile migration lockout: {reason}"
-        );
+    if let Err(reason) = carry_over_profile(desktop::identity_migration::SHIPPED_IDENTIFIER) {
+        log::error!(target: "setup", "not starting: {reason}");
         desktop::launch::shutdown();
         return;
     }
@@ -421,18 +447,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             // profile data here (gated on the shipped bundle identifier) before
             // WebView migration or any store writes into `Waylode/`.
             #[cfg(not(target_os = "macos"))]
-            if let Err(reason) = tool_config::migrate_profile_dir(
-                Some(&app.config().identifier),
-                prompt_blocked_profile_migration,
-            ) {
-                log::error!(
-                    target: "setup",
-                    "aborting startup to prevent empty-profile migration lockout: {reason}"
-                );
-                return Err(std::io::Error::other(format!(
-                    "profile migration blocked by live GitPulse process: {reason}"
-                ))
-                .into());
+            if let Err(reason) = carry_over_profile(&app.config().identifier) {
+                log::error!(target: "setup", "not starting: {reason}");
+                return Err(std::io::Error::other(reason).into());
             }
             // Migrate WebView origin data before `"main"` is created on all 3 OSes.
             // On macOS `launch::establish` already ran this for bundled launches;
@@ -747,7 +764,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_ssh_probe,
             mavi::cmd_mavi_conversation_check,
             mavi::cmd_mavi_summarize,
-            workbench::cmd_workbench_request,
+            commands::cmd_workbench_request,
             workbench::cmd_workbench_register_repository,
             workbench::cmd_workbench_relink_repository,
             workbench::cmd_workbench_launch_terminal,
@@ -837,7 +854,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_list_turn_checkpoints,
             cmd_diff_turn_checkpoint,
             cmd_restore_turn_checkpoint,
-            cmd_non_standard_ref_inventory,
             cmd_reset_preview,
             cmd_search_content,
             cmd_get_language_stats,
@@ -887,6 +903,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_push,
             cmd_merge_branch,
             cmd_restack,
+            cmd_plan_restack,
+            cmd_restack_unavailable,
             cmd_stash_save,
             cmd_repo_operation,
             cmd_note_tab_activated,
@@ -957,6 +975,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_worktree_merge_batch,
             cmd_worktree_merge_queue_plan,
             cmd_land_queue_status,
+            cmd_post_land_restacks,
+            cmd_undo_post_land_restack,
+            cmd_acknowledge_post_land_restack,
+            cmd_set_post_land_restack,
             cmd_worktree_cow_sync,
             cmd_worktree_routes,
             cmd_worktree_ai_summary,
@@ -1072,7 +1094,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_crash_safe_mode_status,
             cmd_crash_safe_mode_clear,
             cmd_ledger_tail,
-            cmd_ledger_status,
             cmd_ledger_sync,
             cmd_task_view,
             cmd_task_scopes,
@@ -1120,12 +1141,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_fleet_record_metrics,
             cmd_markdown_render,
             cmd_docs_refresh,
-            cmd_docs_status,
             cmd_docs_search,
             cmd_docs_broken_links,
             cmd_docs_backlinks,
             cmd_docs_graph,
-            cmd_docs_rename,
             cmd_move_path,
             cmd_delete_path,
             cmd_mcp_info,
@@ -1236,19 +1255,14 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             tool_config::cmd_custom_launchers_list,
             tool_config::cmd_custom_launchers_save,
             engine::best_of_n::cmd_best_of_n_list,
-            engine::best_of_n::cmd_best_of_n_start,
-            engine::best_of_n::cmd_best_of_n_promote,
+            commands::cmd_best_of_n_start,
+            commands::cmd_best_of_n_promote,
             engine::best_of_n::cmd_best_of_n_verify,
             engine::best_of_n::cmd_best_of_n_compare,
-            engine::best_of_n::cmd_best_of_n_cancel,
-            engine::best_of_n::cmd_best_of_n_record_run,
+            commands::cmd_best_of_n_cancel,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
-            campaigns::commands::cmd_campaign_start,
-            campaigns::commands::cmd_campaign_cancel,
-            campaigns::commands::cmd_campaign_land,
             campaigns::commands::cmd_campaign_export_replay,
-            engine::research_runtime::cmd_research_runtime_status,
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
@@ -1260,7 +1274,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_isolation_enforce_floor,
             cmd_isolation_reconcile_lanes,
             cmd_isolation_egress_log,
-            cmd_isolation_resign_and_push_lane,
             desktop::awake::commands::cmd_awake_status,
             desktop::awake::commands::cmd_awake_start,
             desktop::awake::commands::cmd_awake_extend,
@@ -1300,3 +1313,55 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
 #[cfg(all(feature = "gui", unix, not(target_os = "macos")))]
 static UNIX_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
     std::sync::OnceLock::new();
+
+#[cfg(all(test, feature = "gui"))]
+mod train_event_tests {
+    use super::*;
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+    use tauri::Listener as _;
+
+    /// What the app attaches is the queue: sending comes back while the window's
+    /// listener is still stuck in the event, and the event does arrive.
+    #[test]
+    fn the_app_attaches_a_queue_in_front_of_its_window() {
+        const REPO: &str = "/attach-land-queue-event-sink-test";
+        let app = tauri::test::mock_builder().build(context()).unwrap();
+        let (release, go_on) = mpsc::channel::<()>();
+        let (seen, events) = mpsc::channel();
+        let go_on = Mutex::new(go_on);
+        app.listen(engine::land_queue::LAND_QUEUE_TRAIN_EVENT, move |event| {
+            // Another test may use the shared queue meanwhile.
+            if !event.payload().contains(REPO) {
+                return;
+            }
+            let _ = go_on.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            let _ = seen.send(event.payload().to_string());
+        });
+        attach_land_queue_event_sink(app.handle());
+        let queue = engine::land_queue::global_land_queue();
+        queue.send_event(engine::land_queue::LandQueueTrainEvent {
+            repo_path: REPO.to_string(),
+            repo_key: format!("{REPO}/.git"),
+            target_branch: "main".to_string(),
+            transition: "idle".to_string(),
+            active: false,
+            effective_depth: 1,
+            configured_depth: 1,
+            governor_clamp_reason: None,
+            speculative_train_hits: 0,
+            train_invalidations: 0,
+            bisection_steps: 0,
+            tree_verify_cache_hits: 0,
+            cas_attempts: 0,
+            slots: Vec::new(),
+            timestamp_ms: 1,
+        });
+        let early = events.try_recv();
+        release.send(()).unwrap();
+        let arrived = events.recv_timeout(Duration::from_secs(30));
+        queue.set_event_sink(None);
+        assert!(early.is_err(), "the sender waited for the listener");
+        assert!(arrived.unwrap().contains(REPO));
+    }
+}

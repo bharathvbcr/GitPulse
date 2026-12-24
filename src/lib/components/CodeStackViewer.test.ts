@@ -21,7 +21,7 @@ describe("CodeStackViewer restack safety", () => {
     expect(source).toContain("let restackingKey = $state<string | null>(null);");
     const fn = source.slice(source.indexOf("async function restack"), source.indexOf("$effect"));
     expect(fn).toContain("if (restackingKey !== null) return;");
-    expect(fn).toContain("restackingKey = node.branch_name;");
+    expect(fn).toContain("restackingKey = branch;");
   });
 
   it("releases the restack latch on every exit path", () => {
@@ -40,42 +40,36 @@ describe("CodeStackViewer restack safety", () => {
   });
 
   it("disables row actions while any restack is in flight", () => {
-    expect(source.match(/disabled={restackingKey !== null}/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(source.match(/disabled={restackingKey !== null/g)?.length).toBeGreaterThanOrEqual(2);
     expect(source).toMatch(/disabled=\{isLoading \|\| restackingKey !== null\}/);
   });
 
-  it("records the harness verdict and journals the action", () => {
-    // README contract: mutating verdicts are recorded centrally and surface
-    // in the header badge; restack used to bypass both.
-    expect(source).toContain('from "../stores/harnessStore"');
-    expect(source).toContain("harnessStore.recordVerdict(result.policy, repoPath)");
-    expect(source).toMatch(/harnessStore\.recordAction\(\{\s+repoPath,/);
-    expect(source).toContain('kind: "restack"');
+  // The store counts, journals and records the verdict of a mutation, whichever way it settles
+  // and whether or not this view is still current. The view used to do that by hand.
+  it("restacks through repoStore, on the repository the click was made in", () => {
+    const fn = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
+    const captured = fn.indexOf("repoStore.captureTarget()");
+    expect(captured).toBeGreaterThan(-1);
+    expect(captured).toBeLessThan(fn.indexOf("await "));
+    const body = source.slice(source.indexOf("async function runStep"));
+    const step = body.slice(0, body.indexOf("\n  }"));
+    expect(step).toContain("await repoStore.restackBranch(plan, agreed, target, true)");
+    expect(step).not.toContain("guard.isLive()");
+    // A failed step still ends the cascade: the error travels up rather than
+    // letting the next branch restack onto a parent that did not move.
+    expect(step).toContain("if (!outcome.ok) throw ");
   });
 
-  it("journals the settled restack before returning stale UI work", () => {
-    // Each rebase settles inside runStep, which journals on both paths and
-    // holds no liveness check of its own — so a superseded cascade cannot
-    // return past a rebase that really ran and leave it out of the journal.
-    const body = source.slice(source.indexOf("async function runStep"), source.lastIndexOf("</script>"));
-    const step = body.slice(0, body.indexOf("\n  }"));
-    expect(step).not.toContain("guard.isLive()");
-    const settled = step.indexOf('await invoke("cmd_restack"');
-    const successJournal = step.indexOf("harnessStore.recordAction", settled);
-    expect(successJournal).toBeGreaterThan(settled);
-    const caught = step.indexOf("} catch", successJournal);
-    const failureJournal = step.indexOf("harnessStore.recordAction", caught);
-    expect(failureJournal).toBeGreaterThan(caught);
-    // A failed step still ends the cascade: the error travels up rather than
-    // letting the next branch rebase onto a parent that did not move.
-    expect(step.slice(failureJournal)).toContain("throw err;");
+  it("names the branches a restack left where they were", () => {
+    expect(source).toContain('data-testid="stack-left-out"');
+    expect(source).toContain("restackLeftOut = describeStaying(plans);");
   });
 
   it("keeps every rejection routed through the diagnostics reporting seam", () => {
-    // Catches (load + restack + submit stack) report through reportPanelError, which
+    // Catches (load + restack + submit stack + whether Git can restack) report through reportPanelError, which
     // formats like formatError and additionally feeds the diagnostics ring.
     expect(source).toContain('from "../diagnostics/report"');
-    expect((source.match(/reportPanelError\("stack", err\)/g) ?? []).length).toBe(3);
+    expect((source.match(/reportPanelError\("stack", err\)/g) ?? []).length).toBe(4);
     expect(source).not.toContain('from "../ui/formatError"');
     expect(source).not.toMatch(/String\(\s*(err|reason|error|e)\s*\)/);
   });
@@ -160,35 +154,45 @@ describe("CodeStackViewer accessibility", () => {
 });
 
 describe("CodeStackViewer cascade contracts", () => {
-  it("plans the whole subtree from the snapshot on screen, before anything moves", () => {
-    // Once a parent is rebased the commit its children were cut from is no
-    // longer reachable from it, so the fork points have to be read before the
-    // first rewrite — which is the tree the reader was looking at.
-    expect(source).toContain("cascadePlan(stackNodes, node.branch_name)");
-    expect(source).toContain("forkPoint: step.forkPoint");
+  // It used to plan from the tree on screen, with each parent's current tip as its
+  // child's fork point: wrong as soon as the parent had a commit since. It moved a
+  // backup on the same commit, and left out unrecorded branches that move along.
+  it("has the backend plan everything above, and has no other way to a restack", () => {
     const fn = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
-    const plan = fn.indexOf("cascadePlan(");
-    const firstInvoke = fn.indexOf("runStep(");
-    expect(plan).toBeGreaterThan(-1);
-    expect(firstInvoke).toBeGreaterThan(plan);
+    expect(fn).toContain("await askAndRestack({");
+    expect(fn).toContain("const args = { repoPath, branch, onto, forkPoint, above: true };");
+    expect(fn).toContain('invoke<StackRestackPlan[]>("cmd_plan_restack", args)');
+    expect(source.match(/restackBranch\(/g)).toHaveLength(1);
+    expect(source.match(/runStep\(/g)).toHaveLength(2);
+    expect(source).not.toMatch(/"cmd_restack"/);
+    expect(source).not.toMatch(/tip_commit_id/);
   });
 
-  it("names every branch a rewrite would touch before running it", () => {
-    // "Restack 4 branches" does not tell the reader which four, and this
-    // rewrites commits on all of them.
-    expect(source).toContain("askConfirm(");
-    expect(source).toContain("describeCascade(steps)");
-    const fn = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
-    expect(fn.indexOf("askConfirm(")).toBeLessThan(fn.indexOf("runStep("));
+  it("says that Git is too old before anybody presses the button", () => {
+    expect(source).toContain('data-testid="stack-restack-unavailable"');
+    expect(source).toContain('invoke<string | null>("cmd_restack_unavailable", { repoPath })');
+    expect(source).toContain("disabled={restackingKey !== null || restackUnavailable !== null}");
   });
 
-  it("reports what moved when a cascade stops part-way", () => {
-    // Two of four branches rebased and then a failure leaves a repository the
-    // reader has to know about; the error alone describes it as if nothing
-    // had happened.
-    expect(source).toContain("Rebased: ${done.join(\", \")}");
-    expect(source).toContain("Still on their old base:");
-    expect(source).toContain("No branch was rebased.");
+  // What it says is tested with `describeRestacks`. The view used to add "No branch was
+  // moved." to every error, also to one that came after the branches had moved.
+  it("reports what moved, also when it stops part-way or the repository changes", () => {
+    const fn = source.slice(source.indexOf("async function restack"), source.indexOf("async function restackProposal"));
+    const [ran, failed] = fn.split("} catch (err) {");
+    expect(ran.indexOf("describeRestacks(plans, done, null)")).toBeGreaterThan(-1);
+    expect(ran.indexOf("elsewhere(told)")).toBeLessThan(ran.lastIndexOf("if (!isHere()) return;"));
+    expect(failed).toContain('describeRestacks(plans, done, reportPanelError("stack", err))');
+    expect(failed).toContain("toastStore.error(elsewhere(told));");
+    expect(source).not.toContain("No branch was moved");
+  });
+
+  it("takes over a proposal as it was given, and has a button for it without any stack", () => {
+    const fn = source.slice(source.indexOf("async function restackProposal"), source.indexOf("async function runStep"));
+    expect(fn).toContain("await restack(proposal)");
+    const button = source.indexOf('data-testid="stack-restack-onto-btn"');
+    expect(button).toBeGreaterThan(-1);
+    expect(button).toBeLessThan(source.indexOf("{#each rows as row"));
+    expect(source).toContain("restack({ branch: node.branch_name, onto, forkPoint: null })");
   });
 
   it("does not erase the partial-cascade report with the reload it triggers", () => {
@@ -200,14 +204,15 @@ describe("CodeStackViewer cascade contracts", () => {
     const load = source.slice(source.indexOf("async function loadStack"), source.indexOf("async function restack"));
     expect(load).not.toContain("restackError = null");
     const attempt = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
-    expect(attempt.indexOf("restackError = null;")).toBeLessThan(attempt.indexOf("await runStep("));
+    expect(attempt.indexOf("restackError = null;")).toBeLessThan(attempt.indexOf("await askAndRestack("));
   });
 
-  it("reloads the tree once any branch has moved", () => {
+  it("reloads the tree after a failure, whatever that one moved", () => {
     // A stale tree is what a second click would plan its fork points from.
     const fn = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
     const caught = fn.indexOf("} catch");
-    expect(fn.indexOf("if (done.length > 0)", caught)).toBeGreaterThan(caught);
+    expect(fn.indexOf("await repoStore.refresh();", caught)).toBeGreaterThan(caught);
+    expect(fn.slice(caught)).not.toContain("done.length");
   });
 
   it("draws the hierarchy as a tree rather than a flat list of parent names", () => {

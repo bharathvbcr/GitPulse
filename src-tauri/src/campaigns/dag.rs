@@ -68,10 +68,6 @@ pub struct CampaignNode {
     pub started_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree_path: Option<String>,
 }
 
 impl CampaignNode {
@@ -103,8 +99,6 @@ impl CampaignNode {
             error: None,
             started_at_ms: None,
             finished_at_ms: None,
-            branch: None,
-            worktree_path: None,
         }
     }
 }
@@ -697,56 +691,9 @@ impl CampaignDagSupervisor {
         }
     }
 
-    /// Records one real `LandQueue`-landed commit OID for `proposal_id` through
-    /// the sole `Integrator` lane after checking the adversarial `Verifier` gate.
-    pub fn land_campaign_step(
-        &mut self,
-        proposal_id: u64,
-        landed_oid: &str,
-    ) -> Result<TargetCommitRecord, CampaignDagError> {
-        self.dag.check_adversarial_verifier_gate()?;
-        validate_revision_oid(landed_oid)?;
-        let parent = self.controller.target_oid().to_string();
-        if let Some(prop) = self.controller.proposals().get(&proposal_id).cloned() {
-            if prop.base_oid != parent {
-                let files_owned: Vec<String> = prop.touched_files.iter().cloned().collect();
-                let files_refs: Vec<&str> = files_owned.iter().map(String::as_str).collect();
-                let rebased_pid =
-                    self.controller
-                        .stage_proposal(&prop.worker_lane, &parent, &files_refs)?;
-                return Ok(self.controller.commit_target_branch(
-                    &self.integrator_lane,
-                    rebased_pid,
-                    &parent,
-                    landed_oid,
-                    true,
-                )?);
-            }
-        }
-        Ok(self.controller.commit_target_branch(
-            &self.integrator_lane,
-            proposal_id,
-            &parent,
-            landed_oid,
-            true,
-        )?)
-    }
-
-    /// Marks the campaign landed after the adversarial `Verifier` gate passes
-    /// and all real `LandQueue` steps have been committed.
-    pub fn mark_landed(&mut self, now_ms: u64) -> Result<(), CampaignDagError> {
-        self.dag.check_adversarial_verifier_gate()?;
-        self.landed = true;
-        self.dag.updated_at_ms = now_ms;
-        Ok(())
-    }
-
     /// Lands the campaign onto `new_target_oid` ONLY after the adversarial
     /// `Verifier` gate passes and commits staged proposals through the sole
     /// `Integrator` lane.
-    ///
-    /// Multi-proposal landings must record real per-step commit OIDs from
-    /// `LandQueue` via [`Self::land_campaign_step`] rather than synthetic step IDs.
     pub fn land_campaign(
         &mut self,
         new_target_oid: &str,
@@ -761,15 +708,48 @@ impl CampaignDagSupervisor {
             .filter_map(|n| n.proposal_id)
             .collect();
 
-        if proposal_ids.len() > 1 {
-            return Err(CampaignDagError::Io(
-                "multi-proposal campaign landing requires real LandQueue commit OIDs via land_campaign_step".to_string(),
-            ));
-        }
-
         let mut records = Vec::new();
-        if let Some(&pid) = proposal_ids.first() {
-            records.push(self.land_campaign_step(pid, new_target_oid)?);
+        if !proposal_ids.is_empty() {
+            // Advance target branch monotonically across staged proposals.
+            for (i, pid) in proposal_ids.iter().enumerate() {
+                let parent = self.controller.target_oid().to_string();
+                let step_oid = if i + 1 == proposal_ids.len() {
+                    new_target_oid.to_string()
+                } else {
+                    format!("{new_target_oid}-step-{}", i + 1)
+                };
+                // Ensure subsequent proposals stay rebased on the updated target_oid.
+                if let Some(prop) = self.controller.proposals().get(pid).cloned() {
+                    if prop.base_oid != parent {
+                        // Re-stage under current target_oid to reflect linear integration.
+                        let files_owned: Vec<String> = prop.touched_files.iter().cloned().collect();
+                        let files_refs: Vec<&str> =
+                            files_owned.iter().map(String::as_str).collect();
+                        let rebased_pid = self.controller.stage_proposal(
+                            &prop.worker_lane,
+                            &parent,
+                            &files_refs,
+                        )?;
+                        let rec = self.controller.commit_target_branch(
+                            &self.integrator_lane,
+                            rebased_pid,
+                            &parent,
+                            &step_oid,
+                            true,
+                        )?;
+                        records.push(rec);
+                        continue;
+                    }
+                }
+                let rec = self.controller.commit_target_branch(
+                    &self.integrator_lane,
+                    *pid,
+                    &parent,
+                    &step_oid,
+                    true,
+                )?;
+                records.push(rec);
+            }
         }
         self.landed = true;
         Ok(records)

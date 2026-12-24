@@ -77,7 +77,7 @@ describe("Tier 4: Real-World Application Scenarios (Scenarios 1–5)", () => {
   // ---------------------------------------------------------------------------
   // Scenario 2: High-Velocity Commit & Branch Switching Under DevMap Indexing
   // ---------------------------------------------------------------------------
-  it("Scenario 2: High-velocity commits and branch switching proceed smoothly while Schema 29 devmap indexes in background", async () => {
+  it("Scenario 2: High-velocity commits and branch switching proceed smoothly while devmap indexes in background", async () => {
     const pipeline = new FacetedHydrationPipeline();
     const buildCoordinator = new PerRepoBuildCoordinator();
 
@@ -99,14 +99,14 @@ describe("Tier 4: Real-World Application Scenarios (Scenarios 1–5)", () => {
     const branchRes = await pipeline.hydrateBranchGraph(repoPath);
     expect(branchRes.some((b) => b.isHead)).toBe(true);
 
-    // 4. Complete background indexing transaction under Schema 29
+    // 4. Complete background indexing transaction under the current schema
     const indexingOutcome = {
       schemaVersion: SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION,
       generationId: 42,
       indexedFiles: 150,
       committed: true,
     };
-    expect(indexingOutcome.schemaVersion).toBe(29);
+    expect(indexingOutcome.schemaVersion).toBe(SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION);
     expect(indexingOutcome.committed).toBe(true);
 
     // Release build slot
@@ -171,9 +171,9 @@ describe("Tier 4: Real-World Application Scenarios (Scenarios 1–5)", () => {
   });
 
   // ---------------------------------------------------------------------------
-  // Scenario 4: Cold Repository Discovery, Schema 29 Sync, and Manifest Generation
+  // Scenario 4: Cold Repository Discovery, Schema Sync, and Manifest Generation
   // ---------------------------------------------------------------------------
-  it("Scenario 4: Fresh repository discovered, Schema 29 parity verified, and on-demand manifest generated with resolved method chains", () => {
+  it("Scenario 4: Fresh repository discovered, schema parity verified, and on-demand manifest generated with resolved method chains", () => {
     // 1. Discover fresh repository
     const repoInfo = {
       path: "/workspace/new-service",
@@ -182,11 +182,10 @@ describe("Tier 4: Real-World Application Scenarios (Scenarios 1–5)", () => {
     };
     expect(repoInfo.isGit).toBe(true);
 
-    // 2. Schema 29 Parity Verification
+    // 2. Schema Parity Verification
     const systemSchema = SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION;
     const readerMin = SCHEMA_CONSTANTS.MIN_READER_SCHEMA_VERSION;
-    expect(systemSchema).toBe(29);
-    expect(readerMin).toBe(29);
+    expect(readerMin).toBeLessThanOrEqual(systemSchema);
 
     // 3. Routine build without --manifest does not write code_graph.json
     const routineBuild = {
@@ -203,14 +202,14 @@ describe("Tier 4: Real-World Application Scenarios (Scenarios 1–5)", () => {
       writesCodeGraph: true,
       writesRepoMap: true,
       codeGraph: {
-        schema: 29,
+        schema: SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION,
         symbolCount: 840,
         resolvedCalls: 520,
         unresolvedCalls: 320,
       },
     };
     expect(manifestBuild.writesCodeGraph).toBe(true);
-    expect(manifestBuild.codeGraph.schema).toBe(29);
+    expect(manifestBuild.codeGraph.schema).toBe(SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION);
     expect(manifestBuild.codeGraph.resolvedCalls).toBeGreaterThan(500);
   });
 

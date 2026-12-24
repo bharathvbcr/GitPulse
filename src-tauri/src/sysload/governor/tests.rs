@@ -1369,3 +1369,30 @@ fn dynamic_telemetry_ceilings_stay_conservative_on_compact_standard_low_cpu_and_
     let resolved = resolve_host_load_sessions(&user_override, &workstation);
     assert_eq!(resolved, user_override);
 }
+
+/// A test that is slow keeps the machine it injected: a cleanup it starts late must
+/// not be held back because the full disk it was told of has gone stale.
+#[test]
+fn what_a_test_injects_holds_however_long_the_test_takes() {
+    let full = Input {
+        readings: crate::sysload::Readings {
+            free_disk: Reading::Value(3 << 30),
+            ..crate::sysload::Readings::calm()
+        },
+        ..input(Level::Critical)
+    };
+    let _full = inject(full);
+    assert!(disk_remedy_due());
+    let shed = shed();
+
+    // As if the test had been slow for a minute.
+    INJECTED.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let (at, _) = slot.as_mut().unwrap().1.last.as_mut().unwrap();
+        *at -= 60 * SECOND;
+        let late = Instant::now();
+        assert!(!slot.as_ref().unwrap().1.disk_remedy_due(late));
+    });
+    assert!(disk_remedy_due());
+    assert_eq!(super::shed(), shed);
+}

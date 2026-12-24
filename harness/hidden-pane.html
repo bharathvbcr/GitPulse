@@ -23,6 +23,7 @@
   import { mount, tick } from "svelte";
   import { get } from "svelte/store";
   import { createChecks } from "./checks.ts";
+  import { restackFixtures } from "./restackFixture.ts";
   import Host from "./HiddenPaneHost.svelte";
 
   const params = new URLSearchParams(location.search);
@@ -32,6 +33,7 @@
 
   const root = "/workspace/alpha";
   const fixtures = {
+    ...restackFixtures,
     cmd_devcouncil_init: () => ({ repo: root, state_dir: `${root}/.devmap`, exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false }),
     cmd_devmap_maybe_refresh: () => ({ decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null }),
     cmd_get_language_stats: () => ({ stats: [], truncated: false }),

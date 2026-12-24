@@ -11,6 +11,8 @@
 //! exhausting the 192-token burst and stalling for > 40 seconds.
 
 mod common;
+#[path = "common/manvi_gate.rs"]
+mod manvi_gate;
 
 use std::io::Write;
 use std::path::Path;
@@ -114,6 +116,11 @@ impl Drop for GitConfigGuard {
 #[test]
 fn fifty_branch_batch_under_production_spawn_gate_stays_below_burst_without_pacing_stalls() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !manvi_gate::runs_without_manvi(
+        "fifty_branch_batch_under_production_spawn_gate_stays_below_burst_without_pacing_stalls",
+    ) {
+        return;
+    }
     let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("hermetic HOME"));
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
@@ -164,7 +171,7 @@ fn fifty_branch_batch_under_production_spawn_gate_stays_below_burst_without_paci
         &gitconfig,
         format!(
             "{prev_cfg}\n[trace2]\n\teventTarget = {}\n",
-            trace_log.display()
+            common::env::git_config_value(&trace_log.to_string_lossy())
         ),
     )
     .expect("write trace2 config");
@@ -263,6 +270,9 @@ fn fifty_branch_batch_under_production_spawn_gate_stays_below_burst_without_paci
 #[test]
 fn fallbacks_for_shallow_replace_and_gpgsign_land_cleanly() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !manvi_gate::runs_without_manvi("fallbacks_for_shallow_replace_and_gpgsign_land_cleanly") {
+        return;
+    }
     for mode in ["shallow", "replace", "gpgsign"] {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo = tmp.path().join("repo");
@@ -343,6 +353,10 @@ fn fallbacks_for_shallow_replace_and_gpgsign_land_cleanly() {
 #[test]
 fn in_process_commit_matches_git_commit_tree_and_passes_fsck() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !manvi_gate::runs_without_manvi("in_process_commit_matches_git_commit_tree_and_passes_fsck")
+    {
+        return;
+    }
     const AUTHOR_DATE: &str = "1700000000 +0530";
     const COMMITTER_DATE: &str = "1700000100 -0300";
     let env_serial = common::env::env_serial();
@@ -509,4 +523,27 @@ fn aborted_quarantine_batch_leaves_zero_orphan_packs() {
         packs_before, packs_after,
         "aborted quarantine batch must leave zero orphan packs in .git/objects/pack"
     );
+}
+
+/// A test that asks for a process of its own under a name no test has must
+/// fail: that process runs nothing and exits as if all were well.
+#[test]
+#[should_panic(expected = "no_test_has_this_name did not pass in a process of its own")]
+fn a_process_of_its_own_that_runs_nothing_is_a_failure() {
+    manvi_gate::runs_without_manvi("no_test_has_this_name");
+}
+
+#[test]
+fn a_failure_in_a_process_of_its_own_is_told_in_its_own_words() {
+    let asked = std::panic::catch_unwind(|| {
+        manvi_gate::runs_without_manvi("a_failure_in_a_process_of_its_own_is_told_in_its_own_words")
+    });
+    match asked {
+        Ok(true) => panic!("said by the body"),
+        Ok(false) => panic!("a body that fails was taken for one that passed"),
+        Err(told) => {
+            let told = told.downcast_ref::<String>().expect("a message");
+            assert!(told.contains("said by the body"), "{told}");
+        }
+    }
 }

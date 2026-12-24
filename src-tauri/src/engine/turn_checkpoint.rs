@@ -68,6 +68,7 @@
 //!   lock, so a long capture never blocks a user's commit. A second request for
 //!   a worktree whose capture is running is answered `coalesced`.
 
+use crate::harness::HostCommand;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -89,6 +90,7 @@ use crate::engine::git_writer::{
     GitWriter, MAX_OPS, MAX_REFERENCE_NAME_LENGTH, OP_EXPIRY_SECS, SNAPSHOT_IDENTITY_ARGS,
 };
 use crate::engine::process::BoundedRun;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 
 /// Ref prefix under which turn checkpoints are stored.
 pub const TURN_REF_PREFIX: &str = "refs/gitpulse/turns/";
@@ -194,6 +196,10 @@ pub struct Omissions {
     pub unreadable_or_special: usize,
     /// Files larger than [`MAX_SCAN_FILE_BYTES`]: never scanned, so never taken.
     pub too_large: usize,
+    /// Database files, which are not opened ([`crate::fs_entry::names_database`]):
+    /// never scanned, so never taken.
+    #[serde(default)]
+    pub database_files: usize,
     /// Nested repositories (listed by Git as a directory).
     pub nested_repos: usize,
     /// GitPulse's own `.devcouncil/` state.
@@ -221,13 +227,14 @@ impl Omissions {
 
     fn trailer(&self) -> String {
         format!(
-            "found={} admitted={} env={} flagged={} unreadable={} toolarge={} nested={} state={} wholesale={} cap_files={} cap_bytes={} found_bytes={}",
+            "found={} admitted={} env={} flagged={} unreadable={} toolarge={} database={} nested={} state={} wholesale={} cap_files={} cap_bytes={} found_bytes={}",
             self.untracked_found,
             self.untracked_admitted,
             self.env_files,
             self.secret_flagged,
             self.unreadable_or_special,
             self.too_large,
+            self.database_files,
             self.nested_repos,
             self.tool_state,
             self.wholesale.as_deref().unwrap_or("-"),
@@ -251,6 +258,7 @@ impl Omissions {
                 "flagged" => out.secret_flagged = number() as usize,
                 "unreadable" => out.unreadable_or_special = number() as usize,
                 "toolarge" => out.too_large = number() as usize,
+                "database" => out.database_files = number() as usize,
                 "nested" => out.nested_repos = number() as usize,
                 "state" => out.tool_state = number() as usize,
                 "wholesale" if val != "-" && !val.is_empty() => {
@@ -624,7 +632,10 @@ fn list_tips(repo: &Path, prefix: &str) -> Result<Vec<Tip>, String> {
 }
 
 /// The tree and first parent of a commit.
-fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
+pub(crate) fn commit_tree_and_parent(
+    repo: &Path,
+    oid: &str,
+) -> Result<(String, Option<String>), String> {
     let text = run_ok(repo, &["cat-file", "commit", oid])?;
     let mut tree = None;
     let mut parent = None;
@@ -797,6 +808,10 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
         let name = entry.rsplit(|b| *b == b'/').next().unwrap_or(entry);
         if is_env_name(name) {
             om.env_files += 1;
+            continue;
+        }
+        if crate::fs_entry::names_database(name) {
+            om.database_files += 1;
             continue;
         }
         let Some(relative) = path_from_bytes(entry) else {
@@ -1586,18 +1601,24 @@ fn ensure_no_parked_op(worktree: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Restores `worktree_path`'s tracked tree and index to `checkpoint_ref` while
-/// keeping `HEAD` attached to its branch.
-///
-/// Refuses non-`refs/gitpulse/turns/` refs, parked multi-step operations, and
-/// dirty worktrees unless `force == true`. Records a pre-restore op snapshot
-/// under `refs/gitpulse/ops/*` before mutating so the restore is undoable.
-pub fn restore_turn_checkpoint(
+/// `git read-tree --reset -u <checkpoint_ref>`: the line a restore is judged by.
+pub(crate) fn restore_command(checkpoint_ref: &str) -> HostCommand {
+    HostCommand::git(["read-tree", "--reset", "-u"]).checked_reference(
+        checkpoint_ref,
+        validate_turn_checkpoint_ref(checkpoint_ref).is_ok(),
+    )
+}
+
+/// Everything a restore requires, read without changing anything: a real turn
+/// checkpoint, a worktree of this repository, no operation in progress, and,
+/// unless `force`, no unsaved work. Asked before the command is judged, so what
+/// is judged is a restore that could happen, and again inside the restore.
+pub(crate) fn check_restore(
     repo: &Path,
     worktree_path: &Path,
     checkpoint_ref: &str,
     force: bool,
-) -> Result<TurnCheckpointRestore, String> {
+) -> Result<(PathBuf, PathBuf), CommandError> {
     validate_turn_checkpoint_ref(checkpoint_ref)?;
 
     let repo_str = repo
@@ -1622,10 +1643,27 @@ pub fn restore_turn_checkpoint(
     let _ = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     ensure_no_parked_op(&wt_canon)?;
     if !force && working_tree_has_user_changes(&wt_canon)? {
-        return Err(
-            "working tree has uncommitted changes; pass force=true to overwrite them".into(),
-        );
+        return Err(CommandError::typed(
+            IpcErrorKind::RestoreWouldOverwrite,
+            "working tree has uncommitted changes; pass force=true to overwrite them",
+        ));
     }
+    Ok((repo_canon, wt_canon))
+}
+
+/// Restores `worktree_path`'s tracked tree and index to `checkpoint_ref` while
+/// keeping `HEAD` attached to its branch.
+///
+/// Refuses non-`refs/gitpulse/turns/` refs, parked multi-step operations, and
+/// dirty worktrees unless `force == true`. Records a pre-restore op snapshot
+/// under `refs/gitpulse/ops/*` before mutating so the restore is undoable.
+pub fn restore_turn_checkpoint(
+    repo: &Path,
+    worktree_path: &Path,
+    checkpoint_ref: &str,
+    force: bool,
+) -> Result<TurnCheckpointRestore, CommandError> {
+    let (repo_canon, wt_canon) = check_restore(repo, worktree_path, checkpoint_ref, force)?;
 
     // `record_op_snapshot_with_limits` acquires `repo_mutation_lock` itself, so
     // record the pre-restore snapshot before taking our own guard, then re-verify
@@ -1651,9 +1689,10 @@ pub fn restore_turn_checkpoint(
 
     ensure_no_parked_op(&wt_canon)?;
     if !force && working_tree_has_user_changes(&wt_canon)? {
-        return Err(
-            "working tree became dirty before restore; pass force=true to overwrite".into(),
-        );
+        return Err(CommandError::typed(
+            IpcErrorKind::RestoreWouldOverwrite,
+            "working tree became dirty before restore; pass force=true to overwrite",
+        ));
     }
     let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
@@ -1662,14 +1701,16 @@ pub fn restore_turn_checkpoint(
     let branch_before = resolve_branch(&wt_canon)?;
     let head_before = resolve_head(&wt_canon)?;
 
-    run_ok(&wt_canon, &["read-tree", "--reset", "-u", &tree])?;
+    // The line the caller had judged, by the checkpoint's own name.
+    run_ok(&wt_canon, &restore_command(checkpoint_ref).args())?;
 
     let branch_after = resolve_branch(&wt_canon)?;
     let head_after = resolve_head(&wt_canon)?;
     if branch_after != branch_before {
         return Err(format!(
             "HEAD branch attachment changed unexpectedly during restore ({branch_before:?} -> {branch_after:?})"
-        ));
+        )
+        .into());
     }
 
     Ok(TurnCheckpointRestore {
@@ -1756,6 +1797,7 @@ pub(crate) fn serve_turn_checkpoint_with(
             "secret_flagged": result.omissions.secret_flagged,
             "unreadable_or_special": result.omissions.unreadable_or_special,
             "too_large": result.omissions.too_large,
+            "database_files": result.omissions.database_files,
             "nested_repos": result.omissions.nested_repos,
             "tool_state": result.omissions.tool_state,
             "wholesale": result.omissions.wholesale,

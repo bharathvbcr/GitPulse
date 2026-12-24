@@ -810,9 +810,27 @@ pub trait LockedSpawn {
 /// caller left them. `spawn_locked` is this after `sys::hide_console`; a
 /// caller that builds its own Windows flags word spawns through
 /// [`spawn_locked_with_flags`], because `hide_console` would replace it.
-#[allow(clippy::disallowed_methods)]
 fn spawn_under_lock(cmd: &mut Command) -> io::Result<Child> {
-    with_inheritance_lock(|| cmd.spawn())
+    spawn_handing_over(cmd, &mut (), |_| Ok(()), |_| ())
+}
+
+/// `Command::spawn` under the lock for a child that is given descriptors by
+/// number. `offer` makes them inheritable and `withdraw` closes or restores our
+/// side; both run under the same hold of the lock as the spawn, so no other
+/// child can take them. `withdraw` always runs, also when `offer` or the spawn
+/// failed.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn spawn_handing_over<T>(
+    cmd: &mut Command,
+    ends: &mut T,
+    offer: impl FnOnce(&mut T) -> io::Result<()>,
+    withdraw: impl FnOnce(&mut T),
+) -> io::Result<Child> {
+    with_inheritance_lock(|| {
+        let spawned = offer(ends).and_then(|()| cmd.spawn());
+        withdraw(ends);
+        spawned
+    })
 }
 
 /// [`LockedSpawn::spawn_locked`] for a caller with creation flags of its own
@@ -4232,6 +4250,36 @@ mod tests {
             stolen.len(),
             &stolen[..stolen.len().min(10)]
         );
+    }
+
+    /// A child's descriptors are taken back however its start ends: not
+    /// offered, not started, or running.
+    #[test]
+    fn what_is_handed_over_is_always_withdrawn() {
+        let run = |program: &str, offered: bool| {
+            let mut steps = Vec::new();
+            let started = spawn_handing_over(
+                Command::new(program).arg("--version"),
+                &mut steps,
+                |steps| {
+                    steps.push("offer");
+                    if offered {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("not offered"))
+                    }
+                },
+                |steps| steps.push("withdraw"),
+            );
+            if let Ok(mut child) = started {
+                child.wait().expect("wait");
+                steps.push("ran");
+            }
+            steps
+        };
+        assert_eq!(run("git", true), ["offer", "withdraw", "ran"]);
+        assert_eq!(run("git", false), ["offer", "withdraw"]);
+        assert_eq!(run("no-such-program-here", true), ["offer", "withdraw"]);
     }
 
     /// [`spawn`] takes the inheritance lock, deterministically.

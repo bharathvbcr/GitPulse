@@ -146,3 +146,12 @@ describe("palette search lifecycle", () => {
     expect(workspaceRoot(repo.name, [repo, { ...repo, root: "/source/two" }])).toBeNull();
   });
 });
+
+describe("the default file provider", () => {
+  it("lists the files of the repository being searched", async () => {
+    const listing = await import("../files/repoListing");
+    const list = vi.spyOn(listing, "listRepoFiles").mockResolvedValue({ files: [] } as never);
+    await searchDependencies.files("/repo/a");
+    expect(list).toHaveBeenCalledExactlyOnceWith("/repo/a");
+  });
+});

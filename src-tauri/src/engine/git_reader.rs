@@ -4501,11 +4501,23 @@ pub(crate) fn config_entries_fresh(repo: &Path) -> Result<Vec<ConfigEntry>, Comm
     config_entries_with(repo, Reads::Fresh)
 }
 
+const CONFIG_ENTRIES_ARGS: [&str; 5] = ["config", "--list", "-z", "--show-origin", "--show-scope"];
+
+/// Every value git has, from any file it reads and the files those include, each with where
+/// it is set (`file:<path>`). The same read as [`config_entries_fresh`].
+pub(crate) fn config_entries_with_origin(
+    repo: &Path,
+) -> Result<Vec<(ConfigEntry, String)>, CommandError> {
+    let text = git_text(repo, &CONFIG_ENTRIES_ARGS)?;
+    let entries = parse_config_entries(&text)?;
+    let origins = text.split('\0').skip(1).step_by(3).map(str::to_owned);
+    Ok(entries.into_iter().zip(origins).collect())
+}
+
 fn config_entries_with(repo: &Path, reads: Reads) -> Result<Vec<ConfigEntry>, CommandError> {
-    let args = ["config", "--list", "-z", "--show-origin", "--show-scope"];
     let text = match reads {
-        Reads::Cached => ref_cache::git_text(repo, &[], &args)?,
-        Reads::Fresh => git_text(repo, &args)?,
+        Reads::Cached => ref_cache::git_text(repo, &[], &CONFIG_ENTRIES_ARGS)?,
+        Reads::Fresh => git_text(repo, &CONFIG_ENTRIES_ARGS)?,
     };
     parse_config_entries(&text).map_err(CommandError::from)
 }
@@ -4897,6 +4909,8 @@ pub(crate) fn default_base(repo: &Path) -> DefaultBase {
         .unwrap_or_else(PoisonError::into_inner)
         .get(repo)
         .map_or(0, |entry| entry.generation);
+    #[cfg(test)]
+    default_base_counter::asked(repo);
     let turn = {
         let mut turns = TURNS
             .get_or_init(|| Mutex::new(HashMap::new()))
@@ -4990,7 +5004,49 @@ fn compute_default_base_with(repo: &Path, reads: Reads) -> DefaultBase {
 mod default_base_counter {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+    use std::time::Duration;
+
+    /// Per held repository: the callers its first lookup waits for, and those
+    /// that have asked so far.
+    type Holds = HashMap<PathBuf, (usize, usize)>;
+
+    fn holds() -> &'static (Mutex<Holds>, Condvar) {
+        static HOLDS: OnceLock<(Mutex<Holds>, Condvar)> = OnceLock::new();
+        HOLDS.get_or_init(Default::default)
+    }
+
+    /// Keeps the next lookup of `repo` running until `callers` have asked for
+    /// the answer, itself included.
+    pub(super) fn hold_until_asked_by(repo: &Path, callers: usize) {
+        let mut held = holds().0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.insert(repo.to_path_buf(), (callers, 0));
+    }
+
+    /// A caller has read what was computed before it, and queues for its turn.
+    pub(super) fn asked(repo: &Path) {
+        let (held, changed) = holds();
+        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, asked)) = held.get_mut(repo) {
+            *asked += 1;
+            changed.notify_all();
+        }
+    }
+
+    fn wait_while_held(repo: &Path) {
+        let (held, changed) = holds();
+        let held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut held, _) = changed
+            .wait_timeout_while(held, Duration::from_secs(20), |held| {
+                held.get(repo)
+                    .is_some_and(|(callers, asked)| asked < callers)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((callers, asked)) = held.remove(repo) {
+            drop(held);
+            assert!(asked >= callers, "{asked} of {callers} callers asked");
+        }
+    }
 
     fn map() -> &'static Mutex<HashMap<PathBuf, usize>> {
         static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
@@ -5001,6 +5057,8 @@ mod default_base_counter {
         let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
         let mut guard = map().lock().unwrap_or_else(PoisonError::into_inner);
         *guard.entry(key).or_insert(0) += 1;
+        drop(guard);
+        wait_while_held(repo);
     }
 
     pub(crate) fn count(repo: &Path) -> usize {
@@ -6069,8 +6127,9 @@ pub enum FirstParentChain {
     /// consecutive pairs are first-parent edges.
     Reached(Vec<String>),
     /// The chain ended at a root commit without meeting a stop id: a settled
-    /// "no discoverable base", never a fabricated root.
-    Rooted,
+    /// "no discoverable base", never a fabricated root. Oldest-first ids from that
+    /// root commit up to the tip.
+    Rooted(Vec<String>),
     /// The pass ended (commit cap) before this chain did: unknown, not rooted.
     Unfinished,
 }
@@ -6094,7 +6153,10 @@ impl FirstParentPass {
         while walked.len() <= self.parents.len() {
             match self.parents.get(at) {
                 None => return FirstParentChain::Unfinished,
-                Some(None) => return FirstParentChain::Rooted,
+                Some(None) => {
+                    walked.reverse();
+                    return FirstParentChain::Rooted(walked);
+                }
                 Some(Some(parent)) => {
                     walked.push(parent.clone());
                     if stop_at.contains(parent) {
@@ -6705,6 +6767,7 @@ const UNTRACKED_SOCKET: &str = "untracked file not line-counted: socket";
 const UNTRACKED_DEVICE: &str = "untracked file not line-counted: device node";
 const UNTRACKED_DIRECTORY: &str = "untracked file not line-counted: directory";
 const UNTRACKED_NOT_REGULAR: &str = "untracked file not line-counted: not a regular file";
+const UNTRACKED_DATABASE: &str = "untracked file not line-counted: database file, not opened";
 
 enum UntrackedLines {
     Counted(usize),
@@ -6873,6 +6936,10 @@ impl UntrackedScan {
             return UntrackedLines::NotCounted(UNTRACKED_NOT_REGULAR);
         }
 
+        if crate::fs_entry::is_database_path(full_path) {
+            return UntrackedLines::NotCounted(UNTRACKED_DATABASE);
+        }
+
         // Legitimate empty regular file: exactly 0 lines, no warning.
         if meta.len() == 0 {
             return UntrackedLines::Counted(0);
@@ -7001,8 +7068,10 @@ fn check_working_tree_size(path: &Path, max_bytes: u64) -> Result<(), CommandErr
 /// The one way a working-tree file is opened for reading: on Unix a final
 /// symlink is refused (`O_NOFOLLOW`) and a FIFO swapped in after the caller's
 /// `lstat` opens without waiting for a writer (`O_NONBLOCK`). The handle can
-/// still be anything, so the caller rechecks it with `fstat` before reading.
+/// still be anything, so the caller rechecks it with `fstat` before reading. A
+/// database is refused by name ([`crate::fs_entry::refuse_database`]).
 fn open_working_tree_file(path: &Path) -> std::io::Result<std::fs::File> {
+    crate::fs_entry::refuse_database(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -8536,6 +8605,9 @@ fn scan_one(
 /// A file past the cap is read only as far as [`LanguageDetector::looks_binary`]
 /// looks: a binary one is skipped exactly as a whole read would skip it.
 fn tally_file(path: &Path, len: u64, rel_path: &str, path_info: LanguageInfo) -> Option<FileTally> {
+    if crate::fs_entry::is_database_path(path) {
+        return Some(FileTally::Skipped);
+    }
     let oversized = len > LANG_MAX_FILE_BYTES;
     let limit = if oversized {
         LanguageDetector::BINARY_PROBE_BYTES as u64
@@ -10900,24 +10972,25 @@ mod tests {
     }
 
     /// What `hydrate` actually does: the three readers at the same instant on a
-    /// repository nobody has asked about yet.
+    /// repository nobody has asked about yet. What is guaranteed is that a
+    /// caller who asks while a lookup runs shares its answer, so the lookup is
+    /// held until all three have asked. Starting them together is not enough: a
+    /// fast machine finishes the first before the last one asks, and that caller
+    /// rightly looks again, because an answer from inside the ref cache's racy
+    /// window is not served to anyone later (see [`default_base`]).
     #[test]
     fn concurrent_first_asks_resolve_the_default_base_once() {
         let dir = init_repo_with_remotes(&["origin"], "main");
         let repo = dir.path().canonicalize().unwrap();
         let path = repo.to_string_lossy().into_owned();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        default_base_counter::hold_until_asked_by(&repo, 3);
         let callers: Vec<std::thread::JoinHandle<()>> = (0..3)
             .map(|which| {
                 let path = path.clone();
-                let barrier = std::sync::Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    match which {
-                        0 => drop(GitReader::list_branches(&path).expect("branches")),
-                        1 => drop(GitReader::list_tags(&path).expect("tags")),
-                        _ => drop(GitReader::branch_stats(&path).expect("stats")),
-                    }
+                std::thread::spawn(move || match which {
+                    0 => drop(GitReader::list_branches(&path).expect("branches")),
+                    1 => drop(GitReader::list_tags(&path).expect("tags")),
+                    _ => drop(GitReader::branch_stats(&path).expect("stats")),
                 })
             })
             .collect();
@@ -16983,10 +17056,18 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
                 GitReader::branch_stats(walked_root.to_str().unwrap())
             })
             .unwrap();
+            // The per-tip walk is in-process, so it starts no `rev-list`.
+            use crate::engine::worktree::read_log;
+            assert_eq!(rev_lists(&walked_root), 0, "a tip was walked by a child");
             assert_eq!(
-                rev_lists(&walked_root),
+                read_log::reads_of(read_log::Kind::AheadBehind, &walked_root),
                 3,
                 "one walk per tip when the listing fails"
+            );
+            assert_eq!(
+                read_log::reads_of(read_log::Kind::AheadBehind, &listed_root),
+                0,
+                "the listing's counts were walked again"
             );
             assert_eq!(summary(&listed), summary(&walked));
         });
@@ -18502,12 +18583,16 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         let repo = dir.path().canonicalize().unwrap();
         let expected = compute_default_base(&repo);
         let before = adv_lookups(&repo);
+        // One table, as in production: a thread that starts late finds the
+        // answer kept instead of computing its own.
+        let answers = ref_cache::KeptAnswers::of_this_thread();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
         let handles: Vec<_> = (0..16)
             .map(|_| {
                 let repo = repo.clone();
                 let barrier = std::sync::Arc::clone(&barrier);
                 std::thread::spawn(move || {
+                    answers.share();
                     barrier.wait();
                     // Not `eager_unhurried`: its environment lock would run
                     // the sixteen one after another, and the test is about
@@ -20467,6 +20552,8 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
         #[test]
         fn sixteen_threads_one_lookup_while_a_neighbour_rebinds_home() {
             let _kept = ref_cache::retention();
+            // One table, as in production (see the sixteen threads test).
+            let answers = ref_cache::KeptAnswers::of_this_thread();
             let stop = std::sync::atomic::AtomicBool::new(false);
             let extra = std::thread::scope(|scope| {
                 let binder = scope.spawn(|| rebind_home_until(&stop));
@@ -20484,6 +20571,7 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                             let repo = repo.clone();
                             let barrier = std::sync::Arc::clone(&barrier);
                             std::thread::spawn(move || {
+                                answers.share();
                                 barrier.wait();
                                 ref_cache::eager(|| unbounded(|| default_base(&repo)))
                             })

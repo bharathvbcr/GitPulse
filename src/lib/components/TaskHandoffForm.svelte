@@ -287,7 +287,7 @@
                 loadedPlannedSymbols = planned;
                 loadedAppendedSymbols = appended;
                 if (!isTouched && !symbolScopeTouched) {
-                  symbolScopeInput = scopeSymbols.join(", ");
+                  untrack(() => { symbolScopeInput = scopeSymbols.join(", "); });
                 }
               }
             }

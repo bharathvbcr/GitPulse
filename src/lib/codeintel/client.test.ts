@@ -25,6 +25,10 @@ import {
   searchWorkspaceSymbols,
   listWorkspaceRepos,
   getWorkspaceLinkCandidates,
+  getSuspects,
+  previewDevmapIntegration,
+  surveyDevmapIntegration,
+  applyDevmapIntegration,
 } from "./client";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -323,5 +327,42 @@ describe("codeintel client", () => {
     expect(res.available).toBe(false);
     expect(res.items).toEqual([]);
     expect(res.reason).toBe("index missing");
+  });
+});
+
+describe("suspects and agent-host integration commands", () => {
+  const plan = { available: true, host: "claude", entries: [], applied: false };
+
+  it("asks for suspects in the window and parses the answer", async () => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValueOnce({
+      response: { source_freshness: sourceFreshness, available: true, reason: null, items: [], total: 0, shown: 0, truncated: false },
+      scope: { indexed_head: "abc", since: "v1", cone_size: 2.9, blamed_symbols: -4, refusals: ["too big", 3] },
+    });
+    const answer = await getSuspects("/repo", "panic in parse", "v1", 3);
+    expect(invoke).toHaveBeenCalledWith("cmd_codeintel_suspects", { repoPath: "/repo", symptom: "panic in parse", since: "v1", depth: 3 });
+    expect(answer.scope).toEqual({ indexed_head: "abc", since: "v1", cone_size: 2, blamed_symbols: 0, refusals: ["too big"] });
+  });
+
+  it.each([
+    ["cmd_devmap_integration_preview", previewDevmapIntegration],
+    ["cmd_devmap_integration_apply", applyDevmapIntegration],
+  ] as const)("%s names the repository and host and rejects an unreadable plan", async (command, call) => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValueOnce(plan);
+    await expect(call("/repo", "claude" as never)).resolves.toMatchObject({ host: "claude", available: true });
+    expect(invoke).toHaveBeenCalledWith(command, { repoPath: "/repo", host: "claude" });
+    vi.mocked(invoke).mockResolvedValueOnce({ available: true });
+    await expect(call("/repo", "claude" as never)).rejects.toThrow(`${command} returned no host`);
+  });
+
+  it("surveys every host and refuses a reply that is not a list", async () => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValueOnce([plan, { ...plan, host: "codex" }]);
+    const plans = await surveyDevmapIntegration("/repo");
+    expect(plans.map((p) => p.host)).toEqual(["claude", "codex"]);
+    expect(invoke).toHaveBeenCalledWith("cmd_devmap_integration_survey", { repoPath: "/repo" });
+    vi.mocked(invoke).mockResolvedValueOnce(plan);
+    await expect(surveyDevmapIntegration("/repo")).rejects.toThrow("returned no plan list");
   });
 });

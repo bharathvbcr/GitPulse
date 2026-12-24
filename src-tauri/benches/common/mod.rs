@@ -107,6 +107,10 @@ impl Opts {
     }
 }
 
+/// The value of a metric this platform cannot measure. It is written as `null`,
+/// shown as "not measured" and meets no limit; a zero would pass for a reading.
+pub const NOT_MEASURED: f64 = f64::NAN;
+
 /// What one sample of a case reports besides its time.
 #[derive(Default)]
 pub struct Sample {
@@ -129,6 +133,10 @@ impl Sample {
     pub fn metric(mut self, name: &'static str, value: f64) -> Self {
         self.metrics.insert(name, value);
         self
+    }
+
+    pub fn metric_if_measured(self, name: &'static str, value: Option<f64>) -> Self {
+        self.metric(name, value.unwrap_or(NOT_MEASURED))
     }
 
     pub fn elapsed(mut self, elapsed: Duration) -> Self {
@@ -168,7 +176,7 @@ pub struct Row {
     /// Sorted ascending, nanoseconds.
     pub ns: Vec<u64>,
     pub counters: BTreeMap<&'static str, u64>,
-    /// Median of each metric across samples.
+    /// Median of each metric across samples, or [`NOT_MEASURED`].
     pub metrics: BTreeMap<&'static str, f64>,
     /// Smallest and largest sample of each metric, so a median is never read
     /// without its spread.
@@ -192,7 +200,7 @@ impl Row {
         Duration::from_nanos(*self.ns.last().expect("a row has samples"))
     }
 
-    fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         let min_ns = self.ns[0];
         let p50_ns = percentile(&self.ns, 0.50);
         let p95_ns = percentile(&self.ns, 0.95);
@@ -219,7 +227,11 @@ pub fn percentile(sorted: &[u64], q: f64) -> u64 {
     sorted[rank.min(sorted.len() - 1)]
 }
 
+/// [`NOT_MEASURED`] when any sample was not measured.
 fn median(values: &mut [f64]) -> f64 {
+    if values.iter().any(|value| value.is_nan()) {
+        return NOT_MEASURED;
+    }
     values.sort_by(|a, b| a.total_cmp(b));
     values[values.len() / 2]
 }
@@ -270,6 +282,7 @@ pub fn interleave(cases: Vec<Case<'_>>, rounds: usize, warmup: usize) -> Vec<Row
             ns.sort_unstable();
             let metric_ranges = metrics
                 .iter()
+                .filter(|(_, values)| !values.iter().any(|value| value.is_nan()))
                 .map(|(name, values)| {
                     let low = values.iter().copied().fold(f64::INFINITY, f64::min);
                     let high = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -355,60 +368,61 @@ impl CpuSnapshot {
 }
 
 #[cfg(unix)]
-fn rusage_cpu(who: libc::c_int) -> Duration {
+fn rusage_cpu(who: libc::c_int) -> Option<Duration> {
     // SAFETY: `libc::rusage` is a plain C struct; zero-initialization is valid
     // and `getrusage` only writes into `usage`.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(who, &mut usage) };
     if rc != 0 {
-        return Duration::ZERO;
+        return None;
     }
     let tv = |t: libc::timeval| {
         let secs = u64::try_from(t.tv_sec).unwrap_or(0);
         let micros = u32::try_from(t.tv_usec).unwrap_or(0);
         Duration::new(secs, micros.saturating_mul(1_000))
     };
-    tv(usage.ru_utime).saturating_add(tv(usage.ru_stime))
+    Some(tv(usage.ru_utime).saturating_add(tv(usage.ru_stime)))
 }
 
 #[cfg(unix)]
-fn rusage_maxrss_kib(who: libc::c_int) -> f64 {
+fn rusage_maxrss_kib(who: libc::c_int) -> Option<f64> {
     // SAFETY: `libc::rusage` is a plain C struct; zero-initialization is valid
     // and `getrusage` only writes into `usage`.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(who, &mut usage) };
-    if rc != 0 || usage.ru_maxrss <= 0 {
-        return 0.0;
+    if rc != 0 {
+        return None;
     }
     // macOS reports `ru_maxrss` in bytes; Linux reports KiB.
-    #[cfg(target_os = "macos")]
-    {
-        usage.ru_maxrss as f64 / 1024.0
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        usage.ru_maxrss as f64
-    }
+    let per_kib = if cfg!(target_os = "macos") {
+        1024.0
+    } else {
+        1.0
+    };
+    Some(usage.ru_maxrss as f64 / per_kib)
 }
 
-/// Captures cumulative self + reaped-child CPU time via `libc::getrusage`.
-pub fn cpu_snapshot() -> CpuSnapshot {
+/// Captures cumulative self + reaped-child CPU time via `libc::getrusage`, or
+/// `None` where that cannot be read: Windows has no `RUSAGE_CHILDREN`.
+pub fn cpu_snapshot() -> Option<CpuSnapshot> {
     #[cfg(unix)]
     {
-        CpuSnapshot {
-            self_cpu: rusage_cpu(libc::RUSAGE_SELF),
-            children_cpu: rusage_cpu(libc::RUSAGE_CHILDREN),
-        }
+        Some(CpuSnapshot {
+            self_cpu: rusage_cpu(libc::RUSAGE_SELF)?,
+            children_cpu: rusage_cpu(libc::RUSAGE_CHILDREN)?,
+        })
     }
     #[cfg(not(unix))]
     {
-        CpuSnapshot::default()
+        None
     }
 }
 
-/// Returns total (self + child) CPU milliseconds elapsed between `before` and `after`.
-pub fn cpu_delta_ms(before: CpuSnapshot, after: CpuSnapshot) -> f64 {
-    after.total().saturating_sub(before.total()).as_secs_f64() * 1_000.0
+/// Returns total (self + child) CPU milliseconds elapsed between `before` and
+/// `after`, or `None` when either was not measured.
+pub fn cpu_delta_ms(before: Option<CpuSnapshot>, after: Option<CpuSnapshot>) -> Option<f64> {
+    let spent = after?.total().saturating_sub(before?.total());
+    Some(spent.as_secs_f64() * 1_000.0)
 }
 
 /// Current process RSS plus peak reaped-child RSS in KiB.
@@ -416,7 +430,8 @@ pub fn cpu_delta_ms(before: CpuSnapshot, after: CpuSnapshot) -> f64 {
 /// - macOS: `libc::proc_pidinfo(PROC_PIDTASKINFO)` (`pti_resident_size` in bytes
 ///   converted to KiB) plus `RUSAGE_CHILDREN` `ru_maxrss` (converted to KiB).
 /// - Linux: `/proc/self/status` `VmRSS` (KiB) plus `RUSAGE_CHILDREN` `ru_maxrss` (KiB).
-pub fn process_rss_kib() -> f64 {
+/// - Elsewhere, or when the reading fails: `None`.
+pub fn process_rss_kib() -> Option<f64> {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: `libc::proc_taskinfo` is a plain C struct; zero-init is valid.
@@ -435,9 +450,9 @@ pub fn process_rss_kib() -> f64 {
         let self_kib = if written == size {
             info.pti_resident_size as f64 / 1024.0
         } else {
-            rusage_maxrss_kib(libc::RUSAGE_SELF)
+            rusage_maxrss_kib(libc::RUSAGE_SELF)?
         };
-        self_kib + rusage_maxrss_kib(libc::RUSAGE_CHILDREN)
+        Some(self_kib + rusage_maxrss_kib(libc::RUSAGE_CHILDREN)?)
     }
     #[cfg(target_os = "linux")]
     {
@@ -455,14 +470,33 @@ pub fn process_rss_kib() -> f64 {
             }
         }
         if self_kib <= 0.0 {
-            self_kib = rusage_maxrss_kib(libc::RUSAGE_SELF);
+            self_kib = rusage_maxrss_kib(libc::RUSAGE_SELF)?;
         }
-        self_kib + rusage_maxrss_kib(libc::RUSAGE_CHILDREN)
+        Some(self_kib + rusage_maxrss_kib(libc::RUSAGE_CHILDREN)?)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        0.0
+        None
     }
+}
+
+/// Recursively computes total file bytes under `path`.
+pub fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 // ---------------------------------------------------------------------------
@@ -522,7 +556,7 @@ pub fn require_no_failed_facets(what: &str, payload: &Value) -> u64 {
 
 /// The host-wide readings the repo's own sampler takes, as JSON. `null` on a
 /// platform with no sampler, which is stated rather than dressed up as calm.
-fn host_snapshot() -> Value {
+pub fn host_snapshot() -> Value {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use waylode_lib::sysload::{OsSensor, Sensor};
@@ -693,6 +727,7 @@ impl Report {
                 .iter()
                 .map(|(k, v)| match row.metric_ranges.get(k) {
                     Some((low, high)) => format!("{k}~{v:.2}[{low:.2}..{high:.2}]"),
+                    None if v.is_nan() => format!("{k}: not measured"),
                     None => format!("{k}~{v:.2}"),
                 })
                 .collect();

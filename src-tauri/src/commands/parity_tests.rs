@@ -226,6 +226,10 @@ fn assert_blocked<T: std::fmt::Debug>(result: Result<T, IpcError>) {
     );
 }
 
+/// The ids of "one\n" and "one\ntwo\n", app.txt's index entry before and after `one_line_patch`.
+const ONE_LINE: &str = "5626abf";
+const TWO_LINES: &str = "814f4a4";
+
 fn one_line_patch() -> FilePatch {
     FilePatch {
         old_path: "app.txt".into(),
@@ -345,11 +349,19 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     seen.assert_run_as_judged("publish release", 2);
 
     std::fs::write(fx.path().join("app.txt"), "one\ntwo\n").unwrap();
-    let (result, seen) = fx.observe(cmd_stage_selective_patch(repo.clone(), one_line_patch()));
+    let (result, seen) = fx.observe(cmd_stage_selective_patch(
+        repo.clone(),
+        one_line_patch(),
+        ONE_LINE.into(),
+    ));
     result.expect("stage a selected line");
     seen.assert_run_as_judged("stage selective patch", 1);
 
-    let (result, seen) = fx.observe(cmd_unstage_selective_patch(repo.clone(), one_line_patch()));
+    let (result, seen) = fx.observe(cmd_unstage_selective_patch(
+        repo.clone(),
+        one_line_patch(),
+        TWO_LINES.into(),
+    ));
     result.expect("unstage a selected line");
     seen.assert_run_as_judged("unstage selective patch", 1);
 
@@ -501,13 +513,18 @@ fn a_blocked_selective_patch_starts_no_mutating_child() {
     let fx = Fixture::new(DENY);
     std::fs::write(fx.path().join("app.txt"), "one\ntwo\n").unwrap();
 
-    let (result, seen) = fx.observe(cmd_stage_selective_patch(fx.repo.clone(), one_line_patch()));
+    let (result, seen) = fx.observe(cmd_stage_selective_patch(
+        fx.repo.clone(),
+        one_line_patch(),
+        ONE_LINE.into(),
+    ));
     assert_blocked(result);
     seen.assert_nothing_mutated("stage selective patch");
 
     let (result, seen) = fx.observe(cmd_unstage_selective_patch(
         fx.repo.clone(),
         one_line_patch(),
+        TWO_LINES.into(),
     ));
     assert_blocked(result);
     seen.assert_nothing_mutated("unstage selective patch");

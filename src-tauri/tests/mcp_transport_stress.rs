@@ -392,22 +392,27 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
     assert!(init.success());
     let wrapper_dir = fixture.path().join("bin");
     std::fs::create_dir_all(&wrapper_dir).unwrap();
+    // Written by the wrapper when it slows a call down: without it the "slow"
+    // call was not slow, and the order below says nothing.
+    let slowed = fixture.path().join("slowed");
     let orig_path = std::env::var_os("PATH").unwrap_or_default();
     let real_git = resolve_real_git(&orig_path);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Shell-quoted for the sh wrapper; the Windows .cmd wrapper quotes its own.
+        // Shell-quoted for the sh wrapper.
         let executable = std::env::current_exe()
             .unwrap()
             .to_string_lossy()
             .replace('\'', "'\"'\"'");
         let real_git_escaped = real_git.to_string_lossy().replace('\'', "'\"'\"'");
+        let slowed = slowed.to_string_lossy().replace('\'', "'\"'\"'");
         let wrapper_path = wrapper_dir.join("git");
         let script = format!(
             "#!/bin/sh\n\
              for arg in \"$@\"; do\n\
-               if [ \"$arg\" = \"worktree\" ]; then\n\
+               if [ \"$arg\" = \"symbolic-ref\" ]; then\n\
+                 : > '{slowed}'\n\
                  '{executable}' --exact slow_status_fixture --ignored >/dev/null 2>&1\n\
                  break\n\
                fi\n\
@@ -419,18 +424,19 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
     }
     #[cfg(windows)]
     {
-        let wrapper_path = wrapper_dir.join("git.cmd");
-        let script = format!(
-            "@echo off\r\n\
-             echo %* | findstr /C:\"worktree\" >nul\r\n\
-             if not errorlevel 1 (\r\n\
-               \"{}\" --exact slow_status_fixture --ignored >nul 2>&1\r\n\
-             )\r\n\
-             \"{}\" %*\r\n",
-            std::env::current_exe().unwrap().display(),
-            real_git.display(),
-        );
-        std::fs::write(&wrapper_path, script).unwrap();
+        // Windows starts a bare `git` as `git.exe` only, never as a script, so
+        // this test binary stands in for it (see `slow_git::stand_in`).
+        std::fs::copy(
+            std::env::current_exe().unwrap(),
+            wrapper_dir.join(slow_git::PROGRAM),
+        )
+        .unwrap();
+        std::fs::write(
+            wrapper_dir.join(slow_git::REAL_GIT),
+            real_git.to_str().expect("a UTF-8 path to git"),
+        )
+        .unwrap();
+        assert_eq!(slowed, wrapper_dir.with_file_name(slow_git::SLOWED));
     }
     let wrapped_path = std::env::join_paths(
         std::iter::once(wrapper_dir.clone()).chain(std::env::split_paths(&orig_path)),
@@ -440,11 +446,13 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
     process_trust::approve(&repo, &home);
     let home_text = home.to_str().unwrap();
     let config = home.join(".config");
+    let state = home.join(".local").join("state");
     let appdata = home.join("AppData");
     let (mut server, stdout) = Server::start_undrained(&[
         ("GITPULSE_MCP_CALL_TIMEOUT_MS", "400"),
         ("HOME", home_text),
         ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+        ("XDG_STATE_HOME", state.to_str().unwrap()),
         ("APPDATA", appdata.to_str().unwrap()),
         ("PATH", wrapped_path_str),
     ]);
@@ -463,7 +471,9 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
             request(
                 json!("slow"),
                 "tools/call",
-                json!({ "name": "gitpulse_insights", "arguments": { "repo_path": repo } }),
+                // Its first read is a `git symbolic-ref` child. An insights
+                // read of this repository no longer starts git at all.
+                json!({ "name": "waylode_turn_checkpoints", "arguments": { "repo_path": repo } }),
             )
             .as_bytes(),
         );
@@ -485,6 +495,10 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
     drop(server.stdin.take());
     let _ = server.child.wait();
 
+    assert!(
+        slowed.exists(),
+        "no git child of the slow call was slowed, so there was nothing to overtake: {lines:?}"
+    );
     // Order, not wall-clock: a serialized loop answers `slow` first whatever the
     // host's speed, and an absolute bound on the fast answer is what flaked
     // under CPU contention (510 ms against a typical 26 ms).
@@ -1061,6 +1075,53 @@ mod process_trust;
 #[ignore = "bounded subprocess fixture used to make Git status observably slow"]
 fn slow_status_fixture() {
     std::thread::sleep(Duration::from_secs(1));
+}
+
+/// This test binary under the name `git.exe`: the counterpart of the `sh`
+/// wrapper for Windows. It slows a `symbolic-ref` down, then runs the real git.
+#[cfg(windows)]
+mod slow_git {
+    use std::path::Path;
+    use waylode_lib::procguard::LockedSpawn;
+
+    pub const PROGRAM: &str = "git.exe";
+    /// Beside the program: the path of the git it stands in for.
+    pub const REAL_GIT: &str = "real-git.txt";
+    /// In the folder above: written when a call was slowed down.
+    pub const SLOWED: &str = "slowed";
+
+    /// Before `main`, which would read git's arguments as a test filter, and
+    /// before the hermetic constructor (`.CRT$XCU`), which would give git
+    /// another home than the server's.
+    #[used]
+    #[link_section = ".CRT$XCT"]
+    static STAND_IN: extern "C" fn() = stand_in;
+
+    extern "C" fn stand_in() {
+        let Ok(program) = std::env::current_exe() else {
+            return;
+        };
+        if !program.ends_with(PROGRAM) {
+            return;
+        }
+        let code = run(program.parent().expect("a folder")).unwrap_or_else(|error| {
+            eprintln!("the slowed git: {error}");
+            127
+        });
+        std::process::exit(code);
+    }
+
+    fn run(dir: &Path) -> std::io::Result<i32> {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if args.iter().any(|arg| arg == "symbolic-ref") {
+            std::fs::write(dir.with_file_name(SLOWED), "")?;
+            super::slow_status_fixture();
+        }
+        let status = std::process::Command::new(std::fs::read_to_string(dir.join(REAL_GIT))?)
+            .args(args)
+            .status_locked()?;
+        Ok(status.code().unwrap_or(1))
+    }
 }
 
 fn resolve_real_git(orig_path: &std::ffi::OsStr) -> std::path::PathBuf {

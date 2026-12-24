@@ -921,3 +921,48 @@ describe("maviStore panes and shared context", () => {
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
 });
+
+describe("panes and the shell facade", () => {
+  it("clearing a pane shows the new-thread form, leaves the agent running, and is remembered", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const pane = store.focusedPane.id;
+    store.clearPane("no-such-pane");
+    expect(store.openKey).toBe(key);
+    store.clearPane(pane);
+    expect(store.openKey).toBeNull();
+    expect(store.record(key)?.sessionId).toBe("s1");
+    const { maviClient } = await import("./client");
+    expect(maviClient.stop).not.toHaveBeenCalled();
+    expect(JSON.parse(storage.getItem("gitpulse.mavi.panes")!)).toEqual({ keys: [null], focused: 0 });
+  });
+
+  it("feeds the shell the live threads by urgency, six at most, without ended ones", async () => {
+    const store = await freshStore();
+    const { maviSummary } = await import("./summaryFacade.svelte");
+    const keys: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      keys.push(await store.create({ target: { kind: "local", repoPath: `/repo${i}` }, mode: "ask", firstMessage: `task ${i}` }));
+    }
+    for (let i = 0; i < 8; i++) host.status!(summary(`s${i + 1}`, { phase: "working" }));
+    host.status!(summary("s1", { phase: "ended" }));
+    host.status!(summary("s8", { phase: "approval" }));
+
+    const live = maviSummary.liveThreads();
+    expect(live).toHaveLength(6);
+    expect(live[0]).toEqual({ key: keys[7], title: "task 7", status: "needs_you" });
+    expect(live.map((t) => t.key)).not.toContain(keys[0]);
+    expect(maviSummary.summaries().map((s) => s.id).sort()).toEqual(["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"]);
+    expect(maviSummary.attention()).toEqual({ needsYou: 1, failed: 0, firstNeedsYou: keys[7] });
+  });
+
+  it("leaves a thread this run holds no summary for out of the summaries", async () => {
+    const first = await freshStore();
+    await first.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const again = await freshStore();
+    const { maviSummary } = await import("./summaryFacade.svelte");
+    expect(again.records).toHaveLength(1);
+    expect(maviSummary.summaries()).toEqual([]);
+    expect(maviSummary.liveThreads()).toEqual([]);
+  });
+});

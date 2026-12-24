@@ -564,6 +564,9 @@ pub(crate) fn spawn_codex_driver(
         rt.block_on(async move {
             let client = match CodexAppServerClient::spawn(config) {
                 Ok(c) => {
+                    if let Some(group) = c.pid() {
+                        let _ = msg_tx.send(super::session::Msg::Group(group));
+                    }
                     let _ = ready_tx.send(Ok(()));
                     Arc::new(c)
                 }
@@ -729,6 +732,9 @@ pub(crate) fn spawn_acp_driver(
         rt.block_on(async move {
             let client = match AcpClient::spawn(config, None) {
                 Ok(c) => {
+                    if let Some(group) = c.pid() {
+                        let _ = msg_tx.send(super::session::Msg::Group(group));
+                    }
                     let _ = ready_tx.send(Ok(()));
                     Arc::new(c)
                 }

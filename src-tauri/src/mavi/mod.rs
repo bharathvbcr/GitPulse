@@ -144,6 +144,11 @@ impl MaviState {
         }
     }
 
+    /// What tells when everything session `id` started has ended.
+    pub(crate) fn end_watch(&self, id: &str) -> Result<session::EndWatch, CommandError> {
+        Ok(self.get(id)?.end_watch())
+    }
+
     /// Starts a Mavi session programmatically (used by Best-of-N candidate
     /// execution and tests) with optional binary and isolation policy overrides.
     pub(crate) fn start_with_options(
@@ -221,31 +226,6 @@ impl StartRequest {
         backend: MaviBackend,
         model: Option<String>,
         _consent: &crate::engine::best_of_n::CandidateConsent,
-    ) -> Self {
-        Self {
-            repo_path: Some(worktree_path),
-            host: None,
-            dir: None,
-            mode: "preapproved".to_owned(),
-            acknowledged: false,
-            model,
-            resume: None,
-            thread_key: None,
-            backend,
-            launcher_id: None,
-        }
-    }
-
-    /// Builds a local `"preapproved"` Mavi start request for a Campaign DAG node worktree.
-    ///
-    /// `_consent` is the proof, minted only by `campaigns::runner` from a campaign
-    /// the person explicitly consented to, that this preapproved start belongs to
-    /// such a campaign. The bypass-mode `acknowledged` flag stays `false`.
-    pub(crate) fn for_campaign(
-        worktree_path: String,
-        backend: MaviBackend,
-        model: Option<String>,
-        _consent: &crate::campaigns::runner::CampaignNodeConsent,
     ) -> Self {
         Self {
             repo_path: Some(worktree_path),
@@ -655,6 +635,7 @@ fn start_inner(
                         });
                     Some(session::ReconnectPolicy {
                         delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+                        stable_after: ssh::SSH_RECONNECT_STABLE_AFTER,
                         factory,
                     })
                 }

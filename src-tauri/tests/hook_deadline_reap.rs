@@ -61,6 +61,14 @@ fn a_stalled_child_is_reaped_and_the_total_stays_under_the_host_timeout() {
         .status_locked()
         .unwrap();
     assert!(status.success());
+    // A clean repository's status is read without starting git. Asking for
+    // copies is what that reader leaves to git, and this test needs a git.
+    let status = Command::new("git")
+        .args(["config", "status.renames", "copies"])
+        .current_dir(repo.path())
+        .status_locked()
+        .unwrap();
+    assert!(status.success());
     process_trust::approve(repo.path(), home.path());
 
     // A git that records its pid and then stalls past every budget.

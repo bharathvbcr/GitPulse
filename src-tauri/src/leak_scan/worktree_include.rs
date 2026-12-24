@@ -196,7 +196,7 @@ fn scan_file_for_secrets(repo_root: &Path, rel: &str, hits: &mut Vec<Hit>) {
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return;
     }
-    if meta.len() > MAX_SCANNED_FILE_BYTES {
+    if meta.len() > MAX_SCANNED_FILE_BYTES || crate::fs_entry::is_database_path(&full) {
         return;
     }
     let Ok(bytes) = std::fs::read(&full) else {
@@ -300,6 +300,10 @@ pub fn scan_worktree_include(repo_root: &Path) -> WorktreeIncludeScan {
     };
 
     let matched_files = matched_ignored_files_for_include(repo_root);
+    let databases = matched_files
+        .iter()
+        .filter(|rel| crate::fs_entry::names_database(rel.as_bytes()))
+        .count();
     let mut warnings = Vec::new();
     let mut covered_files = std::collections::HashSet::new();
 
@@ -381,7 +385,8 @@ pub fn scan_worktree_include(repo_root: &Path) -> WorktreeIncludeScan {
     WorktreeIncludeScan {
         present: true,
         warnings,
-        unreadable_reason: None,
+        unreadable_reason: (databases > 0)
+            .then(|| format!("{databases} database file(s) not opened, so not scanned")),
     }
 }
 

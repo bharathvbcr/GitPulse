@@ -33,6 +33,9 @@ pub struct CollisionRiskUpdatedPayload {
     pub risk: CollisionRisk,
 }
 
+/// The worker's thread, and its name in Diagnostics.
+const WORKER: &str = "collision-push-worker";
+
 #[derive(Debug, Clone, Copy)]
 struct PendingEntry {
     first_seen: Instant,
@@ -61,9 +64,11 @@ impl CollisionPushScheduler {
     {
         let state = Arc::new((Mutex::new(SchedulerState::default()), Condvar::new()));
         let worker_state = Arc::clone(&state);
-        let _ = std::thread::Builder::new()
-            .name("collision-push-worker".to_string())
-            .spawn(move || Self::worker_loop(worker_state, emit));
+        if let Err(error) = crate::supervisor::spawn_service(WORKER, move || {
+            Self::worker_loop(&worker_state, &emit);
+        }) {
+            crate::supervisor::note_degraded(WORKER, &error.to_string());
+        }
         Self {
             state,
             debounce,
@@ -71,11 +76,8 @@ impl CollisionPushScheduler {
         }
     }
 
-    fn worker_loop<F>(shared: Arc<(Mutex<SchedulerState>, Condvar)>, emit: F)
-    where
-        F: Fn(&str) + Send + 'static,
-    {
-        let (lock, cvar) = &*shared;
+    fn worker_loop(shared: &(Mutex<SchedulerState>, Condvar), emit: &dyn Fn(&str)) {
+        let (lock, cvar) = shared;
         loop {
             let due_repos: Vec<String> = {
                 let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);

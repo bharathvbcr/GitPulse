@@ -174,4 +174,99 @@ describe("Check for Updates from the menu", () => {
     await checkUpdatesFromMenu();
     expect(success).toHaveBeenCalledTimes(1);
   });
+
+  it("opens Settings Updates directly for the headless Linux suite, the one install updated in place", async () => {
+    const action = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
+    const dispatchSpy = vi.fn();
+    vi.stubGlobal("window", { dispatchEvent: dispatchSpy });
+    invokeMock.mockResolvedValueOnce({
+      current_version: "1.0.0",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/channel.json",
+      ptyd_preserves_terminals: true,
+      install_kind: "linux_headless_suite",
+      self_swap_supported: true,
+    });
+    checkMock.mockResolvedValue(result());
+
+    try {
+      await checkUpdatesFromMenu();
+
+      expect(invokeMock).toHaveBeenCalledWith("cmd_updater_channel_status");
+      expect(action).toHaveBeenCalledTimes(1);
+      const [, label, onClick] = action.mock.calls[0]!;
+      expect(label).toBe("Open Updates");
+      (onClick as () => void)();
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "waylode:open-settings",
+          detail: { section: "updates" },
+        }),
+      );
+      expect(openMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    ["mac_os_app_bundle", false],
+    ["mac_os_app_bundle", true],
+    ["windows_nsis", false],
+    ["linux_app_image", false],
+    ["package_managed_deb", false],
+    ["package_managed_rpm", false],
+  ])("leads to the release page for %s (self_swap_supported %s)", async (install_kind, self_swap_supported) => {
+    const action = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
+    invokeMock.mockResolvedValueOnce({
+      current_version: "1.0.0",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/channel.json",
+      ptyd_preserves_terminals: true,
+      install_kind,
+      self_swap_supported,
+    });
+    checkMock.mockResolvedValue(result());
+
+    await checkUpdatesFromMenu();
+
+    expect(action).toHaveBeenCalledTimes(1);
+    const [, label] = action.mock.calls[0]!;
+    expect(label).toBe("View release");
+  });
+});
+
+describe("Check for Updates when a follow-up fails", () => {
+  const found = {
+    currentVersion: "1.0.0",
+    latestVersion: "1.1.0",
+    updateAvailable: true,
+    releaseUrl: "https://example.test/releases",
+    checked: true,
+    error: null,
+    channel: "stable",
+    arch: "aarch64",
+    installMethod: "macos_app",
+    recommendedAsset: "",
+    checksumsUrl: "",
+  };
+
+  it("reports a Releases page that will not open", async () => {
+    const error = vi.spyOn(toastStore, "error").mockImplementation(() => "" as never);
+    checkMock.mockResolvedValue({ ...found, checked: false, updateAvailable: false, error: "offline" });
+    openMock.mockRejectedValueOnce(new Error("no browser"));
+    await checkUpdatesFromMenu();
+    error.mock.calls[0]![1]!.onClick();
+    await vi.waitFor(() => expect(error).toHaveBeenLastCalledWith("no browser"));
+  });
+
+  it("still offers the release when the channel status cannot be read", async () => {
+    const action = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
+    invokeMock.mockRejectedValue(new Error("no status"));
+    checkMock.mockResolvedValue(found);
+    await checkUpdatesFromMenu();
+    expect(action.mock.calls.map((call) => call[1])).toEqual(["View release"]);
+  });
 });
