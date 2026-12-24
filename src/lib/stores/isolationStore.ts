@@ -14,6 +14,7 @@ import type {
   EnterprisePostureFloor,
   FloorTrustLevel,
   FloorViolation,
+  GitSigningSettings,
   IsolationPolicy,
   IsolationPosture,
   ReconcileReport,
@@ -171,6 +172,21 @@ export async function saveIsolationPolicy(
     store.update((s) => ({
       ...s,
       saving: false,
+      error: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
+/** The person's global git signing settings; null when they could not be read. */
+export async function readGitSigningSettings(): Promise<GitSigningSettings | null> {
+  if (!isTauri()) return null;
+  store.update((s) => ({ ...s, error: null }));
+  try {
+    return await invoke<GitSigningSettings>("cmd_isolation_signing_settings");
+  } catch (err) {
+    store.update((s) => ({
+      ...s,
       error: err instanceof Error ? err.message : String(err),
     }));
     return null;

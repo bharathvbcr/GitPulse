@@ -1492,3 +1492,400 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+/// A checkpoint with `.env`, `dir/f` and, where links work, `link`, which are
+/// then no longer tracked: `.env` and `dir/` are ignored.
+fn checkpoint_of_files_no_longer_tracked() -> (tempfile::TempDir, Rig, String) {
+    let dir = init();
+    let root = dir.path();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::fs::write(root.join(".env"), "old\n").unwrap();
+    std::fs::write(root.join("dir/f"), "old\n").unwrap();
+    git_ok(root, &["add", "-f", ".env", "dir/f"]);
+    git_ok(root, &["commit", "-q", "-m", "tracked"]);
+    let rig = rig(2_000_000);
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    git_ok(root, &["rm", "-q", "-r", ".env", "dir"]);
+    git_ok(root, &["commit", "-q", "-m", "untracked from now on"]);
+    std::fs::write(root.join(".git/info/exclude"), ".env\ndir\n").unwrap();
+    (dir, rig, checkpoint_ref)
+}
+
+/// Refused forced or not, with `path` still holding `text` and no snapshot.
+fn restore_refuses(root: &Path, checkpoint_ref: &str, named: &str, path: &str, text: &str) {
+    for force in [false, true] {
+        let error = restore_turn_checkpoint(root, root, checkpoint_ref, force)
+            .unwrap_err()
+            .into_message();
+        assert!(
+            error.starts_with(&format!("Nothing was restored: {named}: the restore would")),
+            "{error}"
+        );
+        assert!(error.contains("Move it somewhere else first"), "{error}");
+        assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), text);
+    }
+    assert!(refs_under(root, crate::engine::git_writer::OP_REF_PREFIX).is_empty());
+}
+
+#[test]
+fn restore_refuses_an_ignored_file_with_other_content() {
+    let (dir, _rig, checkpoint_ref) = checkpoint_of_files_no_longer_tracked();
+    std::fs::write(dir.path().join(".env"), "mine\n").unwrap();
+    restore_refuses(dir.path(), &checkpoint_ref, ".env", ".env", "mine\n");
+}
+
+/// Capture leaves env files out, ignored or not, so the undo snapshot does too.
+#[test]
+fn restore_refuses_an_untracked_env_file_with_other_content() {
+    let (dir, _rig, checkpoint_ref) = checkpoint_of_files_no_longer_tracked();
+    std::fs::write(dir.path().join(".git/info/exclude"), "").unwrap();
+    std::fs::write(dir.path().join(".env"), "mine\n").unwrap();
+    restore_refuses(dir.path(), &checkpoint_ref, ".env", ".env", "mine\n");
+}
+
+/// What stands in the way of a checkpoint path without being at it: a folder
+/// at its file, and a file at its folder.
+#[test]
+fn restore_refuses_what_stands_in_the_way() {
+    let (dir, _rig, checkpoint_ref) = checkpoint_of_files_no_longer_tracked();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".env")).unwrap();
+    std::fs::write(root.join(".env/kept"), "mine\n").unwrap();
+    restore_refuses(root, &checkpoint_ref, ".env/kept", ".env/kept", "mine\n");
+
+    std::fs::remove_dir_all(root.join(".env")).unwrap();
+    std::fs::write(root.join("dir"), "mine\n").unwrap();
+    restore_refuses(root, &checkpoint_ref, "dir", "dir", "mine\n");
+}
+
+/// Git replaces the link with a file.
+#[cfg(unix)]
+#[test]
+fn restore_refuses_a_link_where_the_checkpoint_has_a_file() {
+    let (dir, _rig, checkpoint_ref) = checkpoint_of_files_no_longer_tracked();
+    let root = dir.path();
+    std::fs::write(root.join("target"), "old\n").unwrap();
+    std::os::unix::fs::symlink("target", root.join(".env")).unwrap();
+    restore_refuses(root, &checkpoint_ref, ".env", ".env", "old\n");
+    assert!(root.join(".env").is_symlink());
+}
+
+#[test]
+fn restore_takes_untracked_files_that_already_hold_the_checkpoints_content() {
+    let (dir, _rig, checkpoint_ref) = checkpoint_of_files_no_longer_tracked();
+    let root = dir.path();
+    std::fs::write(root.join(".env"), "old\n").unwrap();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::fs::write(root.join("dir/f"), "old\n").unwrap();
+    // An ignored file beside a checkpoint path is not one the restore writes.
+    std::fs::write(root.join("dir/other"), "mine\n").unwrap();
+
+    restore_turn_checkpoint(root, root, &checkpoint_ref, false).unwrap();
+    for (path, text) in [
+        (".env", "old\n"),
+        ("dir/f", "old\n"),
+        ("dir/other", "mine\n"),
+    ] {
+        assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), text);
+    }
+}
+
+/// An ignored file in a folder that replaced a file stops a forced restore too.
+#[test]
+fn restore_turn_checkpoint_refuses_a_swap_forced_or_not() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(2_000_000);
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    std::fs::write(root.join(".git/info/exclude"), "*.ig\n").unwrap();
+    std::fs::remove_file(root.join("tracked.txt")).unwrap();
+    std::fs::create_dir(root.join("tracked.txt")).unwrap();
+    std::fs::write(root.join("tracked.txt/kept.ig"), "nowhere else\n").unwrap();
+
+    for force in [false, true] {
+        let error = restore_turn_checkpoint(root, root, &checkpoint_ref, force)
+            .unwrap_err()
+            .into_message();
+        assert!(
+            error.starts_with("Nothing was restored: tracked.txt/kept.ig: the restore would"),
+            "{error}"
+        );
+        assert!(error.contains("Move it somewhere else first"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt/kept.ig")).unwrap(),
+            "nowhere else\n"
+        );
+    }
+    assert!(refs_under(root, crate::engine::git_writer::OP_REF_PREFIX).is_empty());
+}
+
+/// `status` reports nothing for a marked file, so nobody is asked, and the
+/// pre-restore snapshot would not hold its edit.
+#[test]
+fn restore_turn_checkpoint_refuses_a_marked_edit_forced_or_not() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(2_000_000);
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    std::fs::write(root.join("tracked.txt"), "my setting\n").unwrap();
+    git_ok(root, &["update-index", "--assume-unchanged", "tracked.txt"]);
+
+    for force in [false, true] {
+        let error = restore_turn_checkpoint(root, root, &checkpoint_ref, force)
+            .unwrap_err()
+            .into_message();
+        assert!(
+            error.starts_with("Nothing was restored: tracked.txt is marked assume-unchanged"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "my setting\n"
+        );
+    }
+    assert!(refs_under(root, crate::engine::git_writer::OP_REF_PREFIX).is_empty());
+}
+
+/// Undoes the restore that recorded `seq`, as the app's undo does.
+fn undo(root: &Path, seq: u64) {
+    let text = root.to_str().unwrap();
+    let mut plan = GitWriter::prepare_op_undo(text, seq).unwrap();
+    plan.confirm_dirty = true;
+    GitWriter::undo_op_snapshot_with_gate(text, &plan, &mut |_| Ok(())).unwrap();
+}
+
+fn read(root: &Path, path: &str) -> String {
+    std::fs::read_to_string(root.join(path)).unwrap()
+}
+
+/// Turn 1 creates a file, turn 2 edits it: turn 2 can be taken back, and the
+/// restore undone. What the restore does not touch stays where it is.
+#[test]
+fn a_new_file_edited_since_is_restored_and_comes_back_on_undo() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(2_000_000);
+    std::fs::write(root.join("new.txt"), "turn one\n").unwrap();
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    std::fs::write(root.join("new.txt"), "turn two\n").unwrap();
+    std::fs::write(root.join("later.txt"), "made since\n").unwrap();
+
+    let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, true).unwrap();
+    assert_eq!(read(root, "new.txt"), "turn one\n");
+    assert_eq!(read(root, "later.txt"), "made since\n");
+
+    undo(root, restored.op_snapshot_seq);
+    assert_eq!(read(root, "new.txt"), "turn two\n");
+    assert_eq!(read(root, "later.txt"), "made since\n");
+    assert_eq!(
+        git_ok(root, &["status", "--porcelain"]),
+        "?? later.txt\n?? new.txt"
+    );
+}
+
+#[test]
+fn a_file_turned_into_a_folder_is_restored_and_comes_back_on_undo() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(2_000_000);
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    std::fs::remove_file(root.join("tracked.txt")).unwrap();
+    std::fs::create_dir(root.join("tracked.txt")).unwrap();
+    std::fs::write(root.join("tracked.txt/inner"), "inside\n").unwrap();
+
+    let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, true).unwrap();
+    assert_eq!(read(root, "tracked.txt"), "base\n");
+
+    undo(root, restored.op_snapshot_seq);
+    assert_eq!(read(root, "tracked.txt/inner"), "inside\n");
+}
+
+/// A clean tree has nothing for `stash create` to keep; the restore of an older
+/// checkpoint can still be taken back.
+#[test]
+fn a_restore_over_a_clean_tree_is_undone() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(2_000_000);
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    std::fs::write(root.join("tracked.txt"), "committed since\n").unwrap();
+    git_ok(root, &["commit", "-q", "-am", "since"]);
+
+    let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, false).unwrap();
+    assert_eq!(read(root, "tracked.txt"), "base\n");
+    undo(root, restored.op_snapshot_seq);
+    assert_eq!(read(root, "tracked.txt"), "committed since\n");
+}
+
+/// What a checkpoint would not take, the undo snapshot does not either.
+#[test]
+fn restore_refuses_what_the_snapshot_cannot_hold() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(2_000_000);
+    std::fs::write(root.join("big.bin"), "small\n").unwrap();
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    let big = "x".repeat(usize::try_from(MAX_SCAN_FILE_BYTES).unwrap() + 1);
+    std::fs::write(root.join("big.bin"), &big).unwrap();
+    restore_refuses(root, &checkpoint_ref, "big.bin", "big.bin", &big);
+
+    // A repository of its own where the checkpoint has a file.
+    std::fs::remove_file(root.join("big.bin")).unwrap();
+    std::fs::create_dir(root.join("big.bin")).unwrap();
+    git_ok(&root.join("big.bin"), &["init", "-q"]);
+    std::fs::write(root.join("big.bin/own"), "its own\n").unwrap();
+    restore_refuses(root, &checkpoint_ref, "big.bin", "big.bin/own", "its own\n");
+}
+
+/// Nothing is restored unless the current files could all be saved.
+#[cfg(unix)]
+#[test]
+fn a_restore_that_cannot_save_the_current_files_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    fn folders(at: &Path, found: &mut Vec<PathBuf>) {
+        found.push(at.to_path_buf());
+        for entry in std::fs::read_dir(at).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                folders(&entry.path(), found);
+            }
+        }
+    }
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(2_000_000);
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    std::fs::write(root.join("tracked.txt"), "not in git yet\n").unwrap();
+
+    let mut objects = Vec::new();
+    folders(&root.join(".git/objects"), &mut objects);
+    let allow = |mode: u32| {
+        for folder in &objects {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    allow(0o500);
+    let outcome = restore_turn_checkpoint(root, root, &checkpoint_ref, true);
+    allow(0o700);
+
+    let error = outcome.unwrap_err().into_message();
+    assert!(
+        error.starts_with("Nothing was restored: the current files couldn't be saved first:"),
+        "{error}"
+    );
+    assert_eq!(read(root, "tracked.txt"), "not in git yet\n");
+}
+
+/// A `stash pop` that conflicted leaves unmerged entries and no operation in
+/// progress: `stash create` cannot save that, so nothing is restored.
+#[test]
+fn restore_refuses_an_unmerged_index_forced_or_not() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(2_000_000);
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    std::fs::write(root.join("tracked.txt"), "stashed\n").unwrap();
+    git_ok(root, &["stash", "push", "-q"]);
+    std::fs::write(root.join("tracked.txt"), "committed\n").unwrap();
+    git_ok(root, &["commit", "-q", "-am", "other"]);
+    assert!(!git(root, &["stash", "pop"]).status.success());
+    std::fs::write(root.join("beside.txt"), "uncommitted\n").unwrap();
+    let conflicted = read(root, "tracked.txt");
+
+    for force in [false, true] {
+        let error = restore_turn_checkpoint(root, root, &checkpoint_ref, force)
+            .unwrap_err()
+            .into_message();
+        assert!(
+            error.starts_with("Nothing was restored: tracked.txt is unmerged"),
+            "{error}"
+        );
+        assert_eq!(read(root, "tracked.txt"), conflicted);
+        assert_eq!(read(root, "beside.txt"), "uncommitted\n");
+    }
+    assert!(refs_under(root, crate::engine::git_writer::OP_REF_PREFIX).is_empty());
+}
+
+#[test]
+fn restore_refuses_a_dirty_submodule_only_where_git_would_reset_it() {
+    let dir = init();
+    let root = dir.path();
+    let source = init();
+    git_ok(
+        root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            source.path().to_str().unwrap(),
+            "sm",
+        ],
+    );
+    git_ok(root, &["commit", "-q", "-m", "submodule"]);
+    let rig = rig(2_000_000);
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    std::fs::write(root.join("sm/tracked.txt"), "inside\n").unwrap();
+
+    git_ok(root, &["config", "submodule.recurse", "true"]);
+    for force in [false, true] {
+        let error = restore_turn_checkpoint(root, root, &checkpoint_ref, force)
+            .unwrap_err()
+            .into_message();
+        assert!(
+            error.starts_with("Nothing was restored: sm: a submodule with uncommitted work"),
+            "{error}"
+        );
+        assert_eq!(read(root, "sm/tracked.txt"), "inside\n");
+    }
+
+    git_ok(root, &["config", "submodule.recurse", "false"]);
+    restore_turn_checkpoint(root, root, &checkpoint_ref, true).unwrap();
+    assert_eq!(read(root, "sm/tracked.txt"), "inside\n");
+}
+
+/// The checkpoint has a file, a folder with an ignored `.env` stands there.
+#[test]
+fn restore_refuses_an_ignored_env_in_a_folder_at_a_checkpoint_file() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(2_000_000);
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    std::fs::write(root.join(".git/info/exclude"), ".env\n").unwrap();
+    std::fs::remove_file(root.join("tracked.txt")).unwrap();
+    std::fs::create_dir(root.join("tracked.txt")).unwrap();
+    std::fs::write(root.join("tracked.txt/.env"), "secret\n").unwrap();
+    restore_refuses(
+        root,
+        &checkpoint_ref,
+        "tracked.txt/.env",
+        "tracked.txt/.env",
+        "secret\n",
+    );
+}
+
+/// The checkpoint has `d/x`, a file stands at `d`: saved when a snapshot can
+/// hold it, refused when it is ignored.
+#[test]
+fn restore_saves_or_refuses_a_file_at_a_checkpoint_folder() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::create_dir(root.join("d")).unwrap();
+    std::fs::write(root.join("d/x"), "base\n").unwrap();
+    git_ok(root, &["add", "d/x"]);
+    git_ok(root, &["commit", "-q", "-m", "folder"]);
+    let rig = rig(2_000_000);
+    let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+    std::fs::remove_dir_all(root.join("d")).unwrap();
+    std::fs::write(root.join("d"), "a file now\n").unwrap();
+
+    std::fs::write(root.join(".git/info/exclude"), "d\n").unwrap();
+    restore_refuses(root, &checkpoint_ref, "d", "d", "a file now\n");
+
+    std::fs::write(root.join(".git/info/exclude"), "").unwrap();
+    let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, true).unwrap();
+    assert_eq!(read(root, "d/x"), "base\n");
+    undo(root, restored.op_snapshot_seq);
+    assert_eq!(read(root, "d"), "a file now\n");
+}

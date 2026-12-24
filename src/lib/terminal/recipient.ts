@@ -23,6 +23,7 @@
 
 import { get, writable } from "svelte/store";
 import { displayName, isCaseInsensitiveFs, sameRepo } from "../repos/paths";
+import { PAGE_TEXT_CHOSEN_REFUSAL, PAGE_TEXT_ENDED_REFUSAL, PAGE_TEXT_REFUSAL, takesPageText } from "./agentPromptText";
 import { isPromptLauncher } from "./launchRequests";
 import type { TabKind } from "./tabs";
 
@@ -65,6 +66,35 @@ export function pickRecipient(
   return [...eligible].sort((a, b) => rank(a) - rank(b))[0] ?? null;
 }
 
+/** Why picked page text went nowhere, and the sessions the person can choose instead. */
+export interface PageTextRefusal {
+  why: string;
+  choices: { id: string; label: string }[];
+}
+
+/**
+ * Where text a web page wrote goes. The person's own pick is never replaced:
+ * `pickedId` (`recipientPicked`) is sent to while it is a running agent's tab,
+ * and otherwise the send is refused and the person chooses. With no pick, the
+ * usual rule runs over the agents' tabs alone.
+ */
+export function pickPageTextRecipient(
+  candidates: readonly RecipientCandidate[],
+  options: { checkout: string | null; pickedId?: string | null },
+): { recipient: RecipientCandidate } | { refusal: PageTextRefusal } {
+  const agents = candidates.filter((c) => takesPageText(c.launcher));
+  const refusal = (why: string) => ({
+    refusal: { why, choices: eligibleRecipients(agents).map((c) => ({ id: c.id, label: recipientOptionLabel(c) })) },
+  });
+  if (options.pickedId) {
+    const chosen = candidates.find((c) => c.id === options.pickedId);
+    if (chosen && !takesPageText(chosen.launcher)) return refusal(PAGE_TEXT_CHOSEN_REFUSAL);
+    return chosen?.live ? { recipient: chosen } : refusal(PAGE_TEXT_ENDED_REFUSAL);
+  }
+  const suggested = pickRecipient(agents, { checkout: options.checkout });
+  return suggested ? { recipient: suggested } : refusal(PAGE_TEXT_REFUSAL);
+}
+
 /** "claude · feature-x": the session and the checkout it works in. */
 export function recipientLabel(candidate: RecipientCandidate): string {
   return `${candidate.launcher} · ${displayName(candidate.checkout)}`;
@@ -94,6 +124,12 @@ export const recipientDirectory = writable<Readonly<Record<string, readonly Reci
 /** The session the person picked, by repository path. */
 export const recipientChoice = writable<Readonly<Record<string, string>>>({});
 
+/**
+ * The last session the person picked, by repository, kept after it ends or
+ * closes: picked page text goes to that one or nowhere.
+ */
+export const recipientPicked = writable<Readonly<Record<string, string>>>({});
+
 /** Published by the panel whenever its tabs or their liveness change. */
 export function publishRecipients(repoPath: string, candidates: readonly RecipientCandidate[]): void {
   recipientDirectory.update((all) => ({ ...all, [repoPath]: candidates }));
@@ -110,5 +146,6 @@ export function forgetRecipients(repoPath: string): void {
 
 /** Remember the person's pick for `repoPath`, or forget it with null. */
 export function chooseRecipient(repoPath: string, id: string | null): void {
+  if (id) recipientPicked.update((all) => ({ ...all, [repoPath]: id }));
   recipientChoice.update(({ [repoPath]: _old, ...rest }) => (id ? { ...rest, [repoPath]: id } : rest));
 }

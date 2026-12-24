@@ -5,6 +5,7 @@
 
 use crate::engine::process::{capture_command, is_executable_file};
 use crate::procguard::sandbox::{probe_sandbox_support, SandboxSupport};
+use crate::tool_install::release::{SidecarVerifyingKey, PRODUCTION_SIDECAR_VERIFYING_KEYS};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -53,12 +54,22 @@ pub struct McpDuplicateCheck {
     pub detail: String,
 }
 
+/// Whether this build can check signed `devmap` and `manvi` downloads. A fact
+/// about the build, not a fault of the machine, so it does not affect `ok`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HelperDownloads {
+    pub can_check_signatures: bool,
+    pub key_ids: Vec<String>,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub ok: bool,
     pub install_method: String,
     pub fix_requested: bool,
     pub binaries: Vec<BinaryCheck>,
+    pub helper_downloads: HelperDownloads,
     pub stale_processes: Vec<StaleProcessCheck>,
     pub mcp_duplicates: Vec<McpDuplicateCheck>,
     pub sandbox: SandboxSupport,
@@ -679,6 +690,32 @@ pub fn inspect_and_fix_mcp_configs(
     results
 }
 
+/// What this build can say about signed helper downloads, for the doctor and for
+/// the diagnostics a person attaches to a report.
+pub fn helper_downloads() -> HelperDownloads {
+    helper_downloads_with(PRODUCTION_SIDECAR_VERIFYING_KEYS)
+}
+
+fn helper_downloads_with(keys: &[SidecarVerifyingKey]) -> HelperDownloads {
+    let key_ids: Vec<String> = keys.iter().map(|key| key.id.to_string()).collect();
+    let build = if key_ids.is_empty() {
+        "this version of Waylode cannot check signed devmap and manvi downloads, so it does not offer them"
+            .to_string()
+    } else {
+        format!(
+            "signed devmap and manvi downloads are checked before they are installed (key {})",
+            key_ids.join(", ")
+        )
+    };
+    HelperDownloads {
+        can_check_signatures: !key_ids.is_empty(),
+        key_ids,
+        detail: format!(
+            "{build}; helpers that are already installed were not checked for a signature"
+        ),
+    }
+}
+
 pub fn build_doctor_report(fix: bool) -> DoctorReport {
     let binaries = collect_binary_checks();
     let stale_processes = check_and_fix_stale_processes(&binaries, fix);
@@ -745,6 +782,7 @@ pub fn build_doctor_report(fix: bool) -> DoctorReport {
         install_method: crate::desktop::updater::detect_install_method().to_string(),
         fix_requested: fix,
         binaries,
+        helper_downloads: helper_downloads(),
         stale_processes,
         mcp_duplicates,
         sandbox,
@@ -783,6 +821,16 @@ pub fn run(fix: bool, json: bool) -> i32 {
                 .unwrap_or_default();
             let _ = writeln!(out, "  [{status:<7}] {:<17} {detail}{ver}", b.id);
         }
+        let _ = writeln!(
+            out,
+            "\nSigned Helper Downloads: {} ({})",
+            if report.helper_downloads.can_check_signatures {
+                "CAN BE CHECKED"
+            } else {
+                "NOT OFFERED"
+            },
+            report.helper_downloads.detail
+        );
         let _ = writeln!(
             out,
             "\nOS Sandbox: {} ({})",
@@ -912,6 +960,23 @@ mod tests {
     }
 
     #[test]
+    fn helper_downloads_never_claim_that_an_installed_binary_was_checked() {
+        let without = helper_downloads_with(&[]);
+        assert!(!without.can_check_signatures);
+        assert!(without.detail.contains("cannot check signed"));
+        let with = helper_downloads_with(&[SidecarVerifyingKey {
+            id: "2027-a",
+            bytes: [7; 32],
+        }]);
+        assert!(with.can_check_signatures);
+        assert_eq!(with.key_ids, ["2027-a"]);
+        assert!(!with.detail.contains("cannot check"));
+        for report in [without, with] {
+            assert!(report.detail.contains("were not checked for a signature"));
+        }
+    }
+
+    #[test]
     fn doctor_json_report_contains_all_required_binaries_and_sandbox_fields() {
         let report = build_doctor_report(false);
         let ids: Vec<&str> = report.binaries.iter().map(|b| b.id.as_str()).collect();
@@ -925,6 +990,7 @@ mod tests {
         );
         let val = serde_json::to_value(&report).expect("serialize DoctorReport");
         assert!(val["binaries"].is_array());
+        assert!(val["helper_downloads"]["can_check_signatures"].is_boolean());
         assert!(val["stale_processes"].is_array());
         assert!(val["mcp_duplicates"].is_array());
         assert!(val["sandbox"]["backend"].is_string());

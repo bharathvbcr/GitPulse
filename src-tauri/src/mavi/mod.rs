@@ -40,6 +40,7 @@ pub(crate) mod worktree;
 pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
 
 use crate::commands::off_thread;
+use crate::engine::lane_hooks::edit_refusal;
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 pub use session::MaviBackend;
@@ -77,6 +78,44 @@ const CLAUDE_STRUCTURED: [&str; 10] = [
     "--allow-dangerously-skip-permissions",
     "--permission-prompt-tool",
     "stdio",
+];
+
+/// Not given where `engine::lane_hooks::edit_refusal` says so.
+///
+/// Lets a Claude Code session that a person consented to edit files under its
+/// working directory, its own worktree, without asking; it stays in `dontAsk`,
+/// so commands are judged as before. `acceptEdits` would also approve `rm`,
+/// `mv`, `sed` and other shell commands.
+///
+/// As Claude Code documents its rules (code.claude.com/docs/en/permissions):
+/// `Edit` rules cover every built-in tool that edits files; in a rule given on
+/// the command line `/` anchors at the session's primary working directory
+/// (`./` follows the current one); an allow rule holds only when the path asked for and the
+/// one it resolves to both match; deny rules from any source are judged first.
+/// Claude Code refuses writes to its protected paths in `dontAsk`
+/// (code.claude.com/docs/en/permission-modes, "Protected paths"), among them
+/// `.git`, `.claude` and `.mcp.json`. The deny rules add what that list does
+/// not name:
+/// - `.git` as a bare name, which matches at any depth, file or folder: the
+///   `.git` *file* of a linked worktree. The shared git folder is outside the
+///   worktree, where the allow rule does not reach.
+/// - `.devcouncil`, and the hook, grant and policy files under `.waylode` and
+///   `.gitpulse`: settings a later session or check would act on.
+///   `.waylode/ci.toml` stays editable, as ordinary work changes it; a change to
+///   it is refused where it would be landed by itself
+///   (`ci_local::redefined_checks`).
+const WORKTREE_EDIT_ARGS: [&str; 11] = [
+    "--allowedTools",
+    "Edit(/**)",
+    "--disallowedTools",
+    "Edit(.git)",
+    "Edit(.devcouncil)",
+    "Edit(/.waylode/hooks.*)",
+    "Edit(/.waylode/capability-grants.json)",
+    "Edit(/.waylode/*-policy.json)",
+    "Edit(/.gitpulse/hooks.*)",
+    "Edit(/.gitpulse/capability-grants.json)",
+    "Edit(/.gitpulse/*-policy.json)",
 ];
 
 #[derive(Default, Clone)]
@@ -212,6 +251,10 @@ pub struct StartRequest {
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// Adds [`WORKTREE_EDIT_ARGS`]. Set only by the constructors that take
+    /// proof of a person's consent; the page cannot send it.
+    #[serde(skip)]
+    worktree_edits: bool,
 }
 
 impl StartRequest {
@@ -227,6 +270,7 @@ impl StartRequest {
         model: Option<String>,
         _consent: &crate::engine::best_of_n::CandidateConsent,
     ) -> Self {
+        let worktree_edits = edit_refusal(Path::new(&worktree_path)).is_none();
         Self {
             repo_path: Some(worktree_path),
             host: None,
@@ -238,6 +282,36 @@ impl StartRequest {
             thread_key: None,
             backend,
             launcher_id: None,
+            worktree_edits,
+        }
+    }
+
+    /// Builds a local `"preapproved"` Mavi start request for a Campaign DAG node worktree.
+    ///
+    /// `_consent` is the proof, minted only by `campaigns::runner` from a campaign
+    /// the person explicitly consented to, that this preapproved start belongs to
+    /// such a campaign. The bypass-mode `acknowledged` flag stays `false`.
+    /// `edits_worktree` is for a step that is to change files; a verifier is not.
+    pub(crate) fn for_campaign(
+        worktree_path: String,
+        backend: MaviBackend,
+        model: Option<String>,
+        _consent: &crate::campaigns::runner::CampaignNodeConsent,
+        edits_worktree: bool,
+    ) -> Self {
+        let worktree_edits = edits_worktree && edit_refusal(Path::new(&worktree_path)).is_none();
+        Self {
+            repo_path: Some(worktree_path),
+            host: None,
+            dir: None,
+            mode: "preapproved".to_owned(),
+            acknowledged: false,
+            model,
+            resume: None,
+            thread_key: None,
+            backend,
+            launcher_id: None,
+            worktree_edits,
         }
     }
 }
@@ -304,7 +378,7 @@ fn reconnect_args(
     claude_args(&req)
 }
 
-fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
+pub(crate) fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
     let mode = request.mode.trim();
     if mode.is_empty() {
         return Err("Unsupported provider permission mode.".into());
@@ -354,7 +428,12 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         request.acknowledged,
         Some(args),
     )?;
-    Ok(expanded.unwrap_or_default())
+    let mut args = expanded.unwrap_or_default();
+    // Only while the session is as it was consented to: here, and preapproved.
+    if request.worktree_edits && mode == "preapproved" && !remote {
+        args.extend(WORKTREE_EDIT_ARGS.map(str::to_owned));
+    }
+    Ok(args)
 }
 
 /// `program` resolved on the PATH a GUI launch can see, as an absolute path.
@@ -663,7 +742,7 @@ fn start_inner(
             };
             let mut cfg =
                 crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
-            let (isolated_args, _isolation_spec) = session::apply_local_isolation(
+            let (isolated_args, isolation_spec) = session::apply_local_isolation(
                 "codex",
                 &mode,
                 Path::new(root),
@@ -671,11 +750,18 @@ fn start_inner(
                 policy_override,
             )
             .map_err(CommandError::plain)?;
+            session::require_provider_sandbox(isolation_spec.as_ref())
+                .map_err(CommandError::plain)?;
             cfg.program = PathBuf::from(program);
             cfg.args = isolated_args;
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            let session =
+                Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?;
+            if let Some(reason) = isolation_spec.and_then(|spec| spec.effective().degraded_reason) {
+                session.notice(&reason);
+            }
+            session
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -701,6 +787,8 @@ fn start_inner(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
+            session::apply_acp_isolation(&mut cfg, &mode, policy_override)
+                .map_err(CommandError::plain)?;
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
     };
@@ -1063,6 +1151,7 @@ mod tests {
             thread_key: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
+            worktree_edits: false,
         }
     }
 

@@ -731,21 +731,24 @@ pub(super) fn walk(
     newest: bool,
     visit: impl FnMut(&Value) -> bool,
 ) -> Result<bool, WorkbenchError> {
-    walk_pages(state, run_state, newest, MAX_PAGES, visit)
+    walk_pages(state, Some(run_state), newest, MAX_PAGES, visit)
 }
 
 /// [`walk`] with the page cap as a parameter, so a test can exercise the
 /// capped path without recording thousands of runs.
 fn walk_pages(
     state: &WorkbenchState,
-    run_state: &str,
+    run_state: Option<&str>,
     newest: bool,
     max_pages: usize,
     mut visit: impl FnMut(&Value) -> bool,
 ) -> Result<bool, WorkbenchError> {
     let mut cursor: Option<String> = None;
     for _ in 0..max_pages {
-        let mut input = json!({"state": run_state, "limit": PAGE, "newest": newest});
+        let mut input = json!({"limit": PAGE, "newest": newest});
+        if let Some(run_state) = run_state {
+            input["state"] = json!(run_state);
+        }
         if let Some(cursor) = &cursor {
             input["cursor"] = json!(cursor);
         }
@@ -908,6 +911,47 @@ pub(super) fn working_in(
         }))
 }
 
+/// The task attempts recorded in one worktree, whatever became of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AttemptsIn {
+    None,
+    /// The worktree was made for an attempt at the task of this title, whose
+    /// card derives the folder from its own name (`agent_worktree::made_for`).
+    MadeFor(String),
+    /// So many attempts ran in a worktree that was there before them.
+    Ran(usize),
+}
+
+/// [`AttemptsIn`] for the worktree at `target`, a canonical path. As in
+/// [`working_in`], a listing cut short is an error.
+pub(super) fn attempts_in(
+    state: &WorkbenchState,
+    target: &std::path::Path,
+) -> Result<AttemptsIn, WorkbenchError> {
+    let (mut ran, mut made_for) = (0, None);
+    let complete = walk_pages(state, None, true, MAX_PAGES, |run| {
+        if run["cwd"]
+            .as_str()
+            .is_some_and(|cwd| std::path::Path::new(cwd).starts_with(target))
+        {
+            ran += 1;
+            if super::agent_worktree::is_made_for(run, target) {
+                made_for = Some(run["task_title"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+        made_for.is_none()
+    })?;
+    match (made_for, complete, ran) {
+        (Some(title), _, _) => Ok(AttemptsIn::MadeFor(title)),
+        (None, false, _) => Err(WorkbenchError::new(
+            "too_many_runs",
+            format!("more than {} runs are recorded", MAX_PAGES as u64 * PAGE),
+        )),
+        (None, true, 0) => Ok(AttemptsIn::None),
+        (None, true, ran) => Ok(AttemptsIn::Ran(ran)),
+    }
+}
+
 /// What one reconciliation pass did, and whether it saw every held run.
 pub(super) struct Swept {
     pub released: usize,
@@ -967,7 +1011,7 @@ fn sweep_pages_with(
     let mut ids = Vec::new();
     let mut complete = true;
     for held in HELD {
-        complete &= walk_pages(state, held, false, max_pages, |run| {
+        complete &= walk_pages(state, Some(held), false, max_pages, |run| {
             if let Some(id) = run["id"].as_str() {
                 ids.push(id.to_owned());
             }

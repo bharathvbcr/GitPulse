@@ -4,6 +4,7 @@
 //! History-rewriting commands: rebase, merge, restack, stash, cherry-pick, revert, reset.
 
 use super::*;
+use crate::engine::stash_clear::{self, StashBackups, StashesBroughtBack, StashesCleared};
 use crate::ipc_error::CommandError;
 
 /// Lists the linear commits in `onto_commit..HEAD` in oldest-first order for
@@ -221,6 +222,44 @@ pub async fn cmd_stash_action(
             &expected_oid,
             |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
         )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Clears the stash list the person saw as `expected_oids`, after all of it was
+/// saved under a ref.
+#[tauri::command(async)]
+pub async fn cmd_stash_clear(
+    repo_path: String,
+    expected_oids: Vec<String>,
+) -> Result<Guarded<StashesCleared>, IpcError> {
+    off_thread(move || {
+        let (policy, output) = stash_clear::clear_with(&repo_path, &expected_oids, &mut |argv| {
+            guard_argv(&repo_path, argv).map_err(CommandError::from)
+        })?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// The stash lists that were cleared, each with what is missing from the list
+/// now. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_stash_backups(repo_path: String) -> Result<StashBackups, IpcError> {
+    off_thread(move || stash_clear::backups(&repo_path)).await
+}
+
+/// Puts what is missing from the list back from the backup `reference`.
+#[tauri::command(async)]
+pub async fn cmd_stash_bring_back(
+    repo_path: String,
+    reference: String,
+) -> Result<Guarded<StashesBroughtBack>, IpcError> {
+    off_thread(move || {
+        let (policy, output) = stash_clear::bring_back_with(&repo_path, &reference, &mut |argv| {
+            guard_argv(&repo_path, argv).map_err(CommandError::from)
+        })?;
         Ok(Guarded { policy, output })
     })
     .await

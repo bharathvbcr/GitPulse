@@ -10,6 +10,8 @@ const session = { id: "tab-1", path: "/repo", generation: 1, hasHydrated: true, 
 
 function runner(requestTrust?: MutationRunnerDeps["requestTrust"]) {
   const applied: Array<Partial<RepoSession>> = [];
+  const echoes: string[] = [];
+  const replayed: string[] = [];
   const refresh = vi.fn(async () => {});
   const deps: MutationRunnerDeps = {
     activeSession: () => session,
@@ -22,11 +24,11 @@ function runner(requestTrust?: MutationRunnerDeps["requestTrust"]) {
     },
     refresh,
     selectFileDiff: async () => {},
-    markEchoSuccess: () => {},
-    replayDroppedEchoes: () => {},
+    markEchoSuccess: (path) => void echoes.push(path),
+    replayDroppedEchoes: (path) => void replayed.push(path),
     ...(requestTrust ? { requestTrust } : {}),
   };
-  return { run: createMutationRunner(deps).runMutating, applied, refresh };
+  return { run: createMutationRunner(deps).runMutating, applied, refresh, echoes, replayed };
 }
 
 const refusal = () =>
@@ -105,5 +107,57 @@ describe("a mutation the backend refuses because the repository is not trusted",
     const outcome = await run("stage", "a.txt", vi.fn().mockRejectedValue(refusal()));
     expect(outcome).toMatchObject({ ok: false });
     expect((outcome as { error: string }).error).toContain("REPOSITORY_TRUST_REQUIRED");
+  });
+});
+
+// The explorer over another worktree names the checkout it shows. The tab in
+// front is a different repository, and the same relative path there is a
+// different file, so nothing about that tab may decide where the write goes.
+describe("a mutation given an explicit checkout", () => {
+  it("runs there, not in the active tab's repository, and leaves that tab alone", async () => {
+    const { run, refresh, applied, echoes, replayed } = runner();
+    const action = vi.fn(async (_path: string) => ({ left_behind: false }));
+    const outcome = await run("delete", "a.txt", action, { target: null, repoPath: "/repo-wt" });
+    expect(outcome).toMatchObject({ ok: true, output: { left_behind: false } });
+    expect(action.mock.calls).toEqual([["/repo-wt"]]);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(applied).toEqual([]);
+    // Not refreshed here, so its watcher's events are not muted as an echo.
+    expect(echoes).toEqual([]);
+    expect(replayed).toEqual(["/repo-wt"]);
+  });
+
+  it("wins over a target that names another repository", async () => {
+    const { run } = runner();
+    const action = vi.fn(async (_path: string) => undefined);
+    await run("move", "a → b", action, { target: { tabId: "tab-1", path: "/repo" }, repoPath: "/repo-wt" });
+    expect(action.mock.calls).toEqual([["/repo-wt"]]);
+  });
+
+  it("returns a failure unsurfaced and files it on no session", async () => {
+    const { run, applied } = runner();
+    const outcome = await run("delete", "a.txt", async () => { throw new Error("boom"); }, { repoPath: "/repo-wt" });
+    expect(outcome).toMatchObject({ ok: false, surfaced: false });
+    expect(outcome.error).toContain("boom");
+    expect(applied).toEqual([]);
+  });
+
+  it("asks for trust of the explicit checkout", async () => {
+    const requestTrust = vi.fn(async (path: string) => path);
+    const { run } = runner(requestTrust);
+    const action = vi
+      .fn()
+      .mockRejectedValueOnce(new IpcError("repository_trust_required", "refused", { path: "/repo-wt" }))
+      .mockResolvedValueOnce(undefined);
+    await expect(run("create", "a.txt", action, { repoPath: "/repo-wt" })).resolves.toMatchObject({ ok: true });
+    expect(requestTrust).toHaveBeenCalledWith("/repo-wt");
+  });
+
+  it("is ignored when blank: a null target is still refused", async () => {
+    const { run } = runner();
+    const action = vi.fn();
+    await expect(run("delete", "a.txt", action, { target: null, repoPath: null })).resolves.toMatchObject({ ok: false, refused: true });
+    await expect(run("delete", "a.txt", action, { target: null, repoPath: "  " })).resolves.toMatchObject({ ok: false, refused: true });
+    expect(action).not.toHaveBeenCalled();
   });
 });

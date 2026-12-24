@@ -613,6 +613,15 @@ fn made_for(run: &Value) -> Option<(PathBuf, String, String)> {
     Some((main, path.to_str()?.to_owned(), branch))
 }
 
+/// Whether the worktree at `path`, a canonical path, is the one made for `run`.
+pub(super) fn is_made_for(run: &Value, path: &Path) -> bool {
+    made_for(run).is_some_and(|(_, made, _)| {
+        Path::new(&made)
+            .canonicalize()
+            .is_ok_and(|made| made == path)
+    })
+}
+
 /// Gives back the worktree made for an attempt that ended without ever being
 /// claimed. `None` when the run has no such worktree, or it is already gone.
 ///

@@ -5,6 +5,7 @@
   import { onMount } from "svelte";
   import { AlertTriangle, RefreshCw, Shield, ShieldAlert, ShieldCheck } from "@lucide/svelte";
   import SettingSegment from "./SettingSegment.svelte";
+  import SigningSettings from "./SigningSettings.svelte";
   import {
     auditDevcontainer,
     isolationStore,
@@ -297,6 +298,8 @@
       {/if}
     </div>
   {/if}
+
+  <SigningSettings />
 
   {#if repoPath}
     <div class="flex flex-col gap-1.5 pt-2">

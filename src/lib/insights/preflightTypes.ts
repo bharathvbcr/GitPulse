@@ -74,6 +74,8 @@ export interface LaunchPreflightVerdict {
   worktrees_unscanned: number;
   truncated: boolean;
   scan_errors: RadarScanError[];
+  /** Why symbol-level collisions were not checked; does not degrade the verdict. */
+  semantic_unchecked?: string;
   scope_source: PreflightScopeSource;
   inferred_files: string[];
   inferred_symbols: string[];

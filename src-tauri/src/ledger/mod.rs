@@ -3226,6 +3226,47 @@ impl WorktreeKey {
     }
 }
 
+/// Moves what the ledger of `repo_path` keeps per worktree from the keys in
+/// `old` to the present key of the worktree now at `worktree_path`. Rows already
+/// under that key are another worktree's that was there once: a worktree only
+/// moves to a place where nothing is.
+pub(crate) fn rekey_worktree(
+    repo_path: &str,
+    old: &[String],
+    worktree_path: &Path,
+) -> Result<(), LedgerError> {
+    let new = WorktreeKey::of(Path::new(repo_path), worktree_path).key;
+    let failed = |e: rusqlite::Error| LedgerError::new("rekey_worktree_failed", e.to_string());
+    with_conn(repo_path, |conn| {
+        let tx = write_tx(conn).map_err(failed)?;
+        for table in WORKTREE_KEYED {
+            if !has_table(&tx, table)? {
+                continue;
+            }
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE worktree_key = ?1"),
+                params![new],
+            )
+            .map_err(failed)?;
+            for key in old.iter().filter(|key| **key != new) {
+                tx.execute(
+                    &format!(
+                        "UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2"
+                    ),
+                    params![new, key],
+                )
+                .map_err(failed)?;
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE worktree_key = ?1"),
+                    params![key],
+                )
+                .map_err(failed)?;
+            }
+        }
+        tx.commit().map_err(failed)
+    })
+}
+
 /// In-place dual-read migration of legacy host-path keys in `ledger.sqlite` to
 /// portable repository IDs and repo-relative worktree keys. Safe to call
 /// repeatedly (idempotent).
@@ -7146,15 +7187,6 @@ fn is_env_assignment(token: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn is_git_executable(token: &str) -> bool {
-    let clean = token.trim_matches(|c| matches!(c, '(' | ')'));
-    clean == "git"
-        || clean == "git.exe"
-        || clean.ends_with("/git")
-        || clean.ends_with("\\git")
-        || clean.ends_with("\\git.exe")
-}
-
 fn extract_git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
     let mut idx = 0;
     while idx < tokens.len() {
@@ -7182,7 +7214,7 @@ fn extract_git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
         break;
     }
     let exe = tokens.get(idx)?.as_str();
-    if !is_git_executable(exe) {
+    if !crate::harness::is_git_program(exe.trim_matches(['(', ')'])) {
         return None;
     }
     idx += 1;
@@ -7888,6 +7920,8 @@ mod tests {
         assert!(is_git_write_command("FOO=bar git -C repo commit -m 'msg'"));
         assert!(is_git_write_command("git status && git branch -D old"));
         assert!(is_git_write_command("git stash push -u"));
+        assert!(is_git_write_command("=git reset --hard HEAD~1"));
+        assert!(!is_git_write_command("=git status"));
         assert!(is_git_write_command("git stash"));
         assert!(is_git_write_command("git branch feature/new"));
         assert!(is_git_write_command("git tag v1.0.0"));

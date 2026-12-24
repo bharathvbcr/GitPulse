@@ -26,6 +26,7 @@ const ROOT = join(STORES, "..", "..", "..");
 /** The position of the trailing `target` parameter of each member that takes one. */
 export const TARGET_ARG_INDEX: Readonly<Record<string, number>> = {
   discardChanges: 1,
+  discardChangesBatch: 1,
   createBranch: 2,
   renameBranch: 2,
   deleteBranch: 2,
@@ -42,6 +43,8 @@ export const TARGET_ARG_INDEX: Readonly<Record<string, number>> = {
   removeWorktree: 2,
   lockWorktree: 1,
   unlockWorktree: 1,
+  moveWorktree: 2,
+  repairWorktree: 1,
   worktreeMergeTeardown: 1,
   worktreeCowSync: 1,
   deadbranchClean: 3,
@@ -50,6 +53,7 @@ export const TARGET_ARG_INDEX: Readonly<Record<string, number>> = {
   pull: 3,
   push: 3,
   stashSave: 2,
+  stashClear: 1,
   stashPop: 0,
 };
 

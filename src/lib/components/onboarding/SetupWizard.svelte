@@ -760,7 +760,7 @@
                   <div>
                     Installed {$lastOutcome.tool}{$wizard.tool === "devmap" && $wizard.preset === "analysis" ? " Analysis suite" : ""}.
                     {#if $verify && $verify.tool === $wizard.tool && $verify.ok}
-                      Verified ({$verify.detail}).
+                      It runs and fits this version ({$verify.detail}).
                     {/if}
                   </div>
                   {#if otherStatus && !otherStatus.installed}

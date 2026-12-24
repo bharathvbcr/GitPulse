@@ -107,6 +107,7 @@ fn repo() -> (tempfile::TempDir, String) {
 
 fn ask<'a>(id: &'a str, deadline: AskerDeadline) -> OpAsk<'a> {
     OpAsk {
+        stash: None,
         request_id: Some(id),
         deadline: Some(deadline),
     }

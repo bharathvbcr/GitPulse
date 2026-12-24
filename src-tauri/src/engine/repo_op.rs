@@ -950,6 +950,8 @@ where
         refuse_steps_that_run_commands(&repo, operation.kind)?;
     }
 
+    crate::engine::stash::refuse_symbolic_list_under_autostash(&repo)?;
+
     let argv = action_argv(operation.kind, action);
     // Judged inside the lock, from the same rendering that runs below. A
     // refusal returns before anything is executed.

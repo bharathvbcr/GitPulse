@@ -199,7 +199,7 @@ fn advisory_status_never_migrates_the_writers_database() {
         "advisory status rewrote the database"
     );
     assert!(!result.available);
-    assert!(result.reason.unwrap().contains("schema"));
+    assert!(result.reason.unwrap().contains("built by an older version"));
 }
 
 /// Explicit opt-in keeps an installed schema-19 binary out of schema-20 tests.

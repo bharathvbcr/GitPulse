@@ -652,6 +652,43 @@ pub async fn cmd_claim_guard_settings_save(
     .await
 }
 
+fn compiler_cache_status() -> Result<crate::build_cache::CompilerCacheStatus, CommandError> {
+    let dir = crate::build_cache::default_build_cache_dir().map_err(CommandError::from)?;
+    crate::build_cache::status_of(&dir, crate::tool_config::compiler_cache_enabled())
+        .map_err(CommandError::from)
+}
+
+/// The compiler cache switch, size and counters.
+#[tauri::command(async)]
+pub async fn cmd_compiler_cache_status() -> Result<crate::build_cache::CompilerCacheStatus, IpcError>
+{
+    off_thread(compiler_cache_status).await
+}
+
+/// Turns the compiler cache on or off for agent terminals.
+#[tauri::command(async)]
+pub async fn cmd_compiler_cache_set_enabled(
+    enabled: bool,
+) -> Result<crate::build_cache::CompilerCacheStatus, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_compiler_cache_enabled(enabled).map_err(CommandError::from)?;
+        compiler_cache_status()
+    })
+    .await
+}
+
+/// Deletes the cached dependencies. A person's click in the app only.
+#[tauri::command(async)]
+pub async fn cmd_compiler_cache_clear() -> Result<crate::build_cache::CompilerCacheStatus, IpcError>
+{
+    off_thread(|| {
+        let dir = crate::build_cache::default_build_cache_dir().map_err(CommandError::from)?;
+        crate::build_cache::clear(&dir).map_err(CommandError::from)?;
+        compiler_cache_status()
+    })
+    .await
+}
+
 /// Whether this repository posts verification results to GitHub. Off until
 /// turned on; an unreadable setting is an error, never a yes.
 #[tauri::command(async)]

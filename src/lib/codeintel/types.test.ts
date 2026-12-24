@@ -237,6 +237,16 @@ describe("parseCodeintelResponse folds walk_incomplete at the boundary", () => {
 });
 
 describe("parseCodeintelStatus", () => {
+  it("keeps what says the map is in another format", () => {
+    const parsed = parseCodeintelStatus({
+      available: false,
+      index_state: "schema_mismatch",
+      recovery_command: "devmap build --manifest",
+    });
+    expect(parsed.index_state).toBe("schema_mismatch");
+    expect(parsed.recovery_command).toBe("devmap build --manifest");
+  });
+
   it("throws on null", () => {
     expect(() => parseCodeintelStatus(null)).toThrow(/no payload/);
   });

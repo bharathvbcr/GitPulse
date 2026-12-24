@@ -422,6 +422,7 @@ fn launch_gate_policy_refuses_degraded_radar_and_errors_consistently() {
             error: "permission denied".into(),
         }],
         scope_source: PreflightScopeSource::Explicit,
+        semantic_unchecked: None,
         inferred_files: vec!["src/auth.rs".into()],
         inferred_symbols: Vec::new(),
         policy_decision: PreflightGateDecision::RequireOverride,
@@ -636,16 +637,16 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
         "{payload3}"
     );
 
-    // Off macOS there is no launch to hold, and that is said before any conflict.
+    // A build without terminals has no launch to hold, and says that first.
     for (id, source) in [(4, "inferred"), (5, "empty")] {
         let response = responses
             .iter()
             .find(|r| r.get("id") == Some(&json!(id)))
             .expect("terminal_spawn response");
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
-        if !cfg!(target_os = "macos") {
+        if cfg!(all(not(target_os = "macos"), not(feature = "gui"))) {
             assert_eq!(response["result"]["isError"], json!(true), "{response}");
-            assert!(text.contains("macOS only"), "{text}");
+            assert!(text.contains("No terminals here"), "{text}");
             continue;
         }
         let payload: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{text}"));

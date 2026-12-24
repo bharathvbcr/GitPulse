@@ -52,6 +52,9 @@ type Row = [where: string, form: string, count: number, kind: Kind, reason: stri
 
 /** By file below `src-tauri/src`; the command line tool's files are under `waylode-worktree/`. */
 const LIST: Record<string, Row[]> = {
+  "campaigns/runner.rs": [
+    ["land_campaign", "plain_args", 1, "own", "git merge, before a verified campaign is landed."],
+  ],
   "ci_local.rs": [
     ["finish_run", "guard_command_allowing", 1, "foreign", "The repository's own CI steps, each declared as allowed."],
   ],
@@ -114,7 +117,7 @@ const LIST: Record<string, Row[]> = {
     ["create_race", "HostRoute::Unmarked", 1, "unrouted", "Only tests call it; the app starts a race on its own route."],
     ["promote_winner", "HostRoute::Unmarked", 1, "unrouted", "Only tests call it; the app promotes a winner on its own route."],
     ["promote_winner_on", "plain_args", 1, "own", "git merge."],
-    ["snapshot_dirty_winner_worktree", "plain_args", 2, "own", "git add, then git commit --only."],
+    ["commit_lane_leftovers", "plain_args", 2, "own", "git add, then git commit --only."],
     ["delete_winner_branch", "plain_line", 1, "own", "git branch -d or -D."],
   ],
   "engine/deadbranch.rs": [

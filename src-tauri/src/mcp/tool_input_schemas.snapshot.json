@@ -1670,7 +1670,7 @@
         "type": "string"
       },
       "url": {
-        "description": "The http or https address to open; only localhost, 127.0.0.0/8 or [::1] when the person limited browser sessions to local addresses (at most 2048 bytes, UTF-8)",
+        "description": "A local dev server URL: http or https to localhost, 127.0.0.0/8 or [::1] (at most 2048 bytes, UTF-8)",
         "maxLength": 2048,
         "minLength": 1,
         "type": "string"
@@ -3116,7 +3116,7 @@
         "type": "boolean"
       },
       "approval_receipt": {
-        "description": "Explicit human approval receipt naming the plan it approves: it must contain the first 12 characters of plan_hash (required; omitting returns missing_approval_receipt, not naming the plan returns invalid_approval_receipt) (at most 256 characters)",
+        "description": "Explicit human approval receipt naming the plan it approves: it must contain the whole plan_hash (required; omitting returns missing_approval_receipt, not naming the plan returns invalid_approval_receipt) (at most 256 characters)",
         "maxLength": 256,
         "type": "string"
       },

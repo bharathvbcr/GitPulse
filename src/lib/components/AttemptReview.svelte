@@ -74,7 +74,7 @@
   onDestroy(() => { disposed = true; });
 </script>
 
-<section class="attempt-review flex flex-col items-start gap-2" aria-label="Merge review" data-testid="attempt-review">
+<section class="attempt-review flex flex-col items-start gap-2" aria-label="Merge review" data-testid="attempt-review" data-waylode-protected="true">
   {#if landed}
     <!-- The worktree is gone: nothing else here can act on it. -->
     <p role="status" data-testid="attempt-landed">{landed}</p>

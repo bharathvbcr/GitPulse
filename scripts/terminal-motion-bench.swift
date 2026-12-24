@@ -6,7 +6,7 @@
  * pixels how far the text moved in each frame. It asks the app nothing, so a
  * native terminal and one in a webview are measured the same way.
  *
- *   swift scripts/terminal-motion-bench.swift <pid> <left,top,width,height> <rounds> [events a second] [window number]
+ *   swift scripts/terminal-motion-bench.swift <pid> <left,top,width,height> <rounds> [events a second] [window number] [--keys]
  *
  * The box is the part of the window to watch, in points from its top left: text
  * only, no scroll bar. Without a window number it is the largest window of that
@@ -24,6 +24,13 @@
  *   fps      new pictures a second while the text moved, of `hz` possible
  *   gapMs    the longest time without a new picture inside the motion
  *   scale    points moved for each point asked
+ * All but `scale` stop at the last event: how long a terminal then takes to
+ * settle on a whole row is not the motion.
+ *
+ * With --keys it types instead: an x and then a backspace each round. Run `cat`
+ * in the terminal, with the cursor hidden (a blink is a new picture too), and
+ * give it the keyboard. One JSON line a key:
+ *   ms       from the key event to the display of the first picture that differs
  */
 import AppKit
 import CoreMedia
@@ -89,8 +96,9 @@ func median(_ v: [Double]) -> Double { v.isEmpty ? .nan : v.sorted()[v.count / 2
 
 // A command line tool has no window server connection until something asks for one.
 _ = NSApplication.shared
-let args = CommandLine.arguments
-guard args.count >= 4, let pid = pid_t(args[1]), let rounds = Int(args[3]) else { fail("usage: <pid> <left,top,width,height> <rounds> [events a second] [window number]") }
+let typing = CommandLine.arguments.contains("--keys")
+let args = CommandLine.arguments.filter { $0 != "--keys" }
+guard args.count >= 4, let pid = pid_t(args[1]), let rounds = Int(args[3]) else { fail("usage: <pid> <left,top,width,height> <rounds> [events a second] [window number] [--keys]") }
 let box = args[2].split(separator: ",").compactMap { Double($0) }
 guard box.count == 4 else { fail("the box is left,top,width,height in points") }
 guard let rate = args.count > 4 ? Double(args[4]) : 120, rate > 0 else { fail("the events a second are a number above 0") }
@@ -167,7 +175,30 @@ func place(_ log: [(at: Double, place: Double)], at t: Double) -> Double {
 }
 func tenths(_ v: Double) -> Double { (v * 10).rounded() / 10 }
 
-for round in 0..<rounds {
+/** Sends one key and says how long the picture took to change, or why that cannot be said. */
+func echo(_ code: CGKeyCode, _ text: String?) async throws -> String {
+  // A different moment of the display's refresh each time.
+  try await Task.sleep(for: .microseconds(Int.random(in: 250_000...330_000)))
+  let before = recorder.take()
+  let source = CGEventSource(stateID: .privateState)
+  let sent = seconds(mach_absolute_time())
+  for down in [true, false] {
+    guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return "\"error\":\"no key event\"" }
+    if let text { let units = Array(text.utf16); event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units) }
+    event.postToPid(pid)
+  }
+  try await Task.sleep(for: .milliseconds(220))
+  let after = recorder.take()
+  guard let last = before.last ?? after.first else { return "\"error\":\"no picture\"" }
+  guard let hit = after.first(where: { $0.rows != last.rows }) else { return "\"error\":\"nothing changed\"" }
+  return hit.at < sent ? "\"error\":\"changed before the key\"" : "\"ms\":\(tenths((hit.at - sent) * 1000))"
+}
+
+for round in 0..<(typing ? rounds : 0) {
+  print("{\"round\":\(round),\"key\":\"x\",\(try await echo(7, "x"))}")
+  print("{\"round\":\(round),\"key\":\"backspace\",\(try await echo(51, nil))}")
+}
+for round in 0..<(typing ? 0 : rounds) {
   for sign in [1.0, -1.0] {
     _ = recorder.take()
     let asked = flick(sign)
@@ -185,6 +216,8 @@ for round in 0..<rounds {
     }
     guard shown.count > 5 else { print("{\"round\":\(round),\"sign\":\(Int(sign)),\"error\":\"nothing moved\"}"); continue }
     let ratio = total / asked.last!.place
+    shown.removeAll { $0.at > asked.last!.at }
+    guard shown.count > 5 else { print("{\"round\":\(round),\"sign\":\(Int(sign)),\"error\":\"nothing moved in time\"}"); continue }
     let refreshes = Array(stride(from: shown[0].at, to: shown.last!.at, by: 1 / hz))
     // What the display held at each refresh: the last picture up to then.
     var (held, k): ([Double], Int) = ([], 0)

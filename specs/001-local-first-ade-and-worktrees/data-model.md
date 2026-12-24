@@ -18,8 +18,8 @@
 - **Agent Coordination Bus** (`<git-common-dir>/gitpulse/lanes/`):
   - Lock file: `.bus.lock` (`flock(2)`).
   - Limits: `64` active lanes, `128` claimed paths/symbols per lane, `256` retained messages, `16 KiB` body cap, `64 KiB` radar wire cap (`truncated: true` when cut).
-- **Compiler Cache** (`<git-common-dir>/gitpulse/build-cache/` via `waylode-rustc`):
-  - Stage-1/Stage-2 Blake3 keying over compiler args, `.d` dependency files, and `# env-dep:` variables; Pure-AST proc-macro allowlist + `CARGO_MANIFEST_DIR` lexical guard (`crates/waylode-worktree/src/build_cache.rs`).
+- **Compiler Cache** (per-user `<state dir>/build-cache/` via `waylode-rustc`; capped, never emptied by itself):
+  - Stage-1/Stage-2 Blake3 keying over compiler args, `.d` dependency files, and `# env-dep:` variables; Pure-AST proc-macro allowlist + `CARGO_MANIFEST_DIR` compared as recorded (`src-tauri/src/build_cache.rs`).
 
 ## 3. Terminal Host Protocol (`waylode-ptyd`) & Mavi Payloads
 

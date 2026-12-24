@@ -208,7 +208,8 @@ fn ask_impl(
         };
     }
     let deadline = Instant::now() + timeout;
-    let stream = match UnixStream::connect(socket) {
+    let path = socket.to_path_buf();
+    let stream = match connect_within(deadline, move || UnixStream::connect(path)) {
         Ok(stream) => stream,
         Err(error) => {
             return Outcome::Unavailable {
@@ -253,6 +254,46 @@ fn ask_impl(
     Outcome::NotAsked {
         reason: NotAskedReason::Unsupported,
     }
+}
+
+/// Connects left waiting at once, per process, before further asks give up.
+#[cfg(unix)]
+const MAX_WAITING_CONNECTS: usize = 4;
+
+/// Runs `connect` under `deadline`. A Unix connect to a socket whose backlog is
+/// full blocks on Linux with no timeout of its own, so it waits on a thread
+/// that is left behind if the deadline passes first.
+#[cfg(unix)]
+fn connect_within<T: Send + 'static>(
+    deadline: std::time::Instant,
+    connect: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    static WAITING: AtomicUsize = AtomicUsize::new(0);
+    let expired = || io::Error::new(io::ErrorKind::TimedOut, "connect ran past its deadline");
+    if WAITING.fetch_add(1, Ordering::AcqRel) >= MAX_WAITING_CONNECTS {
+        WAITING.fetch_sub(1, Ordering::AcqRel);
+        return Err(expired());
+    }
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("lappi-connect".into())
+        .spawn(move || {
+            let connected = connect();
+            WAITING.fetch_sub(1, Ordering::AcqRel);
+            // Nobody listens once the deadline has passed; the stream closes.
+            let _ = sender.send(connected);
+        });
+    if let Err(error) = spawned {
+        WAITING.fetch_sub(1, Ordering::AcqRel);
+        return Err(error);
+    }
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    receiver
+        .recv_timeout(left)
+        .unwrap_or_else(|_| Err(expired()))
 }
 
 #[cfg(unix)]
@@ -309,7 +350,61 @@ pub fn parse_reply_for_slots(line: &[u8], expected_slots: &[SlotSpec]) -> Outcom
     })
 }
 
+/// Accepts any JSON in which no object names a key twice. `serde_json::Value`
+/// keeps the last of two, so a reply could say two things and be read as one.
+struct NoRepeatedKeys;
+
+impl<'de> serde::Deserialize<'de> for NoRepeatedKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NoRepeatedKeys)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NoRepeatedKeys {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("JSON with no repeated keys")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<Self, A::Error> {
+        while items.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut entries: A) -> Result<Self, A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = entries.next_key::<String>()? {
+            if !seen.insert(key) {
+                return Err(serde::de::Error::custom("a key is repeated"));
+            }
+            entries.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+}
+
 fn parse_envelope(line: &[u8], expected_slots: Option<&[SlotSpec]>) -> Option<Outcome> {
+    serde_json::from_slice::<NoRepeatedKeys>(line).ok()?;
     let value: Value = serde_json::from_slice(line).ok()?;
     let envelope = value.as_object()?;
     if envelope.get("schema_version")?.as_u64()? != SCHEMA_VERSION {
@@ -477,11 +572,10 @@ fn exact_keys(object: &Map<String, Value>, expected: &[&str]) -> Option<()> {
     (known && complete).then_some(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn close_before_newline_is_closed_without_reply() {
         let partial: &[u8] = br#"{"status":"ok""#;
@@ -501,5 +595,19 @@ mod tests {
         );
         let exact: Vec<u8> = [vec![b'y'; 64], vec![b'\n']].concat();
         assert_eq!(read_reply_line(exact.as_slice(), 64), Ok(vec![b'y'; 64]));
+    }
+
+    #[test]
+    fn a_connect_that_never_returns_ends_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let outcome = connect_within(started + Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(())
+        });
+        assert_eq!(
+            outcome.map_err(|error| error.kind()),
+            Err(io::ErrorKind::TimedOut)
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

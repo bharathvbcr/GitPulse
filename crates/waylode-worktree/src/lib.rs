@@ -13,5 +13,5 @@
 #[path = "../../../src-tauri/src/test_support/env.rs"]
 mod hermetic_env;
 
-pub mod build_cache;
+pub use waylode_lib::build_cache;
 pub mod campaign_formal;

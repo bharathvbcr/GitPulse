@@ -26,8 +26,11 @@
   import {
     applyBestOfNRaceUpdate,
     BEST_OF_N_PROVIDERS,
+    applyCampaignUpdate,
     BEST_OF_N_UPDATED_EVENT,
+    CAMPAIGN_UPDATED_EVENT,
     cancelBestOfNRace,
+    cancelCampaign,
     compareBestOfNRace,
     computeCampaignDagLayers,
     createCampaign,
@@ -37,6 +40,7 @@
     getBestOfNCandidateCompareDiff,
     getBestOfNCandidateCompareFiles,
     getCandidatePromotionState,
+    landCampaign,
     listBestOfNRaces,
     listCampaigns,
     MAX_RACE_CANDIDATES,
@@ -44,6 +48,7 @@
     normalizeCandidateSpecs,
     promoteBestOfNWinner,
     startBestOfNRace,
+    startCampaign,
     syncMatrixWithRaceUpdate,
     uncommittedLabel,
     verifyBestOfNCandidate,
@@ -52,12 +57,17 @@
     type BestOfNUpdatedEvent,
     type CampaignDagView,
     type CampaignNodeSpec,
+    type CampaignUpdatedEvent,
     type ComparisonMatrix,
     type ComparisonRow,
     type ReplayBundleExport,
   } from "../../campaigns/client";
   import { canCancelRace, confirmCancelRace, savedLaneNotes } from "../../campaigns/retiredLanes";
-  import { raceConsentText } from "../../campaigns/raceConsent";
+  import {
+    agreedCampaign,
+    campaignConsentText,
+    raceConsentText,
+  } from "../../campaigns/raceConsent";
   import type { CompareFiles } from "../../diff/compareTypes";
   import { createListenerTracker } from "../../dom/listenerTracker";
   import { portal } from "../../dom/portal";
@@ -104,7 +114,13 @@
 
   // Campaign creator state
   let campTitle = $state("");
-  let campMaxParallel = $state(2);
+  // Per-campaign consent: every step's agent runs preapproved, so each start
+  // needs its own tick, which holds for exactly the campaign it was given for.
+  // Cleared before awaiting so it never carries over.
+  let agreedCampaignKey = $state<string | null>(null);
+  let startingCampaignId = $state<string | null>(null);
+  let cancellingCampaignKey = $state<string | null>(null);
+  let landingCampaignId = $state<string | null>(null);
   let draftNodes = $state<CampaignNodeSpec[]>([
     { id: "impl", title: "Implement change", task_id: null, depends_on: [], launcher: "claude", role: "author" },
     { id: "verify", title: "Adversarial review", task_id: null, depends_on: ["impl"], launcher: "codex", role: "verifier" },
@@ -165,6 +181,10 @@
     verifyingKey = null;
     comparingRaceId = null;
     cancellingRaceId = null;
+    startingCampaignId = null;
+    cancellingCampaignKey = null;
+    landingCampaignId = null;
+    agreedCampaignKey = null;
     loading = false;
     busy = false;
     pendingPromotion = null;
@@ -226,6 +246,13 @@
     }
   }
 
+  function handleCampaignUpdated(payload: CampaignUpdatedEvent) {
+    const repo = $currentRepoPath;
+    const eventRepo = payload.repo_path || payload.campaign.repo_path;
+    if (!repo || eventRepo !== repo) return;
+    campaigns = applyCampaignUpdate(campaigns, payload.campaign);
+  }
+
   function handleBestOfNUpdated(payload: BestOfNUpdatedEvent) {
     const repo = $currentRepoPath;
     const eventRepo = payload.repo_path || payload.race.repo_path;
@@ -271,6 +298,11 @@
       })
         .then((unlisten) => listeners.track(unlisten))
         .catch(() => {});
+      void listen<CampaignUpdatedEvent>(CAMPAIGN_UPDATED_EVENT, (event) => {
+        handleCampaignUpdated(event.payload);
+      })
+        .then((unlisten) => listeners.track(unlisten))
+        .catch(() => {});
     }
     return () => {
       listeners.dispose();
@@ -280,20 +312,26 @@
     };
   });
 
+  // A campaign is one chain ending in the verifier, so a new step goes before it.
   function addDraftNode() {
     const idx = draftNodes.length + 1;
-    const prevId = draftNodes.at(-1)?.id;
-    draftNodes = [
-      ...draftNodes,
-      {
-        id: `step-${idx}`,
-        title: `Step ${idx}`,
-        task_id: null,
-        depends_on: prevId ? [prevId] : [],
-        launcher: "claude",
-        role: "author",
-      },
-    ];
+    const added: CampaignNodeSpec = {
+      id: `step-${idx}`,
+      title: `Step ${idx}`,
+      task_id: null,
+      depends_on: [],
+      launcher: "claude",
+      role: "author",
+    };
+    draftNodes = [...draftNodes.slice(0, -1), added, ...draftNodes.slice(-1)];
+  }
+
+  function chained(nodes: CampaignNodeSpec[]): CampaignNodeSpec[] {
+    return nodes.map((node, i) => ({ ...node, depends_on: i > 0 ? [nodes[i - 1]!.id] : [] }));
+  }
+
+  function consentKey(campaign: CampaignDagView): string {
+    return JSON.stringify([$currentRepoPath, campaign.id, agreedCampaign(campaign)]);
   }
 
   async function handleCreateCampaign(event: SubmitEvent) {
@@ -304,11 +342,11 @@
     error = null;
     notice = null;
     try {
-      const created = await createCampaign(repo, campTitle.trim(), Math.max(1, campMaxParallel), draftNodes);
+      const created = await createCampaign(repo, campTitle.trim(), 1, chained(draftNodes));
       if ($currentRepoPath !== repo) return;
-      campaigns = [created, ...campaigns];
+      campaigns = applyCampaignUpdate(campaigns, created);
       campTitle = "";
-      notice = `Launched campaign "${created.title}" (${created.nodes.length} nodes).`;
+      notice = `Created campaign "${created.title}". Read its steps, tick the consent box and press Start.`;
     } catch (err) {
       if ($currentRepoPath === repo) {
         error = formatError(err);
@@ -316,6 +354,82 @@
     } finally {
       if ($currentRepoPath === repo) {
         busy = false;
+      }
+    }
+  }
+
+  async function handleStartCampaign(campaign: CampaignDagView) {
+    const repo = $currentRepoPath;
+    if (!repo || agreedCampaignKey !== consentKey(campaign)) return;
+    agreedCampaignKey = null;
+    busy = true;
+    startingCampaignId = campaign.id;
+    error = null;
+    notice = null;
+    try {
+      const started = await startCampaign(repo, campaign.id, agreedCampaign(campaign), true);
+      if ($currentRepoPath !== repo) return;
+      campaigns = applyCampaignUpdate(campaigns, started);
+      notice = `Started campaign "${started.title}".`;
+    } catch (err) {
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
+    } finally {
+      if ($currentRepoPath === repo) {
+        busy = false;
+        startingCampaignId = null;
+      }
+    }
+  }
+
+  async function handleCancelCampaign(campaignId: string, nodeId?: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    const key = nodeId ? `${campaignId}:${nodeId}` : campaignId;
+    busy = true;
+    cancellingCampaignKey = key;
+    error = null;
+    notice = null;
+    try {
+      const cancelled = await cancelCampaign(repo, campaignId, nodeId ?? null);
+      if ($currentRepoPath !== repo) return;
+      campaigns = applyCampaignUpdate(campaigns, cancelled);
+      notice = nodeId
+        ? `Cancelled node "${nodeId}" in campaign "${cancelled.title}".`
+        : `Cancelled campaign "${cancelled.title}".`;
+    } catch (err) {
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
+    } finally {
+      if ($currentRepoPath === repo) {
+        busy = false;
+        cancellingCampaignKey = null;
+      }
+    }
+  }
+
+  async function handleLandCampaign(campaignId: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    busy = true;
+    landingCampaignId = campaignId;
+    error = null;
+    notice = null;
+    try {
+      const landed = await landCampaign(repo, campaignId);
+      if ($currentRepoPath !== repo) return;
+      campaigns = applyCampaignUpdate(campaigns, landed);
+      notice = `Landed campaign "${landed.title}".`;
+    } catch (err) {
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
+    } finally {
+      if ($currentRepoPath === repo) {
+        busy = false;
+        landingCampaignId = null;
       }
     }
   }
@@ -399,6 +513,8 @@
             ...cand,
             status: row.status,
             ci_passed: row.ci_passed,
+            own_checks: row.own_checks,
+            edits_withheld: row.edits_withheld,
             files_changed: row.files_changed,
             insertions: row.insertions,
             deletions: row.deletions,
@@ -608,7 +724,9 @@
       branch: c.branch,
       status: c.status,
       ci_passed: c.ci_passed,
-      ci_summary: c.ci_passed === true ? "CI passed" : c.ci_passed === false ? "CI failed" : "not verified",
+      own_checks: c.own_checks,
+      edits_withheld: c.edits_withheld,
+      ci_summary: c.ci_passed === true ? "CI passed" : c.ci_passed === false ? "CI failed" : (c.own_checks ?? "not verified"),
       files_changed: c.files_changed,
       insertions: c.insertions,
       deletions: c.deletions,
@@ -702,7 +820,8 @@
 
   function statusTone(status: string): string {
     const s = status.toLowerCase();
-    if (s === "passed" || s === "completed" || s === "done" || s === "winner") return "ok";
+    if (["passed", "completed", "done", "winner", "verified", "landed"].includes(s)) return "ok";
+    if (s === "interrupted") return "warn";
     if (s === "failed" || s === "error") return "danger";
     if (s === "running" || s === "in_progress") return "accent";
     return "neutral";
@@ -764,31 +883,34 @@
           aria-label="Campaign title"
           data-testid="campaign-title-input"
         />
-        <label class="text-micro text-textMuted flex items-center gap-1">
-          <span>Max parallel</span>
-          <input type="number" min="1" max="8" class="gp-field w-14" bind:value={campMaxParallel} />
-        </label>
         <button type="button" class="gp-btn" data-size="sm" onclick={addDraftNode}>
           <Plus size={11} />
-          <span>Add node</span>
+          <span>Add step</span>
         </button>
         <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy || !campTitle.trim()} data-testid="campaign-create-btn">
           <Play size={11} />
-          <span>Launch DAG</span>
+          <span>Create campaign</span>
         </button>
       </div>
       <div class="flex flex-wrap gap-2">
         {#each draftNodes as node, idx (node.id)}
           <div class="gp-card px-2 py-1.5 text-micro flex items-center gap-1.5 bg-surface">
-            <input type="text" class="gp-field w-24" bind:value={draftNodes[idx]!.title} aria-label="Node title" />
+            <input type="text" class="gp-field w-48" bind:value={draftNodes[idx]!.title} aria-label="What this step does" />
             <select class="gp-select" bind:value={draftNodes[idx]!.role} aria-label="Node role">
               <option value="author">author</option>
               <option value="verifier">verifier</option>
             </select>
-            <input type="text" class="gp-field w-20" bind:value={draftNodes[idx]!.launcher} aria-label="Node launcher" />
+            <select class="gp-select" bind:value={draftNodes[idx]!.launcher} aria-label="Node launcher">
+              {#each BEST_OF_N_PROVIDERS as provider (provider)}
+                <option value={provider}>{provider}</option>
+              {/each}
+            </select>
           </div>
         {/each}
       </div>
+      <p class="text-micro text-textMuted">
+        Steps run one after the other and the last one is the verifier. It must pass the exact commit that lands.
+      </p>
     </form>
 
     {#if campaigns.length === 0}
@@ -798,13 +920,74 @@
         {#each campaigns as campaign (campaign.id)}
           {@const layout = computeCampaignDagLayers(campaign.nodes)}
           <div class="gp-card p-3 bg-background/40 flex flex-col gap-2" data-testid="campaign-dag-card">
-            <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="text-xs font-medium text-textPrimary">
                 {campaign.title}
                 <span class="gp-chip ml-1.5" data-tone={statusTone(campaign.status)}>{campaign.status}</span>
               </div>
-              <span class="text-micro text-textMuted font-mono">Max parallel: {campaign.max_parallel}</span>
+              <div class="flex items-center gap-2">
+                {#if campaign.status === "pending" || campaign.status === "waiting"}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    disabled={busy || agreedCampaignKey !== consentKey(campaign)}
+                    onclick={() => void handleStartCampaign(campaign)}
+                    data-testid="campaign-start-btn"
+                  >
+                    <Play size={10} />
+                    <span>{startingCampaignId === campaign.id ? "Starting…" : campaign.status === "waiting" ? "Continue" : "Start"}</span>
+                  </button>
+                {/if}
+                {#if campaign.status === "running" || campaign.status === "pending" || campaign.status === "waiting"}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy}
+                    onclick={() => void handleCancelCampaign(campaign.id)}
+                    data-testid="campaign-cancel-btn"
+                  >
+                    <XCircle size={10} />
+                    <span>{cancellingCampaignKey === campaign.id ? "Cancelling…" : "Cancel"}</span>
+                  </button>
+                {/if}
+                {#if campaign.status === "verified"}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    disabled={busy}
+                    title={`Runs the repository's checks, and with them the changed code, on the verified commit, then fast-forwards ${campaign.target_branch ?? "its branch"} to it`}
+                    onclick={() => void handleLandCampaign(campaign.id)}
+                    data-testid="campaign-land-btn"
+                  >
+                    <ShieldCheck size={10} />
+                    <span>{landingCampaignId === campaign.id ? "Landing…" : "Land"}</span>
+                  </button>
+                {/if}
+              </div>
             </div>
+            {#if campaign.status === "pending" || campaign.status === "waiting"}
+              <Checkbox
+                label="Run this campaign's agents without asking before each step"
+                description={campaignConsentText(campaign)}
+                checked={agreedCampaignKey === consentKey(campaign)}
+                onchange={(next) => {
+                  agreedCampaignKey = next ? consentKey(campaign) : null;
+                }}
+                testId="campaign-consent-checkbox"
+              />
+            {/if}
+            {#if campaign.notes?.length}
+              <ul class="text-micro text-textMuted flex flex-col gap-0.5" data-testid="campaign-notes">
+                {#each campaign.notes as line, i (i)}
+                  <li class="break-all">{line}</li>
+                {/each}
+              </ul>
+            {/if}
             {#if layout.hasCycle || layout.missingDeps.length > 0}
               <div class="gp-notice text-micro" data-tone="warn">
                 DAG integrity warning: {layout.hasCycle ? "cycle detected" : `missing dependencies: ${layout.missingDeps.join(", ")}`}
@@ -825,19 +1008,35 @@
                         {#if node.depends_on.length > 0}· after {node.depends_on.join(", ")}{/if}
                       </div>
                       {#if node.error}
-                        <div role="alert" class="text-micro text-danger truncate" title={node.error}>{node.error}</div>
+                        <div role="alert" class="text-micro text-danger break-words">{node.error}</div>
                       {/if}
-                      <button
-                        type="button"
-                        class="gp-btn mt-0.5"
-                        data-size="sm"
-                        disabled={busy}
-                        onclick={() => void handleExportReplay(campaign.id, node.id)}
-                        data-testid="campaign-export-replay-btn"
-                      >
-                        <Download size={10} />
-                        <span>Export Replay Bundle</span>
-                      </button>
+                      <div class="flex items-center gap-1 mt-0.5">
+                        {#if node.status === "running" || node.status === "pending"}
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            disabled={busy}
+                            onclick={() => void handleCancelCampaign(campaign.id, node.id)}
+                            data-testid="campaign-cancel-node-btn"
+                            title="Stops the campaign: the later steps need this one"
+                          >
+                            <XCircle size={10} />
+                            <span>{cancellingCampaignKey === `${campaign.id}:${node.id}` ? "Cancelling…" : "Cancel"}</span>
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          disabled={busy}
+                          onclick={() => void handleExportReplay(campaign.id, node.id)}
+                          data-testid="campaign-export-replay-btn"
+                        >
+                          <Download size={10} />
+                          <span>Export Replay Bundle</span>
+                        </button>
+                      </div>
                     </div>
                   {/each}
                 </div>
@@ -1055,11 +1254,16 @@
                           <GitBranch size={10} />
                           <span>{c.branch} · {c.provider}{c.model ? `/${c.model}` : ""}</span>
                         </div>
+                        {#if c.edits_withheld}
+                          <div class="text-micro text-textMuted" data-testid="candidate-edits-withheld">
+                            Not given permission to edit without asking, because {c.edits_withheld}.
+                          </div>
+                        {/if}
                       </td>
                       <td class="py-1.5 pr-3">
                         <div class="flex flex-col gap-0.5 items-start">
-                          <span class="gp-chip" data-tone={c.ci_passed === true ? "ok" : c.ci_passed === false ? "danger" : "neutral"}>
-                            {c.ci_passed === true ? "CI passed" : c.ci_passed === false ? "CI failed" : c.status}
+                          <span class="gp-chip" data-tone={c.own_checks ? "warn" : c.ci_passed === true ? "ok" : c.ci_passed === false ? "danger" : "neutral"}>
+                            {c.own_checks ? "Not verified" : c.ci_passed === true ? "CI passed" : c.ci_passed === false ? "CI failed" : c.status}
                           </span>
                           <span class="text-micro text-textMuted" data-testid="candidate-ci-summary">{c.ci_summary}</span>
                         </div>

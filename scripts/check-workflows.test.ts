@@ -291,6 +291,28 @@ describe("check:workflows", () => {
     expect(coverage).toMatch(/toolchain:\s*nightly-\d{4}-\d{2}-\d{2}/);
   });
 
+  // With counters, the library and its test build take 7 to 10 GB each. Compiled
+  // together they used up the runner's memory and it was shut down.
+  it("compiles the library's coverage tests before the rest of the workspace", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    const lines = coverage.split("\n");
+    const at = (...parts: string[]) => {
+      const found = lines.flatMap((line, i) => (parts.every((part) => line.includes(part)) ? [i] : []));
+      expect(found, parts.join(" ")).toHaveLength(1);
+      return found[0];
+    };
+    const app = "--manifest-path src-tauri/Cargo.toml";
+    const clean = at("cd src-tauri && cargo llvm-cov clean --workspace");
+    const library = at("cargo llvm-cov", app, "--no-report", "--lib", "-- --list");
+    // Without --no-clean this run would throw the library's test build away.
+    const everything = at("cargo llvm-cov", app, "--no-clean", "--no-fail-fast", "--lcov");
+    expect(clean).toBeLessThan(library);
+    expect(library).toBeLessThan(everything);
+  });
+
   // Both instrumented builds together filled the runner's disk. The first one's test
   // programs may go only when its report and summary are written, checked and uploaded.
   it("makes room between the two Rust coverage builds, after the first report is safe", () => {

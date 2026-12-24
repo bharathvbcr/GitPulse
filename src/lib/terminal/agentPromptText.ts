@@ -37,6 +37,48 @@ export function safeBlock(value: string): string {
   return value.split("\n").map((line) => line.split("\t").map(safeText).join("\t")).join("\n");
 }
 
+/** The launchers whose input line is a prompt for an agent, not a command line. */
+const PAGE_TEXT_LAUNCHERS: ReadonlySet<string> = new Set(["claude", "codex", "grok", "agy", "manvi"]);
+
+/** Why text picked from a web page was not typed, and what to do instead. */
+export const PAGE_TEXT_REFUSAL =
+  "Text picked from a page is only typed into an agent's tab: in a plain terminal it could run as a command. Open an agent's tab and send again.";
+
+/** The same, when the tab the person chose to receive sends is the one that may not. */
+export const PAGE_TEXT_CHOSEN_REFUSAL =
+  "The tab you chose to receive sends is not an agent's, and text picked from a page is only typed into one. Choose an agent's tab and send again.";
+
+/** The same, when the tab the person chose has ended or closed. */
+export const PAGE_TEXT_ENDED_REFUSAL =
+  "The tab you chose to receive sends is no longer running. Open or choose an agent's tab and send again.";
+
+/**
+ * Whether a tab started as `launcher` may be typed text a web page wrote. Only
+ * the agents named above: a shell, an unnamed launcher or no launcher may not.
+ */
+export function takesPageText(launcher: string | undefined): boolean {
+  return launcher !== undefined && PAGE_TEXT_LAUNCHERS.has(launcher);
+}
+
+/** `@` and its full-width and small forms: what makes an agent CLI attach a file. */
+const MENTION_SIGNS = /[@\uFF20\uFE6B]/g;
+
+/**
+ * One line of text a web page wrote, safe to put into an agent's input line.
+ * Invisible format characters are dropped, controls (C1 too) become spaces, and
+ * every `@` sign is written as `at`, so nothing in it reads as "attach this
+ * file" however it is dressed up. `at` is `%40` for an address.
+ */
+export function pageLine(raw: string, maxChars: number, at = "(at)"): string {
+  return raw
+    .replace(/\p{Cf}+/gu, "")
+    .replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
+    .replace(MENTION_SIGNS, at)
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxChars);
+}
+
 /** The longest prefix of `value` within `maxBytes` of UTF-8, never splitting a code point. */
 function utf8Prefix(value: string, maxBytes: number): string {
   const encoder = new TextEncoder();
