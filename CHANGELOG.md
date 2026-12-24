@@ -57,7 +57,44 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Deny and Deny & Stop actions to be registered, for up to 3 seconds, before it
   shows.
 
+- **Panels stop redoing work on every keystroke and status poll.** The repository
+  store publishes on every commit-message keystroke and every ~6 s status poll,
+  and the interface store on every preference write. Effects that read one field
+  of either re-ran on each of those: GitHub reloaded its pull-request triage and
+  merge order and restarted its refresh timers, an open pull request reloaded and
+  reset its Files tab, the commit graph repainted and re-requested its rows, the
+  task board re-registered and re-fetched its catalog, and the terminal dock and
+  sessions re-ran their hosting effects. Each now reacts only to the fields it
+  uses. An open pull request still picks up new CI results: it reloads in place
+  when its row in the list changes.
+
+- **Icons load one module each.** Every file that used an icon imported the whole
+  `@lucide/svelte` package, so tests, the dev server and the build processed all
+  ~1,700 icon components. The shipped bundle is the same size; a build now
+  processes 1,809 modules instead of 5,970 (15.2 s to 13.0 s here), and component
+  tests run about twice as fast.
+
+- **The Code and History views load in idle time after the first paint**, so the
+  first switch to either does not wait for its code.
+
 ### Fixed
+
+- **A file whose lines could not be counted no longer looks unchanged.** An
+  untracked file past the per-refresh line-count budget, unreadable or too large is
+  reported at 0 lines with a reason. The file tree hid such a row's counts, and the
+  live dashboard and the sidebar totals ignored the reason. All of them now show the
+  count amber with a `~` and say why on hover; a total that includes such a file is
+  marked as a lower bound.
+
+- **F2, Delete and middle-click on a tab group's header work again.** They called
+  rename and close prompts that had moved into the lazily loaded tab menu, and threw
+  instead.
+
+- **Typing a custom editor command in Settings is no longer overwritten** by the
+  saved one while you type, and **an armed Firebase deploy is no longer disarmed**
+  by unrelated activity in the window.
+
+- **Arrow keys in the commit list scroll the selected commit into view.**
 
 - **The land queue no longer leaves out tests of code that is new on the target.** The
   tests for a landing were picked from the code map of the checkout, which may not be
