@@ -272,16 +272,29 @@ fn judge_marked(
 /// `hooks::serve_gate`). It is the one body both run, so they cannot disagree
 /// about what a scope is.
 pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str) -> ScopedVerdict {
-    check_command_in_scope_from(lane, repo_path, repo_path, command)
+    command_in_scope(lane, repo_path, repo_path, command, false)
 }
 
-/// [`check_command_in_scope`] for a shell that stands in `cwd`, a folder of the
-/// checkout: a relative `cd` on the line starts there.
-pub(crate) fn check_command_in_scope_from(
+/// [`check_command_in_scope`] for a line an agent typed in a shell that stands
+/// in `cwd`, a folder of the checkout: a relative `cd` on the line starts
+/// there, and a bound task's non-empty `allowed_commands` is enforced, in this
+/// checkout and in any bound sibling a `git -C` clause reaches. See
+/// [`policy::check_agent_command_on`].
+pub(crate) fn check_agent_command_in_scope(
     lane: Lane,
     repo_path: &str,
     cwd: &str,
     command: &str,
+) -> ScopedVerdict {
+    command_in_scope(lane, repo_path, cwd, command, true)
+}
+
+fn command_in_scope(
+    lane: Lane,
+    repo_path: &str,
+    cwd: &str,
+    command: &str,
+    agent: bool,
 ) -> ScopedVerdict {
     if let Some(protected) = command_protected_write_target(repo_path, command) {
         return ScopedVerdict {
@@ -297,8 +310,14 @@ pub(crate) fn check_command_in_scope_from(
             verdict: refused,
         };
     }
-    let ask =
-        |scope: Option<&HostScope>| policy::check_command_on(lane, repo_path, command, scope, &[]);
+    let ask_on = |root: &str, line: &str, scope: Option<&HostScope>| {
+        if agent {
+            policy::check_agent_command_on(lane, root, line, scope)
+        } else {
+            policy::check_command_on(lane, root, line, scope, &[])
+        }
+    };
+    let ask = |scope: Option<&HostScope>| ask_on(repo_path, command, scope);
     let caller = match hook_scope(repo_path) {
         HookScope::Declared(scope) => ScopedVerdict {
             bound: true,
@@ -341,8 +360,7 @@ pub(crate) fn check_command_in_scope_from(
         };
         match hook_scope(sib_str) {
             HookScope::Declared(sib_scope) => {
-                let sib_verdict =
-                    policy::check_command_on(lane, sib_str, &rewritten_cmd, Some(&sib_scope), &[]);
+                let sib_verdict = ask_on(sib_str, &rewritten_cmd, Some(&sib_scope));
                 let real_sibling_block = sib_verdict.blocks()
                     && (!caller.verdict.blocks() || !sib_verdict.is_unreadable_construct());
                 if real_sibling_block || sib_verdict.status == PolicyStatus::Unchecked {
@@ -3369,6 +3387,173 @@ done
         );
         assert_eq!(verdict.rule, "scope.unplanned");
         assert_eq!(verdict.status, PolicyStatus::Blocked);
+    }
+
+    /// A sidecar that answers the way `manvi serve` does at posture=host for a
+    /// task listing `cargo test*`: a listed line is a clean allow, an unlisted
+    /// one is refused when `enforce_allowlist` is sent and demoted when it is
+    /// not. Every request it judged is logged.
+    #[cfg(unix)]
+    const FAKE_TASK_ALLOWLIST: &str = r#"#!/bin/sh
+reply() {
+  id=$(printf '%s' "$1" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
+  printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
+}
+IFS= read -r line || exit 1
+reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "@REQUESTS@"
+  case "$line" in
+    *'"command":"cargo test'*) reply "$line" '{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"TASK-LIST","demoted":"","degraded":[]}' ;;
+    *'"enforce_allowlist":true'*) reply "$line" '{"action":"deny","rule":"command.not_allowed","severity":"soft","reason":"not listed","target":"x","task_id":"TASK-LIST","demoted":"","degraded":[]}' ;;
+    *) reply "$line" '{"action":"allow","rule":"command.not_allowed","severity":"soft","reason":"not listed","target":"x","task_id":"host-scope","demoted":"serve.posture=host: allowlist not enforced (enforce_allowlist=false)","degraded":[]}' ;;
+  esac
+done
+"#;
+
+    /// A repository bound to a task planted with `plan`.
+    #[cfg(unix)]
+    fn repo_bound_to(task: &str, plan: &str) -> (tempfile::TempDir, String) {
+        let dir = git_repo();
+        let repo = dir
+            .path()
+            .canonicalize()
+            .expect("canonical repository")
+            .to_string_lossy()
+            .into_owned();
+        let db = crate::tasks::store_path(&repo);
+        std::fs::create_dir_all(db.parent().expect("store parent")).expect("store directory");
+        {
+            let store = dc_store::Store::open(&db).expect("task store");
+            crate::tasks::plant_task::plant(&store, task, "in_progress", plan);
+        }
+        crate::ledger::bindings::bind(&repo, &repo, task).expect("bind");
+        (dir, repo)
+    }
+
+    /// The task's own `allowed_commands` is enforced for what an agent types,
+    /// and only there: a task that lists nothing, and a command Waylode runs
+    /// itself, are asked exactly as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_bound_tasks_allowed_commands_are_enforced_for_the_agent_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (listed_dir, listed) = repo_bound_to(
+            "TASK-LIST",
+            r#"{"planned_files":[{"path":"src/a.rs","allowed_change":"modify"}],
+                "allowed_commands":["cargo test*"]}"#,
+        );
+        let (_unlisted_dir, unlisted) = repo_bound_to(
+            "TASK-NOLIST",
+            r#"{"planned_files":[{"path":"src/a.rs","allowed_change":"modify"}]}"#,
+        );
+
+        let requests = listed_dir.path().join("requests.ndjson");
+        let script = listed_dir.path().join("task-allowlist-manvi");
+        let body = FAKE_TASK_ALLOWLIST.replace("@REQUESTS@", &requests.display().to_string());
+        std::fs::write(&script, body).expect("write fake sidecar");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let serial = sidecar::test_serial();
+        let _binary = sidecar::bind_test_binary(&serial, script.to_string_lossy());
+
+        // The params of the one request the call made.
+        let sent = || -> serde_json::Value {
+            let raw = std::fs::read_to_string(&requests).unwrap_or_default();
+            std::fs::remove_file(&requests).ok();
+            let lines: Vec<&str> = raw.lines().collect();
+            assert_eq!(lines.len(), 1, "expected one request: {raw}");
+            let request: serde_json::Value = serde_json::from_str(lines[0]).expect("JSON");
+            request["params"].clone()
+        };
+
+        // A listed command is allowed, with enforcement asked for.
+        let judged = crate::hooks::judge_command(Lane::Shared, &listed, "cargo test --lib");
+        assert!(judged.bound, "{judged:?}");
+        assert_eq!(judged.verdict.status, PolicyStatus::Allowed, "{judged:?}");
+        let params = sent();
+        assert_eq!(params["enforce_allowlist"], true, "{params}");
+        assert_eq!(params["scope"]["allowed_commands"][0], "cargo test*");
+
+        // An unlisted one is refused, and the hook says so.
+        let judged = crate::hooks::judge_command(Lane::Shared, &listed, "npm test");
+        assert!(judged.verdict.blocks(), "{judged:?}");
+        assert_eq!(judged.verdict.rule, "command.not_allowed");
+        assert_eq!(sent()["enforce_allowlist"], true);
+        let output = crate::hooks::command_gate_decision(&judged);
+        assert_eq!(
+            output
+                .hook_specific_output
+                .as_ref()
+                .and_then(|decision| decision.permission_decision),
+            Some(crate::hooks::PermissionDecision::Deny),
+            "an unlisted command must be denied, not waved through"
+        );
+
+        // A task that lists nothing behaves as it always has: no flag, and the
+        // posture's demotion stays a demotion.
+        let judged = crate::hooks::judge_command(Lane::Shared, &unlisted, "npm test");
+        assert!(judged.bound, "{judged:?}");
+        assert_eq!(judged.verdict.status, PolicyStatus::Demoted, "{judged:?}");
+        let params = sent();
+        assert!(params.get("enforce_allowlist").is_none(), "{params}");
+
+        // Waylode's own command in the listed worktree is not the task's to
+        // list: no flag is sent and it is not refused.
+        let own = guard_command(&listed, &["git", "status"]).expect("an internal command runs");
+        assert_eq!(own.status, PolicyStatus::Demoted, "{own:?}");
+        let params = sent();
+        assert_eq!(params["scope"]["task_id"], "TASK-LIST", "{params}");
+        assert!(params.get("enforce_allowlist").is_none(), "{params}");
+
+        // Nor does a caller that only previews a line start enforcing it.
+        let preview = check_command_in_scope(Lane::Shared, &listed, "npm test");
+        assert_eq!(preview.verdict.status, PolicyStatus::Demoted, "{preview:?}");
+        assert!(sent().get("enforce_allowlist").is_none());
+    }
+
+    /// A harness that ignores `enforce_allowlist` still answers an unlisted
+    /// line with the demoted rung. Where enforcement was asked for that is a
+    /// refusal; everywhere else it is the waiver it always was.
+    #[cfg(unix)]
+    #[test]
+    fn a_harness_that_ignores_the_flag_cannot_waive_a_tasks_allowlist() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("demoting-manvi");
+        let body = FAKE_ALLOW.replace(
+            r#"'{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}'"#,
+            r#"'{"action":"allow","rule":"command.not_allowed","severity":"soft","reason":"not listed","target":"x","task_id":"host-scope","demoted":"serve.posture=host: allowlist not enforced (enforce_allowlist=false)","degraded":[]}'"#,
+        );
+        assert_ne!(body, FAKE_ALLOW, "the fake must demote");
+        std::fs::write(&script, body).expect("write fake sidecar");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let serial = sidecar::test_serial();
+        let _binary = sidecar::bind_test_binary(&serial, script.to_string_lossy());
+
+        let root = dir.path().to_str().expect("utf8");
+        let scope = |allowed_commands: Vec<String>| HostScope {
+            task_id: "TASK-1".into(),
+            planned_files: vec!["src/lib.rs".into()],
+            forbidden_changes: Vec::new(),
+            worktree: root.to_string(),
+            allowed_commands,
+        };
+        let listing = scope(vec!["cargo test*".into()]);
+        let empty = scope(Vec::new());
+
+        let agent = policy::check_agent_command_on(Lane::Shared, root, "npm test", Some(&listing));
+        assert_eq!(agent.status, PolicyStatus::Blocked, "{agent:?}");
+        assert_eq!(agent.rule, "command.not_allowed");
+
+        for verdict in [
+            policy::check_agent_command_on(Lane::Shared, root, "npm test", Some(&empty)),
+            policy::check_agent_command_on(Lane::Shared, root, "npm test", None),
+            check_command(root, "npm test", Some(&listing)),
+        ] {
+            assert_eq!(verdict.status, PolicyStatus::Demoted, "{verdict:?}");
+        }
     }
 
     /// A binding whose task store is absent is a broken security precondition,

@@ -175,8 +175,10 @@ const LIST: Record<string, Row[]> = {
     ["guard_argv", "judge_marked", 1, "entry", "The same, for a gate closure."],
     ["judge_command", "judge_marked", 1, "entry", "The same, answering with the verdict."],
     ["judge_marked", "check_own_command", 1, "entry", "What they all end in."],
-    ["check_command_in_scope", "check_command_in_scope_from", 1, "entry", "The same, for a shell at the root of the checkout."],
-    ["check_command_in_scope_from", "check_command_on", 2, "entry", "A verdict on a command line, within the scope of its task."],
+    ["check_command_in_scope", "command_in_scope", 1, "entry", "A verdict on a command line, for a shell at the root of the checkout."],
+    ["check_agent_command_in_scope", "command_in_scope", 1, "entry", "The same for an agent's line, holding it to its task's own list."],
+    ["command_in_scope", "check_agent_command_on", 1, "entry", "What the agent's line ends in."],
+    ["command_in_scope", "check_command_on", 1, "entry", "What any other line ends in."],
   ],
   "harness/policy.rs": [
     ["check_command", "check_command_allowing", 1, "entry", "A verdict on a command line."],
@@ -187,7 +189,7 @@ const LIST: Record<string, Row[]> = {
     ["execute_single_hygiene_target", "guard_command", 1, "unrouted", "Manvi's steward has no route by decision."],
   ],
   "hooks/mod.rs": [
-    ["judge_command", "check_command_in_scope_from", 1, "foreign", "An agent's shell command, from its hook."],
+    ["judge_command", "check_agent_command_in_scope", 1, "foreign", "An agent's shell command, from its hook."],
     ["judge_command", "check_command_on", 1, "foreign", "The same, outside a repository."],
     ["serve_gate", "judge_command", 1, "foreign", "An agent's shell command, from its hook."],
     ["command_gate_decided", "judge_command", 1, "foreign", "An agent's shell command, from its hook."],
@@ -273,7 +275,7 @@ const TOOL = crate("crates/waylode-worktree");
 
 /** The names that take plain words, or stand for having no route. */
 const FORMS =
-  /\b(?:guard_command_allowing|guard_command|guard_background|judge_command|judge_marked|check_command_in_scope_from|check_command_in_scope|check_command_allowing|check_command_on|check_own_command|(?:harness|policy)::check_command|plain_args|plain_line|HostRoute::(?:Unmarked|default))\b/g;
+  /\b(?:guard_command_allowing|guard_command|guard_background|judge_command|judge_marked|check_agent_command_in_scope|check_command_in_scope|command_in_scope|check_command_allowing|check_agent_command_on|check_command_on|check_own_command|(?:harness|policy)::check_command|plain_args|plain_line|HostRoute::(?:Unmarked|default))\b/g;
 /** `commands/` has a `guard` for plain words, and a `guard_argv` that is on the app's route. */
 const IN_COMMANDS = /(?<![\w.])guard(?=\s*[(,)])|\bharness::guard_argv\b/g;
 /** Everywhere else `guard_argv` is the harness's, which has no route. */
