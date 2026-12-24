@@ -803,6 +803,13 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
   },
   {
+    id: "terminal-browser",
+    section: "terminal",
+    label: "Browser: only open local addresses",
+    keywords: "browser session pane web website internet url localhost loopback local only limit restrict block allow any site enterprise team policy security",
+    requires: "macos",
+  },
+  {
     id: "profiles-presets",
     section: "profiles",
     label: "Workspace presets",
