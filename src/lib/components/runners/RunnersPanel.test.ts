@@ -59,8 +59,8 @@ describe("RunnersPanel", () => {
     const fleet = read("FleetView.svelte");
     expect(fleet).toContain("onOpenTerminalTab: openRunnerTerminalTab");
     expect(fleet).toMatch(/terminalLaunchRequests\.requestAttach\(at, \{ terminal: tab\.terminal/);
-    // A refusal by the dock arrives after Fleet is hidden, so it is a toast
-    // as well as the panel's own (now hidden) error line.
+    // A refusal by the dock arrives after Fleet is hidden, so it is a toast,
+    // and only a toast: nothing is passed back to the panel's error line.
     const handoff = fleet.slice(fleet.indexOf("async function openRunnerTerminalTab"), fleet.indexOf("The Fleet dashboard:"));
     expect(handoff.indexOf('interfaceStore.setGlobalSurface("repository")')).toBeLessThan(handoff.indexOf("await attached;"));
     expect(handoff).toMatch(/try \{\s*await attached;\s*\} catch \(err\) \{[\s\S]*?toastStore\.error\(`The runner session is running, but its terminal tab did not open: \$\{reason\}`\);\s*\}/);
