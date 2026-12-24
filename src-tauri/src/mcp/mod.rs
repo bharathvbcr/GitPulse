@@ -19749,6 +19749,7 @@ mod tests {
             odb_merge_conflicts: Vec::new(),
             truncated: false,
             scan_errors: Vec::new(),
+            gate_verdict: None,
         };
         assert_eq!(worktree_radar_payload("/repo", &clean)["ok"], true);
 
