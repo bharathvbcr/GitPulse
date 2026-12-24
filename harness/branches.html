@@ -396,7 +396,7 @@ if(params.has("check")) {
     // it rewrites `title` on every focus, which later checks read.
     const tipHost = document.createElement("div");document.body.append(tipHost);
     const tip = mount(Tooltip,{target:tipHost});await settle();
-    const nameButton = name => branchRows().find(r => r.querySelector(`[aria-label="Copy branch name ${name}"]`))?.querySelectorAll(":scope > button")[1];
+    const nameButton = name => branchRows().find(r => r.querySelector(`[aria-label="Copy branch name ${name}"]`))?.querySelector(':scope > button:not([aria-label="Unpin branch"])');
     const tipShown = () => document.querySelector('[role="tooltip"]')?.textContent.trim() ?? "";
     const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
     const pointerTo = async (from,to) => {

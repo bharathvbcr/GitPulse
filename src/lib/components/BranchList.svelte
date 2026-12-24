@@ -329,6 +329,26 @@
     savePinned();
   }
 
+  /**
+   * Unpin from a row's star. The star is drawn only while the branch is
+   * pinned, so unpinning removes the very button that was activated: without
+   * this, a keyboard user's focus falls to <body>. Focus goes to the row's
+   * name button when the row survives (the branch's own row under Local),
+   * and to the list when it does not (its copy under Pinned is gone).
+   */
+  async function unpinFromRow(branchName: string, e: MouseEvent) {
+    const star = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
+    const row = star?.parentElement ?? null;
+    const hadFocus = star !== null && document.activeElement === star;
+    togglePin(branchName, e);
+    if (!hadFocus) return;
+    await tick();
+    const next = row?.isConnected
+      ? row.querySelector<HTMLElement>(":scope > button")
+      : (containerEl ?? null);
+    next?.focus();
+  }
+
   /** Sorted serialization of the pin list last applied to `pinnedNames`.
    * repoStore republishes a fresh object on every status poll (~6s), so
    * rebuilding the Set per emission would recompute grouping, filtering,
@@ -1162,7 +1182,7 @@
     {#if isPinned}
       <button
         type="button"
-        onclick={(e) => togglePin(branch.name, e)}
+        onclick={(e) => void unpinFromRow(branch.name, e)}
         title="Unpin branch"
         aria-label="Unpin branch"
         class="p-0.5 rounded-full text-warn hover:text-textMuted {REVEAL_MOTION} shrink-0"
@@ -1823,7 +1843,7 @@
   >
     {#if menu.branch}
       {@const b = liveBranch(menu.branch)}
-      <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); togglePin(name); }}>
+      <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu({ restoreFocus: true }); togglePin(name); }}>
         <Star size={12} class={pinnedNames.has(b.name) ? "fill-warn text-warn" : ""} />
         {pinnedNames.has(b.name) ? "Unpin branch" : "Pin branch"}
       </button>
