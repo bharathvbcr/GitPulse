@@ -8,6 +8,7 @@ import {
   dueLabel,
   duePartsOf,
   monthGrid,
+  monthLabel,
   readDuePhrase,
   relativeDue,
   shiftView,
@@ -297,4 +298,11 @@ describe("DST and non-UTC timezone behaviour", () => {
       }
     },
   );
+});
+
+describe("monthLabel", () => {
+  it("names the month the grid shows, with its year", () => {
+    expect(monthLabel({ year: 2026, month: 0 }, "en-US")).toBe("January 2026");
+    expect(monthLabel({ year: 2025, month: 11 }, "en-US")).toBe("December 2025");
+  });
 });

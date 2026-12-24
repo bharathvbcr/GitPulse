@@ -21,6 +21,7 @@
  * worktree, while the task sheet is open.
  */
 
+import type { PostLandRestackStep } from "./postLandRestack";
 import { get } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { interfaceStore } from "../stores/interfaceStore";
@@ -32,6 +33,7 @@ import { MergeTeardownFailure, readMergeTeardownError } from "../branches/mergeT
 import { MERGE_MODES } from "../branches/mergeSelection";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
+import { submoduleLossNote } from "../repos/submodules";
 import { formatError } from "../ui/formatError";
 import { plural } from "../format";
 import { isAttemptWorktree } from "./taskSessions";
@@ -402,6 +404,8 @@ export interface LandQueueTrainSlot {
 
 export interface LandQueueTrainEvent {
   repo_path: string;
+  /** The Git directory all worktrees of the repository share. */
+  repo_key: string;
   target_branch: string;
   transition: string;
   active: boolean;
@@ -419,6 +423,7 @@ export interface LandQueueTrainEvent {
 
 export interface LandQueueStatusSnapshot {
   repo_path: string;
+  repo_key: string;
   target_branch: string;
   active: boolean;
   transition: string;
@@ -433,21 +438,6 @@ export interface LandQueueStatusSnapshot {
   slots: LandQueueTrainSlot[];
   post_land_restack_mode: string;
   timestamp_ms: number;
-}
-
-export interface PostLandRestackOutcome {
-  branch: string;
-  onto: string;
-  fork_point: string | null;
-  status: string;
-  error: string | null;
-}
-
-export interface PendingRestackStep {
-  branch: string;
-  onto: string;
-  fork_point: string | null;
-  reason: string;
 }
 
 export interface WorktreeMergeBatchOutcome {
@@ -493,8 +483,11 @@ export interface WorktreeMergeBatchResult {
   effective_speculative_depth?: number;
   governor_clamp_reason?: string | null;
   post_land_restack_mode?: string;
-  restack_outcomes?: PostLandRestackOutcome[];
-  pending_restacks?: PendingRestackStep[];
+  restack_steps?: PostLandRestackStep[];
+  /** The restack that can be undone, when branches were rewritten. */
+  restack_id?: string | null;
+  /** Why nothing, or less than was asked for, was restacked. */
+  restack_note?: string | null;
   outcomes: WorktreeMergeBatchOutcome[];
 }
 
@@ -789,15 +782,16 @@ export async function discardAttemptWorktree(run: AttemptRef): Promise<WorktreeA
   const known = await repoStore.targetForPath(root, { open: false });
   const { own } = await listingFor(root, run.cwd);
   const dirty = own.dirty_files;
+  const force = dirty !== null && dirty > 0;
+  const submodules = force ? await submoduleLossNote(run.cwd) : null;
   const approved = await askConfirm({
     title: "Discard this worktree?",
-    message: `Removes the worktree at ${run.cwd}. ${changesClause(dirty)}${own.branch ? ` Its branch ${own.branch} is deleted only if it has no unmerged commits.` : ""}`,
-    confirmLabel: dirty !== null && dirty > 0 ? `Discard ${plural(dirty, "file")}` : "Discard worktree",
+    message: `Removes the worktree at ${run.cwd}. ${changesClause(dirty)}${submodules ? ` ${submodules}` : ""}${own.branch ? ` Its branch ${own.branch} is deleted only if it has no unmerged commits.` : ""}`,
+    confirmLabel: force ? `Discard ${plural(dirty, "file")}` : "Discard worktree",
     destructive: true,
   });
   if (!approved) return null;
   if (!(await repoStore.trustRepo(run.cwd))) return null;
-  const force = dirty !== null && dirty > 0;
   const mutationTarget = await mainCheckoutTarget(root, known);
   const removed = await repoStore.removeWorktree(run.cwd, force, mutationTarget, true);
   if (!removed.ok) throw failureOf(removed);

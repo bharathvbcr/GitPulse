@@ -48,9 +48,9 @@ describe("Tier 3: Cross-Feature Combinations (Pairwise Coverage)", () => {
   });
 
   // ---------------------------------------------------------------------------
-  // Pair 2: Schema 29 Parity Sync (F1) + Storage Write Latency Optimization (F2)
+  // Pair 2: Schema Parity Sync (F1) + Storage Write Latency Optimization (F2)
   // ---------------------------------------------------------------------------
-  it("Pair 2: Schema 29 zstd payload persistence calculates incremental parse failures without O(N) JSON decode", () => {
+  it("Pair 2: Current-schema zstd payload persistence calculates incremental parse failures without O(N) JSON decode", () => {
     interface StoredPayload {
       schemaVersion: number;
       isCompressed: boolean;
@@ -70,7 +70,7 @@ describe("Tier 3: Cross-Feature Combinations (Pairwise Coverage)", () => {
       parseFailed: true,
     };
 
-    expect(modifiedPayload.schemaVersion).toBe(29);
+    expect(modifiedPayload.schemaVersion).toBe(SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION);
     expect(modifiedPayload.isCompressed).toBe(true);
 
     // Incremental delta accounting: +1 failure
@@ -181,12 +181,12 @@ describe("Tier 3: Cross-Feature Combinations (Pairwise Coverage)", () => {
     ];
 
     const codeGraphArtifact = {
-      schemaVersion: 29,
+      schemaVersion: SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION,
       nodes: resolvedNodes,
       edges: resolvedEdges,
     };
 
-    expect(codeGraphArtifact.schemaVersion).toBe(29);
+    expect(codeGraphArtifact.schemaVersion).toBe(SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION);
     expect(codeGraphArtifact.nodes.length).toBe(3);
     expect(codeGraphArtifact.edges.every((e) => e.resolved)).toBe(true);
   });
@@ -217,9 +217,9 @@ describe("Tier 3: Cross-Feature Combinations (Pairwise Coverage)", () => {
   });
 
   // ---------------------------------------------------------------------------
-  // Pair 8: Final Verification & Adversarial Hardening (F15) + Schema 29 Parity (F1)
+  // Pair 8: Final Verification & Adversarial Hardening (F15) + Schema Parity (F1)
   // ---------------------------------------------------------------------------
-  it("Pair 8: Reader admission rejects malformed database while successfully admitting valid Schema 29", () => {
+  it("Pair 8: Reader admission rejects malformed database while successfully admitting the current schema", () => {
     const admitDatabase = (header: Buffer, schemaVer: number) => {
       if (header.subarray(0, 15).toString("utf8") !== "SQLite format 3") {
         return { admitted: false, reason: "corrupt_sqlite_header" };
@@ -233,17 +233,17 @@ describe("Tier 3: Cross-Feature Combinations (Pairwise Coverage)", () => {
     const validHeader = Buffer.from("SQLite format 3\0");
     const corruptHeader = Buffer.from("GARBAGE_HEADER_X\0");
 
-    expect(admitDatabase(corruptHeader, 29)).toEqual({
+    expect(admitDatabase(corruptHeader, SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION)).toEqual({
       admitted: false,
       reason: "corrupt_sqlite_header",
     });
-    expect(admitDatabase(validHeader, 27)).toEqual({
+    expect(admitDatabase(validHeader, SCHEMA_CONSTANTS.MIN_READER_SCHEMA_VERSION - 1)).toEqual({
       admitted: false,
       reason: "obsolete_schema",
     });
-    expect(admitDatabase(validHeader, 29)).toEqual({
+    expect(admitDatabase(validHeader, SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION)).toEqual({
       admitted: true,
-      schema: 29,
+      schema: SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION,
     });
   });
 });

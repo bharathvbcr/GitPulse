@@ -575,3 +575,39 @@ describe("sync frame writer: session events", () => {
     expect(term.texts()).toEqual([`tail of a frame${ESC}[?2026l`]);
   });
 });
+
+describe("sync frame writer: a full reset (RIS) inside an open block", () => {
+  // xterm's RIS resets every DEC private mode (CoreService.reset), so the
+  // block the parser had open is over. The host's screen replay (Resume, a
+  // parked pane's show) starts with RIS: held here, the screen it rebuilds
+  // would wait out the hold deadline before it is painted.
+  it("ends the block: what follows the RIS is written at once", () => {
+    const { clock, term, writer } = setup();
+    writer.push(enc(`${ESC}[?2026hhalf a frame`), noop);
+    expect(writer.held()).toBeGreaterThan(0);
+    writer.push(enc(`${ESC}csnapshot`), noop);
+    expect(writer.held()).toBe(0);
+    expect(term.all()).toBe(`${ESC}[?2026hhalf a frame${ESC}csnapshot`);
+    expect(clock.pending()).toBe(0);
+  });
+
+  it("ends the block when the RIS arrives in the same chunk", () => {
+    const { term, writer } = setup();
+    writer.push(enc(`${ESC}[?2026hhalf${ESC}cafter`), noop);
+    expect(writer.held()).toBe(0);
+    expect(term.all()).toBe(`${ESC}[?2026hhalf${ESC}cafter`);
+  });
+
+  it("a later block after the RIS is held as usual", () => {
+    const { writer } = setup();
+    writer.push(enc(`${ESC}[?2026ha${ESC}cb${ESC}[?2026hc`), noop);
+    expect(writer.held()).toBe(enc(`${ESC}[?2026hc`).length);
+  });
+
+  it("an escape with an intermediate before 'c' is not a reset", () => {
+    const { writer } = setup();
+    // ESC ( c: a character set designation, not RIS.
+    writer.push(enc(`${ESC}[?2026ha${ESC}(cb`), noop);
+    expect(writer.held()).toBeGreaterThan(0);
+  });
+});

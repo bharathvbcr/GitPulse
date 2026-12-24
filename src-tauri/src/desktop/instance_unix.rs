@@ -22,7 +22,8 @@ use crate::local_socket::Wake;
 
 use super::{
     handle, peer_allowed, read_pid, Claim, Ended, HandlerPool, HandlerSlot, Paths, PlatformStream,
-    Primary, Reach, Secondary, Shared, HANDLER_TIMEOUT, HELLO_TIMEOUT, RETRY,
+    Primary, Reach, Secondary, Shared, HANDLER_TIMEOUT, HELLO_TIMEOUT, LOCK_FILE, RETRY,
+    SOCKET_FILE,
 };
 
 pub(super) type TransportStream = UnixStream;
@@ -172,6 +173,38 @@ fn open_mailbox(transport: &mut PrimaryTransport, shared: &Arc<Shared>) -> Resul
     Ok(())
 }
 
+/// The answer when a build that locks in one of [`Paths::earlier`] is
+/// running: it owns the profile although the lock of this one was free.
+fn earlier_owner(paths: &Paths) -> Option<Claim> {
+    paths.earlier.iter().find_map(|dir| {
+        let owner = match crate::daemon_lock::running_named(dir, LOCK_FILE) {
+            Ok(None) => return None,
+            Ok(Some(owner)) => owner,
+            Err(reason) => return Some(Claim::Unavailable(reason)),
+        };
+        let there = Paths {
+            lock: dir.join(LOCK_FILE),
+            socket: dir.join(SOCKET_FILE),
+            earlier: Vec::new(),
+        };
+        let reason = if there.socket_fits() {
+            match connect_within(&there.socket, HELLO_TIMEOUT) {
+                Ok(secondary) => return Some(Claim::Secondary(secondary)),
+                Err(Reach::Incompatible { reason, .. } | Reach::Unreachable(reason)) => reason,
+            }
+        } else {
+            "its mailbox path is too long to reach".to_string()
+        };
+        Some(Claim::Blocked {
+            pid: owner.pid,
+            reason: format!(
+                "an earlier version holds {}: {reason}",
+                there.lock.display()
+            ),
+        })
+    })
+}
+
 pub(super) fn claim(dir: &Path, deadline: Duration) -> Claim {
     if let Err(error) = std::fs::create_dir_all(dir) {
         return Claim::Unavailable(format!("cannot create {}: {error}", dir.display()));
@@ -186,6 +219,12 @@ pub(super) fn claim(dir: &Path, deadline: Duration) -> Claim {
         }
     };
     let paths = Paths::in_dir(&dir);
+    if let Some(Err(error)) = paths.lock.parent().map(std::fs::create_dir_all) {
+        return Claim::Unavailable(format!(
+            "cannot create the folder of {}: {error}",
+            paths.lock.display()
+        ));
+    }
     let started = Instant::now();
     loop {
         let file = match open_lock(&paths.lock) {
@@ -222,7 +261,12 @@ pub(super) fn claim(dir: &Path, deadline: Duration) -> Claim {
                         Err(Reach::Unreachable(_)) => {}
                     }
                 }
-                return Claim::Primary(start_primary(file, paths));
+                match earlier_owner(&paths) {
+                    None => return Claim::Primary(start_primary(file, paths)),
+                    // It may be starting or quitting, as below.
+                    Some(Claim::Blocked { .. }) if started.elapsed() < deadline => {}
+                    Some(claim) => return claim,
+                }
             }
             Ok(false) => {
                 if !paths.socket_fits() {

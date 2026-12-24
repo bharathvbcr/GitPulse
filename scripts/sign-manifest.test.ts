@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -28,7 +28,7 @@ function makeMinisignKeypair(keyIdHex = "0c51567f0dc7f1cd") {
   };
 }
 
-function makeMinisignSignature(payload: Buffer, keyId: Buffer, privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"], prehash = true) {
+function makeMinisignSignature(payload: Buffer, keyId: Buffer, privateKey: KeyObject, prehash = true) {
   const alg = Buffer.from(prehash ? "ED" : "Ed", "ascii");
   const msg = prehash ? createHash("blake2b512").update(payload).digest() : payload;
   const sig = sign(null, msg, privateKey);

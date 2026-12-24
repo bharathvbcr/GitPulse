@@ -3578,7 +3578,10 @@ mod tests {
         let norm_sentinel = normalize_manifest_dir_for_stage1(&mdir_a, Some(&wt_a), Some(&wt_a));
         assert_eq!(
             norm_sentinel,
-            format!("{COMPILE_ONLY_MANIFEST_DIR_SENTINEL}/crates/demo")
+            format!(
+                "{COMPILE_ONLY_MANIFEST_DIR_SENTINEL}/{}",
+                Path::new("crates").join("demo").display()
+            )
         );
         let mut env_deps = BTreeMap::new();
         env_deps.insert("CARGO_MANIFEST_DIR".to_string(), Some(norm_sentinel));
@@ -3909,8 +3912,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         for (label, layout_of) in [
-            ("cargo<=1.99", legacy_layout as fn(&Path) -> LayoutPaths),
-            ("cargo>=1.100", cargo_1_100_layout),
+            (
+                "cargo-up-to-1.99",
+                legacy_layout as fn(&Path) -> LayoutPaths,
+            ),
+            ("cargo-from-1.100", cargo_1_100_layout),
         ] {
             let mut keys = Vec::new();
             let mut out_dirs = Vec::new();
@@ -4006,8 +4012,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         for (label, layout_of) in [
-            ("cargo<=1.99", legacy_layout as fn(&Path) -> LayoutPaths),
-            ("cargo>=1.100", cargo_1_100_layout),
+            (
+                "cargo-up-to-1.99",
+                legacy_layout as fn(&Path) -> LayoutPaths,
+            ),
+            ("cargo-from-1.100", cargo_1_100_layout),
         ] {
             let wt = root.join(label);
             fs::create_dir_all(wt.join("src")).unwrap();
@@ -4042,7 +4051,9 @@ mod tests {
             );
             assert_eq!(
                 classify(&wt.join("src/lib.rs")),
-                Some(DepPathScope::WorktreeRel("src/lib.rs".to_string())),
+                Some(DepPathScope::WorktreeRel(
+                    Path::new("src").join("lib.rs").display().to_string()
+                )),
                 "{label}"
             );
         }

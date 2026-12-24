@@ -44,7 +44,7 @@ pub fn is_test_file(rel: &str) -> bool {
 
 /// `text` with comments and literal contents replaced by spaces (newlines
 /// kept), so braces and brackets left are code.
-fn blank_non_code(text: &str) -> Vec<char> {
+pub fn blank_non_code(text: &str) -> Vec<char> {
     let c: Vec<char> = text.chars().collect();
     let mut out = c.clone();
     let blank = |out: &mut Vec<char>, from: usize, to: usize| {

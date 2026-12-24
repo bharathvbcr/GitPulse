@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use super::policy::{PolicyStatus, PolicyVerdict};
 use super::{
-    locate_evaluator, locate_git, scan_shell_tokens, script_of, split_shell_clauses,
-    MAX_SCRIPT_DEPTH,
+    command_position, is_git_program, locate_evaluator, locate_git, scan_shell_tokens, script_of,
+    shell_dir, split_shell_clauses, ShellToken, MAX_SCRIPT_DEPTH,
 };
 use crate::ipc_error::CommandError;
 
@@ -73,7 +73,7 @@ pub(crate) fn gate_argv(
         return None;
     }
     let first = *argv.first()?;
-    if first != "git" && !first.ends_with("/git") {
+    if !is_git_program(first) {
         return None;
     }
     let (target_dir, subcmd_start) = parse_git_global_args(repo, &argv[1..]);
@@ -93,47 +93,78 @@ pub(crate) fn gate_shell_command(repo_path: &str, command: &str) -> Option<Polic
     if !repo.is_dir() {
         return None;
     }
-    gate_shell_command_inner(repo, command, command, 0)
+    gate_shell_command_inner(vec![Some(repo.to_path_buf())], command, command, 0)
 }
 
+/// The folders a clause may run in: one, unless the line leaves it open whether
+/// a `cd` counts for it. `None` is a folder the line does not tell.
+type Places = Vec<Option<PathBuf>>;
+
 fn gate_shell_command_inner(
-    repo: &Path,
+    mut here: Places,
     script: &str,
     original_command: &str,
     depth: usize,
 ) -> Option<PolicyVerdict> {
-    for clause in split_shell_clauses(script) {
-        let tokens = scan_shell_tokens(clause);
-        if let Some(git_at) = locate_git(&tokens) {
-            let mut words: Vec<&str> = Vec::new();
-            let mut idx = git_at + 1;
-            while idx < tokens.len() {
-                if tokens[idx].is_redirect {
-                    idx += 2;
-                    continue;
-                }
-                words.push(tokens[idx].text.as_str());
-                idx += 1;
+    let clauses = split_shell_clauses(script);
+    let after = |clause: &str| {
+        let end = clause.as_ptr() as usize - script.as_ptr() as usize + clause.len();
+        script[end..].trim_start()
+    };
+    let in_background = |c: &&str| after(c).starts_with('&') && !after(c).starts_with("&&");
+    let mut only_moved = !script.contains(['(', ')']) && !clauses.iter().any(in_background);
+    let mut git_dir_left_set = false;
+    for clause in &clauses {
+        let tokens = scan_shell_tokens(clause.trim_start_matches(['(', ' ', '\t']));
+        if let Some(moved) = moved_to(&tokens, &here) {
+            // A `cd` at the head of the line counts for all of it. In a subshell, a
+            // pipe, a block or behind another command it may not: both are judged.
+            only_moved &= command_position(&tokens) == 0 && !after(clause).starts_with('|');
+            if only_moved {
+                here.clear();
             }
-            let (target_dir, subcmd_start) = parse_git_global_args(repo, &words);
-            let targets = extract_destructive_branch_targets(&words[subcmd_start..]);
-            if !targets.is_empty() {
-                if let Some(effective_repo) = find_git_root_fast(&target_dir) {
-                    if let Some(verdict) =
-                        check_targets(&effective_repo, &targets, original_command, GateMode::Hook)
-                    {
-                        return Some(verdict);
-                    }
+            here.extend(moved);
+            here.sort_unstable();
+            here.dedup();
+            if here.len() > 8 {
+                here = vec![None];
+            }
+            continue;
+        }
+        only_moved = false;
+        let git_at = locate_git(&tokens);
+        let before = words_of(&tokens[..git_at.unwrap_or(tokens.len())]);
+        let git_dir = before.iter().rev().find_map(|w| w.strip_prefix("GIT_DIR="));
+        if let Some(git_at) = git_at {
+            // Ahead of a `--git-dir` of the command's own, which wins.
+            let mut args = git_dir.map_or(Vec::new(), |dir| vec!["--git-dir", dir]);
+            args.extend(words_of(&tokens[git_at + 1..]));
+            let subcmd_start = parse_git_global_args(Path::new(""), &args).1;
+            let targets = extract_destructive_branch_targets(&args[subcmd_start..]);
+            for place in here.iter().filter(|_| !targets.is_empty()) {
+                let dir = parse_git_global_args(&place.clone().unwrap_or_default(), &args).0;
+                let known = !git_dir_left_set && (place.is_some() || dir.is_absolute());
+                let refused = check_targets_in(known.then_some(&*dir), &targets, original_command);
+                if refused.is_some() {
+                    return refused;
                 }
             }
+        } else {
+            // It may hold for what follows (`export GIT_DIR=…`), or not.
+            git_dir_left_set |= git_dir.is_some();
         }
         if depth < MAX_SCRIPT_DEPTH {
             if let Some((eval_at, kind)) = locate_evaluator(&tokens) {
-                if let Some(inner_script) = script_of(&tokens, eval_at, kind) {
-                    if let Some(verdict) =
-                        gate_shell_command_inner(repo, &inner_script, original_command, depth + 1)
-                    {
-                        return Some(verdict);
+                if let Some(inner) = script_of(&tokens, eval_at, kind) {
+                    let places = if git_dir_left_set {
+                        vec![None]
+                    } else {
+                        here.clone()
+                    };
+                    let refused =
+                        gate_shell_command_inner(places, &inner, original_command, depth + 1);
+                    if refused.is_some() {
+                        return refused;
                     }
                 }
             }
@@ -142,11 +173,93 @@ fn gate_shell_command_inner(
     None
 }
 
+/// The words of a clause without its redirections and the `)` of a subshell.
+fn words_of<'a>(tokens: &'a [ShellToken<'_>]) -> Vec<&'a str> {
+    let mut words = Vec::new();
+    let mut idx = 0;
+    while let Some(tok) = tokens.get(idx) {
+        idx += if tok.is_redirect { 2 } else { 1 };
+        let mut word = tok.text.as_str();
+        // A quoted span ends in its quote, so a raw word that ends in `)` ends
+        // in one the shell reads as the subshell's, whatever was quoted before
+        // it: `(cd 'C:\there')`. A `\)` is a literal one and stays.
+        let mut raw = tok.raw;
+        while !word.contains('(')
+            && word.ends_with(')')
+            && raw.ends_with(')')
+            && !raw[..raw.len() - 1].ends_with('\\')
+        {
+            word = &word[..word.len() - 1];
+            raw = &raw[..raw.len() - 1];
+        }
+        if !tok.is_redirect && (tok.quoted || !word.is_empty()) {
+            words.push(word);
+        }
+    }
+    words
+}
+
+/// Where a `cd`, `pushd` or `popd` leads from each place, or `None` when the
+/// clause is none of them.
+fn moved_to(tokens: &[ShellToken<'_>], here: &[Option<PathBuf>]) -> Option<Places> {
+    let words = words_of(&tokens[command_position(tokens)..]);
+    let (&verb, rest) = words.split_first()?;
+    if !matches!(verb, "cd" | "pushd" | "popd") {
+        return None;
+    }
+    let dir = rest.iter().find(|w| !matches!(**w, "--" | "-L" | "-P"));
+    let told = verb != "popd" && !tokens.iter().any(|tok| tok.expands);
+    let dir = dir.filter(|w| told && !w.starts_with(['-', '+']));
+    let lead = |place: &Option<PathBuf>| {
+        let mut to = place.clone().unwrap_or_default();
+        apply_dash_c(&mut to, dir?);
+        (place.is_some() || to.is_absolute()).then_some(to)
+    };
+    Some(here.iter().map(lead).collect())
+}
+
+/// [`check_targets`] for the repository git would find from `dir`.
+fn check_targets_in(
+    dir: Option<&Path>,
+    targets: &[DestructiveBranchTarget],
+    command: &str,
+) -> Option<PolicyVerdict> {
+    let found = dir.and_then(|dir| crate::engine::process::canonicalize_plain(dir).ok());
+    let Some(found) = found.filter(|dir| dir.is_dir()) else {
+        // The shell may still fill the name in (`~`, `$DIR`) or make the folder
+        // first, so what is protected there is unknown, not nothing.
+        let named = dir.map_or(String::new(), |dir| format!(" ({})", dir.display()));
+        return Some(blocked_verdict(
+            command,
+            format!(
+                "Refusing destructive branch command: the folder it would run in{named} could \
+                 not be found, so what is protected there could not be read. Write the folder \
+                 out in full, without `~` or a variable, and run it again"
+            ),
+            "protected_branch_config_error",
+        ));
+    };
+    // A bare repository is one itself. Below a `.git` folder the checkout counts.
+    let bare = found.join("HEAD").is_file()
+        && found.join("objects").is_dir()
+        && !found.components().any(|part| part.as_os_str() == ".git");
+    let root = if bare {
+        Some(found)
+    } else {
+        find_git_root_fast(&found)
+    };
+    // Without a repository there git refuses by itself.
+    check_targets(&root?, targets, command, GateMode::Hook)
+}
+
 /// Walks git global options (`-C`, `-c`, `--git-dir`, etc.) preceding the
 /// subcommand, returning the resolved target directory and the index of the
 /// subcommand within `args`.
 fn parse_git_global_args(base_repo: &Path, args: &[&str]) -> (PathBuf, usize) {
     let mut target_dir = base_repo.to_path_buf();
+    // Read from where the last `-C` leads, wherever it stands on the line.
+    // `--work-tree` alone does not change which repository the branches are in.
+    let mut git_dir = None;
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i];
@@ -168,18 +281,29 @@ fn parse_git_global_args(base_repo: &Path, args: &[&str]) -> (PathBuf, usize) {
             }
             "-c" | "--config-env" | "--git-dir" | "--work-tree" | "--namespace"
             | "--super-prefix" | "--attr-source" => {
+                if arg == "--git-dir" {
+                    git_dir = args.get(i + 1).copied().or(git_dir);
+                }
                 i += if i + 1 < args.len() { 2 } else { 1 };
+            }
+            opt if opt.starts_with("--git-dir=") => {
+                git_dir = opt.strip_prefix("--git-dir=");
+                i += 1;
             }
             _ => {
                 i += 1;
             }
         }
     }
+    if let Some(dir) = git_dir {
+        apply_dash_c(&mut target_dir, dir);
+    }
     (target_dir, i)
 }
 
 fn apply_dash_c(target_dir: &mut PathBuf, dir: &str) {
-    let p = Path::new(dir);
+    let dir = shell_dir(dir, cfg!(windows));
+    let p = Path::new(dir.as_ref());
     if p.is_absolute() {
         *target_dir = p.to_path_buf();
     } else {
@@ -1164,11 +1288,35 @@ mod tests {
             );
         }
 
-        // `git -C <repo>` from another directory resolves target repo's `.waylode/ci.toml`.
-        let git_c_cmd = format!("git -C {root_str} branch -D release/1.0");
-        let verdict =
-            gate_shell_command(other_str, &git_c_cmd).expect("git -C must check target repo");
-        assert_eq!(verdict.status, PolicyStatus::Blocked);
+        // `git -C <repo>` from another directory resolves target repo's `.waylode/ci.toml`,
+        // however a shell line can write that folder.
+        let slashed = root_str.replace('\\', "/");
+        let mut spelled = vec![
+            super::super::policy::shell_quote(root_str),
+            format!("\"{root_str}\""),
+            slashed.clone(),
+        ];
+        if let (true, Some((drive, path))) = (cfg!(windows), slashed.split_once(":/")) {
+            spelled.push(format!("/{}/{path}", drive.to_ascii_lowercase()));
+            spelled.push(format!("/cygdrive/{drive}/{path}"));
+        }
+        for folder in spelled {
+            let command = format!("git -C {folder} branch -D release/1.0");
+            let verdict = gate_shell_command(other_str, &command)
+                .unwrap_or_else(|| panic!("git -C must check target repo: {command}"));
+            assert_eq!(verdict.status, PolicyStatus::Blocked, "{command}");
+            assert_eq!(verdict.rule, RULE_PROTECTED_BRANCH, "{command}");
+            assert!(
+                verdict.reason.contains("`release/1.0`: it is protected by"),
+                "{command}: {}",
+                verdict.reason
+            );
+            let free = format!("git -C {folder} branch -D feat/free");
+            assert!(gate_shell_command(other_str, &free).is_none(), "{free}");
+        }
+        // A bare `C:\repo` loses its backslashes in the shell and names no folder.
+        let bare = format!("git -C {root_str} branch -D release/1.0");
+        let verdict = gate_shell_command(other_str, &bare).expect("a folder without quotes");
         assert_eq!(verdict.rule, RULE_PROTECTED_BRANCH);
 
         // Read-only and unprotected branch commands pass through.
@@ -1183,6 +1331,253 @@ mod tests {
                 gate_shell_command(root_str, allowed).is_none(),
                 "unexpected block for {allowed:?}"
             );
+        }
+    }
+
+    /// Not finding the folder is not finding that nothing is protected in it.
+    #[test]
+    fn a_folder_that_cannot_be_found_is_not_one_without_protected_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().to_str().unwrap();
+        std::fs::create_dir(dir.path().join("plain")).unwrap();
+        for folder in [
+            "gone",
+            "~/gone",
+            "\"$LANE\"",
+            "plain/../gone",
+            "plain -C gone",
+        ] {
+            for command in [
+                format!("git -C {folder} branch -D main"),
+                format!("true && git -C {folder} push origin :main"),
+                format!("bash -c 'git -C {folder} update-ref -d refs/heads/main'"),
+            ] {
+                let verdict = gate_shell_command(here, &command)
+                    .unwrap_or_else(|| panic!("passed unread: {command}"));
+                assert_eq!(verdict.status, PolicyStatus::Blocked, "{command}");
+                assert_eq!(verdict.rule, RULE_PROTECTED_BRANCH, "{command}");
+                assert_eq!(verdict.detail_code, "protected_branch_config_error");
+                assert!(
+                    verdict.reason.contains("could not be found"),
+                    "{command}: {}",
+                    verdict.reason
+                );
+            }
+            // What deletes nothing is no business of this gate.
+            for command in ["status", "branch --list", "push origin main"] {
+                let command = format!("git -C {folder} {command}");
+                assert!(gate_shell_command(here, &command).is_none(), "{command}");
+            }
+        }
+        // A folder that is there and holds no repository: Git refuses that itself.
+        assert!(gate_shell_command(here, "git -C plain branch -D main").is_none());
+        // A bare one has no checkout around it, and is one all the same.
+        let store = dir.path().join("store.git");
+        std::fs::create_dir(&store).unwrap();
+        git_in(&store, &["init", "-q", "--bare"]);
+        assert!(gate_shell_command(here, "git -C store.git branch -D archive/old").is_some());
+        assert!(gate_shell_command(here, "git -C store.git branch -D main").is_none());
+    }
+
+    /// The `)` that closes a subshell is not part of the word before it,
+    /// quoted or not. A Windows path is always quoted, and a folder read as
+    /// `C:\\there)` is one that cannot be found.
+    #[test]
+    fn a_subshells_closing_paren_is_dropped_after_a_quoted_word_too() {
+        let words = |clause: &str| -> Vec<String> {
+            let tokens = super::super::scan_shell_tokens(clause);
+            words_of(&tokens).into_iter().map(str::to_owned).collect()
+        };
+        assert_eq!(words("cd there)"), ["cd", "there"]);
+        assert_eq!(words(r"cd 'C:\a b\there')"), ["cd", r"C:\a b\there"]);
+        assert_eq!(words("cd \"/a b/there\")"), ["cd", "/a b/there"]);
+        assert_eq!(
+            words("git branch -D 'mine'))"),
+            ["git", "branch", "-D", "mine"]
+        );
+        // Quoted or escaped, it is the name's own.
+        assert_eq!(
+            words("git branch -D 'mine)'"),
+            ["git", "branch", "-D", "mine)"]
+        );
+        assert_eq!(
+            words(r"git branch -D mine\)"),
+            ["git", "branch", "-D", "mine)"]
+        );
+    }
+
+    /// Each line is run by a real shell afterwards, where there is one, to see
+    /// that it deletes the branch the gate judged it for.
+    #[test]
+    fn a_branch_is_judged_in_the_folder_the_line_moves_to() {
+        let here = repo_with_ci_toml("[land_queue]\nprotected_branches = [\"mine\"]\n");
+        let there = repo_with_ci_toml("[land_queue]\nprotected_branches = [\"theirs\"]\n");
+        let (here, there) = (here.path(), there.path());
+        let other = super::super::policy::shell_quote(there.to_str().unwrap());
+        let reset = || {
+            for repo in [here, there] {
+                for branch in ["mine", "theirs"] {
+                    git_in(repo, &["branch", "-f", branch, "release/1.0"]);
+                }
+            }
+        };
+        let judge = |line: &str| {
+            let line = line.replace("{o}", &other);
+            let reason = gate_shell_command(here.to_str().unwrap(), &line).map(|v| v.reason);
+            (line, reason)
+        };
+        let run = |line: &str, repo: &Path, branch: &str| {
+            reset();
+            if cfg!(unix) {
+                let status = std::process::Command::new("bash")
+                    .args(["-c", line])
+                    .current_dir(here)
+                    .output_locked()
+                    .unwrap();
+                let left = crate::test_support::git_stdout(repo, &["branch", "--list", branch]);
+                assert_eq!(left.trim(), "", "{line}: {status:?}");
+            }
+        };
+
+        for line in [
+            "cd {o} && git branch -D theirs",
+            "cd {o}; git branch -D theirs",
+            "cd {o}\ngit branch -D theirs",
+            "cd -- {o} >/dev/null && git branch -D theirs",
+            "cd {o} && cd . && git branch -D theirs",
+            "pushd {o} && git branch -D theirs",
+            "true && cd {o} && git branch -D theirs",
+            "(cd {o} && git branch -D theirs)",
+            "(cd {o}; git branch -D theirs) 2>&1",
+            "{ cd {o} && git branch -D theirs; }",
+            "if cd {o}; then git branch -D theirs; fi",
+            "bash -c \"cd {o} && git branch -D theirs\"",
+            "cd {o} && bash -c 'git branch -D theirs'",
+            "git --git-dir={o}/.git branch -D theirs",
+            "git --git-dir {o}/.git branch -D theirs",
+            "GIT_DIR={o}/.git git branch -D theirs",
+            "GIT_DIR=\"$PWD/.git\" git --git-dir={o}/.git branch -D theirs",
+            "env GIT_DIR={o}/.git git branch -D theirs",
+        ] {
+            let (line, reason) = judge(line);
+            let reason = reason.unwrap_or_else(|| panic!("passed: {line}"));
+            assert!(
+                reason.contains("`theirs`: it is protected by"),
+                "{line}: {reason}"
+            );
+            run(&line, there, "theirs");
+        }
+        // The move does not count for the branch: a subshell, a pipe, the
+        // background, a command that did not run, a folder left again.
+        for line in [
+            "(cd {o}); git branch -D mine",
+            // Quoted as a Windows path always is, on every platform.
+            "(cd \"{o}\"); git branch -D mine",
+            "(git branch -D mine)",
+            "(git branch -D 'mine')",
+            "cd {o} | cat; git branch -D mine",
+            "cd {o} && true & git branch -D mine; wait",
+            "true || cd {o}; git branch -D mine",
+            "bash -c 'cd {o}'; git branch -D mine",
+            "git --work-tree={o} branch -D mine",
+        ] {
+            let (line, reason) = judge(line);
+            let reason = reason.unwrap_or_else(|| panic!("passed: {line}"));
+            assert!(
+                reason.contains("`mine`: it is protected by"),
+                "{line}: {reason}"
+            );
+            run(&line, here, "mine");
+        }
+        // A folder the line does not tell.
+        for line in [
+            "cd \"$X\" && git branch -D any",
+            "cd ~/x && git branch -D any",
+            "cd && git branch -D any",
+            "cd - && git push origin :any",
+            "cd gone; git branch -D any",
+            "popd; git branch -D any",
+            "GIT_DIR=\"$X\" git branch -D any",
+            "export GIT_DIR={o}/.git; git branch -D any",
+            "GIT_DIR={o}/.git bash -c 'git branch -D any'",
+            "git --git-dir=\"$X\" branch -D any",
+        ] {
+            let (line, reason) = judge(line);
+            let reason = reason.unwrap_or_else(|| panic!("passed: {line}"));
+            assert!(reason.contains("could not be found"), "{line}: {reason}");
+        }
+        // Known again, or no branch is lost.
+        for line in [
+            "cd {o} && git branch -D mine",
+            "cd \"$X\"; cd {o}; git branch -D mine",
+            "git --git-dir={o}/.git branch -D mine",
+            "cd {o} && git status",
+            "cd \"$X\" && git status",
+            "cd \"$X\" && git push origin main",
+            "cd src && ls",
+            "echo cd {o}; git branch -D theirs",
+            "git branch -D theirs",
+        ] {
+            let (line, reason) = judge(line);
+            assert_eq!(reason, None, "{line}");
+        }
+    }
+
+    #[test]
+    fn git_is_judged_under_every_name_it_is_started_by() {
+        let dir = repo_with_ci_toml("[land_queue]\nprotected_branches = [\"release/*\"]\n");
+        let root = dir.path().to_str().unwrap();
+        for program in [
+            "git",
+            "git.exe",
+            "git.cmd",
+            "GIT.EXE",
+            "Git",
+            "/usr/bin/git",
+            "/mingw64/bin/git.exe",
+            "'C:\\Program Files\\Git\\cmd\\git.exe'",
+            "\"C:/Program Files/Git/cmd/git.exe\"",
+            "env git.exe",
+        ] {
+            let command = format!("{program} branch -D release/1.0");
+            let verdict = gate_shell_command(root, &command)
+                .unwrap_or_else(|| panic!("not judged: {command}"));
+            assert_eq!(verdict.rule, RULE_PROTECTED_BRANCH, "{command}");
+            let free = format!("{program} branch -D feat/free");
+            assert!(gate_shell_command(root, &free).is_none(), "{free}");
+        }
+        for program in ["git.exe", r"C:\Program Files\Git\cmd\git.exe", "GIT"] {
+            let argv = |branch| [program, "branch", "-D", branch];
+            assert!(gate_argv(root, &argv("release/1.0"), "").is_some());
+            assert!(gate_argv(root, &argv("feat/free"), "").is_none());
+        }
+        // Another program whose name only starts or ends like it.
+        for program in ["legit", "gitk", "git-lfs", "git.exe.bak", "digit.exe"] {
+            let command = format!("{program} branch -D release/1.0");
+            assert!(gate_shell_command(root, &command).is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_drive_as_git_bash_and_cygwin_write_it_is_read_on_windows_only() {
+        for (written, meant) in [
+            ("/c/Users/a/repo", "c:/Users/a/repo"),
+            ("/C/repo", "C:/repo"),
+            ("/d/", "d:/"),
+            ("/d", "d:/"),
+            ("/cygdrive/c/repo", "c:/repo"),
+            ("/tmp/repo", "/tmp/repo"),
+            ("/cd/repo", "/cd/repo"),
+            ("//c/share", "//c/share"),
+            ("c/repo", "c/repo"),
+            ("../c/repo", "../c/repo"),
+            ("C:/repo", "C:/repo"),
+            ("/1/repo", "/1/repo"),
+            ("/", "/"),
+            ("", ""),
+        ] {
+            assert_eq!(shell_dir(written, true), meant, "{written}");
+            assert_eq!(shell_dir(written, false), written);
         }
     }
 

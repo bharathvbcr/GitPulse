@@ -32,8 +32,8 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: 2be542037f2aa3629d2cced1b972247fe07fd477
-  MANVI_REV: b81734af55a1d33fcbe838697f239c5d458357c1
+  DEVMAP_REV: 61c736a67f9673fc22d11b87dfbf7c3203df70c9
+  MANVI_REV: ceb9770f926cda57211ed9b75dd9f1279343a591
 
 jobs:
   preflight:
@@ -1089,8 +1089,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Isolated signing job: only this job has access to the `release-signing`
-  # GitHub Environment secrets (`TAURI_SIGNING_PRIVATE_KEY` and `GPG_PRIVATE_KEY`).
+  # Isolated signing job, in the `release-signing` GitHub Environment. It and the
+  # `sign` job of sign-installers.yml are the only two that read the updater key
+  # (`TAURI_SIGNING_PRIVATE_KEY`); both also read `GPG_PRIVATE_KEY`.
+  # scripts/channel-workflows.test.ts fails on a third reader of the updater key.
   # It holds `contents: read` (cannot mutate tags or drafts), disables caching
   # (`no-cache: true`), and produces signed updater metadata and detached GPG
   # checksum signatures for `verify` to validate before draft finalization.

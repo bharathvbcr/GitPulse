@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { get, writable } from "svelte/store";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { APPEARANCE_DEFAULTS, type AppearancePrefs } from "./apply";
 import {
   createLazyCustomWallpaper,
@@ -220,5 +220,48 @@ describe("installLazyWallpaperMotion", () => {
     expect(loadMotion2).toHaveBeenCalledTimes(1);
     expect(install2).toHaveBeenCalledTimes(1);
     stop2();
+  });
+});
+
+describe("the lazy gates with their default loaders", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("imports the real wallpaper store for a custom backdrop", async () => {
+    const lazy = createLazyCustomWallpaper(writable(prefs({ backdrop: "custom" })));
+    // With no IndexedDB in this process the real store says so itself.
+    await vi.waitFor(() => expect(get(lazy)).toEqual({ status: "unavailable", reason: "This window has no IndexedDB." }));
+    lazy.destroy();
+  });
+
+  it("does nothing for motion where there is no document", () => {
+    const subscribe = vi.fn();
+    const stop = installLazyWallpaperMotion({ prefs: { subscribe } } as never);
+    stop();
+    expect(subscribe).not.toHaveBeenCalled();
+  });
+
+  it("imports the real motion module when motion is wanted", async () => {
+    const motion = await import("./wallpaperMotion");
+    const stopMotion = vi.fn();
+    const install = vi.spyOn(motion, "installWallpaperMotion").mockReturnValue(stopMotion);
+    const sources = { prefs: writable(prefs({ backdrop: "neural", wallpaperMotion: true })), doc: {} } as never;
+    const stop = installLazyWallpaperMotion(sources);
+    await vi.waitFor(() => expect(install).toHaveBeenCalledExactlyOnceWith(sources));
+    stop();
+    expect(stopMotion).toHaveBeenCalledTimes(1);
+    install.mockRestore();
+  });
+
+  it("stays still when the motion chunk fails, and tries again on the next change", async () => {
+    const store = writable(prefs({ backdrop: "neural", wallpaperMotion: true }));
+    const loadMotion = vi.fn(async (): Promise<WallpaperMotionModule> => {
+      throw new Error("chunk 404");
+    });
+    const stop = installLazyWallpaperMotion({ prefs: store, doc: {} } as never, { loadMotion });
+    await flushMicrotasks();
+    store.set(prefs({ backdrop: "grid" as never, wallpaperMotion: true }));
+    await flushMicrotasks();
+    expect(loadMotion).toHaveBeenCalledTimes(2);
+    stop();
   });
 });

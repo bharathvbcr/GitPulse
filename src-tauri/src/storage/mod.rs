@@ -2117,7 +2117,9 @@ fn orphaned_worktree_admin(git_dir: &Path, budget: &mut WalkBudget) -> Vec<(Stri
                     budget.note_unread();
                     false
                 }
-                Some(target) => match fs::metadata(&target) {
+                // A relative target (`worktree add --relative-paths`) is
+                // relative to the admin directory, not to this process.
+                Some(target) => match fs::metadata(admin.join(target)) {
                     Ok(_) => false,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => true,
                     Err(e) => {
@@ -4565,16 +4567,45 @@ mod tests {
         let git_dir = tmp.path().join(".git");
         let live = tmp.path().join("live-checkout");
         std::fs::create_dir_all(&live).unwrap();
-        for (name, target) in [("live", live.clone()), ("gone", tmp.path().join("gone"))] {
+        for (name, target) in [
+            ("live", live.clone()),
+            ("live-relative", "../../../live-checkout".into()),
+            ("gone", tmp.path().join("gone")),
+        ] {
             let admin = git_dir.join("worktrees").join(name);
             std::fs::create_dir_all(&admin).unwrap();
             std::fs::write(admin.join("gitdir"), target.to_str().unwrap()).unwrap();
         }
+        // `git worktree add --relative-paths` writes these.
+        for (name, target) in [
+            ("live-rel", "../../../live-checkout"),
+            ("gone-rel", "../../../gone"),
+        ] {
+            let admin = git_dir.join("worktrees").join(name);
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join("gitdir"), format!("{target}\n")).unwrap();
+        }
         let mut budget = WalkBudget::new();
-        let found = orphaned_worktree_admin(&git_dir, &mut budget);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0, "gone");
+        let mut found: Vec<String> = orphaned_worktree_admin(&git_dir, &mut budget)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        found.sort();
+        assert_eq!(found, ["gone", "gone-rel"]);
         assert!(!budget.truncated);
+    }
+
+    #[test]
+    fn the_index_audit_names_a_relative_worktree_by_its_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(tmp.path()).unwrap();
+        let live = root.join("live-checkout");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join(".git"), "gitdir: unused").unwrap();
+        let private = root.join("repo/.git/worktrees/live");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("gitdir"), "../../../../live-checkout/.git\n").unwrap();
+        assert_eq!(repo_tuning::checkout_of(&private).as_deref(), live.to_str());
     }
 
     #[test]

@@ -29,6 +29,16 @@ function recorder(overrides: Partial<ComposerDeps> = {}) {
   return { deps, calls };
 }
 
+describe("a paste that did not go in", () => {
+  it("is not followed by Return", async () => {
+    const { deps, calls } = recorder({ inserted: async () => "refused" });
+    await expect(submitComposedPrompt("one\ntwo", deps)).resolves.toEqual({ ok: false, inserted: false, reason: "refused" });
+    expect(calls).not.toContain("submit");
+    const fine = recorder({ inserted: async () => null });
+    await expect(submitComposedPrompt("one\ntwo", fine.deps)).resolves.toEqual({ ok: true });
+  });
+});
+
 describe("composerLabel", () => {
   it("names the agent and no word DevType reads as a terminal", () => {
     for (const agent of ["Claude", "Codex", "Manvi", "Grok", "Antigravity"]) {

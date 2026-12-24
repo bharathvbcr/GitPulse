@@ -4,7 +4,7 @@
 //! The command gate over the running app's mailbox, at the process boundary.
 //!
 //! One test, run sequentially, because the app half is this process and it
-//! finds its `manvi` through `GITPULSE_MANVI_BIN`, which is process-global.
+//! finds its `manvi` through `WAYLODE_MANVI_BIN`, which is process-global.
 //!
 //! What it pins, with real `gitpulse-hook` processes and a fake `manvi` that
 //! records every start:
@@ -64,7 +64,7 @@ fn hook(home: &Path, manvi: &Path, payload: &str) -> serde_json::Value {
         .arg("command-gate")
         .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
         .env("HOME", home)
-        .env("GITPULSE_MANVI_BIN", manvi)
+        .env("WAYLODE_MANVI_BIN", manvi)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -113,7 +113,7 @@ fn hooks_ask_the_app_and_fall_back_to_their_own_manvi() {
     std::fs::set_permissions(&manvi, std::fs::Permissions::from_mode(0o755)).unwrap();
     // The env owner serializes the write and restores it on drop.
     let serial = hermetic_env::env_serial();
-    let _env = hermetic_env::bind_env(&serial).set("GITPULSE_MANVI_BIN", &manvi);
+    let _env = hermetic_env::bind_env(&serial).set("WAYLODE_MANVI_BIN", &manvi);
 
     let repo = scratch.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();

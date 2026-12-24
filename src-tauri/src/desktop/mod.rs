@@ -387,8 +387,8 @@ pub(crate) fn route_exit_requested<R: Runtime>(
     let begin = exit::begin(app, exit::Origin::Internal);
     if begin != exit::Begin::Proceed {
         // The exit is held for a confirmation, so whatever an earlier approval
-        // chose for the hosted runs is not for this one.
-        crate::harness::hosted::reset_exit_choice();
+        // chose for hosted runs or terminals is not for this one.
+        exit::reset_quit_choices(app);
     }
     begin
 }
@@ -1016,7 +1016,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn serve_kickoff_spawn<R: tauri::Runtime>(
+pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     repo: &str,
     request_id: &str,
@@ -1129,7 +1129,11 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "worktree": !already_linked_wt,
             });
             let prepared = wb
-                .request("runs.prepare_managed", &prepare_body.to_string())
+                .request_on(
+                    crate::harness::HostRoute::tool(crate::harness::McpTool::KickoffAgent, false),
+                    "runs.prepare_managed",
+                    &prepare_body.to_string(),
+                )
                 .map_err(|e| format!("{}: {}", e.code, e.message))?;
             let effective_cwd = prepared["item"]["cwd"]
                 .as_str()
@@ -1382,11 +1386,12 @@ pub fn queue_and_emit_open<R: Runtime>(app: &AppHandle<R>, path: &Path) {
                 log::warn!(target: "desktop", "Could not reveal main window: {error}");
             }
             // The pending slot is a fallback for a listener that was not yet
-            // mounted. Once the event channel confirmed delivery, clearing it
+            // mounted. An emit succeeds with nobody listening, so only a page
+            // that said it is ready counts as reached: then clearing the slot
             // prevents a late `cmd_take_pending_open` consumer from opening
-            // the same repository a second time. A failed emit keeps the slot
-            // so the fallback still delivers.
-            if app
+            // the same repository a second time. Otherwise, as when there was
+            // no window until just now, the page takes it when it starts.
+            let sent = app
                 .emit(
                     OPEN_REPO_EVENT,
                     NativeEvent {
@@ -1395,8 +1400,8 @@ pub fn queue_and_emit_open<R: Runtime>(app: &AppHandle<R>, path: &Path) {
                         repo_path: None,
                     },
                 )
-                .is_ok()
-            {
+                .is_ok();
+            if sent && desktop_state.hibernation.is_main_ready() {
                 let mut pending = desktop_state
                     .pending_open
                     .lock()
@@ -2373,13 +2378,17 @@ mod tests {
         let _serial = crate::harness::sidecar::test_serial();
         let app = tauri::test::mock_builder().build(crate::context()).unwrap();
         app.manage(DesktopState::default());
+        app.manage(crate::terminal::TerminalSessions::default());
         let handle = app.handle();
         let state = handle.state::<DesktopState>();
+        let sessions = handle.state::<crate::terminal::TerminalSessions>();
 
         // A quit that proceeds keeps the choice: it is the one it was made for.
         set_exit_choice(ExitChoice::Stop);
+        sessions.set_leave_running(false);
         assert_eq!(route_exit_requested(handle, Some(0)), exit::Begin::Proceed);
         assert_eq!(exit_choice(), ExitChoice::Stop);
+        assert!(!sessions.leaves_sessions_running());
 
         // A code-less exit held behind a request already waiting is prevented.
         state.exit.arm();
@@ -2394,13 +2403,24 @@ mod tests {
             ExitChoice::Leave,
             "a prevented exit must not leave Stop set for a later exit nobody was asked about"
         );
+        assert_eq!(
+            sessions.leaves_sessions_running(),
+            cfg!(unix),
+            "a prevented exit must restore TerminalSessions::leaves_sessions_running(), which only Unix can answer with true"
+        );
 
         // The person cancels the quit they had answered Stop to.
         set_exit_choice(ExitChoice::Stop);
+        sessions.set_leave_running(false);
         let pending = state.exit.take().expect("the open request");
         exit::settle(handle, pending, false);
         assert_eq!(exit_choice(), ExitChoice::Leave);
-        crate::harness::hosted::reset_exit_choice();
+        assert_eq!(
+            sessions.leaves_sessions_running(),
+            cfg!(unix),
+            "a cancelled exit must restore TerminalSessions::leaves_sessions_running(), which only Unix can answer with true"
+        );
+        exit::reset_quit_choices(handle);
     }
 
     #[cfg(unix)]

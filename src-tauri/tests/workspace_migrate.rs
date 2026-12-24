@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use waylode_lib::repository_trust::TrustScope;
 use waylode_lib::workspace::migrate::{
     export_workspace, import_workspace, rebind_workspace, verify_persisted_trust_at,
-    ArchiveManifest, ExportOptions, ImportOptions, ManifestEntry, RebindOptions,
+    ArchiveManifest, ExportOptions, ImportOptions, ManifestEntry, RebindOptions, StoreKind,
 };
 
 fn create_minimal_git_repo(dir: &Path) {
@@ -60,67 +60,54 @@ fn fnv1a64_hex(path: &Path) -> String {
     format!("{hash:016x}")
 }
 
-fn dir_identity_json(path: &Path) -> serde_json::Value {
-    let canon = path.canonicalize().unwrap();
-    let meta = fs::metadata(&canon).unwrap();
-    let created_ns = meta
-        .created()
-        .unwrap()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        serde_json::json!({
-            "path": canon,
-            "created_ns": created_ns,
-            "device": meta.dev(),
-            "inode": meta.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        serde_json::json!({
-            "path": canon,
-            "created_ns": created_ns,
-            "file_identity": [0u64, [0u8; 16]],
-        })
-    }
+/// The key the ledger keeps a worktree's rows under: the digest of its plain spelling,
+/// where `canonicalize` puts `\\?\` in front of it on Windows.
+fn worktree_key_hex(path: &Path) -> String {
+    let text = path.to_str().unwrap();
+    fnv1a64_hex(Path::new(text.strip_prefix(r"\\?\").unwrap_or(text)))
 }
 
-fn seed_trust_records(config_dir: &Path, repo_root: &Path, trusted_folder: Option<&Path>) {
+/// The approval of `repo_root`, and of the folder it is, in `config_dir`'s trust store.
+/// The directories are named as the product itself identifies them, which on Windows
+/// takes the volume serial and file id.
+fn seed_trust_records(config_dir: &Path, repo_root: &Path) {
     let trust_root = config_dir.join("repository-trust-v1");
     fs::create_dir_all(&trust_root).unwrap();
     let canon_repo = repo_root.canonicalize().unwrap();
     let canon_git = canon_repo.join(".git").canonicalize().unwrap();
+    let preview = waylode_lib::repository_trust::inspect(repo_root.to_str().unwrap()).unwrap();
+    let identity: serde_json::Value = serde_json::from_str(&preview.identity).unwrap();
 
     let grant = serde_json::json!({
         "version": 2,
-        "repository": dir_identity_json(&canon_git),
-        "approved": dir_identity_json(&canon_repo),
+        "repository": identity["common_dir"],
+        "approved": identity["checkout"],
         "granted_by": "desktop",
         "granted_at": 1700000000u64
     });
     let repo_file = trust_root.join(format!("{}.repository.json", fnv1a64_hex(&canon_git)));
     fs::write(&repo_file, serde_json::to_vec(&grant).unwrap()).unwrap();
 
-    if let Some(folder) = trusted_folder {
-        let canon_folder = folder.canonicalize().unwrap();
-        let folder_rec = serde_json::json!({
-            "kind": "trusted_folder",
-            "schema": 1,
-            "folder": dir_identity_json(&canon_folder),
-            "granted_by": "desktop",
-            "granted_at": 1700000000u64
-        });
-        let folder_file = trust_root.join(format!("{}.trusted-folder", fnv1a64_hex(&canon_folder)));
-        fs::write(&folder_file, serde_json::to_vec(&folder_rec).unwrap()).unwrap();
-    }
+    let folder_rec = serde_json::json!({
+        "kind": "trusted_folder",
+        "schema": 1,
+        "folder": identity["checkout"],
+        "granted_by": "desktop",
+        "granted_at": 1700000000u64
+    });
+    let folder_file = trust_root.join(format!("{}.trusted-folder", fnv1a64_hex(&canon_repo)));
+    fs::write(&folder_file, serde_json::to_vec(&folder_rec).unwrap()).unwrap();
+}
+
+/// Where this build keeps the board of a profile folder.
+fn board_in(config_dir: &Path) -> PathBuf {
+    let channel = config_dir.join(waylode_lib::path_layout::ACTIVE_CHANNEL);
+    fs::create_dir_all(&channel).unwrap();
+    channel.join("workbench.sqlite")
 }
 
 fn seed_workbench_db(config_dir: &Path, repo_root: &Path) {
-    let db_path = config_dir.join("workbench.sqlite");
+    let db_path = board_in(config_dir);
     let store = dc_store::Store::open(&db_path).unwrap();
     let canon_git = repo_root.canonicalize().unwrap().join(".git");
     let identity_key = format!("local:{}", canon_git.display());
@@ -211,8 +198,8 @@ fn seed_ledger_db(repo_root: &Path) -> (String, String) {
 
     let repo_str = canon_repo.to_string_lossy().into_owned();
     let lane_str = lane_path.to_string_lossy().into_owned();
-    let repo_key = fnv1a64_hex(&canon_repo);
-    let lane_key = fnv1a64_hex(&lane_path);
+    let repo_key = worktree_key_hex(&canon_repo);
+    let lane_key = worktree_key_hex(&lane_path);
 
     conn.execute(
         "INSERT INTO events (ulid, ts_utc, schema_version, repo_path, worktree_path, actor_kind, action, outcome)
@@ -344,6 +331,8 @@ fn file_record_of(path: &Path, sha256: String) -> FileRecord {
     }
 }
 
+/// `chmod`, or on Windows the one bit of it a file has there: the read-only attribute,
+/// which is what seals a base. A directory's says nothing about writing into it.
 fn set_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
@@ -351,16 +340,28 @@ fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
     #[cfg(not(unix))]
-    let _ = (path, mode);
+    {
+        let meta = fs::metadata(path).unwrap();
+        if meta.is_file() {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(mode & 0o200 == 0);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+    }
 }
 
-/// Makes every directory under `root` writable again, so a test can delete a
-/// tree that holds a sealed (`0555`) base blob.
+/// Makes everything that keeps `root` from being deleted writable again, so a test can
+/// delete a tree that holds a sealed base blob: the `0555` directory on Unix, the
+/// read-only files on Windows.
 fn make_tree_writable(root: &Path) {
     let Ok(meta) = fs::symlink_metadata(root) else {
         return;
     };
     if !meta.is_dir() {
+        #[cfg(not(unix))]
+        if meta.is_file() {
+            set_mode(root, 0o600);
+        }
         return;
     }
     set_mode(root, 0o700);
@@ -546,6 +547,7 @@ fn snapshot_tree(roots: &[&Path]) -> BTreeMap<PathBuf, String> {
 
 #[test]
 fn export_import_rebind_end_to_end_across_vm_roots() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
 
     // VM A setup
@@ -560,7 +562,7 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
     seed_terminal_sessions(&vm_a_cfg, &vm_a_root);
     seed_devmap_store(&vm_a_root.join(".devmap/devmap.sqlite"), &vm_a_root);
     let lane_a = seed_stack_lease(&vm_a_root);
-    seed_trust_records(&vm_a_cfg, &vm_a_root, Some(&vm_a_root));
+    seed_trust_records(&vm_a_cfg, &vm_a_root);
 
     let canon_a = vm_a_root.canonicalize().unwrap();
     let blob_a = lane_a.base_dir.file_name().unwrap().to_owned();
@@ -609,7 +611,7 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
         "devmap GC must not evict the blob the imported lease names"
     );
 
-    // Before rebind, VM B's trust must NOT admit the moved repo
+    // The archive brought no approval, and neither does the rebind below.
     assert_eq!(
         verify_persisted_trust_at(&vm_b_cfg.join("repository-trust-v1"), &canon_b).unwrap(),
         TrustScope::None
@@ -630,28 +632,15 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
     assert_eq!(rebind_rep.terminal_rows_updated, 1);
     assert!(rebind_rep.stack_lease_rebound);
     assert_eq!(rebind_rep.devmap_stores_rebound, 1);
-    assert_eq!(rebind_rep.trust_repo_grants_restamped, 1);
-    assert_eq!(rebind_rep.trust_folder_grants_restamped, 1);
 
-    // 1. Verify repository_trust admits both repository grant and folder grant
-    let trust_b = vm_b_cfg.join("repository-trust-v1");
+    // 1. A person approves the moved repository again.
     assert_eq!(
-        verify_persisted_trust_at(&trust_b, &canon_b).unwrap(),
-        TrustScope::Repository
-    );
-    // Remove repo grant to verify folder grant independently admits the repo
-    let repo_grant_file = trust_b.join(format!(
-        "{}.repository.json",
-        fnv1a64_hex(&canon_b.join(".git"))
-    ));
-    fs::remove_file(&repo_grant_file).unwrap();
-    assert_eq!(
-        verify_persisted_trust_at(&trust_b, &canon_b).unwrap(),
-        TrustScope::Folder
+        verify_persisted_trust_at(&vm_b_cfg.join("repository-trust-v1"), &canon_b).unwrap(),
+        TrustScope::None
     );
 
     // 2. Verify workbench.sqlite work_repositories.identity_key
-    let wb_store = dc_store::Store::open(vm_b_cfg.join("workbench.sqlite")).unwrap();
+    let wb_store = dc_store::Store::open(board_in(&vm_b_cfg)).unwrap();
     let expected_ident = format!("local:{}", canon_b.join(".git").display());
     let raw = wb_store
         .workbench_request(
@@ -688,8 +677,8 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
         .unwrap();
     assert_eq!(snap_repo, canon_b.to_string_lossy());
 
-    let new_repo_key = fnv1a64_hex(&canon_b);
-    let new_lane_key = fnv1a64_hex(&canon_b.join(".gitpulse/worktrees/lane-1"));
+    let new_repo_key = worktree_key_hex(&canon_b);
+    let new_lane_key = worktree_key_hex(&canon_b.join(".gitpulse/worktrees/lane-1"));
     let offset_a: i64 = ledger_conn
         .query_row(
             "SELECT byte_offset FROM transcript_cursors WHERE worktree_key = ?1 AND file_key = 'file-a'",
@@ -816,14 +805,15 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
 }
 
 #[test]
-fn same_path_vm_rebuild_refreshes_trust_and_stack_lease_stamps() {
+fn same_path_vm_rebuild_refreshes_stack_lease_stamps_and_asks_again() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
     let cfg = tmp.path().join("config");
     let repo = tmp.path().join("same-mount/repo");
     fs::create_dir_all(&cfg).unwrap();
     fs::create_dir_all(&repo).unwrap();
     create_minimal_git_repo(&repo);
-    seed_trust_records(&cfg, &repo, Some(&repo));
+    seed_trust_records(&cfg, &repo);
     seed_stack_lease(&repo);
 
     let canon = repo.canonicalize().unwrap();
@@ -848,7 +838,7 @@ fn same_path_vm_rebuild_refreshes_trust_and_stack_lease_stamps() {
     })
     .unwrap();
 
-    // Trust must fail before rebind because inode/birth time changed.
+    // Another directory at the approved path: it asks, before a rebind and after.
     assert_eq!(
         verify_persisted_trust_at(&cfg.join("repository-trust-v1"), &canon).unwrap(),
         TrustScope::None
@@ -861,13 +851,11 @@ fn same_path_vm_rebuild_refreshes_trust_and_stack_lease_stamps() {
     })
     .expect("same-path rebind must succeed");
     assert!(rep.ok);
-    assert_eq!(rep.trust_repo_grants_restamped, 1);
-    assert_eq!(rep.trust_folder_grants_restamped, 1);
     assert!(rep.stack_lease_rebound);
 
     assert_eq!(
         verify_persisted_trust_at(&cfg.join("repository-trust-v1"), &canon).unwrap(),
-        TrustScope::Repository
+        TrustScope::None
     );
     let _ =
         StackedStore::open(&canon).expect("StackedStore::open must succeed after same-path rebind");
@@ -875,6 +863,7 @@ fn same_path_vm_rebuild_refreshes_trust_and_stack_lease_stamps() {
 
 #[test]
 fn truncated_or_corrupt_archive_aborts_without_modifying_destination() {
+    common::unmetered_spawns();
     let tmp = tempfile::tempdir().unwrap();
     let repo_a = tmp.path().join("a/repo");
     let cfg_a = tmp.path().join("a/cfg");
@@ -901,7 +890,7 @@ fn truncated_or_corrupt_archive_aborts_without_modifying_destination() {
     fs::create_dir_all(&repo_b).unwrap();
     fs::create_dir_all(&cfg_b).unwrap();
     create_minimal_git_repo(&repo_b);
-    let sentinel = cfg_b.join("workbench.sqlite");
+    let sentinel = board_in(&cfg_b);
     fs::write(&sentinel, b"original-sentinel-bytes").unwrap();
 
     let err = import_workspace(&ImportOptions {
@@ -916,7 +905,10 @@ fn truncated_or_corrupt_archive_aborts_without_modifying_destination() {
 
 #[test]
 fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
+    common::unmetered_spawns();
     let tmp = tempfile::tempdir().unwrap();
+    // Absolute on every platform, which `/old/repo` is not on Windows.
+    let old_root = tmp.path().join("old/repo");
     let repo = tmp.path().join("repo");
     let cfg = tmp.path().join("cfg");
     fs::create_dir_all(&repo).unwrap();
@@ -925,7 +917,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
 
     seed_workbench_db(&cfg, &repo);
     seed_terminal_sessions(&cfg, &repo);
-    let wb_before = fs::read(cfg.join("workbench.sqlite")).unwrap();
+    let wb_before = fs::read(board_in(&cfg)).unwrap();
     let term_before =
         fs::read(cfg.join(waylode_lib::terminal::session_ledger::SESSION_LEDGER_FILE)).unwrap();
 
@@ -935,7 +927,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
     fs::write(&ledger_path, b"not-a-valid-sqlite-file").unwrap();
 
     let err = rebind_workspace(&RebindOptions {
-        old_root: PathBuf::from("/old/repo"),
+        old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
     })
@@ -944,7 +936,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         err.contains("SQLite") || err.contains("not a database") || err.contains("integrity"),
         "{err}"
     );
-    assert_eq!(fs::read(cfg.join("workbench.sqlite")).unwrap(), wb_before);
+    assert_eq!(fs::read(board_in(&cfg)).unwrap(), wb_before);
     assert_eq!(
         fs::read(cfg.join(waylode_lib::terminal::session_ledger::SESSION_LEDGER_FILE)).unwrap(),
         term_before
@@ -958,7 +950,7 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         conn.pragma_update(None, "user_version", 99).unwrap();
     }
     let err = rebind_workspace(&RebindOptions {
-        old_root: PathBuf::from("/old/repo"),
+        old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
     })
@@ -967,19 +959,19 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         err.contains("unsupported ledger.sqlite writer version 99"),
         "{err}"
     );
-    assert_eq!(fs::read(cfg.join("workbench.sqlite")).unwrap(), wb_before);
+    assert_eq!(fs::read(board_in(&cfg)).unwrap(), wb_before);
 
     // Replace ledger back to valid and bump workbench.sqlite work_meta.version to 99 -> must fail closed
     fs::remove_file(&ledger_path).unwrap();
     seed_ledger_db(&repo);
     {
-        let conn = Connection::open(cfg.join("workbench.sqlite")).unwrap();
+        let conn = Connection::open(board_in(&cfg)).unwrap();
         conn.execute("UPDATE work_meta SET version = 99", [])
             .unwrap();
     }
-    let wb_future = fs::read(cfg.join("workbench.sqlite")).unwrap();
+    let wb_future = fs::read(board_in(&cfg)).unwrap();
     let err = rebind_workspace(&RebindOptions {
-        old_root: PathBuf::from("/old/repo"),
+        old_root: old_root.clone(),
         new_root: repo.canonicalize().unwrap(),
         config_dir: cfg.clone(),
     })
@@ -988,55 +980,198 @@ fn corrupt_sqlite_and_unknown_schema_leave_live_files_untouched() {
         err.contains("unsupported workbench.sqlite schema version 99"),
         "{err}"
     );
-    assert_eq!(fs::read(cfg.join("workbench.sqlite")).unwrap(), wb_future);
+    assert_eq!(fs::read(board_in(&cfg)).unwrap(), wb_future);
     assert_eq!(
         fs::read(cfg.join(waylode_lib::terminal::session_ledger::SESSION_LEDGER_FILE)).unwrap(),
         term_before
     );
 }
 
+/// Everything in a profile's trust store, or nothing when it has none.
+fn trust_store(config_dir: &Path) -> BTreeMap<PathBuf, String> {
+    let root = config_dir.join("repository-trust-v1");
+    if root.exists() {
+        snapshot_tree(&[&root])
+    } else {
+        BTreeMap::new()
+    }
+}
+
+/// Adds every record in `config_dir`'s trust store to `archive`, as older builds did.
+fn add_trust_records(archive: &Path, config_dir: &Path) {
+    let mut entries = read_archive(archive);
+    let mut listed = Vec::new();
+    for entry in fs::read_dir(config_dir.join("repository-trust-v1")).unwrap() {
+        let entry = entry.unwrap();
+        let path = format!(
+            "profile/repository-trust-v1/{}",
+            entry.file_name().to_string_lossy()
+        );
+        listed.push(ManifestEntry {
+            archive_path: path.clone(),
+            kind: StoreKind::TrustRecord,
+            size_bytes: 0,
+            sha256: String::new(),
+        });
+        entries.push((path, fs::read(entry.path()).unwrap()));
+    }
+    rewrite_entry(&mut entries, "manifest.json", |bytes| {
+        let mut manifest: ArchiveManifest = serde_json::from_slice(bytes).unwrap();
+        manifest.entries.extend(listed);
+        *bytes = serde_json::to_vec(&manifest).unwrap();
+    });
+    write_archive(archive, &entries);
+}
+
+/// An archive is whatever its author made it, and a record in one can name a directory
+/// that is already here by path, inode and birth time, or a repository whose approval was
+/// taken back. So nothing it holds reaches the store, and nothing in the store is lost.
+#[test]
+fn import_and_rebind_leave_every_approval_exactly_as_it_was() {
+    common::unmetered_spawns();
+    let tmp = TestDir::new();
+    let repo = tmp.path().join("repo");
+    let cfg = tmp.path().join("cfg");
+    let fresh = tmp.path().join("fresh");
+    for dir in [&repo, &cfg, &fresh] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    create_minimal_git_repo(&repo);
+    seed_ledger_db(&repo);
+    seed_trust_records(&cfg, &repo);
+    let canon = repo.canonicalize().unwrap();
+    let archive = tmp.path().join("ws.tar");
+    export_workspace(&ExportOptions {
+        repo_root: canon.clone(),
+        config_dir: cfg.clone(),
+        output_archive: archive.clone(),
+    })
+    .unwrap();
+    // This build exports no approval, so the ones an older build did are put back.
+    assert!(read_archive(&archive)
+        .iter()
+        .all(|(path, _)| !path.contains("repository-trust-v1")));
+    add_trust_records(&archive, &cfg);
+    let import = |config_dir: &Path| {
+        import_workspace(&ImportOptions {
+            archive_path: archive.clone(),
+            repo_root: canon.clone(),
+            config_dir: config_dir.to_path_buf(),
+        })
+        .unwrap()
+    };
+
+    assert_eq!(import(&fresh).trust_entries_ignored, 2);
+    assert_eq!(
+        trust_store(&fresh),
+        BTreeMap::new(),
+        "no store before, none after"
+    );
+    let trust = fresh.join("repository-trust-v1");
+    assert_eq!(
+        verify_persisted_trust_at(&trust, &canon).unwrap(),
+        TrustScope::None,
+        "the very directory the archive names"
+    );
+
+    // Revoked: the approval is gone and an "always ask" took its place.
+    let trust = cfg.join("repository-trust-v1");
+    let key = fnv1a64_hex(&canon.join(".git"));
+    fs::remove_file(trust.join(format!("{key}.repository.json"))).unwrap();
+    fs::write(trust.join(format!("{key}.always-ask")), "{}").unwrap();
+    let revoked = trust_store(&cfg);
+    import(&cfg);
+    assert_eq!(trust_store(&cfg), revoked, "an import after a revoke");
+
+    // Rebinding to the same directory, and to one this repository moved to.
+    let moved = tmp.path().join("moved");
+    fs::rename(&repo, &moved).unwrap();
+    let moved = moved.canonicalize().unwrap();
+    for (old_root, new_root) in [(&moved, &moved), (&canon, &moved)] {
+        let report = rebind_workspace(&RebindOptions {
+            old_root: old_root.clone(),
+            new_root: new_root.clone(),
+            config_dir: cfg.clone(),
+        })
+        .unwrap();
+        assert!(report.ok);
+        assert_eq!(trust_store(&cfg), revoked, "{old_root:?} to {new_root:?}");
+    }
+    assert_eq!(
+        verify_persisted_trust_at(&trust, &moved).unwrap(),
+        TrustScope::None,
+        "a moved repository is approved again by a person"
+    );
+}
+
+/// An archive says where its stores go; only the places Waylode keeps them are accepted.
+#[test]
+fn an_archive_cannot_choose_which_file_an_import_overwrites() {
+    common::unmetered_spawns();
+    let exported = exported_format3_workspace();
+    let entries = read_archive(&exported.archive);
+    for (index, (field, target)) in [
+        ("devmap_rel_path", "README.md"),
+        ("devmap_rel_path", ".git/hooks/pre-commit"),
+        (
+            "devmap_rel_path",
+            "repository-trust-v1/0000000000000000.json",
+        ),
+        ("stack_lease_rel_path", "package.json"),
+        ("stack_lease_rel_path", ".git/config"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = exported.tmp.path().join(format!("field-{index}"));
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("workspace.tar");
+        let mut crafted = entries.clone();
+        rewrite_entry(&mut crafted, "manifest.json", |bytes| {
+            let mut manifest: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            manifest[field] = target.into();
+            *bytes = serde_json::to_vec(&manifest).unwrap();
+        });
+        write_archive(&archive, &crafted);
+        assert_import_refused_untouched(&archive, &dir, "not a place Waylode keeps");
+    }
+}
+
+/// A link on the way would take a write outside the repository, so an import or a rebind
+/// that meets one stops, before it changes anything.
 #[cfg(unix)]
 #[test]
-fn refuses_trust_restamp_when_destination_directory_is_world_writable() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let repo_a = tmp.path().join("a/repo");
-    let cfg = tmp.path().join("cfg");
-    fs::create_dir_all(&repo_a).unwrap();
-    fs::create_dir_all(&cfg).unwrap();
-    create_minimal_git_repo(&repo_a);
-    seed_trust_records(&cfg, &repo_a, None);
-
-    let repo_b = tmp.path().join("b/repo");
-    fs::create_dir_all(&repo_b).unwrap();
-    create_minimal_git_repo(&repo_b);
-    // Make destination directory world-writable (shared with other local principals)
-    fs::set_permissions(&repo_b, fs::Permissions::from_mode(0o777)).unwrap();
-
-    let trust_dir = cfg.join("repository-trust-v1");
-    let before_entries: Vec<_> = fs::read_dir(&trust_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-
-    let err = rebind_workspace(&RebindOptions {
-        old_root: repo_a.canonicalize().unwrap(),
-        new_root: repo_b.canonicalize().unwrap(),
-        config_dir: cfg.clone(),
-    })
-    .expect_err("world-writable destination must refuse trust re-stamping");
-    assert!(err.contains("REPOSITORY_DIRECTORY_IS_SHARED"), "{err}");
-
-    let after_entries: Vec<_> = fs::read_dir(&trust_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(before_entries, after_entries);
+fn an_import_does_not_write_through_a_link() {
+    common::unmetered_spawns();
+    let exported = exported_format3_workspace();
+    for (index, link) in [".devcouncil", ".devmap", ".git/devmap"]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = exported.tmp.path().join(format!("link-{index}"));
+        let repo = dir.join("repo");
+        let cfg = dir.join("config");
+        let outside = dir.join("outside");
+        for made in [&repo, &cfg, &outside] {
+            fs::create_dir_all(made).unwrap();
+        }
+        create_minimal_git_repo(&repo);
+        std::os::unix::fs::symlink(&outside, repo.join(link)).unwrap();
+        let before = snapshot_tree(&[&dir]);
+        let err = import_workspace(&ImportOptions {
+            archive_path: exported.archive.clone(),
+            repo_root: repo.canonicalize().unwrap(),
+            config_dir: cfg,
+        })
+        .expect_err(link);
+        assert!(err.contains("symbolic link"), "{link}: {err}");
+        assert_eq!(snapshot_tree(&[&dir]), before, "{link}: {err}");
+    }
 }
 
 #[test]
 fn refuses_stack_lease_rebind_on_base_sha256_mismatch() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
     let repo = tmp.path().join("repo");
     let cfg = tmp.path().join("cfg");
@@ -1066,6 +1201,7 @@ fn refuses_stack_lease_rebind_on_base_sha256_mismatch() {
 
 #[test]
 fn legacy_format2_lane_still_exports_imports_and_rebinds() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
     let repo_a = tmp.path().join("a/repo");
     let cfg_a = tmp.path().join("a/cfg");
@@ -1111,8 +1247,54 @@ fn legacy_format2_lane_still_exports_imports_and_rebinds() {
     assert!(!canon_b.join(".git/devmap").exists());
 }
 
+/// The private base of a format-2 lane is written last, so a link there has to be found
+/// before the stores in front of it are rebound.
+#[cfg(unix)]
+#[test]
+fn a_linked_format2_base_stops_a_rebind_before_it_starts() {
+    common::unmetered_spawns();
+    let tmp = TestDir::new();
+    let repo = tmp.path().join("a/repo");
+    let cfg = tmp.path().join("a/cfg");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&cfg).unwrap();
+    create_minimal_git_repo(&repo);
+    seed_workbench_db(&cfg, &repo);
+    seed_ledger_db(&repo);
+    seed_terminal_sessions(&cfg, &repo);
+    seed_stack_lease_v2(&repo);
+    let old_root = repo.canonicalize().unwrap();
+    let moved = tmp.path().join("a/moved");
+    fs::rename(&repo, &moved).unwrap();
+    let moved = moved.canonicalize().unwrap();
+    let stack = stack_lease_path(&moved).parent().unwrap().join("stack");
+    let outside = tmp.path().join("a/outside");
+    fs::rename(&stack, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &stack).unwrap();
+    let root = tmp.path().join("a");
+    // Reading a database may leave its empty `-wal` and `-shm` beside it.
+    let stored = || {
+        let mut tree = snapshot_tree(&[&root]);
+        tree.retain(|path, _| {
+            let name = path.to_string_lossy();
+            !name.ends_with("-wal") && !name.ends_with("-shm")
+        });
+        tree
+    };
+    let before = stored();
+    let err = rebind_workspace(&RebindOptions {
+        old_root,
+        new_root: moved,
+        config_dir: cfg,
+    })
+    .expect_err("a link in the way");
+    assert!(err.contains("symbolic link"), "{err}");
+    assert_eq!(stored(), before, "{err}");
+}
+
 #[test]
 fn export_refuses_a_format3_lane_whose_blob_is_missing() {
+    common::unmetered_spawns();
     let tmp = TestDir::new();
     let repo = tmp.path().join("repo");
     let cfg = tmp.path().join("cfg");
@@ -1251,7 +1433,7 @@ fn exported_format3_workspace() -> ExportedWorkspace {
     seed_terminal_sessions(&cfg_a, &repo_a);
     seed_devmap_store(&repo_a.join(".devmap/devmap.sqlite"), &repo_a);
     seed_stack_lease(&repo_a);
-    seed_trust_records(&cfg_a, &repo_a, Some(&repo_a));
+    seed_trust_records(&cfg_a, &repo_a);
     let canon_a = repo_a.canonicalize().unwrap();
     let archive = tmp.path().join("transfer/workspace.tar");
     export_workspace(&ExportOptions {
@@ -1279,7 +1461,7 @@ fn destination_with_live_state(tmp: &Path) -> (PathBuf, PathBuf) {
     seed_ledger_db(&repo_b);
     seed_terminal_sessions(&cfg_b, &repo_b);
     seed_devmap_store(&repo_b.join(".devmap/devmap.sqlite"), &repo_b);
-    seed_trust_records(&cfg_b, &repo_b, Some(&repo_b));
+    seed_trust_records(&cfg_b, &repo_b);
     (repo_b.canonicalize().unwrap(), cfg_b)
 }
 
@@ -1317,6 +1499,7 @@ fn rewrite_entry(
 
 #[test]
 fn format3_import_errors_fire_before_any_live_file_is_touched() {
+    common::unmetered_spawns();
     let exported = exported_format3_workspace();
     let entries = read_archive(&exported.archive);
     let case = |name: &str, entries: &[(String, Vec<u8>)], expect: &str| {
@@ -1450,6 +1633,7 @@ fn imported_format3_destination(exported: &ExportedWorkspace, name: &str) -> (Pa
 
 #[test]
 fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
+    common::unmetered_spawns();
     let exported = exported_format3_workspace();
     let blob_of = |canon_b: &Path| {
         let lease = StackLease::read_from(&stack_lease_path(canon_b)).unwrap();
@@ -1492,7 +1676,6 @@ fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
         assert_eq!(rep.workbench_rows_updated, 1);
         assert_eq!(rep.terminal_rows_updated, 1);
         assert_eq!(rep.devmap_stores_rebound, 1);
-        assert_eq!(rep.trust_repo_grants_restamped, 1);
     }
 
     case(
@@ -1551,4 +1734,84 @@ fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
         },
         "cannot read stack lease",
     );
+}
+
+#[test]
+fn sqlite_session_ledger_export_import_and_rebind_round_trip() {
+    let tmp = TestDir::new();
+    let repo_a = tmp.path().join("vm-a/repo");
+    let cfg_a = tmp.path().join("vm-a/config");
+    fs::create_dir_all(repo_a.join("packages/app")).unwrap();
+    fs::create_dir_all(&cfg_a).unwrap();
+    create_minimal_git_repo(&repo_a);
+    let canon_a = repo_a.canonicalize().unwrap();
+
+    let db_a = cfg_a.join(waylode_lib::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+    let ledger_a = waylode_lib::terminal::session_ledger::SessionLedger::open(&db_a);
+    let row_id = ledger_a.record_spawn(waylode_lib::terminal::session_ledger::NewSessionRow {
+        terminal_id: "term-mig-1".into(),
+        launcher: "claude".into(),
+        native_id: Some("6f0a6d1e-1111-4222-8333-444455557777".into()),
+        repo_path: canon_a.to_string_lossy().into_owned(),
+        start_dir: Some(canon_a.join("packages/app").to_string_lossy().into_owned()),
+        cwd: canon_a.join("packages/app").to_string_lossy().into_owned(),
+        mode: None,
+        reopen_row_id: None,
+        parent_row_id: None,
+    });
+    assert_eq!(ledger_a.mark_app_quit(), 1);
+    drop(ledger_a);
+
+    let archive = tmp.path().join("sqlite-ledger.tar");
+    let export_rep = export_workspace(&ExportOptions {
+        repo_root: canon_a.clone(),
+        config_dir: cfg_a,
+        output_archive: archive.clone(),
+    })
+    .unwrap();
+    assert!(export_rep
+        .included_stores
+        .iter()
+        .any(|s| s == waylode_lib::terminal::session_ledger::SESSION_LEDGER_DB_FILE));
+
+    let repo_b = tmp.path().join("vm-b/moved-repo");
+    let cfg_b = tmp.path().join("vm-b/config");
+    fs::create_dir_all(repo_b.join("packages/app")).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+
+    let import_rep = import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+    })
+    .unwrap();
+    assert!(import_rep
+        .restored_stores
+        .iter()
+        .any(|s| s == waylode_lib::terminal::session_ledger::SESSION_LEDGER_DB_FILE));
+
+    let rebind_rep = rebind_workspace(&RebindOptions {
+        old_root: canon_a,
+        new_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+    })
+    .unwrap();
+    assert_eq!(rebind_rep.terminal_rows_updated, 1);
+
+    let db_b = cfg_b.join(waylode_lib::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+    let ledger_b = waylode_lib::terminal::session_ledger::SessionLedger::open(&db_b);
+    let view = ledger_b.view();
+    let offer = view
+        .offers
+        .iter()
+        .find(|o| o.row_id == row_id)
+        .expect("rebound sqlite row must exist after import + rebind");
+    assert_eq!(offer.repo_path, canon_b.to_string_lossy());
+    assert_eq!(
+        offer.start_dir.as_deref(),
+        Some(canon_b.join("packages/app").to_string_lossy().as_ref())
+    );
+    assert_eq!(offer.cwd, canon_b.join("packages/app").to_string_lossy());
 }

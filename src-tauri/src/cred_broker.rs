@@ -28,9 +28,6 @@ pub const BROKER_FD_ENV: &str = "WAYLODE_CRED_BROKER_FD";
 /// Optional scoped role token presented to the broker alongside `SO_PEERCRED`.
 pub const BROKER_TOKEN_ENV: &str = "WAYLODE_CRED_BROKER_TOKEN";
 
-/// Maximum serialized JSON frame size accepted from the broker (64 KiB).
-const MAX_FRAME_BYTES: usize = 64 * 1024;
-
 /// Whether this process is an authorized headless broker reader (`wayloded` or
 /// `waylode-mcp`). Never set by `waylode-hook` or `waylode-ptyd`.
 static BROKER_READER: AtomicBool = AtomicBool::new(false);
@@ -66,6 +63,8 @@ pub enum BrokerHealth {
 }
 
 /// Returns `true` when a broker socket path or inherited FD is configured.
+/// Always `false` off Unix, where the broker does not exist, so callers need no
+/// platform gate of their own.
 pub fn is_configured() -> bool {
     #[cfg(unix)]
     {
@@ -153,23 +152,16 @@ impl BrokerClient {
 
     /// Sub-millisecond non-blocking health probe (`op: "ping"`).
     pub fn probe(&self) -> BrokerHealth {
-        #[cfg(unix)]
-        {
-            if self.socket_path.is_none() && env_non_empty(BROKER_FD_ENV).is_none() {
-                return BrokerHealth::Unconfigured;
-            }
-            match self.send_request(&BrokerRequest::Ping, std::time::Duration::from_millis(50)) {
-                Ok(resp) if resp.ok => BrokerHealth::Ready,
-                Ok(resp) => BrokerHealth::Unavailable(
-                    resp.error
-                        .unwrap_or_else(|| "credential broker rejected health probe".into()),
-                ),
-                Err(reason) => BrokerHealth::Unavailable(reason),
-            }
+        if self.socket_path.is_none() && !is_configured() {
+            return BrokerHealth::Unconfigured;
         }
-        #[cfg(not(unix))]
-        {
-            BrokerHealth::Unconfigured
+        match self.send_request(&BrokerRequest::Ping, std::time::Duration::from_millis(50)) {
+            Ok(resp) if resp.ok => BrokerHealth::Ready,
+            Ok(resp) => BrokerHealth::Unavailable(
+                resp.error
+                    .unwrap_or_else(|| "credential broker rejected health probe".into()),
+            ),
+            Err(reason) => BrokerHealth::Unavailable(reason),
         }
     }
 
@@ -329,7 +321,7 @@ fn decode_32_bytes(raw: &str, account: &str) -> Result<Zeroizing<[u8; 32]>, Stri
 
 #[cfg(unix)]
 mod unix_transport {
-    use super::{BrokerRequest, BrokerResponse, MAX_FRAME_BYTES};
+    use super::{BrokerRequest, BrokerResponse};
     use std::io::{Read, Write};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::io::FromRawFd;
@@ -338,6 +330,9 @@ mod unix_transport {
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
     use zeroize::Zeroizing;
+
+    /// Maximum serialized JSON frame size accepted from the broker (64 KiB).
+    const MAX_FRAME_BYTES: usize = 64 * 1024;
 
     /// Verifies that `path` is a real Unix socket owned by the current effective
     /// UID with mode `0600`, inside a `0700` directory owned by the same UID.
@@ -519,7 +514,8 @@ mod tests {
             .iter()
             .filter(|p| p.file_name().is_some_and(|n| n != "cred_broker.rs"))
             .filter(|p| std::fs::read_to_string(p).unwrap().contains(&call))
-            .map(|p| p.strip_prefix(&src).unwrap().display().to_string())
+            .map(|p| p.strip_prefix(&src).unwrap().to_string_lossy())
+            .map(|p| p.replace('\\', "/"))
             .collect();
         holders.sort();
         assert_eq!(

@@ -1653,6 +1653,22 @@ pub(crate) fn injected_input() -> Option<Input> {
     INJECTED.with(|slot| slot.borrow().as_ref().map(|(input, _)| input.clone()))
 }
 
+/// Asks this thread's injected governor, if there is one, at the time of its last
+/// sample: what a test injected holds until the guard drops, however long the test
+/// takes. A real reading grows stale after [`super::FRESH_MS`].
+#[cfg(test)]
+fn ask_injected<T>(ask: impl FnOnce(&Governor, Instant) -> T) -> Option<T> {
+    INJECTED.with(|slot| {
+        slot.borrow().as_ref().map(|(_, governor)| {
+            let at = governor
+                .last
+                .as_ref()
+                .map_or_else(Instant::now, |(at, _)| *at);
+            ask(governor, at)
+        })
+    })
+}
+
 #[cfg(test)]
 pub(crate) struct Injected;
 
@@ -1697,7 +1713,7 @@ pub fn report() -> GovernorReport {
 fn governed_report() -> GovernorReport {
     let now = Instant::now();
     #[cfg(test)]
-    if let Some(report) = INJECTED.with(|slot| slot.borrow().as_ref().map(|(_, g)| g.report(now))) {
+    if let Some(report) = ask_injected(Governor::report) {
         return report;
     }
     match APP_GOVERNOR.get() {
@@ -1718,9 +1734,7 @@ pub fn shed() -> Shed {
 fn shed_now() -> Shed {
     let now = Instant::now();
     #[cfg(test)]
-    if let Some(shed) =
-        INJECTED.with(|slot| slot.borrow().as_ref().map(|(_, g)| g.verdict(now).shed))
-    {
+    if let Some(shed) = ask_injected(|governor, at| governor.verdict(at).shed) {
         return shed;
     }
     // A process with no governor (the MCP server, the daemon, a hook) sheds
@@ -1796,7 +1810,7 @@ pub fn disk_remedy_due() -> bool {
 fn in_process_governor(ask: fn(&Governor, Instant) -> bool) -> bool {
     let now = Instant::now();
     #[cfg(test)]
-    if let Some(answer) = INJECTED.with(|slot| slot.borrow().as_ref().map(|(_, g)| ask(g, now))) {
+    if let Some(answer) = ask_injected(ask) {
         return answer;
     }
     APP_GOVERNOR.get().is_some_and(|governor| {

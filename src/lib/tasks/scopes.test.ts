@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { loadTaskScopes, MAX_SCOPE_IDS } from "./scopes";
+import { loadTaskScopes, MAX_SCOPE_IDS, setTaskPlannedSymbols } from "./scopes";
 
 function scopesFor(ids: string[]) {
   return ids.map((id) => ({ id, title: `title of ${id}`, status: "in_progress", planned_files: [], agent_appended_files: [], forbidden_changes: [], allowed_commands: [] }));
@@ -40,5 +40,14 @@ describe("loadTaskScopes", () => {
   it("matches the limit the Rust command enforces", () => {
     const rust = readFileSync(new URL("../../../src-tauri/src/tasks/mod.rs", import.meta.url), "utf8");
     expect(rust).toContain(`pub const MAX_SCOPE_IDS: usize = ${MAX_SCOPE_IDS};`);
+  });
+});
+
+describe("setTaskPlannedSymbols", () => {
+  it("writes a copy of the symbols for that task and returns the store's answer", async () => {
+    const symbols = Object.freeze(["a::b"]);
+    const invokeFn = vi.fn(async () => ({ ok: true }));
+    await expect(setTaskPlannedSymbols(invokeFn as never, "/repo", "T1", symbols)).resolves.toEqual({ ok: true });
+    expect(invokeFn).toHaveBeenCalledWith("cmd_set_task_planned_symbols", { repoPath: "/repo", taskId: "T1", plannedSymbols: ["a::b"] });
   });
 });

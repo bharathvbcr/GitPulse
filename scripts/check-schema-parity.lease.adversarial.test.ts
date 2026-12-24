@@ -67,6 +67,7 @@ describe("lease judging", () => {
 describe.skipIf(process.platform === "win32")("readCliSchema lease parsing", () => {
   const dirs: string[] = [];
   afterEach(async () => { await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true }))); });
+  // Store 27 is only what the fake prints; these tests read the lease number.
   async function bin(body: string, doctor = true) {
     const dir = await mkdtemp(path.join(tmpdir(), "adv-lease-"));
     dirs.push(dir);
@@ -149,6 +150,7 @@ describe("rustConstant ignores string literals and cfg(test) items", () => {
 describe.skipIf(process.platform === "win32")("readCliSchema token boundaries", () => {
   const dirs: string[] = [];
   afterEach(async () => { await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true }))); });
+  // Store 27 is only what the fake prints; these tests read the lease number.
   async function bin(body: string, doctor = true) {
     const dir = await mkdtemp(path.join(tmpdir(), "adv-lease-"));
     dirs.push(dir);

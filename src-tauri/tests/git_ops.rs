@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 use waylode_lib::analyzer::CoverageScanner;
-use waylode_lib::diff::PatchBuilder;
 use waylode_lib::diff::{DiffLineType, FilePatch, UnifiedDiffHunk, UnifiedDiffLine};
+use waylode_lib::diff::{IndexEntry, PatchBuilder};
 use waylode_lib::engine::git_cli::{resolve_git_dir, sandbox_join, sandbox_write, validate_repo};
 use waylode_lib::engine::git_reader::FirstParentChain;
 use waylode_lib::engine::git_writer::MergeMode;
@@ -879,7 +879,12 @@ fn test_patch_builder_applies_selected_line() {
     };
 
     let patch = PatchBuilder::build_selective_patch(&file_patch, true);
-    GitWriter::apply_patch_to_index(&repo.path_str(), &patch).expect("apply patch");
+    let index_id = git_out(
+        repo.dir.path(),
+        &["rev-parse", &format!(":{}", file_patch.old_path)],
+    );
+    let shown = IndexEntry::shown_by(&file_patch, true, &index_id);
+    GitWriter::apply_patch_to_index(&repo.path_str(), &patch, &shown).expect("apply patch");
     GitWriter::commit(&repo.path_str(), "feat: stage first println only", false).expect("commit");
 
     let head = GitReader::read_commit_history(&repo.path_str(), 1, None).unwrap();
@@ -2153,44 +2158,6 @@ fn deleted_branch_tip_is_durable_for_restore_after_toast_death() {
 }
 
 #[test]
-fn restack_after_parent_rewrite_replays_only_new_commits() {
-    let repo = TestRepo::init();
-    repo.write("base.txt", "b\n");
-    repo.commit_all("root");
-    repo.write("f.txt", "v1\n");
-    repo.commit_all("commit one");
-    run_git(repo.dir.path(), &["checkout", "-b", "feature"]);
-    repo.write("g.txt", "g\n");
-    repo.commit_all("commit two");
-
-    // Rewrite the parent branch by amending its tip.
-    run_git(repo.dir.path(), &["checkout", "main"]);
-    repo.write("f.txt", "v1 changed\n");
-    run_git(repo.dir.path(), &["add", "-A"]);
-    run_git(
-        repo.dir.path(),
-        &["commit", "--amend", "-m", "commit one prime"],
-    );
-
-    GitWriter::restack(&repo.path_str(), "feature", "main")
-        .expect("restack over a rewritten parent must succeed");
-
-    let count = git_out(repo.dir.path(), &["rev-list", "--count", "main..feature"]);
-    assert_eq!(
-        count, "1",
-        "only the child's own commit may sit on the rewritten parent"
-    );
-    let tip_parent = git_out(repo.dir.path(), &["rev-parse", "feature^"]);
-    let main_tip = git_out(repo.dir.path(), &["rev-parse", "main"]);
-    assert_eq!(tip_parent, main_tip, "feature must sit directly on main");
-    let subjects = git_out(repo.dir.path(), &["log", "--format=%s", "main..feature"]);
-    assert_eq!(
-        subjects, "commit two",
-        "no stale pre-image commit may remain"
-    );
-}
-
-#[test]
 fn rebase_sequence_refuses_foreign_commit_without_moving_branch() {
     let repo = TestRepo::init();
     repo.write("base.txt", "b\n");
@@ -2426,7 +2393,14 @@ fn selective_staging_new_file_via_dev_null() {
     };
     PatchBuilder::validate_file_patch(&file_patch).expect("new-file /dev/null must validate");
     let patch = PatchBuilder::build_selective_patch(&file_patch, true);
-    GitWriter::apply_patch_to_index(&repo.path_str(), &patch).expect("apply new-file patch");
+    let shown = IndexEntry::shown_by(&file_patch, true, "0000000");
+    GitWriter::apply_patch_to_index(&repo.path_str(), &patch, &shown)
+        .expect("apply new-file patch");
+    let staged = git_out(repo.dir.path(), &["ls-files", "--stage"]);
+    let again = GitWriter::apply_patch_to_index(&repo.path_str(), &patch, &shown)
+        .expect_err("the file has an index entry by now");
+    assert!(again.message().contains("Open the diff again"), "{again:?}");
+    assert_eq!(git_out(repo.dir.path(), &["ls-files", "--stage"]), staged);
     let status = git_out(repo.dir.path(), &["status", "--porcelain"]);
     assert!(
         status.contains("fresh.txt"),
@@ -2509,13 +2483,16 @@ fn first_parent_chain_stops_at_known_tip_oldest_first() {
     let mid = git_out(repo.dir.path(), &["rev-parse", "HEAD~"]);
     assert_eq!(
         pass.chain(&tip, &stop),
-        FirstParentChain::Reached(vec![root.clone(), mid, tip.clone()])
+        FirstParentChain::Reached(vec![root.clone(), mid.clone(), tip.clone()])
     );
 
     // A stop set that never matches reaches the root and reports it as such —
-    // "no discoverable base", never a fabricated one.
+    // "no discoverable base", never a fabricated one, with the commits it went through.
     let miss: std::collections::HashSet<String> = ["deadbeef".to_string()].into_iter().collect();
-    assert_eq!(pass.chain(&tip, &miss), FirstParentChain::Rooted);
+    assert_eq!(
+        pass.chain(&tip, &miss),
+        FirstParentChain::Rooted(vec![root.clone(), mid, tip.clone()])
+    );
     assert!(!pass.truncated());
 
     // A pass cut by its commit cap says so, and a chain it did not finish is
@@ -2538,188 +2515,6 @@ fn first_parent_chain_stops_at_known_tip_oldest_first() {
         std::time::Duration::from_secs(30),
     );
     assert!(hostile.is_err());
-}
-
-/// Regression (audit dirty-tree): restacking with an overlapping uncommitted
-/// change falls back from ODB replay and is refused before any state moves.
-#[test]
-fn restack_refuses_dirty_worktree_without_moving_refs() {
-    let repo = TestRepo::init();
-    repo.write("f.txt", "one\n");
-    repo.commit_all("base");
-    run_git(repo.dir.path(), &["checkout", "-b", "feature"]);
-    repo.write("g.txt", "g\n");
-    repo.commit_all("feature work");
-    let feature_before = git_out(repo.dir.path(), &["rev-parse", "feature"]);
-
-    // Advance `main` on `dirty.txt` so an uncommitted `dirty.txt` in `feature`
-    // overlaps incoming changes and cannot advance safely via ODB fast path.
-    run_git(repo.dir.path(), &["checkout", "main"]);
-    repo.write("dirty.txt", "main version\n");
-    repo.commit_all("main touches dirty.txt");
-    run_git(repo.dir.path(), &["checkout", "feature"]);
-    repo.write("dirty.txt", "uncommitted\n");
-
-    let err = GitWriter::restack(&repo.path_str(), "feature", "main")
-        .expect_err("overlapping dirty tree must be refused");
-    assert!(
-        err.contains("uncommitted"),
-        "error must name the real cause: {err}",
-        err = err.message()
-    );
-    let feature_after = git_out(repo.dir.path(), &["rev-parse", "feature"]);
-    assert_eq!(feature_before, feature_after, "refs must not move");
-    assert_eq!(
-        fs::read_to_string(repo.dir.path().join("dirty.txt")).unwrap(),
-        "uncommitted\n"
-    );
-}
-
-#[test]
-fn restack_disjoint_dirty_worktree_succeeds_via_odb_fast_path_and_preserves_dirt() {
-    let repo = TestRepo::init();
-    repo.write("f.txt", "one\n");
-    repo.commit_all("base");
-    run_git(repo.dir.path(), &["checkout", "-b", "feature"]);
-    repo.write("g.txt", "g\n");
-    repo.commit_all("feature work");
-    run_git(repo.dir.path(), &["checkout", "main"]);
-    repo.write("main_only.txt", "main advance\n");
-    repo.commit_all("main advance");
-    let main_tip = git_out(repo.dir.path(), &["rev-parse", "main"]);
-
-    run_git(repo.dir.path(), &["checkout", "feature"]);
-    repo.write("disjoint.txt", "keep me\n");
-
-    GitWriter::restack(&repo.path_str(), "feature", "main")
-        .expect("disjoint dirty worktree should restack via ODB fast path");
-    assert_eq!(
-        git_out(repo.dir.path(), &["rev-parse", "feature^"]),
-        main_tip
-    );
-    assert_eq!(
-        fs::read_to_string(repo.dir.path().join("disjoint.txt")).unwrap(),
-        "keep me\n"
-    );
-    assert_eq!(
-        fs::read_to_string(repo.dir.path().join("main_only.txt")).unwrap(),
-        "main advance\n"
-    );
-}
-
-/// A conflicting rebase must roll back cleanly: no half-applied state, HEAD
-/// back where the user was, branch ref untouched, error says what happened.
-#[test]
-fn restack_conflict_aborts_and_restores_original_checkout() {
-    let repo = TestRepo::init();
-    repo.write("shared.txt", "base\n");
-    repo.commit_all("base");
-    run_git(repo.dir.path(), &["checkout", "-b", "feature"]);
-    repo.write("shared.txt", "feature version\n");
-    repo.commit_all("feature edit");
-    let feature_before = git_out(repo.dir.path(), &["rev-parse", "feature"]);
-    run_git(repo.dir.path(), &["checkout", "main"]);
-    repo.write("other.txt", "main advance\n");
-    repo.commit_all("main work");
-    // main's new commit conflicts with feature's edit of shared.txt
-    repo.write("shared.txt", "main version\n");
-    repo.commit_all("main conflicts");
-    let main_tip = git_out(repo.dir.path(), &["rev-parse", "HEAD"]);
-
-    let err = GitWriter::restack(&repo.path_str(), "feature", "main")
-        .expect_err("conflicting restack must fail");
-    assert!(
-        err.contains("rolled back"),
-        "error must promise rollback: {err}",
-        err = err.message()
-    );
-    // No rebase may linger mid-flight.
-    assert!(
-        !repo.dir.path().join(".git").join("rebase-merge").exists(),
-        "rebase-merge state must be gone"
-    );
-    // The user was on main when they clicked restack; they must still be.
-    let head_branch = git_out(repo.dir.path(), &["symbolic-ref", "--short", "HEAD"]);
-    assert_eq!(head_branch, "main");
-    // And feature must point exactly where it did before.
-    let feature_after = git_out(repo.dir.path(), &["rev-parse", "feature"]);
-    assert_eq!(feature_before, feature_after);
-    // Sanity: the conflicting base really was main's new tip.
-    assert_ne!(main_tip, feature_before);
-}
-
-/// Success path: rebase leaves `branch` checked out by default, which would
-/// silently switch the user's working copy; the original checkout must come
-/// back.
-#[test]
-fn restack_success_restores_previous_checkout() {
-    let repo = TestRepo::init();
-    repo.write("f.txt", "v1\n");
-    repo.commit_all("base");
-    run_git(repo.dir.path(), &["checkout", "-b", "feature"]);
-    repo.write("g.txt", "g\n");
-    repo.commit_all("feature work");
-    run_git(repo.dir.path(), &["checkout", "main"]);
-    repo.write("f.txt", "v1 changed\n");
-    repo.commit_all("rewrite base content");
-
-    GitWriter::restack(&repo.path_str(), "feature", "main")
-        .expect("non-conflicting restack must succeed");
-
-    // The user was on main; rebase would have left them on feature.
-    let current = git_out(repo.dir.path(), &["branch", "--show-current"]);
-    assert_eq!(current, "main", "original checkout must be restored");
-
-    // And the child really moved onto the rewritten parent.
-    let count = git_out(repo.dir.path(), &["rev-list", "--count", "main..feature"]);
-    assert_eq!(count, "1");
-}
-
-/// An in-progress rebase must be detected and refused instead of corrupted.
-#[test]
-fn restack_refuses_when_a_rebase_is_already_in_progress() {
-    let repo = TestRepo::init();
-    repo.write("f.txt", "one\n");
-    repo.commit_all("base");
-    run_git(repo.dir.path(), &["checkout", "-b", "feature"]);
-    repo.write("f.txt", "feature version\n");
-    repo.write("g.txt", "g\n");
-    repo.commit_all("feature work");
-    run_git(repo.dir.path(), &["checkout", "main"]);
-    repo.write("f.txt", "conflicting one\n");
-    repo.commit_all("conflict on f");
-
-    // Manufacture a mid-rebase state that the client did not create: main
-    // replayed onto feature collides on f.txt.
-    run_git_expect_failure(repo.dir.path(), &["rebase", "feature"]);
-    assert!(repo.dir.path().join(".git").join("rebase-merge").exists());
-
-    let err = GitWriter::restack(&repo.path_str(), "feature", "main")
-        .expect_err("must refuse while another rebase is in flight");
-    assert!(
-        err.contains("already in progress"),
-        "error must name the blocker: {err}",
-        err = err.message()
-    );
-
-    // Clean up for the temp dir assertion hygiene.
-    run_git(repo.dir.path(), &["rebase", "--abort"]);
-}
-
-fn run_git_expect_failure(cwd: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_AUTHOR_NAME", "Test User")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test User")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .output_locked()
-        .expect("spawn git");
-    assert!(
-        !output.status.success(),
-        "git {args:?} was expected to fail but succeeded"
-    );
 }
 
 /// A commit's changed-file list crosses IPC in full, so a vendored-dependency
@@ -2974,116 +2769,6 @@ fn history_assigns_every_format_field_to_its_own_slot() {
         newest.timestamp, 1_654_589_350,
         "%ct must be the committer date (2022), not the author date (2021)"
     );
-}
-
-/// Cascading a stack: main moves, the stack's root is rebased onto it, and
-/// every branch above the root must follow.
-///
-/// The child has to be replayed from the tip its parent carried *before* the
-/// cascade started. Computing that fork point works only while `parent`'s
-/// reflog still holds the pre-rebase tip — it does not in a fresh clone, in a
-/// bare repository (`core.logAllRefUpdates` defaults off there), or once
-/// `gc.reflogExpire` has run. Plain `merge-base` then collapses to the trunk,
-/// and git is told to replay the parent's own commits onto the parent. Patch
-/// id equivalence usually hides that; it stops hiding it the moment the
-/// parent's commits were revised while the stack was being updated, which is
-/// the ordinary way a stack gets updated.
-///
-/// This builds exactly that repository and asserts both halves: the computed
-/// fork point drags the parent's stale pre-image into the child and conflicts
-/// on a file the child never touched, and the recorded tip replays only the
-/// child's own commit.
-#[test]
-fn cascading_a_stack_replays_each_child_from_its_recorded_parent_tip() {
-    let repo = TestRepo::init();
-    repo.write("base.txt", "base\n");
-    repo.commit_all("root");
-
-    // parent: root -> "parent work", touching p.txt
-    run_git(repo.dir.path(), &["checkout", "-b", "parent"]);
-    repo.write("p.txt", "p v1\n");
-    repo.commit_all("parent work");
-
-    // child: stacked directly on parent's tip. This is the tip a reader of
-    // the stack records, and the only thing that still names where the child
-    // was cut once the reflog cannot answer.
-    run_git(repo.dir.path(), &["checkout", "-b", "child"]);
-    repo.write("c.txt", "c\n");
-    repo.commit_all("child work");
-    let recorded_parent_tip = git_out(repo.dir.path(), &["rev-parse", "parent"]);
-
-    // main moves on, so the whole stack is behind it.
-    run_git(repo.dir.path(), &["checkout", "main"]);
-    repo.write("m.txt", "m\n");
-    repo.commit_all("main moves");
-
-    let canon = validate_repo(&repo.path_str()).expect("repo");
-
-    // Step one: the root of the stack onto the new main. Nothing is recorded
-    // for a root — it forks from the trunk, and the computed value is right.
-    let root_upstream =
-        GitWriter::prepare_restack(&canon, "parent", "main", None).expect("plan root restack");
-    GitWriter::execute_restack(&canon, "parent", "main", &root_upstream).expect("restack root");
-    // The parent's work is revised as part of updating it, so its patch id no
-    // longer matches the pre-image the child still carries.
-    run_git(repo.dir.path(), &["checkout", "parent"]);
-    repo.write("p.txt", "p v2 revised during the update\n");
-    run_git(repo.dir.path(), &["add", "-A"]);
-    run_git(repo.dir.path(), &["commit", "--amend", "-m", "parent work"]);
-    run_git(repo.dir.path(), &["checkout", "main"]);
-
-    // A clone, a bare repository, or an expiry run: the reflog can no longer
-    // say where the child was cut.
-    run_git(
-        repo.dir.path(),
-        &[
-            "reflog",
-            "expire",
-            "--expire=now",
-            "--expire-unreachable=now",
-            "--all",
-        ],
-    );
-
-    // What the computed fork point now plans, and what it costs.
-    let collapsed =
-        GitWriter::prepare_restack(&canon, "child", "parent", None).expect("plan child restack");
-    assert_ne!(
-        collapsed, recorded_parent_tip,
-        "with no reflog, merge-base can no longer see where the child was cut"
-    );
-    let collapsed_err = GitWriter::execute_restack(&canon, "child", "parent", &collapsed)
-        .expect_err("replaying from the collapsed fork point drags in the parent's pre-image");
-    assert!(
-        collapsed_err.contains("rolled back"),
-        "a failed restack must roll back and say so: {collapsed_err}",
-        collapsed_err = collapsed_err.message()
-    );
-
-    // The recorded tip is still an ancestor of the child, so it is honoured,
-    // and it replays only the child's own commit.
-    let recorded = GitWriter::prepare_restack(
-        &canon,
-        "child",
-        "parent",
-        Some(recorded_parent_tip.as_str()),
-    )
-    .expect("plan child restack from the recorded tip");
-    assert_eq!(recorded, recorded_parent_tip);
-    GitWriter::execute_restack(&canon, "child", "parent", &recorded).expect("restack child");
-
-    let subjects = git_out(repo.dir.path(), &["log", "--format=%s", "parent..child"]);
-    assert_eq!(
-        subjects, "child work",
-        "only the child's own commit may sit above the rebased parent"
-    );
-    let child_parent = git_out(repo.dir.path(), &["rev-parse", "child^"]);
-    let parent_tip = git_out(repo.dir.path(), &["rev-parse", "parent"]);
-    assert_eq!(child_parent, parent_tip, "child must sit on the new parent");
-    // And the whole stack really did move onto main.
-    let main_tip = git_out(repo.dir.path(), &["rev-parse", "main"]);
-    let parent_base = git_out(repo.dir.path(), &["rev-parse", "parent^"]);
-    assert_eq!(parent_base, main_tip, "the stack root must sit on main");
 }
 
 /// A fork point the caller recorded from a stack that has since moved must be

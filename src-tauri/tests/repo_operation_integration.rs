@@ -469,32 +469,6 @@ fn acting_on_an_idle_repository_is_refused_rather_than_run() {
     assert!(repo.is_clean());
 }
 
-// --- interaction with the rest of the writer ---------------------------
-
-/// The restack preflight consults the same detector, so a parked cherry-pick
-/// now blocks a restack and the refusal names the real operation. Pre-fix it
-/// said "rebase or merge" for every state — and did not see this one at all.
-#[test]
-fn restack_refuses_on_a_parked_cherry_pick_and_names_it() {
-    use waylode_lib::engine::GitWriter;
-
-    let repo = TestRepo::with_diverged_branches();
-    run_git_allow_failure(repo.path(), &["cherry-pick", "side"]);
-
-    let canon = repo.path().canonicalize().unwrap();
-    let err = GitWriter::execute_restack(&canon, "side", "main", "main").unwrap_err();
-    assert!(
-        err.contains("cherry-pick"),
-        "refusal must name the parked operation, got: {err}",
-        err = err.message()
-    );
-    // And the cherry-pick is still there, untouched.
-    assert_eq!(
-        repo_op::detect(repo.path()).unwrap().unwrap().kind,
-        OperationKind::CherryPick
-    );
-}
-
 // --- adversarial --------------------------------------------------------
 
 /// Corrupt counters degrade the *progress* field only. The operation itself

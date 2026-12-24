@@ -737,6 +737,42 @@ fn open_in_editor(
     )
 }
 
+/// Custom templates the person allowed since the app started.
+static ALLOWED_TEMPLATES: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Admits `choice` for a request from the webview. A preset names a launcher this
+/// module chose; a custom template names any program with any arguments, so the
+/// person approves its exact text once per run of the app, through `confirm`
+/// ([`super::confirm::native`] in production), which page script cannot answer.
+fn admit_choice(
+    choice: &EditorChoice,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<(), CommandError> {
+    let EditorChoice::Custom(template) = choice else {
+        return Ok(());
+    };
+    parse_custom_template(template)?;
+    let allowed = || {
+        ALLOWED_TEMPLATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if allowed().contains(template) {
+        return Ok(());
+    }
+    let message = format!(
+        "Waylode will run this command to open files until it quits:\n\n{}\n\n\
+         Allow it only if you set this command yourself.",
+        crate::tool_config::format_launcher_arg_for_prompt(template)
+    );
+    if !confirm("Run your custom editor command?", &message) {
+        return Err("The custom editor command was not allowed, so nothing was opened.".into());
+    }
+    allowed().insert(template.clone());
+    Ok(())
+}
+
 /// Opens a repo-relative file in the user's editor, at `line` (and `column`)
 /// when given, both 1-based.
 ///
@@ -752,15 +788,10 @@ pub async fn cmd_open_in_editor(
 ) -> Result<(), IpcError> {
     crate::commands::off_thread(move || {
         let target = super::shell::resolve_trusted(&repo, &relative)?;
+        let editor = editor.unwrap_or_default();
+        admit_choice(&editor, &super::confirm::native)?;
         process::mark_user_action(&repo);
-        open_in_editor(
-            Some(&repo),
-            &target,
-            &relative,
-            editor.unwrap_or_default(),
-            line,
-            column,
-        )
+        open_in_editor(Some(&repo), &target, &relative, editor, line, column)
     })
     .await
 }
@@ -1446,6 +1477,31 @@ mod tests {
             assert_eq!(editor.args("/r/a.rs", Some(12), Some(3)), expected);
             assert_eq!(editor.args("/r/a.rs", None, None), vec!["/r/a.rs"]);
         }
+    }
+
+    #[test]
+    fn a_custom_template_runs_only_after_the_person_allows_its_exact_text() {
+        let custom = |text: &str| EditorChoice::Custom(text.to_owned());
+        let never = |_: &str, _: &str| -> bool { panic!("must not ask") };
+        let template = "admit-test-editor --line {line} {file}";
+
+        admit_choice(&EditorChoice::Vscode, &never).expect("presets need no answer");
+        assert!(admit_choice(&custom("ed 'unclosed"), &never).is_err());
+
+        assert!(admit_choice(&custom(template), &|_, _| false).is_err());
+        let asked = RefCell::new(String::new());
+        admit_choice(&custom(template), &|_, body| {
+            *asked.borrow_mut() = body.to_owned();
+            true
+        })
+        .expect("allowed after a refusal is asked again");
+        assert!(asked.borrow().contains(template), "{}", asked.borrow());
+
+        admit_choice(&custom(template), &never).expect("asked once");
+        assert!(
+            admit_choice(&custom("admit-test-editor -c evil {file}"), &|_, _| false).is_err(),
+            "a changed template is a new question"
+        );
     }
 
     #[test]

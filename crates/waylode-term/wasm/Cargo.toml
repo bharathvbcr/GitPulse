@@ -1,0 +1,16 @@
+[package]
+name = "waylode-term-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "The terminal engine as a WebAssembly module: one pane's grid, view and frame behind a C ABI"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+waylode-term-core = { path = "../core" }
+waylode-term-glyphs = { path = "../glyphs" }
+waylode-term-vt = { path = "../vt" }

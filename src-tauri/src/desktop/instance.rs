@@ -692,13 +692,24 @@ impl Ack {
 pub struct Paths {
     pub lock: PathBuf,
     pub socket: PathBuf,
+    /// Folders where an earlier build of this profile's app keeps its lock,
+    /// and its mailbox beside it.
+    pub earlier: Vec<PathBuf>,
 }
 
 impl Paths {
+    /// The mailbox is in `dir`; so is the lock, except in the person's own
+    /// profile on Linux (`path_layout::lock_dir`).
     pub fn in_dir(dir: &Path) -> Self {
+        let own = crate::path_layout::runtime_dir();
+        let mut locks = crate::path_layout::owner_lock_dirs(dir, own, "").into_iter();
         Self {
-            lock: dir.join(LOCK_FILE),
+            lock: locks
+                .next()
+                .unwrap_or_else(|| dir.to_path_buf())
+                .join(LOCK_FILE),
             socket: dir.join(SOCKET_FILE),
+            earlier: locks.collect(),
         }
     }
 

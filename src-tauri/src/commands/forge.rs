@@ -444,6 +444,7 @@ pub async fn cmd_github_pr_action(
             _ => None,
         };
         let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
+        let stdin = crate::github::pr_action_stdin(&action)?;
         let coordinator = crate::github::PrCoordinator::for_repo(&repo_path);
         match action {
             crate::github::PrAction::Create {
@@ -480,7 +481,7 @@ pub async fn cmd_github_pr_action(
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        let output = crate::github::run_pr_action(&repo_path, &argv, stdin.as_deref())?;
         crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);
         Ok(Guarded { policy, output })
     })

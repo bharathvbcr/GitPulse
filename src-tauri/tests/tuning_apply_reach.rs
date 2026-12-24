@@ -146,9 +146,20 @@ fn mcp_hooks_ingest_and_timers_never_name_the_apply() {
         "tuning_plan",
         "tuning_runnable",
     ];
+    // The one test in these folders that names it: it shows that no tool and no
+    // hook may ask for these settings. It must stay out of the app.
+    let shows_it = "harness/host_route_tests.rs";
+    let declared = std::fs::read_to_string(root.join("harness/host_route.rs")).unwrap();
+    assert!(
+        declared.contains("#[cfg(test)]\n#[path = \"host_route_tests.rs\"]\n"),
+        "{shows_it} is no longer compiled for tests only"
+    );
     let mut hits = Vec::new();
     for path in all {
         let rel = rel(&path, &root);
+        if rel == shows_it {
+            continue;
+        }
         if !forbidden_dirs
             .iter()
             .any(|d| rel.starts_with(d) || rel == *d)

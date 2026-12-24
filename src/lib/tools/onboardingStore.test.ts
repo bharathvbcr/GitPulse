@@ -25,6 +25,7 @@ import {
   setWizardStep,
   setWizardTool,
   setWizardPreset,
+  seedToolConfig,
 } from "./onboardingStore";
 import { bestInstallRung } from "./externalTools";
 
@@ -1174,5 +1175,81 @@ describe("bestInstallRung & stack install", () => {
     expect(get(onboardingStore.stackInstall).active).toBe(false);
     const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toHaveLength(2);
+  });
+});
+
+describe("Quick Install with DevMap already present", () => {
+  const toolStatus = (devmap: boolean, manvi: boolean) => ({
+    devmap: { tool: "devmap", installed: devmap, install_ready: true, analysis_install_ready: true },
+    manvi: { tool: "manvi", installed: manvi, install_ready: true },
+  });
+  const suiteOf = (ids: string[], installed: boolean) => ({
+    suite: { components: ids.map((id) => ({ id, installed })), presets: [], complete: installed },
+    doctor: null,
+    doctor_reason: null,
+    warnings: [],
+  });
+
+  function host(status: unknown, suite: unknown) {
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      const tool = (args as { tool?: string } | undefined)?.tool;
+      if (cmd === "cmd_external_tools_status") return status;
+      if (cmd === "cmd_devcouncil_suite_status") return suite;
+      if (cmd === "cmd_tool_ladder") return { tool, rungs: [] };
+      if (cmd === "cmd_external_tool_install") return { tool, ok: true };
+      if (cmd === "cmd_tool_verify") return { tool, ok: true };
+      return {};
+    });
+  }
+  const installed = () =>
+    vi.mocked(invoke).mock.calls
+      .filter(([cmd]) => cmd === "cmd_external_tool_install")
+      .map(([, args]) => (args as { tool: string }).tool);
+
+  beforeEach(() => {
+    onboardingStore.status.set(null);
+    onboardingStore.suite.set(null);
+    onboardingStore.stackInstall.set({ active: false, currentLabel: null, completed: [], failures: [] });
+  });
+
+  it.each([
+    ["a missing analysis component", suiteOf(["dcstore", "dcverify", "dcgrep"], false)],
+    ["a suite report that lists no analysis component", suiteOf([], true)],
+  ])("installs the analysis suite for %s and only verifies Manvi", async (_name, suite) => {
+    host(toolStatus(true, true), suite);
+    await expect(runInstallStack({ devcouncilPreset: "analysis" })).resolves.toBe(true);
+    expect(installed()).toEqual(["devmap"]);
+    expect(get(onboardingStore.stackInstall)).toMatchObject({ completed: ["devmap", "manvi"], failures: [] });
+    expect(get(onboardingStore.verifyByTool).manvi?.ok).toBe(true);
+  });
+
+  it("installs nothing when every analysis component is present", async () => {
+    host(toolStatus(true, true), suiteOf(["dcstore", "dcverify", "dcgrep"], true));
+    await expect(runInstallStack({ devcouncilPreset: "analysis" })).resolves.toBe(true);
+    expect(installed()).toEqual([]);
+  });
+});
+
+describe("boot seeding and progress listener failures", () => {
+  it("seedToolConfig publishes the boot snapshot without reading the host", () => {
+    const view = { config: { onboarding: { dismissed: true } } } as never;
+    seedToolConfig(view);
+    expect(get(onboardingStore.config)).toBe(view);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("opens the wizard even when the progress listener cannot register, and retries next time", async () => {
+    vi.resetModules();
+    const { listen } = await import("@tauri-apps/api/event");
+    vi.mocked(listen).mockClear();
+    vi.mocked(listen).mockRejectedValueOnce(new Error("no event bridge"));
+    vi.mocked(invoke).mockResolvedValue({});
+    const fresh = await import("./onboardingStore");
+    fresh.openSetupWizard("devmap");
+    await flush();
+    expect(get(fresh.onboardingStore.wizard).open).toBe(true);
+    fresh.openSetupWizard("devmap");
+    await flush();
+    expect(listen).toHaveBeenCalledTimes(2);
   });
 });

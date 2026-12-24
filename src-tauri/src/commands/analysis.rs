@@ -184,7 +184,7 @@ pub async fn cmd_commit_graph_write(
             )
             .into());
         }
-        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let policy = guard_argv(&repo_path, &argv.line())?;
         let output = GitWriter::commit_graph_write(&repo_path, &argv)?;
         Ok(Guarded { policy, output })
     })
@@ -236,7 +236,10 @@ pub async fn cmd_tuning_apply(
         }
         let mut policy = no_git_verdict();
         for argv in &runnable {
-            policy = guard(&repo_path, &GitWriter::argv_refs(argv))?;
+            policy = match crate::storage::repo_tuning::command_for(argv) {
+                Some(command) => guard_argv(&repo_path, &command.line())?,
+                None => guard(&repo_path, &GitWriter::argv_refs(argv))?,
+            };
         }
         let output = crate::engine::tuning_apply::tuning_apply(&repo_path, &changes, &runnable)?;
         Ok(Guarded { policy, output })

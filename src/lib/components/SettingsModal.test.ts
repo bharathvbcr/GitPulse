@@ -17,6 +17,7 @@ import { viewNavItemFor } from "../views/viewNav";
 import { interfaceStore } from "../stores/interfaceStore";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import { MANVI_FOCUS_LIST } from "../ui/manviFocus";
+import { updaterChannelStatus, type InstallKind } from "../updates/updaterClient";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "SettingsModal.svelte"),
@@ -844,6 +845,78 @@ describe("SettingsModal Updates panel", () => {
     expect(source).toContain("formatChecksumsCommand");
     expect(source).toContain("SHA256SUMS.txt");
   });
+
+  const updatesPanelFor = (install_kind: InstallKind, self_swap_supported: boolean) => {
+    updaterChannelStatus.set({
+      current_version: "1.0.0",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/channel.json",
+      ptyd_preserves_terminals: true,
+      install_kind,
+      self_swap_supported,
+      staged_version: "1.1.0",
+    });
+    try {
+      return panel(open(), "updates");
+    } finally {
+      updaterChannelStatus.set(null);
+    }
+  };
+  const inPlaceActions = ["stage", "readiness", "apply", "rollback"];
+
+  it.each([
+    ["mac_os_app_bundle", false],
+    ["mac_os_app_bundle", true],
+    ["mac_os_translocated", false],
+    ["windows_nsis", false],
+    ["windows_msi", false],
+    ["linux_app_image", false],
+    ["package_managed_deb", false],
+    ["package_managed_rpm", false],
+    ["unknown", false],
+  ] as const)("shows %s (self_swap_supported %s) the release page and no apply button", (kind, supported) => {
+    const shown = updatesPanelFor(kind, supported);
+    for (const action of inPlaceActions) expect(shown, action).not.toContain(`data-updater-action="${action}"`);
+    expect(shown).not.toContain("Apply staged update");
+    expect(shown).not.toContain("staged v1.1.0");
+    expect(shown).toContain('data-updater-action="release-page"');
+  });
+
+  it("shows no apply button before the install kind is known", () => {
+    expect(updates).not.toContain("Apply staged update");
+    expect(updates).toContain('data-updater-action="release-page"');
+  });
+
+  it("renders Signed in-app updater card with OSS-only channels, ptyd preservation note, and staged controls without Labs channels", () => {
+    const updates = updatesPanelFor("linux_headless_suite", true);
+    expect(updates).toContain('data-updater-panel="oss"');
+    expect(updates).toContain("Signed in-app updater");
+    expect(updates).toContain('data-updater-channel="oss-stable"');
+    expect(updates).toContain('data-updater-channel="oss-beta"');
+    expect(updates).not.toContain("labs-stable");
+    expect(updates).not.toContain("labs-beta");
+    expect(updates).toContain("waylode-ptyd preserves terminal sessions across restart.");
+    expect(updates).toContain('data-updater-action="stage"');
+    expect(updates).toContain('data-updater-action="readiness"');
+    expect(updates).toContain('data-updater-action="apply"');
+    expect(updates).toContain('data-updater-action="rollback"');
+  });
+
+  it("wires all updaterClient operations, self-swap and readiness gating, and GitHub Releases error fallback", () => {
+    expect(source).toContain("getUpdaterChannelStatus");
+    expect(source).toContain("setUpdaterChannel");
+    expect(source).toContain("stageVerifiedUpdate");
+    expect(source).toContain("getUpdaterReadiness");
+    expect(source).toContain("applyStagedUpdate");
+    expect(source).toContain("rollbackLastUpdateSwap");
+    expect(source).toContain("onUpdaterStatusChanged");
+    expect(source).toContain("updateChannelMatches");
+    expect(source).toContain("canUpdateInPlace(updaterChannelInfo)");
+    expect(source).toContain("applyStagedDisabled");
+    expect(source).toContain("updaterReadiness?.ready_to_restart === false");
+    expect(source).toContain("Open GitHub Releases");
+  });
 });
 
 describe("SettingsModal Keep Awake panel", () => {
@@ -933,7 +1006,7 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const tab = body.slice(body.indexOf('id="settings-tab-graph"'));
     const tag = tab.slice(0, tab.indexOf(">"));
     expect(tag).toContain(
-      asRendered("Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
+      asRendered("Commit graph\nGraph: Graph width, Refs drawn, Branch & remote cap, Collapse linear runs\nAuthors: Author avatars, GitHub profile pictures"),
     );
   });
 

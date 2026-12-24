@@ -19,14 +19,12 @@
 //! - Broker Unix socket paths are validated against symlinks and path traversal
 //!   before any Seatbelt or bubblewrap allow rule is emitted.
 
-use crate::procguard::LockedSpawn;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -52,6 +50,11 @@ const MAX_REQUEST_LINE_BYTES: usize = 1536 * 1024;
 const MAX_CONCURRENT_SIGNING_CONNS: usize = 32;
 const SIGNING_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const HOST_SIGN_TIMEOUT: Duration = Duration::from_secs(15);
+/// `gpg` may ask the person for a passphrase first.
+const HOST_GPG_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a request waits for its signature: longer than any host signer has,
+/// so the signer's own answer arrives.
+const SIGNING_ANSWER_TIMEOUT: Duration = Duration::from_secs(135);
 
 static SIGNING_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -193,12 +196,14 @@ pub fn validate_broker_socket_path(path: &Path) -> Result<PathBuf, String> {
             "Fail-closed: broker socket path must be absolute: {raw}"
         ));
     }
-    for comp in path.components() {
-        if matches!(comp, Component::ParentDir | Component::CurDir) {
-            return Err(format!(
-                "Fail-closed: broker socket path must not contain traversal components: {raw}"
-            ));
-        }
+    // On the text: `Path::components` drops a `.` anywhere but at the start.
+    if raw
+        .split(std::path::is_separator)
+        .any(|part| part == "." || part == "..")
+    {
+        return Err(format!(
+            "Fail-closed: broker socket path must not contain traversal components: {raw}"
+        ));
     }
     // Check every prefix along the path for symlinks so a symlinked parent
     // directory or symlinked socket entry cannot redirect the sandbox rule.
@@ -547,7 +552,9 @@ impl HostSigner {
             Self::SshKeygen { key_path, program } => {
                 sign_with_ssh_keygen(program, key_path, payload)
             }
-            Self::Gpg { key_id, program } => sign_with_gpg(program, key_id.as_deref(), payload),
+            Self::Gpg { key_id, program } => {
+                sign_with_gpg(program, key_id.as_deref(), payload, HOST_GPG_TIMEOUT)
+            }
         }
     }
 }
@@ -629,27 +636,25 @@ fn sign_with_gpg(
     program: &Path,
     key_id: Option<&str>,
     payload: &[u8],
+    timeout: Duration,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
-    let mut cmd = Command::new(program);
-    cmd.args(["--status-fd=2", "-bsa"]);
-    if let Some(key) = key_id.filter(|k| !k.trim().is_empty()) {
-        cmd.arg("-u").arg(key.trim());
+    let program = program
+        .to_str()
+        .ok_or_else(|| "gpg program path is not valid UTF-8".to_owned())?;
+    let mut args = vec!["--status-fd=2", "-bsa"];
+    if let Some(key) = key_id.map(str::trim).filter(|k| !k.is_empty()) {
+        args.extend(["-u", key]);
     }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn_locked()
-        .map_err(|e| format!("host gpg spawn failed: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(payload)
-            .map_err(|e| format!("failed writing payload to host gpg: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("host gpg wait failed: {e}"))?;
-    if !out.status.success() {
+    let out = crate::engine::process::capture_command_with_stdin(
+        program,
+        &args,
+        None,
+        timeout,
+        &[],
+        payload,
+    )
+    .map_err(|e| format!("host gpg did not sign: {}", e.message()))?;
+    if !out.success {
         return Err(format!(
             "host gpg failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
@@ -797,20 +802,20 @@ pub async fn start_signing_broker_unix(
 }
 
 impl SigningBrokerServer {
+    /// Answers until the lane's handle is shut down or dropped. The connections
+    /// are this future's: those still open end with it, and one that is done is
+    /// let go of while it runs.
     pub async fn serve(mut self) {
+        let mut open = tokio::task::JoinSet::new();
         loop {
             match &self.listener {
                 BrokerListener::Tcp(listener) => {
                     tokio::select! {
                         _ = &mut self.shutdown_rx => break,
+                        Some(ended) = open.join_next(), if !open.is_empty() => note_ended(ended),
                         res = listener.accept() => {
                             if let Ok((stream, _)) = res {
-                                let cfg = Arc::clone(&self.config);
-                                let sem = Arc::clone(&self.conn_sem);
-                                tokio::spawn(async move {
-                                    let Ok(_permit) = sem.acquire_owned().await else { return; };
-                                    handle_signing_connection(stream, cfg).await;
-                                });
+                                open.spawn(self.connection(stream));
                             }
                         }
                     }
@@ -819,19 +824,38 @@ impl SigningBrokerServer {
                 BrokerListener::Unix(listener) => {
                     tokio::select! {
                         _ = &mut self.shutdown_rx => break,
+                        Some(ended) = open.join_next(), if !open.is_empty() => note_ended(ended),
                         res = listener.accept() => {
                             if let Ok((stream, _)) = res {
-                                let cfg = Arc::clone(&self.config);
-                                let sem = Arc::clone(&self.conn_sem);
-                                tokio::spawn(async move {
-                                    let Ok(_permit) = sem.acquire_owned().await else { return; };
-                                    handle_signing_connection(stream, cfg).await;
-                                });
+                                open.spawn(self.connection(stream));
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn connection<S>(&self, stream: S) -> impl std::future::Future<Output = ()> + Send + 'static
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let cfg = Arc::clone(&self.config);
+        let sem = Arc::clone(&self.conn_sem);
+        async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            handle_signing_connection(stream, cfg).await;
+        }
+    }
+}
+
+/// A connection that panicked is said in Diagnostics like any other thread.
+fn note_ended(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = ended {
+        if error.is_panic() {
+            crate::supervisor::note_stopped("git signing broker", &*error.into_panic());
         }
     }
 }
@@ -1211,7 +1235,7 @@ fn send_signing_request(
         {
             let mut stream = std::os::unix::net::UnixStream::connect(sock)
                 .map_err(|e| format!("cannot connect to signing broker socket: {e}"))?;
-            let _ = stream.set_read_timeout(Some(SIGNING_IO_TIMEOUT));
+            let _ = stream.set_read_timeout(Some(SIGNING_ANSWER_TIMEOUT));
             let _ = stream.set_write_timeout(Some(SIGNING_IO_TIMEOUT));
             stream
                 .write_all(&line)
@@ -1233,7 +1257,7 @@ fn send_signing_request(
         let addr = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
         let mut stream = std::net::TcpStream::connect(addr)
             .map_err(|e| format!("cannot connect to signing broker TCP endpoint: {e}"))?;
-        let _ = stream.set_read_timeout(Some(SIGNING_IO_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(SIGNING_ANSWER_TIMEOUT));
         let _ = stream.set_write_timeout(Some(SIGNING_IO_TIMEOUT));
         stream
             .write_all(&line)
@@ -1260,7 +1284,48 @@ fn send_signing_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::git_in;
+    use crate::procguard::LockedSpawn as _;
+    use std::process::Command;
+
+    #[cfg(unix)]
+    fn fake_gpg(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let gpg = dir.join("gpg");
+        std::fs::write(&gpg, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        gpg
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_gpg_is_given_the_payload_and_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpg = fake_gpg(dir.path(), "cat; echo \" $*\"; echo SIG_CREATED >&2");
+        let (signature, status) =
+            sign_with_gpg(&gpg, Some(" KEY "), b"payload", HOST_GPG_TIMEOUT).expect("signed");
+        assert_eq!(
+            String::from_utf8_lossy(&signature),
+            "payload --status-fd=2 -bsa -u KEY\n"
+        );
+        assert_eq!(status.as_deref(), Some(b"SIG_CREATED\n".as_slice()));
+    }
+
+    /// A signer that never answers is stopped, as the SSH signer is.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_gpg_that_never_answers_is_stopped_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpg = fake_gpg(dir.path(), "exec sleep 600");
+        let asked = std::time::Instant::now();
+        let refused = sign_with_gpg(&gpg, None, b"payload", Duration::from_secs(1))
+            .expect_err("no signature was made");
+        assert!(refused.contains("host gpg did not sign"), "{refused}");
+        assert!(
+            asked.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(120)),
+            "waited {:?} for a signer with a one second deadline",
+            asked.elapsed()
+        );
+    }
 
     #[test]
     fn validates_commit_and_tag_payloads_and_rejects_non_git_data() {
@@ -1310,6 +1375,13 @@ mod tests {
             let clean_canon = real_dir.canonicalize().unwrap().join("broker.sock");
             assert!(validate_broker_socket_path(&clean_canon).is_ok());
             let _ = clean;
+            // The same directory, no symlink in it: only the spelling is wrong.
+            let dir = real_dir.canonicalize().unwrap();
+            for spelled in ["./broker.sock", "../real/broker.sock", "broker.sock/."] {
+                let path = PathBuf::from(format!("{}/{spelled}", dir.display()));
+                let err = validate_broker_socket_path(&path).unwrap_err();
+                assert!(err.contains("traversal"), "{spelled}: {err}");
+            }
         }
     }
 
@@ -1406,6 +1478,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_commit_signed_via_host_broker_without_ssh_auth_sock() {
+        use crate::test_support::git_in;
+
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

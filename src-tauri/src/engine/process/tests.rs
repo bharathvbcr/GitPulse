@@ -2876,6 +2876,61 @@ fn extended_child_path_appends_missing_fallback_dirs_only() {
     assert_eq!(count, 1, "must not duplicate an existing entry");
 }
 
+#[test]
+#[cfg(unix)]
+fn extended_child_path_includes_absolute_waylode_bin_dir_and_ignores_relative() {
+    let serial = crate::test_support::env::env_serial();
+    let home = tempfile::TempDir::new().unwrap();
+    let suite_dir = home.path().join("relocated-suite-bin");
+
+    // Absolute WAYLODE_BIN_DIR is included and deduplicated.
+    {
+        let _env = crate::test_support::env::bind_env(&serial).set(
+            crate::tool_install::companion::WAYLODE_BIN_DIR_ENV,
+            &suite_dir,
+        );
+        let extended = extended_child_path(
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(home.path().as_os_str()),
+        )
+        .expect("join must succeed");
+        let entries: Vec<PathBuf> = std::env::split_paths(&extended).collect();
+        assert!(
+            entries.contains(&suite_dir),
+            "absolute WAYLODE_BIN_DIR must be included: {entries:?}"
+        );
+
+        let already = format!("/usr/bin:{}", suite_dir.display());
+        let deduped = extended_child_path(
+            Some(std::ffi::OsStr::new(&already)),
+            Some(home.path().as_os_str()),
+        )
+        .expect("join must succeed");
+        let count = std::env::split_paths(&deduped)
+            .filter(|p| p == &suite_dir)
+            .count();
+        assert_eq!(count, 1, "WAYLODE_BIN_DIR must not be duplicated");
+    }
+
+    // Relative WAYLODE_BIN_DIR is ignored.
+    {
+        let _env = crate::test_support::env::bind_env(&serial).set(
+            crate::tool_install::companion::WAYLODE_BIN_DIR_ENV,
+            "./rel-suite-bin",
+        );
+        let extended = extended_child_path(
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(home.path().as_os_str()),
+        )
+        .expect("join must succeed");
+        let entries: Vec<PathBuf> = std::env::split_paths(&extended).collect();
+        assert!(
+            entries.iter().all(|e| e.is_absolute()),
+            "relative WAYLODE_BIN_DIR must never enter PATH: {entries:?}"
+        );
+    }
+}
+
 /// An explicit caller-provided PATH (via `extra_env`) outranks the child
 /// PATH extension — the extension only fills an absent decision.
 #[test]

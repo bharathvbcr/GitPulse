@@ -23,6 +23,15 @@ afterEach(() => resetHostPlatformForTests());
 const MAC_GLYPHS = /[⌘⌥⌃]/;
 
 describe("shortcut reference per host", () => {
+  it("lists the Repository menu's Push chord on macOS only, where the menu binds it", () => {
+    expect(bodyFor("macos")).toContain("Push to remote (Repository menu)");
+    for (const os of ["windows", "linux"] as const) {
+      const body = bodyFor(os);
+      expect(body).toContain("Pull from remote");
+      expect(body).not.toContain("Push to remote (Repository menu)");
+    }
+  });
+
   it.each<HostOS>(["windows", "linux", "unknown"])("prints no macOS glyph on %s", (os) => {
     const body = bodyFor(os);
     // Sanity: the dialog really rendered its rows, so a pass cannot come from

@@ -80,6 +80,7 @@
     redactDiagnosticText,
     staleBuildNote,
   } from "../diagnostics/diagnostics";
+  import { terminalEngineStatus, withTerminalEngineSection } from "../terminal/engineStatus";
   import {
     backdropFade,
     backdropFadeOut,
@@ -218,6 +219,7 @@
   function daemonNoticeFor(status: DaemonStatus): string | null {
     if (status.error) return `The attribution daemon couldn't be checked: ${redactDiagnosticText(String(status.error))}`;
     if (!status.running || !status.mismatch) return null;
+    if (status.legacy) return `The old gitpulsed daemon (${redactDiagnosticText(String(status.version ?? "unknown"))}) is still running${status.pid ? ` as pid ${status.pid}` : ""}. Quit it: wayloded won't start while it runs, because both record the same history.`;
     return `A wayloded daemon from another version (${redactDiagnosticText(String(status.version ?? "unknown"))}, this app is ${redactDiagnosticText(String(status.app_version))}) is running${status.pid ? ` as pid ${status.pid}` : ""}. Restart it so it writes with this version's rules.`;
   }
 
@@ -414,6 +416,7 @@
   /** The full report from what is loaded now: frontend ring, backend tails, durable tail. */
   function assembleReport(): string {
     let report = withBackendLogSection(formatDiagnosticReport($diagnostics, new Date(), APP_VERSION, $diagnosticHealth), backendLines);
+    report = withTerminalEngineSection(report, $terminalEngineStatus);
     if (memoryReadError) {
       report = [
         report,
