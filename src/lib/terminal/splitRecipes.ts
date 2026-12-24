@@ -26,6 +26,8 @@ export interface SplitRecipePaneSpec {
   readonly label: string;
   readonly launcher: TabKind;
   readonly initialCommand?: string;
+  /** The command is known to be one and runs. Absent in recipes saved when it could be a guess from the screen: it is inserted. */
+  readonly runs?: true;
 }
 
 export interface SavedSplitRecipe {
@@ -90,7 +92,7 @@ export function sanitizeSavedSplitRecipes(raw: unknown): SavedSplitRecipe[] {
         label: typeof pane.label === "string" && pane.label.trim() ? pane.label.trim().slice(0, 64) : pane.launcher,
         launcher: pane.launcher,
         ...(typeof pane.initialCommand === "string" && pane.initialCommand.trim()
-          ? { initialCommand: pane.initialCommand.trim() }
+          ? { initialCommand: pane.initialCommand.trim(), ...(pane.runs === true ? { runs: true as const } : {}) }
           : {}),
       });
     }
@@ -133,7 +135,7 @@ export function captureSplitRecipe(
         slot,
         label,
         launcher,
-        ...(tab?.initialCommand ? { initialCommand: tab.initialCommand } : {}),
+        ...(tab?.initialCommand ? { initialCommand: tab.initialCommand, runs: true as const } : {}),
       });
       return { kind: "leaf", slot };
     }

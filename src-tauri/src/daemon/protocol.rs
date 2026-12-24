@@ -35,6 +35,8 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "codeintel.search",
     "codeintel.impact",
     "ptyd.list_sessions",
+    "best_of_n.list",
+    "best_of_n.compare",
 ];
 
 /// Inbound NDJSON JSON-RPC request frame.
@@ -165,6 +167,16 @@ impl RpcError {
             kind: "repository_trust_required".to_string(),
             message: message.into(),
             data,
+        }
+    }
+
+    /// An action only a person takes, in the app. Retrying cannot change it.
+    pub fn person_only(message: impl Into<String>) -> Self {
+        Self {
+            code: -32002,
+            kind: "person_only".to_string(),
+            message: message.into(),
+            data: None,
         }
     }
 
@@ -339,6 +351,14 @@ pub struct PtydSessionsResult {
     pub legacy_hosts: Vec<LegacyPtydSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Parameters for `best_of_n.compare`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BestOfNRaceParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub race_id: String,
 }
 
 /// Clamps caller-supplied `timeout_ms` into `[MIN_TIMEOUT_MS, MAX_TIMEOUT_MS]`.

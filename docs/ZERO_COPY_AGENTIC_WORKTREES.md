@@ -79,7 +79,7 @@ flowchart TB
 - **Owners**: [`../src-tauri/src/engine/worktree.rs`](../src-tauri/src/engine/worktree.rs) (`expand_sparse_cone_with_devmap`, `add_sparse_worktree_zero_copy`), [`../src-tauri/src/engine/cow_clone.rs`](../src-tauri/src/engine/cow_clone.rs) (`reflink_copy_file`, `clone_ignored_caches`), [`../src-tauri/src/commands/worktrees.rs`](../src-tauri/src/commands/worktrees.rs) (`cmd_add_worktree`), [`../src/lib/components/WorktreesPanel.svelte`](../src/lib/components/WorktreesPanel.svelte).
 - **Mechanism**:
   1. Given an agent's target files or directories, `expand_sparse_cone_with_devmap` queries the anchor's DevMap `files` and `file_deps` tables for 1-hop inbound and outbound dependencies, producing a minimal directory closure.
-  2. `add_sparse_worktree_zero_copy` runs `git worktree add --no-checkout`, enables `extensions.worktreeConfig`, configures `git sparse-checkout set --cone <dirs...>`, and checks out only root files plus the expanded cone directories.
+  2. `add_sparse_worktree_zero_copy` runs `git worktree add --no-checkout` (with `--relative-paths` on Git 2.48 or newer, which [changes the repository's config](#relative-worktree-links-and-older-git)), lets `git sparse-checkout init` enable `extensions.worktreeConfig`, configures `git sparse-checkout set --cone <dirs...>`, and checks out only root files plus the expanded cone directories.
   3. Ignored dependency caches (`node_modules`, `.venv`, nested package caches) are cloned selectively inside materialized cone directories using `clonefile(2)` on macOS APFS or `FICLONE` on Linux Btrfs/XFS, running in parallel (`std::thread::scope`) with zero-copy DevMap provisioning.
 
 ### Pillar 3: Stacked Zero-Copy DevMap Leases (`StackedStore`) & Tree-Sitter `delta.sqlite` Overlays
@@ -239,7 +239,7 @@ CARGO_INCREMENTAL=0 RUSTC_WRAPPER=waylode-rustc cargo check --workspace
 
 | `waylode-worktree` Subcommand | Purpose | Key Flags |
 | --- | --- | --- |
-| `create` | Create a full, `--zero-copy`, or DevMap-expanded `--sparse` `--cone` worktree and optionally register an agent lane | `--repo`, `--branch`, `--base`, `--target`, `--sparse <p1,p2>`, `--zero-copy`, `--no-cache`, `--exec <cmd>`, `--agent <id>` |
+| `create` | Create a full, `--zero-copy`, or DevMap-expanded `--sparse` `--cone` worktree next to the repository and optionally register an agent lane | `--repo`, `--branch`, `--base`, `--target`, `--sparse <p1,p2>`, `--zero-copy`, `--no-cache`, `--exec <cmd>`, `--agent <id>` |
 | `switch` | Resolve an existing worktree path for a branch, or create one on demand | `--repo`, `--branch`, `--create`, `--base` |
 | `isolate` | Provision CoW dependency caches and zero-copy or CoW DevMap state into an existing worktree | `--repo`, `--worktree`, `--zero-copy`, `--include-venv` |
 | `compile-overlay` | Diff a worktree against the lease's base `HEAD` and extract Tree-sitter declarations, tombstones, and `RoaringBitmap` CSR dirty nodes into `delta.sqlite` | `--worktree` |
@@ -255,6 +255,13 @@ CARGO_INCREMENTAL=0 RUSTC_WRAPPER=waylode-rustc cargo check --workspace
 | `prune` | Reap orphan processes inside worktree roots and remove clean, 6-point-integrated worktrees | `--repo`, `--branch`, `--dry-run`, `--force`, `--no-reap` |
 | `build` | Invoke `cargo` inside a worktree with `RUSTC_WRAPPER=waylode-rustc` wired to `<git-common-dir>/gitpulse/build-cache` | `--repo`, `--worktree`, `--rustc-wrapper`, `-- <cargo args...>` |
 | `cache-stats` | Measure `<git-common-dir>/gitpulse/build-cache` hits/misses/bytes and optionally evict oldest blobs down to a byte budget | `--repo`, `--prune`, `--max-bytes` |
+
+With Manvi installed, `create` and `switch --create` make a worktree in Waylode's own
+place next to the repository, as long as the worktree tools are on in `tools.json`.
+`merge` lands the branch, leaves its worktree in place and says why. Manvi refuses
+`create --target`, a `--base` that is an expression such as `main~1`, `prune`,
+`land-batch` and `checkpoint-restore`: they exit with 1 and name what to do instead. An
+`--exec` command is judged before the worktree is created.
 
 ### MCP Tools (`waylode-mcp`)
 
@@ -292,6 +299,48 @@ All 11 worktree tools also accept legacy `gitpulse_worktree_*` names (`WAYLODE_M
 - **Bounded Compiler Wrapper Inputs & Sound `OUT_DIR` Reuse**: `waylode-rustc` (legacy alias `gitpulse-rustc`) refuses `@<rspfile>` response files larger than 8 MiB or nested deeper than four levels, skips caching whenever `-C incremental` or `build_script_build` is active, and strips comments and string literals (`has_compile_only_out_dir_tokens`) before exempting `# env-dep:OUT_DIR` so crates embedding `env!("OUT_DIR")` at runtime never reuse another worktree's path.
 
 ---
+
+### Relative Worktree Links and Older Git
+
+With Git 2.48 or newer, Waylode creates worktrees with `git worktree add --relative-paths`, so a repository and its worktrees keep working when the folder that holds them is moved or mounted elsewhere. The plugin's worktree hook does the same, and so does Waylode's repair of a worktree whose folder was moved.
+
+Git then changes the repository's shared `.git/config`:
+
+- it sets `extensions.relativeWorktrees = true` and `core.repositoryformatversion = 1`;
+- both **stay after the worktree is removed**;
+- **Git older than 2.48 then refuses to open the repository**, in every checkout, with `unknown repository extension found`, naming `relativeworktrees`. This includes an older Git bundled with another tool, or one in a container that mounts the repository. Clones are not affected.
+
+With Git older than 2.48, Waylode uses ordinary absolute links and none of this happens.
+
+#### Undo It
+
+Run these from the main checkout, with Git 2.48 or newer (the older Git cannot open the repository to fix it). First clear records of worktrees whose folders are gone, and list the rest:
+
+```sh
+git worktree prune
+git worktree list
+```
+
+Convert the links back to absolute paths, naming **every** linked worktree in the list. Without a path, some Git versions convert nothing and report no error (seen with Apple's Git 2.54.0). Git prints an `absolute/relative path mismatch` line for a link it rewrites:
+
+```sh
+git worktree repair --no-relative-paths <worktree-path> <worktree-path>
+```
+
+Remove the extension, then see whether another one is set:
+
+```sh
+git config --local --unset extensions.relativeWorktrees
+git config --local --get-regexp '^extensions\.'
+```
+
+Only if the last command prints **nothing**, restore the format version:
+
+```sh
+git config --local core.repositoryformatversion 0
+```
+
+If it prints anything (a sparse worktree leaves `extensions.worktreeconfig true`), leave the version at 1: other extensions can depend on it. The next worktree Waylode creates with Git 2.48 or newer sets the extension again.
 
 ## 7. Measured: What a New Agent Lane Gets from DevMap
 
@@ -471,7 +520,7 @@ Each option is judged on the five things a new agent worktree needs:
 
 *Recommendation.* Do not wire `gitpulse-rustc` into agent lanes by default. At this scale it matches the existing CoW target clone on bytes, loses to it on CPU, and costs 74% extra CPU on the lane that fills it. Keep the clone. The CAS has one real edge the clone lacks: it does not need an idle anchor, because `cp -c` of a `target/` that is mid-build races half-written files (§2 failure mode). If that matters, offer it as an opt-in for lanes cut while the anchor is building. The 14-lanes-ate-250-GiB case came from lanes that stayed alive and diverged, so the lever is reclaiming the `target/` of idle kept lanes, not sharing artifacts (inferred: 14 lanes at 2.96 GiB is 41 GiB for this debug build, so the 250 GiB had to come from release or test profiles).
 
-*Teardown (verified by test).* Waylode creates only in-tree `target/` (the CoW copy at provision; nothing in `src-tauri` sets `CARGO_TARGET_DIR` or `RUSTC_WRAPPER`, and nothing in `src-tauri` uses `gitpulse-worktree`), and `reclaim` on an unclaimed lane removes the whole worktree directory, `target/` included, with nothing left beside it. The CAS lives under the git common dir, is shared, and is bounded by `cache-stats --prune`, so nothing in it belongs to a lane. Two tests in `workbench::agent_worktree` pin this, including that a `target` symlink to a shared directory is unlinked and never followed. What remains uncovered: a lane whose attempt was claimed is never reclaimed by this module, and a `CARGO_TARGET_DIR` that an agent sets outside the tree is unknown to Waylode.
+*Teardown (verified by test).* Waylode creates only in-tree `target/` (the CoW copy at provision; nothing in `src-tauri` sets `CARGO_TARGET_DIR`; an agent terminal gets `RUSTC_WRAPPER=waylode-rustc` when that program is installed and you have not set the variable yourself (`agent_build_cache_env` in `terminal/mod.rs`), which fills the CAS below; and nothing in `src-tauri` uses `gitpulse-worktree`), and `reclaim` on an unclaimed lane removes the whole worktree directory, `target/` included, with nothing left beside it. The CAS lives under the git common dir, is shared, and is bounded by `cache-stats --prune`, so nothing in it belongs to a lane. Two tests in `workbench::agent_worktree` pin this, including that a `target` symlink to a shared directory is unlinked and never followed. What remains uncovered: a lane whose attempt was claimed is never reclaimed by this module, and a `CARGO_TARGET_DIR` that an agent sets outside the tree is unknown to Waylode.
 
 **Ranked next steps, from the measurements:**
 1. ~~Land 3, 4 and 5~~: landed on 2026-11-06 with owner approval, and the binaries were reinstalled from clean trees.

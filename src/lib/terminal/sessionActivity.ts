@@ -339,14 +339,20 @@ export function stripTitleSpinner(value: string): string {
 }
 
 /**
- * Replies xterm writes to the PTY on the program's behalf: focus in/out,
- * cursor-position and device-attribute reports, mode reports, OSC colour
- * replies, mouse reports. None of them is the reader answering anything.
+ * Replies the terminal writes to the PTY on the program's behalf: focus in/out,
+ * status, cursor-position, colour-scheme, window and device-attribute reports,
+ * mode and keyboard-mode reports, OSC colour replies, DCS replies (version,
+ * terminfo, settings), mouse reports. None of them is the reader answering
+ * anything; fish 4 asks for several before its first prompt.
  */
 const TERMINAL_REPLY = new RegExp(
   [
     "\\x1b\\[[IO]",
-    "\\x1b\\[\\d+;\\d+R",
+    "\\x1b\\[\\??\\d+;\\d+(?:;\\d+)?R",
+    "\\x1b\\[\\??[\\d;]+n",
+    "\\x1b\\[\\?\\d+u",
+    "\\x1b\\[\\d+;\\d+(?:;\\d+)?t",
+    "\\x1bP[^\\x07\\x1b]*\\x1b\\\\",
     "\\x1b\\[[?>=]?[\\d;]*c",
     "\\x1b\\[\\??[\\d;]*\\$y",
     "\\x1b\\][\\d;]*[^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)",

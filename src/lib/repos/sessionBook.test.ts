@@ -26,6 +26,17 @@ describe("sessionBook", () => {
     expect(book.snapshotRuns.size).toBe(0);
     expect(book.mutationEchoUntil.size).toBe(1);
   });
+  it("forgets loaded-data records for every tab when sessions are replaced, and keeps the ordering tokens", () => {
+    const book = createSessionBook(same);
+    for (const id of ["a", "b"]) {
+      book.familyUnknown.add(id); book.hydratedAt.set(id, 1); book.fullHydrated.add(id);
+      book.statsDrained.set(id, { signature: "main@1", comparedTo: "main" });
+      book.snapshotRuns.set(id, 3); book.pollRuns.set(id, 4); book.statusPollApplied.set(id, 2);
+    }
+    book.forgetSnapshots();
+    expect([book.familyUnknown.size, book.hydratedAt.size, book.fullHydrated.size, book.statsDrained.size]).toEqual([0, 0, 0, 0]);
+    expect([book.snapshotRuns.get("a"), book.pollRuns.get("b"), book.statusPollApplied.get("b")]).toEqual([3, 4, 2]);
+  });
   it("forgetting something never held is a no-op", () => {
     const book = createSessionBook(same);
     book.forget("ghost", "/r/ghost");

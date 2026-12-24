@@ -65,6 +65,7 @@ describe("check-vendor-schema", () => {
     expect(versionToken("extract schema 102, extract schema 102", "extract schema")).toBe(102);
   });
 
+  // Any numbers do: this reads back what the fake binary prints.
   test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema prefers doctor --json and augments extract/lease from --version", () => {
     const { bin } = makeFakeDevmap(`
 if [ "$1" = "doctor" ]; then

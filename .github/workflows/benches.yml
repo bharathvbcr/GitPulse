@@ -263,7 +263,7 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR" "$WAYLODE_DEDICATED_REPORTS_DIR"
           mapfile -t discovered < <(node scripts/bench-manifest.mjs --group standard --platform macos)
           if [[ "${#discovered[@]}" -eq 0 ]]; then
             echo "::error::scripts/bench-manifest.mjs discovered zero benchmarks"
@@ -273,7 +273,9 @@ jobs:
           for bench in "${discovered[@]}"; do
             echo "::group::cargo bench --bench $bench (full)"
             if [[ "$bench" == "fleet_coordination" ]]; then
-              GITPULSE_BENCH_COMPETITOR_CMD="node $PWD/scripts/bench-fleet-competitor.mjs --tool git-town" \
+              GITPULSE_BENCH_COMPETITOR_TOOL="git-town" \
+              GITPULSE_BENCH_COMPETITOR_JSON="$WAYLODE_DEDICATED_REPORTS_DIR/fleet_competitor_oss.json" \
+              GITPULSE_BENCH_COMPETITOR_MD="$WAYLODE_DEDICATED_REPORTS_DIR/fleet_competitor_oss.md" \
                 cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" || failed=1
             else
               cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" || failed=1
@@ -308,9 +310,6 @@ jobs:
           echo "::group::bench-competitor-parity"
           node scripts/bench-competitor-parity.mjs --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.md" || failed=1
           echo "::endgroup::"
-          echo "::group::bench-fleet-competitor (git-town)"
-          node scripts/bench-fleet-competitor.mjs --tool git-town --rounds 7 --waylode-json "$GITPULSE_BENCH_JSON_DIR/fleet_coordination.json" --json "$WAYLODE_DEDICATED_REPORTS_DIR/fleet_competitor_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/fleet_competitor_oss.md" || failed=1
-          echo "::endgroup::"
           echo "::group::bench-startup"
           node scripts/bench-startup.mjs --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/startup.json" || failed=1
           echo "::endgroup::"
@@ -341,4 +340,4 @@ jobs:
             echo "::error title=Missing bench baseline::Configured baseline ${baseline} is missing for runner class dedicated-macos-aarch64."
             exit 1
           fi
-          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --ratio 1.35 --strict-new
+          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --ratio 1.35 --cpu-ratio 1.4 --rss-ratio 1.5 --disk-ratio 1.25 --strict-new

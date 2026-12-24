@@ -1404,6 +1404,7 @@ pub(crate) fn format_diagnostics(res: &CompatBinaryResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::test_support::env::{bind_env, env_serial};
 
     #[cfg(unix)]
@@ -1718,7 +1719,10 @@ esac"#
             "fixture lost workbench_schema"
         );
         let wrong_type = EMBEDDED_MANIFEST_JSON.replacen(
-            "\"csr_graph_version\": 2",
+            &format!(
+                "\"csr_graph_version\": {}",
+                devmap_store::csr::DC_GRAPH_VERSION
+            ),
             "\"csr_graph_version\": \"two\"",
             1,
         );
@@ -1839,6 +1843,7 @@ esac"#
         }
     }
 
+    #[cfg(unix)]
     fn dcstore_stub_body(schema: i64, workbench: i64) -> String {
         format!(
             "printf '%s\\n' '{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.5\",\"schema_version\":{schema},\"workbench_schema\":{workbench}}}'"
@@ -1870,18 +1875,21 @@ printf '%s\n' '{check_json}' | sed "s|@PATH@|$path|g"
         write_stub(dir, "dc-compat", &body)
     }
 
+    #[cfg(unix)]
     fn version_json(digest: &str) -> String {
         format!(
             r#"{{"ok":true,"id":"dc-compat","component":"dc-compat","version":"0.2.5","protocol_version":{COMPAT_PROTOCOL_VERSION},"manifest_digest":"{digest}"}}"#
         )
     }
 
+    #[cfg(unix)]
     fn check_json(protocol: u32, digest: &str, results: &str) -> String {
         format!(
             r#"{{"ok":true,"protocol_version":{protocol},"manifest_digest":"{digest}","verifier_version":"0.2.5","results":[{results}]}}"#
         )
     }
 
+    #[cfg(unix)]
     fn result_json(name: &str, path: &str, ok: bool, status: &str) -> String {
         format!(
             r#"{{"name":"{name}","path":"{path}","ok":{ok},"status":"{status}","detail":"stub verdict"}}"#

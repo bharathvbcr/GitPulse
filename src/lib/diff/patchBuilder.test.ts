@@ -8,6 +8,7 @@ import {
   buildFilePatchFromLines,
   parseHunkHeaderNumbers,
   serializeSelectivePatch,
+  shownIndexId,
 } from "./patchBuilder";
 
 const sample = [
@@ -36,6 +37,32 @@ describe("parseHunkHeaderNumbers", () => {
       new_start: 1,
       new_lines: 1,
     });
+  });
+});
+
+describe("shownIndexId", () => {
+  const file = (...header: string[]) => parseUnifiedDiff(["diff --git a/f b/f", ...header, "@@ -1,1 +1,2 @@", " a", "+b"].join("\n"));
+  const paths = ["--- a/f", "+++ b/f"];
+
+  it("reads the old side when staging and the new side when unstaging", () => {
+    const lines = file("index 422c2b7..19ad5dd 100644", ...paths);
+    expect([shownIndexId(lines, true), shownIndexId(lines, false)]).toEqual(["422c2b7", "19ad5dd"]);
+    expect(shownIndexId(file("index 422c2b7..19ad5dd", ...paths), true)).toBe("422c2b7");
+  });
+
+  it("means no entry for an untracked file, whose diff has no index line", () => {
+    const lines = file("new file mode 100644", "--- /dev/null", "+++ b/f");
+    expect([shownIndexId(lines, true), shownIndexId(lines, false)]).toEqual(["0000000", ""]);
+  });
+
+  it("says nothing when the diff does not, or shows a conflict", () => {
+    expect(shownIndexId(file(...paths), true)).toBe("");
+    expect(shownIndexId(file("index 422c2b7,19ad5dd..0000000", ...paths), true)).toBe("");
+  });
+
+  it("is not taken in by file content", () => {
+    const lines = parseUnifiedDiff("--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\nindex 1111111..2222222\n");
+    expect(shownIndexId(lines, true)).toBe("");
   });
 });
 

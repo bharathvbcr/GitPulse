@@ -747,7 +747,7 @@ pub(super) fn record_pr_outcome_gated<'a>(
 ///
 /// Test-only: production records outcomes through `record_pr_triage_outcome`,
 /// which reaches `observe_pr_observed_action` behind the recording gate.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn observe_pr_action(
     store: Option<&Store>,
     pending: &PendingIndex,

@@ -7,13 +7,14 @@
 #[cfg(unix)]
 use super::protocol::LegacyPtydSummary;
 use super::protocol::{
-    clamp_timeout_ms, CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities,
-    HandshakeParams, HandshakeResult, HostPressureSummary, PingResult, PtydAvailability,
-    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability,
-    WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    clamp_timeout_ms, BestOfNRaceParams, CodeintelImpactParams, CodeintelSearchParams,
+    DaemonCapabilities, HandshakeParams, HandshakeResult, HostPressureSummary, PingResult,
+    PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse,
+    ToolAvailability, WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 use super::DaemonConfig;
 use crate::codeintel::{self, NameQueryOptions, WalkBounds};
+use crate::engine::best_of_n::{person_only_race_refusal, BestOfNCoordinator, BestOfNRaceView};
 use crate::engine::git_cli::validate_repo;
 use crate::engine::worktree;
 use crate::insights;
@@ -51,6 +52,19 @@ pub(crate) fn dispatch_request(
     let timeout = clamp_timeout_ms(req.timeout_ms);
     let mut should_exit = false;
 
+    // Decided from the method name alone, before the params are looked at. Every
+    // transport (stdio and the socket) comes through here.
+    if let Some(refusal) = req
+        .method
+        .strip_prefix("best_of_n.")
+        .and_then(person_only_race_refusal)
+    {
+        return DispatchOutcome {
+            response: RpcResponse::err(id, RpcError::person_only(refusal)),
+            should_exit: false,
+        };
+    }
+
     let result = match req.method.as_str() {
         "daemon.handshake" => handle_handshake(req.params, config),
         "daemon.ping" => handle_ping(started),
@@ -64,6 +78,8 @@ pub(crate) fn dispatch_request(
         "codeintel.search" => handle_codeintel_search(req.params, config),
         "codeintel.impact" => handle_codeintel_impact(req.params, config, timeout),
         "ptyd.list_sessions" => handle_ptyd_list_sessions(config, timeout),
+        "best_of_n.list" => handle_best_of_n_list(req.params, config),
+        "best_of_n.compare" => handle_best_of_n_compare(req.params, config),
         other => Err(RpcError::method_not_found(other)),
     };
 
@@ -274,12 +290,35 @@ fn handle_codeintel_impact(
     serde_json::to_value(response).map_err(|e| RpcError::internal(e.to_string()))
 }
 
+fn handle_best_of_n_list(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: RepoParams = parse_params(params, true)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let views: Vec<BestOfNRaceView> = BestOfNCoordinator::read_recorded(&repo_str)
+        .map_err(command_error_to_rpc)?
+        .list_races(Some(&repo_str))
+        .into_iter()
+        .map(|r| r.to_view())
+        .collect();
+    serde_json::to_value(views).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_best_of_n_compare(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: BestOfNRaceParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let repo_str = canonical.to_string_lossy().into_owned();
+    let matrix = BestOfNCoordinator::read_recorded(&repo_str)
+        .and_then(|races| races.comparison_matrix_in_repo(&repo_str, &req.race_id))
+        .map_err(command_error_to_rpc)?;
+    serde_json::to_value(matrix).map_err(|e| RpcError::internal(e.to_string()))
+}
+
 #[cfg(unix)]
 fn handle_ptyd_list_sessions(config: &DaemonConfig, timeout: Duration) -> Result<Value, RpcError> {
     use crate::daemon::ptyd_handoff::connect_and_hello_once;
     use crate::terminal::host::legacy::{discover_with_legacy, LegacyStatus};
     use crate::terminal::host::proto::{self, Envelope, HostFrame, Request, PROTOCOL};
-    use crate::terminal::host::{default_dir, legacy_dir, socket_name};
+    use crate::terminal::host::{default_dir, earlier_dirs, socket_name};
     use crate::terminal::TerminalListing;
     use std::io::BufReader;
     use std::net::Shutdown;
@@ -296,24 +335,28 @@ fn handle_ptyd_list_sessions(config: &DaemonConfig, timeout: Duration) -> Result
         return serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()));
     };
 
-    let legacy_hosts: Vec<LegacyPtydSummary> =
-        discover_with_legacy(&host_dir, legacy_dir().as_deref(), PROTOCOL)
-            .hosts
-            .into_iter()
-            .map(|h| LegacyPtydSummary {
-                protocol: h.protocol,
-                socket: h.socket.to_string_lossy().into_owned(),
-                status: match h.status {
-                    LegacyStatus::Listed { sessions, .. } => {
-                        format!("{} session(s)", sessions.len())
-                    }
-                    LegacyStatus::Refused { reason } => format!("refused: {reason}"),
-                    LegacyStatus::Unreachable { reason } => format!("unreachable: {reason}"),
-                    LegacyStatus::NoCompat => "unsupported protocol".to_string(),
-                    LegacyStatus::Failed { reason } => format!("failed: {reason}"),
-                },
-            })
-            .collect();
+    let earlier = earlier_dirs().dirs;
+    let legacy_hosts: Vec<LegacyPtydSummary> = discover_with_legacy(
+        &host_dir,
+        earlier.iter().map(std::path::PathBuf::as_path),
+        PROTOCOL,
+    )
+    .hosts
+    .into_iter()
+    .map(|h| LegacyPtydSummary {
+        protocol: h.protocol,
+        socket: h.socket.to_string_lossy().into_owned(),
+        status: match h.status {
+            LegacyStatus::Listed { sessions, .. } => {
+                format!("{} session(s)", sessions.len())
+            }
+            LegacyStatus::Refused { reason } => format!("refused: {reason}"),
+            LegacyStatus::Unreachable { reason } => format!("unreachable: {reason}"),
+            LegacyStatus::NoCompat => "unsupported protocol".to_string(),
+            LegacyStatus::Failed { reason } => format!("failed: {reason}"),
+        },
+    })
+    .collect();
 
     let sock_path = host_dir.join(socket_name(PROTOCOL));
     if !sock_path.exists() {

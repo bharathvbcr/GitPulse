@@ -26,6 +26,8 @@ import {
   MIN_PANE_WIDTH_PX,
   normalizeSplitGroups,
   remapSplitTree,
+  removeSplitGroup,
+  recordGroupActivePane,
   upsertSplitGroup,
   type SplitNode,
 } from "./splitTree";
@@ -1070,5 +1072,29 @@ describe("insertChildSplitPane and removePaneAndReequalize", () => {
     }
     expect(leafPaneIds(tree)).toHaveLength(MAX_SPLIT_PANES);
     expect(insertChildSplitPane(tree, "parent", "overflow", 1200, 800)).toBeNull();
+  });
+});
+
+describe("split group bookkeeping", () => {
+  const groups = upsertSplitGroup(upsertSplitGroup([], splitPane(null, "a", "b", "row")!, { groupId: "g1", activePaneId: "a" }), splitPane(null, "c", "d", "row")!, { groupId: "g2", activePaneId: "c" });
+
+  it("removes only the named group and copies the list when no id is given", () => {
+    expect(removeSplitGroup(groups, "g1").map((g) => g.id)).toEqual(["g2"]);
+    const untouched = removeSplitGroup(groups, "");
+    expect(untouched).toEqual(groups);
+    expect(untouched).not.toBe(groups);
+  });
+
+  it("records the focused pane on the group that holds it and nowhere else", () => {
+    const next = recordGroupActivePane(groups, "d");
+    expect(next.map((g) => g.activePaneId)).toEqual(["a", "d"]);
+    expect(recordGroupActivePane(groups, "a")).toBe(groups);
+    expect(recordGroupActivePane(groups, "zz")).toBe(groups);
+    expect(recordGroupActivePane(groups, null)).toBe(groups);
+  });
+
+  it("drops the named group when its tree is no longer a split", () => {
+    expect(upsertSplitGroup(groups, null, { groupId: "g1" }).map((g) => g.id)).toEqual(["g2"]);
+    expect(upsertSplitGroup(groups, null)).toHaveLength(2);
   });
 });

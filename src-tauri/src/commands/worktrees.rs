@@ -530,28 +530,6 @@ pub struct WorktreeMergeBatchOutcome {
     pub cas_attempts: usize,
 }
 
-/// Outcome of handling one stacked descendant branch after its parent landed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PostLandRestackOutcome {
-    pub branch: String,
-    pub onto: String,
-    pub fork_point: Option<String>,
-    /// `"restacked"`, `"suggested"`, `"skipped_dirty"`, `"skipped_in_progress"`,
-    /// `"skipped_parent_halted"`, `"conflict"`, or `"failed"`.
-    pub status: String,
-    pub error: Option<String>,
-}
-
-/// Actionable pending restack step preserved with its pre-land fork point so
-/// the user can trigger a one-click restack once ready.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingRestackStep {
-    pub branch: String,
-    pub onto: String,
-    pub fork_point: Option<String>,
-    pub reason: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeMergeBatchResult {
     pub target_branch: String,
@@ -573,13 +551,15 @@ pub struct WorktreeMergeBatchResult {
     /// Effective post-land restack mode (`"off"`, `"suggest"`, or `"auto"`).
     #[serde(default)]
     pub post_land_restack_mode: String,
-    /// Per-branch post-land restack results in topological order.
+    /// What became of each branch stacked on a landed one, nearest first.
     #[serde(default)]
-    pub restack_outcomes: Vec<PostLandRestackOutcome>,
-    /// Pending manual restack steps with persisted fork points (from `suggest` mode,
-    /// dirty child worktrees, or rebase conflicts).
+    pub restack_steps: Vec<crate::engine::post_land_restack::PostLandRestackStep>,
+    /// The restack that can be undone, when branches were rewritten.
     #[serde(default)]
-    pub pending_restacks: Vec<PendingRestackStep>,
+    pub restack_id: Option<String>,
+    /// Why nothing, or less than was asked for, was restacked.
+    #[serde(default)]
+    pub restack_note: Option<String>,
     pub outcomes: Vec<WorktreeMergeBatchOutcome>,
 }
 
@@ -699,369 +679,70 @@ pub async fn cmd_worktree_merge_queue_plan(
 
 /// Submits a batch of lane merges for a single target branch through
 /// [`crate::engine::land_queue::global_land_queue`], isolating per-lane failures,
-/// handling opt-in post-land cascade restacking, and optionally tearing down
-/// cleanly landed worktrees.
+/// handling the branches stacked on them as the person's settings say, and
+/// optionally tearing down cleanly landed worktrees.
 #[tauri::command(async)]
 pub async fn cmd_worktree_merge_batch(
     repo_path: String,
     target_branch: Option<String>,
     lanes: Vec<WorktreeMergeBatchLane>,
     remove_worktrees: Option<bool>,
-    post_land_restack: Option<crate::engine::land_queue::PostLandRestackMode>,
+    window: tauri::WebviewWindow,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<WorktreeMergeBatchResult, IpcError> {
     let workbench = workbench.inner().clone();
+    let from_main_window = window.label() == "main";
     off_thread(move || {
+        let restack = || {
+            personal_restack_mode(&repo_path).map(|mode| restack_mode_for(from_main_window, mode))
+        };
         worktree_merge_batch_guarded_with_mode(
             &workbench,
             &repo_path,
             target_branch.as_deref(),
             &lanes,
             remove_worktrees.unwrap_or(false),
-            post_land_restack,
+            &restack,
             &guard_argv,
         )
     })
     .await
 }
 
-/// Computes the topological (BFS) post-land restack plan for non-landed
-/// descendant branches whose ancestor landed into `target_branch`.
-///
-/// Each step carries `(branch, onto, pre_land_parent_tip)` captured before any
-/// landed parent branch is moved or deleted.
-pub(crate) fn plan_post_land_restack_steps(
-    nodes: &[crate::stack::StackedBranchNode],
-    landed_branches: &std::collections::HashSet<String>,
-    target_branch: &str,
-) -> Vec<(String, String, String)> {
-    use std::collections::{HashMap, HashSet};
-
-    if nodes.is_empty() || landed_branches.is_empty() {
-        return Vec::new();
+/// A landing somebody asked for in the app's own window: the git commands it
+/// leads to are Waylode's own.
+pub(crate) fn land_request_from_window(
+    repo: &std::path::Path,
+    branch: &str,
+    target: &str,
+    commit_oid: &str,
+) -> crate::engine::land_queue::LandRequest {
+    crate::engine::land_queue::LandRequest {
+        route: super::policy::app_route(),
+        ..crate::engine::land_queue::LandRequest::new(repo, branch, target, commit_oid)
     }
-    let by_name: HashMap<&str, &crate::stack::StackedBranchNode> =
-        nodes.iter().map(|n| (n.branch_name.as_str(), n)).collect();
-    let mut children_by_parent: HashMap<&str, Vec<&crate::stack::StackedBranchNode>> =
-        HashMap::new();
-    for node in nodes {
-        if let Some(parent) = node.parent_branch_name.as_deref() {
-            if parent != node.branch_name && by_name.contains_key(parent) {
-                children_by_parent.entry(parent).or_default().push(node);
-            }
-        }
-    }
-    for kids in children_by_parent.values_mut() {
-        kids.sort_by(|a, b| a.branch_name.cmp(&b.branch_name));
-    }
-
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut frontier: Vec<String> = landed_branches.iter().cloned().collect();
-    frontier.sort();
-    for b in &frontier {
-        seen.insert(b.clone());
-    }
-
-    let mut steps = Vec::new();
-    while !frontier.is_empty() {
-        let mut next = Vec::new();
-        for parent in &frontier {
-            let Some(parent_node) = by_name.get(parent.as_str()) else {
-                continue;
-            };
-            let fork_point = parent_node.tip_commit_id.clone();
-            let Some(kids) = children_by_parent.get(parent.as_str()) else {
-                continue;
-            };
-            for child in kids {
-                if !seen.insert(child.branch_name.clone()) {
-                    continue;
-                }
-                if child.branch_name == target_branch {
-                    continue;
-                }
-                if landed_branches.contains(&child.branch_name) {
-                    next.push(child.branch_name.clone());
-                    continue;
-                }
-                let onto = if landed_branches.contains(parent) {
-                    target_branch.to_string()
-                } else {
-                    parent.clone()
-                };
-                steps.push((child.branch_name.clone(), onto, fork_point.clone()));
-                next.push(child.branch_name.clone());
-            }
-        }
-        frontier = next;
-    }
-    steps
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_post_land_restacks(
+/// What the person's own settings, and nothing a caller says, allow to happen to
+/// the branches stacked on a landed one.
+fn personal_restack_mode(
     repo_path: &str,
-    repo: &std::path::Path,
-    target_branch: &str,
+) -> Result<crate::engine::land_queue::PostLandRestackMode, CommandError> {
+    let repo = crate::engine::validate_repo(repo_path)?;
+    Ok(crate::engine::land_queue::global_land_queue().resolve_post_land_restack_mode(&repo))
+}
+
+/// A popout can land, too, but it has neither the list of what was restacked nor its
+/// undo. So a landing from there only suggests.
+fn restack_mode_for(
+    from_main_window: bool,
     mode: crate::engine::land_queue::PostLandRestackMode,
-    pre_land_nodes: &[crate::stack::StackedBranchNode],
-    landed_branches: &std::collections::HashSet<String>,
-    judge: WorktreeGate<'_>,
-    fold: &VerdictFold,
-) -> (Vec<PostLandRestackOutcome>, Vec<PendingRestackStep>) {
-    use crate::engine::land_queue::PostLandRestackMode;
-    use std::collections::{HashMap, HashSet};
-
-    if mode == PostLandRestackMode::Off || landed_branches.is_empty() || pre_land_nodes.is_empty() {
-        return (Vec::new(), Vec::new());
+) -> crate::engine::land_queue::PostLandRestackMode {
+    if from_main_window {
+        mode
+    } else {
+        mode.min(crate::engine::land_queue::PostLandRestackMode::Suggest)
     }
-
-    let steps = plan_post_land_restack_steps(pre_land_nodes, landed_branches, target_branch);
-    if steps.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-
-    let checked_out_worktrees: HashMap<String, String> =
-        crate::engine::worktree::list_worktrees(repo_path)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|wt| wt.branch.map(|b| (b, wt.path)))
-            .collect();
-
-    let mut outcomes = Vec::with_capacity(steps.len());
-    let mut pending = Vec::new();
-    let mut halted_branches: HashSet<String> = HashSet::new();
-
-    for (branch, onto, fork_point) in steps {
-        if mode == PostLandRestackMode::Suggest {
-            let _ = GitWriter::set_stack_parent(repo, &branch, &onto, Some(&fork_point));
-            let reason = format!(
-                "Parent landed into '{target_branch}'; ready to restack '{branch}' onto '{onto}'."
-            );
-            outcomes.push(PostLandRestackOutcome {
-                branch: branch.clone(),
-                onto: onto.clone(),
-                fork_point: Some(fork_point.clone()),
-                status: "suggested".to_string(),
-                error: None,
-            });
-            pending.push(PendingRestackStep {
-                branch,
-                onto,
-                fork_point: Some(fork_point),
-                reason,
-            });
-            continue;
-        }
-
-        if halted_branches.contains(&onto) {
-            let _ = GitWriter::set_stack_parent(repo, &branch, &onto, Some(&fork_point));
-            halted_branches.insert(branch.clone());
-            let reason =
-                format!("Parent branch '{onto}' was not restacked; keeping '{branch}' intact.");
-            outcomes.push(PostLandRestackOutcome {
-                branch: branch.clone(),
-                onto: onto.clone(),
-                fork_point: Some(fork_point.clone()),
-                status: "skipped_parent_halted".to_string(),
-                error: Some(reason.clone()),
-            });
-            pending.push(PendingRestackStep {
-                branch,
-                onto,
-                fork_point: Some(fork_point),
-                reason,
-            });
-            continue;
-        }
-
-        let checked_out_path = checked_out_worktrees.get(&branch).map(String::as_str);
-        if let Some(wt_path) = checked_out_path {
-            if let Ok(Some(parked)) = crate::engine::repo_op::detect(std::path::Path::new(wt_path))
-            {
-                let _ = GitWriter::set_stack_parent(repo, &branch, &onto, Some(&fork_point));
-                halted_branches.insert(branch.clone());
-                let reason = format!(
-                    "Skipped auto-restack for '{branch}': a {} is already in progress in its worktree.",
-                    parked.kind.label()
-                );
-                outcomes.push(PostLandRestackOutcome {
-                    branch: branch.clone(),
-                    onto: onto.clone(),
-                    fork_point: Some(fork_point.clone()),
-                    status: "skipped_in_progress".to_string(),
-                    error: Some(reason.clone()),
-                });
-                pending.push(PendingRestackStep {
-                    branch,
-                    onto,
-                    fork_point: Some(fork_point),
-                    reason,
-                });
-                continue;
-            }
-            let is_clean = crate::engine::worktree::user_changed_paths(wt_path)
-                .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
-                .unwrap_or(false);
-            if !is_clean {
-                let _ = GitWriter::set_stack_parent(repo, &branch, &onto, Some(&fork_point));
-                halted_branches.insert(branch.clone());
-                let reason = format!(
-                    "Skipped auto-restack for '{branch}': worktree has uncommitted changes. Commit or stash and click Restack."
-                );
-                outcomes.push(PostLandRestackOutcome {
-                    branch: branch.clone(),
-                    onto: onto.clone(),
-                    fork_point: Some(fork_point.clone()),
-                    status: "skipped_dirty".to_string(),
-                    error: Some(reason.clone()),
-                });
-                pending.push(PendingRestackStep {
-                    branch,
-                    onto,
-                    fork_point: Some(fork_point),
-                    reason,
-                });
-                continue;
-            }
-        }
-
-        let exec_repo: std::path::PathBuf = checked_out_path
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| repo.to_path_buf());
-
-        let repo_lock = crate::engine::git_writer::repo_mutation_lock(repo);
-        let _lock_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        if let Ok(Some(parked)) = crate::engine::repo_op::detect(&exec_repo) {
-            let _ = GitWriter::set_stack_parent(repo, &branch, &onto, Some(&fork_point));
-            halted_branches.insert(branch.clone());
-            let reason = format!(
-                "Skipped auto-restack for '{branch}': a {} is already in progress.",
-                parked.kind.label()
-            );
-            outcomes.push(PostLandRestackOutcome {
-                branch: branch.clone(),
-                onto: onto.clone(),
-                fork_point: Some(fork_point.clone()),
-                status: "skipped_in_progress".to_string(),
-                error: Some(reason.clone()),
-            });
-            pending.push(PendingRestackStep {
-                branch,
-                onto,
-                fork_point: Some(fork_point),
-                reason,
-            });
-            continue;
-        }
-
-        let upstream =
-            match GitWriter::prepare_restack(&exec_repo, &branch, &onto, Some(&fork_point)) {
-                Ok(up) => up,
-                Err(err) => {
-                    let msg = err.message().to_string();
-                    let _ = GitWriter::set_stack_parent(repo, &branch, &onto, Some(&fork_point));
-                    halted_branches.insert(branch.clone());
-                    outcomes.push(PostLandRestackOutcome {
-                        branch: branch.clone(),
-                        onto: onto.clone(),
-                        fork_point: Some(fork_point.clone()),
-                        status: "failed".to_string(),
-                        error: Some(msg.clone()),
-                    });
-                    pending.push(PendingRestackStep {
-                        branch,
-                        onto,
-                        fork_point: Some(fork_point),
-                        reason: msg,
-                    });
-                    continue;
-                }
-            };
-
-        let planned = [
-            "git",
-            "rebase",
-            "--onto",
-            onto.as_str(),
-            upstream.as_str(),
-            branch.as_str(),
-        ];
-        match judge(repo_path, &GateArgv::plain_line(&planned)) {
-            Ok(verdict) => fold.record(verdict),
-            Err(err) => {
-                let _ = GitWriter::set_stack_parent(repo, &branch, &onto, Some(&fork_point));
-                halted_branches.insert(branch.clone());
-                outcomes.push(PostLandRestackOutcome {
-                    branch: branch.clone(),
-                    onto: onto.clone(),
-                    fork_point: Some(fork_point.clone()),
-                    status: "failed".to_string(),
-                    error: Some(err.clone()),
-                });
-                pending.push(PendingRestackStep {
-                    branch,
-                    onto,
-                    fork_point: Some(fork_point),
-                    reason: err,
-                });
-                continue;
-            }
-        }
-
-        match GitWriter::execute_restack(&exec_repo, &branch, &onto, &upstream) {
-            Ok(_) => {
-                let new_onto_oid = git_text(
-                    repo,
-                    &[
-                        "rev-parse",
-                        "--verify",
-                        &format!("refs/heads/{onto}^{{commit}}"),
-                    ],
-                )
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-                let _ = GitWriter::set_stack_parent(repo, &branch, &onto, new_onto_oid.as_deref());
-                outcomes.push(PostLandRestackOutcome {
-                    branch,
-                    onto,
-                    fork_point: Some(fork_point),
-                    status: "restacked".to_string(),
-                    error: None,
-                });
-            }
-            Err(err) => {
-                let msg = err.message().to_string();
-                let _ = GitWriter::set_stack_parent(repo, &branch, &onto, Some(&fork_point));
-                halted_branches.insert(branch.clone());
-                let lower = msg.to_ascii_lowercase();
-                let status = if lower.contains("conflict") || lower.contains("could not apply") {
-                    "conflict"
-                } else {
-                    "failed"
-                };
-                outcomes.push(PostLandRestackOutcome {
-                    branch: branch.clone(),
-                    onto: onto.clone(),
-                    fork_point: Some(fork_point.clone()),
-                    status: status.to_string(),
-                    error: Some(msg.clone()),
-                });
-                pending.push(PendingRestackStep {
-                    branch,
-                    onto,
-                    fork_point: Some(fork_point),
-                    reason: msg,
-                });
-            }
-        }
-    }
-
-    (outcomes, pending)
 }
 
 #[cfg(test)]
@@ -1079,7 +760,7 @@ pub(crate) fn worktree_merge_batch_guarded(
         target_branch,
         lanes,
         remove_worktrees,
-        None,
+        &|| personal_restack_mode(repo_path),
         judge,
     )
 }
@@ -1090,7 +771,10 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
     target_branch: Option<&str>,
     lanes: &[WorktreeMergeBatchLane],
     remove_worktrees: bool,
-    post_land_restack: Option<crate::engine::land_queue::PostLandRestackMode>,
+    restack_mode_now: &dyn Fn() -> Result<
+        crate::engine::land_queue::PostLandRestackMode,
+        CommandError,
+    >,
     judge: WorktreeGate<'_>,
 ) -> Result<WorktreeMergeBatchResult, CommandError> {
     if lanes.is_empty() {
@@ -1217,8 +901,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
             &GateArgv::plain_line(&["git", "merge", merge_flag, branch]),
         )?);
 
-        let mut req =
-            crate::engine::land_queue::LandRequest::new(&repo, branch, &target, &resolved_oid);
+        let mut req = land_request_from_window(&repo, branch, &target, &resolved_oid);
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
@@ -1229,20 +912,16 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
 
     let mut plan_applied = false;
     let mut plan_degraded_reason: Option<String> = None;
-    let restack_mode = post_land_restack.unwrap_or_else(|| {
-        crate::engine::land_queue::global_land_queue().resolve_post_land_restack_mode(&repo)
-    });
     let depth_info = crate::engine::land_queue::global_land_queue()
         .effective_speculative_depth_with_reason(&repo, &target);
 
-    // Capture stack topology and pre-land parent tip OIDs BEFORE any target ref
-    // updates, worktree removals, or landed parent branch deletions.
-    let pre_land_nodes = if restack_mode != crate::engine::land_queue::PostLandRestackMode::Off {
-        crate::commands::commit_graph::stack_hierarchy_for_repo(repo_path)
-            .map(|payload| payload.nodes)
-            .unwrap_or_default()
+    let restack_mode = restack_mode_now()?;
+    // Read before any ref moves, any worktree goes and any branch is deleted.
+    let stack = if restack_mode == crate::engine::land_queue::PostLandRestackMode::Off {
+        Ok(Vec::new())
     } else {
-        Vec::new()
+        crate::commands::commit_graph::stack_hierarchy_for_repo(repo_path)
+            .and_then(crate::engine::post_land_restack::complete_stack)
     };
 
     let mut landed_branches: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1332,18 +1011,23 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
         }
     }
 
-    // Run opt-in post-land restacking (or persist fork points in suggest mode)
-    // BEFORE removing landed worktrees or deleting landed parent branches.
-    // Confirmed PublishOutcome::Applied target updates are never rolled back.
-    let (restack_outcomes, pending_restacks) = run_post_land_restacks(
+    // A landing can take long, and somebody may have turned it down meanwhile. Never
+    // up: with "off" the stack was not read. When it cannot be read any more, nothing
+    // is rewritten unasked.
+    let restack_mode = restack_mode
+        .min(restack_mode_now().unwrap_or(crate::engine::land_queue::PostLandRestackMode::Suggest));
+    // Before the landed branches go: they show where the others were cut.
+    let restacked = crate::engine::post_land_restack::after_landing(
         repo_path,
         &repo,
         &target,
         restack_mode,
-        &pre_land_nodes,
+        stack,
         &landed_branches,
-        judge,
-        &fold,
+        &crate::engine::post_land_restack::Checks {
+            gate: &|argv| judge(repo_path, argv).map(|verdict| fold.record(verdict)),
+            worktree_free: &|path| super::restack::worktree_free(workbench, repo_path, path),
+        },
     );
 
     if remove_worktrees {
@@ -1352,33 +1036,47 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
             let Some(outcome) = outcomes[idx].as_mut() else {
                 continue;
             };
-            if let Some(kept) = crate::harness::branch_protection::lane_hold(
+            // These are asked here, after the restack, which may have taken a while.
+            let kept = crate::harness::branch_protection::lane_hold(
                 std::path::Path::new(repo_path),
                 &outcome.branch,
-            ) {
+            );
+            if kept.is_some() {
                 // Said once: about the worktree when the lane has one.
                 if lane
                     .worktree_path
                     .as_deref()
                     .is_some_and(|p| !p.trim().is_empty())
                 {
-                    outcome.removal_error = Some(kept);
+                    outcome.removal_error = kept;
                 } else {
-                    outcome.branch_error = Some(kept);
+                    outcome.branch_error = kept;
                 }
                 continue;
             }
             let mut safe_to_delete_branch = true;
+            let landed_oid = outcome.source_oid.clone().unwrap_or_default();
+            if let Err(moved) =
+                GitWriter::landed_branch_unmoved(&repo, &outcome.branch, &landed_oid)
+            {
+                outcome.branch_error = Some(moved.into_message());
+                safe_to_delete_branch = false;
+            }
             if let Some(wt_path) = lane
                 .worktree_path
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| safe_to_delete_branch && !s.is_empty())
             {
                 let clean = crate::engine::worktree::user_changed_paths(wt_path)
                     .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
                     .unwrap_or(false);
-                if !clean {
+                if let Some(kept) =
+                    crate::engine::worktree::not_the_lane_of(wt_path, &outcome.branch)
+                {
+                    outcome.removal_error = Some(kept);
+                    safe_to_delete_branch = false;
+                } else if !clean {
                     outcome.removal_error = Some(
                         "The worktree has uncommitted changes or could not be checked, so it was kept."
                             .to_string(),
@@ -1389,8 +1087,14 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                     match judge(repo_path, &remove_argv.line()) {
                         Ok(v) => {
                             fold.record(v);
-                            match crate::engine::worktree::remove_worktree(
-                                repo_path, wt_path, false,
+                            // It was free before the landing. Somebody can have started
+                            // to work in it since, and it may have files git ignores.
+                            match crate::engine::worktree::remove_worktree_after_check(
+                                repo_path,
+                                wt_path,
+                                &mut |at| {
+                                    workbench.refuse_if_in_use(at).map_err(CommandError::from)
+                                },
                             ) {
                                 Ok(_) => outcome.worktree_removed = true,
                                 Err(err) => {
@@ -1407,6 +1111,10 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                 }
             }
 
+            if let Some(why) = &restacked.keep_landed {
+                outcome.branch_error.get_or_insert_with(|| why.clone());
+                safe_to_delete_branch = false;
+            }
             if safe_to_delete_branch {
                 let force_del = lane.squash.unwrap_or(false);
                 match GitWriter::delete_branch_argv(&outcome.branch, force_del) {
@@ -1415,12 +1123,16 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                         match judge(repo_path, &GateArgv::plain_line(&del_refs)) {
                             Ok(v) => {
                                 fold.record(v);
-                                match GitWriter::delete_branch(
+                                match GitWriter::delete_landed_branch(
                                     repo_path,
                                     &outcome.branch,
                                     force_del,
+                                    &landed_oid,
                                 ) {
-                                    Ok(_) => outcome.branch_deleted = true,
+                                    Ok(later) => {
+                                        outcome.branch_deleted = true;
+                                        outcome.branch_error = later;
+                                    }
                                     Err(err) => {
                                         outcome.branch_error = Some(err.message().to_string());
                                     }
@@ -1468,8 +1180,9 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
         effective_speculative_depth: depth_info.effective_depth,
         governor_clamp_reason: depth_info.clamp_reason,
         post_land_restack_mode: restack_mode.as_str().to_string(),
-        restack_outcomes,
-        pending_restacks,
+        restack_steps: restacked.steps,
+        restack_id: restacked.record_id,
+        restack_note: restacked.note,
         outcomes: final_outcomes,
     })
 }
@@ -1939,6 +1652,7 @@ pub async fn cmd_agent_handoff(
                     base_commit,
                     handoff_id,
                     transfer_claims: transfer_claims.unwrap_or(false),
+                    route: super::policy::app_route(),
                 },
             )
             .map_err(CommandError::plain)?;
@@ -2021,6 +1735,7 @@ pub async fn cmd_claim_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::post_land_restack::{PostLandRestackStep, RestackStatus};
     use std::cell::RefCell;
 
     #[test]
@@ -2179,7 +1894,18 @@ mod tests {
             judged
                 .borrow_mut()
                 .push(argv.iter().map(|s| (*s).to_string()).collect());
-            crate::harness::guard_argv(repo, argv)
+            guard_argv(repo, argv)
+        };
+
+        // The gate judges the command line that runs, which asks a git that
+        // knows how (2.48) for relative worktree links.
+        let add_argv = |rest: &[&str]| -> Vec<String> {
+            let mut argv = vec!["git", "worktree", "add"];
+            if crate::engine::worktree::worktree_relative_paths_supported() {
+                argv.push("--relative-paths");
+            }
+            argv.extend(rest);
+            argv.into_iter().map(str::to_string).collect()
         };
 
         // 1. Refuses `.gitpulse/worktrees/...` before invoking the gate.
@@ -2216,14 +1942,7 @@ mod tests {
         .expect("zc add_worktree_guarded");
         assert_eq!(
             judged.borrow()[0],
-            vec![
-                "git",
-                "worktree",
-                "add",
-                "-b",
-                "feat/zc",
-                zc_target.to_str().expect("zc"),
-            ]
+            add_argv(&["-b", "feat/zc", zc_target.to_str().expect("zc")])
         );
         let zc_wt = std::path::Path::new(&zc_created.output.path);
         crate::test_support::trust_repo(zc_wt);
@@ -2248,15 +1967,12 @@ mod tests {
         .expect("sparse add_worktree_guarded");
         assert_eq!(
             judged.borrow()[1],
-            vec![
-                "git",
-                "worktree",
-                "add",
+            add_argv(&[
                 "--no-checkout",
                 "-b",
                 "feat/sparse",
                 sparse_target.to_str().expect("sparse"),
-            ]
+            ])
         );
         let sp_wt = std::path::Path::new(&sparse_created.output.path);
         crate::test_support::trust_repo(sp_wt);
@@ -2354,7 +2070,7 @@ mod tests {
             false,
             devmap_mode(None, Some(true)),
             None,
-            &|repo, argv| crate::harness::guard_argv(repo, argv),
+            &|repo, argv| guard_argv(repo, argv),
         )
         .expect("seeded add_worktree_guarded");
         let wt = std::path::Path::new(&created.output.path)
@@ -2408,7 +2124,7 @@ mod tests {
             false,
             devmap_mode(None, None),
             None,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         );
         assert!(
             refused.is_err(),
@@ -2431,7 +2147,7 @@ mod tests {
             false,
             false,
             devmap_mode(None, None),
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("fork_worktree_guarded");
         let fork_wt = std::path::Path::new(&forked.output.path);
@@ -2630,7 +2346,7 @@ mod tests {
                 },
             ],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("worktree_merge_batch_guarded");
 
@@ -2722,7 +2438,7 @@ mod tests {
             Some("main"),
             &lanes,
             true,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("worktree_merge_batch_guarded");
 
@@ -2791,7 +2507,7 @@ mod tests {
             Some("main"),
             std::slice::from_ref(&lane),
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("initial land");
         assert!(first.outcomes[0].ok);
@@ -2814,7 +2530,7 @@ mod tests {
             Some("main"),
             std::slice::from_ref(&lane),
             true,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("retry returns isolated outcome");
         assert_eq!(retry.outcomes.len(), 1);
@@ -2835,6 +2551,135 @@ mod tests {
             .is_ok(),
             "branch lane/reverted must still exist"
         );
+    }
+
+    #[test]
+    fn worktree_merge_batch_guarded_removes_only_the_worktree_of_the_landed_branch() {
+        use crate::test_support::git_in;
+        use std::path::Path;
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        let root = repo.to_str().unwrap();
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        // Checked out, as `git branch -d` only deletes what is merged into HEAD.
+        git_in(repo, &["checkout", "-q", "-b", "scratch/target"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let add = |branch: &str| {
+            let path = lanes.path().join(branch);
+            let text = path.to_str().unwrap().to_string();
+            git_in(repo, &["worktree", "add", "-q", "-b", branch, &text]);
+            text
+        };
+        let landed = add("landed");
+        std::fs::write(Path::new(&landed).join("landed.txt"), "x").unwrap();
+        git_in(Path::new(&landed), &["add", "landed.txt"]);
+        git_in(Path::new(&landed), &["commit", "-q", "-m", "landed"]);
+        let other = add("other");
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        // The lane's own worktree last: only that call may remove anything.
+        for (path, removed) in [(&other, false), (&landed, true)] {
+            let lane = WorktreeMergeBatchLane {
+                worktree_path: Some(path.clone()),
+                branch: "landed".to_string(),
+                source_oid: None,
+                squash: None,
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+            };
+            let res = worktree_merge_batch_guarded(
+                &workbench,
+                root,
+                Some("scratch/target"),
+                std::slice::from_ref(&lane),
+                true,
+                &|r, argv| guard_argv(r, argv),
+            )
+            .expect("batch");
+            let out = &res.outcomes[0];
+            assert!(out.ok, "{out:?}");
+            assert_eq!(out.worktree_removed, removed, "{out:?}");
+            assert_eq!(out.branch_deleted, removed, "{out:?}");
+            assert_eq!(Path::new(path).is_dir(), !removed, "{out:?}");
+            if !removed {
+                let why = out.removal_error.as_deref().unwrap_or("");
+                assert!(why.contains("is on other"), "{out:?}");
+            }
+        }
+    }
+
+    /// The worktree was free when the landing began. A program that is started in it
+    /// afterwards used to lose its folder, and what git ignores in there with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_landed_worktree_that_is_in_use_by_now_is_kept() {
+        use crate::procguard::LockedSpawn as _;
+        use crate::test_support::git_in;
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        let root = repo.to_str().unwrap();
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_in(repo, &["checkout", "-q", "-b", "scratch/target"]);
+        std::fs::write(repo.join(".git/info/exclude"), "kept.log\n").unwrap();
+        let lanes = tempfile::tempdir().unwrap();
+        let at = lanes.path().join("landed");
+        let path = at.to_str().unwrap().to_string();
+        git_in(repo, &["worktree", "add", "-q", "-b", "landed", &path]);
+        std::fs::write(at.join("landed.txt"), "x").unwrap();
+        git_in(&at, &["add", "landed.txt"]);
+        git_in(&at, &["commit", "-q", "-m", "landed"]);
+        std::fs::write(at.join("kept.log"), "only here").unwrap();
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let lane = WorktreeMergeBatchLane {
+            worktree_path: Some(path),
+            branch: "landed".to_string(),
+            source_oid: None,
+            squash: None,
+            commit_message: None,
+            hot_files: None,
+            verify_in_scratch: Some(false),
+        };
+        // Works in the worktree from the last question before its removal on, until
+        // its input closes.
+        let program = std::cell::RefCell::new(None);
+        let land = |start: bool| {
+            let res = worktree_merge_batch_guarded(
+                &workbench,
+                root,
+                Some("scratch/target"),
+                std::slice::from_ref(&lane),
+                true,
+                &|r, argv| {
+                    let removes = argv.windows(2).any(|two| two == ["worktree", "remove"]);
+                    if start && removes {
+                        let child = std::process::Command::new("cat")
+                            .current_dir(&at)
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::null())
+                            .spawn_locked()
+                            .unwrap();
+                        *program.borrow_mut() = Some(child);
+                    }
+                    guard_argv(r, argv)
+                },
+            );
+            res.expect("batch").outcomes.remove(0)
+        };
+        let out = land(true);
+        let mut child = program.take().expect("it was started");
+        assert!(out.ok, "{out:?}");
+        assert!(!out.worktree_removed && !out.branch_deleted, "{out:?}");
+        let why = out.removal_error.as_deref().unwrap_or("");
+        assert!(why.contains("still using this worktree"), "{out:?}");
+        let log = std::fs::read_to_string(at.join("kept.log")).unwrap();
+        assert_eq!(log, "only here");
+
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let out = land(false);
+        assert!(out.worktree_removed && out.branch_deleted, "{out:?}");
     }
 
     #[test]
@@ -2885,7 +2730,7 @@ mod tests {
                 verify_in_scratch: None,
             }],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("batch returns isolated outcome");
         assert!(!omitted_res.outcomes[0].ok);
@@ -2906,7 +2751,7 @@ mod tests {
                 verify_in_scratch: Some(false),
             }],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("batch returns isolated outcome");
         assert!(!explicit_false_res.outcomes[0].ok);
@@ -2931,7 +2776,7 @@ mod tests {
                 verify_in_scratch: Some(false),
             }],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("explicit opt-out on non-protected branch lands");
         assert_eq!(opt_out_res.outcomes.len(), 1);
@@ -3064,8 +2909,8 @@ mod tests {
                 verify_in_scratch: Some(true),
             }],
             true,
-            Some(crate::engine::land_queue::PostLandRestackMode::Auto),
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("auto restack batch land");
 
@@ -3090,12 +2935,12 @@ mod tests {
         assert!(json["effective_speculative_depth"].is_u64());
 
         // Topological cascade: feat/child first, then feat/grandchild.
-        assert_eq!(res.restack_outcomes.len(), 2, "{:?}", res.restack_outcomes);
-        assert_eq!(res.restack_outcomes[0].branch, "feat/child");
-        assert_eq!(res.restack_outcomes[0].status, "restacked");
-        assert_eq!(res.restack_outcomes[1].branch, "feat/grandchild");
-        assert_eq!(res.restack_outcomes[1].status, "restacked");
-        assert!(res.pending_restacks.is_empty());
+        assert_eq!(res.restack_steps.len(), 2, "{:?}", res.restack_steps);
+        assert_eq!(res.restack_steps[0].branch, "feat/child");
+        assert_eq!(res.restack_steps[0].status, RestackStatus::Restacked);
+        assert_eq!(res.restack_steps[1].branch, "feat/grandchild");
+        assert_eq!(res.restack_steps[1].status, RestackStatus::Restacked);
+        assert!(res.restack_id.is_some(), "it can be undone");
 
         let new_main = crate::engine::git_cli::git_text(repo, &["rev-parse", "main"])
             .unwrap()
@@ -3116,6 +2961,32 @@ mod tests {
                 .to_string();
         assert_eq!(child_parent, new_main);
         assert_eq!(grandchild_parent, child_tip);
+    }
+
+    #[test]
+    fn only_the_main_window_restacks_after_a_landing_without_asking() {
+        use crate::engine::land_queue::PostLandRestackMode::{Auto, Off, Suggest};
+        for (chosen, from_popout) in [(Auto, Suggest), (Suggest, Suggest), (Off, Off)] {
+            assert_eq!(restack_mode_for(true, chosen), chosen);
+            assert_eq!(restack_mode_for(false, chosen), from_popout);
+        }
+        // Nothing in a popout shows a plan, asks about it, or offers the undo.
+        let popout = include_str!("../../capabilities/popout.json");
+        for command in [
+            "restack",
+            "plan-restack",
+            "restack-unavailable",
+            "post-land-restacks",
+            "undo-post-land-restack",
+            "acknowledge-post-land-restack",
+            "set-post-land-restack",
+            // Undoing a whole operation takes every branch back, a restack included.
+            "list-op-snapshots",
+            "undo-op-snapshot",
+        ] {
+            let allowed = popout.contains(&format!("\"allow-cmd-{command}\""));
+            assert!(!allowed, "a popout may call {command}");
+        }
     }
 
     #[test]
@@ -3170,23 +3041,18 @@ mod tests {
                 verify_in_scratch: Some(true),
             }],
             true,
-            Some(crate::engine::land_queue::PostLandRestackMode::Suggest),
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Suggest),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("suggest mode batch land");
 
         assert_eq!(res.outcomes.iter().filter(|o| o.ok).count(), 1);
         assert_eq!(res.post_land_restack_mode, "suggest");
-        assert_eq!(res.restack_outcomes.len(), 1);
-        assert_eq!(res.restack_outcomes[0].branch, "feat/child");
-        assert_eq!(res.restack_outcomes[0].status, "suggested");
-        assert_eq!(res.pending_restacks.len(), 1);
-        assert_eq!(res.pending_restacks[0].branch, "feat/child");
-        assert_eq!(res.pending_restacks[0].onto, "main");
-        assert_eq!(
-            res.pending_restacks[0].fork_point.as_deref(),
-            Some(parent_oid.as_str())
-        );
+        assert_eq!(res.restack_steps.len(), 1);
+        assert_eq!(res.restack_steps[0].branch, "feat/child");
+        assert_eq!(res.restack_steps[0].status, RestackStatus::Suggested);
+        assert_eq!(res.restack_steps[0].onto, "main");
+        assert_eq!(res.restack_steps[0].fork_point, parent_oid);
 
         // Child tip must remain untouched in suggest mode.
         let child_oid_after = crate::engine::git_cli::git_text(repo, &["rev-parse", "feat/child"])
@@ -3271,17 +3137,17 @@ mod tests {
                 verify_in_scratch: Some(true),
             }],
             true,
-            Some(crate::engine::land_queue::PostLandRestackMode::Auto),
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("auto restack with dirty child");
 
         assert_eq!(res.outcomes.iter().filter(|o| o.ok).count(), 1);
-        assert_eq!(res.restack_outcomes.len(), 1);
-        assert_eq!(res.restack_outcomes[0].branch, "feat/child");
-        assert_eq!(res.restack_outcomes[0].status, "skipped_dirty");
-        assert_eq!(res.pending_restacks.len(), 1);
-        assert_eq!(res.pending_restacks[0].branch, "feat/child");
+        assert_eq!(res.restack_steps.len(), 1);
+        assert_eq!(res.restack_steps[0].branch, "feat/child");
+        assert_eq!(res.restack_steps[0].status, RestackStatus::Skipped);
+        let note = res.restack_steps[0].note.as_deref().unwrap_or_default();
+        assert!(note.contains("uncommitted changes"), "{note}");
 
         let child_oid_after = crate::engine::git_cli::git_text(&child_wt, &["rev-parse", "HEAD"])
             .unwrap()
@@ -3377,8 +3243,8 @@ mod tests {
                 verify_in_scratch: Some(true),
             }],
             true,
-            Some(crate::engine::land_queue::PostLandRestackMode::Auto),
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("auto restack conflict isolation");
 
@@ -3395,17 +3261,20 @@ mod tests {
             "landed parent change must remain on main"
         );
 
-        let by_branch: std::collections::HashMap<&str, &PostLandRestackOutcome> = res
-            .restack_outcomes
+        let by_branch: std::collections::HashMap<&str, &PostLandRestackStep> = res
+            .restack_steps
             .iter()
             .map(|o| (o.branch.as_str(), o))
             .collect();
-        assert_eq!(by_branch["feat/child-bad"].status, "conflict");
+        assert_eq!(by_branch["feat/child-bad"].status, RestackStatus::Conflict);
         assert_eq!(
             by_branch["feat/grandchild-bad"].status,
-            "skipped_parent_halted"
+            RestackStatus::Skipped
         );
-        assert_eq!(by_branch["feat/child-good"].status, "restacked");
+        assert_eq!(
+            by_branch["feat/child-good"].status,
+            RestackStatus::Restacked
+        );
 
         let good_parent =
             crate::engine::git_cli::git_text(repo, &["rev-parse", "feat/child-good^"])
@@ -3413,9 +3282,5 @@ mod tests {
                 .trim()
                 .to_string();
         assert_eq!(good_parent, new_main);
-        assert!(res
-            .pending_restacks
-            .iter()
-            .any(|p| p.branch == "feat/child-bad"));
     }
 }

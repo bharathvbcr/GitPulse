@@ -192,6 +192,31 @@ describe("coverage floor contract", () => {
     }
   });
 
+  it("reads the negative branch count V8 can come to as not covered, and names it", async () => {
+    // As Vitest wrote it for the missing `else` of an `if` that ran.
+    const negative = report({ source: "src/lib/terminal/sessionLedger.ts", lineCounts: [1, 1], branchHits: [3, 0] })
+      .replace("BRDA:2,0,1,0", "BRDA:385,45,1,-4");
+    const parsed = parseLcov(negative, "lcov.info");
+    expect(parsed.totals.branches).toEqual({ found: 2, hit: 1 });
+    expect(parsed.notes).toEqual([
+      "lcov.info:4 (src/lib/terminal/sessionLedger.ts): BRDA taken count -4 is negative and read as 0, not covered",
+    ]);
+    expect(parseLcov(report()).notes).toEqual([]);
+
+    const root = await scratchRoot();
+    await writeFile(path.join(root, "coverage", "lcov.info"), negative);
+    await writeFile(path.join(root, "lcov.info"), report({ source: "src-tauri/src/lib.rs", lineCounts: [1], branchHits: [] }));
+    const run = await runScript(["--root", root, "--frontend-branches", "50"]);
+    expect(run.output).toMatch(/NOTE: Frontend .*sessionLedger\.ts\): BRDA taken count -4/);
+    expect(run.code).toBe(0);
+    // It counts as not covered: one of two branches does not hold a floor of 51.
+    expect((await runScript(["--root", root, "--frontend-branches", "51"])).code).toBe(1);
+
+    for (const bad of ["-0", "-", "-1.5", "--4", "-4x", "- 4", "abc", ""].filter((text) => text !== "-")) {
+      expect(() => parseLcov(negative.replace(",-4", `,${bad}`)), bad).toThrow(/BRDA taken/);
+    }
+  });
+
   it("rejects forged summaries, missing data, duplicate lines, and truncation", () => {
     // Still corruption: a summary that is internally impossible.
     expect(() => parseLcov(report().replace("LH:1", "LH:99"))).toThrow(/LH cannot exceed LF/);

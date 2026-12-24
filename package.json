@@ -32,6 +32,8 @@
   "scripts": {
     "dev": "node scripts/vite-dev.mjs",
     "build": "vite build",
+    "build:term-wasm": "node scripts/build-term-wasm.mjs",
+    "check:term-wasm": "node scripts/build-term-wasm.mjs --check",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json && bun run typecheck",
     "typecheck": "node node_modules/@typescript/native/bin/tsc -p tsconfig.node.json --noEmit",

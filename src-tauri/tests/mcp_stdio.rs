@@ -896,7 +896,8 @@ fn valid_value(prop: &Value) -> Value {
         return prop["enum"][0].clone();
     }
     match prop["type"].as_str() {
-        Some("integer") => prop["minimum"].clone(),
+        Some("integer" | "number") => prop["minimum"].clone(),
+        Some("boolean") => json!(true),
         Some("object") => Value::Object(required_members(prop, "")),
         Some("array") if prop["minItems"].is_null() => json!([]),
         Some("array") => {

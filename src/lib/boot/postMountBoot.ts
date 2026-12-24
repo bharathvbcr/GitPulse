@@ -28,6 +28,11 @@ import {
   describeUpdateCheck,
   maybeNotifyUpdate,
 } from "../updates/updateCheck";
+import {
+  canUpdateInPlace,
+  getUpdaterChannelStatus,
+  onUpdaterStatusChanged,
+} from "../updates/updaterClient";
 
 export interface PostMountBootOptions {
   track: (dispose: () => void) => void;
@@ -136,23 +141,42 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
       },
       notify: (result) => {
         if (!stillValid()) return;
-        toastStore.action(
-          describeUpdateCheck(result).message,
-          "View release",
-          async () => {
-            try {
-              await openExternal(result.releaseUrl);
-              if (!isDisposed()) {
-                interfaceStore.dismissUpdateVersion(result.latestVersion);
-              }
-            } catch (err) {
-              diagnostics.warn("update:open", err);
-              toastStore.error(`Couldn't open release page. ${formatError(err)}`);
-              return false;
+        void Promise.resolve(getUpdaterChannelStatus())
+          .catch(() => null)
+          .then((channelStatus) => {
+            if (!stillValid()) return;
+            if (canUpdateInPlace(channelStatus)) {
+              toastStore.action(
+                describeUpdateCheck(result).message,
+                "Open Updates",
+                () => {
+                  const target = typeof window !== "undefined" ? window : globalThis;
+                  target.dispatchEvent?.(
+                    new CustomEvent("waylode:open-settings", { detail: { section: "updates" } }),
+                  );
+                },
+                12000,
+              );
+              return;
             }
-          },
-          12000,
-        );
+            toastStore.action(
+              describeUpdateCheck(result).message,
+              "View release",
+              async () => {
+                try {
+                  await openExternal(result.releaseUrl);
+                  if (!isDisposed()) {
+                    interfaceStore.dismissUpdateVersion(result.latestVersion);
+                  }
+                } catch (err) {
+                  diagnostics.warn("update:open", err);
+                  toastStore.error(`Couldn't open release page. ${formatError(err)}`);
+                  return false;
+                }
+              },
+              12000,
+            );
+          });
       },
       onError: (message) => {
         if (!isDisposed()) diagnostics.warn("update:check", message);
@@ -161,6 +185,32 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
   };
 
   runBackgroundUpdateCheck();
+
+  void onUpdaterStatusChanged((ev) => {
+    if (isDisposed()) return;
+    if (ev.phase === "staged" && ev.stagedVersion && ev.readyToRestart) {
+      const stagedVersion = ev.stagedVersion;
+      void Promise.resolve(getUpdaterChannelStatus())
+        .catch(() => null)
+        .then((channelStatus) => {
+          // Elsewhere an update is never applied from here, so nothing is ready.
+          if (isDisposed() || !canUpdateInPlace(channelStatus)) return;
+          toastStore.action(
+            `Waylode ${stagedVersion} is staged and ready to restart.`,
+            "Open Updates",
+            () => {
+              window.dispatchEvent(
+                new CustomEvent("waylode:open-settings", { detail: { section: "updates" } }),
+              );
+            },
+            12000,
+          );
+        });
+    }
+  }).then((unlisten) => {
+    if (isDisposed()) unlisten();
+    else track(unlisten);
+  });
 
   let prevCheckForUpdates = get(interfaceStore).checkForUpdates;
   let prevIncludeBetaUpdates = get(interfaceStore).includeBetaUpdates;

@@ -17,10 +17,6 @@ pub mod components;
 pub mod release;
 
 #[cfg(test)]
-#[path = "../../build_support/sidecar_pins.rs"]
-mod build_sidecar_pins;
-
-#[cfg(test)]
 #[path = "../../build_support/verifying_keys.rs"]
 pub(super) mod build_verifying_keys;
 
@@ -3288,30 +3284,6 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_pin_env_vars_match_vendor_and_shared_manifests() {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let vendor_json =
-            fs::read_to_string(manifest_dir.join("vendored/VENDOR.json")).expect("VENDOR.json");
-        let sidecar_pins_json = fs::read_to_string(manifest_dir.join("../sidecar-pins.json"))
-            .expect("sidecar-pins.json");
-
-        assert_eq!(
-            env!("WAYLODE_DEVMAP_REV"),
-            build_sidecar_pins::extract_devmap_rev(&vendor_json).unwrap()
-        );
-        assert_eq!(
-            compat::DC_COMPAT_PIN_REV,
-            build_sidecar_pins::extract_dc_compat_rev(&sidecar_pins_json).unwrap()
-        );
-        let expected_manvi = build_sidecar_pins::extract_manvi_rev(&sidecar_pins_json).unwrap();
-        assert_eq!(env!("WAYLODE_MANVI_REV"), expected_manvi);
-        assert_eq!(
-            env!("WAYLODE_MANVI_GO_INSTALL"),
-            build_sidecar_pins::manvi_go_install_spec(&expected_manvi)
-        );
-    }
-
-    #[test]
     fn live_compat_and_contract_handshake_against_real_binaries() {
         let _guard = crate::test_support::env::env_serial();
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -3383,149 +3355,90 @@ mod tests {
         // Name the real dc-compat through DC_COMPAT_BINARY, the only way
         // Waylode consults it, so the verdict must pass both the in-process
         // verifier and the real dc-compat, whose manifest digest must match.
-        let prev_override = std::env::var_os(compat::ENV_COMPAT_BINARY);
-        std::env::set_var(compat::ENV_COMPAT_BINARY, &dc_compat);
+        let serial = crate::test_support::env::env_serial();
+        let _env =
+            crate::test_support::env::bind_env(&serial).set(compat::ENV_COMPAT_BINARY, &dc_compat);
 
-        let result = std::panic::catch_unwind(|| {
-            // 1. Real dc-compat and the in-process verifier both accept real
-            // devmap (validating COMPAT_MANIFEST_DIGEST too).
-            let compat_res = compat::verify_binary("devmap", devmap.to_str().unwrap())
-                .expect("real dc-compat must accept real devmap with matching manifest digest");
-            assert!(
-                compat_res.ok && compat_res.status == "compatible",
-                "real dc-compat rejected real devmap: {compat_res:?}"
-            );
+        // 1. Real dc-compat and the in-process verifier both accept real
+        // devmap (validating COMPAT_MANIFEST_DIGEST too).
+        let compat_res = compat::verify_binary("devmap", devmap.to_str().unwrap())
+            .expect("real dc-compat must accept real devmap with matching manifest digest");
+        assert!(
+            compat_res.ok && compat_res.status == "compatible",
+            "real dc-compat rejected real devmap: {compat_res:?}"
+        );
 
-            // 2. Real devmap doctor --json contract bundle matches Waylode's expected contract.
-            let expected = expected_contract_manifest();
-            // Fully qualified: the module's `LockedSpawn` import is unix-only.
-            let devmap_out = crate::procguard::LockedSpawn::output_locked(
-                Command::new(&devmap)
-                    .args(["doctor", "--json"])
-                    .current_dir(std::env::temp_dir()),
-            )
-            .expect("run real devmap doctor --json");
-            assert!(
-                devmap_out.status.success(),
-                "devmap doctor --json failed: {}",
-                String::from_utf8_lossy(&devmap_out.stderr)
-            );
-            let devmap_doc: serde_json::Value =
-                serde_json::from_slice(&devmap_out.stdout).expect("parse devmap doctor --json");
-            let devmap_parsed = parse_doctor_json(&devmap_doc);
-            assert_eq!(
-                evaluate_contract_compatibility(
-                    "devmap",
-                    &expected,
-                    devmap_parsed.contract_package_version.as_deref(),
-                    devmap_parsed.contract_manifest_digest.as_deref(),
-                    true,
-                ),
-                ContractCheck::Match,
-                "real devmap contract metadata mismatched Waylode expected {expected:?}"
-            );
+        // 2. Real devmap doctor --json contract bundle matches Waylode's expected contract.
+        let expected = expected_contract_manifest();
+        // Fully qualified: the module's `LockedSpawn` import is unix-only.
+        let devmap_out = crate::procguard::LockedSpawn::output_locked(
+            Command::new(&devmap)
+                .args(["doctor", "--json"])
+                .current_dir(std::env::temp_dir()),
+        )
+        .expect("run real devmap doctor --json");
+        assert!(
+            devmap_out.status.success(),
+            "devmap doctor --json failed: {}",
+            String::from_utf8_lossy(&devmap_out.stderr)
+        );
+        let devmap_doc: serde_json::Value =
+            serde_json::from_slice(&devmap_out.stdout).expect("parse devmap doctor --json");
+        let devmap_parsed = parse_doctor_json(&devmap_doc);
+        assert_eq!(
+            evaluate_contract_compatibility(
+                "devmap",
+                &expected,
+                devmap_parsed.contract_package_version.as_deref(),
+                devmap_parsed.contract_manifest_digest.as_deref(),
+                true,
+            ),
+            ContractCheck::Match,
+            "real devmap contract metadata mismatched Waylode expected {expected:?}"
+        );
 
-            // 3. Real manvi serve hello handshake contract bundle matches Waylode's expected contract.
-            let mut child = crate::procguard::LockedSpawn::spawn_locked(
-                Command::new(&manvi)
-                    .arg("serve")
-                    .current_dir(std::env::temp_dir())
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped()),
-            )
-            .expect("spawn real manvi serve");
-            {
-                use std::io::Write as _;
-                let mut stdin = child.stdin.take().expect("manvi serve stdin");
-                writeln!(
+        // 3. Real manvi serve hello handshake contract bundle matches Waylode's expected contract.
+        let mut child = crate::procguard::LockedSpawn::spawn_locked(
+            Command::new(&manvi)
+                .arg("serve")
+                .current_dir(std::env::temp_dir())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )
+        .expect("spawn real manvi serve");
+        {
+            use std::io::Write as _;
+            let mut stdin = child.stdin.take().expect("manvi serve stdin");
+            writeln!(
                     stdin,
                     "{{\"id\":\"1\",\"op\":\"hello\",\"params\":{{\"protocol\":1,\"host\":\"waylode-live-test\"}}}}"
                 )
                 .expect("write hello request");
-            }
-            let manvi_out = child.wait_with_output().expect("wait real manvi serve");
-            let stdout_text = String::from_utf8_lossy(&manvi_out.stdout);
-            let first_line = stdout_text
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .expect("manvi serve hello response line");
-            let hello_doc: serde_json::Value =
-                serde_json::from_str(first_line).expect("parse manvi serve hello JSON");
-            assert_eq!(hello_doc["ok"], serde_json::json!(true), "{hello_doc}");
-            let manvi_ver = hello_doc["result"]["contract_package_version"].as_str();
-            let manvi_dig = hello_doc["result"]["contract_manifest_digest"].as_str();
-            assert_eq!(
+        }
+        let manvi_out = child.wait_with_output().expect("wait real manvi serve");
+        let stdout_text = String::from_utf8_lossy(&manvi_out.stdout);
+        let first_line = stdout_text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .expect("manvi serve hello response line");
+        let hello_doc: serde_json::Value =
+            serde_json::from_str(first_line).expect("parse manvi serve hello JSON");
+        assert_eq!(hello_doc["ok"], serde_json::json!(true), "{hello_doc}");
+        let manvi_ver = hello_doc["result"]["contract_package_version"].as_str();
+        let manvi_dig = hello_doc["result"]["contract_manifest_digest"].as_str();
+        assert_eq!(
                 evaluate_contract_compatibility("manvi", &expected, manvi_ver, manvi_dig, true),
                 ContractCheck::Match,
                 "real manvi serve hello metadata ({manvi_ver:?}, {manvi_dig:?}) mismatched Waylode expected {expected:?}"
             );
-        });
-
-        match prev_override {
-            Some(v) => std::env::set_var(compat::ENV_COMPAT_BINARY, v),
-            None => std::env::remove_var(compat::ENV_COMPAT_BINARY),
-        }
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
-        }
-    }
-
-    #[test]
-    fn sidecar_pin_parser_rejects_missing_malformed_or_mismatched_shas() {
-        let sha_a = "a".repeat(40);
-        let sha_b = "b".repeat(40);
-
-        // Missing or non-40-hex manvi_rev fails.
-        assert!(build_sidecar_pins::extract_manvi_rev("{}").is_err());
-        assert!(build_sidecar_pins::extract_manvi_rev(r#"{"manvi_rev": "main"}"#).is_err());
-        assert!(build_sidecar_pins::extract_manvi_rev(r#"{"manvi_rev": "5260fa88"}"#).is_err());
-        assert!(build_sidecar_pins::extract_manvi_rev(&format!(
-            r#"{{"manvi_rev": "{}"}}"#,
-            "A".repeat(40)
-        ))
-        .is_err());
-        assert_eq!(
-            build_sidecar_pins::extract_manvi_rev(&format!(r#"{{"manvi_rev": "{sha_a}"}}"#))
-                .unwrap(),
-            sha_a
-        );
-
-        // VENDOR.json with matching devmap-* commits succeeds.
-        let matching_vendor = format!(
-            r#"{{
-              "crates": [
-                {{"name": "devmap-store", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}},
-                {{"name": "devmap-query", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}}
-              ]
-            }}"#
-        );
-        assert_eq!(
-            build_sidecar_pins::extract_devmap_rev(&matching_vendor).unwrap(),
-            sha_a
-        );
-
-        // Disagreement across devmap-* crates fails.
-        let mismatched_vendor = format!(
-            r#"{{
-              "crates": [
-                {{"name": "devmap-store", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}},
-                {{"name": "devmap-query", "origin": {{"repo": "devcouncil", "commit": "{sha_b}"}}}}
-              ]
-            }}"#
-        );
-        assert!(build_sidecar_pins::extract_devmap_rev(&mismatched_vendor).is_err());
-
-        // Missing devmap-* entry or short SHA fails.
-        assert!(build_sidecar_pins::extract_devmap_rev(r#"{"crates": []}"#).is_err());
-        let short_sha_vendor = r#"{"crates": [{"name": "devmap-store", "origin": {"repo": "devcouncil", "commit": "a123c9ee"}}]}"#;
-        assert!(build_sidecar_pins::extract_devmap_rev(short_sha_vendor).is_err());
     }
 
     #[test]
     fn doctor_json_reads_expected_schema_not_legacy_store_schema() {
         // Real `devmap doctor --json` contract from DevCouncil — never
-        // `store_schema`. A binary with no on-disk store still handshakes.
+        // `store_schema`. A binary with no on-disk store still handshakes. The
+        // numbers are fixed on purpose: only the parser is under test.
         let v: serde_json::Value = serde_json::json!({
             "schema_version": null,
             "expected_schema_version": 19,
@@ -3680,6 +3593,7 @@ mod tests {
     fn explicit_missing_manvi_env_is_refused() {
         let serial = crate::harness::sidecar::test_serial();
         let _env = crate::test_support::env::bind_env(&serial)
+            .remove("WAYLODE_MANVI_BIN")
             .set("GITPULSE_MANVI_BIN", "/no/such/manvi-binary")
             .invalidating(|| tool_capability::invalidate(ExternalTool::Manvi));
         let status = resolve_status(ExternalTool::Manvi);
@@ -4388,13 +4302,14 @@ if [ "$1" = "--version" ]; then
 fi
 req=$(cat)
 path=$(printf '%s' "$req" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
-printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"%s","ok":true,"status":"ok","reported":{{"expected_schema_version":{},"code_graph_schema_version":2}},"detail":"ok"}}]}}\n' "$path"
+printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"%s","ok":true,"status":"ok","reported":{{"expected_schema_version":{},"code_graph_schema_version":{}}},"detail":"ok"}}]}}\n' "$path"
 "#,
                 compat::COMPAT_PROTOCOL_VERSION,
                 compat::COMPAT_MANIFEST_DIGEST,
                 compat::COMPAT_PROTOCOL_VERSION,
                 compat::COMPAT_MANIFEST_DIGEST,
                 crate::codeintel::SUPPORTED_STORE_SCHEMA,
+                devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
             ),
         )
         .unwrap();
@@ -4704,6 +4619,21 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
             &pinned_sha,
             dest_parent.to_str().unwrap(),
         );
+        // The checkout runs Git in the new clone. Only Unix can tell that a repository names
+        // no program to run; elsewhere nobody has approved this clone, so the checkout is
+        // refused, reported as not done, and the clone is not used as a source.
+        if !cfg!(unix) {
+            assert!(!outcome.ok, "{outcome:?}");
+            assert!(
+                outcome
+                    .reason
+                    .as_deref()
+                    .is_some_and(crate::repository_trust::refused),
+                "{outcome:?}"
+            );
+            assert_eq!(tool_config::saved_source_root(ExternalTool::Devmap), None);
+            return;
+        }
         assert!(outcome.ok, "expected pinned clone to succeed: {outcome:?}");
         let cloned_path = PathBuf::from(outcome.path.as_deref().expect("cloned path"));
         let checked_out = git_cli::git_text(&cloned_path, &["rev-parse", "HEAD"])

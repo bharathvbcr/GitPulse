@@ -600,10 +600,12 @@ fn leading_command_token(command: &str) -> &str {
 
 /// Returns `true` if `command` invokes `waylode-hook` or legacy `gitpulse-hook`
 /// (bare, absolute path, POSIX-quoted, Windows `.exe`, or wrapped by the
-/// worktree launcher). Foreign hooks always return `false`.
+/// worktree launcher or in the PowerShell of a Windows session brief). Foreign
+/// hooks always return `false`.
 pub fn is_waylode_hook_command(command: &str) -> bool {
     let (bare, _) = crate::hooks::worktree::strip_launcher(command);
-    let token = leading_command_token(bare);
+    let token = crate::insights::session_brief_powershell_binary(bare)
+        .unwrap_or_else(|| leading_command_token(bare));
     let file_name = token
         .rsplit(['/', '\\'])
         .next()
@@ -1501,6 +1503,30 @@ mod tests {
             hooks["WorktreeRemove"][0]["hooks"][0]["command"],
             "waylode-hook worktree-remove"
         );
+    }
+
+    /// Every hook a Windows install writes is known as ours again: one that is not
+    /// would be added once more by each install and left behind by an uninstall.
+    #[test]
+    fn a_windows_install_is_idempotent_and_uninstalls_whole() {
+        use crate::agent_connect::CommandMode;
+        let binary = Path::new(r"C:\Users\it's me\Waylode App\waylode-hook.exe");
+        let dir = temp("windows-install");
+        for mode in [CommandMode::Portable, CommandMode::Absolute] {
+            let settings = dir.join(format!("{mode:?}.json"));
+            let hooks = radar_settings_hooks_for(binary, true, mode).unwrap();
+            merge_settings_hooks_in_file(&settings, &hooks, false).unwrap();
+            let once = std::fs::read_to_string(&settings).unwrap();
+            merge_settings_hooks_in_file(&settings, &hooks, false).unwrap();
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), once);
+            remove_waylode_hooks_from_settings(&settings, false).unwrap();
+            let left = std::fs::read_to_string(&settings).unwrap();
+            assert!(!left.contains("waylode-hook"), "{mode:?}: {left}");
+        }
+        // Somebody's own check around another program is not ours.
+        let foreign = "if (-not (Test-Path -LiteralPath 'C:\\waylode-hook.exe' -PathType Leaf)) { [Console]::Out.Write('x'); exit 0 }; & 'C:\\mine.exe' session-brief; exit $LASTEXITCODE";
+        assert!(!is_waylode_hook_command(foreign));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

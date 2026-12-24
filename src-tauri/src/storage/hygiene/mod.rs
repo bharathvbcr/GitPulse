@@ -155,7 +155,7 @@ pub(crate) fn requires_user_confirmation(target: &str) -> bool {
 }
 
 fn profile_path() -> Result<PathBuf, CommandError> {
-    crate::workbench::intake::default_profile_path().map_err(|e| CommandError::from(e.message))
+    crate::workbench::intake::board_path().map_err(|e| CommandError::from(e.message))
 }
 
 fn home_dir() -> Result<PathBuf, CommandError> {

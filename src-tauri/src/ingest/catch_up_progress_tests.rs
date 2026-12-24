@@ -130,6 +130,7 @@ fn eager_gate() -> flight::Gate {
     })
 }
 
+#[cfg(unix)]
 fn git_count(dirs: &[std::path::PathBuf], verb: &[&str]) -> usize {
     dirs.iter()
         .flat_map(|dir| spawn_log::spawns_in(&as_spawned(dir)))
@@ -277,18 +278,19 @@ fn a_slow_default_branch_lookup_does_not_spend_the_transcripts_share() {
     let _ = linked;
 }
 
-/// The repository's address is a `git worktree list` over every checkout, and
+/// The repository's address is a worktree listing over every checkout, and
 /// the family does not change between passes seconds apart. The engine
 /// remembers an authenticated family for as long as the repository's metadata
-/// names the same checkouts, so a second pass spawns no listing, and a
+/// names the same checkouts, so a second pass reads no listing, and a
 /// worktree added in between is seen by the next one.
 #[test]
 fn the_repository_address_asks_git_once_and_again_after_a_worktree_is_added() {
     let _serial = serial();
     let (main, parent, _linked) = repo_with_worktrees(3);
     let anchor = plain(main.path());
-    let dirs = [std::path::PathBuf::from(&anchor)];
-    let listings = || git_count(&dirs, &["worktree", "list"]);
+    // By either route: the listing is read in-process and starts no child.
+    use crate::engine::worktree::read_log;
+    let listings = || read_log::reads_of(read_log::Kind::Listing, std::path::Path::new(&anchor));
 
     let before = listings();
     ledger::bindings::repository_address(&anchor).expect("first address");
@@ -296,7 +298,7 @@ fn the_repository_address_asks_git_once_and_again_after_a_worktree_is_added() {
     assert_eq!(
         listings() - before,
         1,
-        "two addresses asked git for the worktree list more than once"
+        "two addresses read the worktree list more than once"
     );
 
     let added = parent.path().join("wt-new");

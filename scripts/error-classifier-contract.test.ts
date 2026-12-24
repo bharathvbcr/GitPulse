@@ -64,6 +64,8 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
   { file: "lib/stores/repoStore.ts", line: "runMutating(\"commit\", message.split(\"\\n\")[0].slice(0, 80), (path) =>", why: "takes the first line of the commit message the user typed, for the quick-commit activity label" },
   { file: "lib/stores/repoStore.ts", line: "? message.split(\"\\n\")[0].slice(0, 80)", why: "takes the first line of the commit message the user typed, for the commit activity label" },
   { file: "lib/stores/sourceScan.ts", line: "const next = rest.search(/\\n  (?:async )?function \\w+\\(|\\n<\\/script>/);", why: "searches source text for the next function, in a source scan" },
+  { file: "lib/diff/patchBuilder.ts", line: "const ids = /^index ([0-9a-f]+)\\.\\.([0-9a-f]+)(?: |$)/.exec(line.content);", why: "reads the object ids on the index line of git's unified diff format out of a loaded patch, not an error" },
+  { file: "lib/stores/lappiStore.ts", line: "const match = /^diff --git a\\/.+ b\\/(.+)$/.exec(line);", why: "extractPatchPaths reads the file header lines of git's unified diff format out of a loaded patch, which is the content being parsed, not an error" },
   { file: "lib/terminal/xtermLogger.ts", line: "return trimmed === \"\" || trimmed === \"null\" || trimmed === \"undefined\";", count: 2, why: "recognises the empty shader/program info log that @xterm/addon-webgl hands its logger on a lost WebGL context (`null` coerced to text); a third-party renderer's log message, not a backend error" },
 ];
 

@@ -30,4 +30,13 @@ describe("planInsert: text GitPulse inserts into a session", () => {
   it("refuses a block that carries a control character", () => {
     expect(planInsert(`a${String.fromCharCode(3)}\nb`, { bracketed: true, shell: true }).kind).toBe("refuse");
   });
+
+  it("refuses one line that holds control characters, as a dropped file's name can", () => {
+    const etx = String.fromCharCode(3);
+    const esc = String.fromCharCode(27);
+    for (const shell of [true, false]) {
+      expect(planInsert(`'a${etx}b' `, { bracketed: false, shell }).kind).toBe("refuse");
+      expect(planInsert(`'a${esc}[Ab' `, { bracketed: true, shell }).kind).toBe("refuse");
+    }
+  });
 });

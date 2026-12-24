@@ -1041,38 +1041,6 @@ impl CsrDigestLookup {
     }
 }
 
-/// Parses unified-0 diff hunks for the worktree relative to `base_head_sha` (or `HEAD`)
-/// using [`dc_regress::change::parse_diff`] so dirty CSR nodes can be scoped to
-/// diff-touched line ranges instead of whole files.
-fn collect_worktree_diff_changes(
-    repo: &Path,
-    base_head_sha: Option<&str>,
-) -> Option<std::collections::BTreeMap<String, dc_regress::change::FileChange>> {
-    let base_ref = base_head_sha.filter(|s| !s.is_empty()).unwrap_or("HEAD");
-    let run = git_captured(
-        repo,
-        &[
-            "diff",
-            "--unified=0",
-            "--no-color",
-            "--no-ext-diff",
-            base_ref,
-            "--",
-        ],
-    )
-    .ok()?;
-    if run.status_code != 0 || run.incomplete.is_some() {
-        return None;
-    }
-    let diff_text = std::str::from_utf8(&run.stdout).ok()?;
-    let change_set = dc_regress::change::parse_diff(diff_text).ok()?;
-    let mut by_path = std::collections::BTreeMap::new();
-    for fc in change_set.files {
-        by_path.insert(fc.path.clone(), fc);
-    }
-    Some(by_path)
-}
-
 /// Maps diff-touched 1-based line ranges to overlapping indexed symbols using
 /// [`devmap_extract::model::LineIndex`]. Returns `None` when the file has no
 /// non-file indexed symbols so the caller can fall back to whole-file attribution.
@@ -1121,7 +1089,7 @@ pub(super) fn read_bounded_file(path: &Path, cap: u64) -> Result<Option<Vec<u8>>
             )))
         }
     };
-    if !meta.file_type().is_file() || meta.len() > cap {
+    if !meta.file_type().is_file() || meta.len() > cap || crate::fs_entry::is_database_path(path) {
         return Ok(None);
     }
     let mut file = fs::File::open(path)
@@ -2108,7 +2076,7 @@ pub fn compute_worktree_dirty_nodes_readonly(
     let diff_changes = if deltas.is_empty() {
         None
     } else {
-        collect_worktree_diff_changes(&repo, base_head_sha.as_deref())
+        super::collect_worktree_diff_changes(&repo, base_head_sha.as_deref()).ok()
     };
     for (rel_path, kind) in deltas {
         let indexed_rows: Vec<devmap_store::StoredSymbol> = store
@@ -2224,6 +2192,17 @@ mod tests {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn a_database_is_not_read_for_the_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, read) in [("a.rs", true), ("state.sqlite", false), ("a.db-wal", false)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            let bytes = read_bounded_file(&path, 10).unwrap();
+            assert_eq!(bytes.is_some(), read, "{name}");
+        }
     }
 
     #[test]

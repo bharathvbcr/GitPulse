@@ -509,6 +509,51 @@ fn inspect_devmap_blast(
     }
 }
 
+/// Sorts the check runs that need attention into `blockers` and `warnings`, and returns the
+/// failing and the pending ones. A check whose result is not understood is said to be so: left
+/// out, it would read as one that passed.
+fn report_checks(
+    checks: &[PullRequestCheckRun],
+    blockers: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> (Vec<PullRequestCheckRun>, Vec<PullRequestCheckRun>) {
+    let of = |bucket: &str| -> Vec<PullRequestCheckRun> {
+        checks
+            .iter()
+            .filter(|check| check.bucket == bucket)
+            .cloned()
+            .collect()
+    };
+    let names = |checks: &[PullRequestCheckRun]| {
+        let shown: Vec<&str> = checks.iter().take(5).map(|c| c.name.as_str()).collect();
+        shown.join(", ")
+    };
+    let (failing, pending) = (of("fail"), of("pending"));
+    if !failing.is_empty() {
+        blockers.push(format!(
+            "{} check run(s) failed: {}",
+            failing.len(),
+            names(&failing)
+        ));
+    }
+    if !pending.is_empty() {
+        warnings.push(format!("{} check run(s) still pending", pending.len()));
+    }
+    let unknown: Vec<PullRequestCheckRun> = checks
+        .iter()
+        .filter(|c| !matches!(c.bucket.as_str(), "pass" | "fail" | "pending" | "skipping"))
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        warnings.push(format!(
+            "{} check run(s) with an unknown result: {}",
+            unknown.len(),
+            names(&unknown)
+        ));
+    }
+    (failing, pending)
+}
+
 /// Runs local-first preflight verification for either an existing pull request
 /// (`number: Some(n)`) or the current local branch (`number: None`, before
 /// `gh pr create`).
@@ -633,34 +678,7 @@ pub fn preflight_pull_request(
             }
         }
 
-        let failing: Vec<PullRequestCheckRun> = detail
-            .checks
-            .iter()
-            .filter(|c| c.bucket == "fail")
-            .cloned()
-            .collect();
-        let pending: Vec<PullRequestCheckRun> = detail
-            .checks
-            .iter()
-            .filter(|c| c.bucket == "pending")
-            .cloned()
-            .collect();
-
-        if !failing.is_empty() {
-            blockers.push(format!(
-                "{} check run(s) failed: {}",
-                failing.len(),
-                failing
-                    .iter()
-                    .take(5)
-                    .map(|c| c.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        if !pending.is_empty() {
-            warnings.push(format!("{} check run(s) still pending", pending.len()));
-        }
+        let (failing, pending) = report_checks(&detail.checks, &mut blockers, &mut warnings);
 
         let effective_base = base_ref_override
             .filter(|s| !s.is_empty())
@@ -1016,10 +1034,11 @@ mod tests {
         }
         conn.execute(
             "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
-             VALUES (1, 0.0, ?1, '{\"resolver_epoch\":\"36\",\"total_files\":2,\"total_symbols\":2,\"total_edges\":1,\"dead_symbols\":[],\"communities\":[],\"status\":\"Ok\",\"unresolved_calls\":0}', ?2)",
+             VALUES (1, 0.0, ?1, '{\"total_files\":2,\"total_symbols\":2,\"total_edges\":1,\"dead_symbols\":[],\"communities\":[],\"status\":\"Ok\",\"unresolved_calls\":0}', ?2)",
             (&head_sha, canon_root.to_string_lossy().as_ref()),
         )
         .unwrap();
+        crate::test_support::stamp_current_resolver_epoch(&conn);
         for (id, path) in (1i64..).zip(files) {
             let hash = hashes.get(path).copied().unwrap_or(id as u64) as i64;
             conn.execute(
@@ -1089,5 +1108,34 @@ mod tests {
             "expected affected tests >= 1: {:?}",
             report.devmap_blast
         );
+    }
+
+    #[test]
+    fn a_check_with_an_unknown_result_is_reported() {
+        let check = |name: &str, bucket: &str| PullRequestCheckRun {
+            name: name.into(),
+            bucket: bucket.into(),
+            status: String::new(),
+            conclusion: String::new(),
+            check_run_id: None,
+            details_url: String::new(),
+            workflow_name: String::new(),
+        };
+        let checks = [
+            check("lint", "pass"),
+            check("docs", "skipping"),
+            check("build", "unknown"),
+            check("test", "fail"),
+            check("slow", "pending"),
+        ];
+        let (mut blockers, mut warnings) = (Vec::new(), Vec::new());
+        let (failing, pending) = report_checks(&checks, &mut blockers, &mut warnings);
+        assert_eq!((failing.len(), pending.len()), (1, 1));
+        assert_eq!(blockers, ["1 check run(s) failed: test"]);
+        assert!(
+            warnings.contains(&"1 check run(s) with an unknown result: build".to_string()),
+            "{warnings:?}"
+        );
+        assert_eq!(warnings.len(), 2);
     }
 }

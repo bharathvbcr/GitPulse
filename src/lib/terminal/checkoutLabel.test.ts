@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { describeCheckout, groupSessionsByRepository, sessionRow } from "./checkoutLabel";
+import { describeCheckout, groupSessionsByRepository, sessionRow, summarizeCheckout } from "./checkoutLabel";
 
 const opts = { caseInsensitive: true };
 const TABS = [
@@ -129,5 +129,20 @@ describe("sessionRow", () => {
       opts,
     );
     expect(row).toMatchObject({ repository: "app", checkout: "fix-2-b2c3d4e5", worktreeAgent: "gitpulse", agent: "Claude", here: true, taskRunId: "run-2" });
+  });
+});
+
+describe("summarizeCheckout", () => {
+  const tabs = [
+    { path: "/work/lib", label: "lib", currentBranch: "main", changedCount: 7, conflictedCount: 0 },
+    { path: "/work/app", label: "My app", currentBranch: "feat", changedCount: 3, conflictedCount: 1 },
+  ];
+
+  it("reads the branch and counts from the tab on the checkout", () => {
+    expect(summarizeCheckout("/work/app/", tabs, { caseInsensitive: false })).toMatchObject({ label: { repository: "My app" }, currentBranch: "feat", changedCount: 3, conflictedCount: 1 });
+  });
+
+  it("claims nothing for a checkout with no open tab", () => {
+    expect(summarizeCheckout("/work/other", tabs, { caseInsensitive: false })).toMatchObject({ currentBranch: null, changedCount: 0, conflictedCount: 0 });
   });
 });

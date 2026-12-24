@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { handleTablistKeydown, isTablistKey, panelId, tabId, tabProps } from "./tablist";
+import { describe, expect, it, vi } from "vitest";
+import { handleTablistKeydown, focusTabAt, isTablistKey, panelId, tabId, tabProps } from "./tablist";
 
 const read = (path: string) =>
   readFileSync(new URL(`../components/${path}`, import.meta.url), "utf8");
@@ -101,5 +101,17 @@ describe("every tablist in the app implements the pattern it announces", () => {
     expect(source).toContain("handleTablistKeydown");
     expect(source).toContain("onkeydown={onKeydown}");
     expect(source).toContain('event.key === "ArrowDown"');
+  });
+});
+
+describe("focusTabAt", () => {
+  it("focuses the tab at that position and ignores one that is not there", () => {
+    const focus = [vi.fn(), vi.fn()];
+    const container = { querySelectorAll: (selector: string) => (selector === '[role="tab"]' ? focus.map((f) => ({ focus: f })) : []) } as unknown as HTMLElement;
+    focusTabAt(container, 1);
+    focusTabAt(container, 9);
+    focusTabAt(null, 0);
+    expect(focus[0]).not.toHaveBeenCalled();
+    expect(focus[1]).toHaveBeenCalledTimes(1);
   });
 });

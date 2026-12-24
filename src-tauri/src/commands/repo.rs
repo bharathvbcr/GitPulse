@@ -180,6 +180,46 @@ pub async fn cmd_revoke_trusted_folder(path: String) -> Result<(), IpcError> {
     off_thread(move || crate::repository_trust::folder::revoke(&path)).await
 }
 
+/// Emitted when a repository's own Git hooks cannot run because of a Waylode
+/// folder, with what the person has to do. Once per repository and launch.
+const GIT_HOOKS_LOST_EVENT: &str = "git-hooks-lost";
+
+#[derive(Clone, serde::Serialize)]
+struct GitHooksLost {
+    path: String,
+    problem: String,
+}
+
+fn tell_of_lost_hooks_in_background(app: AppHandle, repo_path: &str) {
+    use tauri::Emitter as _;
+    static TOLD: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let path = repo_path.to_string();
+    let spawned = crate::supervisor::spawn_one_of_many(
+        "settle-hooks-folder",
+        "Git hook folder check",
+        move || {
+            let Some(problem) =
+                crate::hooks::pre_push::settle_opened_repo(std::path::Path::new(&path))
+            else {
+                return;
+            };
+            let first = TOLD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(path.clone());
+            if first {
+                if let Err(error) = app.emit(GIT_HOOKS_LOST_EVENT, GitHooksLost { path, problem }) {
+                    log::warn!(target: "hooks", "{GIT_HOOKS_LOST_EVENT} was not sent: {error}");
+                }
+            }
+        },
+    );
+    if let Err(error) = spawned {
+        log::warn!(target: "hooks", "the Git hook folder was not checked: {error}");
+    }
+}
+
 #[tauri::command(async)]
 pub async fn cmd_watch_repo(
     app: AppHandle,
@@ -200,7 +240,15 @@ pub async fn cmd_watch_repo(
     // worker thread. WatcherState is an Arc-backed Clone; snapshot it so the
     // 'static closure does not borrow the request-scoped State.
     let watcher_state = state.inner().clone();
-    off_thread(move || start_watch(app, &watcher_state, repo_path, scope)).await
+    let hooks_app = app.clone();
+    off_thread(move || {
+        let canonical = start_watch(app, &watcher_state, repo_path, scope)?;
+        // A repository is watched when it is opened. This does not wait for it.
+        crate::engine::worktree::settle_removals_in_background(&canonical);
+        tell_of_lost_hooks_in_background(hooks_app, &canonical);
+        Ok(canonical)
+    })
+    .await
 }
 
 #[tauri::command(async)]

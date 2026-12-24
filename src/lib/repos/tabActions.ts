@@ -1229,7 +1229,7 @@ export function createTabActions(deps: TabActionsDeps) {
           lastClosed: persisted.lastClosed,
         });
         deps.setSessions({});
-        familyUnknown.clear();
+        sessionBook.forgetSnapshots();
         const ordered = [...persisted.tabs];
         let activated = false;
         const isActive = (path: string) =>

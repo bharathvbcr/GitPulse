@@ -273,7 +273,7 @@
   }
 
   $effect(() => {
-    const repoPath = $repoStore.currentPath;
+    const repoPath = $currentRepoPath;
     const prs = ctx?.pull_requests ?? [];
     if (!repoPath || prs.length === 0) {
       prTriageBatchGuard?.cancel();
@@ -369,7 +369,7 @@
   }
 
   $effect(() => {
-    const repoPath = $repoStore.currentPath;
+    const repoPath = $currentRepoPath;
     const prs = ctx?.pull_requests ?? [];
     if (!repoPath || prs.length === 0) {
       lastPrOrderSig = "";

@@ -21,10 +21,10 @@ permissions:
 env:
   # The DevCouncil commit `devmap` is built from, as in ci.yml. A copy that
   # drifts from the vendored crates fails `check:vendor-schema` below.
-  DEVMAP_REV: 2be542037f2aa3629d2cced1b972247fe07fd477
+  DEVMAP_REV: 61c736a67f9673fc22d11b87dfbf7c3203df70c9
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
-  MANVI_REV: b81734af55a1d33fcbe838697f239c5d458357c1
+  MANVI_REV: ceb9770f926cda57211ed9b75dd9f1279343a591
 
 jobs:
   coverage:
@@ -236,14 +236,21 @@ jobs:
           # One thread: instrumented pipe/shebang/stub-devmap fixtures time out
           # under 4-way contention even after isolating fan-out and giving the
           # child its full timeout after a process slot.
-          xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lcov --output-path lcov.info -- --test-threads=1
+          # Every program runs and the report is written also when a test fails:
+          # one red library test once hid 194 programs and the figure. The job
+          # still ends red, with the tests' own status.
+          tests=0
+          xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --no-fail-fast --lcov --output-path lcov.info -- --test-threads=1 || tests=$?
+          test -f lcov.info || xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lcov --output-path lcov.info --no-run
           # Reuse the counters from the lcov run. A second test execution hid
           # its failures behind `> rust-coverage-summary.txt` and could fail
           # the job minutes after `lcov.info` had already been written.
           xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --summary-only --no-run > rust-coverage-summary.txt
           cat rust-coverage-summary.txt
+          exit "$tests"
 
       - name: Verify Rust LCOV Was Produced
+        if: ${{ !cancelled() }}
         run: |
           test -f lcov.info || {
             echo "lcov.info missing — cargo llvm-cov did not emit lcov";
@@ -251,22 +258,47 @@ jobs:
           }
 
       - name: Enforce Coverage Floors and Validate LCOV
+        if: ${{ !cancelled() }}
         run: bun run check:coverage
 
       - name: Upload Rust Coverage Artifact
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rust-lcov
           path: lcov.info
           if-no-files-found: error
 
-      - name: Generate Worktree Crate Coverage (LCOV + summary)
+      # The two crates do not fit on the runner's disk together: the linker of the
+      # second one ended with a bus error at 0 MB free. What takes the room are
+      # src-tauri's own test programs, which its report no longer needs. The
+      # dependencies stay, for the cache.
+      - name: Make Room for the Worktree Crate
+        if: ${{ !cancelled() }}
         run: |
-          cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --lcov --output-path worktree-lcov.info -- --test-threads=1
+          df -h /
+          built=src-tauri/target/llvm-cov-target
+          if [ -d "$built/debug/build/waylode" ]; then
+            rm -rf "$built/debug/build/waylode"
+          else
+            echo "No test programs under $built/debug/build/waylode: removing all of $built"
+            rm -rf "$built"
+          fi
+          find src-tauri/target -name '*.profraw' -delete
+          df -h /
+
+      - name: Generate Worktree Crate Coverage (LCOV + summary)
+        if: ${{ !cancelled() }}
+        run: |
+          tests=0
+          cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --no-fail-fast --lcov --output-path worktree-lcov.info -- --test-threads=1 || tests=$?
+          test -f worktree-lcov.info || cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --lcov --output-path worktree-lcov.info --no-run
           cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --summary-only --no-run > worktree-coverage-summary.txt
           cat worktree-coverage-summary.txt
+          exit "$tests"
 
       - name: Verify Worktree LCOV Was Produced
+        if: ${{ !cancelled() }}
         run: |
           test -f worktree-lcov.info || {
             echo "worktree-lcov.info missing — cargo llvm-cov did not emit lcov";
@@ -274,9 +306,11 @@ jobs:
           }
 
       - name: Validate Worktree LCOV
+        if: ${{ !cancelled() }}
         run: node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust worktree-lcov.info --rust-lines 0
 
       - name: Upload Worktree Crate Coverage Artifact
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: worktree-lcov
@@ -284,6 +318,7 @@ jobs:
           if-no-files-found: error
 
       - name: Report Coverage Summary
+        if: ${{ !cancelled() }}
         run: |
           {
             echo "### Code coverage"

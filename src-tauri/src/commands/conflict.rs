@@ -4,7 +4,7 @@
 //! Merge conflict sessions: snapshot, save, preview.
 
 use super::*;
-use crate::harness::GateArgv;
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -80,7 +80,7 @@ pub async fn cmd_launch_mergetool(
     off_thread(move || {
         crate::engine::process::mark_user_action(&repo_path);
         let argv = GitWriter::launch_mergetool_argv(&file_path);
-        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let policy = guard_argv(&repo_path, &argv.line())?;
         let output = GitWriter::launch_mergetool(&repo_path, &file_path)?;
         Ok(Guarded { policy, output })
     })
@@ -99,13 +99,25 @@ pub async fn cmd_bulk_resolve_conflicts(
             crate::engine::git_writer::BulkResolveSide::Ours => "--ours",
             crate::engine::git_writer::BulkResolveSide::Theirs => "--theirs",
         };
-        let mut argv: Vec<&str> = Vec::with_capacity(paths.len() + 4);
-        argv.extend(["git", "checkout", side_flag, "--"]);
-        for path in &paths {
-            argv.push(path.as_str());
+        let fold = VerdictFold::default();
+        for part in paths.chunks(crate::engine::git_writer::MAX_GATED_DISCARD_PATHS) {
+            // Spelled as git gets it, so a file named `.e*` is no pattern.
+            let line = part.iter().fold(
+                HostCommand::git(["checkout", side_flag, "--"]),
+                |line, path| line.literal_path(path),
+            );
+            fold.record(guard_argv(&repo_path, &line.line())?);
         }
-        let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::bulk_resolve_conflicts(&repo_path, &paths, side)?;
+        // Which paths are staged and which are removed is known only from the
+        // index, so the writer hands those lines over before its first write.
+        let output =
+            GitWriter::bulk_resolve_conflicts_with_gate(&repo_path, &paths, side, &mut |argv| {
+                fold.record(guard_argv(&repo_path, argv)?);
+                Ok(())
+            })?;
+        let policy = fold
+            .finish()
+            .ok_or("Bulk conflict resolution did not produce a verdict")?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -672,6 +684,7 @@ pub async fn cmd_land_resolved_proposal(
                 commit_message: request.commit_message,
                 session: request.session,
                 resolver_session: request.resolver_session,
+                route: super::policy::app_route(),
                 cancel: None,
             })
             .map_err(|err| CommandError::from(err.to_string()))

@@ -12,8 +12,6 @@
 //! - source signing mode (`ad-hoc` vs `developer-id`) and a handoff notice
 //!   directing users to the Developer ID signed unified `Waylode` release.
 
-#[cfg(target_os = "macos")]
-use crate::procguard::LockedSpawn;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -219,17 +217,31 @@ pub fn classify_codesign_authority(codesign_output: &str) -> &'static str {
     }
 }
 
+/// The most one system tool may take to answer the handoff. A tool that hangs
+/// must not hold the handoff open, nor outlive the app.
+#[cfg(target_os = "macos")]
+const SYSTEM_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Runs one read-only system tool through the process seam. As the user's own
+/// action, because the receipt is written once: a probe shed under load would
+/// be recorded as the answer.
+#[cfg(target_os = "macos")]
+fn system_probe(
+    program: &str,
+    args: &[&str],
+) -> Result<crate::engine::process::CapturedOutput, crate::ipc_error::CommandError> {
+    crate::engine::process::run_as_user_action(|| {
+        crate::engine::process::capture_command(program, args, None, SYSTEM_PROBE_TIMEOUT, &[])
+    })
+}
+
 /// Detects whether the running binary is ad-hoc signed or Developer ID signed.
 pub fn detect_signing_mode() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Ok(out) = std::process::Command::new("/usr/bin/codesign")
-                .args(["-dv", "--verbose=2"])
-                .arg(&exe)
-                .stdin(std::process::Stdio::null())
-                .output_locked()
-            {
+        let exe = std::env::current_exe().ok();
+        if let Some(exe) = exe.as_deref().and_then(Path::to_str) {
+            if let Ok(out) = system_probe("/usr/bin/codesign", &["-dv", "--verbose=2", exe]) {
                 let combined = format!(
                     "{}\n{}",
                     String::from_utf8_lossy(&out.stdout),
@@ -367,15 +379,14 @@ fn write_new_bridge_receipt(
 fn default_keychain_probe(service: &str) -> KeychainProbeOutcome {
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", service])
-            .stdin(std::process::Stdio::null())
-            .output_locked();
-        match out {
-            Ok(output) if output.status.success() => KeychainProbeOutcome::Readable,
+        match system_probe(
+            "/usr/bin/security",
+            &["find-generic-password", "-s", service],
+        ) {
+            Ok(output) if output.success => KeychainProbeOutcome::Readable,
             Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                let code = output.status.code().unwrap_or(-1);
+                let stderr = output.stderr_text();
+                let code = output.status_code;
                 if code == 44 || stderr.contains("could not be found") {
                     KeychainProbeOutcome::NotFound
                 } else if stderr.contains("-25293")
@@ -391,7 +402,7 @@ fn default_keychain_probe(service: &str) -> KeychainProbeOutcome {
                 }
             }
             Err(err) => KeychainProbeOutcome::Unavailable {
-                detail: err.to_string(),
+                detail: err.into_message(),
             },
         }
     }

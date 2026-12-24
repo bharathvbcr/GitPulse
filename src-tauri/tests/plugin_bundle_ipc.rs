@@ -7,8 +7,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use waylode_lib::agent_connect::{CliRun, CliRunner, ConnectActionState};
 use waylode_lib::plugin_bundle::{
-    execute, probe_path_status, read_only_plan_options, PathProbeStatus, PluginEnv,
-    PluginOperation, PluginOptions, PluginTarget,
+    execute, probe_path_status, read_only_plan_options, PluginEnv, PluginOperation, PluginOptions,
+    PluginPathProbeStatus, PluginTarget,
 };
 
 struct PanicRunner;
@@ -40,6 +40,7 @@ fn make_fake_bins(root: &Path) -> (PathBuf, PathBuf) {
 
 #[test]
 fn plugin_options_deserialization_strict_defaults_and_rejections() {
+    common::unmetered_spawns();
     let defaults: PluginOptions = serde_json::from_str("{}").unwrap();
     assert_eq!(defaults, PluginOptions::default());
     assert_eq!(defaults.operation, PluginOperation::Status);
@@ -63,6 +64,7 @@ fn plugin_options_deserialization_strict_defaults_and_rejections() {
 
 #[test]
 fn read_only_plan_enforcement_and_fail_closed_blocked_states() {
+    common::unmetered_spawns();
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let local_bin = home.join(".local/bin");
@@ -118,7 +120,7 @@ fn read_only_plan_enforcement_and_fail_closed_blocked_states() {
     assert!(!blocked_path.all_ok());
     assert!(matches!(
         probe_path_status(&local_bin, Some(OsStr::new("/usr/bin"))),
-        PathProbeStatus::MissingFromPath { .. }
+        PluginPathProbeStatus::MissingFromPath { .. }
     ));
     assert!(blocked_path
         .plan

@@ -2,11 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import type { DocRenameOutcome } from "./client";
 import {
   brokenLinksHonesty,
   brokenLinksSection,
-  docsRenameHonesty,
   docsHitsStale,
   docsSearchHonesty,
   docsSearchPrompt,
@@ -47,52 +45,6 @@ describe("docsStatusHonesty", () => {
   });
 });
 
-describe("docsRenameHonesty", () => {
-  const scan = { noteCount: 2, truncated: false, skippedOversized: 0, skippedUnreadable: 0, notScanned: 0 };
-  const clean: DocRenameOutcome = {
-    from: "a.md",
-    to: "b.md",
-    rewrittenPaths: ["c.md"],
-    linksRewritten: 1,
-    complete: true,
-    skippedConflict: [],
-    failed: [],
-    leftBroken: [],
-    scan,
-  };
-
-  it("says nothing about a rename that covered everything", () => {
-    expect(docsRenameHonesty(clean)).toBeNull();
-    expect(docsRenameHonesty(null)).toBeNull();
-  });
-
-  it("says how many notes were not scanned", () => {
-    const line = docsRenameHonesty({ ...clean, scan: { ...scan, truncated: true, notScanned: 3 } });
-    expect(line).toContain("3 notes were not scanned");
-  });
-
-  it("states that links to notes named with #, ? or % are not checked", () => {
-    const line = docsRenameHonesty({ ...clean, scan: { ...scan, notScanned: 1 } });
-    expect(line).toContain("Not covered");
-    expect(line).toContain("#, ? or %");
-  });
-
-  it("names conflicts, failures and links left behind, and says the rename is incomplete", () => {
-    const line = docsRenameHonesty({
-      ...clean,
-      complete: false,
-      skippedConflict: ["docs/Guide.md"],
-      failed: [{ path: "docs/B.md", error: "disk full" }],
-      leftBroken: [{ source: "docs/Ref.md", target: "Roadmap.md" }],
-    });
-    expect(line).toContain("incomplete");
-    expect(line).toContain("1 note(s) rewritten");
-    expect(line).toContain("docs/Guide.md");
-    expect(line).toContain("docs/B.md (disk full)");
-    expect(line).toContain("docs/Ref.md -> Roadmap.md");
-  });
-});
-
 describe("docsSearchHonesty", () => {
   it("flags a full limit page as incomplete", () => {
     const hits = Array.from({ length: 50 }, (_, i) => ({
@@ -109,61 +61,6 @@ describe("docsSearchHonesty", () => {
     expect(
       docsSearchHonesty([{ path: "a.md", title: "a", context: "", line: 1, score: 1 }], 50),
     ).toBeNull();
-  });
-});
-
-describe("docsRenameHonesty (adversarial)", () => {
-  const scan = { noteCount: 2, truncated: false, skippedOversized: 0, skippedUnreadable: 0, notScanned: 0 };
-  const base: DocRenameOutcome = {
-    from: "a.md",
-    to: "b.md",
-    rewrittenPaths: [],
-    linksRewritten: 0,
-    complete: true,
-    skippedConflict: [],
-    failed: [],
-    leftBroken: [],
-    scan,
-  };
-
-  it("uses the singular for exactly one unscanned note", () => {
-    const line = docsRenameHonesty({ ...base, scan: { ...scan, notScanned: 1 } });
-    expect(line).toContain("1 note was not scanned");
-  });
-
-  it("keeps the line bounded when thousands of links are left behind", () => {
-    const leftBroken = Array.from({ length: 5000 }, (_, i) => ({
-      source: `notes/n${i}.md`,
-      target: "old.md",
-    }));
-    const line = docsRenameHonesty({ ...base, leftBroken });
-    expect(line).not.toBeNull();
-    expect((line ?? "").length).toBeLessThan(2000);
-    expect(line).toContain("5000");
-  });
-
-  it("shows the first five of each list, says how many more, and keeps the true count", () => {
-    const names = Array.from({ length: 8 }, (_, i) => `docs/n${i}.md`);
-    const line = docsRenameHonesty({
-      ...base,
-      complete: false,
-      skippedConflict: names,
-      failed: names.map((path) => ({ path, error: "e".repeat(500) })),
-    }) ?? "";
-    expect(line).toContain("8 note(s) changed during the rename");
-    expect(line).toContain("docs/n4.md");
-    expect(line).not.toContain("docs/n5.md");
-    expect(line.match(/and 3 more/g)?.length).toBe(2);
-    expect(line.length).toBeLessThan(2000);
-  });
-
-  it("names a failed rewrite even when the complete flag disagrees", () => {
-    const line = docsRenameHonesty({
-      ...base,
-      complete: true,
-      failed: [{ path: "x.md", error: "disk full" }],
-    });
-    expect(line).toContain("x.md");
   });
 });
 
@@ -236,54 +133,5 @@ describe("brokenLinksHonesty", () => {
     const { shown, honesty } = brokenLinksHonesty(links, 3);
     expect(shown).toHaveLength(3);
     expect(honesty).toBe("Showing 3 of 5 broken links.");
-  });
-});
-
-describe("docsRenameHonesty escaped-name limit (adversarial)", () => {
-  const scan = { noteCount: 2, truncated: false, skippedOversized: 0, skippedUnreadable: 0, notScanned: 0 };
-  const base: DocRenameOutcome = {
-    from: "a.md",
-    to: "b.md",
-    rewrittenPaths: [],
-    linksRewritten: 0,
-    complete: true,
-    skippedConflict: [],
-    failed: [],
-    leftBroken: [],
-    scan,
-  };
-  const limit = "Not covered: links to notes whose names contain #, ? or % are not checked";
-
-  it("is null, not just the limit, for a clean rename", () => {
-    expect(docsRenameHonesty(base)).toBeNull();
-  });
-
-  it("appears exactly once at the end of every shown line", () => {
-    const variants: DocRenameOutcome[] = [
-      { ...base, scan: { ...scan, truncated: true, notScanned: 1 } },
-      { ...base, scan: { ...scan, notScanned: 2 } },
-      { ...base, leftBroken: [{ source: "x.md", target: "y.md" }] },
-      { ...base, complete: false, failed: [{ path: "x.md", error: "e" }] },
-      { ...base, complete: false, skippedConflict: ["x.md"] },
-    ];
-    for (const outcome of variants) {
-      const line = docsRenameHonesty(outcome) ?? "";
-      expect(line.endsWith(limit), line).toBe(true);
-      expect(line.split(limit).length - 1).toBe(1);
-    }
-  });
-
-  it("stays bounded with the limit appended to the worst case", () => {
-    const names = Array.from({ length: 5000 }, (_, i) => `docs/n${i}.md`);
-    const line =
-      docsRenameHonesty({
-        ...base,
-        complete: false,
-        skippedConflict: names,
-        failed: names.map((path) => ({ path, error: "e".repeat(500) })),
-        leftBroken: names.map((source) => ({ source, target: "old.md" })),
-      }) ?? "";
-    expect(line.length).toBeLessThan(2000);
-    expect(line.endsWith(limit)).toBe(true);
   });
 });

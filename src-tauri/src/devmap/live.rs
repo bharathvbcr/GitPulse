@@ -4262,7 +4262,14 @@ exit 2
 
         let lease_path = devmap_query::paths::stack_lease_path(repo.path());
         std::fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
-        std::fs::write(&lease_path, r#"{"format_version":1}"#).unwrap();
+        std::fs::write(
+            &lease_path,
+            format!(
+                r#"{{"format_version":{}}}"#,
+                devmap_query::stacked::STACK_FORMAT_VERSION
+            ),
+        )
+        .unwrap();
 
         assert!(
             missing_artifacts(repo.path()).is_empty(),
@@ -5098,8 +5105,19 @@ exit 2
     #[test]
     #[cfg(unix)]
     fn a_pre_merge_hook_can_take_the_lanes_writer_lock() {
-        let _lock = crate::harness::sidecar::test_serial();
+        let serial = crate::harness::sidecar::test_serial();
         clear_all_live_echo_cooldowns();
+        // The hook reaches outside the repository, to this test's helper and its
+        // files, which an installed `manvi` refuses. The lock is the subject here,
+        // so the gate is a stand-in that allows.
+        let gate = tempfile::tempdir().unwrap();
+        let _gate = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            crate::harness::host_route::tests::sent::recorder(
+                gate.path(),
+                r#"{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}"#,
+            ),
+        );
         let fixture = removal_fixture(0);
         let scratch = tempfile::tempdir().unwrap();
         let ready = scratch.path().join("hook-ready");

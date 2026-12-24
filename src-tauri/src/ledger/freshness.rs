@@ -454,7 +454,7 @@ pub fn record_catch_up(
     if !super::is_initialised(ledger_repo) {
         return Ok(());
     }
-    let worktree = super::portable_worktree_key(
+    let worktree = super::WorktreeKey::of(
         std::path::Path::new(ledger_repo),
         std::path::Path::new(worktree_path),
     );
@@ -465,6 +465,7 @@ pub fn record_catch_up(
             return Ok(());
         }
         let tx = write_tx(conn).map_err(failed)?;
+        worktree.adopt_legacy(&tx)?;
         tx.execute(
             "INSERT INTO catch_up_state (
                 worktree_key, completed_at, truncated, recorded, transcripts,
@@ -484,7 +485,7 @@ pub fn record_catch_up(
                 duplicates_refused = excluded.duplicates_refused,
                 error = excluded.error",
             params![
-                worktree,
+                worktree.key,
                 completed_at,
                 i64::from(record.truncated),
                 record.recorded,

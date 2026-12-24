@@ -14,7 +14,8 @@ Waylode ships release signing in two deliberate phases so cryptographic updater 
    - Before cutting the first signed release, the repository owner must replace the committed public keys (`plugins.updater.pubkey` in `src-tauri/tauri.conf.json` and `docs/security/WAYLODE_RELEASE_GPG.asc`) with their offline/HSM-backed release public keys and populate the `release-signing` GitHub Environment secrets.
 
 3. **Isolated `sign-manifests` CI Job (`.github/workflows/release.yml`)**
-   - Runs under `environment: release-signing` (requiring repository owner approval).
+   - Runs under `environment: release-signing`, whose deployment rules the owner sets in repository settings.
+   - One of exactly two jobs that read the updater key. The other is `sign` in `.github/workflows/sign-installers.yml`, which signs the update payloads and their metadata under the same environment and permission. `scripts/channel-workflows.test.ts` fails on a third.
    - Holds `permissions: { contents: read }` only — it cannot mutate tags or releases.
    - Disables dependency caching (`no-cache: true`) and never runs in untrusted build/test jobs.
    - Generates and signs `Waylode_<v>_update-meta.json` (`tauri signer sign --app-version <v>` -> `.sig`) and signs `Waylode_<v>_SHA256SUMS.txt` (`gpg --detach-sign --armor` -> `.asc`).
