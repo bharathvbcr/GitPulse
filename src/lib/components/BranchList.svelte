@@ -855,10 +855,11 @@
   async function runCompare(branch: BranchInfo) {
     closeMenu();
     const from = $repoStore.currentBranch || $repoStore.defaultBranch || "main";
-    // The row's own ref: a remote row stays qualified (`origin/feat`). Its
-    // local name would compare a same-named local branch, which may sit on
-    // other commits, or fail outright when no such local branch exists.
-    await repoStore.selectRangeDiff(from, branch.name);
+    // The row's own ref. A remote row is sent fully qualified
+    // (`refs/remotes/origin/feat`): its local name would compare a same-named
+    // local branch, and the short `origin/feat` resolves to a local branch
+    // literally named `origin/feat` before the remote-tracking one.
+    await repoStore.selectRangeDiff(from, branch.is_remote ? mergeRef(branch) : branch.name);
   }
 
   // Which items the open menu renders. A background refresh can flip
