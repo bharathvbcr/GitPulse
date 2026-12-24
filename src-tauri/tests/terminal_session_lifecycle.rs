@@ -429,7 +429,10 @@ fn context_names_the_foreground_program_and_follows_cd() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let busy = loop {
         let now = session_context(&h.state, &session.id).unwrap();
-        if now.busy == Some(true) || Instant::now() > deadline {
+        // Busy from the moment the shell forks, and the child is still `sh`
+        // until it execs: wait for the program, not only for a child.
+        let running = now.busy == Some(true) && now.process.as_deref() == Some("sleep");
+        if running || Instant::now() > deadline {
             break now;
         }
         std::thread::sleep(Duration::from_millis(25));
