@@ -286,9 +286,13 @@
               if (!disposed && ticket === preflightTicket) {
                 loadedPlannedSymbols = planned;
                 loadedAppendedSymbols = appended;
-                if (!isTouched && !symbolScopeTouched) {
-                  symbolScopeInput = scopeSymbols.join(", ");
-                }
+                // Not a dependency: this runs after an await, and the effect
+                // reads symbolScopeInput only once the user has edited it.
+                untrack(() => {
+                  if (!isTouched && !symbolScopeTouched) {
+                    symbolScopeInput = scopeSymbols.join(", ");
+                  }
+                });
               }
             }
           } catch {

@@ -31,6 +31,9 @@ const TRUST_RS = path.join(ROOT, "src-tauri", "src", "repository_trust.rs");
 // grepping the tree for the words.
 const BANNER = path.join(ROOT, "src", "lib", "components", "TrustExtensionBanner.svelte");
 const SIDEBAR = path.join(ROOT, "src", "lib", "components", "Sidebar.svelte");
+// The sidebar mounts the panels below the banner lazily, through loaders named
+// here, so the pin follows the loader to the component it imports.
+const LAZY_LOADERS = path.join(ROOT, "src", "lib", "components", "lazyLoaders.ts");
 
 function read(file: string): string {
   return readFileSync(file, "utf8");
@@ -134,10 +137,18 @@ describe("the trust refusal names a real control", () => {
     const sidebarSource = read(SIDEBAR);
     const banner = sidebarSource.indexOf("<TrustExtensionBanner />");
     expect(banner, "Sidebar must mount the banner").toBeGreaterThan(-1);
-    for (const below of ["<BranchList />", "<WorktreesPanel />"]) {
+    // BranchList and WorktreesPanel are lazily mounted (`<LazyMount load={...}>`)
+    // so the sidebar does not pay for them before first paint; the loader is
+    // what the sidebar names, and the loader must still import the component.
+    const loaders = read(LAZY_LOADERS);
+    for (const [component, loader] of [["BranchList", "loadBranchList"], ["WorktreesPanel", "loadWorktreesPanel"]]) {
+      expect(loaders, `${loader} must still load ${component}`).toMatch(
+        new RegExp(`export const ${loader}: MountLoader = \\(\\) => import\\("\\./${component}\\.svelte"\\);`),
+      );
+      const below = `<LazyMount load={${loader}}`;
       const index = sidebarSource.indexOf(below);
-      expect(index, `Sidebar must still mount ${below}`).toBeGreaterThan(-1);
-      expect(banner, `the banner must precede ${below} to be "at the top"`).toBeLessThan(index);
+      expect(index, `Sidebar must still mount ${component} (${below})`).toBeGreaterThan(-1);
+      expect(banner, `the banner must precede ${component} to be "at the top"`).toBeLessThan(index);
     }
   });
 });

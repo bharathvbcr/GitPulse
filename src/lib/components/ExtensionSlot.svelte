@@ -3,7 +3,7 @@
    * Renders typed Svelte 5 component overlays registered for a named shell slot.
    * Renders nothing (zero DOM nodes) when no extensions are registered.
    */
-  import type { Component } from "svelte";
+  import { untrack, type Component } from "svelte";
   import {
     extensionSlotRegistry,
     type ShellExtensionSlotId,
@@ -24,22 +24,28 @@
   let loaded = $state<Record<string, Component<any>>>({});
   const inFlight = new Set<string>();
 
+  // Re-runs when the slot's entries change, and only then: `loaded` is what
+  // this effect writes, so reading it tracked would re-run the effect after
+  // every load for nothing.
   $effect(() => {
-    for (const entry of $entries) {
-      if (loaded[entry.id] || inFlight.has(entry.id)) continue;
-      inFlight.add(entry.id);
-      void entry
-        .load()
-        .then((mod) => {
-          loaded = { ...loaded, [entry.id]: mod.default };
-        })
-        .catch((error) => {
-          diagnostics.warn(`extensionSlot:${slot}`, `failed to load ${entry.id}: ${String(error)}`);
-        })
-        .finally(() => {
-          inFlight.delete(entry.id);
-        });
-    }
+    const list = $entries;
+    untrack(() => {
+      for (const entry of list) {
+        if (loaded[entry.id] || inFlight.has(entry.id)) continue;
+        inFlight.add(entry.id);
+        void entry
+          .load()
+          .then((mod) => {
+            loaded = { ...loaded, [entry.id]: mod.default };
+          })
+          .catch((error) => {
+            diagnostics.warn(`extensionSlot:${slot}`, `failed to load ${entry.id}: ${String(error)}`);
+          })
+          .finally(() => {
+            inFlight.delete(entry.id);
+          });
+      }
+    });
   });
 </script>
 
