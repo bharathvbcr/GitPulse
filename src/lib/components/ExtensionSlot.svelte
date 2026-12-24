@@ -3,7 +3,7 @@
    * Renders typed Svelte 5 component overlays registered for a named shell slot.
    * Renders nothing (zero DOM nodes) when no extensions are registered.
    */
-  import type { Component } from "svelte";
+  import { untrack, type Component } from "svelte";
   import {
     extensionSlotRegistry,
     type ShellExtensionSlotId,
@@ -26,12 +26,15 @@
 
   $effect(() => {
     for (const entry of $entries) {
-      if (loaded[entry.id] || inFlight.has(entry.id)) continue;
+      // Untracked: a finished load must not run this effect again.
+      if (untrack(() => loaded[entry.id]) || inFlight.has(entry.id)) continue;
       inFlight.add(entry.id);
       void entry
         .load()
         .then((mod) => {
-          loaded = { ...loaded, [entry.id]: mod.default };
+          untrack(() => {
+            loaded = { ...loaded, [entry.id]: mod.default };
+          });
         })
         .catch((error) => {
           diagnostics.warn(`extensionSlot:${slot}`, `failed to load ${entry.id}: ${String(error)}`);

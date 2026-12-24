@@ -287,7 +287,10 @@
                 loadedPlannedSymbols = planned;
                 loadedAppendedSymbols = appended;
                 if (!isTouched && !symbolScopeTouched) {
-                  symbolScopeInput = scopeSymbols.join(", ");
+                  // Untracked: this effect reads the field only once the person has edited it.
+                  untrack(() => {
+                    symbolScopeInput = scopeSymbols.join(", ");
+                  });
                 }
               }
             }
