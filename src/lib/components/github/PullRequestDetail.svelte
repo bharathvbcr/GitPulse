@@ -49,7 +49,10 @@
   import {
     describeReviewCommentDispatch,
     dispatchReviewCommentsToAgent,
+    NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
+    planReviewCommentSend,
+    recordReviewCommentSend,
     reviewCommentsStore,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
@@ -577,12 +580,13 @@
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const hasAttachedInline = $derived(prComments.length > 0 && includeInlineComments && Boolean(detail?.head_oid));
-  // A queue too large for one agent message goes one batch per send; the cursor
-  // names the next batch and belongs to the scope it was advanced in.
-  const prCommentBatches = $derived(partitionReviewCommentsForAgent(prComments, { prNumber: number }));
-  let prBatchCursor = $state({ scopeKey: "", index: 0 });
+  // A queue too large for one agent message goes one batch per send. Progress is
+  // kept per comment, not as a batch index, so removing or editing a comment
+  // between sends cannot make another one skip its turn.
+  let prSendProgress = $state.raw(NO_REVIEW_COMMENT_SEND_PROGRESS);
+  const prSendPlan = $derived(planReviewCommentSend(prComments, reviewScopeKey, prSendProgress));
   const prBatch = $derived(
-    prCommentBatches[prBatchCursor.scopeKey === reviewScopeKey ? Math.min(prBatchCursor.index, prCommentBatches.length - 1) : 0],
+    partitionReviewCommentsForAgent(prSendPlan.pending, { prNumber: number, alreadySent: prSendPlan.alreadySent })[0],
   );
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
@@ -596,10 +600,13 @@
   async function sendPrCommentsToAgent(target: "terminal" | "mavi") {
     if (prComments.length === 0 || sendingComments) return;
     sendingComments = true;
+    // The queue can change while the send is in flight; record against what was planned.
+    const plan = prSendPlan;
+    const scopeKey = reviewScopeKey;
     try {
       const res = await dispatchReviewCommentsToAgent(
-        prComments,
-        { target, checkout: repoPath, prNumber: number, batchIndex: prBatch?.batchIndex },
+        plan.pending,
+        { target, checkout: repoPath, prNumber: number, alreadySent: plan.alreadySent },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
           sendToMavi: (text) => composeMaviThread(text),
@@ -608,7 +615,7 @@
       if (res.sent) {
         const outcome = describeReviewCommentDispatch(res, target);
         toastStore[outcome.kind](outcome.message);
-        prBatchCursor = { scopeKey: reviewScopeKey, index: (res.batchIndex + 1) % res.batchCount };
+        prSendProgress = recordReviewCommentSend(plan.progress, scopeKey, res);
       }
     } finally {
       sendingComments = false;
@@ -767,7 +774,7 @@
                 onclick={() => void sendPrCommentsToAgent("terminal")}
               >
                 {#if prBatch && prBatch.batchCount > 1}
-                  Send batch {prBatch.batchIndex + 1} of {prBatch.batchCount} ({prBatch.comments.length} of {prComments.length} review comments) to agent
+                  Send batch {prBatch.batchIndex + 1} of {prBatch.batchCount} ({prBatch.comments.length} of {prSendPlan.pending.length} unsent review comments) to agent
                 {:else}
                   Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
                 {/if}

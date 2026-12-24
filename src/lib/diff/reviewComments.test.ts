@@ -7,9 +7,13 @@ import {
   describeReviewCommentDispatch,
   dispatchReviewCommentsToAgent,
   formatReviewCommentsForAgent,
+  NO_REVIEW_COMMENT_SEND_PROGRESS,
   partitionReviewCommentsForAgent,
+  planReviewCommentSend,
+  recordReviewCommentSend,
   reviewCommentsStore,
   type ReviewComment,
+  type ReviewCommentSendProgress,
 } from "./reviewComments";
 
 const bytes = (text: string) => new TextEncoder().encode(text).length;
@@ -116,7 +120,7 @@ describe("reviewCommentsStore and agent dispatch", () => {
     expect(batches[0].text).not.toContain("batch");
     expect(batches[0].truncated).toBe(false);
     expect(describeReviewCommentDispatch(
-      { sent: true, text: batches[0].text, includedCount: 2, omittedCount: 0, batchIndex: 0, batchCount: 1, truncated: false },
+      { sent: true, includedCount: 2, remainingCount: 0, remainingBatches: 0, previouslySentCount: 0, batchIndex: 0, batchCount: 1, truncated: false },
       "terminal",
     )).toEqual({ kind: "success", message: "Sent 2 review comments to agent." });
   });
@@ -153,35 +157,119 @@ describe("reviewCommentsStore and agent dispatch", () => {
     const batches = partitionReviewCommentsForAgent(comments, { prNumber: 42 });
     const sendToTerminal = vi.fn(async (_text: string, _checkout?: string) => true);
     const sendToMavi = vi.fn();
+    const scope = "pr:big";
 
-    const first = await dispatchReviewCommentsToAgent(comments, { target: "terminal", prNumber: 42 }, { sendToTerminal, sendToMavi });
+    let plan = planReviewCommentSend(comments, scope, NO_REVIEW_COMMENT_SEND_PROGRESS);
+    expect(plan.pending).toEqual(comments);
+    const first = await dispatchReviewCommentsToAgent(
+      plan.pending,
+      { target: "terminal", prNumber: 42, alreadySent: plan.alreadySent },
+      { sendToTerminal, sendToMavi },
+    );
     expect(first.sent).toBe(true);
     expect(first.batchIndex).toBe(0);
     expect(first.batchCount).toBe(batches.length);
     expect(first.includedCount).toBe(batches[0].comments.length);
     expect(first.includedCount).toBeLessThan(comments.length);
-    expect(first.includedCount + first.omittedCount).toBe(comments.length);
+    expect(first.includedCount + first.remainingCount).toBe(comments.length);
+    expect(first.remainingBatches).toBe(batches.length - 1);
 
     const outcome = describeReviewCommentDispatch(first, "terminal");
     expect(outcome.kind).toBe("warning");
-    expect(outcome.message).toContain(`Sent batch 1 of ${batches.length} (${first.includedCount} review comments) to agent.`);
-    expect(outcome.message).toContain(`${first.omittedCount} more in ${batches.length - 1} other batches`);
+    expect(outcome.message).toBe(
+      `Sent batch 1 of ${batches.length} (${first.includedCount} review comments) to agent. ` +
+        `${first.remainingCount} remaining in ${batches.length - 1} more batches; send again for the next batch.`,
+    );
     expect(describeReviewCommentDispatch(first, "mavi").message).toContain(`Opened Mavi composer with batch 1 of ${batches.length}`);
 
+    let progress = recordReviewCommentSend(plan.progress, scope, first);
+    let last = first;
     let delivered = first.includedCount;
     for (let i = 1; i < batches.length; i += 1) {
-      const next = await dispatchReviewCommentsToAgent(
-        comments,
-        { target: "terminal", prNumber: 42, batchIndex: i },
+      plan = planReviewCommentSend(comments, scope, progress);
+      expect(plan.alreadySent).toEqual({ comments: delivered, batches: i });
+      last = await dispatchReviewCommentsToAgent(
+        plan.pending,
+        { target: "terminal", prNumber: 42, alreadySent: plan.alreadySent },
         { sendToTerminal, sendToMavi },
       );
-      expect(next.batchIndex).toBe(i);
-      delivered += next.includedCount;
+      expect(last.batchIndex).toBe(i);
+      expect(last.batchCount).toBe(batches.length);
+      // An unedited queue goes out exactly as its one-shot partition.
+      expect(last.text).toBe(batches[i].text);
+      delivered += last.includedCount;
+      progress = recordReviewCommentSend(plan.progress, scope, last);
     }
     expect(delivered).toBe(comments.length);
     expect(sendToTerminal).toHaveBeenCalledTimes(batches.length);
     const sentText = sendToTerminal.mock.calls.map((call) => call[0]).join("\n");
     for (let i = 1; i <= comments.length; i += 1) expect(sentText).toContain(`Note: note-${i} `);
+
+    // The last batch says the send is complete instead of asking for another send.
+    expect(last.remainingCount).toBe(0);
+    expect(describeReviewCommentDispatch(last, "terminal")).toEqual({
+      kind: "success",
+      message: `Sent batch ${batches.length} of ${batches.length} (${last.includedCount} review comment${last.includedCount === 1 ? "" : "s"}) to agent. That was the last batch: all 12 review comments sent.`,
+    });
+    // ...and the next send starts over with the whole queue.
+    expect(progress).toBe(NO_REVIEW_COMMENT_SEND_PROGRESS);
+    expect(planReviewCommentSend(comments, scope, progress).pending).toEqual(comments);
+  });
+
+  it("skips no comment when the queue is edited between batches", async () => {
+    const scope = "pr:big";
+    const queue = Array.from({ length: 12 }, (_, i) => comment(i + 1, `note-${i + 1} ${"x".repeat(1500)}`));
+    const deps = { sendToTerminal: vi.fn(async (_text: string, _checkout?: string) => true), sendToMavi: vi.fn() };
+    const send = async (comments: readonly ReviewComment[], progress: ReviewCommentSendProgress) => {
+      const plan = planReviewCommentSend(comments, scope, progress);
+      const res = await dispatchReviewCommentsToAgent(plan.pending, { target: "terminal", alreadySent: plan.alreadySent }, deps);
+      return { res, progress: recordReviewCommentSend(plan.progress, scope, res) };
+    };
+
+    const first = await send(queue, NO_REVIEW_COMMENT_SEND_PROGRESS);
+    const firstIds = first.res.sentComments.map((c) => c.id);
+    expect(firstIds.length).toBeGreaterThan(1);
+
+    // Remove a comment that already went, reword another one that went, and add a new one.
+    const reworded = firstIds[1];
+    const edited = [
+      ...queue.filter((c) => c.id !== firstIds[0]).map((c) => (c.id === reworded ? { ...c, note: "reworded after sending" } : c)),
+      comment(13, "added mid-send"),
+    ];
+    const plan = planReviewCommentSend(edited, scope, first.progress);
+    // Everything not yet sent as it now reads is pending; nothing already sent unchanged is.
+    expect(plan.pending.map((c) => c.id)).toEqual([
+      reworded,
+      ...queue.map((c) => c.id).filter((id) => !firstIds.includes(id)),
+      "c13",
+    ]);
+    expect(plan.alreadySent).toEqual({ comments: firstIds.length - 2, batches: 1 });
+
+    const laterIds: string[] = [];
+    let progress = first.progress;
+    let res = first.res;
+    for (let guard = 0; guard < 20; guard += 1) {
+      ({ res, progress } = await send(edited, progress));
+      laterIds.push(...res.sentComments.map((c) => c.id));
+      if (res.remainingCount === 0) break;
+    }
+    expect(laterIds).toEqual(plan.pending.map((c) => c.id));
+    expect(progress).toBe(NO_REVIEW_COMMENT_SEND_PROGRESS);
+    const laterText = deps.sendToTerminal.mock.calls.slice(1).map((call) => call[0]).join("\n");
+    expect(laterText).toContain("Note: reworded after sending");
+    expect(laterText).toContain("Note: added mid-send");
+    expect(describeReviewCommentDispatch(res, "terminal").message).toContain(
+      `That was the last batch: all ${edited.length} review comments sent.`,
+    );
+
+    // Removing every unsent comment leaves nothing pending, so the next send starts over.
+    const onlySent = queue.filter((c) => firstIds.includes(c.id));
+    expect(planReviewCommentSend(onlySent, scope, first.progress)).toMatchObject({
+      pending: onlySent,
+      alreadySent: { comments: 0, batches: 0 },
+    });
+    // Progress made in one scope does not carry to another.
+    expect(planReviewCommentSend(queue, "pr:other", first.progress).pending).toEqual(queue);
   });
 
   it("shortens a single comment larger than a whole message instead of sending an empty prompt", async () => {
@@ -201,7 +289,7 @@ describe("reviewCommentsStore and agent dispatch", () => {
 
     const sendToMavi = vi.fn();
     const res = await dispatchReviewCommentsToAgent([huge], { target: "mavi" }, { sendToTerminal: vi.fn(async () => true), sendToMavi });
-    expect(res).toMatchObject({ sent: true, includedCount: 1, omittedCount: 0, batchCount: 1, truncated: true });
+    expect(res).toMatchObject({ sent: true, includedCount: 1, remainingCount: 0, batchCount: 1, truncated: true });
     expect(describeReviewCommentDispatch(res, "mavi")).toEqual({
       kind: "warning",
       message: "Opened Mavi composer with 1 review comment. A comment too long for one message was shortened.",

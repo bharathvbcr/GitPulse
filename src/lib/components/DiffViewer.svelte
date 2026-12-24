@@ -413,7 +413,10 @@
   import {
     describeReviewCommentDispatch,
     dispatchReviewCommentsToAgent,
+    NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
+    planReviewCommentSend,
+    recordReviewCommentSend,
     reviewCommentsStore,
     type AddReviewCommentInput,
     type ReviewCommentSide,
@@ -1312,14 +1315,17 @@
   async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
     if (reviewComments.length === 0 || sendingReviewComments) return;
     sendingReviewComments = true;
+    // The queue can change while the send is in flight; record against what was planned.
+    const plan = reviewSendPlan;
+    const scopeKey = reviewScopeKey;
     try {
       const res = await dispatchReviewCommentsToAgent(
-        reviewComments,
+        plan.pending,
         {
           target,
           checkout: $currentRepoPath ?? undefined,
           label: changeLabel,
-          batchIndex: reviewBatch?.batchIndex,
+          alreadySent: plan.alreadySent,
         },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
@@ -1329,7 +1335,7 @@
       if (res.sent) {
         const outcome = describeReviewCommentDispatch(res, target);
         toastStore[outcome.kind](outcome.message);
-        reviewBatchCursor = { scopeKey: reviewScopeKey, index: (res.batchIndex + 1) % res.batchCount };
+        reviewSendProgress = recordReviewCommentSend(plan.progress, scopeKey, res);
       }
     } finally {
       sendingReviewComments = false;
@@ -1608,14 +1614,13 @@
     if (details?.id === commitId) return commitLabel(details.summary);
     return shortHash(commitId);
   });
-  // A queue too large for one agent message goes one batch per send; the cursor
-  // names the next batch and belongs to the scope it was advanced in.
-  const reviewCommentBatches = $derived(partitionReviewCommentsForAgent(reviewComments, { label: changeLabel }));
-  let reviewBatchCursor = $state({ scopeKey: "", index: 0 });
+  // A queue too large for one agent message goes one batch per send. Progress is
+  // kept per comment, not as a batch index, so removing or editing a comment
+  // between sends cannot make another one skip its turn.
+  let reviewSendProgress = $state.raw(NO_REVIEW_COMMENT_SEND_PROGRESS);
+  const reviewSendPlan = $derived(planReviewCommentSend(reviewComments, reviewScopeKey, reviewSendProgress));
   const reviewBatch = $derived(
-    reviewCommentBatches[
-      reviewBatchCursor.scopeKey === reviewScopeKey ? Math.min(reviewBatchCursor.index, reviewCommentBatches.length - 1) : 0
-    ],
+    partitionReviewCommentsForAgent(reviewSendPlan.pending, { label: changeLabel, alreadySent: reviewSendPlan.alreadySent })[0],
   );
   const comparingLabel = $derived(
     compareBase !== null && currentCommitId ? compareLabel(compareBase, currentCommitId) : null,
@@ -3034,7 +3039,7 @@
             <Send size={13} />
             <span>
               {#if reviewBatch && reviewBatch.batchCount > 1}
-                Send batch {reviewBatch.batchIndex + 1} of {reviewBatch.batchCount} ({reviewBatch.comments.length} of {reviewComments.length} review comments) to agent
+                Send batch {reviewBatch.batchIndex + 1} of {reviewBatch.batchCount} ({reviewBatch.comments.length} of {reviewSendPlan.pending.length} unsent review comments) to agent
               {:else}
                 Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent
               {/if}
@@ -3750,7 +3755,7 @@
             <Send size={12} />
             <span>
               {#if reviewBatch && reviewBatch.batchCount > 1}
-                Send batch {reviewBatch.batchIndex + 1} of {reviewBatch.batchCount} ({reviewBatch.comments.length} of {reviewComments.length} review comments) to agent
+                Send batch {reviewBatch.batchIndex + 1} of {reviewBatch.batchCount} ({reviewBatch.comments.length} of {reviewSendPlan.pending.length} unsent review comments) to agent
               {:else}
                 Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent
               {/if}

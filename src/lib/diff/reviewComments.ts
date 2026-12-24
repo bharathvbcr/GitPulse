@@ -151,11 +151,29 @@ interface ReviewCommentFormatOptions {
   prNumber?: number;
   /** The byte cap of one message; defaults to `AGENT_MESSAGE_MAX_BYTES`. Tests lower it. */
   maxBytes?: number;
+  /**
+   * What earlier sends of the same queue already carried, when `comments` is
+   * only the unsent remainder: batch and comment numbering continue from it.
+   */
+  alreadySent?: ReviewCommentsAlreadySent;
+}
+
+/** How much of a queue earlier sends carried: the comments still queued, and the messages it took. */
+export interface ReviewCommentsAlreadySent {
+  readonly comments: number;
+  readonly batches: number;
+}
+
+function alreadySentOf(options: ReviewCommentFormatOptions): ReviewCommentsAlreadySent {
+  const whole = (value: number | undefined) => (Number.isFinite(value) ? Math.max(0, Math.floor(value as number)) : 0);
+  return { comments: whole(options.alreadySent?.comments), batches: whole(options.alreadySent?.batches) };
 }
 
 /** One agent message's worth of review comments. */
 export interface ReviewCommentBatch {
+  /** Zero-based position in the whole send, counting batches that earlier sends carried. */
   readonly batchIndex: number;
+  /** Batches in the whole send, counting those that earlier sends carried. */
   readonly batchCount: number;
   readonly comments: readonly ReviewComment[];
   /** The prompt for this batch; never longer than the byte cap. */
@@ -201,6 +219,9 @@ function fitCommentBlock(comment: ReviewComment, ordinal: number, maxBytes: numb
  * Nothing is dropped: comments that do not fit one message go to the next
  * batch (numbering continues across batches), and a single comment larger
  * than a whole message is shortened and flagged `truncated` instead.
+ *
+ * With `alreadySent`, `comments` is the unsent remainder of a queue: the
+ * batches returned are the ones still to send, numbered after the sent ones.
  */
 export function partitionReviewCommentsForAgent(
   comments: readonly ReviewComment[],
@@ -209,23 +230,29 @@ export function partitionReviewCommentsForAgent(
   if (comments.length === 0) return [];
   const maxBytes = Math.max(256, Math.floor(options.maxBytes ?? AGENT_MESSAGE_MAX_BYTES));
   const separator = "\n\n";
+  const before = alreadySentOf(options);
 
-  // The common case: everything fits one message under the plain header.
+  // The common case: everything fits one message (under the plain header, unless batches went before it).
   const whole = [
-    formatBatchHeader(comments.length, 0, 1, options),
-    ...comments.map((comment, idx) => formatCommentBlock(comment, idx + 1, true)),
+    formatBatchHeader(comments.length, before.batches, before.batches + 1, options),
+    ...comments.map((comment, idx) => formatCommentBlock(comment, before.comments + idx + 1, true)),
   ].join(separator);
   if (byteLength(whole) <= maxBytes) {
-    return [{ batchIndex: 0, batchCount: 1, comments, text: whole, truncated: false }];
+    return [{ batchIndex: before.batches, batchCount: before.batches + 1, comments, text: whole, truncated: false }];
   }
 
   // The batch count is unknown while packing, so reserve the longest header any batch could get.
-  const reservedHeader = formatBatchHeader(comments.length, comments.length - 1, Math.max(2, comments.length), options);
+  const reservedHeader = formatBatchHeader(
+    comments.length,
+    before.batches + comments.length - 1,
+    before.batches + Math.max(2, comments.length),
+    options,
+  );
   const bodyBudget = Math.max(64, maxBytes - byteLength(reservedHeader) - byteLength(separator));
 
   const packed: { comments: ReviewComment[]; blocks: string[]; bytes: number; truncated: boolean }[] = [];
   comments.forEach((comment, idx) => {
-    const fitted = fitCommentBlock(comment, idx + 1, bodyBudget);
+    const fitted = fitCommentBlock(comment, before.comments + idx + 1, bodyBudget);
     const bytes = byteLength(fitted.block);
     const current = packed[packed.length - 1];
     if (current && current.bytes + byteLength(separator) + bytes <= bodyBudget) {
@@ -238,14 +265,16 @@ export function partitionReviewCommentsForAgent(
     }
   });
 
-  return packed.map((batch, batchIndex) => {
-    const header = formatBatchHeader(batch.comments.length, batchIndex, packed.length, options);
+  const batchCount = before.batches + packed.length;
+  return packed.map((batch, packedIndex) => {
+    const batchIndex = before.batches + packedIndex;
+    const header = formatBatchHeader(batch.comments.length, batchIndex, batchCount, options);
     const text = [header, ...batch.blocks].join(separator);
     // A label long enough to defeat the 64-byte floor above is the only way past the cap.
     const fits = byteLength(text) <= maxBytes;
     return {
       batchIndex,
-      batchCount: packed.length,
+      batchCount,
       comments: batch.comments,
       text: fits ? text : truncateUtf8(text, maxBytes),
       truncated: batch.truncated || !fits,
@@ -255,20 +284,88 @@ export function partitionReviewCommentsForAgent(
 
 /**
  * Formats one batch of anchored review comments (the first unless
- * `batchIndex` says otherwise) as an agent prompt within the byte cap. Use
- * `partitionReviewCommentsForAgent` to learn whether there are more.
+ * `batchIndex`, a position in the returned partition, says otherwise) as an
+ * agent prompt within the byte cap. Use `partitionReviewCommentsForAgent` to
+ * learn whether there are more.
  */
 export function formatReviewCommentsForAgent(
   comments: readonly ReviewComment[],
   options: ReviewCommentFormatOptions & { batchIndex?: number } = {},
 ): string {
-  return pickBatch(partitionReviewCommentsForAgent(comments, options), options.batchIndex)?.text ?? "";
+  const batches = partitionReviewCommentsForAgent(comments, options);
+  if (batches.length === 0) return "";
+  const idx = Number.isFinite(options.batchIndex) ? Math.floor(options.batchIndex as number) : 0;
+  return batches[Math.min(Math.max(0, idx), batches.length - 1)].text;
 }
 
-function pickBatch(batches: readonly ReviewCommentBatch[], batchIndex = 0): ReviewCommentBatch | undefined {
-  if (batches.length === 0) return undefined;
-  const idx = Number.isFinite(batchIndex) ? Math.floor(batchIndex) : 0;
-  return batches[Math.min(Math.max(0, idx), batches.length - 1)];
+/**
+ * Which comments of a scope's queue the agent has already been handed in the
+ * current multi-message send: comment id to the note it was sent with.
+ *
+ * The record is by comment, not by batch position, so editing the queue
+ * between sends cannot make a comment skip its turn: a removed comment simply
+ * leaves, an added one is unsent, and one whose note changed is unsent again.
+ */
+export interface ReviewCommentSendProgress {
+  readonly scopeKey: string;
+  readonly sent: Readonly<Record<string, string>>;
+  /** Messages this send has taken so far. */
+  readonly batches: number;
+}
+
+export const NO_REVIEW_COMMENT_SEND_PROGRESS: ReviewCommentSendProgress = Object.freeze({
+  scopeKey: "",
+  sent: Object.freeze({}),
+  batches: 0,
+});
+
+export interface ReviewCommentSendPlan {
+  /** The comments the next sends still have to carry, in queue order. */
+  readonly pending: readonly ReviewComment[];
+  readonly alreadySent: ReviewCommentsAlreadySent;
+  /** The progress the next send extends: the given one, or none when a new send starts. */
+  readonly progress: ReviewCommentSendProgress;
+}
+
+/**
+ * Works out what the next send of a queue has to carry. A queue with nothing
+ * left unsent (never sent, sent completely, or its unsent comments removed)
+ * starts over with every comment, as does a queue in another scope.
+ */
+export function planReviewCommentSend(
+  comments: readonly ReviewComment[],
+  scopeKey: string,
+  progress: ReviewCommentSendProgress,
+): ReviewCommentSendPlan {
+  const fresh: ReviewCommentSendPlan = {
+    pending: comments,
+    alreadySent: { comments: 0, batches: 0 },
+    progress: NO_REVIEW_COMMENT_SEND_PROGRESS,
+  };
+  if (progress.scopeKey !== scopeKey || progress.batches === 0) return fresh;
+  const pending = comments.filter((comment) => progress.sent[comment.id] !== comment.note);
+  if (pending.length === 0) return fresh;
+  return {
+    pending,
+    alreadySent: { comments: comments.length - pending.length, batches: progress.batches },
+    progress,
+  };
+}
+
+/**
+ * The progress after a dispatch that was handed over (`result.sent`); pass the
+ * `progress` of the plan the dispatch was made from. A dispatch that leaves
+ * nothing to send ends the send, so the next one starts over.
+ */
+export function recordReviewCommentSend(
+  progress: ReviewCommentSendProgress,
+  scopeKey: string,
+  result: ReviewCommentDispatchResult,
+): ReviewCommentSendProgress {
+  if (!result.sent || result.remainingCount === 0) return NO_REVIEW_COMMENT_SEND_PROGRESS;
+  const sent: Record<string, string> = progress.scopeKey === scopeKey ? { ...progress.sent } : {};
+  for (const comment of result.sentComments) sent[comment.id] = comment.note;
+  return { scopeKey, sent, batches: (progress.scopeKey === scopeKey ? progress.batches : 0) + 1 };
 }
 
 export interface ReviewCommentDispatchDeps {
@@ -276,23 +373,31 @@ export interface ReviewCommentDispatchDeps {
   sendToMavi: (text: string) => void;
 }
 
-/** What one dispatch carried. `includedCount + omittedCount` is the whole queue. */
+/** What one dispatch carried. `includedCount + remainingCount` is every comment it was given. */
 export interface ReviewCommentDispatchResult {
   sent: boolean;
   text: string;
+  /** The comments in the batch that was handed over. */
+  sentComments: readonly ReviewComment[];
   /** Comments in the batch that was handed over. */
   includedCount: number;
-  /** Comments in the other batches, which this dispatch did not send. */
-  omittedCount: number;
+  /** Comments in the later batches, which are still to send. */
+  remainingCount: number;
+  /** Later batches, which are still to send; zero when this dispatch was the last. */
+  remainingBatches: number;
+  /** Comments that earlier sends carried, as the caller reported them. */
+  previouslySentCount: number;
   batchIndex: number;
   batchCount: number;
   truncated: boolean;
 }
 
 /**
- * Hands one batch of review comments to the agent. A queue larger than one
- * message takes one dispatch per batch (`batchIndex`), and the result says how
- * many comments went so the caller never reports the whole queue as sent.
+ * Hands the first batch of `comments` to the agent. A queue larger than one
+ * message takes one dispatch per batch: pass the comments still unsent, and
+ * what went before as `alreadySent` (see `planReviewCommentSend`). The result
+ * says how many comments went and how many are left, so the caller never
+ * reports the whole queue as sent.
  */
 export async function dispatchReviewCommentsToAgent(
   comments: readonly ReviewComment[],
@@ -301,26 +406,40 @@ export async function dispatchReviewCommentsToAgent(
     checkout?: string;
     label?: string;
     prNumber?: number;
-    batchIndex?: number;
+    alreadySent?: ReviewCommentsAlreadySent;
     maxBytes?: number;
   },
   deps: ReviewCommentDispatchDeps,
 ): Promise<ReviewCommentDispatchResult> {
-  const batch = pickBatch(
-    partitionReviewCommentsForAgent(comments, {
-      label: options.label,
-      prNumber: options.prNumber,
-      maxBytes: options.maxBytes,
-    }),
-    options.batchIndex,
-  );
+  const before = alreadySentOf(options);
+  const batches = partitionReviewCommentsForAgent(comments, {
+    label: options.label,
+    prNumber: options.prNumber,
+    maxBytes: options.maxBytes,
+    alreadySent: before,
+  });
+  const batch = batches[0];
   if (!batch) {
-    return { sent: false, text: "", includedCount: 0, omittedCount: 0, batchIndex: 0, batchCount: 0, truncated: false };
+    return {
+      sent: false,
+      text: "",
+      sentComments: [],
+      includedCount: 0,
+      remainingCount: 0,
+      remainingBatches: 0,
+      previouslySentCount: before.comments,
+      batchIndex: 0,
+      batchCount: 0,
+      truncated: false,
+    };
   }
   const result = {
     text: batch.text,
+    sentComments: batch.comments,
     includedCount: batch.comments.length,
-    omittedCount: comments.length - batch.comments.length,
+    remainingCount: comments.length - batch.comments.length,
+    remainingBatches: batches.length - 1,
+    previouslySentCount: before.comments,
     batchIndex: batch.batchIndex,
     batchCount: batch.batchCount,
     truncated: batch.truncated,
@@ -336,21 +455,28 @@ export async function dispatchReviewCommentsToAgent(
 /**
  * The toast for a dispatch that was handed over: how many comments actually
  * went, and, when the queue needed more than one message, which batch this was
- * and how many comments are still to send.
+ * and either how many comments are still to send or that the send is complete.
  */
 export function describeReviewCommentDispatch(
-  result: ReviewCommentDispatchResult,
+  result: Omit<ReviewCommentDispatchResult, "sentComments" | "text">,
   target: "terminal" | "mavi",
 ): { kind: "success" | "warning"; message: string } {
-  const count = `${result.includedCount} review comment${result.includedCount === 1 ? "" : "s"}`;
+  const plural = (n: number, word: string, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
+  const count = plural(result.includedCount, "review comment");
   const shortened = result.truncated ? " A comment too long for one message was shortened." : "";
   if (result.batchCount <= 1) {
     const message = target === "mavi" ? `Opened Mavi composer with ${count}.` : `Sent ${count} to agent.`;
     return { kind: result.truncated ? "warning" : "success", message: `${message}${shortened}` };
   }
   const batch = `batch ${result.batchIndex + 1} of ${result.batchCount} (${count})`;
-  const others = result.batchCount - 1;
-  const rest = `${result.omittedCount} more in ${others} other batch${others === 1 ? "" : "es"}; send again for the next batch.`;
   const message = target === "mavi" ? `Opened Mavi composer with ${batch}.` : `Sent ${batch} to agent.`;
+  if (result.remainingCount === 0) {
+    const total = plural(result.previouslySentCount + result.includedCount, "review comment");
+    return {
+      kind: result.truncated ? "warning" : "success",
+      message: `${message} That was the last batch: all ${total} sent.${shortened}`,
+    };
+  }
+  const rest = `${result.remainingCount} remaining in ${plural(result.remainingBatches, "more batch", "more batches")}; send again for the next batch.`;
   return { kind: "warning", message: `${message} ${rest}${shortened}` };
 }
