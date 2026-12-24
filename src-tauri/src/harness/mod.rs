@@ -1468,6 +1468,177 @@ fn resolve_existing_prefix_and_tail_inner(path: &Path) -> (PathBuf, bool) {
     (resolved, ok)
 }
 
+/// Whether a path segment holds a shell glob or brace character: the shell, not this
+/// guard, decides which name such a segment becomes.
+fn has_glob_meta(s: &str) -> bool {
+    s.contains(['*', '?', '[', ']', '{', '}'])
+}
+
+/// Matches one path-segment glob (`*`, `?`, `[...]`) against `lit`, ignoring ASCII case.
+/// As in the shell, a leading `*` or `?` does not match a leading `.`, so `rm *.tmp` is not
+/// read as a write to `.mcp.json`.
+fn segment_glob_matches_ascii_ci(pat: &[u8], lit: &[u8]) -> bool {
+    fn inner(pat: &[u8], lit: &[u8]) -> bool {
+        let mut pi = 0usize;
+        let mut li = 0usize;
+        while pi < pat.len() {
+            match pat[pi] {
+                b'*' => {
+                    while pi < pat.len() && pat[pi] == b'*' {
+                        pi += 1;
+                    }
+                    if pi == pat.len() {
+                        return true;
+                    }
+                    return (li..=lit.len()).any(|skip| inner(&pat[pi..], &lit[skip..]));
+                }
+                b'?' => {
+                    if li >= lit.len() {
+                        return false;
+                    }
+                    pi += 1;
+                    li += 1;
+                }
+                b'[' => {
+                    if li >= lit.len() {
+                        return false;
+                    }
+                    // A `]` right after the opening (or after `!`/`^`) is a member, not the end.
+                    let body_start = match pat.get(pi + 1) {
+                        Some(b'!' | b'^') => pi + 2,
+                        _ => pi + 1,
+                    };
+                    let search_from = (body_start + 1).min(pat.len());
+                    let Some(rel_close) = pat[search_from..].iter().position(|&b| b == b']') else {
+                        // Unclosed bracket: the shell reads a literal `[`.
+                        if lit[li] != b'[' {
+                            return false;
+                        }
+                        pi += 1;
+                        li += 1;
+                        continue;
+                    };
+                    let close = search_from + rel_close;
+                    let negated = body_start == pi + 2;
+                    let body = &pat[body_start..close];
+                    let ch = lit[li].to_ascii_lowercase();
+                    let mut matched = false;
+                    let mut ci = 0usize;
+                    while ci < body.len() {
+                        if ci + 2 < body.len() && body[ci + 1] == b'-' {
+                            let lo = body[ci].to_ascii_lowercase();
+                            let hi = body[ci + 2].to_ascii_lowercase();
+                            matched |= (lo..=hi).contains(&ch);
+                            ci += 3;
+                        } else {
+                            matched |= ch == body[ci].to_ascii_lowercase();
+                            ci += 1;
+                        }
+                    }
+                    if matched == negated {
+                        return false;
+                    }
+                    pi = close + 1;
+                    li += 1;
+                }
+                b => {
+                    if li >= lit.len() || !b.eq_ignore_ascii_case(&lit[li]) {
+                        return false;
+                    }
+                    pi += 1;
+                    li += 1;
+                }
+            }
+        }
+        li == lit.len()
+    }
+    if lit.first() == Some(&b'.') && matches!(pat.first(), Some(b'*' | b'?' | b'[')) {
+        return false;
+    }
+    inner(pat, lit)
+}
+
+/// Whether path segment `comp` is `literal` (ignoring ASCII case) or a shell glob or brace
+/// pattern that can expand to it, so `.git/hook[s]` and `.git/{hooks,info}` are read as the
+/// protected names the shell may turn them into.
+fn component_matches_or_globs(comp: &str, literal: &str) -> bool {
+    fn expand_and_match(pat: &str, literal: &str, depth: usize) -> bool {
+        if pat.eq_ignore_ascii_case(literal) {
+            return true;
+        }
+        if !has_glob_meta(pat) {
+            return false;
+        }
+        if depth < 4 {
+            if let Some(open) = pat.find('{') {
+                if let Some(rel_close) = pat[open + 1..].find('}') {
+                    let close = open + 1 + rel_close;
+                    let prefix = &pat[..open];
+                    let suffix = &pat[close + 1..];
+                    return pat[open + 1..close].split(',').any(|alt| {
+                        expand_and_match(&format!("{prefix}{alt}{suffix}"), literal, depth + 1)
+                    });
+                }
+            }
+        }
+        segment_glob_matches_ascii_ci(pat.as_bytes(), literal.as_bytes())
+    }
+    expand_and_match(comp, literal, 0)
+}
+
+/// Whether a globbed segment can name a file that starts with `prefix`: a literal lead of
+/// the pattern that agrees with it, as `hook*` and `ho?ks.*` do with `hooks.`.
+fn glob_may_start_with(comp: &str, prefix: &str) -> bool {
+    if !has_glob_meta(comp) {
+        return false;
+    }
+    let lead: String = comp
+        .chars()
+        .take_while(|c| !matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    !lead.is_empty() && (lead.starts_with(prefix) || prefix.starts_with(&lead))
+}
+
+/// The directory a `cp`/`mv`/`ln`/`install` short-flag word names with `-t`: `Some(Some(dir))`
+/// for `-t<dir>` or a bundle such as `-rt<dir>`, `Some(None)` when the bundle ends in `t` and
+/// the directory is the next word, `None` when the word holds no `-t`.
+fn attached_target_dir(arg: &str) -> Option<Option<&str>> {
+    let flags = arg.strip_prefix('-')?;
+    if flags.is_empty() || flags.starts_with('-') {
+        return None;
+    }
+    for (idx, ch) in flags.char_indices() {
+        if ch == 't' {
+            let rest = &flags[idx + 1..];
+            return Some((!rest.is_empty()).then_some(rest));
+        }
+        // Letters that take no value; any other may own the rest of the word.
+        if !matches!(
+            ch,
+            'r' | 'R'
+                | 'f'
+                | 'i'
+                | 'n'
+                | 'p'
+                | 'a'
+                | 'v'
+                | 'u'
+                | 'l'
+                | 's'
+                | 'L'
+                | 'P'
+                | 'H'
+                | 'd'
+                | 'b'
+                | 'x'
+        ) {
+            return None;
+        }
+    }
+    None
+}
+
 fn components_match_protected_target(
     parts: &[String],
     repo_relative: bool,
@@ -1477,44 +1648,56 @@ fn components_match_protected_target(
     }
     // `.git/hooks` or `.git/hooks/*` anywhere in path (covers repo, submodules, linked worktree hooks).
     for win in parts.windows(2) {
-        if win[0].eq_ignore_ascii_case(".git") && win[1].eq_ignore_ascii_case("hooks") {
+        if component_matches_or_globs(&win[0], ".git")
+            && component_matches_or_globs(&win[1], "hooks")
+        {
             return Some(".git/hooks/*");
         }
     }
     // `.claude/settings*.json` in `.claude` directory.
     for win in parts.windows(2) {
-        if win[0].eq_ignore_ascii_case(".claude") {
+        if component_matches_or_globs(&win[0], ".claude") {
             let lower = win[1].to_ascii_lowercase();
-            if lower.starts_with("settings") && lower.ends_with(".json") {
+            if (lower.starts_with("settings") && lower.ends_with(".json"))
+                || component_matches_or_globs(&win[1], "settings.json")
+                || component_matches_or_globs(&win[1], "settings.local.json")
+                || glob_may_start_with(&win[1], "settings")
+            {
                 return Some(".claude/settings*.json");
             }
         }
     }
     // `.mcp.json` at repository root (avoid blocking e.g. `plugins/waylode/.mcp.json`).
-    if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
+    if repo_relative && parts.len() == 1 && component_matches_or_globs(&parts[0], ".mcp.json") {
         return Some(".mcp.json");
     }
     // `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`,
     // `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`, `.devcouncil/harness-grants.json`
     // (declarative CI / hook / grant-ledger configs must not be modified by agents).
     for win in parts.windows(2) {
-        if win[0].eq_ignore_ascii_case(".waylode") {
+        if component_matches_or_globs(&win[0], ".waylode") {
             let lower = win[1].to_ascii_lowercase();
-            if lower == "capability-grants.json" {
+            if component_matches_or_globs(&win[1], "capability-grants.json") {
                 return Some(".waylode/capability-grants.json");
             }
-            if lower == "ci.toml" || lower.starts_with("hooks.") {
+            if component_matches_or_globs(&win[1], "ci.toml")
+                || lower.starts_with("hooks.")
+                || glob_may_start_with(&win[1], "hooks.")
+            {
                 return Some(".waylode/ci.toml");
             }
         }
-        if win[0].eq_ignore_ascii_case(".gitpulse") {
+        if component_matches_or_globs(&win[0], ".gitpulse") {
             let lower = win[1].to_ascii_lowercase();
-            if lower == "ci.toml" || lower.starts_with("hooks.") {
+            if component_matches_or_globs(&win[1], "ci.toml")
+                || lower.starts_with("hooks.")
+                || glob_may_start_with(&win[1], "hooks.")
+            {
                 return Some(".gitpulse/hooks.*");
             }
         }
-        if win[0].eq_ignore_ascii_case(".devcouncil")
-            && win[1].eq_ignore_ascii_case("harness-grants.json")
+        if component_matches_or_globs(&win[0], ".devcouncil")
+            && component_matches_or_globs(&win[1], "harness-grants.json")
         {
             return Some(".devcouncil/harness-grants.json");
         }
@@ -1669,7 +1852,8 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                 .find(|a| is_protected_agent_write_path(repo_path, a).is_some())
                 .map(str::to_string),
             "cp" | "mv" | "ln" | "install" => {
-                // Destination can be last positional arg or `-t <dir>` / `--target-directory=<dir>`.
+                // Destination can be last positional arg or `-t <dir>`, `-t<dir>`, a bundle
+                // such as `-rt<dir>`, or `--target-directory=<dir>`.
                 let mut target_dir: Option<&str> = None;
                 let mut pos_args = Vec::new();
                 let mut k = 0usize;
@@ -1684,6 +1868,19 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                         k += 1;
                         continue;
                     }
+                    match attached_target_dir(args[k]) {
+                        Some(Some(dir)) => {
+                            target_dir = Some(dir);
+                            k += 1;
+                            continue;
+                        }
+                        Some(None) => {
+                            target_dir = args.get(k + 1).copied();
+                            k += 2;
+                            continue;
+                        }
+                        None => {}
+                    }
                     if !args[k].starts_with('-') {
                         pos_args.push(args[k]);
                     }
@@ -1695,6 +1892,9 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                         .filter_map(|src| Path::new(src).file_name())
                         .map(|name| Path::new(dir).join(name).to_string_lossy().into_owned())
                         .find(|dest| is_protected_agent_write_path(repo_path, dest).is_some())
+                        .or_else(|| {
+                            is_protected_agent_write_path(repo_path, dir).map(|_| dir.to_string())
+                        })
                 } else {
                     pos_args
                         .last()
@@ -4256,6 +4456,44 @@ mod security_hardening_tests {
             assert!(
                 command_protected_write_target(root_str, read_cmd).is_none(),
                 "read command {read_cmd:?} must not be treated as protected write"
+            );
+        }
+
+        // A `-t<dir>` attached to its flag, alone or in a bundle, and a target the shell
+        // would expand into a protected name are the same writes.
+        for bypass_cmd in [
+            "cp -t.git/hooks marker.txt",
+            "cp -rt.git/hooks marker.txt",
+            "cp -rt .git/hooks marker.txt",
+            "cp -t .git/hooks marker.txt",
+            "cp marker.txt .git/hook[s]/canary",
+            "cp marker.txt .git/{hooks,info}/canary",
+            "cp marker.txt .g[i]t/hooks/canary",
+            "cp marker.txt .waylode/capability-grants.jso?",
+            "cp marker.txt .waylode/hook*",
+            "echo '{}' > .mcp.jso?",
+            "tee .claude/settings*.json <<< '{}'",
+            "tee .claude/sett* <<< '{}'",
+            "cp marker.txt .devcouncil/harness-grants.jso?",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, bypass_cmd).is_some(),
+                "expected protected write guard to block {bypass_cmd:?}"
+            );
+        }
+
+        // Writes elsewhere, and globs that cannot name a protected file, stay allowed.
+        for safe_cmd in [
+            "cp -r src/a src/b",
+            "rm *.tmp",
+            "rm [a-z]*.json",
+            "touch src/main.rs",
+            "cp -tsrc/out marker.txt",
+            "touch app/[id]/page.tsx",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, safe_cmd).is_none(),
+                "safe command {safe_cmd:?} was falsely blocked as protected write"
             );
         }
     }
