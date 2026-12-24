@@ -16,7 +16,8 @@ describe("TurnCheckpointsSetting", () => {
     expect(source).toContain("SettingToggle");
     expect(source).toContain("getTurnCheckpointSettings");
     expect(source).toContain("saveTurnCheckpointSettings");
-    expect(source).toContain("macOS only");
+    // The platform note's wording is owned by src/lib/ui/platformCopy.ts.
+    expect(source).toContain("turnCheckpointCaptureAvailability");
   });
 
   it("renders off-by-default toggle with turn checkpoint description", () => {

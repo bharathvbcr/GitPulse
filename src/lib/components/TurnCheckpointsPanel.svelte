@@ -12,6 +12,8 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
+  import { hostPlatform } from "../stores/platformStore";
+  import { turnCheckpointCaptureAvailability } from "../ui/platformCopy";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
     diffTurnCheckpoint,
@@ -27,7 +29,7 @@
     type TurnCheckpointDiff,
     type TurnCheckpointList,
     type TurnCheckpointRestore,
-    type TurnCheckpointSettings,
+    type TurnCheckpointSettingsView,
     type TurnCheckpointSummary,
   } from "../diff/turnCheckpoints";
 
@@ -35,7 +37,7 @@
     repoPath: string | null;
     onRestored?: (result: TurnCheckpointRestore) => void;
     /** Optional initial settings override for deterministic tests / SSR previews. */
-    initialSettings?: TurnCheckpointSettings | null;
+    initialSettings?: TurnCheckpointSettingsView | null;
   }
 
   let { repoPath, onRestored, initialSettings = null }: Props = $props();
@@ -45,7 +47,7 @@
   let loadError = $state<string | null>(null);
   let query = $state("");
 
-  let loadedSettings = $state<TurnCheckpointSettings | null>(null);
+  let loadedSettings = $state<TurnCheckpointSettingsView | null>(null);
   const checkpointSettings = $derived(loadedSettings ?? initialSettings);
   let enablingCapture = $state(false);
   let enableError = $state<string | null>(null);
@@ -482,7 +484,7 @@
               {#if checkpointSettings.supported}
                 Enable capture to snapshot the working tree under <code>refs/gitpulse/turns/</code> at agent turn boundaries.
               {:else}
-                Automatic capture is currently available on macOS only. Existing checkpoints still appear here when present.
+                {turnCheckpointCaptureAvailability($hostPlatform.os)} Existing checkpoints still appear here when present.
               {/if}
             </span>
             <div class="flex flex-wrap items-center justify-center gap-1.5 pt-1">

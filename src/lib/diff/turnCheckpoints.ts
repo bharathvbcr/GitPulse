@@ -8,13 +8,13 @@ import { invoke } from "../ipc/invoke";
 import type { SharedCheckoutGuardMode } from "../tools/externalTools";
 
 /** Mirrors `TurnCheckpointSettingsView` in src-tauri/src/commands/app.rs. */
-export interface TurnCheckpointSettings {
+export interface TurnCheckpointSettingsView {
   enabled: boolean;
   supported: boolean;
 }
 
 /** Mirrors `ClaimGuardSettingsView` in src-tauri/src/commands/app.rs. */
-export interface ClaimGuardSettings {
+export interface ClaimGuardSettingsView {
   shared_checkout_guard: SharedCheckoutGuardMode;
   cross_worktree_claim_guard: SharedCheckoutGuardMode;
 }
@@ -111,24 +111,24 @@ export async function restoreTurnCheckpoint(
   });
 }
 
-export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
-  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettingsView> {
+  return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_settings");
 }
 
 export async function saveTurnCheckpointSettings(
   enabled: boolean,
-): Promise<TurnCheckpointSettings> {
-  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { enabled });
+): Promise<TurnCheckpointSettingsView> {
+  return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_settings_save", { enabled });
 }
 
-export async function getClaimGuardSettings(): Promise<ClaimGuardSettings> {
-  return invoke<ClaimGuardSettings>("cmd_claim_guard_settings");
+export async function getClaimGuardSettings(): Promise<ClaimGuardSettingsView> {
+  return invoke<ClaimGuardSettingsView>("cmd_claim_guard_settings");
 }
 
 export async function saveClaimGuardSettings(
-  settings: ClaimGuardSettings,
-): Promise<ClaimGuardSettings> {
-  return invoke<ClaimGuardSettings>("cmd_claim_guard_settings_save", { settings });
+  settings: ClaimGuardSettingsView,
+): Promise<ClaimGuardSettingsView> {
+  return invoke<ClaimGuardSettingsView>("cmd_claim_guard_settings_save", { settings });
 }
 
 /**

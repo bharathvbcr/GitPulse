@@ -395,6 +395,70 @@ const NO_TS_MIRROR = new Map<string, string>([
     "PrPlanActionKind",
     "the PR orchestration plan (src-tauri/src/github/orchestrate.rs) is served to local Rust/CLI/MCP callers only; no frontend module reads a plan action",
   ],
+  [
+    "LabsEntitlementState",
+    "parsed from the Labs entitlement broker's HTTP answer and the signed token (desktop/updater.rs) and consulted inside the updater commands, which take `entitlement_token` and return a refusal only as an error message; no command or event payload carries the state",
+  ],
+  [
+    "DowngradeReason",
+    "built inside `cmd_updater_check` from its `confirm_labs_to_oss_downgrade` boolean or a revoked entitlement and passed to the updater as a function argument; no command or event payload carries it",
+  ],
+  [
+    "DowngradePolicy",
+    "built inside `cmd_updater_check` from its `confirm_labs_to_oss_downgrade` boolean and passed to the updater as a function argument; no struct field holds it, so no command or event payload carries it",
+  ],
+  [
+    "DevmapAstCheckKind",
+    "the Study 009 research prototype (engine/research_semantic_collision), compiled only with the research-semantic-collision Cargo feature, gated behind WAYLODE_RESEARCH_SEMANTIC_COLLISION=1 and used only by research_runtime soak trials; `cmd_research_runtime_status` reports per-study flags and counts, never this enum",
+  ],
+  [
+    "SemanticCollisionError",
+    "the Study 009 research prototype (engine/research_semantic_collision), compiled only with the research-semantic-collision Cargo feature, gated behind WAYLODE_RESEARCH_SEMANTIC_COLLISION=1 and used only by research_runtime soak trials; no IPC command returns it",
+  ],
+  [
+    "BreakingRisk",
+    "the Study 009 research prototype (engine/research_semantic_collision), compiled only with the research-semantic-collision Cargo feature, gated behind WAYLODE_RESEARCH_SEMANTIC_COLLISION=1 and used only by research_runtime soak trials; no IPC command returns it",
+  ],
+  [
+    "ComplexityTier",
+    "the Study 010 research prototype (engine/research_task_routing), compiled only with the research-task-routing Cargo feature, gated behind WAYLODE_RESEARCH_TASK_ROUTING=1 and used only by research_runtime soak trials; no IPC command returns it",
+  ],
+  [
+    "TaskRoutingError",
+    "the Study 010 research prototype (engine/research_task_routing), compiled only with the research-task-routing Cargo feature, gated behind WAYLODE_RESEARCH_TASK_ROUTING=1; it becomes a CommandError message at its one boundary and no IPC command returns the variant",
+  ],
+  [
+    "AstMatchKind",
+    "returned by `ast_dedup::compare_diff_fingerprints` and matched inside github/orchestrate.rs, which turns it into a PrAdvisoryMatchKind before anything is serialized; no serialized struct holds it",
+  ],
+  [
+    "RadarCheckTarget",
+    "the collision radar PR-check publisher (github/mod.rs `publish_radar_pr_check*`) picks the GitHub endpoint with it; its RadarPublishOutcome has no caller outside github/mod.rs and its tests, so no command, event or MCP tool returns it",
+  ],
+  [
+    "SigningFormat",
+    "the host git-signing broker (isolation/git_signing_broker.rs) receives the format as a string on its lane socket and keeps the parsed enum in the backend; no command or event carries it",
+  ],
+  [
+    "GitObjectKind",
+    "the host git-signing broker (isolation/git_signing_broker.rs) classifies the payload it is asked to sign; its audit entry stores the kind as a string, and no command or event carries the enum",
+  ],
+  [
+    "SigningDecision",
+    "rides in SigningAuditEntry, kept in the git-signing broker's in-memory audit ring (isolation/git_signing_broker.rs) that only tests snapshot; no command or event returns it",
+  ],
+  [
+    "RunnerTransport",
+    "how a registered runner is reached (runner/provision.rs), stored in runners.json and the provisioner's Registration; `cmd_runner_list` and `cmd_provision_create` return RunnerView, which carries `target` and not the transport",
+  ],
+  [
+    "AssetFormat",
+    "how a pinned sidecar release asset is packaged, read from the signed release manifest and lockfile (tool_install/release.rs) and applied while unpacking; tool commands report ToolStatus and never the asset format",
+  ],
+  [
+    "StoreKind",
+    "manifest entry kind inside the offline `waylode workspace export` / `import` archive (workspace/migrate.rs); both writer and reader are the Rust CLI (cli/workspace.rs), and no Tauri IPC command or event carries it",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */

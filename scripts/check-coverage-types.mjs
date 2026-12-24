@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 184 contracts over
- * 489 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 208 contracts over
+ * 553 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -244,7 +244,8 @@ export const CONTRACTS = Object.freeze([
   { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff"] },
   { label: "github-pr-preflight", rustPath: rust("github", "pr_preflight.rs"), tsPath: ts("github", "types.ts"), structs: ["PrPreflightCiNote", "PrPreflightMergeability", "PrPreflightReport"] },
   { label: "github-pr-order", rustPath: rust("github", "pr_order.rs"), tsPath: ts("github", "types.ts"), structs: ["PrConflictPair", "PrDependencyEdge", "PrOrderEntry", "PrOrderReport"] },
-  { label: "github-forge-ref", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["ForgeRepoRef"] },
+  // ForgeRepoRef (PrSyncResult.forge) is declared once, in src/lib/forge/client.ts,
+  // and checked by the "forge" contract; github/types.ts imports it.
   { label: "github-pr-orchestrate", rustPath: rust("github", "orchestrate.rs"), tsPath: ts("github", "types.ts"), structs: ["PrExecutionRefusal", "PrSyncResult", "PrRefEntry", "PrListResult", "PrAdvisoryCluster", "PrPatchCluster", "PrClusterResult", "PrPlanAction", "PrDryRunPlan", "PrExecutedAction", "PrExecuteResult"] },
   { label: "github-pr-coordinator", rustPath: rust("github", "pr_coordinator.rs"), tsPath: ts("github", "types.ts"), structs: ["FailedCheckStep", "CheckRunLogsReport"] },
   // Firebase deployment state. `RolloutCommit.hash` is the join key to local
@@ -498,6 +499,29 @@ export const CONTRACTS = Object.freeze([
     tsPath: ts("ipc", "researchRuntime.ts"),
     structs: ["ResearchStudyStatus", "ResearchRuntimeStatus"],
   },
+  // The in-app updater (`cmd_updater_*`): `self_swap_supported` and
+  // `install_kind` decide whether Apply is offered, and `rolled_back` is how a
+  // failed swap says so.
+  { label: "updater", rustPath: rust("desktop", "updater.rs"), tsPath: ts("updates", "updaterClient.ts"), structs: ["UpdaterChannelStatus", "StagedUpdate", "BusyWorkloadSnapshot", "UpdateReadiness", "WindowsInstallerMetadata", "ApplySwapOutcome", "RollbackOutcome"] },
+  // Settings rows for turn checkpoints and the claim guards: `supported` is what
+  // keeps the toggle from offering capture where it cannot run.
+  { label: "app-settings-views", rustPath: rust("commands", "app.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointSettingsView", "ClaimGuardSettingsView"] },
+  // Conflict auto-resolve: the preview is what the user accepts, and the batch
+  // outcome is how a partial resolve is told apart from a complete one.
+  { label: "conflict-auto-resolve", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["AutoResolveFilePreview", "AutoResolveAllOutcome"] },
+  { label: "conflict-proposal-list", rustPath: rust("engine", "land_proposals.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalListReport"] },
+  { label: "conflict-proposal-land", rustPath: rust("engine", "land_queue.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ResolvedProposalLandOutcome"] },
+  { label: "best-of-n-promote", rustPath: rust("engine", "best_of_n.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["BestOfNPromoteResponse"] },
+  { label: "repo-config", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("repos", "repoConfig.ts"), structs: ["ConfigEntry"] },
+  { label: "isolation-host-resign", rustPath: rust("isolation", "git_boundary.rs"), tsPath: ts("isolation", "types.ts"), structs: ["HostResignPushResult"] },
+  // keybindings.json: the editor validates before it writes, and the snapshot
+  // is what every window re-reads on `waylode:keybindings-changed`.
+  { label: "keybindings-validate", rustPath: rust("keybindings", "mod.rs"), tsPath: ts("keyboard", "keybindingsBridge.ts"), structs: ["KeybindingsValidationResult"] },
+  { label: "keybindings-snapshot", rustPath: rust("keybindings", "mod.rs"), tsPath: ts("stores", "keymapStore.ts"), structs: ["UserConfigSnapshot", "UserKeysConfig", "ConfigFileError"] },
+  { label: "lappi-pr-triage", rustPath: rust("lappi", "pr_triage.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["PrTriageBatchReport"] },
+  { label: "task-planned-symbols", rustPath: rust("tasks", "mod.rs"), tsPath: ts("tasks", "scopes.ts"), structs: ["SetPlannedSymbolsResult"] },
+  { label: "wave-batch-plan", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("insights", "preflightTypes.ts"), structs: ["WaveBatchPlanResult"] },
+  { label: "work-snapshot", rustPath: rust("work_snapshot.rs"), tsPath: ts("work", "load.ts"), structs: ["WorkSnapshot"] },
 ]);
 
 /**
