@@ -153,6 +153,38 @@ describe("themeToPatch", () => {
     const plan = planAppearance(prefs(themeToPatch(parsed.theme)), { theme: "dark", nativeMaterial: true });
     expect(plan.vars["--c-bg"]).toBeDefined();
   });
+
+  it("replaces the slot for the imported appearance and keeps the opposite one", () => {
+    const theme = (name: string, appearance: "dark" | "light", base: string) => {
+      const checked = validateTheme({
+        schema: "gitpulse-theme/1",
+        name,
+        appearance,
+        colors: { base, accent: "#c08cff" },
+      });
+      if (!checked.ok) throw new Error("fixture");
+      return checked.theme;
+    };
+    const earlierDark = theme("Earlier", "dark", "#14101f");
+    const light = theme("Day", "light", "#f6f3ee");
+    const imported = theme("Imported Forest", "dark", "#0e1c14");
+    const current = prefs({
+      customTheme: earlierDark,
+      customThemeByAppearance: { dark: earlierDark, light },
+    });
+
+    const patch = themeToPatch(imported, current);
+    expect(patch.customTheme).toBe(imported);
+    expect(patch.customThemeByAppearance).toEqual({ dark: imported, light });
+
+    // The slot wins in `planAppearance`, so the import has to land there to draw.
+    const context = { theme: "dark", nativeMaterial: true } as const;
+    const before = planAppearance(current, context);
+    const after = planAppearance({ ...current, ...patch }, context);
+    const alone = planAppearance(prefs({ customTheme: imported }), context);
+    expect(after.vars["--c-bg"]).toBe(alone.vars["--c-bg"]);
+    expect(after.vars["--c-bg"]).not.toBe(before.vars["--c-bg"]);
+  });
 });
 
 describe("themeFileName", () => {
