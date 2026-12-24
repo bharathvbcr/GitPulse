@@ -77,7 +77,24 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **The Code and History views load in idle time after the first paint**, so the
   first switch to either does not wait for its code.
 
+- **Fewer git processes for reports, reviews, rebases and conflicts.** The DORA
+  report names release tags for all commits in one `git name-rev` instead of one
+  `git describe` each; review landing checks attempt tips in process and then in
+  one `rev-list`; the rebase preflight accepts listed commit ids without a
+  `rev-parse` per step; and the conflict editor reads a file's sides in two
+  `cat-file` batches instead of up to six processes. The ledger prepares its
+  per-row statements once per connection.
+
+- **Desktop commands that wait on disk, a process or a dialog run on the blocking
+  pool.** The folder picker, open/reveal in the file manager, the repository-root
+  lookup, daemon status, the diagnostic log tail, the trusted-folder list and the
+  macOS permission checks ran on the async workers every other command shares;
+  an open folder dialog held one for as long as it was open.
+
 ### Fixed
+
+- **A release tag named `undefined` no longer counts as the release of every
+  untagged commit** in the DORA lead-time report.
 
 - **A file whose lines could not be counted no longer looks unchanged.** An
   untracked file past the per-refresh line-count budget, unreadable or too large is
