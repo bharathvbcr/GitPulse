@@ -823,6 +823,7 @@ export function pulseOf(status: HostLoadStatus): HostLoadPulse {
 export const MAX_HOST_LOAD_HISTORY = 60;
 
 const pulseStore = writable<HostLoadPulse | null>(null);
+const arrivalStore = writable<HostLoadPulse | null>(null);
 const statusStore = writable<HostLoadStatus | null>(null);
 const historyStore = writable<readonly HostLoadPulse[]>([]);
 let historyBuffer: HostLoadPulse[] = [];
@@ -915,7 +916,9 @@ export function hostLoadPulseDisplayEqual(a: HostLoadPulse | null, b: HostLoadPu
   return true;
 }
 
-function setPulseIfChanged(pulse: HostLoadPulse | null): void {
+/** Records an arrived pulse; display subscribers hear of it only when it differs. */
+function receivePulse(pulse: HostLoadPulse | null): void {
+  arrivalStore.set(pulse);
   if (hostLoadPulseDisplayEqual(lastPulse, pulse)) return;
   lastPulse = pulse;
   pulseStore.set(pulse);
@@ -1003,7 +1006,7 @@ export function startHostLoad(): void {
     HOST_LOAD_PULSE_EVENT,
     (event) => {
       const pulse = sanitizePulse(event.payload);
-      setPulseIfChanged(pulse);
+      receivePulse(pulse);
       if (historyConsumers > 0) appendHistory(pulse);
       announceRefusal(pulse);
       rereadProfileIfUnsettled();
@@ -1060,7 +1063,7 @@ export function refreshHostLoad(): Promise<HostLoadStatus | null> {
     const status = await invoke<HostLoadStatus>("cmd_host_load_status");
     statusStore.set(status);
     const pulse = pulseOf(status);
-    setPulseIfChanged(pulse);
+    receivePulse(pulse);
     if (historyConsumers > 0) appendHistory(pulse, true);
     return status;
   })().finally(() => {
@@ -1292,6 +1295,12 @@ export function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promi
 }
 
 export const hostLoadPulse: Readable<HostLoadPulse | null> = { subscribe: pulseStore.subscribe };
+/**
+ * Every pulse that arrives, including one that reads the same as the last. For
+ * consumers that count pulses or time their arrival; a display reads
+ * {@link hostLoadPulse}, which stays quiet while nothing visible changed.
+ */
+export const hostLoadPulseArrivals: Readable<HostLoadPulse | null> = { subscribe: arrivalStore.subscribe };
 export const hostLoadStatus: Readable<HostLoadStatus | null> = {
   subscribe: statusStore.subscribe,
 };
@@ -1337,7 +1346,7 @@ export const hostPressure: Readable<PressureInput> = derived(
  */
 export function publishHostLoadPulseForTests(pulse: HostLoadPulse | null): void {
   const sanitized = pulse === null ? null : sanitizePulse({ ...pulse });
-  setPulseIfChanged(sanitized);
+  receivePulse(sanitized);
   if (sanitized !== null) appendHistory(sanitized);
 }
 
@@ -1347,6 +1356,7 @@ export function resetHostLoadForTests(): void {
   refreshing = null;
   noticeShown = false;
   lastPulse = null;
+  arrivalStore.set(null);
   lastReaderSeq = null;
   historyBuffer = [];
   historyConsumers = 0;

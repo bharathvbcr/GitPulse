@@ -22,6 +22,7 @@ import {
   PROFILE_RETRY_BASE_MS,
   PROFILE_RETRY_CAP_MS,
   hostLoadPulse,
+  hostLoadPulseArrivals,
   hostLoadHistory,
   hostPressure,
   loadIdleReport,
@@ -1078,6 +1079,22 @@ describe("hostLoadStore", () => {
         expect(seen).toEqual([6, 7]);
       } finally {
         sliceSpy.mockRestore();
+      }
+    });
+
+    it("hands every arriving pulse to hostLoadPulseArrivals, even one that reads the same", () => {
+      let arrivals = 0;
+      let displayed = 0;
+      const stops = [
+        hostLoadPulseArrivals.subscribe((pulse) => { if (pulse) arrivals += 1; }),
+        hostLoadPulse.subscribe((pulse) => { if (pulse) displayed += 1; }),
+      ];
+      try {
+        for (let i = 0; i < 3; i++) publishHostLoadPulseForTests(pulseOf(status()));
+        expect(arrivals).toBe(3);
+        expect(displayed).toBe(1);
+      } finally {
+        for (const stop of stops) stop();
       }
     });
 
