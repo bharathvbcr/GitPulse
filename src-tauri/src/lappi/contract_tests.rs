@@ -16,15 +16,17 @@ use super::client::{
     SOCKET_ENV, SOCKET_RELATIVE_TO_HOME,
 };
 #[cfg(unix)]
-use super::record::{self, Appended};
+use super::record::Appended;
 use super::record::{
-    Store, ADMISSION_NOT_ADMITTED, MAX_DAY_FILE_BYTES, MAX_RECORD_BYTES, MAX_STORE_BYTES, RECORD,
-    RECORD_VERSION, STORE_RELATIVE_TO_HOME,
+    self, Store, ADMISSION_NOT_ADMITTED, MAX_DAY_FILE_BYTES, MAX_RECORD_BYTES, MAX_STORE_BYTES,
+    RECORD, RECORD_VERSION, STORE_RELATIVE_TO_HOME,
 };
 
 const WIRE_SCHEMA_JSON: &str = include_str!("../../../contracts/lappi.wire.schema.json");
 const TASKS_SCHEMA_JSON: &str = include_str!("../../../contracts/lappi.tasks.schema.json");
 const RECORD_SCHEMA_JSON: &str = include_str!("../../../contracts/lappi.caller-record.schema.json");
+const PR_TRIAGE_SCHEMA_JSON: &str =
+    include_str!("../../../contracts/lappi.pr-triage.v1.schema.json");
 const GOLDEN_JSON: &str = include_str!("../../../contracts/lappi.golden.v1.json");
 
 #[derive(Deserialize)]
@@ -56,6 +58,7 @@ struct CallerRecordConstants {
     admission: String,
     store_relative_to_home: String,
     held_out_markers: Vec<String>,
+    store_file_extension: String,
     max_record_bytes: usize,
     max_day_file_bytes: u64,
     max_store_bytes: u64,
@@ -288,6 +291,14 @@ fn rust_lappi_constants_match_canonical_schemas_and_golden_bundle() {
         STORE_RELATIVE_TO_HOME,
         golden.caller_record_constants.store_relative_to_home
     );
+    assert_eq!(
+        record::STORE_FILE_EXTENSION,
+        rec.caller_record.store_file_extension
+    );
+    assert_eq!(
+        record::STORE_FILE_EXTENSION,
+        golden.caller_record_constants.store_file_extension
+    );
     assert_eq!(MAX_RECORD_BYTES, rec.caller_record.max_record_bytes);
     assert_eq!(
         MAX_RECORD_BYTES,
@@ -498,30 +509,44 @@ fn rust_lappi_unified_task_registry_and_pr_triage_vectors_match() {
         );
     }
 
+    let pr_triage_schema: serde_json::Value =
+        serde_json::from_str(PR_TRIAGE_SCHEMA_JSON).expect("valid pr-triage.v1 schema");
+    assert_eq!(
+        pr_triage_schema["x-lappi-pr-triage"]["task"].as_str(),
+        Some(dc_lappi::PR_TRIAGE_TASK)
+    );
+
+    let commit_task = tasks_schema
+        .tasks
+        .tasks
+        .get("gitpulse.commit_type")
+        .expect("gitpulse.commit_type in task registry");
+    assert_eq!(commit_task.schema_version, SCHEMA_VERSION);
+    assert_eq!(commit_task.slots.len(), 1);
+    assert_eq!(commit_task.slots[0].name, dc_lappi::COMMIT_TYPE_SLOT);
+
     assert!(!golden.pr_triage_vectors.reply_vectors.is_empty());
+    let pr_slots = dc_lappi::pr_triage_slots();
     for vec in &golden.pr_triage_vectors.reply_vectors {
-        let outcome = client::parse_reply(vec.raw_reply.as_bytes());
+        let outcome = client::parse_reply_for_slots(vec.raw_reply.as_bytes(), &pr_slots);
+        let parsed = dc_lappi::parse_pr_triage_result(&outcome);
         assert_eq!(
-            outcome.reading(),
-            vec.expected_outcome,
+            parsed.reading, vec.expected_outcome,
             "pr.triage reply vector {}: reading mismatch",
             vec.name
         );
-        let is_pass = matches!(outcome, Outcome::ModelAnswered { .. })
-            && outcome.chosen("triage_decision") == Some("pass");
         assert_eq!(
-            is_pass, vec.expected_pass,
+            parsed.pass, vec.expected_pass,
             "pr.triage reply vector {}: pass mismatch",
             vec.name
         );
         assert_eq!(
-            !is_pass, vec.expected_escalate,
+            parsed.escalate, vec.expected_escalate,
             "pr.triage reply vector {}: escalate mismatch",
             vec.name
         );
-        let decision = if is_pass { "pass" } else { "escalate" };
         assert_eq!(
-            decision, vec.expected_decision,
+            parsed.decision, vec.expected_decision,
             "pr.triage reply vector {}: decision mismatch",
             vec.name
         );

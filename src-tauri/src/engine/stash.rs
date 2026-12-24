@@ -787,8 +787,13 @@ mod tests {
             let repo = path.to_str().unwrap();
             let intruder = std::cell::RefCell::new(String::new());
             let error = run_action_with(repo, action, 0, &confirmed, |_: &GateArgv<'_>| {
-                stash_of(path, "intruder", "outside work");
-                *intruder.borrow_mut() = git(path, &["rev-parse", "refs/stash"]);
+                // One push, although a pop asks the gate twice. Two pushes of
+                // the same work are one entry only when both land in the same
+                // second, so a slow machine would count an extra one.
+                if intruder.borrow().is_empty() {
+                    stash_of(path, "intruder", "outside work");
+                    *intruder.borrow_mut() = git(path, &["rev-parse", "refs/stash"]);
+                }
                 Ok(())
             })
             .expect_err("the dropped entry was not the confirmed one");

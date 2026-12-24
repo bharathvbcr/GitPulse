@@ -1,0 +1,21 @@
+[package]
+name = "dc-lappi"
+version = "0.2.5"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bharathvbcr/DevCouncil"
+description = "Canonical Rust client for the Lappi Unix-socket decision protocol and held-out JSONL caller-record store"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = { version = "1.0" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[package.metadata.dist]
+dist = false
