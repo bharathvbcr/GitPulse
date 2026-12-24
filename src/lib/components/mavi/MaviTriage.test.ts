@@ -111,10 +111,10 @@ describe("MaviApproval answers only a request the reader can see", () => {
 
     const app = readFileSync(new URL("../../../App.svelte", import.meta.url), "utf8");
     const branch = app.slice(app.indexOf('case "mavi.approve":'), app.indexOf('case "diff.next_file":'));
-    expect(branch).toContain('$interfaceStore.globalSurface === "repository"');
-    expect(branch).toContain('$repoStore.activeTab === "mavi"');
-    expect(branch).toContain("!viewCoveredByTerminal");
-    expect(branch.indexOf("!viewCoveredByTerminal")).toBeLessThan(branch.indexOf("dispatchKeymapSurfaceAction(action)"));
+    expect(branch).toContain('$interfaceStore.globalSurface !== "repository" ||');
+    expect(branch).toContain('$repoStore.activeTab !== "mavi" ||');
+    expect(branch).toContain("viewCoveredByTerminal");
+    expect(branch.indexOf("viewCoveredByTerminal")).toBeLessThan(branch.indexOf("dispatchKeymapSurfaceAction(action)"));
   });
 });
 
