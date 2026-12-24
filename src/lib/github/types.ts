@@ -584,7 +584,7 @@ export interface PrExecuteResult {
 }
 
 /** Mirrors `PrReviewCommentSide` in src-tauri/src/github/mod.rs. */
-export type PrReviewCommentSide = "LEFT" | "RIGHT";
+export type PrReviewCommentSide = "left" | "right";
 
 /** Mirrors `PrReviewComment` in src-tauri/src/github/mod.rs. */
 export interface PrReviewComment {
