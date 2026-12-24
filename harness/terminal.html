@@ -5863,8 +5863,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await wait(300);
             written = [];
             let typed = "", moved = 0;
-            // Work that the hand-over has to wait for, so that it takes a while.
-            void output(shell, "漢\x1b[99999b".repeat(600));
+            // Work that the hand-over has to wait for, so that it takes a while. All of it is handed over
+            // before the switch: a half that arrives after goes to the new terminal and freezes the page.
+            await output(shell, "漢\x1b[99999b".repeat(600));
             interfaceStore.setTerminalScreenReader(true);
             const field = () => front().querySelector("textarea.xterm-helper-textarea");
             for (let i = 0; i < 4000 && moved < 40; i += 1) {
@@ -6047,7 +6048,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const shown = await show(id);
               printTo(id, screen(id, dark));
               const drawn = await until(() => shows(dark), 8000);
-              if (!shown || !drawn || pane().dataset.engine !== "rust") still.push([round, id, shown, drawn, pane()?.dataset.engine, ink(), target]);
+              if (!shown || !drawn || pane()?.dataset.engine !== "rust") still.push([round, id, shown, drawn, pane()?.dataset.engine, ink(), target]);
             }
             return still;
           };
