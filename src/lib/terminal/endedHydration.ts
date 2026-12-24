@@ -22,6 +22,15 @@
  * Every asynchronous hydration carries a monotonic generation token so rapid
  * tab switches, unmounts, restarts, or resumes never write stale bytes into a
  * hidden or restarted session.
+ *
+ * Every replay is old output, and the terminal cannot tell. The caller is
+ * told when one begins and ends (`onReplay`) so that what the output asked
+ * for back then (an OSC 52 clipboard write, a frame probe, a cursor report)
+ * is not done again now. A replay also resets the terminal, which disposes
+ * every marker in it; the caller is told first (`onReset`) so that nothing it
+ * holds is left pointing at one. A snapshot or a tail carries no OSC 133
+ * marks, so command blocks and their decorations come back only from a host
+ * transcript, which carries the marks the shell printed.
  */
 
 import { endedTail, forgetEndedTail } from "./endedBuffer";
@@ -31,7 +40,8 @@ import { scrollbackSnapshots, type ScrollbackSnapshots } from "./scrollbackSnaps
 /** The xterm surface needed to reset and replay restored scrollback. */
 export interface HydrationTerminal {
   reset(): void;
-  write(data: string): void;
+  /** `parsed` runs once `data` has been read, in the order the writes were made. */
+  write(data: string, parsed?: () => void): void;
   writeln(data: string): void;
 }
 
@@ -57,6 +67,18 @@ export interface EndedHydrationRequest {
    * hidden (`!onscreen`), or rebound to a different terminal/session.
    */
   readonly isActive: () => boolean;
+  /**
+   * Runs immediately before the terminal is reset for a replay. The reset
+   * disposes the terminal's markers, so whatever the caller keeps against
+   * them (command blocks, decorations, a search) is cleared here.
+   */
+  readonly onReset?: () => void;
+  /**
+   * `true` once the terminal starts reading replayed output and `false` once
+   * it has read all of it. Between the two, side effects the output asks for
+   * are stale and must be ignored.
+   */
+  readonly onReplay?: (replaying: boolean) => void;
 }
 
 export type EndedHydrationResult =
@@ -117,12 +139,30 @@ export function createEndedHydrator(deps: EndedHydratorDeps = {}): EndedHydrator
   let generation = 0;
   let inFlight = false;
 
-  function applyTailFallback(tabId: string, term: HydrationTerminal): EndedHydrationResult {
-    const tail = getTail(tabId);
+  /**
+   * Replaces the screen with `text`, then `banner` when there is one. The
+   * two empty writes bracket the replay: xterm reads its writes in order, so
+   * the first callback runs before any replayed byte is parsed and the last
+   * after all of them.
+   */
+  function replay(request: EndedHydrationRequest, text: string, banner: string | null = null): void {
+    const { term } = request;
+    request.onReset?.();
+    term.reset();
+    term.write("", () => request.onReplay?.(true));
+    try {
+      if (text) term.write(text);
+      if (banner) term.writeln(`\r\n\u001b[2m${banner}\u001b[0m`);
+    } finally {
+      term.write("", () => request.onReplay?.(false));
+    }
+  }
+
+  function applyTailFallback(request: EndedHydrationRequest): EndedHydrationResult {
+    const tail = getTail(request.tabId);
     if (tail) {
-      term.reset();
       // convertEol is off, and retainedOutput joins lines with a bare \n.
-      term.write(tail.replace(/\r?\n/g, "\r\n"));
+      replay(request, tail.replace(/\r?\n/g, "\r\n"));
       return { kind: "tail" };
     }
     return { kind: "kept" };
@@ -151,13 +191,12 @@ export function createEndedHydrator(deps: EndedHydratorDeps = {}): EndedHydrator
 
       const visual = snapshots.take(request.tabId);
       if (visual) {
-        request.term.reset();
-        request.term.write(visual);
+        replay(request, visual);
         return Promise.resolve({ kind: "snapshot" });
       }
 
       if (!request.sessionId) {
-        return Promise.resolve(applyTailFallback(request.tabId, request.term));
+        return Promise.resolve(applyTailFallback(request));
       }
 
       inFlight = true;
@@ -171,22 +210,18 @@ export function createEndedHydrator(deps: EndedHydratorDeps = {}): EndedHydrator
           // An ended tab's session is not running. A transcript that says it
           // is belongs to a later session holding the same terminal id.
           if (saved.kind === "found" && !saved.live) {
-            const text = replayable(saved);
-            request.term.reset();
-            if (text) request.term.write(text);
-            if (request.exitBanner && !hasExitBanner(saved.text, request.exitBanner)) {
-              request.term.writeln(`\r\n\u001b[2m${request.exitBanner}\u001b[0m`);
-            }
+            const banner = request.exitBanner && !hasExitBanner(saved.text, request.exitBanner) ? request.exitBanner : null;
+            replay(request, replayable(saved), banner);
             return { kind: "transcript" };
           }
-          return applyTailFallback(request.tabId, request.term);
+          return applyTailFallback(request);
         },
         (): EndedHydrationResult => {
           if (gen === generation) inFlight = false;
           if (gen !== generation || !request.isActive()) {
             return { kind: "aborted" };
           }
-          return applyTailFallback(request.tabId, request.term);
+          return applyTailFallback(request);
         },
       );
     },

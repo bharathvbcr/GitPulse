@@ -35,6 +35,9 @@ const { Terminal } = require("@xterm/xterm") as {
     write(data: string, callback?: () => void): void;
     writeln(data: string, callback?: () => void): void;
     dispose(): void;
+    onData(listener: (data: string) => void): unknown;
+    registerMarker(offset?: number): { readonly isDisposed: boolean; readonly line: number } | undefined;
+    parser: { registerOscHandler(ident: number, handler: (payload: string) => boolean): unknown };
   };
 };
 const { SerializeAddon } = require("@xterm/addon-serialize") as {
@@ -405,5 +408,131 @@ describe("endedHydration", () => {
     expect(await live.restore(request)).toEqual({ kind: "kept" });
     expect(spyTerm.reset).not.toHaveBeenCalled();
     expect(spyTerm.write).not.toHaveBeenCalled();
+  });
+  it("tells the caller when a host transcript replay begins and ends, so its old side effects are not done again", async () => {
+    const term = new Terminal({ cols: 80, rows: 10, scrollback: 500, allowProposedApi: true });
+    // The component's handlers, cut down to what they gate on.
+    let replaying = false;
+    const clipboard: string[] = [];
+    const prompts: string[] = [];
+    const marks: string[] = [];
+    const replies: string[] = [];
+    term.parser.registerOscHandler(52, (payload) => {
+      if (replaying) return true;
+      clipboard.push(payload);
+      return true;
+    });
+    term.parser.registerOscHandler(133, (payload) => {
+      marks.push(payload);
+      if (!replaying) prompts.push(payload);
+      return true;
+    });
+    term.onData((data) => {
+      if (replaying) return;
+      replies.push(data);
+    });
+    const order: string[] = [];
+    const transcript =
+      "\u001b]133;A\u0007$ copy\r\n\u001b]52;c;c3RhbGU=\u0007\u001b[6n\u001b[cdone\r\n";
+    const hydrator = createEndedHydrator({
+      snapshots: createScrollbackSnapshots(),
+      readTranscript: async () => foundTranscript(transcript),
+    });
+
+    try {
+      const result = await hydrator.restore({
+        tabId: "tab-replay",
+        term,
+        sessionId: "term-replay",
+        runId: null,
+        exitBanner: null,
+        isActive: () => true,
+        onReset: () => order.push("reset"),
+        onReplay: (active) => {
+          replaying = active;
+          order.push(active ? "begin" : "end");
+        },
+      });
+      await flushTerm(term);
+
+      expect(result).toEqual({ kind: "transcript" });
+      expect(retainedOutput(term)).toContain("done");
+      // The reset is announced before anything is replayed, and the replay is closed again.
+      expect(order).toEqual(["reset", "begin", "end"]);
+      expect(replaying).toBe(false);
+      // The stale clipboard write never reaches the gate, and the cursor and attribute reports go nowhere.
+      expect(clipboard).toEqual([]);
+      expect(replies).toEqual([]);
+      // The marks are still read (they rebuild the command blocks), but not as a new prompt.
+      expect(marks).toEqual(["A"]);
+      expect(prompts).toEqual([]);
+
+      // Output after the replay is live again.
+      term.write("\u001b]52;c;ZnJlc2g=\u0007");
+      await flushTerm(term);
+      expect(clipboard).toEqual(["c;ZnJlc2g="]);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("announces the reset on the snapshot and tail paths too: the markers on the kept screen do not survive it", async () => {
+    const term = new Terminal({ cols: 80, rows: 10, scrollback: 500, allowProposedApi: true });
+    const serialize = new SerializeAddon();
+    term.loadAddon(serialize);
+    const snapshots = createScrollbackSnapshots();
+    const hydrator = createEndedHydrator({ snapshots, readTranscript: vi.fn<() => Promise<SavedTranscript>>() });
+
+    try {
+      term.write("one\r\ntwo\r\n");
+      await flushTerm(term);
+      const marker = term.registerMarker(0);
+      expect(marker?.isDisposed).toBe(false);
+      expect(snapshots.capture("tab-markers", () => serialize.serialize())).toBe(true);
+
+      // What the caller holds against the markers is dropped before they die.
+      let held: typeof marker | null = marker;
+      const order: string[] = [];
+      const aliveAtReset: boolean[] = [];
+      const request = {
+        tabId: "tab-markers",
+        term,
+        sessionId: "",
+        runId: null,
+        exitBanner: null,
+        isActive: () => true,
+        onReset: () => {
+          aliveAtReset.push(marker?.isDisposed === false);
+          held = null;
+          order.push("reset");
+        },
+        onReplay: (active: boolean) => order.push(active ? "begin" : "end"),
+      };
+      expect(await hydrator.restore(request)).toEqual({ kind: "snapshot" });
+      await flushTerm(term);
+
+      // Accepted: a snapshot carries no OSC 133, so the decorations are not rebuilt.
+      expect(marker?.isDisposed).toBe(true);
+      expect(held).toBeNull();
+      expect(aliveAtReset).toEqual([true]);
+      expect(order).toEqual(["reset", "begin", "end"]);
+      expect(retainedOutput(term)).toContain("two");
+
+      rememberEndedTail("tab-markers", "tail-1\ntail-2");
+      order.length = 0;
+      expect(await hydrator.restore(request)).toEqual({ kind: "tail" });
+      await flushTerm(term);
+      expect(order).toEqual(["reset", "begin", "end"]);
+
+      // Nothing to replay: the kept screen stays, and so does everything on it.
+      forgetEndedTail("tab-markers");
+      order.length = 0;
+      const kept = term.registerMarker(0);
+      expect(await hydrator.restore(request)).toEqual({ kind: "kept" });
+      expect(order).toEqual([]);
+      expect(kept?.isDisposed).toBe(false);
+    } finally {
+      term.dispose();
+    }
   });
 });

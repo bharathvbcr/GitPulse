@@ -1708,6 +1708,8 @@
       if (!(created instanceof RustTerminal) && revealPin.shouldRepin(scrolledBack)) repinToTail(created);
     });
     created.onData((data) => {
+      // A cursor or attribute report asked for by an ended session's replayed output: nobody is waiting for it.
+      if (endedReplaying && isTerminalReplyOnly(data)) return;
       const shape = describeTerminalControl(data);
       if (shape) {
         const line = `pty-input ${shape.detail}`;
@@ -1924,6 +1926,7 @@
     });
     term = created;
     replaying = false;
+    endedReplaying = false;
     appliedTheme = termTheme();
     if (!disposed) {
       for (const token of credit.flush()) paintOutput(token);
@@ -2004,6 +2007,8 @@
 
   /** The terminal is reading output from before this view; what that asked for was done, or not, back then. */
   let replaying = false;
+  /** The replay is an ended session's saved output: nothing is running that xterm's replies to it could answer. */
+  let endedReplaying = false;
 
   function paintOutput(token: PaintToken) {
     const { replay } = token;
@@ -3957,6 +3962,18 @@
         runId: linkedRunId,
         exitBanner: endedExitBanner,
         isActive: () => !disposed && exited && onscreen && term === current && nativeSessionId === sessionId,
+        // The reset disposes every marker: the blocks and decorations that
+        // stand on them go with it, as they do when a session restarts. A
+        // host transcript carries the OSC 133 marks and builds them again;
+        // a snapshot or a tail does not, and comes back without them.
+        onReset() {
+          commandDecorations.clear();
+          commandBlocks.clear();
+          hasCompletedBlock = false;
+          searchKey = null;
+        },
+        // Old output: its clipboard writes and frame probes are not done again.
+        onReplay(active) { if (term === current) { replaying = active; endedReplaying = active; } },
       });
     });
   });

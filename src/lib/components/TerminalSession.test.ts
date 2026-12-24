@@ -168,6 +168,18 @@ describe("TerminalSession PTY contracts", () => {
     expect(source).toContain("if (!exited) { endedHydrator.clearForRestart(id); return; }");
     expect(source).toContain("endedHydrator.clearForRestart(tabId);");
     expect(source).toContain("endedHydrator.invalidate();");
+    // The replay is old output: it runs under the same `replaying` guard as
+    // a re-attached session's, so an OSC 52 or a frame probe in it is not
+    // done again, and xterm's replies to it are not sent anywhere.
+    expect(source).toContain("onReplay(active) { if (term === current) { replaying = active; endedReplaying = active; } },");
+    expect(source).toContain("if (endedReplaying && isTerminalReplyOnly(data)) return;");
+    // The replay resets xterm, which disposes its markers. What stands on
+    // them is cleared with it (as a restart does); only a host transcript,
+    // which carries OSC 133, rebuilds the blocks and decorations.
+    const onReset = source.slice(source.indexOf("        onReset() {"), source.indexOf("        onReplay(active)"));
+    for (const cleared of ["commandDecorations.clear();", "commandBlocks.clear();", "hasCompletedBlock = false;", "searchKey = null;"]) {
+      expect(onReset).toContain(cleared);
+    }
     // Hidden again mid-read: the kept screen is not cached as the scrollback.
     expect(source).toContain("if (!wasHydrating) {");
   });
