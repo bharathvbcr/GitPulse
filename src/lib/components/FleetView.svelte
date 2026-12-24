@@ -84,11 +84,10 @@
     } catch (err) {
       // Fleet, and the runners panel that would show this, are hidden by now:
       // the surface switched before the dock could refuse the tab (its strip
-      // is full, say). So it is said where the person is looking, and still
-      // thrown for the panel to keep.
+      // is full, say). So it is said where the person is looking, and only
+      // here: passed on, the panel would repeat it on its own line.
       const reason = err instanceof Error ? err.message : String(err);
       toastStore.error(`The runner session is running, but its terminal tab did not open: ${reason}`);
-      throw err;
     }
   }
   /**
