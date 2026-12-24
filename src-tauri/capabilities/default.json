@@ -76,6 +76,8 @@
     "allow-cmd-browser-open",
     "allow-cmd-browser-set-bounds",
     "allow-cmd-browser-set-visible",
+    "allow-cmd-browser-settings",
+    "allow-cmd-browser-settings-save",
     "allow-cmd-browser-snapshot",
     "allow-cmd-browser-snapshot-preview",
     "allow-cmd-cache-inventory",

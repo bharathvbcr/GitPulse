@@ -980,7 +980,7 @@ repository, through the same containment check as `cmd_get_file_blob`.
 
 ### Browser Sessions: Pages With No Route to Waylode
 
-A Browser session in the terminal dock (macOS) shows a local dev server's page
+A Browser session in the terminal dock (macOS) shows a web page
 in a native webview laid over the tab (`src-tauri/src/browser`). That brings
 web content into the process that holds git and the terminals, so the webview
 is built to have no way back in:
@@ -997,14 +997,26 @@ is built to have no way back in:
   and on another origin finds no `__TAURI_INTERNALS__`, no `window.ipc`, no
   `ipc` handler, and cannot `fetch("ipc://…")`; giving the pane an IPC handler
   turns it red.
-- **Loopback only.** Only `http`/`https` to `localhost`, `127.0.0.0/8` or `::1`
-  (and `about:blank`) load. The rule is applied to every frame's navigations,
-  so a remote iframe is refused too, and a refusal is shown in the session.
-  Subresource requests (`fetch`, images) are not navigations and are not
-  filtered.
+- **Web addresses only, and optionally loopback only.** By default any
+  `http`/`https` page loads; files, app schemes and script URLs never do.
+  **Settings → Terminal → Browser → Only open local addresses**
+  (`browser.local_only` in `tools.json`) limits pages to `localhost`,
+  `127.0.0.0/8` and `::1` (and `about:blank`). A `browser` block or a
+  `tools.json` that cannot be read counts as limited. The rule is applied to
+  every frame's navigations, so the limit refuses a remote iframe too, and a
+  refusal is shown in the session. Subresource requests (`fetch`, images) are
+  not navigations and are not filtered, so the limit is not a network filter. A
+  website can also send requests to servers on this machine or network, as it
+  can in any browser, subject to WebKit's cross-origin rules.
+- **No camera or microphone.** The webview refuses every capture request; wry
+  grants them when no handler is installed.
+- **Plain `http` in web content.** `Info.plist` sets
+  `NSAllowsArbitraryLoadsInWebContent` so `http://` websites load. It covers web
+  views only; Waylode's own page stays under its content security policy.
 - **Its own storage.** Each session uses a non-persistent data store, so a page
   on the app's own dev origin cannot read Waylode's localStorage or cookies,
-  and nothing is written to disk.
+  and the page writes nothing to disk. Waylode keeps the last address opened for
+  the address bar, without a website's sign-in, query or fragment.
 - **At most 8 sessions**, and every session is closed when the main page
   reloads (both tested). New-window requests are denied and no download
   handler is installed, so wry cancels downloads; both are configuration
@@ -1012,10 +1024,10 @@ is built to have no way back in:
 - **Page text is data.** The URL and title a page reports are capped in the
   backend, and the title goes through the tab-title sanitizer.
 - **Agents can open, not drive.** `waylode_browser_open` (legacy alias `gitpulse_browser_open`) lets an agent ask the
-  running app to open a session. It refuses an untrusted repository and a
-  non-loopback URL, and reaches the app only through the single-instance
+  running app to open a session. It refuses an untrusted repository and any
+  URL a session would refuse, and reaches the app only through the single-instance
   mailbox, which accepts this user's processes alone (peer uid checked) and
-  validates the request again (absolute repository, loopback URL). The app
+  validates the request again (absolute repository, allowed URL). The app
   comes to the front to show it. There is no tool to read the page, run script
   in it, navigate it elsewhere or close it; that wider control (board card M2)
   is not approved.

@@ -20,10 +20,12 @@
 //! 3. **Hierarchy.** The pane's view is in the window, under its current
 //!    content view, at the bounds asked for; it moves, hides and shows.
 //! 4. **Another origin.** The pane navigates to a second loopback server that
-//!    is not `devUrl` and must still have no route. (The pane refuses
-//!    non-loopback URLs, so a real remote origin cannot be loaded here.)
-//! 5. **Policy wiring.** A navigation to a non-loopback URL is cancelled, and
-//!    reported as refused. The page's loads and title were reported too.
+//!    is not `devUrl` and must still have no route. (No real remote origin is
+//!    loaded: the test does not use the network.)
+//! 5. **Policy wiring.** A navigation that leaves loopback commits by default;
+//!    once sessions are limited to local addresses, with the pane still open,
+//!    it is cancelled and reported as refused. The page's loads and title were
+//!    reported too. The limit stays on for the later steps.
 //! 6. **Close.** The view leaves the window and is deallocated, and repeated
 //!    open/close cycles leave no views behind.
 //! 7. **Two at once.** Two panes, on the devUrl origin and another, are both
@@ -502,6 +504,28 @@ mod mac {
                 .then(|| received.recv_timeout(Duration::from_secs(2)).ok())
                 .flatten()
         };
+        let _ = on_main(app, |_| {
+            browser::with_webview(A, |w| w.load_url("data:text/html,<title>any-site</title>"))
+                .map(|_| ())
+        });
+        check.that(
+            crate::hermetic_env::wait_until(Duration::from_secs(10), || {
+                title(app).is_some_and(|t| t.contains("any-site"))
+            }),
+            "policy: by default a navigation that leaves loopback commits",
+        );
+        // Local addresses only from here on, set while the pane is open. The
+        // settings file must be this process's own, never the developer's.
+        let config = waylode_lib::tool_config::config_path().expect("a settings path");
+        assert!(
+            config.starts_with(crate::hermetic_env::hermetic::root()),
+            "{} is not hermetic",
+            config.display()
+        );
+        waylode_lib::tool_config::save_browser_settings(
+            waylode_lib::tool_config::BrowserSettings { local_only: true },
+        )
+        .expect("limit browser sessions");
         let before = title(app);
         let _ = on_main(app, |_| {
             browser::with_webview(A, |w| w.load_url("data:text/html,<title>refused</title>"))
@@ -513,7 +537,7 @@ mod mac {
         let after = title(app);
         check.that(
             !committed && before.is_some() && before == after,
-            format!("policy: a non-loopback (data:) navigation is cancelled (title before {before:?}, after {after:?})"),
+            format!("policy: limited, a non-loopback (data:) navigation is cancelled (title before {before:?}, after {after:?})"),
         );
         let seen = events.lock().unwrap().clone();
         let of_a =
@@ -803,9 +827,9 @@ mod mac {
                 };
                 check.that(ok("open") && ok("bounds") && ok("hide") && ok("navigate") && ok("go"), "ipc: open, set_bounds, set_visible, navigate and go are granted and succeed from the app's page");
                 check.that(
-                    refused("remote", "local development servers only"),
+                    refused("remote", "limited to local addresses"),
                     format!(
-                        "ipc: navigate to a remote URL is refused with the reason (got {})",
+                        "ipc: limited, navigate to a remote URL is refused with the reason (got {})",
                         r["remote"]
                     ),
                 );

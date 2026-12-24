@@ -55,6 +55,7 @@
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
+  const loadBrowserSection = () => import("./settings/BrowserSettingsSection.svelte");
   const loadProfilesSection = () => import("./settings/ProfilesSettingsSection.svelte");
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
@@ -1604,6 +1605,11 @@
                   <div data-setting="terminal-input" hidden={!shown("terminal-input")}>
                     {#if isOpen && activeSection === "terminal"}
                       <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "input" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="terminal-browser" hidden={!shown("terminal-browser")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadBrowserSection} name="Browser settings" />
                     {/if}
                   </div>
                 </div>

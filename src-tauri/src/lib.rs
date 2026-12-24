@@ -764,6 +764,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             browser::commands::cmd_browser_snapshot_preview,
             browser::commands::cmd_browser_inspect_point,
             browser::commands::cmd_browser_discover_local_servers,
+            browser::commands::cmd_browser_settings,
+            browser::commands::cmd_browser_settings_save,
             cmd_pick_folder,
             cmd_list_branches,
             cmd_branch_stats,

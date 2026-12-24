@@ -1,10 +1,52 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Which URLs the browser pane may load: loopback dev servers only, until an
-//! any-URL mode is approved (board task M3).
+//! Which URLs the browser pane may load: any website, or loopback dev servers
+//! only when Settings → Terminal → Browser limits it
+//! (`tool_config::BrowserSettings::local_only`).
 
 use url::Url;
+
+/// How far a Browser session reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Any `http` or `https` address.
+    AnySite,
+    /// This machine's own addresses only.
+    LocalOnly,
+}
+
+/// The reach in force now, read from the settings each time, so a change
+/// applies to the next load without reopening a session.
+pub fn reach() -> Reach {
+    if crate::tool_config::browser_settings().local_only {
+        Reach::LocalOnly
+    } else {
+        Reach::AnySite
+    }
+}
+
+/// Why a URL was refused under `reach`, or `Ok` with the parsed URL.
+pub fn check_url(raw: &str, reach: Reach) -> Result<Url, String> {
+    match reach {
+        Reach::LocalOnly => check_loopback(raw).map_err(|why| {
+            format!("Browser sessions are limited to local addresses in Settings: {why}")
+        }),
+        Reach::AnySite => check_web(raw),
+    }
+}
+
+/// `http`, `https` and `about:blank`; never a file, an app scheme or script.
+fn check_web(raw: &str) -> Result<Url, String> {
+    let url = Url::parse(raw).map_err(|e| format!("{raw:?} is not a URL: {e}"))?;
+    if url.as_str() == "about:blank" || matches!(url.scheme(), "http" | "https") {
+        return Ok(url);
+    }
+    Err(format!(
+        "{raw:?} uses the {scheme:?} scheme; browser sessions open only http and https addresses",
+        scheme = url.scheme()
+    ))
+}
 
 /// Why a URL was refused, or `Ok` with the parsed URL.
 pub fn check_loopback(raw: &str) -> Result<Url, String> {
@@ -41,8 +83,16 @@ pub fn check_loopback(raw: &str) -> Result<Url, String> {
 }
 
 /// The navigation handler's verdict: may the pane (any frame) go to `url`?
-pub fn allows_navigation(url: &str) -> bool {
-    check_loopback(url).is_ok()
+///
+/// Ordinary sites build frames from `about:srcdoc`, `blob:` and `data:`, which
+/// carry their content with them and reach nothing on this machine, so they
+/// load when any site may.
+pub fn allows_navigation(url: &str, reach: Reach) -> bool {
+    check_url(url, reach).is_ok()
+        || (reach == Reach::AnySite
+            && Url::parse(url).is_ok_and(|url| {
+                url.as_str() == "about:srcdoc" || matches!(url.scheme(), "blob" | "data")
+            }))
 }
 
 #[cfg(test)]
@@ -86,6 +136,59 @@ mod tests {
         ] {
             assert!(check_loopback(url).is_err(), "{url:?} should be refused");
         }
+    }
+
+    #[test]
+    fn any_site_opens_the_web_and_nothing_else() {
+        for url in [
+            "https://example.com/",
+            "http://example.com:8080/a?b#c",
+            "http://10.0.0.1/",
+            "http://localhost:5173/",
+            "about:blank",
+        ] {
+            assert!(check_url(url, Reach::AnySite).is_ok(), "{url}");
+            assert!(allows_navigation(url, Reach::AnySite), "{url}");
+        }
+        for url in [
+            "file:///etc/passwd",
+            "ipc://localhost/cmd_list_branches",
+            "tauri://localhost/",
+            "waylode://open",
+            "javascript:alert(1)",
+            "mailto:a@example.com",
+            "example.com",
+            "",
+        ] {
+            assert!(check_url(url, Reach::AnySite).is_err(), "{url:?}");
+            assert!(!allows_navigation(url, Reach::AnySite), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn inline_frames_load_only_when_any_site_may() {
+        for url in [
+            "about:srcdoc",
+            "blob:https://example.com/1",
+            "data:text/html,hi",
+        ] {
+            assert!(allows_navigation(url, Reach::AnySite), "{url}");
+            assert!(!allows_navigation(url, Reach::LocalOnly), "{url}");
+            // A frame's address, never one to open a session on.
+            assert!(check_url(url, Reach::AnySite).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_limit_refuses_the_web_and_names_the_setting() {
+        assert!(check_url("http://localhost:5173/", Reach::LocalOnly).is_ok());
+        assert!(!allows_navigation("https://example.com/", Reach::LocalOnly));
+        let why = check_url("https://example.com/", Reach::LocalOnly).unwrap_err();
+        assert!(
+            why.contains("limited to local addresses in Settings"),
+            "{why}"
+        );
+        assert!(why.contains("not a loopback address"), "{why}");
     }
 
     #[test]

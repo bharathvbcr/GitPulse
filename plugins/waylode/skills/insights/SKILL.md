@@ -78,7 +78,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_kickoff_agent` | write | Provision isolated worktree (`isolate_worktree: true`) and launch a terminal or Manvi managed run (`permission_mode` default `"edit"`) for a task |
 | `waylode_terminal_spawn`, `waylode_terminal_exec`, `waylode_terminal_wait`, `waylode_terminal_read`, `waylode_terminal_send`, `waylode_terminal_close`, `waylode_terminal_list`, `waylode_terminal_open_file` | write/read | Option A scoped child terminal/agent orchestration and split-pane file preview |
 | `waylode_session_teardown` | destructive | Safely wind down single or idle repo sessions, stop managed runs, deregister peers, and release lanes (`dry_run: true` first) |
-| `waylode_browser_open` | write | Open/reload a loopback URL (`localhost`, `127.0.0.0/8`, `[::1]`) in Waylode's Browser pane (macOS) |
+| `waylode_browser_open` | write | Open/reload an `http`/`https` URL in Waylode's Browser pane (macOS); only `localhost`, `127.0.0.0/8` and `[::1]` when the person limited it to local addresses |
 | `waylode_awake_session` | write | Start, extend, or end the running app's host-wide Keep Awake session (`action`: `start`/`extend`/`end`, optional `duration_secs`, `auto_agents`, `screen_awake`) over its single-instance mailbox; macOS only, refused when Waylode is not running or while the `awake` tool family is off (the default), and not repository-scoped |
 
 ### MCP Prompts (user-invocable templates)

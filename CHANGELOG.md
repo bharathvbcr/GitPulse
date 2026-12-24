@@ -13,6 +13,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Browser sessions open any website.** They opened local dev servers only. A
+  domain typed without a scheme is taken as `https://`. **Settings → Terminal →
+  Browser → Only open local addresses** brings the old limit back, on every plan
+  and for agents' `waylode_browser_open` too. Pages are refused the camera and
+  microphone, which were granted before.
+
 - **Homebrew cask.** Publishing a stable or beta release runs `publish-homebrew.yml`,
   which checks that the DMG and the app are notarized and then opens a pull request
   for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
