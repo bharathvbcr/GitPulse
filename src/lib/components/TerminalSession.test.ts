@@ -984,12 +984,12 @@ describe("TerminalSession context-menu paste", () => {
     expect(source).toContain("guardedPaste = pastePlainText;");
     expect(source.match(/planPaste\(/g)).toHaveLength(1);
 
-    // What the insert path did with the same clipboard text: one line carrying
-    // ESC and ^C went in unasked, and several lines for a shell outside
-    // bracketed paste were dropped without a word.
+    // What the insert path does with the same clipboard text: it refuses one
+    // line carrying ESC and ^C, and several lines for a shell outside
+    // bracketed paste, without a word. The paste path asks instead.
     const { planInsert, planPaste } = await import("../terminal/pasteGuard");
     const controls = "echo hi\x1b[2J\x03";
-    expect(planInsert(controls, { bracketed: true, shell: true }).kind).toBe("paste");
+    expect(planInsert(controls, { bracketed: true, shell: true }).kind).toBe("refuse");
     expect(planPaste(controls, true).question?.title).toBe("Paste text with control characters?");
     const lines = "make clean\nmake install";
     expect(planInsert(lines, { bracketed: false, shell: true }).kind).toBe("refuse");
