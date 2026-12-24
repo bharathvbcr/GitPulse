@@ -75,6 +75,10 @@ fn dispatch(args: &[OsString]) -> i32 {
 
 fn main() {
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    // The same order as every other shipped binary: the panic hook captures
+    // the logger at install time, so it must come after `init()`.
+    waylode_lib::logging::init();
+    waylode_lib::logging::install_panic_hook();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let code = dispatch(&args);
     waylode_lib::procguard::exit(code);
