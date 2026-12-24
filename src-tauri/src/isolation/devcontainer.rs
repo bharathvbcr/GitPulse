@@ -10,7 +10,10 @@
 //!   `--net=host`/`--network=container:*`, `--pid=host`, `--ipc=host`/`--uts=host`/`--userns=host`,
 //!   `--cap-add=ALL`/dangerous caps, `securityOpt` unconfined, `docker.sock`/`podman.sock`,
 //!   all `default_protected_home_rel_paths()`, `..` mount traversal (`${localWorkspaceFolder}/../...`),
-//!   and `.git` admin mounts.
+//!   `.git` admin mounts, host system directories under their non-normalised and common alias
+//!   spellings (`//etc`, `/private/etc`, `/run`, `/proc/...`; the alias table is not
+//!   exhaustive, and any other out-of-workspace bind follows `strict`), and mounts the gate
+//!   cannot read. A well-formed tmpfs or anonymous volume in `mounts` is reported as a warning.
 //! - Under `strict == true`, blocks non-safe-subset directives (`onCreateCommand`,
 //!   `updateContentCommand`, `postStartCommand`, `postAttachCommand`, `containerEnv`,
 //!   `dockerComposeFile`, `service`, `workspaceMount` outside workspace, unrecognized
@@ -258,6 +261,66 @@ fn has_path_traversal(source: &str) -> bool {
         .any(|segment| segment.trim() == "..")
 }
 
+/// True when any segment of `source` is a `.git` directory, so the mount would hand the
+/// container hooks, config or object storage that run or are trusted on the host. Windows
+/// drops trailing dots and spaces from a name and answers to the 8.3 alias `git~1`, so those
+/// spellings count too.
+fn has_git_admin_segment(source: &str) -> bool {
+    source.split(['/', '\\']).any(|segment| {
+        let name = segment.trim().trim_end_matches(['.', ' ']);
+        name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1")
+    })
+}
+
+/// Host directories whose bind mount is hard-blocked, together with everything below them
+/// and every directory that contains one. `/private/...` are the macOS spellings and `/run`
+/// is what `/var/run` points at on Linux.
+const SENSITIVE_HOST_MOUNT_PREFIXES: &[&str] = &[
+    "/etc",
+    "/private/etc",
+    "/var/run",
+    "/private/var/run",
+    "/run",
+    "/proc",
+    "/sys",
+    "/dev",
+];
+
+/// Collapses repeated separators and `.` segments, and drops a trailing separator, so
+/// `//etc`, `/./etc` and `/etc/` are all judged as `/etc`. `..` is rejected before this runs
+/// and variables such as `${localWorkspaceFolder}` pass through untouched.
+fn normalize_mount_path(path: &str) -> String {
+    let replaced = path.replace('\\', "/");
+    let segments: Vec<&str> = replaced
+        .split('/')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    if replaced.starts_with('/') {
+        format!("/{}", segments.join("/"))
+    } else {
+        segments.join("/")
+    }
+}
+
+fn is_sensitive_host_mount_path(normalized: &str) -> bool {
+    if normalized == "/" {
+        return true;
+    }
+    if !normalized.starts_with('/') {
+        return false;
+    }
+    SENSITIVE_HOST_MOUNT_PREFIXES.iter().any(|dir| {
+        normalized == *dir
+            || normalized
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || dir
+                .strip_prefix(normalized)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 /// The host paths a local volume mounts through its driver options: the device of a bind
 /// (`volume-opt=type=none,volume-opt=o=bind,volume-opt=device=/path`), and every layer of an
 /// overlay (`volume-opt=o=lowerdir=/a:/b,upperdir=/c,workdir=/d`). A quoted option keeps its
@@ -311,6 +374,9 @@ fn extract_mount_sources(mount: &MountSpec) -> Vec<(String, Option<String>)> {
             }
             let mut source = None;
             let mut mtype = None;
+            // `type=` or a target key marks the `--mount` long form, which has no
+            // `source:target` reading: `type=tmpfs,target=/tmp:exec` names no host path.
+            let mut is_long_form = false;
             for part in s.split(',') {
                 if let Some((k, v)) = part.split_once('=') {
                     let key = k.trim().to_ascii_lowercase();
@@ -319,10 +385,13 @@ fn extract_mount_sources(mount: &MountSpec) -> Vec<(String, Option<String>)> {
                         source = Some(val);
                     } else if key == "type" {
                         mtype = Some(val.to_ascii_lowercase());
+                        is_long_form = true;
+                    } else if matches!(key.as_str(), "target" | "dst" | "destination") {
+                        is_long_form = true;
                     }
                 }
             }
-            if source.is_none() {
+            if source.is_none() && !is_long_form {
                 let trimmed = s.trim();
                 let bytes = trimmed.as_bytes();
                 let search_from = if bytes.len() >= 3
@@ -339,7 +408,11 @@ fn extract_mount_sources(mount: &MountSpec) -> Vec<(String, Option<String>)> {
                     source = Some(src.trim().to_owned());
                 }
             }
-            source.map(|src| (src, mtype)).into_iter().collect()
+            source
+                .filter(|src| !src.is_empty())
+                .map(|src| (src, mtype))
+                .into_iter()
+                .collect()
         }
         MountSpec::Obj(map) => {
             let options = match map.get("volume-opt") {
@@ -359,7 +432,8 @@ fn extract_mount_sources(mount: &MountSpec) -> Vec<(String, Option<String>)> {
                 .get("source")
                 .or_else(|| map.get("src"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_owned())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
             else {
                 return Vec::new();
             };
@@ -378,15 +452,13 @@ fn is_valid_sourceless_mount(vol_val: &str) -> bool {
         return false;
     }
     if trimmed.contains('=') {
-        if trimmed.contains(':') {
-            return false;
-        }
-        let mut is_sourceless_type = false;
+        // `--mount` defaults to `type=volume`, so `target=/data` alone is an anonymous volume.
+        let mut is_sourceless_type = true;
         let mut has_target = false;
         let mut has_source = false;
         for part in trimmed.split(',') {
             let Some((k, v)) = part.split_once('=') else {
-                if part.trim().is_empty() {
+                if part.trim().is_empty() || part.contains(':') {
                     return false;
                 }
                 continue;
@@ -394,6 +466,18 @@ fn is_valid_sourceless_mount(vol_val: &str) -> bool {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if val.is_empty() {
+                return false;
+            }
+            // The long form has no `source:target` reading, so the only colon it can carry is
+            // the drive letter of a Windows container target.
+            let is_target = matches!(key.as_str(), "target" | "dst" | "destination");
+            let bytes = val.as_bytes();
+            let is_drive_path = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/')
+                && !val[2..].contains(':');
+            if key.contains(':') || (val.contains(':') && !(is_target && is_drive_path)) {
                 return false;
             }
             match key.as_str() {
@@ -413,6 +497,61 @@ fn is_valid_sourceless_mount(vol_val: &str) -> bool {
         && !trimmed.contains([':', ',', '\\'])
         && !trimmed.chars().any(char::is_whitespace)
         && !has_path_traversal(trimmed)
+}
+
+/// Whether a `mounts` entry that names no host path is a well-formed tmpfs or anonymous
+/// volume, as opposed to an entry the gate could not read. The object form must state its
+/// type, as the devcontainer schema requires, and a `source` that is not text is unreadable.
+fn is_valid_sourceless_mount_spec(mount: &MountSpec) -> bool {
+    match mount {
+        MountSpec::Str(s) => is_valid_sourceless_mount(s),
+        MountSpec::Obj(map) => {
+            let text = |key: &str| {
+                map.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            };
+            let is_sourceless_type = text("type").is_some_and(|value| {
+                value.eq_ignore_ascii_case("tmpfs") || value.eq_ignore_ascii_case("volume")
+            });
+            let has_target = ["target", "dst", "destination"]
+                .iter()
+                .any(|key| text(key).is_some());
+            let source_is_absent_or_text = ["source", "src"]
+                .iter()
+                .all(|key| matches!(map.get(*key), None | Some(Value::Null | Value::String(_))));
+            is_sourceless_type && has_target && source_is_absent_or_text
+        }
+    }
+}
+
+/// The finding for a `mounts` or `workspaceMount` entry no host path could be read from. A
+/// well-formed tmpfs or anonymous volume reaches no host path, so it is reported as a warning
+/// whatever `strict` is, as a named volume is admitted in both modes; anything else fails
+/// closed.
+fn sourceless_mount_finding(
+    field: &str,
+    value: String,
+    valid_sourceless: bool,
+) -> DevcontainerFinding {
+    let (severity, reason) = if !valid_sourceless {
+        (
+            FindingSeverity::Block,
+            "unparseable container mount is blocked",
+        )
+    } else {
+        (
+            FindingSeverity::Warn,
+            "source-less container mount is outside the auto-admitted safe subset",
+        )
+    };
+    DevcontainerFinding {
+        severity,
+        field: field.into(),
+        value,
+        reason: reason.into(),
+    }
 }
 
 /// Checks a mount source for hard-blocked escapes (runtime sockets, protected credential
@@ -439,6 +578,13 @@ fn classify_mount_source(
             "path traversal ('..') in mount source is hard-blocked",
         ));
     }
+    let lower = normalize_mount_path(&lower);
+    if has_git_admin_segment(&lower) {
+        return Some((
+            FindingSeverity::Block,
+            "mount exposes .git administrative directory",
+        ));
+    }
     for rel in default_protected_home_rel_paths() {
         let rel_l = rel.to_ascii_lowercase();
         if lower.contains(&format!("/{rel_l}"))
@@ -452,15 +598,7 @@ fn classify_mount_source(
             ));
         }
     }
-    if lower == "/"
-        || lower == "/etc"
-        || lower.starts_with("/etc/")
-        || lower == "/var/run"
-        || lower.starts_with("/var/run/")
-        || lower == "/proc"
-        || lower == "/sys"
-        || lower == "/dev"
-    {
+    if is_sensitive_host_mount_path(&lower) {
         return Some((
             FindingSeverity::Block,
             "mount exposes sensitive host root or runtime directory",
@@ -848,7 +986,15 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
 
     if let Some(wm) = &spec.workspace_mount {
         if !wm.trim().is_empty() {
-            for (source, mtype) in extract_mount_sources(&MountSpec::Str(wm.clone())) {
+            let sources = extract_mount_sources(&MountSpec::Str(wm.clone()));
+            if sources.is_empty() {
+                findings.push(sourceless_mount_finding(
+                    "workspaceMount",
+                    wm.clone(),
+                    is_valid_sourceless_mount(wm),
+                ));
+            }
+            for (source, mtype) in sources {
                 if let Some((sev, reason)) =
                     classify_mount_source(&source, mtype.as_deref(), strict)
                 {
@@ -864,7 +1010,21 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
     }
 
     for mount in &spec.mounts {
-        for (source, mtype) in extract_mount_sources(mount) {
+        let sources = extract_mount_sources(mount);
+        if sources.is_empty() {
+            let value = match mount {
+                MountSpec::Str(s) => s.clone(),
+                MountSpec::Obj(map) => {
+                    serde_json::to_string(map).unwrap_or_else(|_| "<unparseable mount>".into())
+                }
+            };
+            findings.push(sourceless_mount_finding(
+                "mounts",
+                value,
+                is_valid_sourceless_mount_spec(mount),
+            ));
+        }
+        for (source, mtype) in sources {
             if let Some((sev, reason)) = classify_mount_source(&source, mtype.as_deref(), strict) {
                 findings.push(DevcontainerFinding {
                     severity: sev,
@@ -1148,6 +1308,7 @@ mod tests {
             r#"{ "image": "ubuntu:24.04", "runArgs": ["-v", "unparseable-mount"] }"#,
             r#"{ "image": "ubuntu:24.04", "runArgs": ["-vunparseable-mount"] }"#,
             r#"{ "image": "ubuntu:24.04", "runArgs": ["--volume=unparseable-mount"] }"#,
+            r#"{ "image": "ubuntu:24.04", "runArgs": ["--mount", "type=tmpfs,target=/tmp:exec"] }"#,
             r#"{ "image": "ubuntu:24.04", "runArgs": ["--mount=type=bind,target=/host"] }"#,
             r#"{ "image": "ubuntu:24.04", "build": { "options": ["-v="] } }"#,
         ];
@@ -1331,6 +1492,243 @@ mod tests {
                 !strict.admitted,
                 "source-less mount should still be blocked in strict mode: {fixture}"
             );
+        }
+    }
+
+    #[test]
+    fn normalizes_mount_paths_without_corrupting_variables() {
+        assert_eq!(normalize_mount_path("/"), "/");
+        assert_eq!(normalize_mount_path("//"), "/");
+        assert_eq!(normalize_mount_path("/./."), "/");
+        assert_eq!(normalize_mount_path("///etc"), "/etc");
+        assert_eq!(normalize_mount_path("/etc/./passwd/"), "/etc/passwd");
+        assert_eq!(
+            normalize_mount_path("\\private\\var\\run\\"),
+            "/private/var/run"
+        );
+        assert_eq!(
+            normalize_mount_path("${localworkspacefolder}/./src/"),
+            "${localworkspacefolder}/src"
+        );
+        assert_eq!(normalize_mount_path("cargo-cache"), "cargo-cache");
+    }
+
+    #[test]
+    fn hard_blocks_git_admin_mounts_regardless_of_strict() {
+        let sources = [
+            "${localWorkspaceFolder}/.git",
+            "${localWorkspaceFolder}/.git/hooks",
+            "${localWorkspaceFolder}/.git/config",
+            "${localWorkspaceFolder}//.git/modules",
+            "${localWorkspaceFolder}/./.GIT/commondir",
+            "C:\\\\repo\\\\.git\\\\hooks",
+            "/home/alice/project/.git",
+            "${localWorkspaceFolder}/.git.",
+            "${localWorkspaceFolder}/.git. ./hooks",
+            "${localWorkspaceFolder}/GIT~1/config",
+        ];
+        for src in sources {
+            let json = format!(
+                r#"{{ "image": "ubuntu:24.04", "mounts": ["source={src},target=/tmp/git,type=bind"] }}"#
+            );
+            let spec = parse_devcontainer_jsonc(&json).unwrap();
+            for strict in [true, false] {
+                let audit = evaluate_devcontainer(&spec, strict);
+                assert!(
+                    audit.findings.iter().any(|f| {
+                        f.severity == FindingSeverity::Block
+                            && f.reason == "mount exposes .git administrative directory"
+                    }),
+                    "`{src}` must be hard-blocked as a .git mount (strict={strict}): {:?}",
+                    audit.findings
+                );
+                assert!(!audit.admitted);
+            }
+        }
+    }
+
+    #[test]
+    fn hard_blocks_non_normalised_and_aliased_system_mounts_in_non_strict_mode() {
+        let sources = [
+            "//",
+            "/.",
+            "///etc",
+            "/etc/",
+            "/./etc/passwd",
+            "/var",
+            "/private",
+            "/private/var",
+            "/private/etc",
+            "/private/etc/passwd",
+            "/private/var/run/syslog",
+            "/run",
+            "/run/user/1000/bus",
+            "/proc/1/environ",
+            "/sys/fs/cgroup",
+            "/dev/sda",
+        ];
+        for src in sources {
+            let fixtures = [
+                (
+                    "mounts",
+                    format!(
+                        r#"{{ "image": "u", "mounts": ["source={src},target=/host,type=bind"] }}"#
+                    ),
+                ),
+                (
+                    "workspaceMount",
+                    format!(
+                        r#"{{ "image": "u", "workspaceMount": "source={src},target=/w,type=bind" }}"#
+                    ),
+                ),
+                (
+                    "runArgs",
+                    format!(r#"{{ "image": "u", "runArgs": ["-v", "{src}:/host"] }}"#),
+                ),
+            ];
+            for (field, json) in fixtures {
+                let audit = evaluate_devcontainer(&parse_devcontainer_jsonc(&json).unwrap(), false);
+                assert!(
+                    audit.findings.iter().any(|f| {
+                        f.field == field
+                            && f.severity == FindingSeverity::Block
+                            && f.reason == "mount exposes sensitive host root or runtime directory"
+                    }),
+                    "{field} source `{src}` must be hard-blocked when strict = false: {:?}",
+                    audit.findings
+                );
+                assert!(!audit.admitted);
+            }
+        }
+    }
+
+    #[test]
+    fn fails_closed_on_unparseable_mounts_and_workspace_mount() {
+        let unparseable = [
+            r#"{ "image": "u", "mounts": [{ "type": "bind", "target": "/tmp/x" }] }"#,
+            r#"{ "image": "u", "mounts": [{ "target": "/tmp/x" }] }"#,
+            r#"{ "image": "u", "mounts": [{ "source": 7, "target": "/tmp/x", "type": "bind" }] }"#,
+            r#"{ "image": "u", "mounts": ["type=bind,target=/tmp/x"] }"#,
+            r#"{ "image": "u", "mounts": ["source=,target=/tmp/x,type=bind"] }"#,
+            r#"{ "image": "u", "mounts": ["not a mount"] }"#,
+            r#"{ "image": "u", "mounts": [{ "type": "volume", "target": "/x", "source": 7 }] }"#,
+            r#"{ "image": "u", "mounts": ["type=tmpfs,target=/tmp:exec"] }"#,
+            r#"{ "image": "u", "mounts": ["target=/data:ro"] }"#,
+            r#"{ "image": "u", "workspaceMount": "type=bind,target=/workspace" }"#,
+        ];
+        for fixture in unparseable {
+            let spec = parse_devcontainer_jsonc(fixture).unwrap();
+            for strict in [true, false] {
+                let audit = evaluate_devcontainer(&spec, strict);
+                assert!(
+                    !audit.admitted,
+                    "unparseable mount must fail closed (strict={strict}): {fixture}"
+                );
+                assert!(
+                    audit.findings.iter().any(|f| {
+                        f.severity == FindingSeverity::Block
+                            && f.reason == "unparseable container mount is blocked"
+                    }),
+                    "expected an unparseable-mount finding for {fixture}: {:?}",
+                    audit.findings
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reports_valid_sourceless_mount_entries_instead_of_skipping_them() {
+        let fixtures = [
+            r#"{ "image": "u", "mounts": ["type=tmpfs,target=/tmp"] }"#,
+            r#"{ "image": "u", "mounts": [{ "type": "tmpfs", "target": "/tmp" }] }"#,
+            r#"{ "image": "u", "mounts": [{ "type": "volume", "target": "/data" }] }"#,
+            r#"{ "image": "u", "mounts": [{ "source": "", "type": "volume", "target": "/data" }] }"#,
+            r#"{ "image": "u", "mounts": ["type=tmpfs,target=/tmp,tmpfs-size=1g"] }"#,
+            r#"{ "image": "u", "mounts": [{ "type": "volume", "target": "/workspace/node_modules" }] }"#,
+            r#"{ "image": "u", "mounts": ["target=/data"] }"#,
+            r#"{ "image": "u", "mounts": ["type=volume,target=C:\\data"] }"#,
+            r#"{ "image": "u", "workspaceMount": "type=tmpfs,target=/workspace" }"#,
+        ];
+        for fixture in fixtures {
+            let spec = parse_devcontainer_jsonc(fixture).unwrap();
+            // A tmpfs or anonymous volume reaches no host path, so it never refuses the
+            // launch (which audits with strict = true), but it is still reported.
+            for strict in [false, true] {
+                let audit = evaluate_devcontainer(&spec, strict);
+                assert!(
+                    audit.admitted,
+                    "a tmpfs or anonymous volume should only warn (strict={strict}): {fixture}, {:?}",
+                    audit.findings
+                );
+                assert_eq!(
+                    audit.findings.len(),
+                    1,
+                    "a source-less mount must be reported once, not skipped: {fixture}, {:?}",
+                    audit.findings
+                );
+                let finding = &audit.findings[0];
+                assert_eq!(finding.severity, FindingSeverity::Warn, "{fixture}");
+                assert_eq!(
+                    finding.reason,
+                    "source-less container mount is outside the auto-admitted safe subset"
+                );
+                assert!(
+                    finding.field == "mounts" || finding.field == "workspaceMount",
+                    "{fixture}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn admits_workspace_dotfile_named_volume_and_sibling_prefix_mounts() {
+        let safe = r#"{
+            "image": "ubuntu:24.04",
+            "workspaceMount": "source=${localWorkspaceFolder}/./src,target=/workspace,type=bind",
+            "mounts": [
+                "source=${localWorkspaceFolder}/src/,target=/workspace/src,type=bind",
+                "source=${localWorkspaceFolder}/.gitignore,target=/workspace/.gitignore,type=bind",
+                "source=${localWorkspaceFolder}/.github/workflows,target=/w/.github,type=bind",
+                "source=${containerWorkspaceFolder}/cache,target=/cache,type=bind",
+                "source=cargo-cache,target=/usr/local/cargo,type=volume",
+                {"source": "node-modules-cache", "target": "/workspace/node_modules", "type": "volume"}
+            ]
+        }"#;
+        let audit = evaluate_devcontainer(&parse_devcontainer_jsonc(safe).unwrap(), true);
+        assert!(audit.admitted, "findings: {:?}", audit.findings);
+        assert!(audit.findings.is_empty(), "findings: {:?}", audit.findings);
+
+        // A sibling of a blocked directory is an ordinary out-of-workspace bind mount.
+        for src in ["/etcetera/data", "/developer", "/running", "/var/lib/data"] {
+            let json =
+                format!(r#"{{ "image": "u", "mounts": ["source={src},target=/data,type=bind"] }}"#);
+            let audit = evaluate_devcontainer(&parse_devcontainer_jsonc(&json).unwrap(), false);
+            assert!(audit.admitted, "`{src}`: {:?}", audit.findings);
+            assert!(audit
+                .findings
+                .iter()
+                .any(|f| f.value == src && f.severity == FindingSeverity::Warn));
+        }
+    }
+
+    #[test]
+    fn audit_devcontainer_in_repo_rejects_hardened_mount_fixtures() {
+        let cases = [
+            r#"{"image":"u","mounts":["source=${localWorkspaceFolder}/.git/config,target=/tmp/c,type=bind"]}"#,
+            r#"{"image":"u","mounts":[{"type":"bind","target":"/tmp/x"}]}"#,
+            r#"{"image":"u","workspaceMount":"type=bind,target=/workspace"}"#,
+            r#"{"image":"u","mounts":["source=//etc,target=/tmp/etc,type=bind"]}"#,
+            r#"{"image":"u","mounts":["source=/run/user/1000/bus,target=/tmp/bus,type=bind"]}"#,
+        ];
+        for json in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let dc_dir = dir.path().join(".devcontainer");
+            std::fs::create_dir_all(&dc_dir).unwrap();
+            std::fs::write(dc_dir.join("devcontainer.json"), json).unwrap();
+
+            let audit = audit_devcontainer_in_repo(dir.path(), false).unwrap();
+            assert!(audit.found);
+            assert!(!audit.admitted, "should be rejected: {json}");
         }
     }
 
