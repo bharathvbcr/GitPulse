@@ -8,7 +8,8 @@ import { describe, expect, it } from "vitest";
 
 /**
  * A plain `#[tauri::command] pub fn` runs on the GUI thread; `(async)` moves a
- * synchronous body onto the blocking pool. A command that reads files or waits
+ * synchronous body onto an async runtime worker, off the GUI thread (only an
+ * explicit `spawn_blocking` reaches the blocking pool). A command that reads files or waits
  * on a lock must not be the former, or a slow disk on a loaded host freezes the
  * window while the diagnostics view polls it (the 2026-11-16 diagnostics showed
  * exactly this for the two commands below).

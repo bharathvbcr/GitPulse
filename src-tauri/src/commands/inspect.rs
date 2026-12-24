@@ -9,12 +9,23 @@ use crate::engine::commit_signature::{
 };
 use crate::ipc_error::CommandError;
 
+/// The dialog is synchronous: it holds its thread until the person answers.
+/// It always ran off the GUI thread on an async runtime worker, where it also
+/// held that worker for as long as the dialog was open. It now runs on the
+/// blocking pool instead — still off the GUI thread, exactly as before, but no
+/// longer starving the runtime that every other command's future runs on. Not
+/// [`off_thread`]: a dialog waits on a person, not on a resource, so it is no
+/// work for the admission budget to shed or defer.
 #[tauri::command(async)]
-pub fn cmd_pick_folder() -> Option<String> {
-    rfd::FileDialog::new()
-        .set_title("Select Git Repository Directory")
-        .pick_folder()
-        .map(|p| p.to_string_lossy().to_string())
+pub async fn cmd_pick_folder() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Select Git Repository Directory")
+            .pick_folder()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|error| format!("The folder picker stopped unexpectedly: {error}"))
 }
 
 /// Long-running commands are `async fn`, but that alone only moves them off

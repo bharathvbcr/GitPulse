@@ -668,16 +668,27 @@ pub(crate) fn system_permissions_status<R: tauri::Runtime>(
     }
 }
 
+/// Reads the app bundle's files and probes each permission, so it runs on the
+/// blocking pool rather than as sync code on an async runtime worker.
 #[tauri::command(async)]
-pub fn cmd_system_permissions_status<R: tauri::Runtime>(
+pub async fn cmd_system_permissions_status<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
-) -> SystemPermissionsSnapshot {
-    system_permissions_status(&app)
+) -> Result<SystemPermissionsSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || system_permissions_status(&app))
+        .await
+        .map_err(|error| format!("The permissions read stopped unexpectedly: {error}"))
 }
 
+/// Launches `open` and waits up to five seconds for it, on the blocking pool.
 #[tauri::command(async)]
-pub fn cmd_open_system_settings_pane(pane: String) -> Result<(), String> {
-    let uri = system_settings_uri(&pane)?;
+pub async fn cmd_open_system_settings_pane(pane: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_system_settings_pane(&pane))
+        .await
+        .map_err(|error| format!("Opening System Settings stopped unexpectedly: {error}"))?
+}
+
+fn open_system_settings_pane(pane: &str) -> Result<(), String> {
+    let uri = system_settings_uri(pane)?;
     #[cfg(target_os = "macos")]
     {
         let output = crate::engine::process::capture_command(

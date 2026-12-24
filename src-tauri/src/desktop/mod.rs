@@ -1872,11 +1872,17 @@ pub async fn cmd_set_recent_menu(app: AppHandle, paths: Vec<String>) -> Result<(
     on_main_thread(app, move |app| set_recent_menu(app, paths)).await
 }
 
+/// Walks the filesystem upward from `path`, so it runs on the blocking pool,
+/// not as sync code on an async runtime worker.
 #[tauri::command(async)]
-pub fn cmd_resolve_git_root(path: String) -> Result<String, String> {
-    find_git_root(Path::new(&path))
-        .map(|p| p.to_string_lossy().into_owned())
-        .ok_or_else(|| format!("Not a Git repository: {path}"))
+pub async fn cmd_resolve_git_root(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        find_git_root(Path::new(&path))
+            .map(|p| p.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("Not a Git repository: {path}"))
+    })
+    .await
+    .map_err(|error| format!("The repository lookup stopped unexpectedly: {error}"))?
 }
 
 /// Arms close protection only after the frontend listener is installed.

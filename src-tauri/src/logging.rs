@@ -1218,12 +1218,17 @@ fn record_poll_skip_into(logger: &RingLogger, line: &str) {
     logger.write_entry(Level::Info, "watcher", line);
 }
 
-/// Off the GUI thread: the diagnostics view polls this, and a tail read that
-/// waits on a slow disk must not freeze the window.
-#[cfg_attr(feature = "gui", tauri::command(async))]
-pub fn cmd_diagnostic_log_tail(max_lines: Option<usize>) -> Vec<String> {
-    record_poll_skip();
-    diagnostic_tail(max_lines.unwrap_or(DEFAULT_TAIL_LINES))
+/// Off the GUI thread and off the async runtime's workers: the diagnostics
+/// view polls this, and the poll-skip line it records goes to the durable log
+/// on disk, which must not freeze the window or hold a runtime worker.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_diagnostic_log_tail(max_lines: Option<usize>) -> Result<Vec<String>, String> {
+    on_blocking_pool(move || {
+        record_poll_skip();
+        diagnostic_tail(max_lines.unwrap_or(DEFAULT_TAIL_LINES))
+    })
+    .await
 }
 
 /// On the blocking pool, not the GUI thread a plain `#[tauri::command]` runs
