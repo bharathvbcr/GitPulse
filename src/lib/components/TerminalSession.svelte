@@ -395,7 +395,7 @@
     rememberEndedTail,
     shouldReleaseEndedBuffer,
   } from "../terminal/endedBuffer";
-  import { createEndedHydrator, formatSessionClosedBanner } from "../terminal/endedHydration";
+  import { afterPendingWrites, createEndedHydrator, formatSessionClosedBanner } from "../terminal/endedHydration";
   import type { AgentArtifactRead, TerminalSpawned } from "../terminal/runResult";
   import type { EffectiveIsolation } from "../isolation/types";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -2387,6 +2387,8 @@
             endedHydrator.clearForRestart(tabId);
             endedReleased = false;
             endedReplayed = false;
+            endedTrimmed = false;
+            endedRelease += 1;
             endedExitBanner = null;
             trustNeeded = null;
             preflightBlocked = false;
@@ -3916,10 +3918,20 @@
    * being appended to it. A live session, hidden or not, is not touched.
    * The release restores the scrollback setting once the trim is done; it is
    * read untracked, so a settings change does not re-run the release.
+   *
+   * The release waits for xterm to read what it was already given. The exit
+   * hook writes the last output and the session-closed line in the task that
+   * sets `exited`, and this effect runs before xterm's timer reads them: a
+   * snapshot taken here would replay without the end of the session. A tab
+   * that comes back before that read was never trimmed, and is left alone.
    */
   const endedHydrator = createEndedHydrator();
   let endedReleased = false;
   let endedReplayed = false;
+  /** The scrollback was dropped and has not been put back. */
+  let endedTrimmed = false;
+  /** Counts releases and returns, so a release that waited on xterm knows it was overtaken. */
+  let endedRelease = 0;
   let endedExitBanner: string | null = null;
   $effect(() => {
     const release = shouldReleaseEndedBuffer(exited ? "exited" : "running", onscreen);
@@ -3935,25 +3947,35 @@
         if (endedReleased) return;
         const wasHydrating = endedHydrator.isHydrating();
         endedHydrator.invalidate();
-        // Hidden again while the host read was still out: xterm holds only
-        // the kept screen, and caching that would stop the next return from
-        // asking the host again.
-        if (!wasHydrating) {
-          if (serializeAddon) scrollbackSnapshots.capture(id, () => serializeAddon!.serialize());
-          const tail = clipEndedTail(retainedOutput());
-          if (tail) rememberEndedTail(id, tail);
-        }
         endedReleased = true;
         endedReplayed = false;
-        releaseEndedScrollback(current, terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore));
+        const turn = ++endedRelease;
+        // Queued behind the exit hook's last output and banner, and behind a
+        // replay still being read: the capture sees all of it.
+        afterPendingWrites(current, () => {
+          if (turn !== endedRelease || disposed || term !== current || !exited || onscreen) return;
+          // Hidden again while the host read was still out: xterm holds only
+          // the kept screen, and caching that would stop the next return from
+          // asking the host again.
+          if (!wasHydrating) {
+            if (serializeAddon) scrollbackSnapshots.capture(id, () => serializeAddon!.serialize());
+            const tail = clipEndedTail(retainedOutput());
+            if (tail) rememberEndedTail(id, tail);
+          }
+          releaseEndedScrollback(current, terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore));
+          endedTrimmed = true;
+        });
         return;
       }
       if (!endedReleased || endedReplayed) return;
       endedReplayed = true;
       endedReleased = false;
+      endedRelease += 1;
       // A restart or resume cleared the screen on purpose; the old snapshot
       // and tail are not this session's output.
-      if (!exited) { endedHydrator.clearForRestart(id); return; }
+      if (!exited) { endedTrimmed = false; endedHydrator.clearForRestart(id); return; }
+      // Back before the release got to trim: the scrollback is still there.
+      if (!endedTrimmed) return;
       const sessionId = nativeSessionId;
       void endedHydrator.restore({
         tabId: id,
@@ -3974,6 +3996,9 @@
         },
         // Old output: its clipboard writes and frame probes are not done again.
         onReplay(active) { if (term === current) { replaying = active; endedReplaying = active; } },
+      }).then((result) => {
+        // An abandoned read put nothing back: the next return asks again.
+        if (result.kind !== "aborted" && term === current) endedTrimmed = false;
       });
     });
   });

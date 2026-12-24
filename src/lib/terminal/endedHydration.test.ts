@@ -12,8 +12,10 @@ import {
   resetEndedTails,
 } from "./endedBuffer";
 import {
+  afterPendingWrites,
   createEndedHydrator,
   formatSessionClosedBanner,
+  MAX_PARTIAL_LINE_CHARS,
   type HydrationTerminal,
 } from "./endedHydration";
 import type { FoundTranscript, SavedTranscript, TranscriptReadOptions } from "./savedTranscript";
@@ -534,5 +536,155 @@ describe("endedHydration", () => {
     } finally {
       term.dispose();
     }
+  });
+  it("captures after xterm has read the exit hook's last output and banner, so a return shows the end of the session", async () => {
+    const term = new Terminal({ cols: 40, rows: 5, scrollback: 500, allowProposedApi: true });
+    const serialize = new SerializeAddon();
+    term.loadAddon(serialize);
+    const snapshots = createScrollbackSnapshots();
+    const hydrator = createEndedHydrator({ snapshots, readTranscript: vi.fn<() => Promise<SavedTranscript>>() });
+    const banner = formatSessionClosedBanner("exit 0");
+
+    try {
+      term.write(Array.from({ length: 20 }, (_, i) => `line-${i + 1}\r\n`).join(""));
+      await flushTerm(term);
+
+      // The exit hook: the batched output is flushed and the banner written,
+      // and the session is marked ended in the same task.
+      term.write("LAST WORDS\r\n");
+      term.writeln(`\r\n\u001b[2m${banner}\u001b[0m`);
+      // The effect that sees the ended, hidden tab runs in a microtask, before xterm's timer.
+      await Promise.resolve();
+      const early = serialize.serialize();
+      expect(early).not.toContain("LAST WORDS");
+      expect(early).not.toContain(banner);
+
+      await new Promise<void>((resolve) => {
+        afterPendingWrites(term, () => {
+          expect(snapshots.capture("tab-exit", () => serialize.serialize())).toBe(true);
+          rememberEndedTail("tab-exit", clipEndedTail(retainedOutput(term)));
+          releaseEndedScrollback(term, 500);
+          resolve();
+        });
+      });
+      expect(snapshots.peek("tab-exit")).toContain("LAST WORDS");
+      expect(endedTail("tab-exit")).toContain(banner);
+      expect(retainedOutput(term)).not.toContain("line-1\n");
+
+      const result = await hydrator.restore({
+        tabId: "tab-exit",
+        term,
+        sessionId: "term-exit",
+        runId: null,
+        exitBanner: banner,
+        isActive: () => true,
+      });
+      await flushTerm(term);
+
+      expect(result).toEqual({ kind: "snapshot" });
+      const restored = retainedOutput(term);
+      expect(restored).toContain("line-1\n");
+      expect(restored.match(/LAST WORDS/g)).toHaveLength(1);
+      expect(restored.match(/\[session closed — exit 0\]/g)).toHaveLength(1);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("a release made while a replay is still being read captures the whole replay", async () => {
+    const term = new Terminal({ cols: 40, rows: 5, scrollback: 500, allowProposedApi: true });
+    const serialize = new SerializeAddon();
+    term.loadAddon(serialize);
+    const snapshots = createScrollbackSnapshots();
+    const hydrator = createEndedHydrator({ snapshots, readTranscript: vi.fn<() => Promise<SavedTranscript>>() });
+
+    try {
+      term.write(Array.from({ length: 30 }, (_, i) => `\u001b[31mrow-${i + 1}\u001b[0m\r\n`).join(""));
+      await flushTerm(term);
+      snapshots.capture("tab-fast", () => serialize.serialize());
+      releaseEndedScrollback(term, 500);
+
+      // Back on screen, and off again before xterm has read the replay.
+      void hydrator.restore({ tabId: "tab-fast", term, sessionId: "term-fast", runId: null, exitBanner: null, isActive: () => true });
+      expect(retainedOutput(term)).toBe("");
+      await new Promise<void>((resolve) => {
+        afterPendingWrites(term, () => {
+          snapshots.capture("tab-fast", () => serialize.serialize());
+          resolve();
+        });
+      });
+
+      const again = snapshots.peek("tab-fast") ?? "";
+      expect(again).toContain("row-1\r\n");
+      expect(again).toContain("row-30");
+      expect(again).toContain("\u001b[31m");
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("appends the session closed banner to a snapshot or a tail that does not hold it, once", async () => {
+    const banner = formatSessionClosedBanner("exit 3");
+    const dim = `\r\n\u001b[2m${banner}\u001b[0m`;
+    const request = (term: HydrationTerminal, tabId: string, sessionId = "") => ({
+      tabId, term, sessionId, runId: null, exitBanner: banner, isActive: () => true,
+    });
+
+    const snapshots = createScrollbackSnapshots();
+    const hydrator = createEndedHydrator({ snapshots, readTranscript: async () => ({ kind: "missing" }) });
+
+    const bare = { reset: vi.fn(), write: vi.fn(), writeln: vi.fn() } satisfies HydrationTerminal;
+    snapshots.capture("tab-bare", () => "output only\r\n");
+    expect(await hydrator.restore(request(bare, "tab-bare"))).toEqual({ kind: "snapshot" });
+    expect(bare.writeln).toHaveBeenCalledWith(dim);
+
+    // The serialized banner carries its own styling, and may have wrapped.
+    const held = { reset: vi.fn(), write: vi.fn(), writeln: vi.fn() } satisfies HydrationTerminal;
+    snapshots.capture("tab-held", () => "output\r\n\u001b[2m[session closed —\r\n exit 3]\u001b[0m");
+    expect(await hydrator.restore(request(held, "tab-held"))).toEqual({ kind: "snapshot" });
+    expect(held.writeln).not.toHaveBeenCalled();
+
+    const tailOnly = { reset: vi.fn(), write: vi.fn(), writeln: vi.fn() } satisfies HydrationTerminal;
+    rememberEndedTail("tab-tail", "plain output");
+    expect(await hydrator.restore(request(tailOnly, "tab-tail"))).toEqual({ kind: "tail" });
+    expect(tailOnly.writeln).toHaveBeenCalledWith(dim);
+
+    const tailHeld = { reset: vi.fn(), write: vi.fn(), writeln: vi.fn() } satisfies HydrationTerminal;
+    rememberEndedTail("tab-tail-held", `plain output\n\n${banner}`);
+    expect(await hydrator.restore(request(tailHeld, "tab-tail-held", "term-x"))).toEqual({ kind: "tail" });
+    expect(tailHeld.writeln).not.toHaveBeenCalled();
+  });
+
+  it("keeps the tail or the screen when the host transcript may be shorter than what is already shown", async () => {
+    const request = (term: HydrationTerminal, tabId: string) => ({
+      tabId, term, sessionId: "term-short", runId: null, exitBanner: null, isActive: () => true,
+    });
+    const restoreWith = async (saved: SavedTranscript, tabId: string) => {
+      const term = { reset: vi.fn(), write: vi.fn(), writeln: vi.fn() } satisfies HydrationTerminal;
+      const hydrator = createEndedHydrator({ snapshots: createScrollbackSnapshots(), readTranscript: async () => saved });
+      return { result: await hydrator.restore(request(term, tabId)), term };
+    };
+
+    // The host had not written everything it was given.
+    const lagging = await restoreWith({ ...foundTranscript("start only\r\n"), settled: false }, "tab-lag");
+    expect(lagging.result).toEqual({ kind: "kept" });
+    expect(lagging.term.reset).not.toHaveBeenCalled();
+
+    // The recording stopped short; the remembered tail is the better answer.
+    rememberEndedTail("tab-stopped", "the whole end");
+    const stopped = await restoreWith({ ...foundTranscript("half\r\n"), recordingError: "write failed" }, "tab-stopped");
+    expect(stopped.result).toEqual({ kind: "tail" });
+    expect(stopped.term.write).toHaveBeenCalledWith("the whole end");
+    expect(stopped.term.write).not.toHaveBeenCalledWith("half\r\n");
+
+    // Cut output with no whole line near its start: starting at the first
+    // newline would drop nearly all of it.
+    const drawn = `${"\u001b[5;1Hx".repeat(MAX_PARTIAL_LINE_CHARS)}\r\nlast\r\n`;
+    const cursorAddressed = await restoreWith({ ...foundTranscript(drawn), truncated: true, clipped: true }, "tab-tui");
+    expect(cursorAddressed.result).toEqual({ kind: "kept" });
+    expect(cursorAddressed.term.reset).not.toHaveBeenCalled();
+
+    const none = await restoreWith({ ...foundTranscript("no newline at all"), truncated: true, rotated: true }, "tab-none");
+    expect(none.result).toEqual({ kind: "kept" });
   });
 });

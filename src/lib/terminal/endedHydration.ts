@@ -15,9 +15,17 @@
  *    host for the saved disk transcript, reset xterm, write the ANSI output,
  *    and append the session closed banner if absent.
  * 3. Fallback: when the host read returns `missing`, `unreadable`, `reused`,
- *    `unavailable`, or `failed`, or a transcript still marked live (or when
- *    no `nativeSessionId` exists), fall
+ *    `unavailable`, or `failed`, or a transcript that cannot be trusted to be
+ *    this session's whole output (still marked live, not fully written,
+ *    recording stopped short, or cut with no whole line near its start), or
+ *    when no `nativeSessionId` exists, fall
  *    back to `endedTail(id)` if present, or leave the kept viewport untouched.
+ *
+ * The snapshot and the tail are taken when the tab goes off screen, and xterm
+ * reads what it is given later, on a timer. `afterPendingWrites` is how the
+ * caller waits for that: a capture made before the last output and the
+ * session-closed line were read would replay without them. The line is also
+ * appended on every path when the replayed text does not hold it.
  *
  * Every asynchronous hydration carries a monotonic generation token so rapid
  * tab switches, unmounts, restarts, or resumes never write stale bytes into a
@@ -110,20 +118,52 @@ export function formatSessionClosedBanner(why: string): string {
   return `[session closed — ${why}]`;
 }
 
-function hasExitBanner(text: string, banner: string): boolean {
-  return text.includes(banner);
+const ESCAPE_SEQUENCE = /\u001b\[[0-9;:?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+
+/** Escape sequences and whitespace out, so a banner that wrapped or was restyled still matches. */
+function flattened(text: string): string {
+  return text.replace(ESCAPE_SEQUENCE, "").replace(/\s+/g, "");
 }
+
+function hasExitBanner(text: string, banner: string): boolean {
+  return text.includes(banner) || flattened(text).includes(flattened(banner));
+}
+
+/**
+ * Runs `run` once the terminal has read everything written to it so far.
+ * xterm queues its writes and reads them on a timer, so the buffer read in
+ * the same task as a write does not hold that write yet.
+ */
+export function afterPendingWrites(term: Pick<HydrationTerminal, "write">, run: () => void): void {
+  term.write("", run);
+}
+
+/** How far into a cut transcript its first whole line may start. */
+export const MAX_PARTIAL_LINE_CHARS = 4096;
 
 /**
  * The saved bytes as they can be replayed. A read cut to its byte bound, or a
  * transcript rotated on disk, can start in the middle of a line or of an
  * escape sequence, which xterm would print as stray characters; the replay
- * starts at the first whole line instead.
+ * starts at the first whole line instead. Output that moves the cursor rather
+ * than feeding lines can have its first newline far in, and starting there
+ * would throw most of it away: that is `null`, and the caller keeps what it has.
  */
-function replayable(saved: FoundTranscript): string {
+function replayable(saved: FoundTranscript): string | null {
   if (!saved.truncated && !saved.clipped && !saved.rotated) return saved.text;
   const newline = saved.text.indexOf("\n");
-  return newline >= 0 ? saved.text.slice(newline + 1) : saved.text;
+  if (newline < 0 || newline >= MAX_PARTIAL_LINE_CHARS) return null;
+  return saved.text.slice(newline + 1);
+}
+
+/**
+ * True when the saved output can stand in for the screen. Not when the
+ * session is marked running (an ended tab's is not, so a later session holds
+ * the terminal id), when the host had not written everything yet, or when
+ * the recording stopped short: each can be less than the screen already kept.
+ */
+function trusted(saved: FoundTranscript): boolean {
+  return !saved.live && saved.settled && saved.recordingError === null;
 }
 
 /**
@@ -158,11 +198,15 @@ export function createEndedHydrator(deps: EndedHydratorDeps = {}): EndedHydrator
     }
   }
 
+  function missingBanner(request: EndedHydrationRequest, text: string): string | null {
+    return request.exitBanner && !hasExitBanner(text, request.exitBanner) ? request.exitBanner : null;
+  }
+
   function applyTailFallback(request: EndedHydrationRequest): EndedHydrationResult {
     const tail = getTail(request.tabId);
     if (tail) {
       // convertEol is off, and retainedOutput joins lines with a bare \n.
-      replay(request, tail.replace(/\r?\n/g, "\r\n"));
+      replay(request, tail.replace(/\r?\n/g, "\r\n"), missingBanner(request, tail));
       return { kind: "tail" };
     }
     return { kind: "kept" };
@@ -191,7 +235,7 @@ export function createEndedHydrator(deps: EndedHydratorDeps = {}): EndedHydrator
 
       const visual = snapshots.take(request.tabId);
       if (visual) {
-        replay(request, visual);
+        replay(request, visual, missingBanner(request, visual));
         return Promise.resolve({ kind: "snapshot" });
       }
 
@@ -207,11 +251,9 @@ export function createEndedHydrator(deps: EndedHydratorDeps = {}): EndedHydrator
           if (gen !== generation || !request.isActive()) {
             return { kind: "aborted" };
           }
-          // An ended tab's session is not running. A transcript that says it
-          // is belongs to a later session holding the same terminal id.
-          if (saved.kind === "found" && !saved.live) {
-            const banner = request.exitBanner && !hasExitBanner(saved.text, request.exitBanner) ? request.exitBanner : null;
-            replay(request, replayable(saved), banner);
+          const text = saved.kind === "found" && trusted(saved) ? replayable(saved) : null;
+          if (text !== null) {
+            replay(request, text, missingBanner(request, text));
             return { kind: "transcript" };
           }
           return applyTailFallback(request);

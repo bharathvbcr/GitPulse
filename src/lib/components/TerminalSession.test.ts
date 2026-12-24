@@ -165,7 +165,7 @@ describe("TerminalSession PTY contracts", () => {
     // A restart or resume reset the screen before `exited` went false; the
     // old output must not be written into the new session, and an unmount
     // must not let a late read write into a disposed terminal.
-    expect(source).toContain("if (!exited) { endedHydrator.clearForRestart(id); return; }");
+    expect(source).toContain("if (!exited) { endedTrimmed = false; endedHydrator.clearForRestart(id); return; }");
     expect(source).toContain("endedHydrator.clearForRestart(tabId);");
     expect(source).toContain("endedHydrator.invalidate();");
     // The replay is old output: it runs under the same `replaying` guard as
@@ -182,6 +182,22 @@ describe("TerminalSession PTY contracts", () => {
     }
     // Hidden again mid-read: the kept screen is not cached as the scrollback.
     expect(source).toContain("if (!wasHydrating) {");
+    // The exit hook writes the last output and the banner in the task that
+    // sets `exited`, and xterm reads them later: the capture and the trim
+    // wait for that read, and are dropped when the tab came back, restarted
+    // or was torn down first.
+    const deferred = source.indexOf("afterPendingWrites(current, () => {");
+    expect(deferred).toBeGreaterThan(-1);
+    const staleGuard = source.indexOf("if (turn !== endedRelease || disposed || term !== current || !exited || onscreen) return;");
+    expect(staleGuard).toBeGreaterThan(deferred);
+    expect(source.indexOf("scrollbackSnapshots.capture(id,")).toBeGreaterThan(staleGuard);
+    expect(source.indexOf(releaseCall)).toBeGreaterThan(source.indexOf("rememberEndedTail(id, tail);"));
+    // A tab that came back before the trim still has its scrollback: no reset, no replay.
+    const untrimmed = source.indexOf("if (!endedTrimmed) return;");
+    expect(untrimmed).toBeGreaterThan(-1);
+    expect(untrimmed).toBeLessThan(source.indexOf("void endedHydrator.restore({"));
+    // An abandoned host read put nothing back, so the next return asks again.
+    expect(source).toContain('if (result.kind !== "aborted" && term === current) endedTrimmed = false;');
   });
 
   it("applies the Option-as-Meta setting to live sessions", () => {
