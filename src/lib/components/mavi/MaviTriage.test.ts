@@ -65,6 +65,59 @@ describe("MaviApproval keyboard triage", () => {
   });
 });
 
+describe("MaviApproval answers only a request the reader can see", () => {
+  const otherTool = (input: Record<string, unknown>): ToolItem => ({
+    kind: "tool",
+    id: "tool-2",
+    turn: 1,
+    name: "mcp__files__search",
+    input,
+    partialInput: "",
+    status: "running",
+    result: "",
+    patch: null,
+    parentId: null,
+    approval: { requestId: "req-2", state: "open", reason: null },
+    background: false,
+    startedAt: null,
+  });
+
+  it("says when a long tool input is cut and offers the rest", () => {
+    const tail = "TAIL-OF-INPUT";
+    const { body } = render(MaviApproval, {
+      props: { tool: otherTool({ query: "x".repeat(3000) + tail }), root: "/repo", onAnswer: async () => {} },
+    });
+    expect(body).toContain("data-input-cut");
+    expect(body).toContain("Showing the first 2,000 of");
+    expect(body).toContain("Show all");
+    expect(body).not.toContain(tail);
+  });
+
+  it("adds no notice to an input that fits", () => {
+    const { body } = render(MaviApproval, {
+      props: { tool: otherTool({ query: "short" }), root: "/repo", onAnswer: async () => {} },
+    });
+    expect(body).toContain("short");
+    expect(body).not.toContain("data-input-cut");
+  });
+
+  it("ignores the global shortcuts while its surface is hidden or inert", () => {
+    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    expect(source).toContain('sectionEl.closest("[inert], .hidden") !== null');
+    expect(source).toContain("if (hiddenFromReader()) return;");
+    // The guard sits ahead of both answers in the window-wide handler.
+    const handler = source.slice(source.indexOf("function onKeymapAction"));
+    expect(handler.indexOf("hiddenFromReader()")).toBeLessThan(handler.indexOf("void answer("));
+
+    const app = readFileSync(new URL("../../../App.svelte", import.meta.url), "utf8");
+    const branch = app.slice(app.indexOf('case "mavi.approve":'), app.indexOf('case "diff.next_file":'));
+    expect(branch).toContain('$interfaceStore.globalSurface === "repository"');
+    expect(branch).toContain('$repoStore.activeTab === "mavi"');
+    expect(branch).toContain("!viewCoveredByTerminal");
+    expect(branch.indexOf("!viewCoveredByTerminal")).toBeLessThan(branch.indexOf("dispatchKeymapSurfaceAction(action)"));
+  });
+});
+
 describe("MaviRail keyboard navigation", () => {
   it("renders without crashing and binds j/k/Arrow/Enter handlers", () => {
     const { body } = render(MaviRail, {

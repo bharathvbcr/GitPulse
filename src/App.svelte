@@ -992,7 +992,15 @@
           return false;
         case "mavi.approve":
         case "mavi.deny":
-          if (dispatchKeymapSurfaceAction(action)) return true;
+          // Mavi stays mounted under Fleet, Tasks and Agents and beneath the
+          // expanded terminal dock; a request that is not on screen is not answered.
+          if (
+            $interfaceStore.globalSurface === "repository" &&
+            $repoStore.activeTab === "mavi" &&
+            !viewCoveredByTerminal &&
+            dispatchKeymapSurfaceAction(action)
+          )
+            return true;
           if (fromLeader) {
             toastStore.info("No active Mavi permission request.");
             return true;

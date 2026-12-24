@@ -65,7 +65,7 @@ describe("FileTreePanel source contracts", () => {
     const store = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "stores", "repoStore.ts"), "utf8");
     expect(store).toContain('"cmd_create_file"');
     expect(store).not.toContain("cmd_write_file_content");
-    expect(source).toContain("repoStore.createFile(path, target)");
+    expect(source).toContain("repoStore.createFile(path, scope.target, scope.repoPath)");
     expect(source).not.toContain("cmd_create_file");
     expect(source).not.toContain("cmd_write_file_content");
     expect(source).toContain("validate: (value) => newPathProblem(");
@@ -92,12 +92,14 @@ describe("FileTreePanel source contracts", () => {
    */
   it("keeps filter focus on the rounded pill, with no rectangular ring and the forced-colours floor intact", () => {
     const css = readFileSync(new URL("../../../app.css", import.meta.url), "utf8");
-    const ringRuleStart = css.indexOf("button:focus-visible");
+    const ringRuleStart = css.indexOf("  :where(\n      button,");
     expect(ringRuleStart).toBeGreaterThan(-1);
     const ringRule = css.slice(ringRuleStart, css.indexOf("}", ringRuleStart) + 1);
+    expect(ringRule).toContain("):focus-visible {");
     expect(ringRule).toContain("box-shadow: var(--ring-focus)");
     // The ring goes to controls you operate, never to a text box you type in.
-    expect(ringRule).not.toMatch(/(^|[\s,])input:focus-visible/);
+    expect(ringRule).not.toMatch(/(^|[\s,])input,?\s*$/m);
+    expect(ringRule).not.toMatch(/(^|[\s,])textarea,?\s*$/m);
     const textRuleStart = css.indexOf("input:not([type=\"checkbox\"]");
     expect(textRuleStart).toBeGreaterThan(-1);
     const textRule = css.slice(textRuleStart, css.indexOf("}", textRuleStart) + 1);
@@ -254,5 +256,65 @@ describe("FileTreePanel source contracts", () => {
     const pin = functionBody(source, "pinFile");
     expect(pin).toContain("if (isBrowseFolder && !supportsBrowseFolder)");
     expect(pin).toContain("requestPin(effectiveRepoPath, path)");
+  });
+
+  /**
+   * A panel over another worktree (`repoPath` override: the dock's tree, a
+   * terminal file pane) lists that worktree, so its create, rename and delete
+   * must run there. The same relative path in the repository in front is a
+   * different file, and an untracked one deleted by mistake is gone for good.
+   */
+  it("runs create, move and delete in the repository the panel shows, not the one in front", () => {
+    const scope = functionBody(source, "mutationScope");
+    expect(scope).toContain("if (isOverrideRepo) return repoPath ? { repo: repoPath, target: null, repoPath } : null;");
+    expect(scope.indexOf("isOverrideRepo")).toBeLessThan(scope.indexOf("$repoStore.currentPath"));
+
+    for (const name of ["createNewFile", "createNewFolder", "movePath", "deletePath"]) {
+      const body = functionBody(source, name);
+      expect(body, name).toContain("const scope = mutationScope();");
+      expect(body, name).not.toContain("$repoStore.currentPath");
+      expect(body, name).not.toContain("repoStore.captureTarget()");
+    }
+    const create = functionBody(source, "promptAndCreate");
+    expect(create).toContain("repoStore.createFile(path, scope.target, scope.repoPath)");
+    expect(create).not.toContain("$repoStore.currentPath");
+    expect(functionBody(source, "movePath")).toContain("repoStore.movePath(row.path, to, scope.target, scope.repoPath)");
+    expect(functionBody(source, "deletePath")).toContain("repoStore.deletePath(row.path, scope.target, scope.repoPath)");
+  });
+
+  it("words the delete confirmation from the shown worktree's own status and deletes nothing when it cannot be read", () => {
+    const del = functionBody(source, "deletePath");
+    expect(del).toContain("scope.repoPath === null ? untracked : await untrackedIn(repo)");
+    expect(del).toContain("files, lostForGood)");
+    const refused = del.indexOf("if (!lostForGood)");
+    expect(refused).toBeGreaterThan(-1);
+    expect(refused).toBeLessThan(del.indexOf("await askConfirm("));
+    expect(del.indexOf("await askConfirm(")).toBeLessThan(del.indexOf("repoStore.deletePath("));
+    expect(functionBody(source, "untrackedIn")).toContain('invoke<FileStatus[]>("cmd_get_status", { repoPath: repo })');
+  });
+
+  it("reports ignored files left by a delete on the worktree it ran in, not on the front repository", () => {
+    const del = functionBody(source, "deletePath");
+    const left = del.slice(del.indexOf("if (outcome?.left_behind)"));
+    expect(left).toContain("if (scope.repoPath === null) repoStore.setError(leftBehind);");
+    expect(left).toContain("else toastStore.warning(leftBehind);");
+    expect(del.match(/repoStore\.setError\(/g)).toHaveLength(1);
+  });
+
+  it("does not select a created or renamed path in the front repository's store for a worktree shown by override", () => {
+    const guard = functionBody(source, "chooseMutated");
+    expect(guard).toContain('if (overrideRepoPath !== null && typeof onSelectFile !== "function") return;');
+    expect(guard.indexOf("return;")).toBeLessThan(guard.indexOf("chooseFile(path)"));
+    expect(functionBody(source, "createNewFile")).toContain("chooseMutated(created, scope.repoPath);");
+    expect(functionBody(source, "movePath")).toContain('if (row.kind === "file") chooseMutated(to, scope.repoPath);');
+  });
+
+  it("offers no index action or discard on a worktree shown by override", () => {
+    for (const name of ["stageFile", "unstageFile", "discardFile"]) {
+      const body = functionBody(source, name);
+      const guard = body.indexOf("if (isOverrideRepo) return;");
+      expect(guard, name).toBeGreaterThan(-1);
+      expect(guard, name).toBeLessThan(body.indexOf("repoStore."));
+    }
   });
 });

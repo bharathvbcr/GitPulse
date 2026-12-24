@@ -769,7 +769,7 @@
         onclick={() => void handleCommit()}
         disabled={commitDisabled}
         title={commitTitle}
-        class="gp-btn min-w-0 flex-1 justify-center rounded-none shadow-none whitespace-nowrap"
+        class="gp-btn min-w-0 flex-1 justify-center rounded-none whitespace-nowrap"
         data-variant="primary"
       >
         <Send size={12} />

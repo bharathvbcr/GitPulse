@@ -367,6 +367,45 @@ describe("graph smoothing", () => {
     }
   });
 
+  it("detects light mode from the document element when passed a canvas", () => {
+    // The theme store toggles `light` on <html>; the graph surfaces pass their
+    // own canvas, which never carries the class.
+    const styles = { getPropertyValue: () => "#ffffff" };
+    const docRoot = { classList: { contains: (cls: string) => cls === "light" } };
+    const canvas = {
+      classList: { contains: () => false },
+      ownerDocument: { documentElement: docRoot },
+    } as unknown as Element;
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", { documentElement: docRoot });
+    vi.stubGlobal("getComputedStyle", () => styles);
+    try {
+      expect(themeFromCss(canvas).appearance).toBe("light");
+
+      const detachedCanvas = { classList: { contains: () => false } } as unknown as Element;
+      expect(themeFromCss(detachedCanvas).appearance).toBe("light");
+
+      const darkRoot = { classList: { contains: () => false } };
+      vi.stubGlobal("document", { documentElement: darkRoot });
+      expect(themeFromCss(detachedCanvas).appearance).toBe("dark");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("stays safe when there is no document to read the appearance from", () => {
+    const styles = { getPropertyValue: () => "#0d1117" };
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("document", undefined);
+    vi.stubGlobal("getComputedStyle", () => styles);
+    try {
+      expect(themeFromCss(null)).toEqual(DEFAULT_THEME);
+      expect(themeFromCss({} as Element).appearance).toBe("dark");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("erases the node cutout instead of painting it when there is no background", () => {
     // A colour-matched disc is a hole only on an opaque surface. Over glass
     // the same disc is a dark blob, so the cutout has to erase.

@@ -83,6 +83,10 @@ pub struct CodeintelSuspectScope {
     /// Symbols in the dependency cone, and how many of them were blamed.
     pub cone_size: u32,
     pub blamed_symbols: u32,
+    /// Exact qualified symbol ID(s) or file node(s) analyzed. Empty when the
+    /// symptom never resolved to a single target.
+    #[serde(default)]
+    pub resolved_targets: Vec<String>,
     /// Every step that could not be taken, already in human-readable form.
     pub refusals: Vec<String>,
 }
@@ -112,7 +116,8 @@ fn evidence_label(evidence: dc_regress::EvidenceClass) -> &'static str {
 
 /// Whether a refusal means the whole answer is void rather than merely partial.
 ///
-/// `SymptomNotFound` and `GitUnavailable` leave nothing to report; the rest
+/// `SymptomNotFound`, `SymptomAmbiguous` and `GitUnavailable` leave nothing to
+/// report — an ambiguous symptom is refused before any walk runs — the rest
 /// narrow the answer and belong on a result that is still worth showing. The
 /// split is what keeps `available: false` meaning "could not examine" instead
 /// of degrading into "found nothing interesting".
@@ -120,6 +125,7 @@ fn is_fatal(refusal: &Unavailable) -> bool {
     matches!(
         refusal,
         Unavailable::SymptomNotFound { .. }
+            | Unavailable::SymptomAmbiguous { .. }
             | Unavailable::GitUnavailable { .. }
             | Unavailable::GraphEmpty { .. }
     )
@@ -136,6 +142,7 @@ fn to_response(
         since: since.to_string(),
         cone_size: report.cone_size as u32,
         blamed_symbols: report.blamed_symbols as u32,
+        resolved_targets: report.resolved_targets,
         refusals: refusals.clone(),
     };
 
@@ -307,6 +314,46 @@ mod tests {
             "a symptom that resolved to nothing was not examined"
         );
         assert!(refused.reason.is_some(), "and it says why");
+    }
+
+    /// A symptom that names several symbols is refused before any walk runs.
+    /// Reporting it as `available: true` with no items would read as "nothing
+    /// in the cone was touched", which is a finding the analysis never made.
+    #[test]
+    fn ambiguous_symptom_is_fatal_and_lists_candidates() {
+        let (refused, scope) = to_response(
+            SuspectReport::refused(
+                "run".into(),
+                vec![Unavailable::SymptomAmbiguous {
+                    symptom: "run".into(),
+                    candidates: vec!["src/a.rs::A.run".into(), "src/b.rs::B.run".into()],
+                    omitted: 0,
+                }],
+            ),
+            "head",
+            "base",
+        );
+        assert!(
+            !refused.available,
+            "an ambiguous bare symptom must be fatal, not available"
+        );
+        let reason = refused.reason.as_deref().unwrap_or("");
+        assert!(reason.contains("ambiguous symptom `run`"), "{reason}");
+        assert!(reason.contains("src/a.rs::A.run"), "{reason}");
+        assert!(reason.contains("src/b.rs::B.run"), "{reason}");
+        assert!(scope.resolved_targets.is_empty());
+    }
+
+    #[test]
+    fn resolved_targets_flows_into_scope() {
+        let (ok, scope) = to_response(
+            report(Vec::new(), Vec::new())
+                .with_resolved_targets(vec!["src/a.rs::Thing.method".into()]),
+            "head",
+            "base",
+        );
+        assert!(ok.available);
+        assert_eq!(scope.resolved_targets, vec!["src/a.rs::Thing.method"]);
     }
 
     /// A partial answer is still worth showing, and must carry the reason it is

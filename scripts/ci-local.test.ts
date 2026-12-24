@@ -138,6 +138,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       "crates/waylode-gate-proxy/Cargo.toml",
       "crates/waylode-term/Cargo.toml",
       "src-tauri/crates/waylode-vt/Cargo.toml",
+      "src-tauri/crates/Cargo.toml",
     ];
     for (const line of cargo) {
       expect(manifests.some((manifest) => line.includes(manifest))).toBe(true);
@@ -146,7 +147,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
 
   // Before these gates nothing in CI or ci:local built the zero-copy build
   // cache (waylode-worktree) or the remote verdict relay (waylode-gate-proxy).
-  it.each(["crates/waylode-worktree", "crates/waylode-gate-proxy", "src-tauri/crates/waylode-vt"])(
+  it.each(["crates/waylode-worktree", "crates/waylode-gate-proxy", "src-tauri/crates/waylode-vt", "src-tauri/crates"])(
     "builds and tests %s, which is not a src-tauri workspace member",
     (crateDir) => {
       const manifest = `${crateDir}/Cargo.toml`;

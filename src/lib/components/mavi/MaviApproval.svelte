@@ -6,7 +6,9 @@
    * One permission request, answered in place. What the agent wants to run is
    * shown in full before the answer: the command, the URL, or for an edit
    * the change itself (built from the request's own input). The host echoes
-   * that same input back when allowed, so what is shown is what runs.
+   * that same input back when allowed, so what is shown is what runs. Any
+   * other tool's raw input is previewed, and a preview that stops short says
+   * so and offers the rest.
    *
    * Answers are buttons only, with no single-key shortcut: a reader who lands
    * on the card and starts typing must never allow a command by accident.
@@ -61,6 +63,20 @@
   let why = $derived(
     tool.name === "Bash" && typeof tool.input.description === "string" ? tool.input.description : null,
   );
+  /** How much of a tool's raw input is shown before the reader asks for the rest. */
+  const INPUT_PREVIEW_CHARS = 2000;
+  let inputJson = $derived(command || hunks.length || isEditTool(tool.name) ? "" : (JSON.stringify(tool.input, null, 2) ?? ""));
+  let inputCut = $derived(inputJson.length > INPUT_PREVIEW_CHARS);
+  let showAllInput = $state(false);
+
+  /**
+   * Mounted but not shown: the repository surface stays in the DOM under
+   * `hidden` while Fleet, Tasks or Agents is open, and under `inert` beneath
+   * the expanded terminal dock. A request nobody can read is not answered.
+   */
+  function hiddenFromReader(): boolean {
+    return !sectionEl || sectionEl.closest("[inert], .hidden") !== null;
+  }
 
   async function answer(decision: "allow" | "deny") {
     if (busy) return;
@@ -116,6 +132,8 @@
     // expanded terminal dock, must not be answered by it.
     if (!focused || busy || rawEvent.defaultPrevented || sectionEl?.closest("[inert]")) return;
     const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+    if (action !== "mavi.approve" && action !== "mavi.deny") return;
+    if (hiddenFromReader()) return;
     if (action === "mavi.approve") {
       rawEvent.preventDefault();
       void answer(denying ? "deny" : "allow");
@@ -148,6 +166,7 @@
   class="mavi-approval gp-card overflow-hidden"
   aria-label="Permission request: {tool.name}"
   data-request={tool.approval?.requestId}
+  data-waylode-protected="true"
   tabindex="-1"
   onkeydown={handleKeydown}
 >
@@ -200,7 +219,19 @@
         <MaviHunks {hunks} numbered={false} maxLines={compact ? 40 : 200} />
       </div>
     {:else if !isEditTool(tool.name)}
-      <pre class="mavi-command font-mono text-meta select-text">{JSON.stringify(tool.input, null, 2).slice(0, 2000)}</pre>
+      <pre class="mavi-command font-mono text-meta select-text">{showAllInput ? inputJson : inputJson.slice(0, INPUT_PREVIEW_CHARS)}</pre>
+      {#if inputCut}
+        <p class="text-meta text-warn mt-2 flex flex-wrap items-center gap-2" role="note" data-input-cut>
+          {#if showAllInput}
+            Showing all {inputJson.length.toLocaleString()} characters of this request's input.
+          {:else}
+            Showing the first {INPUT_PREVIEW_CHARS.toLocaleString()} of {inputJson.length.toLocaleString()} characters. Allowing runs the whole input, including the part not shown.
+          {/if}
+          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" aria-expanded={showAllInput} onclick={() => (showAllInput = !showAllInput)}>
+            {showAllInput ? "Show less" : "Show all"}
+          </button>
+        </p>
+      {/if}
     {/if}
 
     {#if denying}

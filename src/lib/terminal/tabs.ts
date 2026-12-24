@@ -13,6 +13,7 @@ import { currentSessionLimit, MAX_TERMINAL_SESSIONS } from "./sessionLimit";
 import { isImeComposition } from "../keyboard/imeGuard";
 import { clean, stripTitleSpinner } from "./sessionActivity";
 import type { PermissionMode } from "./agentDefaults";
+import type { TerminalSpawned } from "./runResult";
 
 export { stripTitleSpinner };
 
@@ -129,6 +130,13 @@ export interface TerminalTab {
    * takes over (`cmd_terminal_attach`) instead of starting a process.
    */
   attachSessionId?: string;
+  /**
+   * The acknowledgement of a session whose output is already bound on the PTY
+   * bus (a remote runner started or reconnected from `RunnersPanel`), so
+   * `TerminalSession` adopts it as it is: `cmd_terminal_attach` refuses a
+   * session a view still holds. Set together with `attachSessionId`.
+   */
+  attachSpawned?: TerminalSpawned;
   /**
    * Parent backend PTY session ID when this tab is an Option A child session
    * spawned via `gitpulse_terminal_spawn` / `gitpulse-hook term spawn`.
@@ -637,6 +645,8 @@ export function openAttachedChildTab(
   state: TabState,
   options: {
     sessionId: string;
+    /** See `TerminalTab.attachSpawned`. */
+    spawned?: TerminalSpawned;
     parentSessionId?: string | null;
     launcher?: string | null;
     title?: string | null;
@@ -680,6 +690,7 @@ export function openAttachedChildTab(
     LAUNCHERS.find((candidate) => candidate.kind === options.launcher)?.kind ?? "shell";
   const tab = createTab(kind);
   tab.attachSessionId = sessionId;
+  if (options.spawned) tab.attachSpawned = options.spawned;
   if (parentId) tab.parentSessionId = parentId;
   if (alias) tab.childAlias = alias;
   if (options.checkout?.trim()) tab.checkout = options.checkout.trim();

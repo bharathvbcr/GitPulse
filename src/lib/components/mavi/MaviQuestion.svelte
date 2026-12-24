@@ -77,6 +77,7 @@
   aria-label="Question from the agent"
   data-request={tool.approval?.requestId}
   data-state={open ? "open" : declined ? "declined" : "answered"}
+  data-waylode-protected="true"
   tabindex="-1"
 >
   <header class="flex items-center gap-2 text-xs">

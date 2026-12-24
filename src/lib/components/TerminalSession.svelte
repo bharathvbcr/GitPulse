@@ -509,6 +509,7 @@
     taskRunId,
     resume,
     attachSessionId,
+    attachSpawned,
     active,
     onscreen = false,
     warming = false,
@@ -562,6 +563,8 @@
     resume?: ResumeLaunch;
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
+    /** `attachSessionId`'s acknowledgement, when its output is already bound on the PTY bus: adopted as it is, not attached again. */
+    attachSpawned?: TerminalSpawned;
     initialPermissionMode?: PermissionMode | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
@@ -2240,6 +2243,7 @@
   async function resumeEnded(): Promise<ResumeOutcome> {
     const id = resumeOffer;
     if (!id || disposed || !lifecycle) return "failed";
+    if (runnerAdopted && attachPending === null) { warning = RUNNER_NO_RESTART; return "failed"; }
     endedHydrator.clearForRestart(tabId);
     endedExitBanner = null;
     withdrawOffer();
@@ -2249,6 +2253,17 @@
 
   /** The session this tab is still to take over, until its first start. */
   let attachPending: string | null = untrack(() => attachSessionId ?? null);
+  /** That session's acknowledgement, when its output is already bound on the bus (`attachSpawned`). */
+  let attachSpawnedPending: TerminalSpawned | null = untrack(() => attachSpawned ?? null);
+  /**
+   * Whether this tab shows a session a remote runner started (`attachSpawned`
+   * is set for nothing else). Such a tab has no restart: the only start this
+   * view can make is a local `cmd_terminal_spawn` in `workPath`, which would
+   * run a local agent under the runner's title. Reconnecting is the runners
+   * panel's, which hands over a new tab.
+   */
+  const runnerAdopted = untrack(() => Boolean(attachSpawned));
+  const RUNNER_NO_RESTART = "This tab showed a remote runner session, so it is not restarted here. Reconnect it from Remote SSH Runners in Fleet.";
 
   /**
    * Runs a command that starts or takes over a session with that session's
@@ -2304,6 +2319,11 @@
           // ordinary way, because the session it took over has ended.
           const attachTo = attachPending;
           attachPending = null;
+          const adopted = attachTo && attachSpawnedPending?.id === attachTo ? attachSpawnedPending : null;
+          attachSpawnedPending = null;
+          // Whatever asked (Restart, Try again, Resume): past its first
+          // start, a runner's tab would start a local process.
+          if (runnerAdopted && !attachTo) return Promise.reject(new Error(RUNNER_NO_RESTART));
           const hadResumeOverride = resumeOverride !== null;
           const resumeId = resumeOverride ?? forkedId ?? resume?.sessionId ?? null;
           resumeOverride = null;
@@ -2331,6 +2351,13 @@
             if (spawnResume && reopenRowId && resume?.acknowledgeUncertain) {
               spawnResume = { ...spawnResume, acknowledge_uncertain: true };
             }
+          }
+          if (adopted) {
+            // Its output is already bound to its id, and the host refuses an
+            // attach for a session a view holds. It was started at a size its
+            // starter guessed, so this pane's grid is sent once it is running.
+            if (boxed) lifecycle?.resize(rows, cols, "spawn");
+            return Promise.resolve(adopted);
           }
           if (attachTo) {
             return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId: attachTo, rows, cols, onOutput }));
@@ -2635,6 +2662,9 @@
   }
 
   export function restart() {
+    // Refuse before the lifecycle closes the live session and clears its
+    // output: the spawn guard alone would leave the tab disconnected.
+    if (runnerAdopted && attachPending === null) { warning = RUNNER_NO_RESTART; return; }
     endedHydrator.clearForRestart(tabId);
     endedExitBanner = null;
     void lifecycle?.restart();
@@ -2908,8 +2938,20 @@
           : "Couldn't read clipboard for paste.";
       return;
     }
-    if (read.text) insertText(read.text, { focus: true });
+    if (!read.text) return;
+    // Clipboard text is not the app's own insert: it takes the pasted path, which
+    // asks before control characters or unbracketed lines reach the session.
+    const current = term;
+    if (disposed || exited) warning = "That session has ended.";
+    else if (!current || !guardedPaste) warning = "That session is not ready for input yet.";
+    else {
+      guardedPaste(read.text, current);
+      current.focus();
+    }
   }
+
+  /** The DOM paste path's `pastePlainText`, set on mount, for a paste that starts outside a paste event. */
+  let guardedPaste: ((raw: string, current: NonNullable<typeof term>) => void) | null = null;
 
   export async function exportOutput() {
     try { await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: await readRetainedOutput() }); }
@@ -3550,6 +3592,7 @@
       // reaches xterm, including the keyCode 229 path that resends the textarea.
       for (const type of ERASE_CAPTURE_EVENTS) host.addEventListener(type, onEraseCapture, true);
       host.addEventListener("paste", onPasteCapture, true);
+      guardedPaste = pastePlainText;
       host.addEventListener("webglcontextlost", onContextLost, true);
       host.addEventListener("copy", onCopyCapture, true);
       host.addEventListener("pointerdown", onHostPointerDown, true);
@@ -4439,6 +4482,7 @@
            started and printed nothing. -->
       <div
         data-terminal-acknowledge
+        data-waylode-protected="true"
         style="z-index: {LAYERS.MODAL}"
         class="absolute inset-2 bg-surface/95 flex flex-col items-center justify-center gap-2 px-6 text-center"
         role="alertdialog"
@@ -4545,7 +4589,7 @@
             <RotateCw size={12} /> Resume
           </button>
         {/if}
-        <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId} title={taskRunId ? "Start a new run from the task details." : "Restart this terminal"}>
+        <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId || runnerAdopted} title={taskRunId ? "Start a new run from the task details." : runnerAdopted ? RUNNER_NO_RESTART : "Restart this terminal"}>
           <RotateCw size={12} /> Restart
         </button>
       {:else if hoveredLink}

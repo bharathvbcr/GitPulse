@@ -7118,6 +7118,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .as_deref()
                 .map(|cmd| vec!["cmd", "/C", cmd]);
             if let Some(argv) = command_argv.as_deref() {
+                authorize_mcp_host_command("waylode_worktree_create.execute_command")?;
                 crate::harness::guard_command(&a.repo_path, argv)?;
             }
             if layout == crate::engine::worktree::WorktreeLayout::Lane {
@@ -9713,6 +9714,49 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
     }))
 }
 
+/// Refuses to run a caller-supplied command on the host unless the effective
+/// isolation posture is Native.
+///
+/// A handler here runs in the server process, outside any sandbox, so the
+/// command is held to what the host is configured for: the same rule, and the
+/// same refusal, the orchestrator applies to a lane worktree or an unsandboxed
+/// child. Only handlers that execute a command the caller wrote call this, and
+/// only when one was given, so nothing else reads the policy.
+fn authorize_mcp_host_command(operation: &str) -> Result<(), String> {
+    let policy = host_isolation_policy()?;
+    crate::terminal::orchestrate::authorize_host_mutation(policy.posture, operation)
+}
+
+#[cfg(not(test))]
+fn host_isolation_policy() -> Result<crate::isolation::policy::IsolationPolicy, String> {
+    crate::isolation::effective::effective_isolation_policy()
+}
+
+#[cfg(test)]
+thread_local! {
+    static ISOLATION_CONFIG_DIR_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A test never reads the machine's saved policy, and never the process
+/// environment that names it: the policy comes from the directory the test set
+/// on its own thread, or is the default when it set none. So a test that
+/// installs a non-Native policy cannot be seen by a handler running in another
+/// test, and no handler here waits on the environment lock for this read. The
+/// evaluation is the one the build outside tests reaches through
+/// `effective_isolation_policy`; only where the directories come from differs.
+/// The managed enterprise directories are left out as well: they are fixed
+/// machine paths (`/etc/waylode` on Linux), so a floor an administrator
+/// installed on the machine running the tests would otherwise raise the posture
+/// under a test that expects Native.
+#[cfg(test)]
+fn host_isolation_policy() -> Result<crate::isolation::policy::IsolationPolicy, String> {
+    let dir = ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
+    Ok(
+        crate::isolation::effective::effective_isolation_policy_in_dirs(&[], dir.as_deref())?
+            .policy,
+    )
+}
+
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
     let route = HostRoute::tool(McpTool::WorktreeMergeBatch, false);
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
@@ -10835,6 +10879,24 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             },
         );
 
+    // A `paths` commit records those paths and nothing else that is staged, and
+    // stages them itself under the lock it commits under. Git refuses a partial
+    // commit while a merge (or any other operation) is parked, and the `--only`
+    // primitive cannot amend, so those two cases alone keep the older behaviour:
+    // stage the paths, then commit the whole index.
+    let only_paths = match a.paths.as_deref() {
+        Some(paths)
+            if !paths.is_empty()
+                && !amend
+                && crate::engine::repo_op::detect_kind(&family.worktree)
+                    .map_err(CommandError::into_message)?
+                    .is_none() =>
+        {
+            Some(paths)
+        }
+        _ => None,
+    };
+
     let output = if stage_all && !amend {
         crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
         crate::harness::guard_command(wt_str, &["git", "commit", "-m", &a.message])?;
@@ -10851,7 +10913,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
             crate::engine::git_cli::git_text(&family.worktree, &["add", "--all"])
                 .map_err(CommandError::into_message)?;
-        } else if let Some(ref paths) = a.paths {
+        } else if let (Some(paths), None) = (&a.paths, only_paths) {
             if !paths.is_empty() {
                 let outcomes =
                     crate::engine::GitWriter::stage_files_attributed_with(wt_str, paths, |argv| {
@@ -10868,8 +10930,13 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
         if amend {
             commit_argv.push("--amend");
         }
+        if let Some(paths) = only_paths {
+            commit_argv.extend(["--only", "--"]);
+            commit_argv.extend(paths.iter().map(String::as_str));
+        }
         crate::harness::guard_command(wt_str, &commit_argv)?;
-        crate::engine::GitWriter::commit_with_session(
+        commit_index_or_only_paths(
+            only_paths,
             wt_str,
             &a.message,
             amend,
@@ -10912,6 +10979,29 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
         "staged_paths": staged_paths,
         "output": output,
     }))
+}
+
+/// The commit step of `waylode_worktree_commit`. With `only_paths` it is the
+/// atomic `git commit --only` of exactly those paths, so whatever else sits in
+/// the worktree's shared index (another agent's staged files) stays staged and
+/// out of a commit advertised as scoped. Without, it commits the whole index.
+fn commit_index_or_only_paths(
+    only_paths: Option<&[String]>,
+    worktree: &str,
+    message: &str,
+    amend: bool,
+    secrets: crate::engine::git_writer::SecretPolicy,
+    no_verify: bool,
+    session: Option<&crate::engine::git_writer::CommitSessionContext>,
+) -> Result<String, CommandError> {
+    match only_paths {
+        Some(paths) => {
+            crate::engine::GitWriter::commit_files_with_session(worktree, message, paths, session)
+        }
+        None => crate::engine::GitWriter::commit_with_session(
+            worktree, message, amend, secrets, no_verify, session,
+        ),
+    }
 }
 
 fn missing_meta(id: Value, field: &str) -> JsonRpcResponse {
@@ -15296,6 +15386,73 @@ mod tests {
         let path = profile.path().join("workbench.sqlite");
         PROFILE_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(path));
         (dir, profile, repo)
+    }
+
+    /// A commit advertised as scoped to `paths` records those paths only. What
+    /// another agent staged in the same index stays staged for its own commit.
+    #[test]
+    fn a_paths_commit_leaves_what_others_staged_out_of_it() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap().to_string();
+        crate::test_support::write(dir.path(), "base.txt", "base\n");
+        crate::test_support::git_in(dir.path(), &["add", "base.txt"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+        crate::test_support::write(dir.path(), "theirs.txt", "another agent's work\n");
+        crate::test_support::git_in(dir.path(), &["add", "theirs.txt"]);
+        crate::test_support::write(dir.path(), "mine.txt", "mine\n");
+
+        let (error, committed) = tool_json(
+            "waylode_worktree_commit",
+            json!({"repo_path": repo, "message": "feat: mine", "paths": ["mine.txt"]}),
+        );
+        assert!(!error, "{committed}");
+        assert_eq!(
+            committed["staged_paths"],
+            json!(["mine.txt"]),
+            "{committed}"
+        );
+        assert_eq!(
+            crate::test_support::git_stdout(dir.path(), &["diff", "--cached", "--name-only"])
+                .trim(),
+            "theirs.txt",
+            "the other agent's file is still staged, and not committed"
+        );
+    }
+
+    /// Git refuses a partial commit while a merge is parked, so there a `paths`
+    /// commit still concludes the merge with the whole index, as it always did.
+    #[test]
+    fn a_paths_commit_still_concludes_a_parked_merge() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap().to_string();
+        crate::test_support::write(dir.path(), "base.txt", "base\n");
+        crate::test_support::git_in(dir.path(), &["add", "base.txt"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "-b", "side"]);
+        crate::test_support::write(dir.path(), "side.txt", "side\n");
+        crate::test_support::git_in(dir.path(), &["add", "side.txt"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "side"]);
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "main"]);
+        crate::test_support::git_in(dir.path(), &["merge", "--no-ff", "--no-commit", "side"]);
+        crate::test_support::write(dir.path(), "mine.txt", "mine\n");
+
+        let (error, committed) = tool_json(
+            "waylode_worktree_commit",
+            json!({"repo_path": repo, "message": "merge side", "paths": ["mine.txt"]}),
+        );
+        assert!(!error, "{committed}");
+        assert_eq!(
+            crate::test_support::git_stdout(dir.path(), &["rev-list", "--parents", "-1", "HEAD"])
+                .split_whitespace()
+                .count(),
+            3,
+            "the merge is concluded with both parents"
+        );
+        assert_eq!(
+            crate::test_support::git_stdout(dir.path(), &["status", "--porcelain"]),
+            "",
+            "side.txt and mine.txt are both in the merge commit"
+        );
     }
 
     /// The task profile belongs to the desktop app. An MCP server that shares
@@ -20319,6 +20476,91 @@ mod tests {
                 .is_some_and(|o| o.contains("boom")),
             "{out}"
         );
+    }
+
+    /// `execute_command` is a caller-written command run on the host, so it is
+    /// held to the isolation posture: refused before anything exists when the
+    /// host is not Native, and refused when the policy cannot be read. A create
+    /// without a command is not a command execution and is left alone.
+    #[test]
+    fn create_runs_execute_command_only_under_the_native_isolation_posture() {
+        // The policy directory is set for this thread only, never through the
+        // process environment, so no other test's handler can read it.
+        struct ClearOverride;
+        impl Drop for ClearOverride {
+            fn drop(&mut self) {
+                ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        let cfg = tempfile::tempdir().expect("config dir");
+        ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(cfg.path().into()));
+        let _clear = ClearOverride;
+        let policy_file = cfg.path().join("isolation-policy.json");
+        let (_sandbox, repo) = honesty_repo();
+        let command = if cfg!(windows) {
+            "echo ran"
+        } else {
+            "printf ran"
+        };
+        let create = |branch: &str, with_command: bool| {
+            let mut args = json!({ "repo_path": repo, "branch": branch, "share_cache": false });
+            if with_command {
+                args["execute_command"] = json!(command);
+            }
+            tool_json("waylode_worktree_create", args)
+        };
+
+        // Native, both as the absent-file default and written out: it runs.
+        for (branch, saved) in [
+            ("feat/native-default", None),
+            ("feat/native-saved", Some("native")),
+        ] {
+            if let Some(posture) = saved {
+                std::fs::write(&policy_file, format!(r#"{{"posture":"{posture}"}}"#))
+                    .expect("write policy");
+            }
+            let (err, out) = create(branch, true);
+            assert!(!err, "{branch}: {out}");
+            assert_eq!(out["ok"], true, "{branch}: {out}");
+            assert_eq!(out["command_exit_code"], 0, "{branch}: {out}");
+            assert!(
+                out["command_output"]
+                    .as_str()
+                    .is_some_and(|o| o.contains("ran")),
+                "{branch}: {out}"
+            );
+        }
+
+        for posture in ["contained", "container"] {
+            std::fs::write(&policy_file, format!(r#"{{"posture":"{posture}"}}"#))
+                .expect("write policy");
+            let branch = format!("feat/{posture}-cmd");
+            let (err, out) = create(&branch, true);
+            let text = out.to_string();
+            assert!(err, "{posture}: {out}");
+            assert!(
+                text.contains("isolation violation")
+                    && text.contains(posture)
+                    && text.contains("waylode_worktree_create.execute_command"),
+                "{posture}: {out}"
+            );
+            assert!(
+                !branch_exists(&repo, &branch),
+                "{posture}: a refusal must leave no branch behind"
+            );
+            // No command, no command execution: the gate does not apply.
+            let plain = format!("feat/{posture}-plain");
+            let (err, out) = create(&plain, false);
+            assert!(!err, "{posture}: {out}");
+            assert!(branch_exists(&repo, &plain), "{posture}: {out}");
+        }
+
+        // An unreadable policy fails closed instead of reading as Native.
+        std::fs::write(&policy_file, "{not-json").expect("write corrupt policy");
+        let (err, out) = create("feat/corrupt-cmd", true);
+        assert!(err, "{out}");
+        assert!(out.to_string().contains("isolation policy"), "{out}");
+        assert!(!branch_exists(&repo, "feat/corrupt-cmd"));
     }
 
     #[test]

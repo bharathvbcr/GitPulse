@@ -11,6 +11,7 @@ import { render } from "svelte/server";
 import type { RepoState } from "../stores/repoStore";
 import { folderToggleAction } from "../branches/flattenRows";
 import { groupBranches } from "../branches/groupBranches";
+import { mergeRef } from "../branches/mergeSelection";
 import type { BranchInfo, BranchSection } from "../branches/types";
 import BranchList from "./BranchList.svelte";
 
@@ -780,6 +781,22 @@ describe("BranchList mutation contract", () => {
 
   it("force-deletes against the same repository", () => {
     expect(functionBody(source, "runDelete")).toContain("repoStore.deleteBranch(branch.name, true, target)");
+  });
+
+  it("compares against the row's own ref, so a remote branch stays remote-qualified", () => {
+    // Stripping `origin/` compared the same-named local branch instead (or
+    // failed when there was none); a local row's name is already its ref.
+    // The short `origin/feat` is still ambiguous: git resolves refs/heads
+    // before refs/remotes, so a local branch named `origin/feat` would answer.
+    const body = functionBody(source, "runCompare");
+    expect(body).toContain(
+      "repoStore.selectRangeDiff(from, branch.is_remote ? mergeRef(branch) : branch.name)",
+    );
+    expect(body).not.toContain("localNameFor(");
+    const remote = { name: "origin/feat", is_remote: true } as BranchInfo;
+    const local = { name: "origin/feat", is_remote: false } as BranchInfo;
+    expect(mergeRef(remote)).toBe("refs/remotes/origin/feat");
+    expect(mergeRef(local)).toBe("refs/heads/origin/feat");
   });
 
   it("offers Undo through the one owner, bound to the repository it deleted from", () => {

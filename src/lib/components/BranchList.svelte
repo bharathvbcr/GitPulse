@@ -25,7 +25,6 @@
     groupBranches,
     highlightMatches,
     isStaleBranch,
-    localNameFor,
     checkoutNameFor,
   } from "../branches/groupBranches";
   import {
@@ -856,7 +855,11 @@
   async function runCompare(branch: BranchInfo) {
     closeMenu();
     const from = $repoStore.currentBranch || $repoStore.defaultBranch || "main";
-    await repoStore.selectRangeDiff(from, localNameFor(branch));
+    // The row's own ref. A remote row is sent fully qualified
+    // (`refs/remotes/origin/feat`): its local name would compare a same-named
+    // local branch, and the short `origin/feat` resolves to a local branch
+    // literally named `origin/feat` before the remote-tracking one.
+    await repoStore.selectRangeDiff(from, branch.is_remote ? mergeRef(branch) : branch.name);
   }
 
   // Which items the open menu renders. A background refresh can flip

@@ -300,6 +300,7 @@ jobs:
         with:
           workspaces: |
             src-tauri
+            src-tauri/crates
             crates/waylode-worktree
             crates/waylode-gate-proxy
             crates/waylode-term
@@ -430,6 +431,18 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
 
+      # src-tauri/crates is a workspace of its own (waylode-core-lib and
+      # waylode-protocol, the crypto and wire protocol crates) with its own
+      # Cargo.lock; nothing else builds it, so its known-answer tests never
+      # ran. Pure Rust with no platform code, so one OS is enough.
+      - name: Protocol Workspace Format Check
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: cargo fmt --manifest-path src-tauri/crates/Cargo.toml --all -- --check
+
+      - name: Protocol Workspace Clippy
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: cargo clippy --manifest-path src-tauri/crates/Cargo.toml --workspace --locked --all-targets -- -D warnings
+
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
   # macOS timed out at 120 minutes unsharded (run 43351016929), Windows hit the
@@ -482,6 +495,7 @@ jobs:
         with:
           workspaces: |
             src-tauri
+            src-tauri/crates
             crates/waylode-worktree
             crates/waylode-gate-proxy
             crates/waylode-term
@@ -645,6 +659,7 @@ jobs:
         with:
           workspaces: |
             src-tauri
+            src-tauri/crates
             crates/waylode-worktree
             crates/waylode-gate-proxy
             crates/waylode-term
@@ -702,6 +717,10 @@ jobs:
 
       - name: Rust Doctests
         run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
+
+      - name: Protocol Workspace Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/crates/Cargo.toml --workspace --locked --no-fail-fast -- --test-threads=1
 
       - name: Worktree Crate Tests
         if: ${{ !cancelled() }}
