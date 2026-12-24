@@ -924,12 +924,13 @@ fn hides_a_path(tokens: &[String], known: usize) -> bool {
 ///
 /// Which letters of such a word are flags is the program's to say, so every tail after a
 /// leading letter is read as a possible value. A tail that names nothing protected, like the
-/// `f` of `-rf` or the `5` of `-n5`, changes nothing.
+/// `f` of `-rf` or the `5` of `-n5`, changes nothing. A word holding `=` is read the same
+/// way, since `-te=x` may name a directory called `e=x`.
 fn flag_value_is_protected(repo_root: &Path, tokens: &[String], wd_rel: Option<&str>) -> bool {
     tokens
         .iter()
         .skip(1)
-        .filter(|token| token.starts_with('-') && !token.starts_with("--") && !token.contains('='))
+        .filter(|token| token.starts_with('-') && !token.starts_with("--"))
         .any(|token| {
             let letters = token[1..]
                 .bytes()
@@ -1833,7 +1834,7 @@ mod tests {
     /// Revives #114: a value attached to a short flag is a place, and the shell's globs,
     /// braces and `~` are never read as literal names.
     #[test]
-    fn grant_parsing_and_path_containment_reject_all_bypass_vectors() {
+    fn grant_parsing_and_path_containment_reject_known_bypass_vectors() {
         let repo = temp_repo();
         let root = repo.path().canonicalize().unwrap();
         let repo_str = root.to_str().unwrap();
@@ -1900,6 +1901,8 @@ mod tests {
             let outside = tempfile::tempdir().unwrap();
             let escape_dir = root.join("escape_dir");
             symlink(outside.path(), &escape_dir).unwrap();
+            // A name with `=` in it is still a name when it is attached to a flag.
+            symlink(outside.path(), root.join("e=x")).unwrap();
             let abs_wd = escape_dir.to_string_lossy().into_owned();
             let abs_child_wd = escape_dir.join("new_sub").to_string_lossy().into_owned();
             let abs_cp = format!(
@@ -1913,6 +1916,8 @@ mod tests {
                 ("cp marker.txt escape_dir/new_sub/file.txt", None),
                 ("cp -tescape_dir marker.txt", None),
                 ("cp -rtescape_dir marker.txt", None),
+                ("cp -te=x marker.txt", None),
+                ("cp -rte=x marker.txt", None),
                 (abs_cp.as_str(), None),
             ] {
                 assert!(!granted(command, dir), "{command} in {dir:?}");
