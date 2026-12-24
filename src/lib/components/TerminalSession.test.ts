@@ -147,7 +147,8 @@ describe("TerminalSession PTY contracts", () => {
     expect(source).toContain("shouldReleaseEndedBuffer(exited ? \"exited\" : \"running\", onscreen)");
     // The release puts the configured limit back once the trim is done; a
     // terminal left at 0 reflows into a buffer shorter than its screen.
-    const releaseCall = "releaseEndedScrollback(current, terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore))";
+    // Read inside untrack(), through the same derived the live-limit effect uses.
+    const releaseCall = "releaseEndedScrollback(current, scrollbackSetting)";
     expect(source).toContain(releaseCall);
     // Once per release: a second trim after the hidden dock was fitted to a
     // sliver discards the rows that reflow back onto the last screen.
@@ -957,5 +958,20 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
         { os: "macos", canSplit: true },
       ),
     ).toBe("/etc/passwd is a protected system path.");
+  });
+});
+
+describe("TerminalSession live-setting effects", () => {
+  it("re-run only when their own setting changes, not on every interfaceStore publish", () => {
+    // Every open terminal runs these; a bare `$interfaceStore.x` read inside
+    // one tracks the whole store, which publishes a fresh object per write.
+    for (const effect of source.split("$effect(").slice(1)) {
+      const body = effect.slice(0, effect.indexOf("\n  });\n"));
+      // The ended-buffer release reads the store untracked, inside untrack().
+      const tracked = body.includes("untrack(") ? body.slice(0, body.indexOf("untrack(")) : body;
+      expect(tracked).not.toMatch(/\$interfaceStore\b/);
+    }
+    expect(source).toContain("const scrollbackSetting = $derived(terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore));");
+    expect(source).toContain("const optionAsMetaSetting = $derived($interfaceStore.terminalOptionAsMeta);");
   });
 });

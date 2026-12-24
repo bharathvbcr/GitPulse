@@ -75,7 +75,7 @@
   import { openExternal } from "../desktop/openExternal";
   import { formatError } from "../ui/formatError";
   import { askConfirm } from "../stores/modalStore";
-  import { repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { productTour } from "../tools/productTour";
   import {
     SETTINGS_SECTIONS,
@@ -304,8 +304,13 @@
       : "",
   );
 
+  // Keyed on the preference itself (identity-compared; the store keeps the
+  // value across unrelated writes). A bare `$interfaceStore` read re-ran this
+  // on every preference write and put the saved template back over one the
+  // reader was still typing.
+  const preferredEditor = $derived($interfaceStore.preferredEditor);
   $effect(() => {
-    const pref = $interfaceStore.preferredEditor;
+    const pref = preferredEditor;
     if (isCustomEditorChoice(pref)) {
       customEditorSelected = true;
       customEditorTemplate = pref.custom;
@@ -1861,7 +1866,7 @@
                   <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
                     <IsolationSettingsSection
                       active={isOpen && activeSection === "agents"}
-                      repoPath={$repoStore.currentPath}
+                      repoPath={$currentRepoPath}
                     />
                   </div>
                 </section>
@@ -1979,7 +1984,7 @@
                   <LocalModelServers />
                 </div>
                 <div data-setting="manvi-steward" hidden={!shown("manvi-steward")}>
-                  <ManviStewardSettings active={isOpen && activeSection === "agents"} repoPath={$repoStore.currentPath} />
+                  <ManviStewardSettings active={isOpen && activeSection === "agents"} repoPath={$currentRepoPath} />
                 </div>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["apple-intelligence"])}>
                   <h3 class="gp-label">Apple Intelligence</h3>
@@ -2237,7 +2242,7 @@
                     <ExternalToolsPanel onInstalled={(tool) => { if (tool === "manvi") void harnessStore.reconnect(); }} />
                     <div class="pt-3">
                       <DevcouncilSuitePanel
-                        repoPath={$repoStore.currentPath}
+                        repoPath={$currentRepoPath}
                         active={isOpen && activeSection === "agents"}
                       />
                     </div>

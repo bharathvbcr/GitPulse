@@ -1838,7 +1838,7 @@
        against the file list it sends the agent into rather than pushing the
        measurement down the page. -->
   {#key $repoStore.currentPath}
-    <CoverageAgentPrompt repoPath={$repoStore.currentPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null}
+    <CoverageAgentPrompt repoPath={$currentRepoPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null}
       onRescan={rescan} scanning={isScanning} bind:selectedScope
       focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined} />
   {/key}

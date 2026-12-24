@@ -75,12 +75,16 @@
     );
   });
 
+  // Through a strictly-equal derived: interfaceStore publishes a fresh object
+  // per preference write, and a bare read here rebuilt the mix (and re-rendered
+  // the bar) on every one.
+  const percentageMode = $derived($interfaceStore.codePercentageMode);
   $effect(() => {
     if (!rawSnapshot) {
       mix = EMPTY;
       return;
     }
-    mix = describeLanguageMix(rawSnapshot, $interfaceStore.codePercentageMode);
+    mix = describeLanguageMix(rawSnapshot, percentageMode);
   });
 
   function tipFor(lang: LanguageStat): string {

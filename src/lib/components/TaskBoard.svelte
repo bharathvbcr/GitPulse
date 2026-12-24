@@ -1188,7 +1188,10 @@
       if (!disposed && ticket === initializationRevision) initialized = true;
     } catch (cause) { if (!disposed && ticket === initializationRevision) { catalogError = failure("load", "tasks", cause); loading = false; } }
   }
-  $effect(() => { const path = repositoryPath; untrack(() => { void initialize(path); }); });
+  // Keyed on a strictly-equal copy of the prop: a parent that passes a store
+  // member hands down a whole-store read, and each re-run restarts the board.
+  const repositoryKey = $derived(repositoryPath);
+  $effect(() => { const path = repositoryKey; untrack(() => { void initialize(path); }); });
   // The back link from a terminal session (see `taskOpen.ts`). Waits for the
   // board to finish starting — its restore of the last open tab would
   // otherwise replace the task asked for — and for any edit in progress,

@@ -68,6 +68,10 @@
   const statusUnavailableSinceStore = repoStore.statusUnavailableSince;
   const isLoadingStore = repoStore.isLoading;
 
+  // Identity-compared: the status bar lives for the whole app, and handing
+  // CommitCadence `{$graphStore.commits}` (a prop getter reading the whole
+  // store) re-bucketed every loaded commit on each graphStore publish.
+  const graphCommits = $derived($graphStore.commits);
   let currentBranch = $derived($currentBranchStore || "HEAD");
   let branchInfo = $derived(
     $branchesStore.find((b) => b.is_current || b.name === currentBranch)
@@ -325,8 +329,8 @@
     <!-- Cadence reads the commits already loaded for the graph, so it costs
          no additional fetch. Hidden while syncing, when the window would be
          drawn from a partially loaded history. -->
-    {#if detail === "full" && $interfaceStore.statusBarWidgets.cadence && !$isLoadingStore && $graphStore.commits.length > 0}
-      <CommitCadence commits={$graphStore.commits} days={30} />
+    {#if detail === "full" && $interfaceStore.statusBarWidgets.cadence && !$isLoadingStore && graphCommits.length > 0}
+      <CommitCadence commits={graphCommits} days={30} />
     {/if}
     {@render modSlot("statusbar:center")}
     {#if $isLoadingStore}

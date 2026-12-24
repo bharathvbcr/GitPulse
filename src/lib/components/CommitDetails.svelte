@@ -134,28 +134,43 @@
   // One id for the header, the details and the preview: the same resolution
   // the commit list uses for its highlight (graph/currentCommit.ts), so the
   // panes cannot describe different commits.
+  //
+  // The store fields are read through strictly-equal deriveds, declared before
+  // their readers: graphStore and repoStore publish a fresh object per
+  // emission (repoStore on every commit-message keystroke and status poll),
+  // and a bare `$store.field` here re-walked every loaded row, and re-ran the
+  // details mirror below, on each one.
+  const repoSelectedId = $derived($repoStore.selectedCommitId);
+  const graphSelectedCommit = $derived($graphStore.selectedCommit);
+  const graphRows = $derived($graphStore.rows);
+  const graphDetails = $derived($graphStore.selectedCommitDetails);
+  const selectedDiff = $derived($repoStore.selectedDiff);
   let currentCommitId = $derived(
     resolveCurrentCommitId(
-      $repoStore.selectedCommitId,
-      $graphStore.selectedCommit?.id ?? null,
-      $graphStore.rows,
+      repoSelectedId,
+      graphSelectedCommit?.id ?? null,
+      graphRows,
     ),
   );
   let selectedCommit = $derived(
     currentCommitId === null
       ? null
-      : ($graphStore.rows.find((r) => r.id === currentCommitId) ??
-          ($graphStore.selectedCommit?.id === currentCommitId ? $graphStore.selectedCommit : null)),
+      : (graphRows.find((r) => r.id === currentCommitId) ??
+          (graphSelectedCommit?.id === currentCommitId ? graphSelectedCommit : null)),
   );
 
-  let details = $state<CommitDetailsPayload | null>(null);
+  // Raw: only ever replaced wholesale with the store's own payload. A deep
+  // proxy would wrap a fresh proxy around the same object on every
+  // assignment, so nothing downstream (the file list, the summary) could
+  // tell an unchanged payload from a new one.
+  let details = $state.raw<CommitDetailsPayload | null>(null);
 
   // A commit selected from the reflog that the graph walk does not draw (a
   // reset or amend orphaned it). Its row is a stand-in carrying only the id
   // and the reflog's message, so author, date and subject come from the
   // details read, never from the stand-in's empty fields.
   let offGraph = $derived(
-    selectedCommit !== null && !$graphStore.rows.some((r) => r.id === selectedCommit.id),
+    selectedCommit !== null && !graphRows.some((r) => r.id === selectedCommit.id),
   );
   // Where Graph's Suspects list ranked this commit, whichever list it was
   // selected from: the verdict travels with the commit, not with the list.
@@ -185,7 +200,7 @@
   // the commit on screen when they are the same one. Anything else is "not
   // read yet", which renders as loading, never as an empty commit.
   let detailsStatus = $derived(
-    $graphStore.selectedCommit?.id === currentCommitId
+    graphSelectedCommit?.id === currentCommitId
       ? $graphStore.selectedCommitDetailsStatus
       : "idle",
   );
@@ -253,7 +268,7 @@
   // normalizer keeps a legacy string payload and a new payload object alike
   // from reaching `.split` unvalidated.
   const PREVIEW_LINE_CAP = 2_000;
-  let selectedDiffText = $derived(normalizeDiffPayload($repoStore.selectedDiff).content);
+  let selectedDiffText = $derived(normalizeDiffPayload(selectedDiff).content);
   let previewLines = $derived.by(() => {
     if (!selectedDiffText) return [];
     return selectedDiffText.split("\n").slice(0, PREVIEW_LINE_CAP);
@@ -357,7 +372,7 @@
     // on load both populate it). Fetching here as well doubled every backend
     // traversal per click; this pane just mirrors the store, showing blank
     // until the one in-flight fetch lands.
-    const cached = $graphStore.selectedCommitDetails;
+    const cached = graphDetails;
     details = cached?.id === id ? cached : null;
   });
 

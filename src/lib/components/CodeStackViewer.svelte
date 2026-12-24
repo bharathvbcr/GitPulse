@@ -99,8 +99,11 @@
   const stackDefaultBranch = $derived(payload?.default_branch ?? null);
   const rows = $derived(stackTreeRows(stackNodes));
   const unresolvedNotice = $derived(unresolvedStackNotice(payload));
+  // Identity-compared: the store keeps the branch array until it changes, so
+  // the stack facts are not re-walked on every keystroke-driven publish.
+  const repoBranches = $derived($repoStore.branches);
   const unplaced = $derived(
-    rootlessBranches(stackNodes, $repoStore.branches, stackDefaultBranch ?? ""),
+    rootlessBranches(stackNodes, repoBranches, stackDefaultBranch ?? ""),
   );
 
   /**
@@ -113,7 +116,7 @@
    */
   const behindRows = $derived(
     rows.filter((row) => {
-      const facts = stackBranchFacts(row.node.branch_name, $repoStore.branches);
+      const facts = stackBranchFacts(row.node.branch_name, repoBranches);
       return facts !== null && facts.behindBase > 0;
     }),
   );

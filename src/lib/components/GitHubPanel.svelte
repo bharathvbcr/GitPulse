@@ -226,6 +226,8 @@
   let expandedPr = $state<number | null>(null);
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
+  /** The checked-out branch name, compared by value so a status poll re-runs nothing keyed on it. */
+  const checkedOutBranch = $derived($repoStore.currentBranch);
   let actionError = $state<string | null>(null);
 
   /* --- narrowing ----------------------------------------------------------
@@ -268,8 +270,11 @@
     return $prTriageCache[prTriageCacheKey(repoPath, pr.number, pr.head_oid)];
   }
 
+  // Keyed on `$currentRepoPath`, which notifies only on a switch. A bare
+  // `$repoStore.currentPath` re-ran this on every keystroke and status poll;
+  // the teardown cancelled the batch in flight and the re-run asked again.
   $effect(() => {
-    const repoPath = $repoStore.currentPath;
+    const repoPath = $currentRepoPath;
     const prs = ctx?.pull_requests ?? [];
     if (!repoPath || prs.length === 0) {
       prTriageBatchGuard?.cancel();
@@ -315,7 +320,7 @@
     prSort === "risk"
       ? sortPullRequestsByRisk(
           filteredPrs,
-          (pr) => cachedTriageFor($repoStore.currentPath, pr)?.deterministic_risk,
+          (pr) => cachedTriageFor($currentRepoPath, pr)?.deterministic_risk,
         )
       : filteredPrs,
   );
@@ -333,7 +338,9 @@
   );
 
   async function loadPrOrder(): Promise<PrOrderReport | null> {
-    const repoPath = $repoStore.currentPath;
+    // Read before the first await, so the effect below that calls this tracks
+    // it: the repository key, never the whole store.
+    const repoPath = $currentRepoPath;
     if (!repoPath || !ctx || ctx.pull_requests.length === 0) {
       prOrder = null;
       prOrderError = null;
@@ -364,8 +371,13 @@
     }
   }
 
+  // The memo below returns early on an unchanged signature, and Svelte runs
+  // the teardown before every re-run: a re-run on an unrelated repoStore
+  // publish cancelled the load in flight and the memo hit started none,
+  // leaving "loading" on for good. Only the repository key and the listing
+  // re-run it now.
   $effect(() => {
-    const repoPath = $repoStore.currentPath;
+    const repoPath = $currentRepoPath;
     const prs = ctx?.pull_requests ?? [];
     if (!repoPath || prs.length === 0) {
       lastPrOrderSig = "";
@@ -405,7 +417,7 @@
   const runsChecked = $derived(runsFromPoll ? true : !ctx?.runs_error);
   const runsError = $derived(runsFromPoll ? null : (ctx?.runs_error ?? null));
   const visibleRuns = $derived(
-    runsOnBranch(runs, runsThisBranch ? ($repoStore.currentBranch ?? "") : ""),
+    runsOnBranch(runs, runsThisBranch ? (checkedOutBranch ?? "") : ""),
   );
   /**
    * Timeline rows for the runs actually on screen, so the branch filter and
@@ -447,7 +459,12 @@
   let fetchedAt = $state<number | null>(null);
   /** Ticks the relative stamp without refetching anything. */
   let clockTick = $state(Date.now());
-  const surface = createSurfaceActivity(() => $interfaceStore.globalSurface === "repository");
+  // `createAdaptiveTimer` reads `isActive()` inside the effects below, so the
+  // surface is read through a strictly-equal derived: interfaceStore publishes
+  // a fresh object per preference write, and a bare `$interfaceStore` read
+  // restarted both timers (and fired the immediate tick) on every one.
+  const globalSurface = $derived($interfaceStore.globalSurface);
+  const surface = createSurfaceActivity(() => globalSurface === "repository");
 
   // Visibility-aware: a ticker whose only job is to re-render a relative
   // stamp must not wake the renderer behind other windows or global surfaces.
@@ -458,7 +475,7 @@
   // only hide the repository surface, so the timer exists only while it shows.
   $effect(() => {
     const repo = $currentRepoPath;
-    if (!repo || $interfaceStore.globalSurface !== "repository") return;
+    if (!repo || globalSurface !== "repository") return;
     return surface.createAdaptiveTimer(() => void refreshQuietly(repo), BACKGROUND_REFRESH_MS);
   });
   const fetchedAgo = $derived(
@@ -789,7 +806,6 @@
   // compare by value, so a status poll or stats drain neither re-runs this
   // nor — through the teardown below — cancels a load already in flight,
   // which used to leave the spinner on with no load left to clear it.
-  const checkedOutBranch = $derived($repoStore.currentBranch);
   $effect(() => {
     const repo = $currentRepoPath;
     const branch = checkedOutBranch;
@@ -1328,9 +1344,9 @@
               ><Plus size={12} /> New pull request</button>
             </div>
           </div>
-          {#if creatingPr && $repoStore.currentPath}
+          {#if creatingPr && $currentRepoPath}
             <PullRequestCreate
-              repoPath={$repoStore.currentPath}
+              repoPath={$currentRepoPath}
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
               defaultBase={$repoStore.defaultBranch ?? "main"}
@@ -1362,10 +1378,10 @@
               </span>
             </div>
 
-            {#if $repoStore.currentPath}
+            {#if $currentRepoPath}
               <div class="mb-3" data-testid="repo-merge-queue-orchestration">
                 <PrOrchestrationPanel
-                  repoPath={$repoStore.currentPath}
+                  repoPath={$currentRepoPath}
                   baseRef={ctx.pull_requests[0]?.base_ref ?? $repoStore.defaultBranch ?? null}
                   sharedPrOrder={prOrder}
                   sharedPrOrderLoading={prOrderLoading}
@@ -1447,7 +1463,7 @@
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
                   {@const orderEntry = orderByPr.get(pr.number) ?? null}
-                  {@const rowTriage = cachedTriageFor($repoStore.currentPath, pr)}
+                  {@const rowTriage = cachedTriageFor($currentRepoPath, pr)}
                   {@const rowRisk = rowTriage?.deterministic_risk ?? "unknown"}
                   <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
                   <div class="flex items-start justify-between gap-3">
@@ -1568,10 +1584,11 @@
                       </button>
                     </div>
                   </div>
-                  {#if expandedPr === pr.number && $repoStore.currentPath}
+                  {#if expandedPr === pr.number && $currentRepoPath}
                     <PullRequestDetail
-                      repoPath={$repoStore.currentPath}
+                      repoPath={$currentRepoPath}
                       number={pr.number}
+                      revision={`${pr.updated_at}\u0000${pr.ci_status}`}
                       slug="{ctx.owner}/{ctx.repo}"
                       locked={prActionsLocked}
                       sharedPrOrder={prOrder}
@@ -1759,7 +1776,10 @@
              unreachable without scrolling past everything that does not need
              reading. Both listings now preview, and this sits above them
              anyway: a reader who expands one should not lose their deploys. -->
-        <FirebasePanel repoPath={$repoStore.currentPath} />
+        <!-- `$currentRepoPath`, never `$repoStore.currentPath`: a member read
+             passed as a prop is not memoized, so every child effect reading
+             the prop would re-run on each repoStore publish. -->
+        <FirebasePanel repoPath={$currentRepoPath} />
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
@@ -1836,7 +1856,7 @@
             <EmptyState
               icon={Play}
               title="No run on this branch"
-              hint="{runs.length} recent runs are loaded, none of them for {$repoStore.currentBranch}."
+              hint="{runs.length} recent runs are loaded, none of them for {checkedOutBranch}."
               compact
               action={{ label: "Show all runs", onClick: () => (runsThisBranch = false) }}
             />

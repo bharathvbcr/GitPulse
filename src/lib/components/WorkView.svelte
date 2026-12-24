@@ -334,8 +334,14 @@
     ];
   });
 
+  // Each input compared on its own (the arrays by identity, which the store
+  // keeps until they change), so the summary is not re-walked on every
+  // keystroke-driven repoStore publish.
+  const hereBranch = $derived($repoStore.currentBranch);
+  const hereBranches = $derived($repoStore.branches);
+  const hereStatuses = $derived($repoStore.statuses);
   const here = $derived(
-    hereSummary($repoStore.currentBranch, $repoStore.branches, $repoStore.statuses, Boolean($repoStore.currentPath) && !$repoStore.isBare),
+    hereSummary(hereBranch, hereBranches, hereStatuses, Boolean($currentRepoPath) && !isBare),
   );
   const canResolvePrimary = $derived(!isBare && ((here && here.conflicted > 0) || hasParkedOrProbeFailure));
   const PROBE_FAILED_COPY = "Couldn't check for a parked merge or rebase here — this line is not “nothing is parked”.";

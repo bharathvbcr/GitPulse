@@ -231,12 +231,16 @@
   ]);
 
   onMount(() => tour.initialize());
+  // Compared by value: App hands `repositoryPath` down as a store member, and
+  // a prop getter of that shape reads the whole store, so a bare read here
+  // re-ran this effect (and re-added the focus listener) on every publish.
+  const hasRepository = $derived(!!repositoryPath);
   $effect(() => {
     if (!$tour.open) {
       wasSettingsOpen = settingsOpen;
       return;
     }
-    if (step === "views" && repositoryPath && repositoryVisible) viewsVisited = true;
+    if (step === "views" && hasRepository && repositoryVisible) viewsVisited = true;
     if (fleetOpen || agentsOpen || terminalOpen) workspaceVisited = true;
     if (tasksOpen) tasksVisited = true;
     if (step === "permissions" && settingsOpen) settingsVisited = true;

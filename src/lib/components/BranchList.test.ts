@@ -871,7 +871,11 @@ describe("BranchList orphan creation and force-move menu gating", () => {
     expect(submitBody).toContain("if (createOrphan)");
     expect(submitBody).toContain("askConfirm(");
     expect(submitBody).toContain("repoStore.createOrphanBranch(name, target)");
-    expect(submitBody).toContain("repoStore.createBranch(name)");
+    expect(submitBody).toContain("repoStore.createBranch(name, undefined, target)");
+    // One target, captured before the orphan path's prompt, serves both paths.
+    expect(submitBody.indexOf("const target = repoStore.captureTarget();")).toBeLessThan(
+      submitBody.indexOf("if (createOrphan)"),
+    );
   });
 
   it("gates Move branch to commit… to local non-current branches in the context menu", () => {
@@ -889,5 +893,14 @@ describe("BranchList orphan creation and force-move menu gating", () => {
     expect(forceMoveBody).toContain("repoStore.captureTarget()");
     expect(forceMoveBody).toContain("repoStore.forceMoveBranch(");
     expect(forceMoveBody).toContain("offerForceMoveUndo(");
+  });
+});
+
+describe("BranchList list pipeline inputs", () => {
+  it("groups and counts branches from identity-compared lists, not whole-store walks", () => {
+    const list = readFileSync(new URL("./BranchList.svelte", import.meta.url), "utf8");
+    expect(list).toContain("const listBranches = $derived($repoStore.branches);");
+    expect(list).toContain("groupBranches(listBranches, listTags, pinnedNames)");
+    expect(list).not.toMatch(/\$repoStore\.(branches|statuses)\.(filter|reduce)\(/);
   });
 });

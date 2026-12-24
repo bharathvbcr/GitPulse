@@ -79,6 +79,7 @@
     onCheckedOut,
     onWorktreeOpened,
     onBusyChange,
+    revision = undefined,
   }: {
     repoPath: string;
     number: number;
@@ -103,6 +104,12 @@
     onWorktreeOpened?: (message: string) => void;
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
+    /**
+     * The listing row's version (its `updated_at` and CI status). When the
+     * parent's background refresh sees it move, the detail reloads in place
+     * (checks, reviews, preflight) without resetting what the reader has open.
+     */
+    revision?: string;
   } = $props();
 
   const initialReviewDraftKey = untrack(() => prReviewDraftKey(repoPath, number));
@@ -362,8 +369,18 @@
     }
   }
 
+  /**
+   * What the detail is of, compared by value. Props are getters: a parent
+   * that passes a store member (`repoPath={$store.field}`) hands down a read
+   * of the whole store, which re-ran these effects — a reload, a reset Files
+   * tab, cleared preflight — on every unrelated publish. The effects key on
+   * this, and `load()` (which reads both props before its first await) runs
+   * untracked.
+   */
+  const detailKey = $derived(`${repoPath}:${number}`);
+
   $effect(() => {
-    void number;
+    void detailKey;
     overridePreflight = false;
     overrideReason = "";
     expandedCheckKey = null;
@@ -373,12 +390,24 @@
     preflightError = null;
     prOrder = null;
     prOrderError = null;
-    void load();
+    untrack(() => void load());
     return () => {
       inflight?.cancel();
       preflightGuard?.cancel();
       prOrderGuard?.cancel();
     };
+  });
+
+  // A moved listing revision reloads in place: no reset of the open tab, the
+  // expanded check or a typed override reason. `load()` cancels its own
+  // predecessor, so this needs no teardown, and the first run (the mount the
+  // effect above already loads for) is skipped.
+  let loadedRevision = untrack(() => revision);
+  $effect(() => {
+    const next = revision;
+    if (next === loadedRevision) return;
+    loadedRevision = next;
+    untrack(() => void load());
   });
 
   const open = $derived(detail?.state === "OPEN");
@@ -611,7 +640,7 @@
   }
 
   $effect(() => {
-    void `${repoPath}:${number}`;
+    void detailKey;
     diffGuard?.cancel();
     triageGuard?.cancel();
     activeTab = "overview";

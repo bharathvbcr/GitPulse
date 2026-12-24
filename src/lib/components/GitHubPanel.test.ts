@@ -95,7 +95,12 @@ describe("GitHubPanel silent background refresh", () => {
     // it; a minute's gh read for a pane nobody can see is pure cost.
     const effect = source.slice(source.indexOf("const repo = $currentRepoPath;\n    if (!repo ||"));
     const guard = effect.slice(0, effect.indexOf("createAdaptiveTimer("));
-    expect(guard).toContain('$interfaceStore.globalSurface !== "repository") return;');
+    expect(guard).toContain('globalSurface !== "repository") return;');
+    // Through a strictly-equal derived: a bare `$interfaceStore` read in the
+    // effect (or in the `isActive` the timer calls) restarted it per publish.
+    expect(guard).not.toContain("$interfaceStore");
+    expect(source).toContain("const globalSurface = $derived($interfaceStore.globalSurface);");
+    expect(source).toContain('createSurfaceActivity(() => globalSurface === "repository")');
   });
 
   it("claims neither loading nor the action banner, and yields to a read a person asked for", () => {
@@ -186,5 +191,50 @@ describe("GitHubPanel live-poll lifecycle contracts", () => {
     expect(syncAt).toBeGreaterThan(0);
     expect(driverAt, "the driver effect must be declared first").toBeLessThan(syncAt);
     expect(source).toContain("driver.dispose()");
+  });
+});
+
+describe("GitHubPanel keys its loads on the repository, not on every repoStore publish", () => {
+  // repoStore publishes a fresh object on every commit-message keystroke and
+  // status poll; `$repoStore.currentPath` inside an effect re-runs it on all
+  // of them. `$currentRepoPath` notifies only on a switch.
+  function effectAround(marker: string): string {
+    const at = source.indexOf(marker);
+    expect(at).toBeGreaterThan(-1);
+    const start = source.lastIndexOf("$effect(() => {", at);
+    return source.slice(start, source.indexOf("\n  });\n", at));
+  }
+
+  it("batches PR triage once per repository and listing", () => {
+    const effect = effectAround("void runPrTriageBatch(repoPath, payload)");
+    expect(effect).toContain("const repoPath = $currentRepoPath;");
+    expect(effect).not.toContain("$repoStore");
+  });
+
+  it("does not let an unrelated publish cancel the merge-order load behind a memo hit", () => {
+    const effect = effectAround("if (sig === lastPrOrderSig) return;");
+    expect(effect).toContain("const repoPath = $currentRepoPath;");
+    expect(effect).not.toContain("$repoStore");
+    // loadPrOrder runs synchronously inside that effect up to its first await.
+    const load = source.slice(source.indexOf("async function loadPrOrder"), source.indexOf("await invoke<PrOrderReport>"));
+    expect(load).not.toContain("$repoStore");
+  });
+
+  it("hands child panels a repository key that notifies only on a switch", () => {
+    // A member read passed as a prop is not memoized by the compiler: the
+    // child's prop getter reads the whole store, so PullRequestDetail reloaded
+    // and reset its Files tab, and FirebasePanel disarmed a deploy, per publish.
+    for (const child of ["PullRequestCreate", "PrOrchestrationPanel", "PullRequestDetail", "FirebasePanel"]) {
+      const tag = source.slice(source.indexOf(`<${child}`), source.indexOf("/>", source.indexOf(`<${child}`)));
+      expect(tag, child).toContain("repoPath={$currentRepoPath}");
+    }
+    expect(source).not.toContain("repoPath={$repoStore.currentPath}");
+  });
+
+  it("filters runs to the branch through a strictly-equal branch name", () => {
+    expect(source).toContain('runsOnBranch(runs, runsThisBranch ? (checkedOutBranch ?? "") : "")');
+    expect(source.indexOf("const checkedOutBranch = $derived($repoStore.currentBranch);")).toBeLessThan(
+      source.indexOf("const visibleRuns = $derived("),
+    );
   });
 });

@@ -489,7 +489,12 @@
     livePoll?.sync(authorised && anyInFlight(rolloutRows));
   });
 
-  const surface = createSurfaceActivity(() => $interfaceStore.globalSurface === "repository");
+  // `createAdaptiveTimer` reads `isActive()` inside the effect below; through a
+  // strictly-equal derived, so an unrelated interfaceStore publish (a fresh
+  // object per preference write) neither restarts the timer nor fires its
+  // immediate tick.
+  const globalSurface = $derived($interfaceStore.globalSurface);
+  const surface = createSurfaceActivity(() => globalSurface === "repository");
 
   $effect(() => {
     if (liveState.kind !== "live") return;

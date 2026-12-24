@@ -40,8 +40,9 @@ interface EffectRead {
   read: string;
 }
 
-/** Every `$repoStore` read inside an `$effect` / `$effect.pre` body. */
-function effectStoreReads(source: string): EffectRead[] {
+/** Every `$<store>` read (default `$repoStore`) inside an `$effect` / `$effect.pre` body. */
+function effectStoreReads(source: string, store = "repoStore"): EffectRead[] {
+  const pattern = new RegExp(`\\$${store}\\b[\\w.?]*`, "g");
   const reads: EffectRead[] = [];
   for (const block of scriptBlocks(source)) {
     const code = codeOnly(block.inner);
@@ -54,7 +55,7 @@ function effectStoreReads(source: string): EffectRead[] {
         else if (code[end] === ")") parens -= 1;
       }
       const body = code.slice(effect.index, end);
-      for (const read of body.matchAll(/\$repoStore\b[\w.?]*/g)) {
+      for (const read of body.matchAll(pattern)) {
         const at = block.innerStart + effect.index + (read.index ?? 0);
         reads.push({ line: source.slice(0, at).split("\n").length, read: read[0] });
       }
@@ -188,16 +189,14 @@ describe("array operations on $repoStore", () => {
   const KNOWN: Record<string, number> = {
     "App.svelte": 1,
     "lib/components/BlameViewer.svelte": 2,
-    "lib/components/BranchList.svelte": 6,
+    "lib/components/BranchList.svelte": 1,
     "lib/components/CommandPalette.svelte": 1,
     "lib/components/CommitComposer.svelte": 1,
-    "lib/components/ConflictEditor.svelte": 2,
-    "lib/components/DiffViewer.svelte": 1,
     "lib/components/FileViewer.svelte": 3,
     "lib/components/FleetView.svelte": 1,
     "lib/components/GitHubPanel.svelte": 2,
-    "lib/components/RepoPanel.svelte": 1,
-    "lib/components/RepoTabBar.svelte": 11,
+    "lib/components/RepoTabBar.svelte": 8,
+    "lib/components/RepoTabBarMenus.svelte": 3,
     "lib/components/TaskAgentPanel.svelte": 1,
     "lib/components/TaskBoard.svelte": 1,
     "lib/components/TerminalDock.svelte": 2,
@@ -296,5 +295,104 @@ describe("effects never read $repoStore", () => {
       ),
     );
     expect(offenders).toEqual([]);
+  });
+});
+
+/**
+ * graphStore and interfaceStore publish the same way: a fresh object for every
+ * change (a graph slice landing, a details read, any preference write, a pane
+ * resize). An effect reading `$graphStore.x` or `$interfaceStore.x` re-ran on
+ * all of them — a repainted commit canvas, a duplicate viewport IPC, every
+ * open terminal re-applying its settings. Effects read a `$derived` of the
+ * field instead.
+ */
+describe("effects never read $graphStore or $interfaceStore", () => {
+  it("finds the read in an effect and not in the derived beside it", () => {
+    const fixture = [
+      "<script>",
+      "  const head = $derived($graphStore.headId);",
+      "  $effect(() => { void head; void $graphStore.rows; });",
+      "  $effect(() => { void $interfaceStore.density; });",
+      "</script>",
+    ].join("\n");
+    expect(effectStoreReads(fixture, "graphStore")).toEqual([{ line: 3, read: "$graphStore.rows" }]);
+    expect(effectStoreReads(fixture, "interfaceStore")).toEqual([{ line: 4, read: "$interfaceStore.density" }]);
+  });
+
+  // A ratchet, per file and store; the list can only shrink. Empty: every
+  // effect reads a strictly-equal derived of the field it needs.
+  const KNOWN: Record<string, number> = {};
+
+  it("matches the known list: no new effect reads of either store", () => {
+    const found: Record<string, number> = {};
+    for (const file of svelteFiles(SRC)) {
+      const source = readFileSync(file, "utf8");
+      for (const store of ["graphStore", "interfaceStore"]) {
+        const count = effectStoreReads(source, store).length;
+        if (count > 0) found[`${rel(file)} $${store}`] = count;
+      }
+    }
+    expect(found).toEqual(KNOWN);
+  });
+});
+
+/**
+ * A store member passed straight to a child component is not memoized by the
+ * compiler: `repoPath={$repoStore.currentPath}` becomes a prop getter that
+ * reads the whole store, so every child effect reading the prop re-runs on
+ * each publish (PullRequestDetail reloaded and reset its Files tab,
+ * FirebasePanel disarmed a deploy, TaskBoard re-initialized). Hand children
+ * `$currentRepoPath` or a local `$derived` instead.
+ */
+describe("store members handed to child components", () => {
+  /** `<Child attr={$store.a.b}>` and `attr="…{$store.a}…"` on capitalized tags. */
+  function memberProps(source: string, stores: string): string[] {
+    const end = source.lastIndexOf("</script>");
+    const markup = end >= 0 ? source.slice(end) : source;
+    const found: string[] = [];
+    const tags = /<([A-Z][\w.]*)\b/g;
+    const member = new RegExp(
+      String.raw`([\w:-]+)=(?:\{\$(?:${stores})(?:\??\.\w+)+\}|"[^"]*\{\$(?:${stores})(?:\??\.\w+)+\}[^"]*")`,
+      "g",
+    );
+    let tag: RegExpExecArray | null;
+    while ((tag = tags.exec(markup)) !== null) {
+      let i = tag.index + tag[0].length;
+      for (let depth = 0; i < markup.length; i += 1) {
+        const c = markup[i];
+        if (c === "{") depth += 1;
+        else if (c === "}") depth -= 1;
+        else if (c === ">" && depth === 0) break;
+      }
+      for (const m of markup.slice(tag.index, i).matchAll(member)) found.push(`<${tag[1]}> ${m[1]}`);
+    }
+    return found;
+  }
+
+  it("finds a member prop and not a derived or memoized one", () => {
+    const fixture = [
+      "<script>const p = $derived($repoStore.currentPath);</script>",
+      '<A repoPath={$repoStore.currentPath} b={p} c={$repoStore.x ?? null} d="{$graphStore.y}/z" />',
+    ].join("\n");
+    expect(memberProps(fixture, "repoStore|graphStore")).toEqual(["<A> repoPath", "<A> d"]);
+  });
+
+  // What is left is presentational (a checkbox, a segment, a transient
+  // tooltip's label); the list can only shrink.
+  const KNOWN = [
+    "lib/components/CommitTable.svelte: <GraphNodeTooltip> hasMore",
+    "lib/components/CommitTable.svelte: <GraphNodeTooltip> mainlineName",
+    "lib/components/DiffViewer.svelte: <Checkbox> checked",
+    "lib/components/HistoryView.svelte: <GraphNotices> notices",
+    "lib/components/HistoryView.svelte: <SettingSegment> value",
+  ];
+
+  it("passes no new whole-store member read of repoStore or graphStore to a child", () => {
+    const found = svelteFiles(SRC)
+      .flatMap((file) =>
+        memberProps(readFileSync(file, "utf8"), "repoStore|graphStore").map((prop) => `${rel(file)}: ${prop}`),
+      )
+      .sort();
+    expect(found).toEqual(KNOWN);
   });
 });

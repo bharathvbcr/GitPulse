@@ -53,6 +53,10 @@
     untrack(() => syncBrowseFolderWithRepo(repo));
   });
 
+  // Compared by value: passed as `{$repoStore.selectedFilePath}` the prop is a
+  // whole-store read, re-evaluated down the tree on every keystroke and poll.
+  const selectedFile = $derived($repoStore.selectedFilePath);
+
   async function handleOpenRepo(repoRoot: string, relativePath: string | null) {
     clearExplorerBrowseFolder();
     const opened = await repoStore.openRepo(repoRoot);
@@ -191,7 +195,7 @@
   <div class="flex-1 min-h-0 overflow-hidden">
     <ExplorerRail
       repoPath={baseRepoPath}
-      selectedFile={$repoStore.selectedFilePath}
+      {selectedFile}
       revealRequest={$treeRevealRequest}
       onSelectFile={(path) => void handleOpenFile(path, null, null)}
       onPinFile={(path) => void handleOpenFile(path, null, null, true)}

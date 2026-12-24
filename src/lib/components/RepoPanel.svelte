@@ -151,7 +151,10 @@
   const fetchDeepenInvalid = $derived(parsedFetchDeepen === "invalid");
   let autoFetchOn = $state(false);
   let autoFetchMinutes = $state(DEFAULT_AUTO_FETCH_MINUTES);
-  const changedPaths = $derived([...new Set($repoStore.statuses.map((status) => status.path))]);
+  // Identity-compared, so the path list is rebuilt when the statuses change,
+  // not on every commit-message keystroke.
+  const panelStatuses = $derived($repoStore.statuses);
+  const changedPaths = $derived([...new Set(panelStatuses.map((status) => status.path))]);
   let previewKey = $state<string | null>(null);
   let preview = $state<DiffPayload | null>(null);
   let previewError = $state<string | null>(null);

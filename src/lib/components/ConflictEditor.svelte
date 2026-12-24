@@ -620,7 +620,10 @@
   import ConflictComparison from "./ConflictComparison.svelte";
 
   const contentRevisions = repoStore.contentRevisions;
-  let conflictedFiles = $derived($repoStore.statuses.filter(s => s.is_conflicted));
+  // Identity-compared: a walk of `$repoStore.statuses` here was a fresh array
+  // on every keystroke and status poll, re-running the selection effect below.
+  const conflictStatuses = $derived($repoStore.statuses);
+  let conflictedFiles = $derived(conflictStatuses.filter(s => s.is_conflicted));
   let operationState = $derived($repoStore.operation);
   let parked = $derived(operationState.operation !== null);
   let selectedFile = $state<string | null>(null);
@@ -630,12 +633,12 @@
   // place, so a deep proxy over it would only cost.
   let draft = $state.raw<ConflictDraft | null>(null);
   let sessionVersion = $state(0);
-  let retained = $derived.by(() => { sessionVersion; return $repoStore.currentPath ? conflictSessions.summaries($repoStore.currentPath) : []; });
+  let retained = $derived.by(() => { sessionVersion; return $currentRepoPath ? conflictSessions.summaries($currentRepoPath) : []; });
   let storageNotice = $state(conflictSessions.warning);
   let recoveryOpen = $state(false);
   let recoveryFile = $state<string | null>(null);
   let recoveryVersion = $state(0);
-  let recoveryDraft = $derived.by(() => { sessionVersion; return recoveryOpen && recoveryFile && $repoStore.currentPath ? conflictSessions.get($repoStore.currentPath, recoveryFile) : null; });
+  let recoveryDraft = $derived.by(() => { sessionVersion; return recoveryOpen && recoveryFile && $currentRepoPath ? conflictSessions.get($currentRepoPath, recoveryFile) : null; });
   let recoveryVersions = $derived(recoveryDraft ? recoveryDraft.recovery.length ? recoveryDraft.recovery : [{ snapshot: recoveryDraft.snapshot, state: recoveryDraft.state }] : []);
   let recoveryText = $derived(recoveryVersions[recoveryVersion] ? JSON.stringify(recoveryVersions[recoveryVersion], null, 2) : "");
   $effect(() => conflictSessions.subscribeWarning(value => { storageNotice = value; }));
@@ -1951,7 +1954,7 @@
       hint={parked ? "Review the staged changes below, then continue the operation above." : "No conflicted files are listed in this repository."} />
     {#if parked}
       <section class="staged-review" aria-label="Final staged review"><h3>Review staged changes</h3><p>Includes all staged files in this repository.</p>
-        <div class="review-files">{#each $repoStore.statuses.filter(file => file.is_staged) as file (file.path)}<button class="gp-btn" data-variant="ghost" data-size="sm" aria-pressed={reviewPath === file.path} onclick={() => reviewStaged(file.path)}>{file.path}</button>{/each}</div>
+        <div class="review-files">{#each conflictStatuses.filter(file => file.is_staged) as file (file.path)}<button class="gp-btn" data-variant="ghost" data-size="sm" aria-pressed={reviewPath === file.path} onclick={() => reviewStaged(file.path)}>{file.path}</button>{/each}</div>
         {#if reviewLoading}<p role="status">Loading staged diff…</p>{:else if reviewError}<p role="alert">{reviewError}</p><button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => reviewPath && reviewStaged(reviewPath)}>Try again</button>
         {:else if reviewDiff}{#if reviewDiff.truncated}<p role="status">Partial staged diff: {reviewDiff.truncation_reason ?? "the display limit was reached"}. Review the complete diff in Git before continuing.</p>{/if}<pre class="source-code">{reviewDiff.text || "No textual changes for this file. Check its status and Git mode."}</pre>{/if}
       </section>

@@ -348,7 +348,11 @@
   // the compact chip, so a failing gate is never out of sight. The bar stays
   // mounted, but 0 high, under the other surfaces, hence the surface term.
   let statusBarShown = $state(false);
-  const manviInStatusBar = $derived($interfaceStore.globalSurface === "repository" && statusBarShown);
+  // Strictly-equal: interfaceStore publishes a fresh object for every
+  // preference write, and the surface effects below must not re-run for
+  // a dock resize.
+  const globalSurface = $derived($interfaceStore.globalSurface);
+  const manviInStatusBar = $derived(globalSurface === "repository" && statusBarShown);
 
   // --- fleet keep-alive -----------------------------------------------------
   // Fleet is workspace-scoped, so it sits BESIDE the repository pane rather
@@ -356,7 +360,7 @@
   // Rendering Fleet as an {:else} of the repo block would destroy the
   // repository surface on every toggle, which kills the live terminal
   // PTY it contains and re-hydrates every open tab on the way back.
-  const fleetOpen = $derived($interfaceStore.globalSurface === "fleet");
+  const fleetOpen = $derived(globalSurface === "fleet");
   const shouldShedInactiveSurfaces = $derived(
     ($idleStage === "deep_shed" || $idleStage === "hibernating") && !isPromptOpen(),
   );
@@ -364,7 +368,7 @@
   let tasksMounted = $state(false);
   // A surface turned off in Settings → Features cannot stay the one on screen.
   $effect(() => {
-    const surface = $interfaceStore.globalSurface;
+    const surface = globalSurface;
     if (surface !== "repository" && surfaceDisabled(surface, $featureStore.disabled)) {
       interfaceStore.setGlobalSurface("repository");
     }
@@ -377,7 +381,7 @@
   // read and written under untrack: the effect re-runs on the surface and the
   // idle stage only, never on a flag it just wrote.
   $effect(() => {
-    const open = $interfaceStore.globalSurface === "tasks";
+    const open = globalSurface === "tasks";
     const shedNow = shouldShedInactiveSurfaces;
     return untrack(() => {
       if (open) {
@@ -413,7 +417,7 @@
     });
   });
   $effect(() => {
-    const open = $interfaceStore.globalSurface === "agents";
+    const open = globalSurface === "agents";
     const shedNow = shouldShedInactiveSurfaces;
     return untrack(() => {
       if (open) {
@@ -1566,6 +1570,9 @@
   onDestroy(() => graphScheduler.reset());
 
   const trustRequired = $derived($repoStore.trustRequired);
+  const graphRefScope = $derived($interfaceStore.graphRefScope);
+  const graphRefCap = $derived($interfaceStore.graphRefCap);
+  const graphCollapseLinearRuns = $derived($interfaceStore.graphCollapseLinearRuns);
   $effect(() => {
     graphScheduler.sync({
       path: trustRequired ? null : $currentRepoPath,
@@ -1575,9 +1582,9 @@
       // change to it re-arms a fetch through the same single owner as a
       // filter edit. Without it the setting was inert: the key never moved,
       // the scheduler saw an already-served request, and nothing reloaded.
-      refScope: $interfaceStore.graphRefScope,
-      refCap: $interfaceStore.graphRefCap,
-      collapseLinearRuns: $interfaceStore.graphCollapseLinearRuns,
+      refScope: graphRefScope,
+      refCap: graphRefCap,
+      collapseLinearRuns: graphCollapseLinearRuns,
     });
   });
 
@@ -1612,16 +1619,21 @@
 
   // Keyed on the resolved theme as well as the choice: each accent carries a
   // separate light and dark shade, so flipping theme has to rewrite it.
+  // Strictly-equal deriveds, so a write to any other preference does not
+  // rewrite the document.
+  const accent = $derived($interfaceStore.accent);
+  const reduceMotion = $derived($interfaceStore.reduceMotion);
+  const tabWidth = $derived($interfaceStore.tabWidth);
   $effect(() => {
-    applyAccent($interfaceStore.accent, $themeStore);
+    applyAccent(accent, $themeStore);
   });
 
   $effect(() => {
-    applyReduceMotion($interfaceStore.reduceMotion);
+    applyReduceMotion(reduceMotion);
   });
 
   $effect(() => {
-    applyTabWidth($interfaceStore.tabWidth);
+    applyTabWidth(tabWidth);
   });
 
   const currentBranch = $derived($repoStore.currentBranch);
@@ -1780,7 +1792,7 @@
   <LazyMount load={loadMaviBridge} name="Mavi bridge" />
 
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
-  <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
+  <div class="flex-1 flex flex-col min-h-0" class:hidden={globalSurface !== "repository"}>
   {#if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
     <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
@@ -1983,11 +1995,11 @@
     onShortcuts={() => (isShortcutsOpen = true)}
     onPermissions={() => void openSettingsSection("permissions")}
     onAgentSettings={() => void openSettingsSection("agents", "mcp-plugin")}
-    repositoryPath={$repoStore.currentPath} activeView={$repoStore.activeTab}
-    repositoryVisible={$interfaceStore.globalSurface === "repository"}
-    tasksOpen={$interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen}
+    repositoryPath={$currentRepoPath} {activeView}
+    repositoryVisible={globalSurface === "repository"}
+    tasksOpen={globalSurface === "tasks"} settingsOpen={isSettingsModalOpen}
     {fleetOpen}
-    agentsOpen={$interfaceStore.globalSurface === "agents"}
+    agentsOpen={globalSurface === "agents"}
     terminalOpen={terminalDockOpen} />
   {#if setupWizardMounted}
     <LazyMount load={loadSetupWizard} name="The setup wizard" />
@@ -1995,11 +2007,11 @@
 
   {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("tasks", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "tasks"} data-waylode-moddable="true" data-waylode-region="surface-tasks">
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={globalSurface !== "tasks"} data-waylode-moddable="true" data-waylode-region="surface-tasks">
         {#if tasksShed}
           <Skeleton variant="pane-shell" />
         {:else}
-          <LazyView load={loadTaskBoard} name="Tasks" props={{ active: $interfaceStore.globalSurface === "tasks", acceptsOpenRequests: true }} />
+          <LazyView load={loadTaskBoard} name="Tasks" props={{ active: globalSurface === "tasks", acceptsOpenRequests: true }} />
         {/if}
       </div>
     </svelte:boundary>
@@ -2021,11 +2033,11 @@
 
   {#if agentsMounted && !surfaceDisabled("agents", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("agents", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "agents"} data-waylode-moddable="true" data-waylode-region="surface-agents">
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={globalSurface !== "agents"} data-waylode-moddable="true" data-waylode-region="surface-agents">
         {#if agentsShed}
           <Skeleton variant="pane-shell" />
         {:else}
-          <LazyView load={loadAgentsView} name="Agents" props={{ active: $interfaceStore.globalSurface === "agents" }} />
+          <LazyView load={loadAgentsView} name="Agents" props={{ active: globalSurface === "agents" }} />
         {/if}
       </div>
     </svelte:boundary>

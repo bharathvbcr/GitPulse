@@ -1119,10 +1119,16 @@
 
   // --- selection and staging ----------------------------------------------
 
+  // Strictly-equal reads of the selection fields the rail and the staging
+  // checks walk: repoStore publishes a fresh object per keystroke and status
+  // poll, and a bare `$repoStore.statuses` walk here — and the rail below,
+  // whose path key sorts every entry — re-ran on each one.
+  const selectionKind = $derived($repoStore.selectionKind);
+  const repoStatuses = $derived($repoStore.statuses);
   let isWorkingTreeFile = $derived(
-    $repoStore.selectionKind === "file" &&
-      $repoStore.selectedCommitId === null &&
-      $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
+    selectionKind === "file" &&
+      currentCommitId === null &&
+      repoStatuses.some((s) => s.path === currentFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
 
@@ -1411,7 +1417,8 @@
   }
 
   const details = $derived($graphStore.selectedCommitDetails);
-  const activeParentIndex = $derived($repoStore.selectedCommitParentIndex ?? 1);
+  const selectedParentIndex = $derived($repoStore.selectedCommitParentIndex);
+  const activeParentIndex = $derived(selectedParentIndex ?? 1);
   const mergeParents = $derived(
     $repoStore.selectionKind === "commit" &&
       compareBase === null &&
@@ -1443,7 +1450,9 @@
   $effect(() => {
     const repo = $currentRepoPath;
     const commitId = currentCommitId;
-    const parentIndex = $repoStore.selectedCommitParentIndex;
+    // The strictly-equal derived, never `$repoStore.selectedCommitParentIndex`:
+    // a whole-store read re-ran this on every keystroke and status poll.
+    const parentIndex: number | null = selectedParentIndex;
     const fetchKey = commitId ? `${commitId}:${parentIndex ?? 1}` : null;
     void filesRetry;
     // Nothing to fetch when there is no commit, when the graph store's
@@ -1564,7 +1573,7 @@
       // from which ids are set read a range selection (`filePath` holding
       // `from...to`, no commit) as a worktree file, and offered the working
       // tree's files beside a branch comparison.
-      selectionKind: $repoStore.selectionKind,
+      selectionKind,
       // Only this change's own file list may be shown: a stale one from the
       // previously selected commit would offer files that are not in the diff
       // on screen.
@@ -1574,17 +1583,17 @@
           ? compareRead?.files?.truncated === true
           : details?.files_list_truncated === true,
       commitFilesTotal: compareKey !== null ? 0 : (details?.files_total_count ?? 0),
-      statuses: $repoStore.statuses,
+      statuses: repoStatuses,
     }),
   );
   const position = $derived(
-    railPosition(rail, $repoStore.selectedFilePath, $repoStore.selectedIsStaged),
+    railPosition(rail, currentFilePath, isStaged),
   );
   const prevFile = $derived(
-    stepFile(rail, $repoStore.selectedFilePath, $repoStore.selectedIsStaged, -1),
+    stepFile(rail, currentFilePath, isStaged, -1),
   );
   const nextFile = $derived(
-    stepFile(rail, $repoStore.selectedFilePath, $repoStore.selectedIsStaged, 1),
+    stepFile(rail, currentFilePath, isStaged, 1),
   );
 
   // --- History tab ----------------------------------------------------------
@@ -1596,8 +1605,8 @@
   const changeLabel = $derived.by(() => {
     const commitId = currentCommitId;
     if (!commitId) {
-      return $repoStore.selectionKind === "range" && $repoStore.selectedFilePath
-        ? `Range ${$repoStore.selectedFilePath}`
+      return selectionKind === "range" && currentFilePath
+        ? `Range ${currentFilePath}`
         : "Uncommitted changes";
     }
     const row = historyRows.find((r) => r.id === commitId || r.id.startsWith(commitId));
@@ -1609,7 +1618,7 @@
     compareBase !== null && currentCommitId ? compareLabel(compareBase, currentCommitId) : null,
   );
 
-  const hasRail = $derived(rail.entries.length > 0 || historyRows.length > 0 || $repoStore.currentPath !== null);
+  const hasRail = $derived(rail.entries.length > 0 || historyRows.length > 0 || $currentRepoPath !== null);
 
   // A3: layered blast over the files in this change set (no min_rung).
   let changeSetPathsKey = $derived(
@@ -2251,12 +2260,13 @@
     setTimeout(() => (copiedPatch = false), 1600);
   }
 
+  const graphSelectedCommit = $derived($graphStore.selectedCommit);
   let selectedGraphRow = $derived.by(() => {
-    const id = $repoStore.selectedCommitId;
+    const id = currentCommitId;
     if (!id) return null;
     return (
-      $graphStore.rows.find((row) => row.id === id) ??
-      ($graphStore.selectedCommit?.id === id ? $graphStore.selectedCommit : null)
+      historyRows.find((row) => row.id === id) ??
+      (graphSelectedCommit?.id === id ? graphSelectedCommit : null)
     );
   });
   let emptyCopy = $derived(
@@ -3221,8 +3231,8 @@
     {#if railOpen && hasRail}
       <DiffFileRail
         {rail}
-        currentPath={$repoStore.selectedFilePath}
-        currentIsStaged={$repoStore.selectedIsStaged}
+        currentPath={currentFilePath}
+        currentIsStaged={isStaged}
         {changeLabel}
         comparing={comparingLabel}
         onExitCompare={exitCompare}
@@ -3241,7 +3251,7 @@
             consumer="diff-history"
             idPrefix="diff-history"
             width={railWidth}
-            selectedCommitId={$repoStore.selectedCommitId}
+            selectedCommitId={currentCommitId}
             {compareBase}
             onOpenCommit={pickHistoryCommit}
             onCompare={compareCommits}

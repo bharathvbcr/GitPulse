@@ -301,9 +301,11 @@
    * the same repository only — a repository switch is the effect below's.
    */
   let seenHead: { repo: string | null; head: string | null } | null = null;
+  // Compared by value: graphStore publishes a fresh object per emission.
+  const graphHeadId = $derived($graphStore.headId);
   $effect(() => {
     const repo = $currentRepoPath;
-    const head = $graphStore.headId;
+    const head = graphHeadId;
     untrack(() => {
       const prev = seenHead;
       seenHead = { repo, head };

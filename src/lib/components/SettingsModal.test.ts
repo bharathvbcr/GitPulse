@@ -931,7 +931,9 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const tab = body.slice(body.indexOf('id="settings-tab-graph"'));
     const tag = tab.slice(0, tab.indexOf(">"));
     expect(tag).toContain(
-      asRendered("Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
+      asRendered(
+        "Commit graph\nGraph: Graph width, Refs drawn, Branch & remote cap, Collapse linear runs\nAuthors: Author avatars, GitHub profile pictures",
+      ),
     );
   });
 
@@ -952,5 +954,17 @@ describe("SettingsModal group pills and rail tooltips", () => {
     expect(dest).toContain("revealCard(card)");
     expect(source).toContain("requestedSetting = null");
     expect(source).toContain("void openDestination(section, setting)");
+  });
+});
+
+describe("SettingsModal custom editor template", () => {
+  it("re-syncs from the saved preference only when that preference changes", () => {
+    // A bare `$interfaceStore.preferredEditor` in the effect re-ran it on every
+    // preference write and put the saved template back over one being typed.
+    expect(source).toContain("const preferredEditor = $derived($interfaceStore.preferredEditor);");
+    const at = source.indexOf("    const pref = preferredEditor;");
+    expect(at).toBeGreaterThan(-1);
+    const effect = source.slice(source.lastIndexOf("$effect(() => {", at), source.indexOf("\n  });\n", at));
+    expect(effect).not.toContain("$interfaceStore");
   });
 });

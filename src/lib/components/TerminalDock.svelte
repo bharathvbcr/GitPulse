@@ -134,16 +134,23 @@
    * without taking the reader to the repository surface.
    */
   const openTabs = $derived($repoStore.openTabs);
+  // The hosting effect below reads this set, so it keeps its identity while
+  // its contents are unchanged: a fresh Set per evaluation re-ran that effect
+  // on every keystroke and status poll. It reads the identity-compared
+  // `openTabs`, never the whole store.
+  let awaitedHeld = new Set<string>();
   const awaited = $derived.by(() => {
     const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
     const next = new Set(
-      awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }),
+      awaitedTabIds(openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }),
     );
     for (const spawn of $pendingChildSpawns) {
       for (const tab of openTabs) {
         if (sameRepo(tab.path, spawn.repo_path, pathOpts)) next.add(tab.id);
       }
     }
+    if (next.size === awaitedHeld.size && [...next].every((id) => awaitedHeld.has(id))) return awaitedHeld;
+    awaitedHeld = next;
     return next;
   });
   $effect(() => {

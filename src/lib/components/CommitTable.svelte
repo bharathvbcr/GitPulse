@@ -128,7 +128,24 @@
   const renderer = new GraphRenderer(GRAPH_DENSITY_CONFIGS[get(interfaceStore).density]);
   const scheduler = createFrameScheduler();
 
-  let rowHeight = $derived(GRAPH_DENSITY_CONFIGS[$interfaceStore.density].rowHeight);
+  // Every store field the canvas, the windowing math or an effect below keys
+  // on is read through a strictly-equal derived. graphStore, repoStore and
+  // interfaceStore publish a fresh object per emission (repoStore on every
+  // commit-message keystroke and status poll), so a bare `$store.field`
+  // inside an effect or a derived re-runs it on every unrelated publish:
+  // a repaint, a duplicate viewport IPC, or a lane-width re-measure.
+  const uiDensity = $derived($interfaceStore.density);
+  const graphWidthMode = $derived($interfaceStore.graphWidthMode);
+  const timestampStyle = $derived($interfaceStore.timestampStyle);
+  const graphHandle = $derived($graphStore.graphHandle);
+  const graphMaxLane = $derived($graphStore.maxLane);
+  const graphCrossingEdges = $derived($graphStore.crossingEdges);
+  const graphHeadId = $derived($graphStore.headId);
+  const graphLoading = $derived($graphStore.isLoading);
+  const graphRefs = $derived($graphStore.refs);
+  const repoTags = $derived($repoStore.tags);
+
+  let rowHeight = $derived(GRAPH_DENSITY_CONFIGS[uiDensity].rowHeight);
 
   let gpuCtx: CanvasRenderingContext2D | null = null;
   let attachedCanvas: HTMLCanvasElement | null = null;
@@ -220,13 +237,13 @@
   // stable columns (the solver's interval allocation keeps width equal to
   // peak concurrent occupancy), so the gutter genuinely reaches every
   // branch — transient holes included — and never shifts under a hover.
-  let laneAreaWidth = $derived(renderer.measureWidth(filteredRows, $graphStore.maxLane));
+  let laneAreaWidth = $derived(renderer.measureWidth(filteredRows, graphMaxLane));
   let graphLayout = $derived(
     resolveGraphLayout({
       measuredLaneWidth: laneAreaWidth,
       avatarSlotWidth: avatarSlot.width,
       availableWidth: rootWidth,
-      widthMode: $interfaceStore.graphWidthMode,
+      widthMode: graphWidthMode,
     }),
   );
   let graphContentWidth = $derived(graphLayout.contentWidth);
@@ -346,7 +363,7 @@
     schedulePaint();
   }
 
-  let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  let refsByCommit = $derived(buildRefsByCommit(graphRefs, repoTags));
 
   let totalCommits = $derived($graphStore.totalRows || filteredRows.length);
 
@@ -488,7 +505,7 @@
   const repoSelectedId = $derived($repoStore.selectedCommitId);
   const graphSelectedId = $derived($graphStore.selectedCommit?.id ?? null);
   let currentId = $derived(
-    resolveCurrentCommitId(repoSelectedId, graphSelectedId, $graphStore.rows),
+    resolveCurrentCommitId(repoSelectedId, graphSelectedId, filteredRows),
   );
   let selectedCommitIds = $state<ReadonlySet<string>>(new Set());
   let selectionAnchorId = $state<string | null>(null);
@@ -808,8 +825,13 @@
 
   const selectedCommitId = $derived($repoStore.selectedCommitId);
   $effect(() => {
-    const handle = $graphStore.graphHandle;
+    const handle = graphHandle;
     const path = $currentRepoPath;
+    // A reload that lands with the same handle still resets the loaded
+    // window to the first slice; the rows' identity is what says so. The
+    // store keeps that identity across selection and detail publishes, and a
+    // slice already present costs no IPC (requestViewportRange skips it).
+    void filteredRows;
     if (!handle || !path) return;
     const count = Math.max(1, endIndex - startIndex);
     void graphStore.requestViewportRange(startIndex, count, path);
@@ -818,7 +840,7 @@
   $effect(() => {
     filteredRows;
     sliceStart;
-    $graphStore.crossingEdges;
+    graphCrossingEdges;
     startIndex;
     endIndex;
     containerHeight;
@@ -829,13 +851,16 @@
     // The canvas ring must not wait on the async diff round-trip: selecting
     // updates graphStore synchronously, repoStore's selectedCommitId only after
     // the diff resolves (or never, when it fails). Both are dependencies.
-    $graphStore.selectedCommit;
-    $graphStore.headId;
+    // Every store field below is a strictly-equal derived, never a bare
+    // store-field read: that tracks the whole store and repainted the canvas
+    // on every keystroke-driven repoStore publish.
+    graphSelectedId;
+    graphHeadId;
     $densityStore;
-    $interfaceStore.density;
-    $interfaceStore.showGraphAvatars;
-    $interfaceStore.graphWidthMode;
-    renderer.setGlobalDensity($interfaceStore.density);
+    uiDensity;
+    showAvatars;
+    graphWidthMode;
+    renderer.setGlobalDensity(uiDensity);
     // Density flips change the gutter width and can shift layout around it;
     // the cached pointer rects must not survive the shift or hit-testing
     // lands offset by exactly whatever moved. Same contract as the theme
@@ -868,7 +893,7 @@
 
   function stepCommitSelection(delta: 1 | -1): boolean {
     if (filteredRows.length === 0) return false;
-    const activeId = selectedCommitId ?? $graphStore.selectedCommit?.id ?? null;
+    const activeId = selectedCommitId ?? graphSelectedId;
     const currentIndex = activeId ? filteredRows.findIndex((r) => r.id === activeId) : -1;
     const nextIndex =
       currentIndex === -1
@@ -880,16 +905,16 @@
     if (!nextRow) return false;
     clearMultiSelection();
     repoStore.selectHistoryCommit(nextRow.id);
-    if (scrollEl) {
+    if (container) {
       const nextScrollTop = scrollTopForSteppedCommit({
         sliceStart,
         nextIndex,
         rowHeight,
-        scrollTop: scrollEl.scrollTop,
+        scrollTop: container.scrollTop,
         containerHeight,
       });
       if (nextScrollTop !== null) {
-        scrollEl.scrollTop = nextScrollTop;
+        container.scrollTop = nextScrollTop;
       }
     }
     return true;
@@ -898,7 +923,7 @@
   $effect(() => {
     if (typeof window === "undefined") return;
     const onKeymapAction = (rawEvent: Event) => {
-      if (rawEvent.defaultPrevented || !isSurfaceShortcutVisible(scrollEl)) return;
+      if (rawEvent.defaultPrevented || !isSurfaceShortcutVisible(container)) return;
       const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
       if (action === "git.graph_next" && stepCommitSelection(1)) {
         rawEvent.preventDefault();
@@ -907,7 +932,7 @@
       }
     };
     const onKeydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || !isSurfaceShortcutVisible(scrollEl)) return;
+      if (event.defaultPrevented || !isSurfaceShortcutVisible(container)) return;
       const macos = isMacOS();
       if (keymapStore.getState().leaderActive || keymapStore.isLeaderTrigger(event, macos)) return;
       const target = event.target as HTMLElement | null;
@@ -955,8 +980,8 @@
   let landedSignature = "";
   let wasLoading = false;
   $effect(() => {
-    const rows = $graphStore.rows;
-    const loading = $graphStore.isLoading;
+    const rows = filteredRows;
+    const loading = graphLoading;
     const path = $currentRepoPath;
     const signature = listFilterSignature;
     untrack(() => {
@@ -1222,7 +1247,7 @@
           <CommitRow
             {row}
             density={$densityStore}
-            timestampStyle={$interfaceStore.timestampStyle}
+            {timestampStyle}
             refs={refsByCommit.get(row.id) ?? []}
             isSelected={currentId === row.id}
             isMultiSelected={selectedCommitIds.size > 1 && selectedCommitIds.has(row.id)}
