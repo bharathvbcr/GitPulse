@@ -53,6 +53,8 @@ export interface CommitDraftStore extends Readable<string> {
   retain(openIds: Iterable<string>): void;
   /** Flushes any pending persisted write immediately (no-op when unpersisted). */
   flush(): void;
+  /** Gives the tab `tabId` a draft that was read before its folder moved. */
+  keep(tabId: string, text: string): void;
   /** Whether any tab currently holds a non-empty commit message draft. */
   hasDrafts(): boolean;
 }
@@ -161,6 +163,12 @@ export function createCommitDraftStore(options: CommitDraftStoreOptions = {}): C
     },
     flush() {
       writer?.flush();
+    },
+    keep(tabId, text) {
+      if (text === "" || drafts.has(tabId)) return;
+      drafts.set(tabId, text);
+      schedulePersist();
+      sync();
     },
     hasDrafts: () => drafts.size > 0,
   };

@@ -18,7 +18,7 @@ mod tests;
 
 use crate::engine::git_cli::{git_captured_with_stdin_timeout, without_lazy_fetch};
 use crate::engine::object_quarantine::{
-    conflict_of, BatchAnswer, MergeCandidate, ObjectQuarantine,
+    conflict_of, BatchAnswer, MergeCandidate, ObjectQuarantine, UNRELATED_HISTORIES,
 };
 use crate::engine::process::read_cancel::{self, CallerScope};
 use crate::engine::process::{is_deferred_under_load, BoundedRun};
@@ -423,7 +423,7 @@ impl<'r> Call<'r> {
     fn verdict(&self, planned: Planned, answers: &Answers) -> Option<MergeCandidate> {
         match planned {
             Planned::Unrelated => Some(MergeCandidate::Unknown {
-                reason: "refusing to merge unrelated histories".to_string(),
+                reason: UNRELATED_HISTORIES.to_string(),
             }),
             Planned::Contained(tree) => Some(MergeCandidate::Clean {
                 tree: tree.to_string(),

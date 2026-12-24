@@ -36,7 +36,7 @@ use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
 };
 use crate::engine::land_queue::{ScratchVerificationPolicy, ScratchVerifyOutcome};
-use crate::engine::object_quarantine::ObjectQuarantine;
+use crate::engine::object_quarantine::{parse_merge_tree_message_count, ObjectQuarantine};
 use crate::engine::process::{DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES};
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
@@ -256,6 +256,12 @@ pub(crate) struct QuarantinedMergeInspection {
     pub clean: bool,
     pub merged_tree_oid: String,
     pub conflicts: Vec<ExtractedConflictFile>,
+    /// Git also reports a conflict that leaves no file unmerged, so nothing in
+    /// `conflicts` stands for it, and settling all of them does not settle the
+    /// merge. Git does this when one side adds a file to a folder the other side
+    /// split between two new ones, and when a file is in the way of one that is
+    /// to follow a renamed folder.
+    pub conflict_without_file: bool,
 }
 
 /// Origin of a conflict resolution verdict.
@@ -1920,7 +1926,7 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
             &[
                 "merge-tree",
                 "--write-tree",
-                "--no-messages",
+                "--messages",
                 "-z",
                 ours_commit,
                 theirs_commit,
@@ -1951,11 +1957,12 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
             clean: true,
             merged_tree_oid,
             conflicts: Vec::new(),
+            conflict_without_file: false,
         });
     }
 
     let mut per_path: BTreeMap<String, Vec<MergeStageEntry>> = BTreeMap::new();
-    for field in fields {
+    for field in fields.by_ref() {
         if field.is_empty() {
             break;
         }
@@ -1986,6 +1993,9 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
                 oid: oid.to_string(),
             });
     }
+
+    let conflict_without_file =
+        per_path.is_empty() || names_conflict_without_file(fields, &per_path)?;
 
     let mut conflicts = Vec::with_capacity(per_path.len());
     for (path, mut stages) in per_path {
@@ -2025,7 +2035,32 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
         clean: false,
         merged_tree_oid,
         conflicts,
+        conflict_without_file,
     })
+}
+
+/// Whether one of git's messages is about a conflict in none of the `unmerged`
+/// files. The messages of `merge-tree -z` are each a number of paths, the paths,
+/// a kind and a text. Every kind of conflict begins with `CONFLICT`, one of them
+/// (`CONFLICT(directory rename unclear split)`) without a space after it.
+fn names_conflict_without_file<'a>(
+    mut fields: impl Iterator<Item = &'a [u8]>,
+    unmerged: &BTreeMap<String, Vec<MergeStageEntry>>,
+) -> Result<bool, CommandError> {
+    let mut found = false;
+    while let Some(count) = fields.next().filter(|count| !count.is_empty()) {
+        let count = parse_merge_tree_message_count(count)
+            .map_err(|e| CommandError::plain(e.to_string()))?;
+        let paths: Vec<&[u8]> = fields.by_ref().take(count).collect();
+        let (Some(kind), Some(_text)) = (fields.next(), fields.next()) else {
+            return Err("Malformed message in merge-tree output".into());
+        };
+        let has_file = paths
+            .iter()
+            .any(|path| std::str::from_utf8(path).is_ok_and(|path| unmerged.contains_key(path)));
+        found |= kind.starts_with(b"CONFLICT") && !has_file;
+    }
+    Ok(found)
 }
 
 /// Reads a single blob by OID inside `quarantine` (reading through `alternates`),
@@ -3161,6 +3196,7 @@ mod tests {
                 .unwrap();
         assert!(!inspection.clean);
         assert_eq!(inspection.conflicts.len(), 1);
+        assert!(!inspection.conflict_without_file, "{inspection:?}");
 
         let resolved_text =
             "use std::collections::HashMap;\nuse std::fs;\nuse std::io;\n\nfn main() {}\n";

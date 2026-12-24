@@ -199,6 +199,9 @@ pub enum TelemetryEvent {
     Osc7501Clear,
     Osc7501Probe,
     LoopbackUrl(String),
+    /// The shell integration's own report that the shell is at a prompt, with
+    /// the key the shell was started with (`OSC 6973 ; prompt ; <key>`).
+    ShellPrompt(String),
     /// Sticky DECSET/DECRST `?2004h` / `?2004l` bracketed paste mode state.
     BracketedPasteMode(bool),
     /// An interactive agent dialog is waiting on the user (see
@@ -646,6 +649,12 @@ impl Scanner {
                 }
                 None
             }
+            b"6973" => {
+                if let Some(key) = shell_prompt_key(&payload) {
+                    self.record_telemetry(TelemetryEvent::ShellPrompt(key));
+                }
+                None
+            }
             b"777" => osc777(&payload),
             b"7501" => {
                 if let Some(ev) = osc7501(&payload) {
@@ -1088,6 +1097,14 @@ fn hex_nibble(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+/// The key of an `OSC 6973 ; prompt ; <key>`: letters and digits, at most 64.
+fn shell_prompt_key(payload: &[u8]) -> Option<String> {
+    let key = std::str::from_utf8(payload).ok()?.strip_prefix("prompt;")?;
+    let plain =
+        !key.is_empty() && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphanumeric());
+    plain.then(|| key.to_owned())
 }
 
 /// Parses FinalTerm / Kitty / VS Code `OSC 133` prompt & command markers.

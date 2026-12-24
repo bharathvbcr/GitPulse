@@ -753,6 +753,15 @@ struct DiffTreePaths {
 /// `MAX_DIFF_PATHS_PER_LANE`, and where neither exact changed paths,
 /// file/directory prefixes, nor a possible directory rename collide may be
 /// skipped as provably disjoint.
+///
+/// Those three are enough. Git's merge takes a path that only one side changed
+/// from that side. A rename has a say only where the other side changed or lost
+/// the file that was renamed, or added one of the same new name, which is a
+/// shared path; or where it makes a directory count as renamed, which needs the
+/// directory gone from the side that renamed it and a file added under it on the
+/// other. A file in the way of a directory is a shared prefix. With
+/// `merge.renames` or `merge.directoryRenames` set, git does less of this and
+/// not more, so a skipped pair stays clean.
 fn build_candidate_pairs(
     repo: &Path,
     lanes: &[&WorktreeInfo],
@@ -1063,6 +1072,7 @@ fn prioritize_pairs(
 /// Runs one `git diff-tree --stdin -r -t --raw -z` to map each lane's HEAD OID
 /// to the paths it changed relative to `base_oid`. `-t` lists directories too,
 /// which is how a directory that is gone at the lane's HEAD is known.
+/// Submodules are listed whatever `.gitmodules` says.
 ///
 /// Returns `None` if the command fails, times out, or produces incomplete
 /// output so callers fail closed and verify pairs explicitly. When a single
@@ -1106,9 +1116,26 @@ fn collect_diff_tree_paths(
         return Some(HashMap::new());
     }
     let args: &[&str] = if base_oid.is_some() {
-        &["diff-tree", "--stdin", "-r", "-t", "--raw", "-z"]
+        &[
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "-t",
+            "--raw",
+            "-z",
+            "--ignore-submodules=none",
+        ]
     } else {
-        &["diff-tree", "--stdin", "--root", "-r", "-t", "--raw", "-z"]
+        &[
+            "diff-tree",
+            "--stdin",
+            "--root",
+            "-r",
+            "-t",
+            "--raw",
+            "-z",
+            "--ignore-submodules=none",
+        ]
     };
     let run = git_captured_with_stdin_timeout(repo, args, stdin.as_bytes(), remaining).ok()?;
     if !run.success || run.incomplete.is_some() {
@@ -1796,6 +1823,7 @@ fn diff_tree_paths_batch(
             "--name-only",
             "-z",
             "--always",
+            "--ignore-submodules=none",
         ],
         stdin.as_bytes(),
         remaining,
@@ -2380,6 +2408,54 @@ mod stream_tests {
         assert_eq!(report.disjoint_skipped, 2, "{report:?}");
         assert_eq!(report.items[0].a_path, renames.path);
         assert_eq!(report.items[0].b_path, adds_inside.path);
+    }
+
+    /// Two lanes move one submodule to different commits: that is a shared path,
+    /// whatever `.gitmodules` says.
+    #[test]
+    fn a_submodule_that_diffs_ignore_is_not_skipped() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        let text = |args: &[&str]| {
+            crate::engine::git_cli::git_text(&root, args)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let submodule_at = |digit: &str| {
+            let entry = format!("160000,{},sub", digit.repeat(40));
+            git_in(&root, &["update-index", "--add", "--cacheinfo", &entry]);
+        };
+        write(
+            &root,
+            ".gitmodules",
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+        );
+        git_in(&root, &["add", ".gitmodules"]);
+        submodule_at("1");
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let base_oid = text(&["rev-parse", "HEAD"]);
+        let lane = |name: &str, digit: &str| {
+            submodule_at(digit);
+            let tree = text(&["write-tree"]);
+            let head = text(&["commit-tree", &tree, "-p", &base_oid, "-m", name]);
+            make_synthetic_wt(&root, name, head, false)
+        };
+        let two = lane("two", "2");
+        let three = lane("three", "3");
+        submodule_at("1");
+
+        let refs = [&two, &three];
+        let report = merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, TOTAL_BUDGET);
+        assert_eq!(report.disjoint_skipped, 0, "{report:?}");
+        assert_eq!(report.conflict, 1, "{report:?}");
+        assert_eq!(
+            report.items[0].verdict,
+            MergeCandidate::Conflict {
+                paths: vec!["sub".into()],
+                paths_total: 1,
+            }
+        );
     }
 
     #[test]

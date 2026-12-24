@@ -177,6 +177,7 @@ fn serve(
                     pid: std::process::id(),
                     sessions: 1,
                     encrypts_saved_output: true,
+                    reports_prompts: true,
                 })
             }
             Request::List => {
@@ -896,6 +897,7 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
                                     pid: std::process::id(),
                                     sessions: 1,
                                     encrypts_saved_output: true,
+                                    reports_prompts: true,
                                 })
                                 .unwrap(),
                             ),

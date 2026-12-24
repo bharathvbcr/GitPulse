@@ -442,10 +442,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       const rustEngine = rustWanted && !fallback;
       /** The lines the Rust engine has looked for links in; xterm does it while the pointer moves. */
       let answeredLines = null;
+      /** `still` keeps the copy of the Rust engine's rows as it is; xterm's rows need none. */
+      let rowsMirror = null;
       if (rustEngine) {
         const mirror = await import("./rustRowsMirror.ts");
         mirror.mirrorRustRows();
-        ({ answeredLines } = mirror);
+        ({ answeredLines, mirror: rowsMirror } = mirror);
       }
       /** The terminal workers the page started, so that one can be made to fall silent. */
       const terminalWorkers = [];
@@ -495,7 +497,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
        */
       const pointAt = (needle, offsetInNeedle = 0) => {
         const row = visible(".xterm-rows > div").find((el) => el.textContent.includes(needle));
-        if (!row) throw new Error(`no rendered row contains ${needle}`);
+        if (!row) throw new Error(`no rendered row contains ${needle}: ${JSON.stringify([visible("[data-grid]").map((el) => el.dataset.grid), visible(".xterm-rows > div").map((el) => el.textContent.slice(0, 60))])}`);
         const target = row.textContent.indexOf(needle) + offsetInNeedle;
         const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
         let seen = 0;
@@ -969,8 +971,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await mouse("mouseup", htmlEnd, { button: 0, buttons: 0 });
             await wait(120);
 
+            // The release may open the file it was over, and the terminal then gets narrower: a click is on what stands still.
+            {
+              const where = () => { const { clientX, clientY } = pointAt("badge.svg", 2); return JSON.stringify([clientX, clientY, visible(".xterm-screen")[0].getBoundingClientRect(), visible(".xterm-rows > div").map((el) => el.textContent)]); };
+              for (let last = "", since = performance.now(), end = since + 10_000; performance.now() < end && performance.now() - since < 600; await wait(50)) { const now = where(); if (now !== last) { last = now; since = performance.now(); } }
+            }
             const badgePt = pointAt("badge.svg", 2);
             const termScreen = visible(".xterm-screen")[0];
+            const svgEvents = sinceNow();
             termScreen.dispatchEvent(new MouseEvent("contextmenu", {
               bubbles: true,
               cancelable: true,
@@ -978,8 +986,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               clientX: badgePt.clientX,
               clientY: badgePt.clientY,
             }));
-            await wait(150);
-            const svgCtxMenu = visible('[data-testid="terminal-viewport-context-menu"]')[0];
+            const svgCtxMenu = await waitFor(() => visible('[data-testid="terminal-viewport-context-menu"]')[0], 5000);
+            await waitFor(() => svgCtxMenu?.querySelector('[data-testid="terminal-ctx-svg-preview"]'));
             const hasSvgItems = Boolean(
               svgCtxMenu?.querySelector('[data-testid="terminal-ctx-svg-preview"]') &&
               svgCtxMenu?.querySelector('[data-testid="terminal-ctx-svg-split"]') &&
@@ -988,7 +996,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               svgCtxMenu.textContent.includes("badge.svg")
             );
             check("right-clicking bare badge.svg offers SVG Preview/Split/Code actions even while an HTML path is selected",
-              () => hasSvgItems);
+              () => hasSvgItems, () => JSON.stringify({ menu: svgCtxMenu?.textContent ?? null, attached: Boolean(svgCtxMenu?.isConnected), events: svgEvents() }));
 
             // The same with the rows between two positions (terminal/scrollFeel.ts): in its upper and lower part the
             // row under the pointer is the one on screen there, not the one at rest there. The shift is put on by
@@ -1045,8 +1053,46 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             if (filePane()) {
               const svgPaneTab = document.getElementById(`terminal-tab-${filePane().dataset.terminalFilePane}`);
               svgPaneTab?.parentElement?.querySelector('button[aria-label^="Close "]')?.click();
+              await settled(() => !filePane(), 5000);
               await wait(400);
             }
+
+            // A right-click asks about what is on the screen now, not about what was there when the pointer last moved.
+            // On the other screen, so that the text the rest of this page reads stays. The cursor is parked on an empty
+            // row: the fixture's shell repaints its prompt there after a resize, which may still come.
+            for (const id of sessions.keys()) await output(id, "\x1b[?1049h\x1b[2J\x1b[3;1Hplainword stands here\x1b[6;1H");
+            await point("plainword", 2);
+            await wait(300);
+            const plainSpot = pointAt("plainword", 2);
+            if (rowsMirror) rowsMirror.still = true;
+            for (const id of sessions.keys()) await output(id, "\x1b[3;1Hbadge.svg stands here\x1b[6;1H");
+            if (!rowsMirror) await settled(() => visible(".xterm-rows > div").some((el) => el.textContent.includes("badge.svg stands")), 10_000);
+            visible(".xterm-screen")[0].dispatchEvent(new MouseEvent("contextmenu", { ...plainSpot, bubbles: true, cancelable: true, button: 2 }));
+            const freshMenu = await waitFor(() => visible('[data-testid="terminal-viewport-context-menu"]')[0], 5000);
+            const freshText = freshMenu?.textContent ?? null;
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+            await waitFor(() => visible('[data-testid="terminal-viewport-context-menu"]').length === 0);
+            // The Rust engine is asked for the rows first. A key held down for the click repeats meanwhile and is part of it.
+            const askMenu = () => visible(".xterm-screen")[0].dispatchEvent(new MouseEvent("contextmenu", { ...plainSpot, bubbles: true, cancelable: true, button: 2 }));
+            askMenu();
+            for (const key of ["Control", "Shift", "Alt", "Meta"]) document.body.dispatchEvent(new KeyboardEvent("keydown", { key, repeat: true, bubbles: true }));
+            const heldMenu = Boolean(await waitFor(() => visible('[data-testid="terminal-viewport-context-menu"]')[0]));
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+            await waitFor(() => visible('[data-testid="terminal-viewport-context-menu"]').length === 0);
+            // A click elsewhere is the later word.
+            let overtaken = true;
+            if (rustEngine) {
+              askMenu();
+              document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+              await wait(800);
+              overtaken = visible('[data-testid="terminal-viewport-context-menu"]').length === 0;
+            }
+            if (rowsMirror) rowsMirror.still = false;
+            for (const id of sessions.keys()) await output(id, "\x1b[?1049l");
+            await wait(300);
+            check("a right-click names the file that was printed since the pointer last moved", () => Boolean(freshText?.includes("badge.svg")), () => JSON.stringify(freshText));
+            check("a modifier key held down for a right-click does not keep the menu away", () => heldMenu);
+            check("a click elsewhere keeps a menu from opening late", () => overtaken);
           }
 
           check("linkification writes nothing to the shell", () => report.writes === writesBefore);
@@ -1108,11 +1154,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await hover("emoji.example", 2);
             check("a link after an emoji still names its own target", () => footer().includes("Open https://emoji.example/w in your browser"), () => hovered("emoji.example", 2));
             button("Find in terminal").click(); await wait();
-            await input("emojineedle"); check(`text after an emoji is found (status ${JSON.stringify(status())})`, () => status() === "1 of 1");
+            await input("emojineedle"); await statusSettles("1 of 1"); check(`text after an emoji is found (status ${JSON.stringify(status())})`, () => status() === "1 of 1");
             await press(label("Find in terminal output"), "Escape");
             void output("fixture-1", "\u001b[?1049l");
-            await wait();
-            check("leaving the alternate screen restores the main one", () => visible(".xterm-rows > div").some((row) => row.textContent.includes("needle end")));
+            const mainScreen = () => visible(".xterm-rows > div").some((row) => row.textContent.includes("needle end"));
+            await settled(mainScreen, 5000);
+            check("leaving the alternate screen restores the main one", mainScreen, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.slice(0, 60))));
           }
 
           // ---- OSC 52 consent (spec 004 T-04). fixture-1's foreground is the
@@ -1784,13 +1831,17 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const writesBeforeProbe = written.length;
             await output("fixture-1", "\u001b]7700;frames-start\u0007");
             await wait(500);
+            // It counts the time between frames, so it needs some, however long they take.
+            for (let i = 0; i < 5; i += 1) await new Promise(requestAnimationFrame);
             await output("fixture-1", "\u001b]7700;frames-stop\u0007");
+            const answers = () => written.slice(writesBeforeProbe).filter((data) => data.startsWith("\u001b]7700;frames;"));
+            await settled(() => answers().length > 0, 5000);
             await wait();
-            const replies = written.slice(writesBeforeProbe).filter((data) => data.startsWith("\u001b]7700;frames;"));
+            const replies = answers();
             check("the frame probe answers a stop through the PTY, once", () => {
               if (replies.length !== 1) throw new Error(`${replies.length} replies: ${JSON.stringify(replies)}`);
               return /^\u001b\]7700;frames;n=[1-9]\d*;dropped=\d+;fraction=[\d.]+;period=[\d.]+;p50=[\d.]+;p95=[\d.]+;ms=\d+\u0007$/.test(replies[0]);
-            });
+            }, () => JSON.stringify(replies));
             check("the probe's sequences draw nothing on the grid",
               () => !visible(".xterm-rows").some((rows) => /7700|frames/.test(rows.textContent ?? "")));
             // The reply above is this block's own write, not a control's.
@@ -2061,6 +2112,42 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const ownBefore = ownWidth();
             await ownNamed("a much longer title of the active tab");
             check("the active tab stays in view when its own title gets longer", () => inView() && ownWidth() > ownBefore + 10, () => JSON.stringify([ownBefore, ownWidth(), stripPlaces()]));
+            // A scroll closes an open menu, so the strip waits with bringing the tab back until the menu is closed.
+            {
+              await named("x");
+              const card = visible('[role="tab"][aria-selected="true"]')[0].closest("[data-terminal-tab]"), spot = card.getBoundingClientRect();
+              const events = sinceNow();
+              card.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: spot.left + 12, clientY: spot.bottom + 2 }));
+              const menu = await waitFor(() => visible('[data-testid="terminal-tab-context-menu"]')[0]);
+              await named("a much longer title of this tab");
+              await wait(600);
+              const stayed = Boolean(menu?.isConnected), pushed = !inView();
+              document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+              await waitFor(() => visible('[data-testid="terminal-tab-context-menu"]').length === 0);
+              await still(inView);
+              const seen = events();
+              check("a tab's menu stays open while a title pushes the active tab out of view, which comes back after it", () => stayed && pushed && inView(), () => JSON.stringify([stayed, pushed, stripPlaces(), seen]));
+            }
+            // An agent closes the tab whose menu is open: the menu is over, and the strip follows again.
+            {
+              const gone = `fixture-${report.spawned - 1}`;
+              const goner = () => [...stripEl.querySelectorAll("[data-terminal-tab]")].find((el) => el.textContent.includes("closed by an agent"));
+              await title(gone, "closed by an agent");
+              await waitFor(goner, 10_000);
+              const spot = goner().getBoundingClientRect();
+              goner().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: spot.left + 12, clientY: spot.bottom + 2 }));
+              const opened = Boolean(await waitFor(() => visible('[data-testid="terminal-tab-context-menu"]')[0]));
+              const { emit } = await import("@tauri-apps/api/event");
+              const { killed } = report, origins = [...(report.killOrigins ?? [])];
+              await emit("terminal-child-closed", { id: gone, parent_session_id: own, repo_path: sessions.get(gone) });
+              const closed = await waitFor(() => !goner() && visible('[data-testid="terminal-tab-context-menu"]').length === 0, 10_000);
+              await named("x");
+              await named("a much longer title of this tab");
+              await settled(inView, 3000);
+              check("the strip follows the active tab again once the tab whose menu was open is closed from outside", () => opened && closed && inView(), () => JSON.stringify([opened, closed, stripPlaces()]));
+              // The page lets go of the session that ended. The checks below count only what they close.
+              Object.assign(report, { killed, killOrigins: origins });
+            }
             // The tabs before it get narrower and as wide again in one frame, and the strip is measured in between: the
             // browser pushes it back to the shorter end. All the app can see is that the strip moved, and nobody moved it.
             {
@@ -3738,6 +3825,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
        * Wait until a DOM/store predicate turns truthy so Chromium and WebKit
        * timing differences on layout, DragEvent, and OSC frames stay deterministic.
        */
+      /** What could have closed a menu since now: each scroll, resize and focus event, with its ms and where it was. */
+      function sinceNow() {
+        const from = performance.now(), seen = [];
+        const name = (at) => at === window ? "window" : at === document ? "document" : `${at.tagName?.toLowerCase()}.${String(at.className?.baseVal ?? at.className ?? "").split(" ")[0]}`;
+        const note = (event) => { if (seen.length < 30) seen.push(`${Math.round(performance.now() - from)} ${event.type} ${name(event.target)}`); };
+        const kinds = ["scroll", "resize", "focusin", "focusout", "blur"];
+        for (const kind of kinds) window.addEventListener(kind, note, { capture: true, passive: true });
+        return () => { for (const kind of kinds) window.removeEventListener(kind, note, { capture: true }); return seen; };
+      }
       async function waitFor(predicate, timeoutMs = 2000, stepMs = 40) {
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
@@ -4335,12 +4431,21 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           });
 
           // Right-click tab context menu + keyboard focus + Escape dismissal
-          groupedTabCard.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: gRect.left + 12, clientY: gRect.bottom + 2 }));
+          // The strip may still bring the moved tab into view, some frames after the drop (dom/stripFollow.ts), and
+          // the menu closes when it scrolls.
+          for (let last = "", same = 0, end = performance.now() + 5000; same < 30 && performance.now() < end;) {
+            await new Promise(requestAnimationFrame);
+            const at = JSON.stringify(groupedTabCard.getBoundingClientRect());
+            same = at === last ? same + 1 : 0;
+            last = at;
+          }
+          const menuSpot = groupedTabCard.getBoundingClientRect(), menuEvents = sinceNow();
+          groupedTabCard.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: menuSpot.left + 12, clientY: menuSpot.bottom + 2 }));
           const ctxMenu = await waitFor(() => visible('[data-testid="terminal-tab-context-menu"]')[0]);
           await waitFor(() => ctxMenu && ctxMenu.contains(document.activeElement));
           const firstFocusedMenuItem = document.activeElement;
           ctxMenu?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", code: "ArrowDown", bubbles: true, cancelable: true }));
-          await wait(30);
+          await waitFor(() => document.activeElement !== firstFocusedMenuItem);
           const secondFocusedMenuItem = document.activeElement;
           check("G4: right-clicking a tab opens the portaled tab context menu with keyboard focus and ArrowDown navigation", () => {
             const menuText = ctxMenu?.textContent ?? "";
@@ -4352,7 +4457,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               Boolean(secondFocusedMenuItem && ctxMenu?.contains(secondFocusedMenuItem)) &&
               secondFocusedMenuItem !== firstFocusedMenuItem
             );
-          });
+          }, () => JSON.stringify({ menu: ctxMenu?.textContent ?? null, attached: Boolean(ctxMenu?.isConnected), first: firstFocusedMenuItem?.textContent?.slice(0, 40), second: secondFocusedMenuItem?.textContent?.slice(0, 40), pageFocus: document.hasFocus(), events: menuEvents() }));
           document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
           await waitFor(() => visible('[data-testid="terminal-tab-context-menu"]').length === 0);
 
@@ -4945,6 +5050,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               await wait(80);
               const dockKeptBeside = hasTab("lib.ts") && hasTab("main.ts");
               const dockTabsSeen = tabNames().join(" | ");
+              // A line typed after a file name goes to the pane that opens the file.
+              const dockField = dockAside?.querySelector("input[type='text']");
+              if (dockField) {
+                dockField.focus(); dockField.value = "src/main.ts:2"; dockField.dispatchEvent(new Event("input", { bubbles: true })); await wait(80);
+                dockField.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+              }
+              const cursorSeen = () => visible('[role="tabpanel"]').map((el) => /Ln \d+, Col \d+/.exec(el.textContent ?? "")?.[0]).filter(Boolean).join(" | ");
+              await waitFor(() => /Ln 2, /.test(cursorSeen())).catch(() => {});
+              check(`a line typed in the docked explorer is the line its pane shows (${cursorSeen()})`, () => /Ln 2, /.test(cursorSeen()));
 
               // The explorer inside the kept lib.ts pane: its single click opens
               // beside the pane rather than replacing the kept file.
@@ -5909,40 +6023,80 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             for (let i = 3; i < data.length; i += 4) if (data[i] > 64) count += 1;
             return count;
           };
-          /** Whether the picture is a screen of M: 190 cells with at least a fifth of each inked. A screen of dots, or one line, has far less. */
-          const dark = () => {
-            const [width, height] = (pane()?.querySelector(".xterm-rows")?.dataset.cell ?? "").split("x").map(Number);
-            const canvas = pane()?.querySelector("canvas");
-            const scale = canvas?.clientWidth ? canvas.width / canvas.clientWidth : 1;
-            return ink() > 190 * width * height * scale * scale * 0.2;
-          };
           let round = 0;
-          /** Whether the screen each terminal was last given was one of M. */
-          const wasDark = new Map();
-          /**
-           * Shows each terminal in turn and prints a full screen to it, dark and light by turns: those whose picture did not get it.
-           * What it held must be drawn before the next screen is printed, and the next screen is told from it by how much is inked,
-           * not by a change from whatever the canvas had at that moment: a canvas shown again keeps its last picture until the worker draws.
-           */
+          const screen = (id, dark) => `\x1b[2J\x1b[H${id} before the view, round ${round}${`\r\n${(dark ? "M" : ".").repeat(38)}`.repeat(5)}`;
+          /** The ink of the dark and of the light screen, measured once: what any terminal must show for them. */
+          const target = {};
+          // A cursor that blinks or loses the focus is less than a tenth of either.
+          const shows = (dark) => { const now = ink(); return Math.abs(now - target[dark]) < target[dark] * 0.15; };
+          const measure = async () => {
+            await show(ids[0]);
+            for (const dark of [true, false]) {
+              printTo(ids[0], screen(ids[0], dark));
+              // The picture is there when it holds still; a slow machine may take a while to draw the first.
+              await wait(1000);
+              for (let last = -1, same = 0, end = performance.now() + 10_000; same < 5 && performance.now() < end; await wait(50)) { const now = ink(); same = now === last ? same + 1 : 0; last = now; }
+              target[dark] = ink();
+            }
+          };
+          /** Shows each terminal in turn and prints a full screen to it, dark and light by turns: those whose picture did not get it. */
           const standing = async (some) => {
             round += 1;
-            const still = [];
+            const still = [], dark = round % 2 === 1;
             for (const id of some) {
               const shown = await show(id);
-              const held = await until(() => ink() > 0 && dark() === (wasDark.get(id) ?? false), 3000);
-              const before = ink();
-              printTo(id, `\x1b[2J\x1b[H${id} before the view, round ${round}${`\r\n${(round % 2 ? "M" : ".").repeat(38)}`.repeat(5)}`);
-              const drawn = await until(() => ink() > 0 && dark() === !!(round % 2), 3000);
-              wasDark.set(id, !!(round % 2));
-              if (!shown || !held || !drawn || pane()?.dataset.engine !== "rust") still.push([id, shown, held, drawn, pane()?.dataset.engine, before, ink()]);
+              printTo(id, screen(id, dark));
+              const drawn = await until(() => shows(dark), 8000);
+              if (!shown || !drawn || pane().dataset.engine !== "rust") still.push([round, id, shown, drawn, pane()?.dataset.engine, ink(), target]);
             }
             return still;
           };
+          await measure();
+          check("a dark and a light screen can be told apart", () => target[false] > 0 && target[true] > target[false] * 2, () => JSON.stringify(target));
           const five = await standing(ids.slice(0, 5));
           const again = await standing(ids.slice(0, 5));
           check("five terminals each show what is printed next, also when the first ones are shown again", () => five.length === 0 && again.length === 0, () => JSON.stringify({ five, again }));
           const eight = [...await standing(ids), ...await standing(ids)];
           check("so do eight", () => eight.length === 0, () => JSON.stringify(eight));
+          // What came while a terminal was hidden is there when it is shown again, with nothing more printed. Until its next
+          // frame the canvas still holds the picture from before: in the report, the ms and frames that took.
+          {
+            round += 1;
+            const dark = round % 2 === 1, late = [], took = [];
+            await show(ids[7]);
+            for (const id of ids.slice(0, 7)) printTo(id, screen(id, dark));
+            await wait(300);
+            for (const id of ids.slice(0, 7)) {
+              tabOf(id).click();
+              const from = performance.now();
+              let frames = 0;
+              for (; !(tabOf(id).getAttribute("aria-selected") === "true" && pane()?.querySelector("canvas") && text().includes(`${id} before the view`) && shows(dark)) && performance.now() - from < 8000; frames += 1) await new Promise(requestAnimationFrame);
+              took.push([id, Math.round(performance.now() - from), frames]);
+              if (!shows(dark)) late.push([id, ink(), target]);
+            }
+            check(`output that came while a terminal was hidden is shown when it is, with nothing more printed (${took.map(([, ms, frames]) => `${ms} ms, ${frames} frames`).join("; ")})`, () => late.length === 0, () => JSON.stringify(late));
+          }
+          // A terminal's menu acts on that terminal. So it goes with it, and one still waiting for its rows does not come.
+          {
+            const menu = () => visible('[data-testid="terminal-viewport-context-menu"]').length;
+            const rightClick = () => {
+              const screen = visible(".xterm-screen")[0], { left, top } = screen.getBoundingClientRect();
+              screen.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: left + 20, clientY: top + 8 }));
+            };
+            // The tab is switched as an agent does it: `click()` presses no pointer and no key, which would close a menu.
+            await show(ids[0]);
+            rightClick();
+            tabOf(ids[1]).click();
+            const early = menu();
+            await wait(900);
+            const late = menu();
+            await show(ids[0]);
+            rightClick();
+            const opened = await until(() => menu() === 1, 5000);
+            tabOf(ids[1]).click();
+            const left = await until(() => menu() === 0, 3000);
+            check("a terminal's menu neither opens nor stays once another terminal is on the screen", () => early === 0 && late === 0 && opened && left, () => JSON.stringify([early, late, opened, left]));
+          }
           // Hidden for half a minute, a terminal gives its context back.
           await wait(32000);
           const parked = [...await standing(ids), ...await standing(ids)];
@@ -6011,7 +6165,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       if (params.has("check")) {
         // Mount first, on a real predicate rather than a stopwatch: a slow
         // runner otherwise starts the checks against an empty page.
-        const mounted = Date.now() + 15000;
+        // On a busy machine the modules alone can take most of a minute. Giving up ends no run: the browser then
+        // sits there until the run's own deadline.
+        const mounted = Date.now() + 120_000;
         while (!visible('[aria-label="Find in terminal"]').length) {
           if (Date.now() > mounted) throw new Error("terminal panel did not mount");
           await wait(50);

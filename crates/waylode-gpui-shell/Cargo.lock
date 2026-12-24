@@ -1390,6 +1390,7 @@ dependencies = [
 name = "dc-lappi"
 version = "0.2.5"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
 ]

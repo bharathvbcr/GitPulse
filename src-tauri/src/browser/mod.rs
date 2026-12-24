@@ -122,7 +122,7 @@ const BROWSE_HELLO: std::time::Duration = std::time::Duration::from_secs(2);
 /// request; the window then opens the repository and the tab. The URL is
 /// checked here and again by the app.
 pub fn ask_app_to_browse(dir: &std::path::Path, repo: &str, url: &str) -> Result<(), String> {
-    policy::check_url(url, policy::reach())?;
+    policy::check_agent_url(url)?;
     #[cfg(target_os = "macos")]
     {
         use crate::desktop::instance::{reach_owner, Request};

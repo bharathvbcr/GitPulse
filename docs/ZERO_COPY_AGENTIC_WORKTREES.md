@@ -45,7 +45,7 @@ flowchart TB
     subgraph Shared["Shared Git & DevMap Substrates (Single Copy on Disk)"]
         ODB["<code>&lt;git-common-dir&gt;/objects</code><br/>Shared Git ODB"]
         AnchorDB["<code>&lt;git-common-dir&gt;/devmap/bases/gen-&lt;G&gt;-&lt;head12&gt;-&lt;src8&gt;/</code><br/>Sealed (<code>0444</code>) <code>base.sqlite</code> + mmap <code>base.sqlite.csr</code>"]
-        BuildCache["<code>&lt;git-common-dir&gt;/gitpulse/build-cache/</code><br/>Blake3 <code>direct/</code> manifests + CoW <code>blobs/</code>"]
+        BuildCache["<code>&lt;state dir&gt;/build-cache/</code><br/>Blake3 <code>direct/</code> manifests + CoW <code>blobs/</code>"]
         AgentBus["<code>&lt;git-common-dir&gt;/gitpulse/lanes/</code><br/>Atomic <code>claims.json</code> + <code>messages.json</code> ring"]
     end
 
@@ -114,12 +114,12 @@ flowchart LR
   - Active agent processes (Claude Code, Codex, Antigravity) are tracked via host load process scanning ([`live_sessions.rs`](../src-tauri/src/insights/live_sessions.rs#L1-L50)), and overlapping file edits are classified by joining uncommitted diff intervals against DevMap symbol spans ([`entity_collision.rs`](../src-tauri/src/insights/entity_collision.rs#L1-L40)).
 
 ### Pillar 4: Two-Stage Zero-Copy Compiler Wrapper (`waylode-rustc` & `waylode-worktree build`)
-- **Owners**: [`../crates/waylode-worktree/src/build_cache.rs`](../crates/waylode-worktree/src/build_cache.rs), [`../crates/waylode-worktree/src/bin/waylode-rustc.rs`](../crates/waylode-worktree/src/bin/waylode-rustc.rs), [`../crates/waylode-worktree/src/main.rs`](../crates/waylode-worktree/src/main.rs).
-- **Problem Solved**: Shares compiled `.rlib`, `.rmeta`, `.dylib`, `.so`, and `.dll` crate outputs across sibling worktrees with zero lock contention even when an active anchor build holds `<target>/<profile>/.cargo-lock` and `target/` could not be CoW-cloned.
+- **Owners**: [`../src-tauri/src/build_cache.rs`](../src-tauri/src/build_cache.rs), [`../src-tauri/src/bin/waylode-rustc.rs`](../src-tauri/src/bin/waylode-rustc.rs), [`../crates/waylode-worktree/src/main.rs`](../crates/waylode-worktree/src/main.rs).
+- **Problem Solved**: Shares compiled `.rlib`, `.rmeta` and proc-macro outputs across sibling worktrees even when an active anchor build holds `<target>/<profile>/.cargo-lock` and `target/` could not be CoW-cloned. Agent terminals use it unless **Settings → Agents** turns it off or the person has a wrapper of their own.
 - **Two-Stage Soundness Protocol**:
-  1. **Stage 1 (Direct Key)**: Expands bounded `@<rspfile>` response files, hashes compiler toolchain identity (`rustc -vV` cached in `compilers.json` by canonical binary path, byte size, and mtime nanoseconds), normalized `rustc` flags (stripping worktree-local `--out-dir`, `-L`, and canonical/symlinked source prefixes while preserving `-C metadata` and `-C extra-filename` so `StableCrateId` and symbol mangling remain sound), sorted `CARGO_PKG_*` / `CARGO_CFG_*` / `CARGO_FEATURE_*` / `RUSTFLAGS` environment variables, the entry `.rs` file's Blake3 digest, and sorted `--extern` crate artifact Blake3 digests. Library, `rlib`, `proc-macro`, `dylib`, `cdylib`, and `staticlib` crates are cached; compiler probes (`-vV`, `--print`), `build_script_build` / binary / `--test` targets, and `-C incremental` invocations pass straight through to `rustc`.
+  1. **Stage 1 (Direct Key)**: Expands bounded `@<rspfile>` response files, hashes compiler toolchain identity (`rustc -vV`, asked of the compiler as cargo names it on every invocation), normalized `rustc` flags (stripping worktree-local `--out-dir`, `-L`, and canonical/symlinked source prefixes while preserving `-C metadata` and `-C extra-filename` so `StableCrateId` and symbol mangling remain sound), sorted `CARGO_PKG_*` / `CARGO_CFG_*` / `CARGO_FEATURE_*` / `RUSTFLAGS` and linker environment variables, the entry `.rs` file's Blake3 digest, and sorted `--extern` crate artifact Blake3 digests. `lib`, `rlib` and `proc-macro` crates are cached. Probes, `build_script_build`, binary and `--test` targets, `-C incremental`, `dylib`, `cdylib`, `staticlib`, `--sysroot`, `-Z`, custom target files, nested wrappers and proc-macros off the allowlist pass straight through to `rustc`.
   2. **Stage 2 (`.d` Dep-Info & `# env-dep:` Verification)**: On a Stage 1 match, `verify_stage2_manifest` re-hashes every file dependency recorded in `rustc`'s emitted `.d` dep-info across `$OUT_DIR` (`CargoBuildOutRel`), worktree-relative (`WorktreeRel`), and external (`ExternalAbs`) scopes — catching submodule edits, `include_str!`, `include_bytes!`, and build-script generated files — and verifies every `# env-dep:KEY=VAL` environment dependency read by `env!` / `option_env!` (allowing cross-worktree reuse when `OUT_DIR` is used exclusively inside compile-time `include*!(concat!(env!("OUT_DIR"), ...))` macros whose target files are Blake3-verified in `deps`, while invalidating runtime `env!("OUT_DIR")` embeddings). Any mismatch increments `stage2_invalidations` and falls through to a fresh `rustc` compile.
-  3. **Zero-Copy Materialization & Pipelined Stderr Rewriting**: Verified hits clone cached artifacts from `<git-common-dir>/gitpulse/build-cache/blobs/<2-hex>/<blake3>` into a process-unique sibling path via `reflink_copy_file` (`clonefile` / `FICLONE`) and atomically `rename(2)` into Cargo's `--out-dir`. Both the emitted `.d` dep-info file and `rustc`'s JSON `"$message_type": "artifact"` lines on stderr are path-rewritten across canonical and symlinked checkout paths so Cargo's pipelined compilation remains coherent.
+  3. **Zero-Copy Materialization & Pipelined Stderr Rewriting**: Verified hits clone cached artifacts from `<state dir>/build-cache/blobs/<2-hex>/<blake3>` into a process-unique sibling path via `reflink_copy_file` (`clonefile` / `FICLONE`) and atomically `rename(2)` into Cargo's `--out-dir`. Both the emitted `.d` dep-info file and `rustc`'s JSON `"$message_type": "artifact"` lines on stderr are path-rewritten across canonical and symlinked checkout paths so Cargo's pipelined compilation remains coherent.
 
 ### Pillar 5: Multi-Agent Coordination Bus & 3-Layer Collision Radar (CLI + MCP)
 - **Owners**: [`agent_bus.rs`](../src-tauri/src/engine/agent_bus.rs#L1-L142), [`mod.rs`](../src-tauri/src/mcp/mod.rs), [`main.rs`](../crates/waylode-worktree/src/main.rs#L1-L135).
@@ -227,7 +227,7 @@ waylode-worktree radar --repo /path/to/repo --json
 # 4. Build in any worktree using zero-copy content-addressed waylode-rustc caching
 waylode-worktree build --repo /path/to/repo --worktree /path/to/worktree --json -- build --workspace
 
-# 5. Inspect or prune <git-common-dir>/gitpulse/build-cache
+# 5. Inspect or prune the per-user build cache
 waylode-worktree cache-stats --repo /path/to/repo --prune --max-bytes 2147483648 --json
 ```
 
@@ -253,8 +253,8 @@ CARGO_INCREMENTAL=0 RUSTC_WRAPPER=waylode-rustc cargo check --workspace
 | `verify` | Run the 6-point branch integration check (ancestry, patch-id, ODB tree equality, squash-diff emptiness, remote tracking, working-tree cleanliness) | `--repo`, `--branch`, `--target` |
 | `merge` | Execute ODB-quarantined squash or non-squash merge, CAS `update-ref`, optional clean `--ff-only`, and worktree teardown | `--repo`, `--source`, `--target`, `--no-squash`, `--message`, `--keep-worktree` |
 | `prune` | Reap orphan processes inside worktree roots and remove clean, 6-point-integrated worktrees | `--repo`, `--branch`, `--dry-run`, `--force`, `--no-reap` |
-| `build` | Invoke `cargo` inside a worktree with `RUSTC_WRAPPER=waylode-rustc` wired to `<git-common-dir>/gitpulse/build-cache` | `--repo`, `--worktree`, `--rustc-wrapper`, `-- <cargo args...>` |
-| `cache-stats` | Measure `<git-common-dir>/gitpulse/build-cache` hits/misses/bytes and optionally evict oldest blobs down to a byte budget | `--repo`, `--prune`, `--max-bytes` |
+| `build` | Invoke `cargo` inside a worktree with `RUSTC_WRAPPER=waylode-rustc` wired to the per-user build cache | `--repo`, `--worktree`, `--rustc-wrapper`, `-- <cargo args...>` |
+| `cache-stats` | Measure the per-user build cache's hits/misses/bytes and optionally evict oldest blobs down to a byte budget | `--repo`, `--prune`, `--max-bytes` |
 
 With Manvi installed, `create` and `switch --create` make a worktree in Waylode's own
 place next to the repository, as long as the worktree tools are on in `tools.json`.

@@ -66,3 +66,21 @@ describe("the record switch", () => {
     expect(description).toContain("Nothing is uploaded");
   });
 });
+
+describe("a caller-record store that stopped", () => {
+  it("says why for every reason the store gives, and names the folder", () => {
+    for (const [reason, says] of [
+      ["store_over_cap", "256 MiB limit. Every file in it counts"],
+      ["store_too_many_files", "more than 4096 entries"],
+      ["day_file_over_cap", "32 MiB limit"],
+      ["day_file_not_a_plain_file", "a link, a pipe"],
+      ["day_file_not_ours", "another user"],
+    ]) {
+      const line = source.split("\n").find((text) => text.trim().startsWith(`${reason}:`));
+      expect(line, reason).toContain(says);
+    }
+    const at = source.indexOf('data-testid="lappi-store-stopped"');
+    expect(at).toBeGreaterThan(0);
+    expect(source.slice(at, source.indexOf("</p>", at))).toContain("{view.store.dir}");
+  });
+});

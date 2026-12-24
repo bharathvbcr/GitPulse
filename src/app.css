@@ -2914,3 +2914,11 @@ html.dark {
 [data-waylode-protected="true"].contents {
   background-color: transparent;
 }
+/* On macOS the glass ladder paints cards with a translucent fill from
+   `html.macos :where(…, .gp-card, …)` at (0,1,1), and floats from
+   `html.macos :is(…, .gp-card.shadow-float)` at (0,3,1). Both outrank the bare
+   attribute above, which would leave a protected card showing whatever a mod
+   painted behind it. This restates the opaque fill at (0,3,1), after both. */
+html.macos [data-waylode-protected="true"]:not(.contents) {
+  background-color: rgb(var(--c-surface));
+}

@@ -285,6 +285,10 @@ pub(crate) const WORKTREE_RELATIVE_PATHS: (u32, u32, u32) = (2, 48, 0);
 /// below it no config hook exists, so the hooks directory is the whole answer.
 pub(crate) const HOOK_LIST: (u32, u32, u32) = (2, 54, 0);
 
+/// `git stash push --staged`, for stashing only what is staged. Below the floor,
+/// but looked at before the command all the same.
+pub(crate) const STASH_STAGED: (u32, u32, u32) = (2, 35, 0);
+
 /// The one per-feature capability table. Every feature minimum the engine
 /// checks, or that sets the app's floor, is a row here; callers hold the
 /// minimum through the named constants and ask [`git_supports`].
@@ -308,6 +312,11 @@ pub(crate) const GIT_FEATURES: &[GitFeature] = &[
         name: "git worktree list -z",
         min: WORKTREE_LIST_Z,
         hard: true,
+    },
+    GitFeature {
+        name: "stash push --staged",
+        min: STASH_STAGED,
+        hard: false,
     },
     GitFeature {
         name: "--since-as-filter",

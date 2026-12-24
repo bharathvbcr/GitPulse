@@ -9616,9 +9616,7 @@ mod tests {
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         assert_eq!(republished.head_sha, lease.head_sha);
         // In Format 3, replacing the corrupted shared blob changes its inode, so
-        // lane-a fails closed on stale stat identity until re-provisioned.
-        assert!(StackedStore::open(&lane_a).is_err());
-        provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        // lane-a rechecks length and sha256, which the honest bytes pass.
         let a = StackedStore::open(&lane_a).unwrap();
         assert!(!symbol_names(&a, "src/svc.go").is_empty());
         let _ = remove_readonly_tree(&root);
@@ -9649,7 +9647,9 @@ mod tests {
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
         let base_sqlite = lease.base_sqlite_path();
 
-        make_tree_writable(&lease.base_dir());
+        // Only the directory: a mode change on the CSR sidecar would itself be a
+        // modification the lane refuses.
+        set_dir_mode(&lease.base_dir(), 0o755).unwrap();
         // A same-content 0444 copy under another inode (as after a filesystem
         // copy or VM rebuild) is admitted via content sha256 + byte length.
         let migrated_copy = lease.base_dir().join("migrated.sqlite");
@@ -10825,15 +10825,10 @@ mod tests {
         set_dir_mode(&entry, 0o555).unwrap();
 
         // In Format 3, the damaged shared blob is replaced for lane-b; lane-a
-        // fails closed on stale stat identity until re-provisioned.
+        // rechecks length and sha256, which the honest bytes pass.
         provision_stacked_worktree(&anchor, &lane_b).expect("a damaged entry is replaced");
         StackedStore::open(&lane_b).expect("the replacement base opens");
-        assert!(
-            StackedStore::open(&lane_a).is_err(),
-            "lane-a fails closed after shared blob replacement"
-        );
-        provision_stacked_worktree(&anchor, &lane_a).unwrap();
-        StackedStore::open(&lane_a).expect("re-provisioned lane-a opens");
+        StackedStore::open(&lane_a).expect("lane-a opens over the honest replacement");
         let _ = remove_readonly_tree(&root);
     }
 
@@ -10894,12 +10889,11 @@ mod tests {
         unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) == 0 }
     }
 
-    /// 1a (deterministic): swapping the cache entry for an impostor, before,
-    /// between or after the stages of an open, cannot change what the lane
-    /// serves, because an open names nothing under `bases/`.
+    /// 1a (deterministic): a lane reads the shared entry itself, so swapping it
+    /// for an impostor makes the lane refuse until the honest one is back.
     #[cfg(all(feature = "parse", target_os = "macos"))]
     #[test]
-    fn a2_1a_dir_swap_of_the_cache_entry_does_not_change_what_open_serves() {
+    fn a2_1a_dir_swap_of_the_shared_entry_is_refused_not_served() {
         let root = temp_repo_dir("a2-1a-sim");
         let anchor = root.join("anchor");
         seed_indexed_git_repo(&anchor);
@@ -10912,7 +10906,7 @@ mod tests {
         );
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
         let entry = published_dir(&anchor, &lease);
-        let imp_dir = a2_impostor_dir(&bases_dir_of(&anchor), &entry, &other);
+        let imp_dir = a2_impostor_dir(entry.parent().unwrap(), &entry, &other);
 
         let honest_head = StackedStore::open(&lane)
             .unwrap()
@@ -10920,12 +10914,10 @@ mod tests {
             .latest_generation_head_sha()
             .unwrap();
         assert!(a2_swap(&entry, &imp_dir));
-        let swapped = StackedStore::open(&lane).expect("open does not read the cache entry");
-        assert_eq!(
-            swapped.base_store().latest_generation_head_sha().unwrap(),
-            honest_head
-        );
-        assert!(symbol_names(&swapped, "src/other_only.rs").is_empty());
+        let err = StackedStore::open(&lane)
+            .expect_err("an impostor under the shared entry's name must be refused")
+            .to_string();
+        assert!(err.contains("replaced or modified"), "{err}");
         assert!(a2_swap(&entry, &imp_dir)); // swapped back
         let back = StackedStore::open(&lane).unwrap();
         assert_eq!(
@@ -10954,7 +10946,7 @@ mod tests {
         );
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
         let entry = published_dir(&anchor, &lease);
-        let imp_dir = a2_impostor_dir(&bases_dir_of(&anchor), &entry, &other);
+        let imp_dir = a2_impostor_dir(entry.parent().unwrap(), &entry, &other);
         let honest_head = {
             let s = StackedStore::open(&lane).unwrap();
             s.base_store().latest_generation_head_sha().unwrap()
@@ -10999,16 +10991,15 @@ mod tests {
             ok_imp, 0,
             "impostor={ok_imp} (honest={ok_honest}, refused={refused}, swaps={swaps})"
         );
-        assert_eq!(
-            refused, 0,
-            "an open that names nothing in bases/ has nothing to be refused over"
-        );
+        // An open that met the impostor refused it.
+        assert!(swaps > 0, "the entries were never exchanged");
+        assert!(ok_honest + refused > 0);
         let _ = remove_readonly_tree(&root);
     }
 
     /// 1a (static, same-uid): an impostor entry whose manifest is self-consistent
-    /// (sha recomputed from the impostor file) swapped in permanently. Open is
-    /// unaffected; the next provision refuses to admit it and replaces it.
+    /// (sha recomputed from the impostor file) swapped in permanently. The lane
+    /// refuses it; the next provision does not admit it and replaces it.
     #[cfg(all(feature = "parse", target_os = "macos"))]
     #[test]
     fn a2_1a_static_forged_cache_entry_is_replaced_and_never_admitted() {
@@ -11025,7 +11016,7 @@ mod tests {
         );
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
         let entry = published_dir(&anchor, &lease);
-        let imp_dir = bases_dir_of(&anchor).join("imp-dir");
+        let imp_dir = entry.with_file_name("imp-dir");
         fs::create_dir_all(&imp_dir).unwrap();
         fs::copy(store_path(&other), imp_dir.join("base.sqlite")).unwrap();
         set_file_readonly(&imp_dir.join("base.sqlite")).unwrap();
@@ -11041,12 +11032,10 @@ mod tests {
         set_dir_mode(&imp_dir, 0o555).unwrap();
         assert!(a2_swap(&entry, &imp_dir));
 
-        let s = StackedStore::open(&lane).expect("a lane does not read the cache entry");
-        assert!(
-            symbol_names(&s, "src/other_only.rs").is_empty(),
-            "served the impostor's graph"
-        );
-        drop(s);
+        let err = StackedStore::open(&lane)
+            .expect_err("a forged entry must not be served")
+            .to_string();
+        assert!(err.contains("replaced or modified"), "{err}");
 
         let lease2 = provision_stacked_worktree(&anchor, &lane2)
             .expect("a forged entry is replaced by an honest publish");
@@ -11060,14 +11049,13 @@ mod tests {
     }
 
     /// 1a (admission): the entry is swapped for a self-consistent impostor
-    /// between publish and clone. `admit_published_base` is refused, not served.
+    /// between publish and admission. `admit_shared_blob` refuses it.
     #[cfg(all(feature = "parse", target_os = "macos"))]
     #[test]
     fn a2_provision_admission_refuses_an_impostor_swapped_in_after_publish() {
         let root = temp_repo_dir("a2-admit");
         let anchor = root.join("anchor");
         seed_indexed_git_repo(&anchor);
-        let lane = add_lane(&anchor, &root, "lane");
         let other = other_repo_with(
             &root,
             "other",
@@ -11076,7 +11064,7 @@ mod tests {
         );
         let (entry, manifest) = publish_base_snapshot(&anchor).unwrap();
         let key = BaseKey::of_manifest(&manifest).unwrap();
-        let imp_dir = bases_dir_of(&anchor).join("imp-dir");
+        let imp_dir = entry.with_file_name("imp-dir");
         fs::create_dir_all(&imp_dir).unwrap();
         fs::copy(store_path(&other), imp_dir.join("base.sqlite")).unwrap();
         set_file_readonly(&imp_dir.join("base.sqlite")).unwrap();
@@ -11094,29 +11082,22 @@ mod tests {
         set_dir_mode(&imp_dir, 0o555).unwrap();
         // The swap lands after publish returned `entry` and before admission.
         assert!(a2_swap(&entry, &imp_dir));
-        let stage = lane.canonicalize().unwrap().join("stage");
-        fs::create_dir_all(&stage).unwrap();
-        // Held to the sha publish computed (the entry's own manifest is never
-        // read), the impostor's bytes are refused.
-        let err = match admit_published_base(&entry, &key, &manifest, &stage) {
+        // Held to the key publish computed (the entry's own manifest is never
+        // read), the impostor's graph is refused.
+        let err = match admit_shared_blob(&entry, &key, &manifest) {
             Ok(_) => panic!("an impostor swapped in after publish was admitted"),
             Err(err) => format!("{err:#}"),
         };
-        assert!(
-            err.contains("publish verified"),
-            "unexpected refusal: {err}"
-        );
+        assert!(err.contains("generation"), "unexpected refusal: {err}");
         // Even when the sha is the impostor's own, its generation, HEAD and root
         // are not the donor's.
-        let _ = fs::remove_dir_all(&stage);
-        fs::create_dir_all(&stage).unwrap();
-        let err = match admit_published_base(&entry, &key, &forged, &stage) {
+        let err = match admit_shared_blob(&entry, &key, &forged) {
             Ok(_) => panic!("an impostor with a self-consistent sha was admitted"),
             Err(err) => format!("{err:#}"),
         };
         assert!(err.contains("generation"), "unexpected refusal: {err}");
 
-        // A swap whose manifest still describes the honest bytes fails the sha check.
+        // A swap whose manifest still describes the honest bytes is refused too.
         assert!(a2_swap(&entry, &imp_dir));
         make_tree_writable(&imp_dir);
         fs::write(
@@ -11128,18 +11109,13 @@ mod tests {
         set_file_readonly(&imp_dir.join(BASE_CSR)).unwrap();
         set_dir_mode(&imp_dir, 0o555).unwrap();
         assert!(a2_swap(&entry, &imp_dir));
-        let _ = fs::remove_dir_all(&stage);
-        fs::create_dir_all(&stage).unwrap();
-        let err = match admit_published_base(&entry, &key, &manifest, &stage) {
+        let err = match admit_shared_blob(&entry, &key, &manifest) {
             Ok(_) => {
                 panic!("an entry whose manifest still describes the honest bytes was admitted")
             }
             Err(err) => format!("{err:#}"),
         };
-        assert!(
-            err.contains("publish verified"),
-            "unexpected refusal: {err}"
-        );
+        assert!(err.contains("generation"), "unexpected refusal: {err}");
         let _ = remove_readonly_tree(&root);
     }
 
@@ -11450,10 +11426,8 @@ mod tests {
         gc_unused_bases(&common).expect("GC succeeds while lane-1 is away");
         fs::rename(&away, &lane1).unwrap();
         // In Format 3, replacing the corrupted shared blob changes its inode;
-        // lane-1 fails closed until re-provisioned, after which it opens cleanly.
-        assert!(StackedStore::open(&lane1).is_err());
-        provision_stacked_worktree(&anchor, &lane1).unwrap();
-        let s = StackedStore::open(&lane1).expect("re-provisioned lane-1 opens");
+        // lane-1 rechecks length and sha256, which the honest bytes pass.
+        let s = StackedStore::open(&lane1).expect("lane-1 opens over the honest replacement");
         assert!(!symbol_names(&s, "src/svc.go").is_empty());
         let _ = remove_readonly_tree(&root);
     }
@@ -11657,7 +11631,7 @@ mod tests {
         );
         let entry = published_dir(&anchor, &lease);
         let mut stacked = StackedStore::open(&lane).unwrap();
-        let imp_dir = a2_impostor_dir(&bases_dir_of(&anchor), &entry, &other);
+        let imp_dir = a2_impostor_dir(entry.parent().unwrap(), &entry, &other);
         assert!(a2_swap(&entry, &imp_dir));
         // Read before the materialize: it releases the base it promoted.
         let honest_head = stacked.base_store().latest_generation_head_sha().unwrap();

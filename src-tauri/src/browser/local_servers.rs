@@ -322,7 +322,6 @@ fn any_answers(mut addresses: impl Iterator<Item = std::net::SocketAddr>) -> boo
 /// not claim that nothing is there. The thread ends when the lookup does.
 fn within(wait: std::time::Duration, check: impl FnOnce() -> bool + Send + 'static) -> bool {
     let (sent, received) = std::sync::mpsc::sync_channel(1);
-    // Several checks can be in flight at once, one per pane being loaded.
     let started = crate::supervisor::spawn_one_of_many(
         "browser-site-check",
         "browser site check",

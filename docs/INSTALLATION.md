@@ -375,6 +375,12 @@ Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) t
 
 Waylode resolves `devmap` and `manvi` from `WAYLODE_DEVMAP_BIN` / `WAYLODE_MANVI_BIN` (and legacy `GITPULSE_*_BIN`), saved tool configuration, `~/.local/bin`, `~/.cargo/bin`, `~/go/bin`, and `PATH`. Tool installation is separate from GitHub authentication and provider setup.
 
+Setup can also install a ready-made `devmap` or `manvi`, if this version pins one or
+could check its signature. When it has no key for that, Setup, Settings and
+`waylode doctor` say that it cannot check signed downloads, and it does not offer them.
+Waylode checks whether a helper you installed another way runs and fits this version,
+not who made it.
+
 A missing tool is reported as unavailable. A missing policy check is **unchecked**,
 not a successful policy verdict. See [Module integration](MODULE_INTEGRATION.md)
 and [Security](SECURITY.md).

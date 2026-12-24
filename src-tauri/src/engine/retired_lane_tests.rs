@@ -769,7 +769,7 @@ fn a_lane_with_a_broken_index_is_never_taken_for_a_clean_one() {
         )
         .unwrap_err();
     assert!(
-        error.message().contains("could not be checked"),
+        error.message().contains("couldn't be checked"),
         "{why}",
         why = error.message()
     );

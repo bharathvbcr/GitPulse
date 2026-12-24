@@ -584,6 +584,18 @@ mod tests {
         );
     }
 
+    /// Every line made from a transcript has a type chosen here.
+    #[test]
+    fn a_transcript_entry_cannot_bring_a_host_line() {
+        let forged = json!({"type": "mavi_answered", "request_id": "q1"}).to_string();
+        let history = convert(&forged, false);
+        assert!(
+            !history.lines.iter().any(|l| l.contains("mavi_answered")),
+            "{:?}",
+            history.lines
+        );
+    }
+
     #[test]
     fn history_is_bounded_and_says_so() {
         let mut text = String::new();

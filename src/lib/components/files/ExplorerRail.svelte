@@ -37,7 +37,7 @@
     repoPath?: string | null;
     selectedFile?: string | null;
     revealRequest?: { path: string; nonce: number; at?: number } | null;
-    onSelectFile?: (path: string) => void;
+    onSelectFile?: (path: string, line?: number | null, column?: number | null) => void;
     onPinFile?: (path: string) => void;
     onSelectMatch?: (path: string, line: number | null, column: number | null) => void;
     onOpenRepo?: (repoRoot: string, relativePath: string | null) => Promise<void> | void;
@@ -102,7 +102,7 @@
           bind:this={contentSearch}
           bind:pattern={contentPattern}
           {repoPath}
-          onOpen={onSelectFile}
+          onOpen={(path) => onSelectFile?.(path)}
           {onSelectMatch}
         />
       {/if}

@@ -15,21 +15,61 @@ import { boundText } from "../codeintel/walkIncomplete";
  *    building is impossible until Setup installs it.
  *  - `no_index`: the graph is unavailable and the CLI is installed, so Build
  *    index is the remedy.
+ *  - `old_format`: the map is there but an older version built it, so
+ *    rebuilding it is the remedy.
+ *  - `new_format`: a newer version built it; updating is the remedy, and no
+ *    rebuild is offered.
  *  - `other`: the graph answers (or could not be read at all), so the failure
  *    is something else and an install call-to-action would be wrong.
  */
-export type GraphGap = "cli_missing" | "no_index" | "other";
+export type GraphGap = "cli_missing" | "no_index" | "old_format" | "new_format" | "other";
 
 /** What a status read said about the graph. `unknown` is a read that failed. */
-export type GraphReading = "available" | "unavailable" | "unknown";
+export type GraphReading = "available" | "unavailable" | "old_format" | "new_format" | "unknown";
+
+/** The fields of a status read that say why there is no graph. */
+export interface GraphStatusRead {
+  available: boolean;
+  index_state?: string | null;
+  recovery_command?: string | null;
+}
+
+export function graphReadingOf(status: GraphStatusRead): GraphReading {
+  if (status.available) return "available";
+  if (status.index_state !== "schema_mismatch") return "unavailable";
+  return status.recovery_command ? "old_format" : "new_format";
+}
 
 export function classifyGraphGap(input: {
   graph: GraphReading;
   /** `onboardingStore.status.devmap.installed`; null before the first read. */
   devmapInstalled: boolean | null;
 }): GraphGap {
+  if (input.graph === "new_format") return "new_format";
+  if (input.graph === "old_format") return input.devmapInstalled === false ? "cli_missing" : "old_format";
   if (input.graph !== "unavailable") return "other";
   return input.devmapInstalled === false ? "cli_missing" : "no_index";
+}
+
+/** Which side of the reader's format the CLI says an outdated index is on. */
+export function outdatedIndexDirection(
+  status: { schema_outdated?: boolean; schema_version?: number; expected_schema_version?: number } | null,
+): "older" | "newer" | null {
+  if (!status?.schema_outdated) return null;
+  const { schema_version: found, expected_schema_version: expected } = status;
+  return found !== undefined && expected !== undefined && found > expected ? "newer" : "older";
+}
+
+/** What to say when a rebuild succeeded and the map is still in the older format. */
+export const STILL_OLDER_AFTER_REBUILD =
+  "The map is still in the older format after rebuilding. Update the code map tool, then rebuild.";
+
+/** Whether the graph is still in the older format, read after a rebuild. */
+export async function rebuildLeftItOlder(
+  repoPath: string,
+  read: (repoPath: string) => Promise<GraphStatusRead> = getCodeintelStatus,
+): Promise<boolean> {
+  return (await readGraphReading(repoPath, read)) === "old_format";
 }
 
 /**
@@ -39,10 +79,10 @@ export function classifyGraphGap(input: {
  */
 export async function readGraphReading(
   repoPath: string,
-  read: (repoPath: string) => Promise<{ available: boolean }> = getCodeintelStatus,
+  read: (repoPath: string) => Promise<GraphStatusRead> = getCodeintelStatus,
 ): Promise<GraphReading> {
   try {
-    return (await read(repoPath)).available ? "available" : "unavailable";
+    return graphReadingOf(await read(repoPath));
   } catch {
     return "unknown";
   }
@@ -61,7 +101,7 @@ const sharedReadings = new Map<string, { at: number; reading: Promise<GraphReadi
  */
 export function readGraphReadingShared(
   repoPath: string,
-  read: (repoPath: string) => Promise<{ available: boolean }> = getCodeintelStatus,
+  read: (repoPath: string) => Promise<GraphStatusRead> = getCodeintelStatus,
   now: () => number = Date.now,
 ): Promise<GraphReading> {
   const cached = sharedReadings.get(repoPath);
