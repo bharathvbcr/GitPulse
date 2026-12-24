@@ -339,6 +339,16 @@ fn asks_for_copy_detection(repo: &gix::Repository) -> bool {
     })
 }
 
+/// Whether `index` tracks a database file. gix would open and close it in this
+/// process to compare it, which [`crate::fs_entry::names_database`] says why not
+/// to do; git does it in its own process.
+pub(super) fn tracks_database(index: &gix::index::State) -> bool {
+    index
+        .entries()
+        .iter()
+        .any(|entry| crate::fs_entry::names_database(entry.path(index)))
+}
+
 fn has_unregistered_gitlink(repo: &gix::Repository, index: &gix::index::State) -> bool {
     use gix::bstr::ByteSlice;
     let mut gitlinks = index
@@ -460,6 +470,9 @@ fn run_status_with_interrupt(
             .any(|e| e.flags.contains(gix::index::entry::Flags::SKIP_WORKTREE))
     {
         return Ok(GixStatus::Fallback("skip_worktree"));
+    }
+    if tracks_database(&index) {
+        return Ok(GixStatus::Fallback("database_file"));
     }
     if has_unregistered_gitlink(&repo, &index) {
         return Ok(GixStatus::Fallback("unregistered_gitlink"));

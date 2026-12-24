@@ -16,8 +16,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "repo_path": {
@@ -64,8 +64,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "paths": {
@@ -182,8 +182,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -264,8 +264,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "path": {
@@ -319,8 +319,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -365,8 +365,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "repo_path": {
@@ -538,8 +538,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -1623,28 +1623,6 @@
     "required": [],
     "type": "object"
   },
-  "waylode_best_of_n_cancel": {
-    "additionalProperties": false,
-    "properties": {
-      "race_id": {
-        "description": "Best-of-N race identifier (at most 128 bytes, UTF-8)",
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      },
-      "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "repo_path",
-      "race_id"
-    ],
-    "type": "object"
-  },
   "waylode_best_of_n_compare": {
     "additionalProperties": false,
     "properties": {
@@ -1682,232 +1660,6 @@
     ],
     "type": "object"
   },
-  "waylode_best_of_n_promote": {
-    "additionalProperties": false,
-    "properties": {
-      "candidate_id": {
-        "description": "Winning candidate identifier to promote (at most 64 bytes, UTF-8)",
-        "maxLength": 64,
-        "minLength": 1,
-        "type": "string"
-      },
-      "race_id": {
-        "description": "Best-of-N race identifier (at most 128 bytes, UTF-8)",
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      },
-      "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      },
-      "target_branch": {
-        "description": "Optional target branch override (defaults to race base branch) (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "repo_path",
-      "race_id",
-      "candidate_id"
-    ],
-    "type": "object"
-  },
-  "waylode_best_of_n_record_run": {
-    "additionalProperties": false,
-    "properties": {
-      "candidate_id": {
-        "description": "Candidate identifier within the race (at most 64 bytes, UTF-8)",
-        "maxLength": 64,
-        "minLength": 1,
-        "type": "string"
-      },
-      "cost_usd": {
-        "description": "Optional estimated cost in USD",
-        "maximum": 10000,
-        "minimum": 0,
-        "type": "number"
-      },
-      "elapsed_ms": {
-        "description": "Optional elapsed runtime in milliseconds",
-        "maximum": 86400000,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "error": {
-        "description": "Optional error detail for failed runs (at most 2048 characters)",
-        "maxLength": 2048,
-        "type": "string"
-      },
-      "race_id": {
-        "description": "Best-of-N race identifier (at most 128 bytes, UTF-8)",
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      },
-      "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      },
-      "run_id": {
-        "description": "External or managed run identifier (at most 128 bytes, UTF-8)",
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      },
-      "status": {
-        "description": "Candidate run status",
-        "enum": [
-          "pending",
-          "running",
-          "succeeded",
-          "failed",
-          "cancelled"
-        ],
-        "maxLength": 32,
-        "type": "string"
-      },
-      "tokens": {
-        "description": "Optional total token usage",
-        "maximum": 100000000,
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "repo_path",
-      "race_id",
-      "candidate_id",
-      "run_id",
-      "status"
-    ],
-    "type": "object"
-  },
-  "waylode_best_of_n_start": {
-    "additionalProperties": false,
-    "properties": {
-      "base_branch": {
-        "description": "Optional base branch or ref (defaults to current repository HEAD) (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      },
-      "candidates": {
-        "description": "Candidate specifications to race in parallel isolated worktrees (2..=4)",
-        "items": {
-          "additionalProperties": false,
-          "properties": {
-            "id": {
-              "description": "Unique candidate identifier (e.g. 'claude-a') (at most 64 bytes, UTF-8)",
-              "maxLength": 64,
-              "minLength": 1,
-              "type": "string"
-            },
-            "model": {
-              "description": "Optional model override for the provider (at most 128 bytes, UTF-8)",
-              "maxLength": 128,
-              "minLength": 1,
-              "type": "string"
-            },
-            "provider": {
-              "description": "Supported headless candidate provider: 'claude' or 'codex'",
-              "enum": [
-                "claude",
-                "codex"
-              ],
-              "maxLength": 32,
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "provider"
-          ],
-          "type": "object"
-        },
-        "maxItems": 4,
-        "minItems": 2,
-        "type": "array"
-      },
-      "prompt": {
-        "description": "Task prompt given to every candidate (at most 16384 characters)",
-        "maxLength": 16384,
-        "minLength": 1,
-        "type": "string"
-      },
-      "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      },
-      "title": {
-        "description": "Short title for the Best-of-N race (at most 200 characters)",
-        "maxLength": 200,
-        "minLength": 1,
-        "type": "string"
-      },
-      "user_consented_multi_agent": {
-        "description": "Explicit user consent confirming parallel multi-agent candidate execution (must be true)",
-        "type": "boolean"
-      },
-      "verify_command": {
-        "description": "Optional shell verification command executed in candidate worktrees (at most 2048 characters)",
-        "maxLength": 2048,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "repo_path",
-      "title",
-      "prompt",
-      "candidates",
-      "user_consented_multi_agent"
-    ],
-    "type": "object"
-  },
-  "waylode_best_of_n_verify": {
-    "additionalProperties": false,
-    "properties": {
-      "candidate_id": {
-        "description": "Candidate identifier within the race (at most 64 bytes, UTF-8)",
-        "maxLength": 64,
-        "minLength": 1,
-        "type": "string"
-      },
-      "command": {
-        "description": "Optional verification command override (at most 2048 characters)",
-        "maxLength": 2048,
-        "minLength": 1,
-        "type": "string"
-      },
-      "race_id": {
-        "description": "Best-of-N race identifier (at most 128 bytes, UTF-8)",
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      },
-      "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "repo_path",
-      "race_id",
-      "candidate_id"
-    ],
-    "type": "object"
-  },
   "waylode_browser_open": {
     "additionalProperties": false,
     "properties": {
@@ -1918,7 +1670,7 @@
         "type": "string"
       },
       "url": {
-        "description": "A local dev server URL: http or https to localhost, 127.0.0.0/8 or [::1] (at most 2048 bytes, UTF-8)",
+        "description": "The http or https address to open; only localhost, 127.0.0.0/8 or [::1] when the person limited browser sessions to local addresses (at most 2048 bytes, UTF-8)",
         "maxLength": 2048,
         "minLength": 1,
         "type": "string"
@@ -1961,7 +1713,7 @@
     "additionalProperties": false,
     "properties": {
       "include_blast": {
-        "description": "When true, compute a bounded DevMap symbol blast summary and index freshness status for this worktree (default false; omitted or false runs zero DevMap queries)",
+        "description": "When true, also include the legacy `blast` projection derived from the single bounded hunk-seeded DevMap `impact` probe (default false; `impact` and `impact.freshness` always run once without extra DevMap queries)",
         "type": "boolean"
       },
       "repo_path": {
@@ -2000,7 +1752,7 @@
         "type": "boolean"
       },
       "op_snapshot_ref": {
-        "description": "Op snapshot ref (refs/gitpulse/ops/<seq>) or numeric seq to atomically undo via CAS (at most 256 bytes, UTF-8)",
+        "description": "Always refused: undoing a whole operation is left to a person, in the Waylode app under HEAD moves (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -2982,7 +2734,7 @@
       },
       "cursor": {
         "description": "Where to continue. Oldest first (the default): return events with an id greater than this; 0 (the default) starts at the beginning of history. With order \"desc\": return events with an id less than this; omit it to start at the newest event.",
-        "maximum": 9223372036854776000,
+        "maximum": 9223372036854775807,
         "minimum": 0,
         "type": "integer"
       },

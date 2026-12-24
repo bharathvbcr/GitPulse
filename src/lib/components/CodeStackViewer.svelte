@@ -16,19 +16,28 @@
     StackedBranchNode,
   } from "../stack/types";
   import {
-    cascadePlan,
-    describeCascade,
+    hasBranchesAbove,
     rootlessBranches,
     stackBranchFacts,
     stackTreeRows,
     unresolvedStackNotice,
-    type RestackStep,
   } from "../stack/tree";
   import { untrack } from "svelte";
-  import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore, type MutationTarget } from "../stores/repoStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
-  import { askConfirm } from "../stores/modalStore";
+  import {
+    askAndRestack,
+    describeRestacks,
+    describeStaying,
+    parseProposal,
+    type AgreedRestack,
+    type RestackProposal,
+    type StackRestack,
+    type StackRestackPlan,
+  } from "../workbench/postLandRestack";
+  import { askConfirm, askText } from "../stores/modalStore";
+  import { displayName } from "../repos/paths";
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
   import {
@@ -85,6 +94,10 @@
   let isLoading = $state(false);
   let loadError = $state<string | null>(null);
   let restackError = $state<string | null>(null);
+  /** Branches the last restack left where they were, with the reason. */
+  let restackLeftOut = $state<string | null>(null);
+  /** Why nothing can be restacked here, or null. */
+  let restackUnavailable = $state<string | null>(null);
   /** Progress line for the cascade in flight; null when idle. */
   let restackProgress = $state<string | null>(null);
   // Latch for the one mutating action on this page. A frontend guard cancel
@@ -276,118 +289,136 @@
     }
   }
 
-  /**
-   * Rebases `node` onto its parent and carries every branch above it along.
-   *
-   * The plan is built from the snapshot on screen *before* the first rewrite,
-   * because that is the last moment the fork points exist: once a parent is
-   * rebased, the commit its children were cut from is no longer reachable
-   * from it, and no later computation can recover it. Each step is an
-   * independently gated, independently rolled-back `cmd_restack`, so a
-   * failure part-way leaves a repository whose state this can describe
-   * exactly — and does, rather than reporting a partial cascade as a failure
-   * that touched nothing.
-   */
   async function checkout(branch: string) {
     const outcome = await repoStore.checkoutBranch(branch);
     reportFailure(outcome, `Couldn't check out ${branch}`);
   }
 
-  async function restack(node: StackedBranchNode) {
+  /**
+   * Moves `branch` onto another one and carries every branch above it along.
+   *
+   * The backend plans all of it before the first rewrite, because that is the last
+   * moment the fork points exist: once a parent has moved, the commit its children
+   * were cut from is no longer reachable from it. That plan is what the question
+   * shows and what then runs. Each step is gated on its own and moves all of its
+   * branches or none, so a failure part-way leaves a repository whose state this
+   * can describe exactly, and does, on whatever repository the view is by then.
+   */
+  async function restack({ branch, onto, forkPoint }: RestackProposal) {
     const repoPath = $repoStore.currentPath;
-    if (!repoPath || !node.parent_branch_name) return;
-    if (restackingKey !== null) return;
-    const steps = cascadePlan(stackNodes, node.branch_name);
-    if (steps.length === 0) return;
-    // This rewrites commits on every branch in the plan. Naming them is the
-    // difference between a confirmation and a formality.
-    const confirmed = await askConfirm({
-      title: steps.length === 1 ? "Restack branch" : "Update stack",
-      message: describeCascade(steps),
-      confirmLabel: steps.length === 1 ? "Restack" : `Rebase ${steps.length} branches`,
-    });
-    if (!confirmed) return;
+    // The repository the click was made in, held across the question and every step.
+    const target = repoStore.captureTarget();
+    if (!repoPath || !target) return;
     if (restackingKey !== null) return;
     restackGuard?.cancel();
     const guard = createAsyncGuard();
     restackGuard = guard;
-    restackingKey = node.branch_name;
+    const isHere = () => guard.isLive() && $repoStore.currentPath === repoPath;
+    const elsewhere = (told: string) => `${displayName(repoPath)}: ${told}`;
+    restackingKey = branch;
     // The red banner from the previous attempt must not imply this attempt
     // already failed; clear before the await, not only on success.
     restackError = null;
-    const done: string[] = [];
+    restackLeftOut = null;
+    let plans: StackRestackPlan[] = [];
+    const done: StackRestack[] = [];
     try {
-      for (const [index, step] of steps.entries()) {
-        restackProgress = `${index + 1} of ${steps.length}: ${step.branch} onto ${step.onto}`;
-        await runStep(repoPath, step);
-        done.push(step.branch);
-        if (!guard.isLive() || $repoStore.currentPath !== repoPath) return;
-      }
+      const asked = await askAndRestack({
+        plan: async () => {
+          const args = { repoPath, branch, onto, forkPoint, above: true };
+          plans = await invoke<StackRestackPlan[]>("cmd_plan_restack", args);
+          return plans;
+        },
+        confirm: async (message, branches) => {
+          const agreed = await askConfirm({
+            title: branches === 1 ? "Restack branch" : "Update stack",
+            message,
+            confirmLabel: branches === 1 ? "Restack" : `Restack ${branches} branches`,
+          });
+          if (agreed && !isHere()) {
+            toastStore.warning(elsewhere("nothing was restacked, because another repository was opened."));
+          }
+          return agreed && isHere();
+        },
+        restack: (plan, agreed) => {
+          restackProgress = `${done.length + 1} of ${plans.length}: ${plan.branch} onto ${plan.onto}`;
+          return runStep(target, plan, agreed);
+        },
+        finished: (one) => {
+          done.push(one);
+          return isHere();
+        },
+      });
+      if (asked.declined) return;
+      const told = describeRestacks(plans, done, null);
+      const complete = done.length === plans.length && done.every((one) => !one.note);
+      const shown = isHere() ? told : elsewhere(told);
+      if (complete) toastStore.success(shown);
+      else toastStore.warning(shown);
+      if (!isHere()) return;
+      restackLeftOut = describeStaying(plans);
       await repoStore.refresh();
-      if (!guard.isLive() || $repoStore.currentPath !== repoPath) return;
+      if (!isHere()) return;
       await loadStack(repoPath);
     } catch (err) {
-      if (!guard.isLive() || $repoStore.currentPath !== repoPath) return;
-      const reported = reportPanelError("stack", err);
       // What moved and what did not. A cascade that rewrote two of four
       // branches and then stopped leaves a repository in a state the reader
-      // has to know about — reporting only the error would describe it as if
+      // has to know about: reporting only the error would describe it as if
       // nothing had happened.
-      const remaining = steps.slice(done.length + 1).map((s) => s.branch);
-      restackError = [
-        reported,
-        done.length > 0 ? `Rebased: ${done.join(", ")}.` : "No branch was rebased.",
-        remaining.length > 0 ? `Still on their old base: ${remaining.join(", ")}.` : "",
-      ]
-        .filter(Boolean)
-        .join(" ");
-      // The tree on screen no longer matches the repository once any branch
-      // has moved, and a stale tree is what a second click would plan from.
-      if (done.length > 0) {
-        await repoStore.refresh();
-        if (guard.isLive() && $repoStore.currentPath === repoPath) await loadStack(repoPath);
+      const told = describeRestacks(plans, done, reportPanelError("stack", err));
+      if (!isHere()) {
+        toastStore.error(elsewhere(told));
+        return;
       }
+      restackError = told;
+      // Even the step that failed can have moved branches, and a stale tree is what
+      // a second click would plan from.
+      await repoStore.refresh();
+      if (isHere()) await loadStack(repoPath);
     } finally {
       restackingKey = null;
       restackProgress = null;
     }
   }
 
-  /** One gated rebase, journalled whichever way it settles. */
-  async function runStep(repoPath: string, step: RestackStep): Promise<void> {
-    const actionLabel = `Restack ${step.branch} onto ${step.onto}`;
-    let completed = false;
+  /** Takes over what an agent has proposed, or what the person types. */
+  async function restackProposal() {
+    const repoPath = $repoStore.currentPath;
+    const line = await askText({
+      title: "Restack onto another branch",
+      message:
+        "Paste an agent's proposal, or write: branch onto target.\n" +
+        "With \"after\" and a full commit ID, only the commits after that one move.",
+      placeholder: "feat/child onto main",
+      confirmLabel: "Show the plan",
+      validate: (text) =>
+        parseProposal(text) ? null : "Write it as: branch onto target, or: branch onto target after commit.",
+    });
+    const proposal = line === null ? null : parseProposal(line);
+    // A proposal is for the repository it was asked in.
+    if (proposal && $repoStore.currentPath === repoPath) await restack(proposal);
+  }
+
+  /** One gated restack. The store journals it, with its verdict, whichever way it settles. */
+  async function runStep(
+    target: MutationTarget,
+    plan: StackRestackPlan,
+    agreed: AgreedRestack,
+  ): Promise<StackRestack> {
+    const outcome = await repoStore.restackBranch(plan, agreed, target, true);
+    if (!outcome.ok) throw outcome.cause ?? new Error(outcome.error);
+    if (!outcome.output) throw new Error(`Restacking ${plan.branch} gave no answer.`);
+    return outcome.output;
+  }
+
+  /** Asked once per repository: whether the installed Git can restack at all. */
+  async function checkRestack(repoPath: string) {
+    restackUnavailable = null;
     try {
-      // NOTE: no generic parameter on invoke() itself — the IPC contract
-      // scanner only recognizes simple generics; the type rides on the const.
-      const result: Guarded<string> = await invoke("cmd_restack", {
-        repoPath,
-        branch: step.branch,
-        onto: step.onto,
-        forkPoint: step.forkPoint,
-      });
-      completed = true;
-      // README contract: mutating verdicts are recorded centrally and surface
-      // in the header badge. Restack used to bypass both.
-      harnessStore.recordVerdict(result.policy, repoPath);
-      harnessStore.recordAction({
-        repoPath,
-        kind: "restack",
-        label: actionLabel,
-        ok: true,
-        verdict: result.policy,
-      });
+      const why = await invoke<string | null>("cmd_restack_unavailable", { repoPath });
+      if ($repoStore.currentPath === repoPath) restackUnavailable = why;
     } catch (err) {
-      if (!completed) {
-        harnessStore.recordAction({
-          repoPath,
-          kind: "restack",
-          label: actionLabel,
-          ok: false,
-          verdict: null,
-        });
-      }
-      throw err;
+      if ($repoStore.currentPath === repoPath) restackUnavailable = reportPanelError("stack", err);
     }
   }
 
@@ -420,6 +451,14 @@
           started?.cancel();
         }
       };
+    });
+  });
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    untrack(() => {
+      if (repo) void checkRestack(repo);
+      else restackUnavailable = null;
     });
   });
 
@@ -468,6 +507,18 @@
         <Send size={12} />
         <span>Submit / Sync Stack</span>
       </button>
+      <button
+        type="button"
+        onclick={() => void restackProposal()}
+        disabled={isLoading || restackingKey !== null || restackUnavailable !== null}
+        data-testid="stack-restack-onto-btn"
+        class="gp-btn"
+        data-size="sm"
+        title={restackUnavailable ?? "Move a branch, with everything above it, onto another one. Shows the plan first."}
+      >
+        <ArrowUpFromLine size={12} />
+        <span>Restack onto…</span>
+      </button>
       <button onclick={() => loadStack()} disabled={isLoading || restackingKey !== null} class="gp-btn shrink-0">
         <RefreshCw size={13} class={isLoading ? "animate-spin" : ""} />
         <span>Refresh</span>
@@ -480,6 +531,16 @@
       <RefreshCw size={13} class="animate-spin shrink-0 text-accent" />
       <span>Updating stack — {restackProgress}</span>
     </div>
+  {/if}
+
+  {#if restackUnavailable && stackNodes.some((node) => node.parent_branch_name !== null)}
+    <div role="status" class="gp-notice" data-testid="stack-restack-unavailable">
+      Nothing can be restacked here: {restackUnavailable}
+    </div>
+  {/if}
+
+  {#if restackLeftOut}
+    <div role="status" class="gp-notice" data-testid="stack-left-out">{restackLeftOut}</div>
   {/if}
 
   {#if restackError}
@@ -603,14 +664,15 @@
 
               <div class="flex items-center gap-1.5 shrink-0">
                 {#if node.parent_branch_name}
-                  {@const plan = cascadePlan(stackNodes, node.branch_name)}
+                  {@const onto = node.parent_branch_name}
+                  {@const above = hasBranchesAbove(stackNodes, node.branch_name)}
                   <button
-                    onclick={() => restack(node)}
-                    disabled={restackingKey !== null}
+                    onclick={() => restack({ branch: node.branch_name, onto, forkPoint: null })}
+                    disabled={restackingKey !== null || restackUnavailable !== null}
                     class="gp-btn"
                     data-size="sm"
-                    title="Rebase {node.branch_name} onto {node.parent_branch_name}{plan.length > 1
-                      ? `, then the ${plan.length - 1} branch${plan.length === 2 ? '' : 'es'} stacked above it`
+                    title="Restack {node.branch_name} onto {node.parent_branch_name}{above
+                      ? ', then what is stacked above it'
                       : ''}"
                   >
                     {#if restackingKey === node.branch_name}
@@ -619,8 +681,8 @@
                     <span>
                       {#if restackingKey === node.branch_name}
                         Updating…
-                      {:else if plan.length > 1}
-                        <span class="inline-flex items-center gap-1"><ArrowUpFromLine size={11} />Update {plan.length}</span>
+                      {:else if above}
+                        <span class="inline-flex items-center gap-1"><ArrowUpFromLine size={11} />Update stack</span>
                       {:else}
                         Restack
                       {/if}

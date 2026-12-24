@@ -24,9 +24,9 @@ SUBCOMMANDS:\n\
     open <path>                              Open a repository in the Waylode desktop app\n\
     worktree <args...>                       Delegate to the waylode-worktree engine\n\
     pr <sync|list|cluster|plan|execute>      Orchestrate PR refs, AST dedup, dry-run plans, and landing\n\
-    best-of-n <list|start|compare|verify|promote|cancel|record-run>  Manage Best-of-N races via daemon\n\
     provenance <commit|hydrate> [options]    Inspect commit verification/attribution or hydrate trailer notes\n\
     landed <commit> [--base <ref>] [--json]  Check whether a commit's work has landed on the base branch\n\
+    best-of-n <list|compare>                 List and compare Best-of-N races via daemon\n\
     daemon --serve-stdio|--listen [--repo <path>]  Run Waylode as a headless workspace daemon\n\
 \n\
 OPTIONS:\n\
@@ -77,9 +77,26 @@ fn dispatch(args: &[OsString]) -> i32 {
 fn main() {
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let command = args.first().and_then(|arg| arg.to_str());
+    // Printing a usage or version line needs no log file.
+    if !matches!(command, None | Some("--help" | "-h" | "--version" | "-V")) {
+        waylode_lib::logging::init();
+        if command != Some("daemon") {
+            // A one-shot caller reads stderr beside the answer. Warnings and
+            // errors still reach both the log file and stderr.
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+        waylode_lib::logging::install_panic_hook();
+    }
     let code = dispatch(&args);
     waylode_lib::procguard::exit(code);
 }
+
+/// The test home, set up before `main`: this target links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[cfg(test)]
+#[path = "../test_support/env.rs"]
+mod hermetic_env;
 
 #[cfg(test)]
 mod tests {

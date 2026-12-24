@@ -102,10 +102,15 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
  * quietly grow. Stale entries (handler removed from the registry) also fail,
  * keeping the list honest.
  */
-export const ORPHAN_ALLOWLIST = Object.freeze({
-  cmd_ledger_status:
-    "Kept registered for external callers; the UI hot path moved to combined cmd_ledger_sync.",
-});
+export const ORPHAN_ALLOWLIST = Object.freeze({});
+
+/**
+ * Invoked commands whose frontend wrappers are intentionally staged ahead of
+ * UI wiring (tracked under a separate insight). Every entry requires a
+ * non-empty justification; any command that becomes reachable or is deleted
+ * immediately fails as a stale allowlist entry.
+ */
+export const UNREACHABLE_WRAPPER_ALLOWLIST = Object.freeze({});
 
 // "coverage" is deliberately absent: src/lib/coverage holds production invoke
 // sites, while vitest's coverage/ output lives at the repo root, which is
@@ -571,6 +576,523 @@ export function scanHostRequestCallSites(files) {
   return { invoked, manualReviews, siteCount };
 }
 
+const ENTRY_POINT_BASENAMES = new Set(["main.ts", "status.ts", "app.ts", "App.svelte"]);
+
+/**
+ * Replaces string literals, template literals, and comments with spaces while
+ * preserving newlines and character offsets.
+ *
+ * @param {string} content
+ * @returns {string}
+ */
+function stripCommentsAndStrings(content) {
+  const chars = content.split("");
+  let i = 0;
+  while (i < content.length) {
+    const ch = content[i];
+    if (
+      ch === '"' ||
+      ch === "'" ||
+      ch === "`" ||
+      (ch === "/" && (content[i + 1] === "/" || content[i + 1] === "*"))
+    ) {
+      const end = skipOpaque(content, i);
+      for (let k = i; k < end; k += 1) {
+        if (chars[k] !== "\n") chars[k] = " ";
+      }
+      i = end;
+    } else {
+      i += 1;
+    }
+  }
+  return chars.join("");
+}
+
+/**
+ * Matches a balanced delimiter pair starting at `openIdx`.
+ *
+ * @param {string} str
+ * @param {number} openIdx
+ * @param {string} openCh
+ * @param {string} closeCh
+ * @returns {number}
+ */
+function matchBalanced(str, openIdx, openCh, closeCh) {
+  let depth = 0;
+  for (let i = openIdx; i < str.length; i += 1) {
+    if (str[i] === openCh) depth += 1;
+    else if (str[i] === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Extracts top-level exported function and arrow-function wrappers in a `.ts`
+ * module along with their 1-indexed `[startLine, endLine]` spans.
+ *
+ * @param {string} content
+ * @returns {Array<{ name: string, isDefault: boolean, startLine: number, endLine: number }>}
+ */
+function parseTopLevelExportedWrappers(content) {
+  // Blank generics before stripping strings/comments so inline object types
+  // inside `Promise<{ ... }>` never confuse brace matching. Both transforms
+  // preserve newlines and character offsets.
+  const clean = stripCommentsAndStrings(blankGenericParameters(content));
+  /** @type {Array<{ name: string, isDefault: boolean, startLine: number, endLine: number }>} */
+  const wrappers = [];
+  let depth = 0;
+  const n = clean.length;
+
+  for (let i = 0; i < n; i += 1) {
+    const ch = clean[i];
+    if (ch === "{") {
+      depth += 1;
+      continue;
+    }
+    if (ch === "}") {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth !== 0) continue;
+    if (
+      !clean.startsWith("export", i) ||
+      (i > 0 && IDENT_CHAR.test(clean[i - 1])) ||
+      (i + 6 < n && IDENT_CHAR.test(clean[i + 6]))
+    ) {
+      continue;
+    }
+
+    const rest = clean.slice(i);
+    const fnMatch =
+      /^export\s+(default\s+)?(?:async\s+)?function\s*([A-Za-z_$][\w$]*)?/.exec(rest);
+    if (fnMatch && (fnMatch[1] || fnMatch[2])) {
+      const isDefault = Boolean(fnMatch[1]);
+      const name = fnMatch[2] || "default";
+      const parenStart = clean.indexOf("(", i + fnMatch[0].length);
+      if (parenStart !== -1) {
+        const parenEnd = matchBalanced(clean, parenStart, "(", ")");
+        if (parenEnd !== -1) {
+          let cursor = parenEnd + 1;
+          let bodyEnd = -1;
+          while (cursor < n) {
+            const c = clean[cursor];
+            if (c === ";") break;
+            if (c === "{") {
+              const close = matchBalanced(clean, cursor, "{", "}");
+              if (close === -1) break;
+              let after = close + 1;
+              while (after < n && /\s/.test(clean[after])) after += 1;
+              // Skip object-type return annotations such as `: { ok: boolean } | null {`.
+              if (
+                clean[after] === "{" ||
+                clean[after] === "|" ||
+                clean[after] === "&" ||
+                clean[after] === "["
+              ) {
+                cursor = after;
+                continue;
+              }
+              bodyEnd = close;
+              break;
+            }
+            cursor += 1;
+          }
+          if (bodyEnd !== -1) {
+            wrappers.push({
+              name,
+              isDefault,
+              startLine: lineNumber(content, i),
+              endLine: lineNumber(content, bodyEnd),
+            });
+            i = bodyEnd;
+            continue;
+          }
+        }
+      }
+    }
+
+    const constMatch =
+      /^export\s+const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=>/.exec(
+        rest,
+      );
+    if (constMatch) {
+      let j = i + constMatch[0].length;
+      while (j < n && /\s/.test(clean[j])) j += 1;
+      if (clean[j] === "{") {
+        const close = matchBalanced(clean, j, "{", "}");
+        if (close !== -1) j = close;
+      } else {
+        let pd = 0;
+        for (; j < n; j += 1) {
+          if (clean[j] === "(") pd += 1;
+          else if (clean[j] === ")") pd = Math.max(0, pd - 1);
+          else if (clean[j] === ";" && pd === 0) break;
+        }
+      }
+      wrappers.push({
+        name: constMatch[1],
+        isDefault: false,
+        startLine: lineNumber(content, i),
+        endLine: lineNumber(content, Math.min(j, n - 1)),
+      });
+      i = j;
+    }
+  }
+  return wrappers;
+}
+
+/**
+ * Verify production call-graph reachability for every `invoke("cmd_...")` site:
+ *   1. The containing module must have at least one non-self runtime production
+ *      importer (directly or through a barrel re-export), or be an application
+ *      entry point.
+ *   2. If the `invoke()` sits inside a top-level exported wrapper function in a
+ *      non-entry `.ts` module, that exported symbol must have at least one
+ *      non-self production caller (direct import, namespace/dynamic import,
+ *      transitive barrel re-export consumer, or same-file non-self reference).
+ *
+ * @param {string[]} files
+ * @param {Map<string, Array<{ file: string, line: number }>>} invoked
+ * @param {string[]} srcDirs
+ * @param {Readonly<Record<string, string>>} [allowlist]
+ * @returns {{
+ *   unreachable: Array<{ command: string, file: string, line: number, reason: string }>,
+ *   allowedUnreachable: Array<{ command: string, file: string, line: number, reason: string, justification: string }>,
+ *   staleUnreachableAllowlist: Array<{ command: string, reason: string }>,
+ * }}
+ */
+export function scanInvokeReachability(
+  files,
+  invoked,
+  srcDirs,
+  allowlist = UNREACHABLE_WRAPPER_ALLOWLIST,
+) {
+  const byResolved = new Map(files.map((file) => [path.resolve(file), file]));
+  const srcRootSet = new Set(srcDirs.map((dir) => path.resolve(dir)));
+  /** @type {Set<string>} */
+  const entryPoints = new Set();
+  for (const file of files) {
+    const abs = path.resolve(file);
+    if (
+      srcRootSet.has(path.resolve(path.dirname(abs))) &&
+      ENTRY_POINT_BASENAMES.has(path.basename(abs))
+    ) {
+      entryPoints.add(abs);
+    }
+  }
+
+  /**
+   * @param {string} fromFile
+   * @param {string} spec
+   * @returns {string | null}
+   */
+  const resolveSpec = (fromFile, spec) => {
+    if (!spec.startsWith(".")) return null;
+    const base = path.resolve(path.dirname(fromFile), spec);
+    for (const candidate of [
+      base,
+      `${base}.ts`,
+      `${base}.svelte`,
+      path.join(base, "index.ts"),
+    ]) {
+      const resolved = byResolved.get(candidate);
+      if (resolved) return path.resolve(resolved);
+    }
+    return null;
+  };
+
+  /** @type {Map<string, Set<string>>} */
+  const directImporters = new Map(files.map((file) => [path.resolve(file), new Set()]));
+  /** @type {Map<string, Map<string, Set<string>>>} */
+  const symbolImporters = new Map(files.map((file) => [path.resolve(file), new Map()]));
+  /** @type {Map<string, Array<{ reexporterAbs: string, origName: string, exportedAs: string }>>} */
+  const reexportsOf = new Map(files.map((file) => [path.resolve(file), []]));
+
+  /**
+   * @param {string} target
+   * @param {string} sym
+   * @param {string} importer
+   */
+  const addSymbolImporter = (target, sym, importer) => {
+    let bySym = symbolImporters.get(target);
+    if (!bySym) {
+      bySym = new Map();
+      symbolImporters.set(target, bySym);
+    }
+    let set = bySym.get(sym);
+    if (!set) {
+      set = new Set();
+      bySym.set(sym, set);
+    }
+    set.add(importer);
+  };
+
+  const importStmtRe = /\bimport\s+(type\s+)?([^;]*?)\s+from\s+(['"])(\.[^'"\n]+)\3/g;
+  const sideEffectRe = /\bimport\s+(['"])(\.[^'"\n]+)\1/g;
+  const dynImportRe = /\bimport\s*\(\s*(['"])(\.[^'"\n]+)\1\s*\)(\s*\.\s*([A-Za-z_$][\w$]*))?/g;
+  const reexportRe =
+    /\bexport\s+(type\s+)?(\*(?:\s+as\s+([A-Za-z_$][\w$]*))?|\{[^;]*?\})\s+from\s+(['"])(\.[^'"\n]+)\4/g;
+
+  for (const file of files) {
+    const abs = path.resolve(file);
+    const content = readFileSync(file, "utf8");
+    const codeNoComments = content.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
+
+    for (const match of codeNoComments.matchAll(importStmtRe)) {
+      const isTypeOnly = Boolean(match[1]);
+      const clause = match[2].trim();
+      if (isTypeOnly || /\bimport\b/.test(clause)) continue;
+      const target = resolveSpec(file, match[4]);
+      if (!target || target === abs) continue;
+
+      let hasRuntimeBinding = false;
+      if (/\*\s+as\s+([A-Za-z_$][\w$]*)/.test(clause)) {
+        addSymbolImporter(target, "*", abs);
+        hasRuntimeBinding = true;
+      }
+      const braceMatch = /\{([\s\S]*?)\}/.exec(clause);
+      if (braceMatch) {
+        for (const part of braceMatch[1].split(",")) {
+          const trimmed = part.trim();
+          if (!trimmed || /^type\s+/.test(trimmed)) continue;
+          const orig = trimmed.split(/\s+as\s+/)[0].trim();
+          if (orig) {
+            addSymbolImporter(target, orig, abs);
+            hasRuntimeBinding = true;
+          }
+        }
+      }
+      const defaultBinding = clause
+        .replace(/\{[\s\S]*\}/, "")
+        .replace(/\*\s+as\s+[A-Za-z_$][\w$]*/, "")
+        .replace(/,/g, "")
+        .trim();
+      if (defaultBinding) {
+        addSymbolImporter(target, "default", abs);
+        hasRuntimeBinding = true;
+      }
+      if (hasRuntimeBinding) {
+        directImporters.get(target)?.add(abs);
+      }
+    }
+
+    for (const match of codeNoComments.matchAll(sideEffectRe)) {
+      const target = resolveSpec(file, match[2]);
+      if (target && target !== abs) {
+        directImporters.get(target)?.add(abs);
+      }
+    }
+
+    for (const match of codeNoComments.matchAll(dynImportRe)) {
+      const prop = match[4];
+      // `import("./mod").SomeType` is a TypeScript import type query, not a runtime import.
+      if (prop && prop !== "then" && prop !== "catch" && prop !== "finally") continue;
+      const target = resolveSpec(file, match[2]);
+      if (target && target !== abs) {
+        directImporters.get(target)?.add(abs);
+        addSymbolImporter(target, "*", abs);
+      }
+    }
+
+    for (const match of codeNoComments.matchAll(reexportRe)) {
+      const isTypeOnly = Boolean(match[1]);
+      if (isTypeOnly) continue;
+      const clause = match[2].trim();
+      const nsAlias = match[3];
+      const target = resolveSpec(file, match[5]);
+      if (!target || target === abs) continue;
+      if (clause.startsWith("*")) {
+        reexportsOf.get(target)?.push({
+          reexporterAbs: abs,
+          origName: "*",
+          exportedAs: nsAlias || "*",
+        });
+      } else {
+        const inner = clause.slice(1, -1);
+        for (const part of inner.split(",")) {
+          const trimmed = part.trim();
+          if (!trimmed || /^type\s+/.test(trimmed)) continue;
+          const [orig, alias] = trimmed.split(/\s+as\s+/).map((s) => s.trim());
+          if (orig) {
+            reexportsOf.get(target)?.push({
+              reexporterAbs: abs,
+              origName: orig,
+              exportedAs: alias || orig,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * @param {string} targetAbs
+   * @param {Set<string>} [visited]
+   * @returns {boolean}
+   */
+  const hasModuleImporter = (targetAbs, visited = new Set()) => {
+    if (entryPoints.has(targetAbs)) return true;
+    if (visited.has(targetAbs)) return false;
+    visited.add(targetAbs);
+    if ((directImporters.get(targetAbs)?.size ?? 0) > 0) return true;
+    for (const re of reexportsOf.get(targetAbs) ?? []) {
+      if (hasModuleImporter(re.reexporterAbs, visited)) return true;
+    }
+    return false;
+  };
+
+  /**
+   * @param {string} targetAbs
+   * @param {string} symName
+   * @param {Set<string>} [visited]
+   * @returns {boolean}
+   */
+  const hasSymbolCaller = (targetAbs, symName, visited = new Set()) => {
+    const key = `${targetAbs}::${symName}`;
+    if (visited.has(key)) return false;
+    visited.add(key);
+    const bySym = symbolImporters.get(targetAbs);
+    if (bySym) {
+      if ((bySym.get(symName)?.size ?? 0) > 0) return true;
+      if ((bySym.get("*")?.size ?? 0) > 0) return true;
+    }
+    for (const re of reexportsOf.get(targetAbs) ?? []) {
+      if (re.origName === "*") {
+        const nextSym = re.exportedAs === "*" ? symName : re.exportedAs;
+        if (hasSymbolCaller(re.reexporterAbs, nextSym, visited)) return true;
+      } else if (re.origName === symName) {
+        if (hasSymbolCaller(re.reexporterAbs, re.exportedAs, visited)) return true;
+      }
+    }
+    return false;
+  };
+
+  /** @type {Map<string, { cleanLines: string[], wrappers: ReturnType<typeof parseTopLevelExportedWrappers> }>} */
+  const parsedTsCache = new Map();
+  /** @type {Set<string>} */
+  const reachableCommands = new Set();
+  /** @type {Array<{ command: string, file: string, line: number, reason: string }>} */
+  const unreachable = [];
+  /** @type {Array<{ command: string, file: string, line: number, reason: string, justification: string }>} */
+  const allowedUnreachable = [];
+
+  for (const command of [...invoked.keys()].sort()) {
+    const sites = invoked.get(command) ?? [];
+    let anyReachable = false;
+    /** @type {{ file: string, line: number, reason: string } | null} */
+    let firstUnreachable = null;
+
+    for (const site of sites) {
+      const abs = path.resolve(REPO_ROOT, site.file);
+      const isEntry = entryPoints.has(abs);
+      if (!hasModuleImporter(abs)) {
+        if (!firstUnreachable) {
+          firstUnreachable = {
+            file: site.file,
+            line: site.line,
+            reason: "module has 0 production importers",
+          };
+        }
+        continue;
+      }
+
+      if (abs.endsWith(".ts") && !isEntry) {
+        let parsed = parsedTsCache.get(abs);
+        if (!parsed) {
+          const content = readFileSync(abs, "utf8");
+          parsed = {
+            cleanLines: stripCommentsAndStrings(content).split("\n"),
+            wrappers: parseTopLevelExportedWrappers(content),
+          };
+          parsedTsCache.set(abs, parsed);
+        }
+        const wrapper = parsed.wrappers.find(
+          (w) => site.line >= w.startLine && site.line <= w.endLine,
+        );
+        if (wrapper) {
+          const calledExternally =
+            hasSymbolCaller(abs, wrapper.name) ||
+            (wrapper.isDefault && hasSymbolCaller(abs, "default"));
+          if (calledExternally) {
+            anyReachable = true;
+            break;
+          }
+          // Same-file reference outside the wrapper's own declaration (e.g. store factory defaults).
+          const outside = [
+            ...parsed.cleanLines.slice(0, wrapper.startLine - 1),
+            ...parsed.cleanLines.slice(wrapper.endLine),
+          ].join("\n");
+          const selfRefRe = new RegExp(`\\b${escapeRegex(wrapper.name)}\\b`);
+          if (wrapper.name !== "default" && selfRefRe.test(outside)) {
+            anyReachable = true;
+            break;
+          }
+          if (!firstUnreachable) {
+            firstUnreachable = {
+              file: site.file,
+              line: site.line,
+              reason: `exported wrapper "${wrapper.name}" has 0 production callers`,
+            };
+          }
+          continue;
+        }
+      }
+
+      anyReachable = true;
+      break;
+    }
+
+    if (anyReachable) {
+      reachableCommands.add(command);
+    } else if (firstUnreachable) {
+      const justification = Object.hasOwn(allowlist, command) ? allowlist[command] : "";
+      if (typeof justification === "string" && justification.trim().length > 0) {
+        allowedUnreachable.push({
+          command,
+          ...firstUnreachable,
+          justification: justification.trim(),
+        });
+      } else {
+        unreachable.push({
+          command,
+          ...firstUnreachable,
+        });
+      }
+    }
+  }
+
+  /** @type {Array<{ command: string, reason: string }>} */
+  const staleUnreachableAllowlist = [];
+  for (const command of Object.keys(allowlist).sort()) {
+    const justification = allowlist[command];
+    if (typeof justification !== "string" || justification.trim().length === 0) {
+      staleUnreachableAllowlist.push({
+        command,
+        reason: "has an empty justification in UNREACHABLE_WRAPPER_ALLOWLIST",
+      });
+    } else if (!invoked.has(command)) {
+      staleUnreachableAllowlist.push({
+        command,
+        reason: "is listed in UNREACHABLE_WRAPPER_ALLOWLIST but is no longer invoked",
+      });
+    } else if (reachableCommands.has(command)) {
+      staleUnreachableAllowlist.push({
+        command,
+        reason: "is listed in UNREACHABLE_WRAPPER_ALLOWLIST but is now reachable in production",
+      });
+    }
+  }
+
+  return {
+    unreachable,
+    allowedUnreachable,
+    staleUnreachableAllowlist,
+  };
+}
+
 /**
  * Resolve which production modules calling `hostRequest()` have at least one
  * non-self production importer, so unwired sub-command wrappers are surfaced
@@ -690,9 +1212,15 @@ export function compareContract(registered, invoked) {
  *   libPath: string,
  *   srcDirs: string[],
  *   capabilitiesPath?: string,
+ *   unreachableAllowlist?: Readonly<Record<string, string>>,
  * }} input
  */
-export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabilitiesPathFor(libPath) }) {
+export function runContractCheck({
+  libPath,
+  srcDirs,
+  capabilitiesPath = capabilitiesPathFor(libPath),
+  unreachableAllowlist = UNREACHABLE_WRAPPER_ALLOWLIST,
+}) {
   const libSource = readFileSync(libPath, "utf8");
   const { handlers: registered, errors } = parseRegisteredHandlers(libSource);
   // The Rust crate root is lib.rs's directory: scan it for annotated commands
@@ -704,6 +1232,12 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
   const { missing, orphans, allowedOrphans, staleAllowlist } = compareContract(
     registered,
     invoked,
+  );
+  const { unreachable, allowedUnreachable, staleUnreachableAllowlist } = scanInvokeReachability(
+    files,
+    invoked,
+    srcDirs,
+    unreachableAllowlist,
   );
 
   /** @type {string[]} */
@@ -729,6 +1263,14 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
   }
   for (const name of staleAllowlist) {
     violations.push(`allowlist: "${name}" is listed in ORPHAN_ALLOWLIST but not registered`);
+  }
+  for (const item of unreachable) {
+    violations.push(
+      `unreachable: "${item.command}" is invoked at ${item.file}:${item.line} (${item.reason})`,
+    );
+  }
+  for (const stale of staleUnreachableAllowlist) {
+    violations.push(`unreachable-allowlist: "${stale.command}" ${stale.reason}`);
   }
   const ungranted = ungrantedCommands(capabilitiesPath, registered, invoked);
   for (const name of ungranted ?? []) {
@@ -832,6 +1374,9 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     orphans,
     allowedOrphans,
     staleAllowlist,
+    unreachable,
+    allowedUnreachable,
+    staleUnreachableAllowlist,
     ungranted,
     manualReviews,
     hostWorkbench,
@@ -862,6 +1407,16 @@ export function formatReport(result, libLabel) {
       label: "allowed Rust-only",
       value: String(result.allowedOrphans.length),
       note: "see ORPHAN_ALLOWLIST justifications",
+    },
+    {
+      label: "unreachable invoked",
+      value: String((result.unreachable ?? []).length),
+      note: "invoked behind dead module or unused exported wrapper",
+    },
+    {
+      label: "allowed unreachable",
+      value: String((result.allowedUnreachable ?? []).length),
+      note: "see UNREACHABLE_WRAPPER_ALLOWLIST justifications",
     },
     {
       label: "annotated commands",
@@ -915,6 +1470,10 @@ export function formatReport(result, libLabel) {
   };
   detail("missing commands", result.missing);
   detail("orphaned handlers", result.orphans);
+  detail(
+    "unreachable invoked commands",
+    (result.unreachable ?? []).map((u) => `${u.command} (${u.file}:${u.line} — ${u.reason})`),
+  );
   detail("ungranted commands", result.ungranted ?? []);
   detail("manual-review sites", result.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
   detail("annotated but never registered", result.unregistered ?? []);
@@ -935,7 +1494,7 @@ export function formatReport(result, libLabel) {
     "other violations",
     (result.violations ?? []).filter(
       (v) =>
-        !/^(missing|orphan|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review|workbench-unwired):/.test(
+        !/^(missing|orphan|unreachable|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review|workbench-unwired):/.test(
           v,
         ),
     ),

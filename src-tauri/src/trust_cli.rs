@@ -473,12 +473,6 @@ fn list(host: &mut Host<'_>) -> i32 {
             return exit::REFUSED;
         }
     };
-    if listing.from_legacy_store {
-        let _ = writeln!(
-            host.stdout,
-            "Showing the pre-rename trust store: nothing has been recorded in the current one yet."
-        );
-    }
     if listing.grants.is_empty() && listing.folders.is_empty() && listing.always_ask.is_empty() {
         let _ = writeln!(host.stdout, "No repository grants are recorded.");
     }

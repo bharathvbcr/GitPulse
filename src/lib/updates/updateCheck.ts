@@ -17,6 +17,7 @@ import { invoke } from "../ipc/invoke";
 import { interfaceStore } from "../stores/interfaceStore";
 import { describeError } from "../ui/copy/describeFailure";
 import { REPOSITORY_URL, updateCheckInFlight } from "./repoUrl";
+import { checkUpdaterChannel, getUpdaterCapabilities } from "./updaterClient";
 
 /** Upstream repository URL shared by update links and Help menu links. */
 export { REPOSITORY_URL, updateCheckInFlight };
@@ -137,7 +138,7 @@ export function describeUpdateCheck(result: UpdateCheck): UpdateStatus {
     };
   }
   if (
-    result.channel === "stable" &&
+    (result.channel === "stable" || result.channel === "oss-stable") &&
     isBetaVersion(result.currentVersion) &&
     result.latestVersion === result.currentVersion
   ) {
@@ -286,11 +287,34 @@ export interface CheckForUpdateOptions {
   manual?: boolean;
 }
 
-const defaultInvoker: UpdateInvoker = (_command, args) =>
-  invoke<UpdateCheck>(APP_UPDATE_COMMAND, {
+/** Returns true when a backend channel identifier matches the active UI channel. */
+export function updateChannelMatches(
+  resultChannel: string | null | undefined,
+  activeChannel: string,
+): boolean {
+  if (!resultChannel) return true;
+  if (resultChannel === activeChannel) return true;
+  if (activeChannel === "stable") {
+    return resultChannel === "oss-stable";
+  }
+  if (activeChannel === "beta") {
+    return resultChannel === "oss-beta";
+  }
+  return false;
+}
+
+const defaultInvoker: UpdateInvoker = (_command, args) => {
+  if (getUpdaterCapabilities().signedChannelChecks) {
+    return checkUpdaterChannel({
+      channel: args.includeBetas ? "oss-beta" : "oss-stable",
+      manual: args.manual === true,
+    });
+  }
+  return invoke<UpdateCheck>(APP_UPDATE_COMMAND, {
     includeBetas: args.includeBetas,
     manual: args.manual === true,
   });
+};
 
 /**
  * Runs one check.

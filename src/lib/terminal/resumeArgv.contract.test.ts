@@ -115,6 +115,8 @@ describe("S2-07 single resume-argv owner contract", () => {
     const terminalSession = readFileSync(join(srcRoot, "lib/components/TerminalSession.svelte"), "utf8");
     expect(terminalSession).toContain("resume: spawnResume");
     expect(terminalSession).toContain("reopenRowId");
+    // A confirmed reopen says so with the spawn, where the backend decides.
+    expect(terminalSession).toMatch(/reopenRowId && resume\?\.acknowledgeUncertain[\s\S]{0,80}acknowledge_uncertain: true/);
   });
 
   it("keeps Rust --resume / --conversation / --session-id / --fork-session argv building exclusively inside src-tauri/src/workbench/terminal_command.rs", () => {

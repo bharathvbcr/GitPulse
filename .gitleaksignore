@@ -1,0 +1,18 @@
+# Made-up values in the tests for hiding secrets in terminal output: an alphabet
+# token and key blocks without a key. One entry per commit, file and line, so a
+# real secret in the same files is still reported.
+06653b5de227753b198ff3dbac27b163220ca9d2:src-tauri/src/terminal/host/transcripts/stream_redact_tests.rs:github-pat:6
+06653b5de227753b198ff3dbac27b163220ca9d2:src-tauri/src/terminal/host/transcripts/stream_redact_tests.rs:private-key:311
+06653b5de227753b198ff3dbac27b163220ca9d2:src-tauri/src/terminal/host/transcripts/stream_redact_tests.rs:private-key:362
+72c74c3a7aeb56d52b7a86efba3dfc5a8465b1fd:src-tauri/src/terminal/host/transcripts/stream_redact_tests.rs:private-key:437
+9d97cbf974a679af803c357280695a4f74eeb551:src-tauri/src/terminal/host/transcripts/stream_redact.rs:github-pat:189
+9d97cbf974a679af803c357280695a4f74eeb551:src-tauri/src/terminal/host/transcripts/stream_redact.rs:private-key:246
+9d97cbf974a679af803c357280695a4f74eeb551:src-tauri/src/terminal/host/transcripts_tests.rs:github-pat:1217
+e1bd904b02258920fc8caa855ddb0a7dcd27f62f:src-tauri/src/terminal/host/transcripts/stream_redact_tests.rs:generic-api-key:587
+e1bd904b02258920fc8caa855ddb0a7dcd27f62f:src-tauri/src/terminal/host/transcripts/stream_redact_tests.rs:generic-api-key:588
+e1bd904b02258920fc8caa855ddb0a7dcd27f62f:src-tauri/src/terminal/host/transcripts/stream_redact_tests.rs:generic-api-key:589
+e1bd904b02258920fc8caa855ddb0a7dcd27f62f:src-tauri/src/terminal/host/transcripts/stream_redact_tests.rs:generic-api-key:590
+b83b86494bfd7f7203dbee293785e6d791ff87ec:src-tauri/src/mavi/summary.rs:private-key:673
+dfd359813d4fb6895dbd07e70a1ac742d5e6fa80:src-tauri/src/desktop/diagnostics.rs:gitlab-pat:741
+dfd359813d4fb6895dbd07e70a1ac742d5e6fa80:src-tauri/src/github/ci_watch_playbook.rs:private-key:489
+dfd359813d4fb6895dbd07e70a1ac742d5e6fa80:src-tauri/src/ledger/transcript_fts.rs:private-key:682

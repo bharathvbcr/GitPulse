@@ -130,6 +130,7 @@ fn a_deadline_that_has_passed_is_unknown_for_every_pair_never_clean() {
     assert!(read.pairs_total > 0);
     assert_eq!((read.clean, read.conflict), (0, 0), "{read:?}");
     assert_eq!(read.unknown, read.pairs_total);
+    assert_eq!(read.not_tried, read.unknown, "no merge was begun");
     for pair in &read.items {
         assert!(
             matches!(&pair.verdict, MergeCandidate::Unknown { reason } if reason.contains("deadline")),
@@ -187,4 +188,307 @@ fn a_path_that_is_not_a_repository_is_a_failed_read() {
     assert!(!read.ok);
     assert!(!read.error.is_empty());
     assert_eq!(read.pairs_checked, 0);
+}
+
+#[test]
+fn lanes_that_move_on_keep_the_merges_already_worked_out() {
+    let (main, _parent, linked) = lanes(7);
+    let root = main.path().canonicalize().unwrap();
+    for (n, lane) in linked.iter().enumerate() {
+        commit_file(lane, "seed.txt", &format!("moved on, from lane {n}"));
+    }
+    let first = merge_conflicts(root.to_str().unwrap());
+    assert!(first.ok, "{first:?}");
+    assert_eq!((first.conflict, first.pairs_checked), (21, 21), "{first:?}");
+
+    // Every HEAD is new, so no pair was asked about before; every collision is
+    // the same as it was.
+    for (n, lane) in linked.iter().enumerate() {
+        commit_file(lane, &format!("own-{n}.txt"), "work of its own");
+    }
+    let path = root.to_str().unwrap();
+    let second = crate::engine::process::with_forced_spawn_failure_of("merge-tree", || {
+        merge_conflicts(path)
+    });
+    assert!(second.ok, "{second:?}");
+    assert_eq!((second.conflict, second.pairs_checked), (21, 21));
+    let paths = |read: &MergeConflicts| -> Vec<MergeCandidate> {
+        read.items.iter().map(|item| item.verdict.clone()).collect()
+    };
+    assert_eq!(paths(&first), paths(&second));
+}
+
+#[test]
+fn many_pairs_get_the_verdicts_one_merge_each_gives() {
+    let (main, _parent, linked) = lanes(8);
+    let root = main.path().canonicalize().unwrap();
+    let text = |change: usize| -> String {
+        (0..40)
+            .map(|line| match line == change {
+                true => format!("changed for {change}\n"),
+                false => format!("line {line}\n"),
+            })
+            .collect()
+    };
+    commit_file(&root, "shared.txt", &text(99));
+    for (n, lane) in linked.iter().enumerate() {
+        git_in(lane, &["merge", "-q", "--ff-only", "main"]);
+        // First, so that no two lanes make the same commit in the same second.
+        commit_file(lane, &format!("own-{n}.txt"), "work of its own");
+        // Four places, two lanes at each: the same edit twice merges, and
+        // `seed.txt` is changed by three lanes in three ways.
+        commit_file(lane, "shared.txt", &text((n / 2) * 9));
+        if n < 3 {
+            commit_file(lane, "seed.txt", &format!("many pairs, lane {n}"));
+        }
+    }
+    let before = object_store(&root);
+    let read = merge_conflicts(root.to_str().unwrap());
+    assert!(object_store(&root) == before, "the object store changed");
+    assert!(read.ok, "{read:?}");
+    assert_eq!(read.pairs_checked, 28, "{read:?}");
+    assert_eq!((read.clean, read.conflict), (25, 3), "{read:?}");
+    // Each pair is listed with git's verdict, or not listed and clean to git.
+    let heads: Vec<String> = linked
+        .iter()
+        .map(|lane| crate::test_support::git_stdout(lane, &["rev-parse", "HEAD"]))
+        .map(|head| head.trim().to_string())
+        .collect();
+    for (at, a) in heads.iter().enumerate() {
+        for b in &heads[at + 1..] {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let git = crate::engine::object_quarantine::merge_tree_candidate(&root, a, b, deadline);
+            let listed = read
+                .items
+                .iter()
+                .find(|item| item.a_head == *a && item.b_head == *b)
+                .map(|item| &item.verdict);
+            match listed {
+                Some(verdict) => assert_eq!(*verdict, git),
+                None => assert!(matches!(git, MergeCandidate::Clean { .. }), "{git:?}"),
+            }
+        }
+    }
+    assert_eq!(read.items.len(), 3, "only the conflicts are listed");
+}
+
+#[test]
+fn merged_pull_requests_take_no_lane_and_the_newest_come_first() {
+    let (main, _parent, _linked) = lanes(0);
+    let root = main.path().canonicalize().unwrap();
+    git_in(&root, &["update-ref", "refs/waylode/pr/9/head", "HEAD"]);
+    for n in [1, 2] {
+        git_in(&root, &["switch", "-q", "-c", &format!("pr-{n}"), "main"]);
+        commit_file(&root, "seed.txt", &format!("pull request {n}"));
+        let name = format!("refs/waylode/pr/{n}/head");
+        git_in(&root, &["update-ref", &name, "HEAD"]);
+    }
+    git_in(&root, &["switch", "-q", "main"]);
+    commit_file(&root, "main.txt", "main moves on");
+
+    let read = merge_conflicts(root.to_str().unwrap());
+
+    assert!(read.ok, "{read:?}");
+    // `main`, 1 and 2. Number 9 is in `main` already.
+    assert_eq!(read.worktrees, 3, "{read:?}");
+    let [pair] = &read.items[..] else {
+        panic!("one pair overlaps: {read:?}");
+    };
+    assert_eq!(pair.a_path, "refs/waylode/pr/2/head");
+    assert_eq!(pair.b_path, "refs/waylode/pr/1/head");
+}
+
+#[test]
+fn a_stream_that_is_refused_leaves_the_pairs_to_the_others() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (main, _parent, linked) = lanes(4);
+    let root = main.path().canonicalize().unwrap();
+    for (n, lane) in linked.iter().enumerate() {
+        commit_file(lane, "seed.txt", &format!("refused stream, lane {n}"));
+    }
+    let heads: Vec<String> = linked
+        .iter()
+        .map(|lane| crate::test_support::git_stdout(lane, &["rev-parse", "HEAD"]))
+        .map(|head| head.trim().to_string())
+        .collect();
+    let pairs: Vec<(&str, &str)> = heads
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| heads[i + 1..].iter().map(move |b| (&a[..], &b[..])))
+        .collect();
+    let all: Vec<usize> = (0..pairs.len()).collect();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let asked = AtomicUsize::new(0);
+    // All but one of the streams are refused, at once.
+    let merged = merge_with_streams(&pairs, &all, deadline, &|| {
+        if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            ObjectQuarantine::open_stream(&root, deadline).map_err(|e| e.to_string())
+        } else {
+            Err("no slot".to_string())
+        }
+    });
+    assert_eq!(merged.len(), 6);
+    for verdict in &merged {
+        assert!(
+            matches!(verdict, MergeCandidate::Conflict { .. }),
+            "{merged:?}"
+        );
+    }
+
+    let none = merge_with_streams(&pairs, &all, deadline, &|| Err("no slot".to_string()));
+    let refused = MergeCandidate::Unknown {
+        reason: "no slot".to_string(),
+    };
+    assert_eq!(none, vec![refused; 6]);
+}
+
+#[test]
+fn a_changed_merge_attribute_is_not_answered_from_memory() {
+    let (main, _parent, linked) = lanes(2);
+    let root = main.path().canonicalize().unwrap();
+    commit_file(&linked[0], "seed.txt", "attributes, lane 0\n");
+    commit_file(&linked[1], "seed.txt", "attributes, lane 1\n");
+    let path = root.to_str().unwrap();
+    let before = merge_conflicts(path);
+    assert_eq!((before.conflict, before.clean), (1, 0), "{before:?}");
+
+    let info = root.join(".git").join("info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("attributes"), "seed.txt merge=union\n").unwrap();
+    let after = merge_conflicts(path);
+    assert_eq!((after.conflict, after.clean), (0, 1), "{after:?}");
+
+    std::fs::remove_file(info.join("attributes")).unwrap();
+    assert_eq!(merge_conflicts(path).conflict, 1);
+
+    // One that was never added to the repository.
+    let beside = root.join(".gitattributes");
+    std::fs::write(&beside, "seed.txt merge=union\n").unwrap();
+    assert_eq!(merge_conflicts(path).clean, 1, "an untracked file");
+
+    // A pattern that fits the name in another case only.
+    std::fs::write(&beside, "SEED.TXT merge=union\n").unwrap();
+    git_in(&root, &["config", "core.ignorecase", "false"]);
+    assert_eq!(merge_conflicts(path).conflict, 1, "case counts");
+    git_in(&root, &["config", "core.ignorecase", "true"]);
+    assert_eq!(merge_conflicts(path).clean, 1, "case does not count");
+
+    // The user's own, by a path that starts at the repository.
+    std::fs::remove_file(&beside).unwrap();
+    std::fs::write(root.join("mine"), "seed.txt merge=union\n").unwrap();
+    git_in(&root, &["config", "core.attributesFile", "mine"]);
+    assert_eq!(merge_conflicts(path).clean, 1, "a relative path");
+    std::fs::write(root.join("mine"), "").unwrap();
+    assert_eq!(merge_conflicts(path).conflict, 1, "a relative path");
+
+    // Attributes that come from a tree.
+    std::fs::write(&beside, "seed.txt merge=union\n").unwrap();
+    git_in(&root, &["add", ".gitattributes"]);
+    let tree = crate::test_support::git_stdout(&root, &["write-tree"]);
+    git_in(&root, &["reset", "-q"]);
+    std::fs::remove_file(&beside).unwrap();
+    assert_eq!(merge_conflicts(path).conflict, 1);
+    git_in(&root, &["config", "attr.tree", tree.trim()]);
+    let said = crate::test_support::git_stdout(&root, &["check-attr", "merge", "seed.txt"]);
+    if said.trim().ends_with("union") {
+        assert_eq!(merge_conflicts(path).clean, 1, "a tree of attributes");
+    }
+}
+
+#[test]
+fn what_a_merge_driver_said_is_not_remembered() {
+    let (main, _parent, linked) = lanes(2);
+    let root = main.path().canonicalize().unwrap();
+    commit_file(&linked[0], "seed.txt", "driver, lane 0\n");
+    commit_file(&linked[1], "seed.txt", "driver, lane 1\n");
+    let program = root.join(".git").join("driver.sh");
+    std::fs::write(&program, "exit 1\n").unwrap();
+    let command = format!("sh '{}'", program.display());
+    git_in(&root, &["config", "merge.program.driver", &command]);
+    let info = root.join(".git").join("info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("attributes"), "seed.txt merge=program\n").unwrap();
+
+    let path = root.to_str().unwrap();
+    assert_eq!(merge_conflicts(path).conflict, 1);
+    std::fs::write(&program, "exit 0\n").unwrap();
+    assert_eq!(merge_conflicts(path).clean, 1);
+}
+
+/// Git names other paths for this pair when its sides are turned round.
+#[test]
+fn a_pair_turned_round_is_another_question() {
+    let main = crate::test_support::git_repo();
+    let root = main.path().canonicalize().unwrap();
+    let text: String = (0..20).map(|line| format!("s line {line}\n")).collect();
+    let commit = |files: &[(&str, &str)]| -> String {
+        git_in(&root, &["rm", "-rqf", "--ignore-unmatch", "."]);
+        for (path, content) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        git_in(&root, &["add", "-A"]);
+        git_in(&root, &["commit", "-qm", "turned round"]);
+        let head = crate::test_support::git_stdout(&root, &["rev-parse", "HEAD"]);
+        head.trim().to_string()
+    };
+    let base = commit(&[("c/s/z", &text), ("keep", "k\n")]);
+    let a = commit(&[("c/s/s/z", &text), ("c/s/new", "new\n"), ("keep", "k\n")]);
+    git_in(&root, &["checkout", "-q", "--detach", &base]);
+    let b = commit(&[("c/z", &text), ("keep", "k\n")]);
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let git = |a: &str, b: &str| {
+        crate::engine::object_quarantine::merge_tree_candidate(&root, a, b, deadline)
+    };
+    let (one, other) = (git(&a, &b), git(&b, &a));
+    assert_ne!(one, other, "the order no longer matters to git");
+    for _ in 0..2 {
+        assert_eq!(
+            verdicts(&root, &[(&a, &b)], deadline),
+            std::slice::from_ref(&one)
+        );
+        assert_eq!(
+            verdicts(&root, &[(&b, &a)], deadline),
+            std::slice::from_ref(&other)
+        );
+    }
+}
+
+#[test]
+fn a_merge_beside_submodules_or_programs_is_not_kept() {
+    let main = crate::test_support::git_repo();
+    let root = main.path().canonicalize().unwrap();
+    let commit = |path: &str, content: &str| -> String {
+        std::fs::write(root.join(path), content).unwrap();
+        git_in(&root, &["add", "-A"]);
+        git_in(&root, &["commit", "-qm", path]);
+        let head = crate::test_support::git_stdout(&root, &["rev-parse", "HEAD"]);
+        head.trim().to_string()
+    };
+    let plain = commit("plain", "p\n");
+    // As `git add` records a repository inside this one: with no `.gitmodules`.
+    let entry = format!("160000,{plain},deep/down/sub");
+    git_in(&root, &["update-index", "--add", "--cacheinfo", &entry]);
+    git_in(&root, &["commit", "-qm", "a submodule"]);
+    let with = crate::test_support::git_stdout(&root, &["rev-parse", "HEAD"]);
+    let with = with.trim();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let settings = merge_settings(&root, deadline).expect("settings");
+    assert!(settings.keeps_whole_merge((&plain, &plain)));
+    assert!(!settings.keeps_whole_merge((&plain, with)));
+    assert!(!settings.keeps_whole_merge((with, &plain)));
+    assert!(!settings.keeps_whole_merge((&plain, "not a commit")));
+
+    git_in(&root, &["config", "merge.renormalize", "true"]);
+    let settings = merge_settings(&root, deadline).expect("settings");
+    assert!(!settings.keeps_whole_merge((&plain, &plain)));
+    git_in(&root, &["config", "merge.renormalize", "false"]);
+    let settings = merge_settings(&root, deadline).expect("settings");
+    assert!(settings.keeps_whole_merge((&plain, &plain)));
+
+    git_in(&root, &["config", "merge.program.driver", "true"]);
+    let settings = merge_settings(&root, deadline).expect("settings");
+    assert!(!settings.keeps_whole_merge((&plain, &plain)));
 }

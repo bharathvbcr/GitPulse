@@ -19,25 +19,21 @@ mod tests;
 pub use client::{call_daemon_rpc, default_socket_path, resolve_socket_path, DAEMON_SOCKET_ENV};
 pub use handlers::{collect_capabilities, resolve_trusted_repo};
 pub use protocol::{
-    BestOfNCandidateParams, BestOfNPromoteParams, BestOfNRaceParams, BestOfNRecordRunParams,
-    BestOfNStartParams, CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities,
+    BestOfNRaceParams, CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities,
     HandshakeParams, HandshakeResult, HostPressureSummary, LegacyPtydSummary, PingResult,
     PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse,
     ToolAvailability, WorktreesResult, DEFAULT_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_TIMEOUT_MS,
     MIN_TIMEOUT_MS, PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 
-use crate::engine::best_of_n::{BestOfNCoordinator, CandidateLauncher};
 use crate::ndjson::{read_frame, FrameError};
 use serde_json::Value;
-use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
 /// Runtime configuration for a headless workspace daemon instance.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct DaemonConfig {
     /// Optional default repository root (`--repo <path>`), validated at startup.
     pub default_repo: Option<PathBuf>,
@@ -45,25 +41,6 @@ pub struct DaemonConfig {
     pub ptyd_dir: Option<PathBuf>,
     /// Maximum frame size in bytes (defaults to [`MAX_FRAME_BYTES`]).
     pub max_frame_bytes: usize,
-    /// Optional Best-of-N coordinator instance (defaults to `shared_coordinator()`).
-    pub best_of_n_coordinator: Option<Arc<BestOfNCoordinator>>,
-    /// Optional Best-of-N candidate launcher (defaults to `CliCandidateLauncher`).
-    pub best_of_n_launcher: Option<Arc<dyn CandidateLauncher>>,
-}
-
-impl fmt::Debug for DaemonConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DaemonConfig")
-            .field("default_repo", &self.default_repo)
-            .field("ptyd_dir", &self.ptyd_dir)
-            .field("max_frame_bytes", &self.max_frame_bytes)
-            .field(
-                "best_of_n_coordinator",
-                &self.best_of_n_coordinator.is_some(),
-            )
-            .field("best_of_n_launcher", &self.best_of_n_launcher.is_some())
-            .finish()
-    }
 }
 
 impl DaemonConfig {
@@ -72,22 +49,21 @@ impl DaemonConfig {
             default_repo,
             ptyd_dir: None,
             max_frame_bytes: MAX_FRAME_BYTES,
-            best_of_n_coordinator: None,
-            best_of_n_launcher: None,
         }
     }
 }
 
 /// Runs the NDJSON JSON-RPC server over a private local Unix socket (`0700`
 /// dir, `0600` socket, same-UID peer check) so short-lived CLI (`wl`) and MCP
-/// (`waylode-mcp`) invocations share one long-lived daemon process that owns
-/// Best-of-N candidate child processes.
+/// (`waylode-mcp`) invocations share one long-lived daemon process. It lists and
+/// compares Best-of-N races; it never starts one or changes one.
 #[cfg(unix)]
 pub fn serve_unix_socket(
     socket_path: &std::path::Path,
     config: DaemonConfig,
 ) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     let listener = crate::local_socket::bind_private(socket_path, "wayloded RPC socket")?;
@@ -119,9 +95,10 @@ pub fn serve_unix_socket(
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                 let cfg = config.clone();
                 let flag = Arc::clone(&shutdown);
-                let _ = std::thread::Builder::new()
-                    .name("wayloded-rpc-conn".to_string())
-                    .spawn(move || {
+                let _ = crate::supervisor::spawn_one_of_many(
+                    "wayloded-rpc-conn",
+                    "wayloded-rpc-conn",
+                    move || {
                         let Ok(writer_stream) = stream.try_clone() else {
                             return;
                         };
@@ -132,7 +109,8 @@ pub fn serve_unix_socket(
                                 flag.store(true, Ordering::Release);
                             }
                         }
-                    });
+                    },
+                );
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(15));

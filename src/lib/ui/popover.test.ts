@@ -223,6 +223,85 @@ describe("popover dismissal", () => {
     handle.destroy();
   });
 
+  it("closes on a scroll only of what holds its anchor element", () => {
+    // The anchor moving out from under the panel is the reason a scroll
+    // dismisses, and only a scroller holding the anchor can move it. The
+    // terminal pill's hover menu was closed, before anything in it had focus,
+    // by the dock's tab strip scrolling a tab into view: a scroller that does
+    // not contain the pill (harness G5b, Chrome, 12-07).
+    const win = fakeWindow();
+    const anchor = anchorElement({ left: 40, bottom: 30, top: 8 });
+    const unrelated = { nodeType: 1, contains: (other: unknown) => other === unrelated };
+    const holder = { nodeType: 1, contains: (other: unknown) => other === holder || other === anchor };
+    const doc = { nodeType: 9, contains: (other: unknown) => other === anchor || other === holder || other === unrelated };
+    const { seen, options } = dismissals({
+      anchor: { kind: "element", element: anchor, gap: 6 },
+      dismiss: { scroll: true },
+    });
+    const handle = popover(fakeNode(), options as PopoverOptions);
+    win.dispatch("scroll", { target: unrelated }, true);
+    expect(seen).toEqual([]);
+    win.dispatch("scroll", { target: holder }, true);
+    expect(seen).toEqual(["scroll"]);
+    win.dispatch("scroll", { target: doc }, true);
+    expect(seen).toEqual(["scroll", "scroll"]);
+    // A target that is not a node (the window itself) cannot be judged: it closes.
+    win.dispatch("scroll", { target: win }, true);
+    expect(seen).toEqual(["scroll", "scroll", "scroll"]);
+    handle.destroy();
+  });
+
+  it("closes on any outside scroll once its anchor element has left the document", () => {
+    const win = fakeWindow();
+    const anchor = Object.assign(anchorElement({ left: 40, bottom: 30, top: 8 }), { isConnected: false });
+    const unrelated = { nodeType: 1, contains: () => false };
+    const { seen, options } = dismissals({ anchor: { kind: "element", element: anchor, gap: 6 }, dismiss: { scroll: true } });
+    const handle = popover(fakeNode(), options as PopoverOptions);
+    win.dispatch("scroll", { target: unrelated }, true);
+    expect(seen).toEqual(["scroll"]);
+    handle.destroy();
+  });
+
+  it("closes on any outside scroll while its anchor element is missing", () => {
+    // Nothing to test containment against, so it cannot rule the scroll out.
+    for (const element of [null, undefined]) {
+      const win = fakeWindow();
+      const unrelated = { nodeType: 1, contains: () => false };
+      const { seen, options } = dismissals({ anchor: { kind: "element", element, gap: 6 }, dismiss: { scroll: true } });
+      const handle = popover(fakeNode(), options as PopoverOptions);
+      win.dispatch("scroll", { target: unrelated }, true);
+      expect(seen).toEqual(["scroll"]);
+      handle.destroy();
+    }
+  });
+
+  it("judges a scroll against the anchor element an update swapped in", () => {
+    const win = fakeWindow();
+    const first = anchorElement({ left: 40, bottom: 30, top: 8 });
+    const second = anchorElement({ left: 80, bottom: 30, top: 8 });
+    const holdsFirst = { nodeType: 1, contains: (other: unknown) => other === first };
+    const holdsSecond = { nodeType: 1, contains: (other: unknown) => other === second };
+    const { seen, options } = dismissals({ anchor: { kind: "element", element: first, gap: 6 }, dismiss: { scroll: true } });
+    const handle = popover(fakeNode(), options as PopoverOptions);
+    handle.update({ ...options, anchor: { kind: "element", element: second, gap: 6 } } as PopoverOptions);
+    win.dispatch("scroll", { target: holdsFirst }, true);
+    expect(seen).toEqual([]);
+    win.dispatch("scroll", { target: holdsSecond }, true);
+    expect(seen).toEqual(["scroll"]);
+    handle.destroy();
+  });
+
+  it("keeps closing a point-anchored panel on any outside scroll", () => {
+    // A point has no element to test: the content under it may have moved.
+    const win = fakeWindow();
+    const unrelated = { nodeType: 1, contains: () => false };
+    const { seen, options } = dismissals({ anchor: { kind: "point", x: 10, y: 10 }, dismiss: { scroll: true } });
+    const handle = popover(fakeNode(), options as PopoverOptions);
+    win.dispatch("scroll", { target: unrelated }, true);
+    expect(seen).toEqual(["scroll"]);
+    handle.destroy();
+  });
+
   it("reports which reason closed it", () => {
     const win = fakeWindow();
     const { seen, options } = dismissals({
@@ -860,7 +939,7 @@ describe("popover menuKeyboard mode", () => {
     expect(escWhileExiting.preventDefault).not.toHaveBeenCalled();
     expect(onDismiss).not.toHaveBeenCalled();
 
-    // If Svelte aborts the outro and re-opens the same node, introstart re-enables keyboard handling.
+    // A two-way transition that reverses its outro says so with introstart.
     for (const h of nodeListeners.get("introstart") ?? []) h({} as Event);
     const downAfterReopen = keyEvent("ArrowDown");
     win.dispatch("keydown", downAfterReopen.event, true);
@@ -875,6 +954,32 @@ describe("popover menuKeyboard mode", () => {
     expect(downAfterOutroEvent.preventDefault).not.toHaveBeenCalled();
     expect(a.focus).not.toHaveBeenCalled();
 
+    handle.destroy();
+  });
+
+  it("listens again when the panel is reopened during its exit, which Svelte reports only by lifting inert", () => {
+    const win = fakeWindow();
+    const menu = fakeMenuNode(() => []);
+    const onDismiss = vi.fn();
+    const handle = popover(menu.node, { dismiss: { escape: "capture", pointer: "pointerdown" }, onDismiss });
+
+    // transitions.js `out()`: inert first, then the transition function.
+    menu.node.inert = true;
+    popoverExit(menu.node);
+    win.dispatch("keydown", keyEvent("Escape").event, true);
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    // `in()` on an `out:`-only transition: inert is restored and no event is dispatched.
+    menu.node.inert = false;
+    win.dispatch("keydown", keyEvent("Escape").event, true);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onDismiss).toHaveBeenLastCalledWith("escape");
+
+    // And the exit that follows silences it again.
+    menu.node.inert = true;
+    popoverExit(menu.node);
+    win.dispatch("keydown", keyEvent("Escape").event, true);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
     handle.destroy();
   });
 });

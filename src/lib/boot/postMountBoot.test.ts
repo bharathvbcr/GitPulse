@@ -1,0 +1,199 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { UpdaterStatusEvent } from "../updates/updaterClient";
+
+vi.mock("../desktop/openExternal", () => ({ openExternal: vi.fn(async () => {}) }));
+vi.mock("../desktop/windowState", () => ({
+  installWindowStatePersistence: vi.fn(async () => () => {}),
+}));
+vi.mock("../runtime/idleShedderWiring", () => ({
+  startIdleShedder: vi.fn(),
+  stopIdleShedder: vi.fn(),
+}));
+vi.mock("../stores/resourceBudgetWiring", () => ({
+  startResourceBudgets: vi.fn(),
+}));
+vi.mock("../updates/updateCheck", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../updates/updateCheck")>()),
+  checkForAppUpdate: vi.fn(),
+}));
+
+let statusListener: ((event: UpdaterStatusEvent) => void) | undefined;
+vi.mock("../updates/updaterClient", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../updates/updaterClient")>()),
+  getUpdaterChannelStatus: vi.fn(),
+  onUpdaterStatusChanged: vi.fn(async (handler?: (event: UpdaterStatusEvent) => void) => {
+    statusListener = handler;
+    return () => {
+      if (statusListener === handler) statusListener = undefined;
+    };
+  }),
+}));
+
+const { openExternal } = await import("../desktop/openExternal");
+const { checkForAppUpdate } = await import("../updates/updateCheck");
+const { getUpdaterChannelStatus } = await import("../updates/updaterClient");
+const { interfaceStore } = await import("../stores/interfaceStore");
+const { toastStore } = await import("../stores/toastStore");
+const { startPostMountBoot } = await import("./postMountBoot");
+
+const openMock = vi.mocked(openExternal);
+const checkMock = vi.mocked(checkForAppUpdate);
+const channelStatusMock = vi.mocked(getUpdaterChannelStatus);
+
+const flush = async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+const sampleUpdate = () => ({
+  currentVersion: "1.0.0",
+  latestVersion: "1.1.0",
+  updateAvailable: true,
+  releaseUrl: "https://github.com/bharathvbcr/GitPulse/releases/tag/v1.1.0",
+  checked: true,
+  error: null,
+  channel: "oss-stable",
+  arch: "aarch64",
+  installMethod: "macos_app",
+  recommendedAsset: "Waylode_1.1.0_universal.dmg",
+  checksumsUrl:
+    "https://github.com/bharathvbcr/GitPulse/releases/download/v1.1.0/Waylode_1.1.0_SHA256SUMS.txt",
+});
+
+describe("startPostMountBoot updater notifications", () => {
+  let disposers: Array<() => void> = [];
+  let disposed = false;
+
+  beforeEach(() => {
+    disposers = [];
+    disposed = false;
+    statusListener = undefined;
+    openMock.mockReset();
+    checkMock.mockReset();
+    channelStatusMock.mockReset();
+    interfaceStore.reset();
+    interfaceStore.setCheckForUpdates(true);
+    interfaceStore.markUpdateChecked(0);
+  });
+
+  afterEach(() => {
+    disposed = true;
+    for (const fn of disposers) fn();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("opens Settings to Updates for the headless Linux suite", async () => {
+    const actionSpy = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
+    const dispatchSpy = vi.fn(() => true);
+    vi.stubGlobal("window", { dispatchEvent: dispatchSpy });
+    checkMock.mockResolvedValue(sampleUpdate());
+    channelStatusMock.mockResolvedValue({
+      current_version: "1.0.0",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/updater.json",
+      ptyd_preserves_terminals: true,
+      install_kind: "linux_headless_suite",
+      self_swap_supported: true,
+    });
+
+    startPostMountBoot({
+      track: (fn) => disposers.push(fn),
+      isDisposed: () => disposed,
+      hasOpenModal: () => false,
+      onFlushBeforeHibernate: () => {},
+    });
+    await flush();
+
+    expect(actionSpy).toHaveBeenCalledTimes(1);
+    const [, label, onClick] = actionSpy.mock.calls[0]!;
+    expect(label).toBe("Open Updates");
+    await onClick();
+    expect(dispatchSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "waylode:open-settings",
+        detail: { section: "updates" },
+      }),
+    );
+    expect(openMock).not.toHaveBeenCalled();
+  });
+
+  it("falls back to View release when self-swap is unsupported", async () => {
+    const actionSpy = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
+    checkMock.mockResolvedValue(sampleUpdate());
+    channelStatusMock.mockResolvedValue({
+      current_version: "1.0.0",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/updater.json",
+      ptyd_preserves_terminals: true,
+      install_kind: "package_managed_deb",
+      self_swap_supported: false,
+    });
+
+    startPostMountBoot({
+      track: (fn) => disposers.push(fn),
+      isDisposed: () => disposed,
+      hasOpenModal: () => false,
+      onFlushBeforeHibernate: () => {},
+    });
+    await flush();
+
+    expect(actionSpy).toHaveBeenCalledTimes(1);
+    const [, label, onClick] = actionSpy.mock.calls[0]!;
+    expect(label).toBe("View release");
+    await onClick();
+    expect(openMock).toHaveBeenCalledWith(
+      "https://github.com/bharathvbcr/GitPulse/releases/tag/v1.1.0",
+    );
+  });
+
+  it.each([
+    ["linux_headless_suite", true, 1],
+    ["mac_os_app_bundle", false, 0],
+    ["mac_os_app_bundle", true, 0],
+  ] as const)("says a staged update is ready only where it can be applied: %s, %s", async (install_kind, self_swap_supported, toasts) => {
+    const actionSpy = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
+    channelStatusMock.mockResolvedValue({
+      current_version: "1.0.0",
+      channel: "oss-stable",
+      track: "oss",
+      config_path: "/tmp/updater.json",
+      ptyd_preserves_terminals: true,
+      install_kind,
+      self_swap_supported,
+    });
+    interfaceStore.setCheckForUpdates(false);
+
+    startPostMountBoot({
+      track: (fn) => disposers.push(fn),
+      isDisposed: () => disposed,
+      hasOpenModal: () => false,
+      onFlushBeforeHibernate: () => {},
+    });
+    await flush();
+
+    expect(statusListener).toBeTypeOf("function");
+    statusListener?.({
+      phase: "staged",
+      channel: "oss-stable",
+      latestVersion: "1.1.0",
+      stagedVersion: "1.1.0",
+      readyToRestart: true,
+      deferReasons: [],
+      message: "ready",
+      isDowngrade: false,
+    });
+    await flush();
+
+    expect(actionSpy).toHaveBeenCalledTimes(toasts);
+    if (toasts === 0) return;
+    expect(actionSpy.mock.calls[0]![0]).toContain("1.1.0");
+    expect(actionSpy.mock.calls[0]![1]).toBe("Open Updates");
+  });
+});

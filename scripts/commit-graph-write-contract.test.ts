@@ -130,7 +130,7 @@ describe("the backend exposes the write to the webview only", () => {
     const order = [
       "GitWriter::commit_graph_write_plan(",
       "GitWriter::commit_graph_write_argv()",
-      "guard(&repo_path",
+      "guard_argv(&repo_path, &argv.line())",
       "GitWriter::commit_graph_write(&repo_path, &argv)",
     ].map((needle) => body.indexOf(needle));
     expect(order.every((index) => index >= 0), `missing step in ${order}`).toBe(true);

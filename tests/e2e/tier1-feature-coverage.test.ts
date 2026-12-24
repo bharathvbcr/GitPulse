@@ -71,53 +71,53 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
   });
 
   // ---------------------------------------------------------------------------
-  // Feature 1: Schema 29 Parity Sync (Milestone 1)
+  // Feature 1: Schema Parity Sync (Milestone 1)
   // ---------------------------------------------------------------------------
-  describe("Feature 1: Schema 29 Parity Sync (Milestone 1)", () => {
+  describe("Feature 1: Schema Parity Sync (Milestone 1)", () => {
     it("1.1: check-schema-parity script executes cleanly and confirms 8/8 component matches", () => {
       const res = runCommand("node", ["scripts/check-schema-parity.mjs"]);
       expect(res.status).toBe(0);
       expect(res.stdout).toContain("OK: 8 match");
-      expect(res.stdout).toContain("devmap store 29");
+      expect(res.stdout).toContain(`devmap store ${SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION}`);
     });
 
-    it("1.2: devmap CLI binary version declares store schema 29 and code graph schema 2", () => {
+    it("1.2: devmap CLI binary version declares the vendored store, code graph and extract schemas", () => {
       const res = runCommand("devmap", ["--version"]);
       expect(res.status).toBe(0);
-      expect(res.stdout).toContain("store schema 29");
-      expect(res.stdout).toContain("code graph schema 2");
-      expect(res.stdout).toContain("extract schema 99");
+      expect(res.stdout).toContain(`store schema ${SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION}`);
+      expect(res.stdout).toContain(`code graph schema ${SCHEMA_CONSTANTS.CODE_GRAPH_SCHEMA_VERSION}`);
+      expect(res.stdout).toContain(`extract schema ${SCHEMA_CONSTANTS.EXTRACTION_SCHEMA_VERSION}`);
     });
 
-    it("1.3: DevCouncil schema constants declare CURRENT_SCHEMA_VERSION = 29", () => {
+    it("1.3: DevCouncil schema constants match the vendored manifest", () => {
       const schemaFile = path.join(DEVCOUNCIL_ROOT, "rust/devmap-store/src/schema.rs");
       expect(existsSync(schemaFile)).toBe(true);
       const content = readFileSync(schemaFile, "utf8");
-      expect(content).toMatch(/pub\s+const\s+CURRENT_SCHEMA_VERSION:\s*i32\s*=\s*29;/);
-      expect(content).toMatch(/pub\s+const\s+MIN_READER_SCHEMA_VERSION:\s*i32\s*=\s*29;/);
+      expect(content).toContain(`pub const CURRENT_SCHEMA_VERSION: i32 = ${SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION};`);
+      expect(content).toContain(`pub const MIN_READER_SCHEMA_VERSION: i32 = ${SCHEMA_CONSTANTS.MIN_READER_SCHEMA_VERSION};`);
     });
 
-    it("1.4: check-schema-parity --json outputs structured schema 29 owner and components", () => {
+    it("1.4: check-schema-parity --json outputs the structured owner and components", () => {
       const res = runCommand("node", ["scripts/check-schema-parity.mjs", "--json"]);
       expect(res.status).toBe(0);
       const output = JSON.parse(res.stdout);
       expect(output.ok).toBe(true);
-      expect(output.owner.store).toBe(29);
-      expect(output.owner.dcStore).toBe(11);
-      expect(output.owner.workbench).toBe(16);
-      expect(output.owner.extract).toBe(99);
+      expect(output.owner.store).toBe(SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION);
+      expect(output.owner.dcStore).toBe(SCHEMA_CONSTANTS.DC_STORE_SCHEMA_VERSION);
+      expect(output.owner.workbench).toBe(SCHEMA_CONSTANTS.WORKBENCH_SCHEMA_VERSION);
+      expect(output.owner.extract).toBe(SCHEMA_CONSTANTS.EXTRACTION_SCHEMA_VERSION);
       expect(Array.isArray(output.rows)).toBe(true);
       expect(output.rows.length).toBe(8);
       expect(output.rows.every((r: { verdict: string }) => r.verdict === "match")).toBe(true);
       expect(output.summary).toBe("OK: 8 match");
     });
 
-    it("1.5: Real SQLite store reader_compat table enforces min_reader_schema = 29", () => {
+    it("1.5: Real SQLite store reader_compat table enforces the vendored min_reader_schema", () => {
       const dbPath = path.join(PROJECT_ROOT, ".devcouncil/codeintel/devmap.sqlite");
       expect(existsSync(dbPath)).toBe(true);
       const res = runCommand("sqlite3", [dbPath, "SELECT min_reader_schema FROM reader_compat;"]);
       expect(res.status).toBe(0);
-      expect(res.stdout.trim()).toBe("29");
+      expect(res.stdout.trim()).toBe(String(SCHEMA_CONSTANTS.MIN_READER_SCHEMA_VERSION));
     });
   });
 
@@ -202,12 +202,12 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
   // Feature 3: Manifest & Code Graph I/O Optimization (Milestone 1)
   // ---------------------------------------------------------------------------
   describe("Feature 3: Manifest & Code Graph I/O Optimization (Milestone 1)", () => {
-    it("3.1: devmap status --json returns schema 29 and build manifest capabilities", () => {
+    it("3.1: devmap status --json returns the current schema and build manifest capabilities", () => {
       const res = runCommand("devmap", ["status", "--json"]);
       expect(res.status).toBe(0);
       const status = JSON.parse(res.stdout);
-      expect(status.schema_version).toBe(29);
-      expect(status.expected_schema_version).toBe(29);
+      expect(status.schema_version).toBe(SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION);
+      expect(status.expected_schema_version).toBe(SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION);
       expect(status.generation_id).toBeGreaterThan(0);
       expect(status.capabilities?.build_manifest).toBe(true);
       expect(status.capabilities?.manifest_graph_output).toBe(true);
@@ -1913,7 +1913,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       const honestPayload = JSON.stringify({
         file_path: "src/main.rs",
         symbols: ["init", "run", "shutdown"],
-        schema: 29,
+        schema: SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION,
       });
       const validFrame = zstdCompressSync(Buffer.from(honestPayload));
       expect(validFrame.subarray(0, 4).equals(SCHEMA_CONSTANTS.ZSTD_MAGIC_HEADER)).toBe(true);

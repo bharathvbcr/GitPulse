@@ -4,6 +4,7 @@
 //! Markdown rendering, docs vault and path move/delete commands.
 
 use super::*;
+#[cfg(all(test, unix))]
 use crate::ipc_error::CommandError;
 
 /// Renders markdown for embedding through MarkDev's renderer. With a note
@@ -43,11 +44,6 @@ pub async fn cmd_docs_refresh(
     } else {
         off_thread(move || crate::docs::refresh(&repo_path)).await
     }
-}
-
-#[tauri::command(async)]
-pub async fn cmd_docs_status(repo_path: String) -> Result<crate::docs::DocsStatus, IpcError> {
-    off_thread(move || crate::docs::status(&repo_path)).await
 }
 
 #[tauri::command(async)]
@@ -101,20 +97,11 @@ pub async fn cmd_docs_graph(
     .await
 }
 
-/// Link-preserving markdown rename: `git mv` + staged `rewrite_links_in` edits.
-#[tauri::command(async)]
-pub async fn cmd_docs_rename(
-    repo_path: String,
-    from: String,
-    to: String,
-) -> Result<Guarded<crate::docs::DocRenameOutcome>, IpcError> {
-    off_thread(move || docs_rename_guarded(&repo_path, &from, &to)).await
-}
-
-/// The body of [`cmd_docs_rename`]. Every path the rename will write is judged
+/// Guarded markdown rename helper. Every path the rename will write is judged
 /// with the move, before the move: one blocked path refuses the whole rename,
 /// so a note the task may not touch is never rewritten behind a verdict that
 /// only looked at the `git mv` line.
+#[cfg(all(test, unix))]
 pub(super) fn docs_rename_guarded(
     repo_path: &str,
     from: &str,
@@ -204,8 +191,7 @@ pub async fn cmd_delete_path(
         let fold = VerdictFold::default();
         let output = GitWriter::delete_path(&repo_path, &path, |plan| {
             for argv in plan {
-                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                fold.record(guard(&repo_path, &refs)?);
+                fold.record(guard_argv(&repo_path, &argv.line())?);
             }
             Ok(())
         })?;

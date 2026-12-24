@@ -1283,3 +1283,39 @@ fn a_stale_target_revision_with_no_earlier_run_is_still_refused() {
     assert_eq!(error.code, "revision_conflict");
     assert!(live(&store, &source).is_some());
 }
+
+/// A wave's label belongs to the record in the same card's logs. The logs of a
+/// merged card stay behind, so its wave label does too; the target's stays.
+#[test]
+fn a_merge_does_not_move_a_wave_label_to_another_card() {
+    let (_dir, path) = profile();
+    let store = Store::open(&path).unwrap();
+    let repo = git_repo();
+    let mut target = card("gp-into", "The one that stays", "One.");
+    target.labels = vec!["export".into()];
+    let target = filed_with(&store, &repo, target);
+    let mut source = card("gp-from", "The one that goes", "Two.");
+    source.labels = vec!["csv".into()];
+    let source = filed_with(&store, &repo, source);
+    for (id, label) in [(&target, "wave:w1"), (&source, "wave:w2")] {
+        person_edits(&store, id, |input| {
+            input["labels"].as_array_mut().unwrap().push(json!(label));
+        });
+    }
+    let error = merge(
+        &store,
+        &repo,
+        &target,
+        &[&source],
+        "Same.\n[gitpulse-wave] {}",
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "invalid_input");
+    assert!(live(&store, &source).is_some(), "nothing was merged");
+
+    merge(&store, &repo, &target, &[&source], "One exporter.").unwrap();
+    assert_eq!(
+        live(&store, &target).unwrap()["labels"],
+        json!(["export", "wave:w1", "csv"])
+    );
+}

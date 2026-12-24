@@ -510,6 +510,24 @@ pub struct WorktreeMergeBatchOutcome {
     /// lane conflicted or failed auto-resolve, if any.
     #[serde(default)]
     pub proposal_ref: Option<String>,
+    /// Number of speculative merge-train hits reused for this lane's batch.
+    #[serde(default)]
+    pub speculative_train_hits: usize,
+    /// Number of speculative merge-train invalidations incurred before landing.
+    #[serde(default)]
+    pub train_invalidations: usize,
+    /// Number of binary bisection splits performed before this lane resolved.
+    #[serde(default)]
+    pub bisection_steps: usize,
+    /// Binary bisection depth at which this lane was isolated/landed.
+    #[serde(default)]
+    pub bisection_depth: usize,
+    /// Number of scratch verification runs skipped due to a scoped tree cache hit.
+    #[serde(default)]
+    pub tree_verify_cache_hits: usize,
+    /// Number of CAS publication attempts made for this lane's batch.
+    #[serde(default)]
+    pub cas_attempts: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -524,6 +542,24 @@ pub struct WorktreeMergeBatchResult {
     /// Reason merge-queue planning degraded to FIFO ordering for this batch, if any.
     #[serde(default)]
     pub plan_degraded_reason: Option<String>,
+    /// Active speculative merge-train depth used for this batch (`1` when disabled or clamped).
+    #[serde(default)]
+    pub effective_speculative_depth: usize,
+    /// Non-empty reason when host load governor or `LOW_DISK_FLOOR` clamped speculative depth to `1`.
+    #[serde(default)]
+    pub governor_clamp_reason: Option<String>,
+    /// Effective post-land restack mode (`"off"`, `"suggest"`, or `"auto"`).
+    #[serde(default)]
+    pub post_land_restack_mode: String,
+    /// What became of each branch stacked on a landed one, nearest first.
+    #[serde(default)]
+    pub restack_steps: Vec<crate::engine::post_land_restack::PostLandRestackStep>,
+    /// The restack that can be undone, when branches were rewritten.
+    #[serde(default)]
+    pub restack_id: Option<String>,
+    /// Why nothing, or less than was asked for, was restacked.
+    #[serde(default)]
+    pub restack_note: Option<String>,
     pub outcomes: Vec<WorktreeMergeBatchOutcome>,
 }
 
@@ -594,7 +630,29 @@ fn failed_batch_outcome(
         plan_batch_index: None,
         plan_degraded_reason: None,
         proposal_ref: None,
+        speculative_train_hits: 0,
+        train_invalidations: 0,
+        bisection_steps: 0,
+        bisection_depth: 0,
+        tree_verify_cache_hits: 0,
+        cas_attempts: 0,
     }
+}
+
+/// Returns a read-only snapshot of active speculative merge-train state,
+/// telemetry counters, governor clamp status, and post-land restack mode for
+/// `repo_path`.
+#[tauri::command(async)]
+pub async fn cmd_land_queue_status(
+    repo_path: String,
+    target_branch: Option<String>,
+) -> Result<crate::engine::land_queue::LandQueueStatusSnapshot, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::validate_repo(&repo_path)?;
+        Ok(crate::engine::land_queue::global_land_queue()
+            .status_snapshot(&repo, target_branch.as_deref()))
+    })
+    .await
 }
 
 /// Computes a read-only merge-queue plan (compatible batches, recommended merge
@@ -620,36 +678,103 @@ pub async fn cmd_worktree_merge_queue_plan(
 }
 
 /// Submits a batch of lane merges for a single target branch through
-/// [`crate::engine::land_queue::global_land_queue`], isolating per-lane failures
-/// and optionally tearing down cleanly landed worktrees.
+/// [`crate::engine::land_queue::global_land_queue`], isolating per-lane failures,
+/// handling the branches stacked on them as the person's settings say, and
+/// optionally tearing down cleanly landed worktrees.
 #[tauri::command(async)]
 pub async fn cmd_worktree_merge_batch(
     repo_path: String,
     target_branch: Option<String>,
     lanes: Vec<WorktreeMergeBatchLane>,
     remove_worktrees: Option<bool>,
+    window: tauri::WebviewWindow,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<WorktreeMergeBatchResult, IpcError> {
     let workbench = workbench.inner().clone();
+    let from_main_window = window.label() == "main";
     off_thread(move || {
-        worktree_merge_batch_guarded(
+        let restack = || {
+            personal_restack_mode(&repo_path).map(|mode| restack_mode_for(from_main_window, mode))
+        };
+        worktree_merge_batch_guarded_with_mode(
             &workbench,
             &repo_path,
             target_branch.as_deref(),
             &lanes,
             remove_worktrees.unwrap_or(false),
+            &restack,
             &guard_argv,
         )
     })
     .await
 }
 
+/// A landing somebody asked for in the app's own window: the git commands it
+/// leads to are Waylode's own.
+pub(crate) fn land_request_from_window(
+    repo: &std::path::Path,
+    branch: &str,
+    target: &str,
+    commit_oid: &str,
+) -> crate::engine::land_queue::LandRequest {
+    crate::engine::land_queue::LandRequest {
+        route: super::policy::app_route(),
+        ..crate::engine::land_queue::LandRequest::new(repo, branch, target, commit_oid)
+    }
+}
+
+/// What the person's own settings, and nothing a caller says, allow to happen to
+/// the branches stacked on a landed one.
+fn personal_restack_mode(
+    repo_path: &str,
+) -> Result<crate::engine::land_queue::PostLandRestackMode, CommandError> {
+    let repo = crate::engine::validate_repo(repo_path)?;
+    Ok(crate::engine::land_queue::global_land_queue().resolve_post_land_restack_mode(&repo))
+}
+
+/// A popout can land, too, but it has neither the list of what was restacked nor its
+/// undo. So a landing from there only suggests.
+fn restack_mode_for(
+    from_main_window: bool,
+    mode: crate::engine::land_queue::PostLandRestackMode,
+) -> crate::engine::land_queue::PostLandRestackMode {
+    if from_main_window {
+        mode
+    } else {
+        mode.min(crate::engine::land_queue::PostLandRestackMode::Suggest)
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn worktree_merge_batch_guarded(
     workbench: &crate::workbench::WorkbenchState,
     repo_path: &str,
     target_branch: Option<&str>,
     lanes: &[WorktreeMergeBatchLane],
     remove_worktrees: bool,
+    judge: WorktreeGate<'_>,
+) -> Result<WorktreeMergeBatchResult, CommandError> {
+    worktree_merge_batch_guarded_with_mode(
+        workbench,
+        repo_path,
+        target_branch,
+        lanes,
+        remove_worktrees,
+        &|| personal_restack_mode(repo_path),
+        judge,
+    )
+}
+
+pub(crate) fn worktree_merge_batch_guarded_with_mode(
+    workbench: &crate::workbench::WorkbenchState,
+    repo_path: &str,
+    target_branch: Option<&str>,
+    lanes: &[WorktreeMergeBatchLane],
+    remove_worktrees: bool,
+    restack_mode_now: &dyn Fn() -> Result<
+        crate::engine::land_queue::PostLandRestackMode,
+        CommandError,
+    >,
     judge: WorktreeGate<'_>,
 ) -> Result<WorktreeMergeBatchResult, CommandError> {
     if lanes.is_empty() {
@@ -776,8 +901,7 @@ pub(crate) fn worktree_merge_batch_guarded(
             &GateArgv::plain_line(&["git", "merge", merge_flag, branch]),
         )?);
 
-        let mut req =
-            crate::engine::land_queue::LandRequest::new(&repo, branch, &target, &resolved_oid);
+        let mut req = land_request_from_window(&repo, branch, &target, &resolved_oid);
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
@@ -788,6 +912,20 @@ pub(crate) fn worktree_merge_batch_guarded(
 
     let mut plan_applied = false;
     let mut plan_degraded_reason: Option<String> = None;
+    let depth_info = crate::engine::land_queue::global_land_queue()
+        .effective_speculative_depth_with_reason(&repo, &target);
+
+    let restack_mode = restack_mode_now()?;
+    // Read before any ref moves, any worktree goes and any branch is deleted.
+    let stack = if restack_mode == crate::engine::land_queue::PostLandRestackMode::Off {
+        Ok(Vec::new())
+    } else {
+        crate::commands::commit_graph::stack_hierarchy_for_repo(repo_path)
+            .and_then(crate::engine::post_land_restack::complete_stack)
+    };
+
+    let mut landed_branches: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut teardown_indices: Vec<usize> = Vec::new();
 
     if !requests.is_empty() {
         let queue_outcomes =
@@ -817,99 +955,10 @@ pub(crate) fn worktree_merge_batch_guarded(
                     None,
                 ),
                 Ok(landed) => {
-                    let mut worktree_removed = false;
-                    let mut removal_error = None;
-                    let mut branch_deleted = false;
-                    let mut branch_error = None;
-
-                    let kept = remove_worktrees
-                        .then(|| {
-                            crate::harness::branch_protection::lane_hold(
-                                std::path::Path::new(repo_path),
-                                &landed.branch,
-                            )
-                        })
-                        .flatten();
-                    if kept.is_some() {
-                        // Said once: about the worktree when the lane has one.
-                        if lane
-                            .worktree_path
-                            .as_deref()
-                            .is_some_and(|p| !p.trim().is_empty())
-                        {
-                            removal_error = kept;
-                        } else {
-                            branch_error = kept;
-                        }
-                    } else if remove_worktrees {
-                        let mut safe_to_delete_branch = true;
-                        if let Some(wt_path) = lane
-                            .worktree_path
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let clean = crate::engine::worktree::user_changed_paths(wt_path)
-                                .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
-                                .unwrap_or(false);
-                            if !clean {
-                                removal_error = Some(
-                                    "The worktree has uncommitted changes or could not be checked, so it was kept."
-                                        .to_string(),
-                                );
-                                safe_to_delete_branch = false;
-                            } else {
-                                let remove_argv =
-                                    crate::engine::worktree::remove_worktree_argv(wt_path, false);
-                                match judge(repo_path, &remove_argv.line()) {
-                                    Ok(v) => {
-                                        fold.record(v);
-                                        match crate::engine::worktree::remove_worktree(
-                                            repo_path, wt_path, false,
-                                        ) {
-                                            Ok(_) => worktree_removed = true,
-                                            Err(err) => {
-                                                removal_error = Some(err.message().to_string());
-                                                safe_to_delete_branch = false;
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        removal_error = Some(err);
-                                        safe_to_delete_branch = false;
-                                    }
-                                }
-                            }
-                        }
-
-                        if safe_to_delete_branch {
-                            let force_del = lane.squash.unwrap_or(false);
-                            match GitWriter::delete_branch_argv(&landed.branch, force_del) {
-                                Ok(del_argv) => {
-                                    let del_refs: Vec<&str> =
-                                        del_argv.iter().map(String::as_str).collect();
-                                    match judge(repo_path, &GateArgv::plain_line(&del_refs)) {
-                                        Ok(v) => {
-                                            fold.record(v);
-                                            match GitWriter::delete_branch(
-                                                repo_path,
-                                                &landed.branch,
-                                                force_del,
-                                            ) {
-                                                Ok(_) => branch_deleted = true,
-                                                Err(err) => {
-                                                    branch_error = Some(err.message().to_string());
-                                                }
-                                            }
-                                        }
-                                        Err(err) => branch_error = Some(err),
-                                    }
-                                }
-                                Err(err) => branch_error = Some(err.message().to_string()),
-                            }
-                        }
+                    landed_branches.insert(landed.branch.clone());
+                    if remove_worktrees {
+                        teardown_indices.push(idx);
                     }
-
                     WorktreeMergeBatchOutcome {
                         branch: landed.branch,
                         worktree_path: lane.worktree_path.clone(),
@@ -923,10 +972,10 @@ pub(crate) fn worktree_merge_batch_guarded(
                         checkout_note: landed.checkout_note,
                         green_ref_note: landed.green_ref_note,
                         would_refuse: landed.would_refuse,
-                        worktree_removed,
-                        removal_error,
-                        branch_deleted,
-                        branch_error,
+                        worktree_removed: false,
+                        removal_error: None,
+                        branch_deleted: false,
+                        branch_error: None,
                         error_code: None,
                         error: None,
                         conflict_paths: Vec::new(),
@@ -934,6 +983,12 @@ pub(crate) fn worktree_merge_batch_guarded(
                         plan_batch_index: None,
                         plan_degraded_reason: None,
                         proposal_ref: None,
+                        speculative_train_hits: landed.telemetry.speculative_train_hits,
+                        train_invalidations: landed.telemetry.train_invalidations,
+                        bisection_steps: landed.telemetry.bisection_steps,
+                        bisection_depth: landed.telemetry.bisection_depth,
+                        tree_verify_cache_hits: landed.telemetry.tree_verify_cache_hits,
+                        cas_attempts: landed.telemetry.cas_attempts,
                     }
                 }
                 Err(err) => {
@@ -953,6 +1008,142 @@ pub(crate) fn worktree_merge_batch_guarded(
             outcome.plan_degraded_reason = plan_meta.degraded_reason;
             outcome.proposal_ref = plan_meta.proposal_ref;
             outcomes[idx] = Some(outcome);
+        }
+    }
+
+    // A landing can take long, and somebody may have turned it down meanwhile. Never
+    // up: with "off" the stack was not read. When it cannot be read any more, nothing
+    // is rewritten unasked.
+    let restack_mode = restack_mode
+        .min(restack_mode_now().unwrap_or(crate::engine::land_queue::PostLandRestackMode::Suggest));
+    // Before the landed branches go: they show where the others were cut.
+    let restacked = crate::engine::post_land_restack::after_landing(
+        repo_path,
+        &repo,
+        &target,
+        restack_mode,
+        stack,
+        &landed_branches,
+        &crate::engine::post_land_restack::Checks {
+            gate: &|argv| judge(repo_path, argv).map(|verdict| fold.record(verdict)),
+            worktree_free: &|path| super::restack::worktree_free(workbench, repo_path, path),
+        },
+    );
+
+    if remove_worktrees {
+        for idx in teardown_indices {
+            let lane = &lanes[idx];
+            let Some(outcome) = outcomes[idx].as_mut() else {
+                continue;
+            };
+            // These are asked here, after the restack, which may have taken a while.
+            let kept = crate::harness::branch_protection::lane_hold(
+                std::path::Path::new(repo_path),
+                &outcome.branch,
+            );
+            if kept.is_some() {
+                // Said once: about the worktree when the lane has one.
+                if lane
+                    .worktree_path
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+                {
+                    outcome.removal_error = kept;
+                } else {
+                    outcome.branch_error = kept;
+                }
+                continue;
+            }
+            let mut safe_to_delete_branch = true;
+            let landed_oid = outcome.source_oid.clone().unwrap_or_default();
+            if let Err(moved) =
+                GitWriter::landed_branch_unmoved(&repo, &outcome.branch, &landed_oid)
+            {
+                outcome.branch_error = Some(moved.into_message());
+                safe_to_delete_branch = false;
+            }
+            if let Some(wt_path) = lane
+                .worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| safe_to_delete_branch && !s.is_empty())
+            {
+                let clean = crate::engine::worktree::user_changed_paths(wt_path)
+                    .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
+                    .unwrap_or(false);
+                if let Some(kept) =
+                    crate::engine::worktree::not_the_lane_of(wt_path, &outcome.branch)
+                {
+                    outcome.removal_error = Some(kept);
+                    safe_to_delete_branch = false;
+                } else if !clean {
+                    outcome.removal_error = Some(
+                        "The worktree has uncommitted changes or could not be checked, so it was kept."
+                            .to_string(),
+                    );
+                    safe_to_delete_branch = false;
+                } else {
+                    let remove_argv = crate::engine::worktree::remove_worktree_argv(wt_path, false);
+                    match judge(repo_path, &remove_argv.line()) {
+                        Ok(v) => {
+                            fold.record(v);
+                            // It was free before the landing. Somebody can have started
+                            // to work in it since, and it may have files git ignores.
+                            match crate::engine::worktree::remove_worktree_after_check(
+                                repo_path,
+                                wt_path,
+                                &mut |at| {
+                                    workbench.refuse_if_in_use(at).map_err(CommandError::from)
+                                },
+                            ) {
+                                Ok(_) => outcome.worktree_removed = true,
+                                Err(err) => {
+                                    outcome.removal_error = Some(err.message().to_string());
+                                    safe_to_delete_branch = false;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            outcome.removal_error = Some(err);
+                            safe_to_delete_branch = false;
+                        }
+                    }
+                }
+            }
+
+            if let Some(why) = &restacked.keep_landed {
+                outcome.branch_error.get_or_insert_with(|| why.clone());
+                safe_to_delete_branch = false;
+            }
+            if safe_to_delete_branch {
+                let force_del = lane.squash.unwrap_or(false);
+                match GitWriter::delete_branch_argv(&outcome.branch, force_del) {
+                    Ok(del_argv) => {
+                        let del_refs: Vec<&str> = del_argv.iter().map(String::as_str).collect();
+                        match judge(repo_path, &GateArgv::plain_line(&del_refs)) {
+                            Ok(v) => {
+                                fold.record(v);
+                                match GitWriter::delete_landed_branch(
+                                    repo_path,
+                                    &outcome.branch,
+                                    force_del,
+                                    &landed_oid,
+                                ) {
+                                    Ok(later) => {
+                                        outcome.branch_deleted = true;
+                                        outcome.branch_error = later;
+                                    }
+                                    Err(err) => {
+                                        outcome.branch_error = Some(err.message().to_string());
+                                    }
+                                }
+                            }
+                            Err(err) => outcome.branch_error = Some(err),
+                        }
+                    }
+                    Err(err) => outcome.branch_error = Some(err.message().to_string()),
+                }
+            }
         }
     }
 
@@ -986,6 +1177,12 @@ pub(crate) fn worktree_merge_batch_guarded(
         policy: fold.finish().unwrap_or_else(no_git_verdict),
         plan_applied,
         plan_degraded_reason,
+        effective_speculative_depth: depth_info.effective_depth,
+        governor_clamp_reason: depth_info.clamp_reason,
+        post_land_restack_mode: restack_mode.as_str().to_string(),
+        restack_steps: restacked.steps,
+        restack_id: restacked.record_id,
+        restack_note: restacked.note,
         outcomes: final_outcomes,
     })
 }
@@ -1455,6 +1652,7 @@ pub async fn cmd_agent_handoff(
                     base_commit,
                     handoff_id,
                     transfer_claims: transfer_claims.unwrap_or(false),
+                    route: super::policy::app_route(),
                 },
             )
             .map_err(CommandError::plain)?;
@@ -1537,6 +1735,7 @@ pub async fn cmd_claim_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::post_land_restack::{PostLandRestackStep, RestackStatus};
     use std::cell::RefCell;
 
     #[test]
@@ -1695,7 +1894,18 @@ mod tests {
             judged
                 .borrow_mut()
                 .push(argv.iter().map(|s| (*s).to_string()).collect());
-            crate::harness::guard_argv(repo, argv)
+            guard_argv(repo, argv)
+        };
+
+        // The gate judges the command line that runs, which asks a git that
+        // knows how (2.48) for relative worktree links.
+        let add_argv = |rest: &[&str]| -> Vec<String> {
+            let mut argv = vec!["git", "worktree", "add"];
+            if crate::engine::worktree::worktree_relative_paths_supported() {
+                argv.push("--relative-paths");
+            }
+            argv.extend(rest);
+            argv.into_iter().map(str::to_string).collect()
         };
 
         // 1. Refuses `.gitpulse/worktrees/...` before invoking the gate.
@@ -1732,14 +1942,7 @@ mod tests {
         .expect("zc add_worktree_guarded");
         assert_eq!(
             judged.borrow()[0],
-            vec![
-                "git",
-                "worktree",
-                "add",
-                "-b",
-                "feat/zc",
-                zc_target.to_str().expect("zc"),
-            ]
+            add_argv(&["-b", "feat/zc", zc_target.to_str().expect("zc")])
         );
         let zc_wt = std::path::Path::new(&zc_created.output.path);
         crate::test_support::trust_repo(zc_wt);
@@ -1764,15 +1967,12 @@ mod tests {
         .expect("sparse add_worktree_guarded");
         assert_eq!(
             judged.borrow()[1],
-            vec![
-                "git",
-                "worktree",
-                "add",
+            add_argv(&[
                 "--no-checkout",
                 "-b",
                 "feat/sparse",
                 sparse_target.to_str().expect("sparse"),
-            ]
+            ])
         );
         let sp_wt = std::path::Path::new(&sparse_created.output.path);
         crate::test_support::trust_repo(sp_wt);
@@ -1870,7 +2070,7 @@ mod tests {
             false,
             devmap_mode(None, Some(true)),
             None,
-            &|repo, argv| crate::harness::guard_argv(repo, argv),
+            &|repo, argv| guard_argv(repo, argv),
         )
         .expect("seeded add_worktree_guarded");
         let wt = std::path::Path::new(&created.output.path)
@@ -1924,7 +2124,7 @@ mod tests {
             false,
             devmap_mode(None, None),
             None,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         );
         assert!(
             refused.is_err(),
@@ -1947,7 +2147,7 @@ mod tests {
             false,
             false,
             devmap_mode(None, None),
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("fork_worktree_guarded");
         let fork_wt = std::path::Path::new(&forked.output.path);
@@ -2146,7 +2346,7 @@ mod tests {
                 },
             ],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("worktree_merge_batch_guarded");
 
@@ -2238,7 +2438,7 @@ mod tests {
             Some("main"),
             &lanes,
             true,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("worktree_merge_batch_guarded");
 
@@ -2307,7 +2507,7 @@ mod tests {
             Some("main"),
             std::slice::from_ref(&lane),
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("initial land");
         assert!(first.outcomes[0].ok);
@@ -2330,7 +2530,7 @@ mod tests {
             Some("main"),
             std::slice::from_ref(&lane),
             true,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("retry returns isolated outcome");
         assert_eq!(retry.outcomes.len(), 1);
@@ -2351,6 +2551,135 @@ mod tests {
             .is_ok(),
             "branch lane/reverted must still exist"
         );
+    }
+
+    #[test]
+    fn worktree_merge_batch_guarded_removes_only_the_worktree_of_the_landed_branch() {
+        use crate::test_support::git_in;
+        use std::path::Path;
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        let root = repo.to_str().unwrap();
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        // Checked out, as `git branch -d` only deletes what is merged into HEAD.
+        git_in(repo, &["checkout", "-q", "-b", "scratch/target"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let add = |branch: &str| {
+            let path = lanes.path().join(branch);
+            let text = path.to_str().unwrap().to_string();
+            git_in(repo, &["worktree", "add", "-q", "-b", branch, &text]);
+            text
+        };
+        let landed = add("landed");
+        std::fs::write(Path::new(&landed).join("landed.txt"), "x").unwrap();
+        git_in(Path::new(&landed), &["add", "landed.txt"]);
+        git_in(Path::new(&landed), &["commit", "-q", "-m", "landed"]);
+        let other = add("other");
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        // The lane's own worktree last: only that call may remove anything.
+        for (path, removed) in [(&other, false), (&landed, true)] {
+            let lane = WorktreeMergeBatchLane {
+                worktree_path: Some(path.clone()),
+                branch: "landed".to_string(),
+                source_oid: None,
+                squash: None,
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+            };
+            let res = worktree_merge_batch_guarded(
+                &workbench,
+                root,
+                Some("scratch/target"),
+                std::slice::from_ref(&lane),
+                true,
+                &|r, argv| guard_argv(r, argv),
+            )
+            .expect("batch");
+            let out = &res.outcomes[0];
+            assert!(out.ok, "{out:?}");
+            assert_eq!(out.worktree_removed, removed, "{out:?}");
+            assert_eq!(out.branch_deleted, removed, "{out:?}");
+            assert_eq!(Path::new(path).is_dir(), !removed, "{out:?}");
+            if !removed {
+                let why = out.removal_error.as_deref().unwrap_or("");
+                assert!(why.contains("is on other"), "{out:?}");
+            }
+        }
+    }
+
+    /// The worktree was free when the landing began. A program that is started in it
+    /// afterwards used to lose its folder, and what git ignores in there with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_landed_worktree_that_is_in_use_by_now_is_kept() {
+        use crate::procguard::LockedSpawn as _;
+        use crate::test_support::git_in;
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        let root = repo.to_str().unwrap();
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_in(repo, &["checkout", "-q", "-b", "scratch/target"]);
+        std::fs::write(repo.join(".git/info/exclude"), "kept.log\n").unwrap();
+        let lanes = tempfile::tempdir().unwrap();
+        let at = lanes.path().join("landed");
+        let path = at.to_str().unwrap().to_string();
+        git_in(repo, &["worktree", "add", "-q", "-b", "landed", &path]);
+        std::fs::write(at.join("landed.txt"), "x").unwrap();
+        git_in(&at, &["add", "landed.txt"]);
+        git_in(&at, &["commit", "-q", "-m", "landed"]);
+        std::fs::write(at.join("kept.log"), "only here").unwrap();
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let lane = WorktreeMergeBatchLane {
+            worktree_path: Some(path),
+            branch: "landed".to_string(),
+            source_oid: None,
+            squash: None,
+            commit_message: None,
+            hot_files: None,
+            verify_in_scratch: Some(false),
+        };
+        // Works in the worktree from the last question before its removal on, until
+        // its input closes.
+        let program = std::cell::RefCell::new(None);
+        let land = |start: bool| {
+            let res = worktree_merge_batch_guarded(
+                &workbench,
+                root,
+                Some("scratch/target"),
+                std::slice::from_ref(&lane),
+                true,
+                &|r, argv| {
+                    let removes = argv.windows(2).any(|two| two == ["worktree", "remove"]);
+                    if start && removes {
+                        let child = std::process::Command::new("cat")
+                            .current_dir(&at)
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::null())
+                            .spawn_locked()
+                            .unwrap();
+                        *program.borrow_mut() = Some(child);
+                    }
+                    guard_argv(r, argv)
+                },
+            );
+            res.expect("batch").outcomes.remove(0)
+        };
+        let out = land(true);
+        let mut child = program.take().expect("it was started");
+        assert!(out.ok, "{out:?}");
+        assert!(!out.worktree_removed && !out.branch_deleted, "{out:?}");
+        let why = out.removal_error.as_deref().unwrap_or("");
+        assert!(why.contains("still using this worktree"), "{out:?}");
+        let log = std::fs::read_to_string(at.join("kept.log")).unwrap();
+        assert_eq!(log, "only here");
+
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let out = land(false);
+        assert!(out.worktree_removed && out.branch_deleted, "{out:?}");
     }
 
     #[test]
@@ -2401,7 +2730,7 @@ mod tests {
                 verify_in_scratch: None,
             }],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("batch returns isolated outcome");
         assert!(!omitted_res.outcomes[0].ok);
@@ -2422,7 +2751,7 @@ mod tests {
                 verify_in_scratch: Some(false),
             }],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("batch returns isolated outcome");
         assert!(!explicit_false_res.outcomes[0].ok);
@@ -2447,7 +2776,7 @@ mod tests {
                 verify_in_scratch: Some(false),
             }],
             false,
-            &|r, argv| crate::harness::guard_argv(r, argv),
+            &|r, argv| guard_argv(r, argv),
         )
         .expect("explicit opt-out on non-protected branch lands");
         assert_eq!(opt_out_res.outcomes.len(), 1);
@@ -2501,5 +2830,457 @@ mod tests {
             .unwrap_or_default()
             .contains("DevMap SQLite store is missing"));
         assert!(report.has_conflicts.is_none());
+    }
+
+    #[test]
+    fn worktree_merge_batch_auto_restack_cascades_clean_stack_and_removes_parent_worktree() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt", ".waylode/ci.toml"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "init"]);
+
+        // Create parent branch in a linked worktree so remove_worktrees=true tears it down.
+        let parent_wt = dir.path().join("wt-parent");
+        crate::test_support::git_in(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/parent",
+                parent_wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(parent_wt.join("parent.txt"), "parent\n").unwrap();
+        crate::test_support::git_in(&parent_wt, &["add", "parent.txt"]);
+        crate::test_support::git_in(&parent_wt, &["commit", "-q", "-m", "parent commit"]);
+        let parent_oid = crate::engine::git_cli::git_text(&parent_wt, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Stack child -> grandchild on top of feat/parent.
+        crate::test_support::git_in(repo, &["checkout", "-q", "-b", "feat/child", "feat/parent"]);
+        std::fs::write(repo.join("child.txt"), "child\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "child.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "child commit"]);
+
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "feat/grandchild", "feat/child"],
+        );
+        std::fs::write(repo.join("grandchild.txt"), "grandchild\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "grandchild.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "grandchild commit"]);
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+
+        // Advance main slightly so squash landing produces a distinct new tip.
+        std::fs::write(repo.join("main-extra.txt"), "extra\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "main-extra.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "main extra"]);
+
+        crate::test_support::trust_repo(repo);
+        crate::test_support::trust_repo(&parent_wt);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let res = worktree_merge_batch_guarded_with_mode(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: Some(parent_wt.to_string_lossy().to_string()),
+                branch: "feat/parent".to_string(),
+                source_oid: Some(parent_oid),
+                squash: Some(true),
+                commit_message: Some("land feat/parent".to_string()),
+                hot_files: None,
+                verify_in_scratch: Some(true),
+            }],
+            true,
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
+            &|r, argv| guard_argv(r, argv),
+        )
+        .expect("auto restack batch land");
+
+        assert_eq!(res.outcomes.iter().filter(|o| o.ok).count(), 1);
+        assert_eq!(res.post_land_restack_mode, "auto");
+        assert!(
+            !parent_wt.exists(),
+            "parent worktree should be removed after landing and restacking"
+        );
+        assert_eq!(res.outcomes.len(), 1);
+        assert!(res.outcomes[0].ok);
+        assert!(res.outcomes[0].cas_attempts >= 1);
+
+        // Verify telemetry serialization on WorktreeMergeBatchResult.
+        let json = serde_json::to_value(&res).expect("serialize batch result");
+        assert!(json["outcomes"][0]["speculative_train_hits"].is_u64());
+        assert!(json["outcomes"][0]["train_invalidations"].is_u64());
+        assert!(json["outcomes"][0]["bisection_steps"].is_u64());
+        assert!(json["outcomes"][0]["bisection_depth"].is_u64());
+        assert!(json["outcomes"][0]["tree_verify_cache_hits"].is_u64());
+        assert!(json["outcomes"][0]["cas_attempts"].is_u64());
+        assert!(json["effective_speculative_depth"].is_u64());
+
+        // Topological cascade: feat/child first, then feat/grandchild.
+        assert_eq!(res.restack_steps.len(), 2, "{:?}", res.restack_steps);
+        assert_eq!(res.restack_steps[0].branch, "feat/child");
+        assert_eq!(res.restack_steps[0].status, RestackStatus::Restacked);
+        assert_eq!(res.restack_steps[1].branch, "feat/grandchild");
+        assert_eq!(res.restack_steps[1].status, RestackStatus::Restacked);
+        assert!(res.restack_id.is_some(), "it can be undone");
+
+        let new_main = crate::engine::git_cli::git_text(repo, &["rev-parse", "main"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let child_parent = crate::engine::git_cli::git_text(repo, &["rev-parse", "feat/child^"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let child_tip = crate::engine::git_cli::git_text(repo, &["rev-parse", "feat/child"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let grandchild_parent =
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "feat/grandchild^"])
+                .unwrap()
+                .trim()
+                .to_string();
+        assert_eq!(child_parent, new_main);
+        assert_eq!(grandchild_parent, child_tip);
+    }
+
+    #[test]
+    fn only_the_main_window_restacks_after_a_landing_without_asking() {
+        use crate::engine::land_queue::PostLandRestackMode::{Auto, Off, Suggest};
+        for (chosen, from_popout) in [(Auto, Suggest), (Suggest, Suggest), (Off, Off)] {
+            assert_eq!(restack_mode_for(true, chosen), chosen);
+            assert_eq!(restack_mode_for(false, chosen), from_popout);
+        }
+        // Nothing in a popout shows a plan, asks about it, or offers the undo.
+        let popout = include_str!("../../capabilities/popout.json");
+        for command in [
+            "restack",
+            "plan-restack",
+            "restack-unavailable",
+            "post-land-restacks",
+            "undo-post-land-restack",
+            "acknowledge-post-land-restack",
+            "set-post-land-restack",
+            // Undoing a whole operation takes every branch back, a restack included.
+            "list-op-snapshots",
+            "undo-op-snapshot",
+        ] {
+            let allowed = popout.contains(&format!("\"allow-cmd-{command}\""));
+            assert!(!allowed, "a popout may call {command}");
+        }
+    }
+
+    #[test]
+    fn worktree_merge_batch_suggest_mode_preserves_fork_point_and_reports_pending_restack() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt", ".waylode/ci.toml"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "init"]);
+
+        crate::test_support::git_in(repo, &["checkout", "-q", "-b", "feat/parent"]);
+        std::fs::write(repo.join("parent.txt"), "parent\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "parent.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "parent commit"]);
+        let parent_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(repo, &["checkout", "-q", "-b", "feat/child", "feat/parent"]);
+        std::fs::write(repo.join("child.txt"), "child\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "child.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "child commit"]);
+        let child_oid_before = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let res = worktree_merge_batch_guarded_with_mode(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "feat/parent".to_string(),
+                source_oid: Some(parent_oid.clone()),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(true),
+            }],
+            true,
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Suggest),
+            &|r, argv| guard_argv(r, argv),
+        )
+        .expect("suggest mode batch land");
+
+        assert_eq!(res.outcomes.iter().filter(|o| o.ok).count(), 1);
+        assert_eq!(res.post_land_restack_mode, "suggest");
+        assert_eq!(res.restack_steps.len(), 1);
+        assert_eq!(res.restack_steps[0].branch, "feat/child");
+        assert_eq!(res.restack_steps[0].status, RestackStatus::Suggested);
+        assert_eq!(res.restack_steps[0].onto, "main");
+        assert_eq!(res.restack_steps[0].fork_point, parent_oid);
+
+        // Child tip must remain untouched in suggest mode.
+        let child_oid_after = crate::engine::git_cli::git_text(repo, &["rev-parse", "feat/child"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(child_oid_after, child_oid_before);
+
+        // Stack metadata must preserve parent="main" and fork_point=parent_oid.
+        let meta = crate::engine::GitWriter::read_stack_metadata(repo).expect("stack metadata");
+        let child_meta = meta
+            .get("feat/child")
+            .expect("feat/child metadata persisted");
+        assert_eq!(child_meta.parent_branch, "main");
+        assert_eq!(child_meta.base_oid.as_deref(), Some(parent_oid.as_str()));
+    }
+
+    #[test]
+    fn worktree_merge_batch_auto_restack_skips_dirty_child_worktree_and_preserves_fork_point() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt", ".waylode/ci.toml"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "init"]);
+
+        crate::test_support::git_in(repo, &["checkout", "-q", "-b", "feat/parent"]);
+        std::fs::write(repo.join("parent.txt"), "parent\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "parent.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "parent commit"]);
+        let parent_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+
+        // Check out feat/child in a linked worktree and dirty it.
+        let child_wt = dir.path().join("wt-child");
+        crate::test_support::git_in(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/child",
+                child_wt.to_str().unwrap(),
+                "feat/parent",
+            ],
+        );
+        std::fs::write(child_wt.join("child.txt"), "child\n").unwrap();
+        crate::test_support::git_in(&child_wt, &["add", "child.txt"]);
+        crate::test_support::git_in(&child_wt, &["commit", "-q", "-m", "child commit"]);
+        let child_oid_before = crate::engine::git_cli::git_text(&child_wt, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        // Leave an uncommitted dirty edit in child_wt.
+        std::fs::write(child_wt.join("child.txt"), "dirty edit\n").unwrap();
+        crate::test_support::trust_repo(repo);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let res = worktree_merge_batch_guarded_with_mode(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "feat/parent".to_string(),
+                source_oid: Some(parent_oid.clone()),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(true),
+            }],
+            true,
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
+            &|r, argv| guard_argv(r, argv),
+        )
+        .expect("auto restack with dirty child");
+
+        assert_eq!(res.outcomes.iter().filter(|o| o.ok).count(), 1);
+        assert_eq!(res.restack_steps.len(), 1);
+        assert_eq!(res.restack_steps[0].branch, "feat/child");
+        assert_eq!(res.restack_steps[0].status, RestackStatus::Skipped);
+        let note = res.restack_steps[0].note.as_deref().unwrap_or_default();
+        assert!(note.contains("uncommitted changes"), "{note}");
+
+        let child_oid_after = crate::engine::git_cli::git_text(&child_wt, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(
+            child_oid_after, child_oid_before,
+            "dirty child worktree must never be auto-rebased"
+        );
+        let meta = crate::engine::GitWriter::read_stack_metadata(repo).expect("stack metadata");
+        let child_meta = meta.get("feat/child").expect("child metadata");
+        assert_eq!(child_meta.parent_branch, "main");
+        assert_eq!(child_meta.base_oid.as_deref(), Some(parent_oid.as_str()));
+    }
+
+    #[test]
+    fn worktree_merge_batch_auto_restack_isolates_conflict_to_affected_chain() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("conflict.txt"), "base\n").unwrap();
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .unwrap();
+        crate::test_support::git_in(repo, &["add", "conflict.txt", ".waylode/ci.toml"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "init"]);
+
+        crate::test_support::git_in(repo, &["checkout", "-q", "-b", "feat/parent"]);
+        std::fs::write(repo.join("parent.txt"), "parent\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "parent.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "parent commit"]);
+        let parent_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Conflicting child chain: modifies conflict.txt which main also modifies.
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "feat/child-bad", "feat/parent"],
+        );
+        std::fs::write(repo.join("conflict.txt"), "child-bad-version\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "conflict.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "child bad"]);
+
+        crate::test_support::git_in(
+            repo,
+            &[
+                "checkout",
+                "-q",
+                "-b",
+                "feat/grandchild-bad",
+                "feat/child-bad",
+            ],
+        );
+        std::fs::write(repo.join("grandchild-bad.txt"), "gc\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "grandchild-bad.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "grandchild bad"]);
+
+        // Clean sibling chain: touches an unrelated file.
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "feat/child-good", "feat/parent"],
+        );
+        std::fs::write(repo.join("good.txt"), "good\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "good.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "child good"]);
+
+        // Advance main on conflict.txt so feat/parent lands cleanly but feat/child-bad conflicts on rebase.
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("conflict.txt"), "main-version\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "conflict.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "main conflict edit"]);
+        crate::test_support::trust_repo(repo);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let res = worktree_merge_batch_guarded_with_mode(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "feat/parent".to_string(),
+                source_oid: Some(parent_oid),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(true),
+            }],
+            true,
+            &|| Ok(crate::engine::land_queue::PostLandRestackMode::Auto),
+            &|r, argv| guard_argv(r, argv),
+        )
+        .expect("auto restack conflict isolation");
+
+        // Parent landing MUST remain intact.
+        assert_eq!(res.outcomes.iter().filter(|o| o.ok).count(), 1);
+        assert!(res.outcomes[0].ok);
+        let new_main = crate::engine::git_cli::git_text(repo, &["rev-parse", "main"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(
+            repo.join("parent.txt").exists()
+                || crate::engine::git_cli::git_text(repo, &["show", "main:parent.txt"]).is_ok(),
+            "landed parent change must remain on main"
+        );
+
+        let by_branch: std::collections::HashMap<&str, &PostLandRestackStep> = res
+            .restack_steps
+            .iter()
+            .map(|o| (o.branch.as_str(), o))
+            .collect();
+        assert_eq!(by_branch["feat/child-bad"].status, RestackStatus::Conflict);
+        assert_eq!(
+            by_branch["feat/grandchild-bad"].status,
+            RestackStatus::Skipped
+        );
+        assert_eq!(
+            by_branch["feat/child-good"].status,
+            RestackStatus::Restacked
+        );
+
+        let good_parent =
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "feat/child-good^"])
+                .unwrap()
+                .trim()
+                .to_string();
+        assert_eq!(good_parent, new_main);
     }
 }

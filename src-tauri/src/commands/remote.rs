@@ -37,9 +37,11 @@ pub(crate) fn spawn_background_trailer_hydration(repo_path: String) {
         }
     }
 
-    let spawn_result = std::thread::Builder::new()
-        .name("waylode-trailer-hydrate".to_string())
-        .spawn(move || {
+    // One for each repository, so several may run at once.
+    let spawn_result = crate::supervisor::spawn_one_of_many(
+        "waylode-trailer-hydrate",
+        "trailer hydration",
+        move || {
             struct ActiveGuard(String);
             impl Drop for ActiveGuard {
                 fn drop(&mut self) {
@@ -75,7 +77,8 @@ pub(crate) fn spawn_background_trailer_hydration(repo_path: String) {
                     );
                 }
             }
-        });
+        },
+    );
 
     if let Err(err) = spawn_result {
         let mut active = active_hydration_repos()
@@ -164,8 +167,7 @@ pub async fn cmd_set_git_identity(
         GitWriter::validate_identity(&name, &email)?;
         let fold = VerdictFold::default();
         for argv in GitWriter::identity_argv(scope, name.trim(), email.trim()) {
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            fold.record(guard(&repo_path, &refs)?);
+            fold.record(guard_argv(&repo_path, &argv.line())?);
         }
         let output = GitWriter::set_identity(&repo_path, &name, &email, scope)?;
         Ok(Guarded {
@@ -251,8 +253,7 @@ pub async fn cmd_set_repo_config(
         let key = GitWriter::validate_repo_config_key(&key)?;
         let value = GitWriter::validate_repo_config_value(&key, &value)?;
         let argv = GitWriter::set_repo_config_argv(&key, &value);
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        let policy = guard_argv(&repo_path, &argv.line())?;
         GitWriter::set_repo_config_value(&repo_path, &key, &value)?;
         Ok(Guarded { policy, output: () })
     })
@@ -269,8 +270,7 @@ pub async fn cmd_unset_repo_config(
     off_thread(move || {
         let key = GitWriter::validate_repo_config_key(&key)?;
         let argv = GitWriter::unset_repo_config_argv(&key);
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        let policy = guard_argv(&repo_path, &argv.line())?;
         GitWriter::unset_repo_config_value(&repo_path, &key)?;
         Ok(Guarded { policy, output: () })
     })
@@ -303,17 +303,14 @@ pub async fn cmd_pull(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // A pull merges or rebases into the working tree, which is what the
-        // write gate exists to protect. The judged argv is the one
-        // GitWriter::pull runs: both come from pull_argv.
+        // write gate exists to protect. Judged argv is the executed argv:
+        // GitWriter::plan_pull is the single planner.
+        let args = GitWriter::plan_pull(&repo_path, remote.as_deref(), branch.as_deref(), rebase)?;
         let argv: Vec<&str> = std::iter::once("git")
-            .chain(GitWriter::pull_argv(
-                remote.as_deref(),
-                branch.as_deref(),
-                rebase,
-            ))
+            .chain(args.iter().map(String::as_str))
             .collect();
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::pull(&repo_path, remote.as_deref(), branch.as_deref(), rebase)?;
+        let output = GitWriter::pull_planned(&repo_path, &args)?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -351,7 +348,12 @@ pub async fn cmd_push(
         let argv: Vec<&str> = std::iter::once("git")
             .chain(args.iter().map(String::as_str))
             .collect();
-        let policy = guard(&repo_path, &argv)?;
+        let forced =
+            crate::engine::git_writer::force_push_command(std::path::Path::new(&repo_path), &args);
+        let policy = match &forced {
+            Some(forced) => guard_argv(&repo_path, &forced.line())?,
+            None => guard(&repo_path, &argv)?,
+        };
         let output = GitWriter::push_planned_with_policy(
             &repo_path,
             &args,

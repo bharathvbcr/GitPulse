@@ -91,7 +91,7 @@ USAGE:
 Runs transcript and reflog catch-up for each repository on an interval, so the
 ledger keeps recording who changed what while the desktop app is closed.
 With --serve-stdio or --listen, runs the headless workspace JSON-RPC daemon
-(waylode-daemon/v1) owning Best-of-N candidate lifecycles and workspace queries.
+(waylode-daemon/v1) for workspace queries and for listing and comparing Best-of-N races.
 With --relay, runs the outbound-only paid remote-control sidecar using its own
 single-owner lock (wayloded-relay.lock), reading workspace_registry and
 repository_trust dynamically. On the free tier or when remote_control opt-in is
@@ -158,7 +158,8 @@ EXIT:
     1  stdout could not receive a complete report, or the daemon lock could
        not be taken
     2  the arguments could not be understood
-    3  another wayloded already runs for this profile
+    3  another wayloded, or the gitpulsed it replaces, already runs for this
+       profile (a service that restarts on failure should leave this one out)
     4  --relay refused: free tier or remote_control opt-in is disabled
 ";
 
@@ -554,7 +555,6 @@ fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
 }
 
 fn main() {
-    waylode_lib::cred_broker::declare_broker_reader();
     // Agent and scheduled work: shed before the app the user is looking at is
     // deferred, on every thread this process starts. First, so no thread has
     // already been given the app's default.
@@ -562,6 +562,8 @@ fn main() {
     // And from the per-user spawn budget every Waylode process shares, before
     // any spawn builds the gate.
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    // A flag as well, asked when a credential is first read.
+    waylode_lib::cred_broker::declare_broker_reader();
     // The daemon runs unattended for hours, which is precisely when nobody is
     // watching stderr. Without this it had no durable record and no panic
     // hook at all: a crash mid-catch-up left the ledger hole it exists to
@@ -622,6 +624,7 @@ fn main() {
                 None => None,
             };
             let daemon_config = waylode_lib::daemon::DaemonConfig::new(default_repo);
+            waylode_lib::hooks::pre_push::settle_hooks_folders_in_background();
             if rpc_cfg.serve_stdio {
                 if let Err(err) = waylode_lib::daemon::serve_stdio(daemon_config) {
                     log::error!(target: "wayloded", "RPC stdio server failed: {err}");
@@ -661,31 +664,49 @@ fn main() {
             // writers on one ledger duplicate transcript rows, and an old
             // daemon left over from before an upgrade writes with the old
             // build's cursors.
-            let _daemon = match waylode_lib::daemon_lock::default_dir() {
-                None => {
-                    log::error!(target: "wayloded", "application config directory unavailable; cannot take the daemon lock");
+            // The one from before the rename takes a lock of its own, and records
+            // into the same ledgers.
+            match waylode_lib::daemon_lock::legacy_owner() {
+                Ok(None) => {}
+                Ok(Some(owner)) => {
+                    let pid = owner.pid.map_or("unknown".into(), |pid| pid.to_string());
+                    log::error!(
+                        target: "wayloded",
+                        "gitpulsed, this daemon under its old name, still runs for this profile (pid {pid}, version {}) and records the same history. Quit it, then start wayloded again",
+                        owner.version.as_deref().unwrap_or("unknown"),
+                    );
+                    waylode_lib::procguard::exit(3);
+                }
+                Err(reason) => {
+                    log::error!(target: "wayloded", "whether the old gitpulsed still runs could not be checked, so nothing runs: {reason}");
                     waylode_lib::procguard::exit(1);
                 }
-                Some(dir) => {
-                    match waylode_lib::daemon_lock::acquire(&dir, env!("CARGO_PKG_VERSION")) {
-                        waylode_lib::daemon_lock::Acquire::Held(lock) => lock,
-                        waylode_lib::daemon_lock::Acquire::Occupied(owner) => {
-                            log::error!(
-                                target: "wayloded",
-                                "another wayloded already runs for this profile (pid {}, version {}); not starting a second",
-                                owner.pid.map_or("unknown".into(), |pid| pid.to_string()),
-                                owner.version.as_deref().unwrap_or("unknown"),
-                            );
-                            waylode_lib::procguard::exit(3);
-                        }
-                        waylode_lib::daemon_lock::Acquire::Unavailable(reason) => {
-                            log::error!(target: "wayloded", "the daemon lock could not be taken, so nothing runs: {reason}");
-                            waylode_lib::procguard::exit(1);
-                        }
-                    }
+            }
+            let _daemon = match waylode_lib::daemon_lock::acquire_in(
+                &waylode_lib::daemon_lock::default_dirs(),
+                waylode_lib::daemon_lock::LOCK_FILE,
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                waylode_lib::daemon_lock::Acquire::Held(lock) => lock,
+                waylode_lib::daemon_lock::Acquire::Occupied(owner) => {
+                    log::error!(
+                        target: "wayloded",
+                        "another wayloded already runs for this profile (pid {}, version {}); not starting a second",
+                        owner.pid.map_or("unknown".into(), |pid| pid.to_string()),
+                        owner.version.as_deref().unwrap_or("unknown"),
+                    );
+                    waylode_lib::procguard::exit(3);
+                }
+                waylode_lib::daemon_lock::Acquire::Unavailable(reason) => {
+                    log::error!(target: "wayloded", "the daemon lock could not be taken, so nothing runs: {reason}");
+                    waylode_lib::procguard::exit(1);
                 }
             };
             waylode_lib::ledger::enable_write_batching();
+            // Not for one cycle: the process would end in the middle of it.
+            if !config.once {
+                waylode_lib::hooks::pre_push::settle_hooks_folders_in_background();
+            }
             let mut cycle = 0u64;
             loop {
                 cycle += 1;

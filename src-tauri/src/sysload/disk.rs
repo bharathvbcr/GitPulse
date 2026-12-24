@@ -88,10 +88,33 @@ pub fn volume_bytes(path: &Path) -> (Reading<u64>, Reading<u64>) {
     volume_bytes_c(&c_path)
 }
 
-/// The real reader. An unreadable volume is `Unavailable`, never a number.
-#[cfg(unix)]
+/// The real reader, and the default of every [`FreeSpace`] seam. An unreadable
+/// volume is `Unavailable`, never a number.
 pub fn free_bytes(path: &Path) -> Reading<u64> {
-    volume_bytes(path).0
+    let read = volume_bytes(path).0;
+    #[cfg(any(test, debug_assertions))]
+    let read = stated_for_tests(read, std::env::var_os(FREE_BYTES_ENV));
+    read
+}
+
+/// Names the free bytes a debug build reports for every volume it can read. A
+/// test that makes worktrees through a command or a binary cannot hand it a
+/// [`FreeSpace`], and the real disk belongs to whatever else is on the machine.
+/// Release builds have no trace of it, so nothing shipped can pass the floor.
+#[cfg(any(test, debug_assertions))]
+const FREE_BYTES_ENV: &str = "WAYLODE_TEST_FREE_BYTES";
+
+/// `read`, or the number a test stated in its place. A volume that could not be
+/// read stays unread, and a statement that is not a number is not a reading.
+#[cfg(any(test, debug_assertions))]
+fn stated_for_tests(read: Reading<u64>, stated: Option<std::ffi::OsString>) -> Reading<u64> {
+    match (read, stated) {
+        (Reading::Value(_), Some(stated)) => stated
+            .to_str()
+            .and_then(|bytes| bytes.parse().ok())
+            .map_or(Reading::Unavailable(Why::Failed), Reading::Value),
+        (read, _) => read,
+    }
 }
 
 /// Blocks available times the fragment size, or the block size where the
@@ -208,13 +231,6 @@ pub fn volume_bytes(_path: &Path) -> (Reading<u64>, Reading<u64>) {
     )
 }
 
-/// The real reader off Unix: [`volume_bytes`]. An unreadable volume is
-/// `Unavailable`, never a number.
-#[cfg(not(unix))]
-pub fn free_bytes(path: &Path) -> Reading<u64> {
-    volume_bytes(path).0
-}
-
 /// What bound the cache copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -288,6 +304,26 @@ mod tests {
             (absent_free, absent_total),
             (Reading::Unavailable(_), Reading::Unavailable(_))
         ));
+    }
+
+    /// Tests read the space the hermetic setup states, not this machine's, and
+    /// a volume that cannot be read is still unread.
+    #[test]
+    fn a_statement_replaces_a_reading_and_never_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let stated = std::env::var(FREE_BYTES_ENV).expect("the hermetic setup states it");
+        assert_eq!(
+            free_bytes(dir.path()),
+            Reading::Value(stated.parse().unwrap())
+        );
+        let unread = Reading::Unavailable(Why::Unreadable);
+        assert_eq!(stated_for_tests(unread, Some("5".into())), unread);
+        let real = Reading::Value(7);
+        assert_eq!(stated_for_tests(real, None), real);
+        assert_eq!(
+            stated_for_tests(real, Some("plenty".into())),
+            Reading::Unavailable(Why::Failed)
+        );
     }
 
     #[test]

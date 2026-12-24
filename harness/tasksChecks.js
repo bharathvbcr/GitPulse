@@ -11,6 +11,7 @@ import { applyPlatformClass } from "../src/lib/platform";
 import { shortcutTextLabel } from "../src/lib/ui/platformCopy";
 import { hostPlatform } from "../src/lib/stores/platformStore";
 import { reportProgress } from "./progress";
+import { launchPreflightFixture } from "./launchPreflightFixture";
 import TasksHost from "./TasksHost.svelte";
 import { requestTaskOpen, taskOpenRequest } from "../src/lib/workbench/taskOpen";
 import { themeStore } from "../src/lib/stores/themeStore";
@@ -85,7 +86,7 @@ let mergeFailSource = "";
 let workspaceGets = 0, failWorkspaceGet = false;
 /** What `attention.list` answers: the inbox's rows, as the store writes them. Empty unless a check sets it. */
 let attentionRows = [];
-let failList = false, corruptSave = false, loseSave = false, holdSave = false, releaseSave, holdSearch = false, heldSearch = [], holdGet = false, releaseGet;
+let refuseWaveSaves = false, failList = false, corruptSave = false, loseSave = false, holdSave = false, releaseSave, holdSearch = false, heldSearch = [], holdGet = false, releaseGet;
 /** Hold the catalog read a background refresh starts with, and any next-page task read, to open the gap between them. */
 // The board's automatic read of the rest of its tasks asks 200 at a time from
 // a cursor; a reload asks 30 at a time. These hold or fail only the former.
@@ -115,7 +116,7 @@ let relatedCount = 0, failGetTaskId = "";
 const MAX_RELATED = 25;
 const relatedTasks = () => Array.from({length: relatedCount}, (_, i) => ({item_id: `ft-rel-${String(i).padStart(3, "0")}`, title: `Related task ${i}`, status: "todo"}));
 const unreviewedRelated = input => relatedTasks().filter(related => !(input.reviewed_related ?? []).includes(related.item_id)).slice(0, MAX_RELATED);
-const verdicts = new Map(), verdictReads = [];
+const verdicts = new Map(), verdictReads = [], verificationRuns = [];
 // Parent links as the store holds them (child id -> parent id). `items.lineage`
 // derives each card's parent and subtask progress from these and from the
 // tasks' status, as the host's one read over `work_item_links` does.
@@ -192,6 +193,9 @@ mockIPC(async (cmd, args) => {
     return result;
   }
   if (fixtureRepoCommands[cmd]) { repoCommandCalls.push(cmd); return fixtureRepoCommands[cmd](args); }
+  // The launch sheet's conflict check: nothing in the way, and no plan naming the task's files.
+  if (cmd === "cmd_launch_preflight") return launchPreflightFixture();
+  if (cmd === "cmd_task_scopes") return [];
   // The Agent Inbox's snapshot (commands/worktrees.rs `InboxSnapshot`): no threads, no claimed lanes.
   if (cmd === "cmd_inbox_read") return { ok: true, repo_path: args.repoPath, threads: [], lanes: [], total: 0 };
   if (cmd === "cmd_ai_status") {
@@ -259,6 +263,11 @@ mockIPC(async (cmd, args) => {
       fixtureRuns.set(run.id, run);
       return JSON.stringify({ok: true, item: run});
     }
+    case "runs.get": {
+      const run = fixtureRuns.get(input.id);
+      if (!run) throw {code:"not_found", message:"Fixture has no such attempt"};
+      return JSON.stringify({ok: true, item: run});
+    }
     case "runs.launch_managed": {
       const run = fixtureRuns.get(input.id);
       if (!run) throw {code:"not_found", message:"Fixture has no such attempt"};
@@ -296,6 +305,7 @@ mockIPC(async (cmd, args) => {
       verdictReads.push([...input.ids]);
       return JSON.stringify({ok: true, items: Object.fromEntries(input.ids.filter(id => verdicts.has(id)).map(id => [id, verdicts.get(id)]))});
     }
+    case "verifications.run": verificationRuns.push(structuredClone(input)); return JSON.stringify({ok: true});
     case "verifications.status": return JSON.stringify(verdicts.get(input.id) ?? {ok: true, state: "none", stale: false, record: null});
     // Each named live card's parent and how many of its live subtasks are Done.
     // A card the store does not hold is left out, so the board shows it as unknown.
@@ -515,6 +525,7 @@ mockIPC(async (cmd, args) => {
     }
     case "items.put": {
       writes.push(structuredClone(input));
+      if (refuseWaveSaves && input.logs?.includes("[gitpulse-wave]")) throw {code:"store_error", message:"Fixture keeps no wave"};
       if (failIssueLinkOnce && input.labels?.some(label => label.startsWith("issue-"))) {
         failIssueLinkOnce = false;
         throw {code:"conflict", message:"Task changed. Reload the saved task."};
@@ -680,6 +691,80 @@ const moveThroughMenu = async (id, status) => {
 await wait(() => card("task-1"));
 if (params.has("check")) {
   try {
+    // ---- A wave left running waits for the person --------------------------
+    // The board is opened on a card that a restart left marked as part of a
+    // running wave. Everything the page asks of the host is recorded.
+    let waveStep = "start";
+    const tasksBeforeWaves = tasks, servedBeforeWaves = {...fixtureRepoCommands};
+    try {
+      await click("Global fixture"); await settle(200);
+      const now = "b".repeat(40), wave = (id, allowed) => `[gitpulse-wave] ${JSON.stringify({ v: 1, id, repositoryId: "repo-0", n: 1, batchesLeft: 0, batch: 1, state: "running", attempted: ["task-1"], note: "", ...allowed, seq: 4,
+        members: [{ taskId: "task-1", title: "As it was called then", phase: "ready", runId: "wave-run", requestId: "wave-request", cwd: "/fixture/lanes/a", head: "a".repeat(40), detail: "", startedAt: 1 }] })}`;
+      const taskNow = () => tasks.find(item => item.id === "task-1");
+      check("the task of the wave left running is an open one", taskNow().status !== "done" && !deleted.has("task-1"));
+      const mark = (id, allowed = {}) => { tasks = tasks.map(item => item.id === "task-1" ? {...item, archived: false, labels: ["bug", `wave:${id}`], logs: `a trace\n${wave(id, allowed)}`, revision: item.revision + 1} : item); };
+      fixtureRuns.set("wave-run", { kind: "managed", id: "wave-run", revision: 1, updated_at: 1, task_id: "task-1", source_revision: 1, task_title: "Fixture", repository_id: "repo-0", provider: "claude", permission_mode: "ask", state: "exited", cwd: "/fixture/lanes/a", created_at: 1, expires_at: 2, session_id: null, exit_code: 0, reason: "", outcome_uncertain: false });
+      const waveCommands = [];
+      fixtureRepoCommands.cmd_list_worktrees = args => { waveCommands.push(`list ${args.depth}`); return [{ path: "/fixture/GitPulse", is_main: true, branch: "main", head: "c".repeat(40), dirty_files: 0 }, { path: "/fixture/lanes/a", is_main: false, branch: "gitpulse/a", head: now, dirty_files: 0 }]; };
+      for (const landing of ["cmd_worktree_merge_teardown", "cmd_worktree_merge_batch"]) fixtureRepoCommands[landing] = () => { waveCommands.push("landing"); throw { code: "refused", message: "The tasks fixture does not land anything." }; };
+      // Suggest next asks for its own ranking when it opens; that starts nothing.
+      const starts = method => /^runs\.(prepare|launch)|^verifications\.run$/.test(method);
+      const at = id => root.querySelector(`[data-testid="${id}"]`);
+      const suggest = async shown => { if ((at("task-suggest-toggle").getAttribute("aria-pressed") === "true") !== shown) { at("task-suggest-toggle").click(); await settle(100); } };
+      const open = async () => { await click("Global fixture"); await settle(100); await suggest(false); await click("GitPulse fixture"); waveStep += ", the board"; await wait(() => root.querySelector("[data-task-card]") && !at("task-suggest-toggle").disabled); await suggest(true); waveStep += ", the panel"; await wait(() => at("wave-left")); };
+      const since = () => ({ methods: ipcMethods.length, writes: writes.length, commands: waveCommands.length });
+      const quiet = from => !ipcMethods.slice(from.methods).some(starts) && writes.length === from.writes && !waveCommands.slice(from.commands).includes("landing");
+
+      waveStep = "opened";
+      mark("left-1", { acceptUnchecked: true });
+      let from = since();
+      await open(); await settle(3_000);
+      const row = at("wave-left-member")?.textContent ?? "";
+      check("a wave left running is shown with its task, branch and the commit it is at now", /A wave was left running in GitPulse/.test(at("wave-left").textContent) && row.includes(taskNow().title) && row.includes("gitpulse/a") && row.includes(now.slice(0, 12)));
+      check("it says that the unchecked ranking was allowed", at("wave-left-unchecked")?.textContent.includes("Allow unchecked ranking"));
+      check("opening the board starts nothing, verifies nothing, lands nothing and writes nothing", quiet(from) && at("wave-start").disabled);
+      await open(); await settle(3_000);
+      check("opening the board again still waits for the person", quiet(from) && Boolean(at("wave-left-resume")) && !at("wave-state"));
+
+      waveStep = "stop";
+      at("wave-left-stop").click(); await wait(() => !at("wave-left"));
+      check("Stop takes the wave's mark off the card and leaves the rest of it", JSON.stringify(taskNow().labels) === '["bug"]' && taskNow().logs.startsWith("a trace\n") && /"state":"cancelled"/.test(taskNow().logs) && !at("wave-start").disabled);
+      check("Stop starts, verifies and lands nothing", !ipcMethods.slice(from.methods).some(starts) && !waveCommands.includes("landing"));
+
+      waveStep = "resume";
+      mark("left-2"); from = since();
+      verdicts.set("task-1", { ok: true, state: "failed", stale: false, record: null });
+      await open(); await settle(300);
+      check("a second wave left running waits too, and does not say the unchecked ranking was allowed when it was not", quiet(from) && verificationRuns.length === 0 && Boolean(at("wave-left")) && !at("wave-left-unchecked"));
+      at("wave-left-resume").click(); await wait(() => /held/.test(at("wave-member")?.dataset.phase ?? ""));
+      check("Resume verifies the task again before anything can land, and holds it when that does not pass", verificationRuns.length === 1 && verificationRuns[0].id === "task-1" && !waveCommands.includes("landing") && !at("wave-left"));
+      await wait(() => !at("wave-stop"));
+
+      waveStep = "failed";
+      mark("left-4"); await open(); await wait(() => at("wave-left-resume"));
+      refuseWaveSaves = true;
+      at("wave-left-resume").click(); await wait(() => /couldn't be kept/.test(at("wave-state")?.textContent ?? ""));
+      check("a wave that fails is offered with Resume and Stop at once, without opening the panel again", await wait(() => at("wave-left-resume") && at("wave-left-stop"), 5_000).then(() => true, () => false));
+      refuseWaveSaves = false;
+      if (!at("wave-left-stop")) await open();
+      at("wave-left-stop").click(); await wait(() => !at("wave-left"));
+
+      waveStep = "unreadable";
+      mark("left-3"); tasks = tasks.map(item => item.id === "task-1" ? {...item, logs: "a trace\n[gitpulse-wave] {oops"} : item); from = since();
+      await suggest(false); await click("Global fixture"); await settle(100); await click("GitPulse fixture"); await wait(() => root.querySelector("[data-task-card]") && !at("task-suggest-toggle").disabled); await suggest(true);
+      await wait(() => at("wave-unreadable"));
+      check("a wave whose record can't be read is shown with Stop only, and nothing starts", quiet(from) && at("wave-unreadable").textContent.includes(taskNow().title) && !at("wave-left") && !at("wave-left-resume") && at("wave-start").disabled);
+      at("wave-unreadable-stop").click(); await wait(() => !at("wave-unreadable"));
+      check("Stop clears it, keeps the text of the logs, and a new wave can start again", JSON.stringify(taskNow().labels) === '["bug"]' && taskNow().logs === "a trace\n> [gitpulse-wave] {oops" && !at("wave-start").disabled);
+      await suggest(false);
+    } catch (error) { check(`the checks of a wave left running ran to the end (${error.message} at ${waveStep}; panel: ${root.querySelector('[data-testid="wave-panel"]')?.textContent.replace(/\s+/g, " ").slice(0, 400) ?? "not shown"})`, false); }
+    // Everything below starts from the fixture as it was.
+    verdicts.delete("task-1"); fixtureRuns.delete("wave-run"); refuseWaveSaves = false;
+    for (const served of Object.keys(fixtureRepoCommands)) delete fixtureRepoCommands[served];
+    Object.assign(fixtureRepoCommands, servedBeforeWaves);
+    tasks = tasksBeforeWaves.map(item => item.id === "task-1" ? {...item, revision: tasks.find(now => now.id === "task-1").revision} : item);
+    await click("Global fixture"); await settle(400);
+
     // ---- A change must not make the board blink ---------------------------
     // The board keeps what it shows while it re-reads. Every check records the
     // DOM with a MutationObserver (a poll cannot see a blink between two
@@ -2096,6 +2181,8 @@ if (params.has("check")) {
       // The popover and the save both land on the engine's own time, which a
       // software-rendered WebKitGTK stretches past a fixed pause: wait for the
       // popover before pressing Clear in it, and for the save before reading it.
+      // Escape gives the focus back a moment later, so that comes first.
+      await untilGone(() => document.activeElement !== dueTrigger());
       dueTrigger().click(); await settle(80); await untilGone(() => !duePopup());
       const clearButton = duePopup()?.querySelector('[data-testid="task-due-clear"]');
       const clearWas = clearButton ? (clearButton.disabled ? "off" : "on") : "absent";

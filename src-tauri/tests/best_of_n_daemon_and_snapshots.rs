@@ -11,17 +11,14 @@ use std::collections::BTreeSet;
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use waylode_lib::daemon::{
-    call_daemon_rpc, serve_streams, DaemonConfig, RpcResponse, MAX_FRAME_BYTES,
-};
+#[cfg(unix)]
+use waylode_lib::daemon::call_daemon_rpc;
+use waylode_lib::daemon::{serve_streams, DaemonConfig, RpcResponse};
 use waylode_lib::engine::best_of_n::{
     compare_worktree_diff_ephemeral, compare_worktree_files_ephemeral,
-    compute_worktree_diff_metrics, ActiveCandidateHandle, BestOfNCandidateSpec, BestOfNCoordinator,
-    CandidateLaunchRequest, CandidateLauncher, CandidateRunOutcome,
+    compute_worktree_diff_metrics, BestOfNCandidateSpec, BestOfNCoordinator, BestOfNRace,
+    PERSON_ONLY_RACE_ACTIONS,
 };
-use waylode_lib::ipc_error::CommandError;
 use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::repository_trust::{grant, inspect};
 
@@ -83,41 +80,6 @@ fn collect_object_files(objects_dir: &Path) -> BTreeSet<PathBuf> {
         }
     }
     out
-}
-
-/// Deterministic local mock candidate launcher (zero external API spend).
-struct MockCandidateLauncher {
-    launches: Arc<AtomicUsize>,
-    commit_changes: bool,
-}
-
-impl CandidateLauncher for MockCandidateLauncher {
-    fn launch(
-        &self,
-        req: CandidateLaunchRequest,
-        on_complete: Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>,
-    ) -> Result<ActiveCandidateHandle, CommandError> {
-        let idx = self.launches.fetch_add(1, Ordering::SeqCst);
-        let commit_changes = self.commit_changes;
-        std::thread::spawn(move || {
-            let wt = Path::new(&req.worktree_path);
-            let filename = format!("candidate_{idx}.txt");
-            let _ = std::fs::write(
-                wt.join(&filename),
-                format!("output from {}\n", req.provider),
-            );
-            if commit_changes {
-                git(wt, &["add", &filename]);
-                git(wt, &["commit", "-m", &format!("mock commit {idx}")]);
-            }
-            on_complete(CandidateRunOutcome {
-                duration_ms: 25,
-                cost_usd: 0.0,
-                error: None,
-            });
-        });
-        Ok(ActiveCandidateHandle::new(None, || {}))
-    }
 }
 
 fn run_rpc_lines(cfg: &DaemonConfig, requests: &[serde_json::Value]) -> Vec<RpcResponse> {
@@ -235,257 +197,161 @@ fn dirty_worktree_diff_metrics_reflect_uncommitted_edits_with_zero_main_odb_writ
     );
 }
 
-#[test]
-fn daemon_stdio_ndjson_supports_best_of_n_rpc_lifecycle_with_mock_launcher() {
-    let (_dir, root, root_str) = init_trusted_repo();
-    let launches = Arc::new(AtomicUsize::new(0));
-    let coordinator = Arc::new(BestOfNCoordinator::new());
-    let launcher = Arc::new(MockCandidateLauncher {
-        launches: Arc::clone(&launches),
-        commit_changes: true,
-    });
-    let cfg = DaemonConfig {
-        default_repo: Some(root.clone()),
-        ptyd_dir: None,
-        max_frame_bytes: MAX_FRAME_BYTES,
-        best_of_n_coordinator: Some(Arc::clone(&coordinator)),
-        best_of_n_launcher: Some(launcher),
+/// Two lanes, recorded as the app records a race, with no agent.
+fn recorded_race(root_str: &str) -> BestOfNRace {
+    let lane = |provider: &str| BestOfNCandidateSpec {
+        label: provider.into(),
+        provider: provider.into(),
+        model: None,
     };
+    BestOfNCoordinator::new()
+        .create_race(
+            root_str,
+            "Recorded race",
+            "Change lib.rs",
+            &[lane("claude"), lane("codex")],
+            None,
+        )
+        .expect("record a race")
+}
 
-    // 1. List empty, reject unconsented start, reject unsupported provider, then start consented race.
-    let resps = run_rpc_lines(
-        &cfg,
-        &[
-            serde_json::json!({
-                "id": 1,
-                "method": "best_of_n.list",
-                "params": { "repo_path": root_str }
-            }),
-            serde_json::json!({
-                "id": 2,
-                "method": "best_of_n.start",
-                "params": {
-                    "repo_path": root_str,
-                    "title": "Unconsented",
-                    "prompt": "Should fail",
-                    "candidates": [
-                        { "label": "A", "provider": "claude", "model": null },
-                        { "label": "B", "provider": "codex", "model": null }
-                    ],
-                    "acknowledged": false
-                }
-            }),
-            serde_json::json!({
-                "id": 3,
-                "method": "best_of_n.start",
-                "params": {
-                    "repo_path": root_str,
-                    "title": "Unsupported",
-                    "prompt": "Should fail",
-                    "candidates": [
-                        { "label": "A", "provider": "claude", "model": null },
-                        { "label": "B", "provider": "gemini", "model": null }
-                    ],
-                    "acknowledged": true
-                }
-            }),
-            serde_json::json!({
-                "id": 4,
-                "method": "best_of_n.start",
-                "params": {
-                    "repo_path": root_str,
-                    "title": "Headless race",
-                    "prompt": "Implement deterministic change",
-                    "candidates": [
-                        { "label": "Claude", "provider": "claude", "model": null },
-                        { "label": "Codex", "provider": "codex", "model": null }
-                    ],
-                    "acknowledged": true
-                }
-            }),
-            serde_json::json!({
-                "id": 5,
-                "method": "daemon.shutdown",
-                "params": {}
-            }),
-        ],
-    );
-    assert_eq!(resps.len(), 5);
-    assert!(
-        resps[0].error.is_none(),
-        "list failed: {:?}",
-        resps[0].error
-    );
-    assert!(
-        resps[1].error.is_some(),
-        "unconsented start must be refused"
-    );
-    assert!(
-        resps[2].error.is_some(),
-        "unsupported provider must be refused"
-    );
-    assert!(
-        resps[3].error.is_none(),
-        "consented start failed: {:?}",
-        resps[3].error
-    );
+/// Everything a race action could change.
+#[derive(Debug, PartialEq)]
+struct RepositoryState {
+    refs: String,
+    worktrees: String,
+    objects: BTreeSet<PathBuf>,
+    records: Vec<(PathBuf, Vec<u8>)>,
+}
 
-    let race = resps[3].result.as_ref().expect("race result");
-    let race_id = race["id"].as_str().expect("race id").to_string();
-    let winner_id = race["candidates"][0]["id"]
-        .as_str()
-        .expect("cand 0 id")
-        .to_string();
+fn repository_state(root: &Path) -> RepositoryState {
+    let store = root.join(".git").join("gitpulse").join("races");
+    let mut records: Vec<(PathBuf, Vec<u8>)> = std::fs::read_dir(&store)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            let body = std::fs::read(&path).expect("race record");
+            (path, body)
+        })
+        .collect();
+    records.sort();
+    RepositoryState {
+        refs: git(root, &["show-ref"]),
+        worktrees: git(root, &["worktree", "list", "--porcelain"]),
+        objects: collect_object_files(&root.join(".git").join("objects")),
+        records,
+    }
+}
 
-    // Wait briefly for the deterministic local mock launcher threads to finish.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while launches.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+/// Every person-only action, without a consent field and with it on and off,
+/// plus params that would be invalid: the refusal must come before any of it is
+/// read.
+fn person_only_requests(root_str: &str, race: &BestOfNRace) -> Vec<serde_json::Value> {
+    let mut requests = Vec::new();
+    for action in PERSON_ONLY_RACE_ACTIONS {
+        let method = format!("best_of_n.{action}");
+        for consent in [None, Some(false), Some(true)] {
+            let mut params = serde_json::json!({
+                "repo_path": root_str,
+                "race_id": race.id,
+                "candidate_id": race.candidates[0].id,
+                "title": "t",
+                "prompt": "p",
+                "duration_ms": 1,
+                "cost_usd": 0.0,
+                "candidates": [
+                    { "label": "A", "provider": "claude", "model": null },
+                    { "label": "B", "provider": "codex", "model": null }
+                ]
+            });
+            if let Some(consent) = consent {
+                params["acknowledged"] = consent.into();
+                params["user_consented_multi_agent"] = consent.into();
+            }
+            requests.push(serde_json::json!({ "id": 1, "method": method, "params": params }));
+        }
+        requests.push(serde_json::json!({ "id": 1, "method": method }));
+        requests.push(serde_json::json!({
+            "id": 1, "method": method, "params": { "repo_path": "../not/a/repository" }
+        }));
+    }
+    requests
+}
+
+#[test]
+fn daemon_stdio_lists_and_compares_races_and_refuses_what_a_person_decides() {
+    let (_dir, root, root_str) = init_trusted_repo();
+    let race = recorded_race(&root_str);
+    let cfg = DaemonConfig::new(Some(root.clone()));
+    let before = repository_state(&root);
+    assert_eq!(before.records.len(), 1, "the race has one record");
+
+    let requests = person_only_requests(&root_str, &race);
+    assert_eq!(requests.len(), PERSON_ONLY_RACE_ACTIONS.len() * 5);
+    let answers = run_rpc_lines(&cfg, &requests);
+    assert_eq!(answers.len(), requests.len());
+    for (request, answer) in requests.iter().zip(&answers) {
+        let error = answer.error.as_ref().expect("refused");
+        assert!(answer.result.is_none(), "{request}");
+        assert_eq!(error.kind, "person_only", "{request}: {error:?}");
+        assert!(
+            error.message.contains("a person starts and decides races"),
+            "{error:?}"
+        );
     }
     assert_eq!(
-        launches.load(Ordering::SeqCst),
-        2,
-        "mock launcher should have run for both candidates"
+        repository_state(&root),
+        before,
+        "a refused call changed the race or the repository"
     );
 
-    // 2. record_run, verify, compare, promote, and cancel on a second race.
-    let resps2 = run_rpc_lines(
-        &cfg,
-        &[
-            serde_json::json!({
-                "id": 10,
-                "method": "best_of_n.record_run",
-                "params": {
-                    "repo_path": root_str,
-                    "race_id": race_id,
-                    "candidate_id": winner_id,
-                    "duration_ms": 42,
-                    "cost_usd": 0.01,
-                    "error": null
-                }
-            }),
-            serde_json::json!({
-                "id": 11,
-                "method": "best_of_n.verify",
-                "params": {
-                    "repo_path": root_str,
-                    "race_id": race_id,
-                    "candidate_id": winner_id
-                }
-            }),
-            serde_json::json!({
-                "id": 12,
-                "method": "best_of_n.compare",
-                "params": {
-                    "repo_path": root_str,
-                    "race_id": race_id
-                }
-            }),
-            serde_json::json!({
-                "id": 13,
-                "method": "best_of_n.promote",
-                "params": {
-                    "repo_path": root_str,
-                    "race_id": race_id,
-                    "candidate_id": winner_id,
-                    "require_ci_pass": true
-                }
-            }),
-            serde_json::json!({
-                "id": 14,
-                "method": "daemon.shutdown",
-                "params": {}
-            }),
-        ],
-    );
-    assert_eq!(resps2.len(), 5);
-    assert!(
-        resps2[0].error.is_none(),
-        "record_run failed: {:?}",
-        resps2[0].error
-    );
-    assert!(
-        resps2[1].error.is_none(),
-        "verify failed: {:?}",
-        resps2[1].error
-    );
-    assert!(
-        resps2[2].error.is_none(),
-        "compare failed: {:?}",
-        resps2[2].error
-    );
-    assert!(
-        resps2[3].error.is_none(),
-        "promote failed: {:?}",
-        resps2[3].error
-    );
-    let promoted = resps2[3].result.as_ref().expect("promote result");
-    assert_eq!(promoted["race"]["status"], "promoted");
-    assert_eq!(promoted["race"]["winner_id"], winner_id);
+    let reads = [
+        serde_json::json!({
+            "id": 1, "method": "best_of_n.list", "params": { "repo_path": root_str }
+        }),
+        serde_json::json!({
+            "id": 2, "method": "best_of_n.compare",
+            "params": { "repo_path": root_str, "race_id": race.id }
+        }),
+        serde_json::json!({ "id": 3, "method": "daemon.capabilities", "params": {} }),
+    ];
+    let answers = run_rpc_lines(&cfg, &reads);
+    let listed = answers[0].result.as_ref().expect("list");
+    assert_eq!(listed.as_array().map(Vec::len), Some(1));
+    assert_eq!(listed[0]["id"], race.id);
+    let compared = answers[1].result.as_ref().expect("compare");
+    assert_eq!(compared["race_id"], race.id);
+    assert_eq!(compared["rows"].as_array().map(Vec::len), Some(2));
+    let methods = &answers[2].result.as_ref().expect("capabilities")["methods"];
+    let races: Vec<&str> = methods
+        .as_array()
+        .expect("methods")
+        .iter()
+        .filter_map(|m| m.as_str())
+        .filter(|m| m.starts_with("best_of_n."))
+        .collect();
+    assert_eq!(races, ["best_of_n.list", "best_of_n.compare"]);
+    assert_eq!(repository_state(&root), before, "a read changed something");
 
-    // 3. Start a second race and cancel it via daemon RPC.
-    let resps3 = run_rpc_lines(
-        &cfg,
-        &[
-            serde_json::json!({
-                "id": 20,
-                "method": "best_of_n.start",
-                "params": {
-                    "repo_path": root_str,
-                    "title": "Cancelable race",
-                    "prompt": "Cancel me",
-                    "candidates": [
-                        { "label": "C1", "provider": "claude", "model": null },
-                        { "label": "C2", "provider": "codex", "model": null }
-                    ],
-                    "acknowledged": true
-                }
-            }),
-            serde_json::json!({
-                "id": 21,
-                "method": "daemon.shutdown",
-                "params": {}
-            }),
-        ],
-    );
-    assert!(
-        resps3[0].error.is_none(),
-        "second start failed: {:?}",
-        resps3[0].error
-    );
-    let race2_id = resps3[0].result.as_ref().unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let resps4 = run_rpc_lines(
-        &cfg,
-        &[
-            serde_json::json!({
-                "id": 22,
-                "method": "best_of_n.cancel",
-                "params": {
-                    "repo_path": root_str,
-                    "race_id": race2_id
-                }
-            }),
-            serde_json::json!({
-                "id": 23,
-                "method": "daemon.shutdown",
-                "params": {}
-            }),
-        ],
-    );
-    assert!(
-        resps4[0].error.is_none(),
-        "cancel failed: {:?}",
-        resps4[0].error
-    );
-    assert_eq!(resps4[0].result.as_ref().unwrap()["status"], "cancelled");
+    // The app goes on recording; the daemon answers from what is recorded now.
+    let second = recorded_race(&root_str);
+    let answers = run_rpc_lines(&cfg, &reads);
+    let ids: BTreeSet<&str> = answers[0]
+        .result
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .expect("list")
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(ids, BTreeSet::from([race.id.as_str(), second.id.as_str()]));
 }
 
 #[cfg(unix)]
 #[test]
-fn daemon_unix_socket_proxies_best_of_n_and_reports_clear_error_when_unavailable() {
+fn daemon_unix_socket_lists_races_and_reports_clear_error_when_unavailable() {
     let (_dir, root, root_str) = init_trusted_repo();
     let missing_sock = _dir.path().join("does-not-exist.sock");
     let err = call_daemon_rpc(
@@ -500,13 +366,9 @@ fn daemon_unix_socket_proxies_best_of_n_and_reports_clear_error_when_unavailable
     );
 
     let sock_path = _dir.path().join("wayloded-test.sock");
-    let cfg = DaemonConfig {
-        default_repo: Some(root),
-        ptyd_dir: None,
-        max_frame_bytes: MAX_FRAME_BYTES,
-        best_of_n_coordinator: Some(Arc::new(BestOfNCoordinator::new())),
-        best_of_n_launcher: None,
-    };
+    let race = recorded_race(&root_str);
+    let before = repository_state(&root);
+    let cfg = DaemonConfig::new(Some(root.clone()));
     let sock_for_thread = sock_path.clone();
     let server = std::thread::spawn(move || {
         waylode_lib::daemon::serve_unix_socket(&sock_for_thread, cfg).expect("serve_unix_socket");
@@ -528,6 +390,30 @@ fn daemon_unix_socket_proxies_best_of_n_and_reports_clear_error_when_unavailable
     assert!(
         list_res.is_array(),
         "expected array of races from best_of_n.list, got {list_res}"
+    );
+    assert_eq!(list_res[0]["id"], race.id);
+    let compared = call_daemon_rpc(
+        "best_of_n.compare",
+        serde_json::json!({ "repo_path": root_str, "race_id": race.id }),
+        Some(&sock_path),
+    )
+    .expect("best_of_n.compare over unix socket");
+    assert_eq!(compared["race_id"], race.id);
+
+    for request in person_only_requests(&root_str, &race) {
+        let method = request["method"].as_str().expect("method");
+        let refused =
+            call_daemon_rpc(method, request["params"].clone(), Some(&sock_path)).expect_err(method);
+        assert!(
+            refused.contains("person_only")
+                && refused.contains("a person starts and decides races"),
+            "{method}: {refused}"
+        );
+    }
+    assert_eq!(
+        repository_state(&root),
+        before,
+        "a refused call over the socket changed the race or the repository"
     );
 
     let _ = call_daemon_rpc("daemon.shutdown", serde_json::json!({}), Some(&sock_path));
@@ -576,12 +462,13 @@ fn evaluate_race_fusion_synthesizes_ephemeral_trees_for_dirty_candidates_with_ze
     let before_head_b = git(&wt_b, &["rev-parse", "HEAD"]);
 
     // Double-gate: compile-time feature + runtime env var.
-    std::env::set_var("WAYLODE_RESEARCH_PATCH_FUSION", "1");
+    let serial = common::env::env_serial();
+    let fusion_on = common::env::bind_env(&serial).set("WAYLODE_RESEARCH_PATCH_FUSION", "1");
     let cfg = waylode_lib::engine::research_patch_fusion::FusionConfig::default();
     let report = coordinator
         .evaluate_race_fusion(&race.id, &cfg, None, None)
         .expect("evaluate_race_fusion");
-    std::env::remove_var("WAYLODE_RESEARCH_PATCH_FUSION");
+    drop(fusion_on);
 
     let after_objects = collect_object_files(&objects_dir);
     let after_refs = git(&root, &["show-ref"]);

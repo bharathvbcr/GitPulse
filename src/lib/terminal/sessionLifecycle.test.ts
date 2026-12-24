@@ -3,7 +3,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
-import { createSessionLifecycle, type SessionTransport } from "./sessionLifecycle";
+import { createSessionLifecycle, type ReattachSteps, type SessionTransport } from "./sessionLifecycle";
 import { ProtectedSkip } from "./killOrigin";
 import { IpcError } from "../ipc/invoke";
 import { createSessionRegistry } from "./sessionRegistry";
@@ -929,5 +929,93 @@ describe("a start the backend refuses because launch preflight blocked it", () =
     await owner.start();
     expect(hooks.preflightRefused).not.toHaveBeenCalled();
     owner.dispose(); await flush();
+  });
+});
+
+describe("showing a session again after its view lost it", () => {
+  const spawned = { id: "native-a", shell: "/bin/sh", cwd: "/repo" };
+  const text = (call: unknown[]) => new TextDecoder().decode(call[0] as Uint8Array);
+  function steps(over: Partial<ReattachSteps> = {}) {
+    return { settled: vi.fn(over.settled ?? (async () => {})), holds: vi.fn(over.holds ?? (async () => true)), attach: vi.fn(over.attach ?? (async () => spawned)) };
+  }
+  it("settles what is owed, lets go, then takes the session back, without a new process or start", async () => {
+    const f = fixture();
+    await f.owner.start();
+    const order: string[] = [];
+    const s = steps({ settled: async () => { order.push("settled"); }, attach: async () => { order.push("attach"); return spawned; } });
+    f.transport.detach.mockImplementation(async () => { order.push("detach"); return true; });
+    f.hooks.state.mockClear();
+    const shown = f.owner.reattach(s);
+    f.output("in the replay too");
+    expect(await shown).toBe(true);
+    expect(order).toEqual(["settled", "detach", "attach"]);
+    expect(f.hooks.output).not.toHaveBeenCalled();
+    f.output("after");
+    expect(f.hooks.output.mock.calls.map(text)).toEqual(["after"]);
+    expect(f.transport.spawn).toHaveBeenCalledTimes(1);
+    expect(f.hooks.started).toHaveBeenCalledTimes(1);
+    expect(f.hooks.state).not.toHaveBeenCalled();
+    expect(f.owner.write("still typing")).toBe(true);
+    expect(f.transport.kill).not.toHaveBeenCalled();
+    f.owner.dispose(); await flush();
+  });
+  it("keeps a session the host could not give back, with the output that came meanwhile", async () => {
+    for (const over of [{ holds: async () => false }, { holds: async () => { throw new Error("no answer"); } }]) {
+      const f = fixture();
+      await f.owner.start();
+      const shown = f.owner.reattach(steps(over));
+      f.output("one"); f.output("two");
+      expect(await shown).toBe(false);
+      expect(f.transport.detach).not.toHaveBeenCalled();
+      expect(f.hooks.output.mock.calls.map(text)).toEqual(["one", "two"]);
+      expect(f.owner.write("still typing")).toBe(true);
+      f.owner.dispose(); await flush();
+    }
+  });
+  it("says so when the host let go and does not take it back, and still hears the exit", async () => {
+    const f = fixture();
+    await f.owner.start();
+    expect(await f.owner.reattach(steps({ attach: async () => { throw new Error("refused"); } }))).toBe(false);
+    expect(f.hooks.state).toHaveBeenLastCalledWith("error", expect.stringContaining("still running"));
+    f.exit();
+    expect(f.hooks.exit).toHaveBeenCalledTimes(1);
+    expect(get(f.registry)).toHaveLength(0);
+    f.owner.dispose(); await flush();
+  });
+  it("shows the last output of a process that ends meanwhile, before its exit", async () => {
+    const f = fixture();
+    await f.owner.start();
+    const gate = deferred<void>();
+    const shown = f.owner.reattach(steps({ settled: () => gate.promise }));
+    f.output("last words"); f.exit();
+    gate.resolve();
+    expect(await shown).toBe(false);
+    expect(f.hooks.output.mock.calls.map(text)).toEqual(["last words"]);
+    expect(f.hooks.output.mock.invocationCallOrder[0]).toBeLessThan(f.hooks.exit.mock.invocationCallOrder[0]);
+    expect(f.transport.detach).not.toHaveBeenCalled();
+    f.owner.dispose(); await flush();
+  });
+  it("has nothing to show again before a process exists", async () => {
+    const f = fixture();
+    const s = steps();
+    expect(await f.owner.reattach(s)).toBe(false);
+    const starting = f.owner.start();
+    expect(await f.owner.reattach(s)).toBe(true);
+    await starting;
+    expect(s.attach).not.toHaveBeenCalled();
+    f.owner.dispose(); await flush();
+  });
+  it("makes a close wait until the session has a view again", async () => {
+    const f = fixture();
+    await f.owner.start();
+    const gate = deferred<typeof spawned>();
+    const shown = f.owner.reattach(steps({ attach: () => gate.promise }));
+    const closed = f.owner.close();
+    await flush();
+    expect(f.transport.kill).not.toHaveBeenCalled();
+    gate.resolve(spawned);
+    expect(await shown).toBe(true);
+    await closed;
+    expect(f.transport.kill).toHaveBeenCalledTimes(1);
   });
 });

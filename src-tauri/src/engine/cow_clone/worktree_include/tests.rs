@@ -246,7 +246,7 @@ fn the_app_path_copies_the_include_even_with_build_caches_off() {
         false,
         crate::engine::worktree::DevmapMode::None,
         None,
-        &|repo, argv| crate::harness::guard_command(repo, argv),
+        &|repo, argv| crate::harness::host_route::app_route_for_tests().guard(repo, argv),
     )
     .expect("created");
     assert_eq!(created.output.cache_error, None);
@@ -273,7 +273,7 @@ fn the_app_add_worktree_path_honours_the_include() {
         false,
         crate::engine::worktree::DevmapMode::None,
         None,
-        &|repo, argv| crate::harness::guard_command(repo, argv),
+        &|repo, argv| crate::harness::host_route::app_route_for_tests().guard(repo, argv),
     )
     .expect("created");
     assert_eq!(created.output.cache_error, None);

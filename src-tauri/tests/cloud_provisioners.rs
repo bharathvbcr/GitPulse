@@ -126,6 +126,7 @@ fn write_fake_oci_binary(dir: &Path, name: &str, host_key: &str) -> PathBuf {
 
 #[test]
 fn registration_port_defaults_to_22_and_validates_bounds() {
+    common::unmetered_spawns();
     let mut reg = Registration {
         alias: "oci-1".into(),
         user: "waylode".into(),
@@ -149,6 +150,7 @@ fn registration_port_defaults_to_22_and_validates_bounds() {
 #[cfg(unix)]
 #[test]
 fn cloud_init_provisioner_writes_self_contained_user_data_and_cleans_up() {
+    common::unmetered_spawns();
     let (_dir, state, id_file) = setup_state_dir();
     let cfg = CloudConfig {
         version: 1,
@@ -185,8 +187,8 @@ fn cloud_init_provisioner_writes_self_contained_user_data_and_cleans_up() {
     assert!(yaml.contains("write_files:"));
     assert!(yaml.contains("path: /usr/local/share/waylode/bootstrap.sh"));
     assert!(yaml.contains("permissions: '0755'"));
-    assert!(yaml.contains("devcouncil_${DEVMAP_VERSION}_linux_${RELEASE_ARCH}.tar.gz"));
-    assert!(yaml.contains("manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}"));
+    assert!(yaml.contains("waylode-suite-${VERSION}-${SUITE_TARGET}.tar.gz"));
+    assert!(yaml.contains("Waylode_${VERSION}_SHA256SUMS.txt"));
     assert!(!yaml.contains("PRIVATE-KEY-NEVER-EMBEDDED"));
 
     let rendered = render_cloud_init_user_data(
@@ -204,6 +206,7 @@ fn cloud_init_provisioner_writes_self_contained_user_data_and_cleans_up() {
 #[cfg(unix)]
 #[test]
 fn oci_provisioner_runs_podman_exec_locally_and_oci_remote_over_pinned_ssh() {
+    common::unmetered_spawns();
     let _serial = common::env::env_serial();
     let (dir, state, id_file) = setup_state_dir();
     let rt_dir = dir.path().join("bin");

@@ -91,6 +91,16 @@ export interface SessionHooks {
   preflightRefused?(message: string): void;
 }
 
+/** What a view does for `reattach`. */
+export interface ReattachSteps {
+  /** Every acknowledgement sent so far has been answered: the host refuses one that comes after the detach. */
+  settled(): Promise<void>;
+  /** Whether the host lists the session, and so can hand it back. */
+  holds(id: string): Promise<boolean>;
+  /** `cmd_terminal_attach`. */
+  attach(id: string): Promise<TerminalSpawned>;
+}
+
 /** One canonical owner of a tab's native process, even after its view is gone. */
 export function createSessionLifecycle(options: {
   key: string;
@@ -160,6 +170,8 @@ export function createSessionLifecycle(options: {
   /** A resize failure was already reported and none has succeeded since. */
   let resizeWarned = false;
   let attemptEnded = false;
+  /** Output kept back while `reattach` decides who shows it. */
+  let held: Uint8Array[] | null = null;
   /** What the latest launch did; what `restart` resolves with. */
   let lastLaunch: LaunchOutcome = "failed";
   /** Banner text already shown. A later clean exit must not drop it. */
@@ -400,47 +412,7 @@ export function createSessionLifecycle(options: {
         } else if (lossNotice) state("error", lossNotice);
       }
       lastLaunch = "started";
-      // What a taken-over session printed before this view arrived is buffered
-      // by the bus and delivered synchronously as the subscription opens.
-      let replaying = takingOver;
-      subscription = bus.subscribe(spawned.id, {
-        // Dispose must not swallow output. Rust already reserved these bytes,
-        // and kill has not stopped the reader yet — dropping the chunk here
-        // leaves that credit outstanding until the stall timeout. The view
-        // acknowledges what it can no longer paint. After release(), `id` is
-        // null and a late chunk belongs to a session the reader has finished.
-        onOutput(bytes) {
-          if (id !== spawned.id) return;
-          if (replaying) hooks.output(bytes, spawned.id, true);
-          else hooks.output(bytes, spawned.id);
-        },
-        // A lost chunk is not a dead shell. The notice stays up, and the
-        // keyboard stays up, until the process itself exits.
-        onError(message) {
-          if (id !== spawned.id) return;
-          lossNotice = mergeTerminalNotice(lossNotice, message);
-          state("error", message);
-        },
-        // Output skipped while the view lagged. The process is fine and is
-        // still running, so this is a warning, never an error status.
-        onNotice(message) {
-          if (id !== spawned.id || disposed) return;
-          hooks.skipped?.();
-          hooks.warning(message);
-        },
-        onExit(event) {
-          if (id !== spawned.id) return;
-          attemptEnded = true;
-          const error = mergeTerminalNotice(mergeTerminalNotice(event.error, shownError), lossNotice);
-          const delivered = error && error !== event.error ? { ...event, error } : event;
-          release();
-          if (!disposed) { hooks.exit(delivered); hooks.state(error ? "error" : "exited", error ?? undefined); }
-        },
-      });
-      replaying = false;
-      // An exit may have been replayed synchronously by subscribe().
-      if (!id) { subscription(); subscription = null; }
-      else if (!disposed) void resizeLatest();
+      listen(spawned.id, takingOver);
     } catch (error) {
       state("error", describeError(error, "terminal"));
       noteTrustRefusal(error);
@@ -449,6 +421,105 @@ export function createSessionLifecycle(options: {
       if (watchdog !== null) clearTimeout(watchdog);
       ready?.();
     }
+  }
+  /** Hears the live process `sessionId`; `replaying` while the bus hands over what a taken-over one printed before. */
+  function listen(sessionId: string, replaying: boolean) {
+    // What a taken-over session printed before this view arrived is buffered
+    // by the bus and delivered synchronously as the subscription opens.
+    subscription = bus.subscribe(sessionId, {
+      // Dispose must not swallow output. Rust already reserved these bytes,
+      // and kill has not stopped the reader yet — dropping the chunk here
+      // leaves that credit outstanding until the stall timeout. The view
+      // acknowledges what it can no longer paint. After release(), `id` is
+      // null and a late chunk belongs to a session the reader has finished.
+      onOutput(bytes) {
+        if (id !== sessionId) return;
+        if (held) { held.push(bytes); return; }
+        if (replaying) hooks.output(bytes, sessionId, true);
+        else hooks.output(bytes, sessionId);
+      },
+      // A lost chunk is not a dead shell. The notice stays up, and the
+      // keyboard stays up, until the process itself exits.
+      onError(message) {
+        if (id !== sessionId) return;
+        lossNotice = mergeTerminalNotice(lossNotice, message);
+        state("error", message);
+      },
+      // Output skipped while the view lagged. The process is fine and is
+      // still running, so this is a warning, never an error status.
+      onNotice(message) {
+        if (id !== sessionId || disposed) return;
+        hooks.skipped?.();
+        hooks.warning(message);
+      },
+      onExit(event) {
+        if (id !== sessionId) return;
+        attemptEnded = true;
+        // Nothing will replay the last output of a process that is gone.
+        const last = held;
+        held = null;
+        if (last) for (const bytes of last) hooks.output(bytes, sessionId);
+        const error = mergeTerminalNotice(mergeTerminalNotice(event.error, shownError), lossNotice);
+        const delivered = error && error !== event.error ? { ...event, error } : event;
+        release();
+        if (!disposed) { hooks.exit(delivered); hooks.state(error ? "error" : "exited", error ?? undefined); }
+      },
+    });
+    replaying = false;
+    // An exit may have been replayed synchronously by subscribe().
+    if (!id) { subscription(); subscription = null; }
+    else if (!disposed) void resizeLatest();
+  }
+  /**
+   * Has the host show this view its live session again, from the output it
+   * keeps, because what the view held is gone. The process never notices.
+   * Resolves false when that could not be done: the session has ended, or the
+   * host does not list it (`holds`) and so could not give it back.
+   *
+   * Output that arrives meanwhile is held. The host's replay contains it; if
+   * there is no replay, the view gets it after all.
+   */
+  function reattach(steps: ReattachSteps): Promise<boolean> {
+    const target = id;
+    if (disposed || closing) return Promise.resolve(false);
+    // A start under way has shown nothing yet, so nothing is lost.
+    if (starting) return Promise.resolve(true);
+    if (!target) return Promise.resolve(false);
+    held = [];
+    const bounded = <T>(work: Promise<T>, what: string) => terminalDeadline(work, CONTROL_QUICK_MS, what, { clock: options.clock, pauseWhileHidden: true });
+    const work = (async () => {
+      let detached = false;
+      let ready: (() => void) | null = null;
+      try {
+        await steps.settled();
+        if (!(await bounded(steps.holds(target), "Listing terminal")) || id !== target) return false;
+        ready = await bus.prepare();
+        detached = await bounded(transport.detach(target), "Detaching terminal");
+        if (!detached || id !== target) return false;
+        // Closed before the attach, so the bus keeps the replay for the new one.
+        subscription?.(); subscription = null;
+        const spawned = await bounded(steps.attach(target), "Showing terminal again");
+        if (spawned.id !== target) throw new Error("A different terminal came back.");
+        held = null;
+        listen(target, true);
+        return true;
+      } catch (error) {
+        // Still attached: the view goes on with what arrives, and only the past is missing.
+        if (id === target && detached) fail(`Couldn't show this terminal's output again; its program is still running. ${describeError(error, "terminal")}`, true);
+        return false;
+      } finally {
+        const kept = held;
+        held = null;
+        // The host forgot what a detached view owed, so only a view that stayed attached is given these.
+        if (kept && !detached && id === target) for (const bytes of kept) hooks.output(bytes, target);
+        // Without a view it is still heard: its exit releases the slot.
+        if (id === target && !subscription) listen(target, false);
+        ready?.();
+      }
+    })();
+    // Closing, restarting and leaving all wait for a start; they wait for this too.
+    starting = work.then(() => {}).finally(() => { starting = null; });
+    return work;
   }
   function start(reconnect = false): Promise<void> {
     if (starting) return starting;
@@ -502,6 +573,7 @@ export function createSessionLifecycle(options: {
   }
   return {
     start,
+    reattach,
     /**
      * The grid the process this start opens (or takes over) is given. It
      * supersedes any size queued while there was no process to tell: that size

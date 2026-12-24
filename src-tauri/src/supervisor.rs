@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Most subsystems recorded at once, and the longest reason kept: a panic
 /// payload is arbitrary text and is never trusted to be short.
 const MAX_RECORDS: usize = 64;
-const MAX_REASON_CHARS: usize = 300;
+const MAX_REASON_CHARS: usize = 1000;
 
 /// A subsystem whose last tick panicked and has not since completed one.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

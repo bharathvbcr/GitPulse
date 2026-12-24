@@ -22,7 +22,7 @@
 
 use super::flow::OUTPUT_WINDOW;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Bytes a ring keeps.
@@ -39,6 +39,9 @@ pub const RING_BYTES: usize = OUTPUT_WINDOW;
 /// lock that anything holding the ring's lock could be waiting for.
 pub(super) trait Tap: Send + Sync {
     fn chunk(&self, data: &[u8]);
+
+    /// The terminal's width as the next chunk was printed.
+    fn columns(&self, columns: u16);
 }
 
 /// Taps waiting for the session they were armed for to start. A registry owns
@@ -93,12 +96,15 @@ pub(super) struct SizeMark {
     written: AtomicU64,
     /// `written` when the PTY last changed size.
     changed_at: AtomicU64,
+    /// The PTY's width now.
+    columns: AtomicU16,
 }
 
 impl SizeMark {
-    /// The PTY has just changed size: everything printed so far was drawn at
-    /// the size it had.
-    pub(super) fn note_resize(&self) {
+    /// The PTY has just changed size, to this width: everything printed so far
+    /// was drawn at the size it had.
+    pub(super) fn note_resize(&self, columns: u16) {
+        self.columns.store(columns, Ordering::Release);
         self.changed_at
             .store(self.written.load(Ordering::Acquire), Ordering::Release);
     }
@@ -152,17 +158,21 @@ impl Ring {
         }
     }
 
-    /// An empty ring for `session`, copying to whatever tap was armed for it.
-    pub(super) fn for_session(taps: &Taps, session: &str) -> Self {
-        Self {
+    /// An empty ring for `session`, whose PTY is `columns` wide, copying to
+    /// whatever tap was armed for it.
+    pub(super) fn for_session(taps: &Taps, session: &str, columns: u16) -> Self {
+        let ring = Self {
             tap: taps.claim(session),
             ..Self::default()
-        }
+        };
+        ring.mark.columns.store(columns, Ordering::Release);
+        ring
     }
 
     /// Keeps `data`, dropping the oldest bytes past the capacity.
     pub(super) fn push(&mut self, data: &[u8]) {
         if let Some(tap) = &self.tap {
+            tap.columns(self.mark.columns.load(Ordering::Acquire));
             tap.chunk(data);
         }
         self.written = self.written.saturating_add(data.len() as u64);
@@ -280,8 +290,13 @@ mod tests {
         assert_eq!(ring.attached().lost_while_detached, 0);
     }
 
-    struct Copy(Mutex<Vec<u8>>);
+    #[derive(Default)]
+    struct Copy(Mutex<Vec<u8>>, AtomicU16);
     impl Tap for Copy {
+        fn columns(&self, columns: u16) {
+            self.1.store(columns, Ordering::Release);
+        }
+
         fn chunk(&self, data: &[u8]) {
             self.0.lock().unwrap().extend_from_slice(data);
         }
@@ -290,24 +305,29 @@ mod tests {
     #[test]
     fn an_armed_tap_sees_every_byte_the_ring_drops_and_only_its_own_session_claims_it() {
         let taps = Taps::default();
-        let copy = Arc::new(Copy(Mutex::default()));
+        let copy = Arc::new(Copy::default());
         taps.arm("term-1-a", copy.clone());
-        let mut other = Ring::for_session(&taps, "term-1-b");
+        let mut other = Ring::for_session(&taps, "term-1-b", 80);
         other.push(b"not copied");
         assert!(copy.0.lock().unwrap().is_empty());
-        let mut ring = Ring::for_session(&taps, "term-1-a");
+        let mut ring = Ring::for_session(&taps, "term-1-a", 80);
         // Past the capacity, and a chunk larger than the whole ring: the
         // ring keeps only the newest, the tap keeps everything.
         let big = vec![b'z'; RING_BYTES + 10];
         ring.push(b"first;");
         ring.push(&big);
         ring.push(b";last");
+        // With the width it was drawn at, which a resize changes.
+        assert_eq!(copy.1.load(Ordering::Acquire), 80);
+        ring.size_mark().note_resize(132);
+        ring.push(b"");
+        assert_eq!(copy.1.load(Ordering::Acquire), 132);
         let copied = copy.0.lock().unwrap().clone();
         assert_eq!(copied.len(), 6 + big.len() + 5);
         assert!(copied.starts_with(b"first;") && copied.ends_with(b";last"));
         assert_eq!(ring.attached().bytes.len(), RING_BYTES);
         // Claimed once: a second ring under the same name copies nothing.
-        let mut again = Ring::for_session(&taps, "term-1-a");
+        let mut again = Ring::for_session(&taps, "term-1-a", 80);
         again.push(b"more");
         assert_eq!(copy.0.lock().unwrap().len(), copied.len());
     }
@@ -315,10 +335,10 @@ mod tests {
     #[test]
     fn a_disarmed_tap_is_never_claimed() {
         let taps = Taps::default();
-        let copy = Arc::new(Copy(Mutex::default()));
+        let copy = Arc::new(Copy::default());
         taps.arm("term-1-a", copy.clone());
         taps.disarm("term-1-a");
-        Ring::for_session(&taps, "term-1-a").push(b"x");
+        Ring::for_session(&taps, "term-1-a", 80).push(b"x");
         assert!(copy.0.lock().unwrap().is_empty());
     }
 

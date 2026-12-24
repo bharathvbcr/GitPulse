@@ -4,12 +4,8 @@
 //! Client transport for forwarding NDJSON JSON-RPC requests from short-lived
 //! `wl` CLI and `waylode-mcp` invocations to a running `wayloded` daemon.
 
-use super::protocol::{RpcRequest, RpcResponse, MAX_FRAME_BYTES, PROTOCOL_VERSION};
-use crate::ndjson::read_frame;
 use serde_json::Value;
-use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// Environment variable overriding the `wayloded` local RPC socket path.
 pub const DAEMON_SOCKET_ENV: &str = "WAYLODE_DAEMON_SOCKET";
@@ -46,7 +42,11 @@ pub fn call_daemon_rpc(
     params: Value,
     socket_override: Option<&Path>,
 ) -> Result<Value, String> {
+    use super::protocol::{RpcRequest, RpcResponse, MAX_FRAME_BYTES, PROTOCOL_VERSION};
+    use crate::ndjson::read_frame;
+    use std::io::{BufReader, Write};
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
 
     let socket_path = resolve_socket_path(socket_override)?;
     let mut stream = UnixStream::connect(&socket_path).map_err(|err| {

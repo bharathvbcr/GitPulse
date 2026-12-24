@@ -7,5 +7,11 @@
 //! used by both the `waylode-rustc` `RUSTC_WRAPPER` binary and the
 //! `waylode-worktree build` / `cache-stats` subcommands.
 
+/// The test home, set up before `main`: this target links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[cfg(test)]
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
 pub mod build_cache;
 pub mod campaign_formal;

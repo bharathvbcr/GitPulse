@@ -10,6 +10,7 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   applyBestOfNRaceUpdate,
+  BEST_OF_N_PROVIDERS,
   BEST_OF_N_UPDATED_EVENT,
   cancelBestOfNRace,
   compareBestOfNRace,
@@ -20,18 +21,18 @@ import {
   formatPromotionOutcome,
   getBestOfNCandidateCompareDiff,
   getBestOfNCandidateCompareFiles,
-  hasUnretiredLosingLanes,
+  getCandidatePromotionState,
   listBestOfNRaces,
   listCampaigns,
   MAX_RACE_CANDIDATES,
   MIN_RACE_CANDIDATES,
   normalizeCandidateSpecs,
   promoteBestOfNWinner,
-  recordBestOfNCandidateRun,
   startBestOfNRace,
-  SUPPORTED_RACE_PROVIDERS,
   syncMatrixWithRaceUpdate,
+  uncommittedLabel,
   verifyBestOfNCandidate,
+  type BestOfNCandidateSpec,
   type BestOfNPromoteResponse,
   type BestOfNRaceView,
   type ComparisonMatrix,
@@ -41,6 +42,16 @@ import {
 describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
   beforeEach(() => {
     invokeMock.mockReset();
+  });
+
+  it("never shows a lane that could not be checked as clean", () => {
+    expect(uncommittedLabel({ dirty_files: 0, dirty_unknown: false })).toBeNull();
+    expect(uncommittedLabel({})).toBeNull();
+    expect(uncommittedLabel({ dirty_files: 3 })).toBe("3 uncommitted");
+    expect(uncommittedLabel({ dirty_files: 0, dirty_unknown: true })).toBe("Couldn't check for uncommitted files");
+    expect(uncommittedLabel({ dirty_files: 2048, dirty_unknown: true })).toBe(
+      "At least 2048 uncommitted, not all files could be checked",
+    );
   });
 
   it("computes topological DAG layers and catches cycles/missing deps", () => {
@@ -90,7 +101,7 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     await listBestOfNRaces("/repo");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_list", { repoPath: "/repo" });
 
-    const candidates = [{ label: "A", provider: "claude", model: "sonnet" }];
+    const candidates: BestOfNCandidateSpec[] = [{ label: "A", provider: "claude", model: "sonnet" }];
     invokeMock.mockResolvedValueOnce({ id: "race-1" });
     await startBestOfNRace("/repo", "Fix bug", "Fix it cleanly", candidates, true);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_start", {
@@ -150,6 +161,15 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       raceId: "race-1",
       candidateId: "cand-1",
     });
+
+    invokeMock.mockResolvedValueOnce(promoteResponse);
+    await promoteBestOfNWinner("/repo", "race-1", "cand-1", false);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_promote", {
+      repoPath: "/repo",
+      raceId: "race-1",
+      candidateId: "cand-1",
+      requireCiPass: false,
+    });
     expect(promoted.race.winner_id).toBe("cand-1");
     expect(promoted.report.merge.commits_merged).toBe(1);
     expect(promoted.report.merge.removal_error).toBe("Winner worktree has uncommitted changes.");
@@ -188,17 +208,6 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       raceId: "race-1",
     });
 
-    invokeMock.mockResolvedValueOnce({ id: "race-1", status: "ready_for_selection" });
-    await recordBestOfNCandidateRun("/repo", "race-1", "cand-1", 4200, 0.05, null);
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_record_run", {
-      repoPath: "/repo",
-      raceId: "race-1",
-      candidateId: "cand-1",
-      durationMs: 4200,
-      costUsd: 0.05,
-      error: null,
-    });
-
     invokeMock.mockResolvedValueOnce({ files: [] });
     await getBestOfNCandidateCompareFiles("/repo", "abc123", "race/r1/cand-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_compare_files", {
@@ -217,22 +226,54 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     });
   });
 
-  it("normalizes blank candidate models to null and enforces Rust candidate limits", () => {
+  it("normalizes blank candidate models to null, validates providers, and enforces Rust candidate limits", () => {
     expect(MIN_RACE_CANDIDATES).toBe(2);
     expect(MAX_RACE_CANDIDATES).toBe(8);
     expect(BEST_OF_N_UPDATED_EVENT).toBe("best-of-n-updated");
+    expect(BEST_OF_N_PROVIDERS).toEqual(["claude", "codex"]);
 
     expect(
       normalizeCandidateSpecs([
-        { label: " Claude ", provider: " claude ", model: "  sonnet  " },
+        { label: " Claude ", provider: " CLAUDE ", model: "  sonnet  " },
         { label: " Codex ", provider: " codex ", model: "   " },
-        { label: "Grok", provider: "grok", model: null },
       ]),
     ).toEqual([
       { label: "Claude", provider: "claude", model: "sonnet" },
       { label: "Codex", provider: "codex", model: null },
-      { label: "Grok", provider: "grok", model: null },
     ]);
+
+    expect(() =>
+      normalizeCandidateSpecs([{ label: "Grok", provider: "grok", model: null }]),
+    ).toThrow(/Unsupported Best-of-N provider "grok"/);
+
+    expect(() =>
+      normalizeCandidateSpecs([{ label: "Empty", provider: "   ", model: null }]),
+    ).toThrow(/Unsupported Best-of-N provider "\(empty\)"/);
+  });
+
+  it("computes candidate promotion readiness and CI-override eligibility across all statuses", () => {
+    expect(getCandidatePromotionState({ status: "completed", ci_passed: true })).toEqual({
+      canPromote: true,
+      canOverrideCi: false,
+      reason: null,
+    });
+
+    const unverified = getCandidatePromotionState({ status: "completed", ci_passed: null });
+    expect(unverified.canPromote).toBe(false);
+    expect(unverified.canOverrideCi).toBe(true);
+    expect(unverified.reason).toContain("Verify CI");
+
+    const ciFailed = getCandidatePromotionState({ status: "completed", ci_passed: false });
+    expect(ciFailed.canPromote).toBe(false);
+    expect(ciFailed.canOverrideCi).toBe(true);
+    expect(ciFailed.reason).toContain("CI failed");
+
+    for (const status of ["provisioned", "running", "verifying", "failed", "promoted", "retired"] as const) {
+      const state = getCandidatePromotionState({ status, ci_passed: null });
+      expect(state.canPromote, `${status} cannot be promoted`).toBe(false);
+      expect(state.canOverrideCi, `${status} cannot override CI`).toBe(false);
+      expect(state.reason, `${status} must explain why`).toBeTruthy();
+    }
   });
 
   it("updates matching races in place and syncs cached matrix rows on push events", () => {
@@ -344,9 +385,7 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     expect(withBoth.warning).toContain("Branch could not be deleted.");
   });
 
-  it("forwards optional worktreePath to compare IPCs and detects unretired losing lanes", async () => {
-    expect(SUPPORTED_RACE_PROVIDERS).toEqual(["claude", "codex"]);
-
+  it("forwards optional worktreePath to compare IPCs", async () => {
     invokeMock.mockResolvedValueOnce({ files: [] });
     await getBestOfNCandidateCompareFiles("/repo", "abc123", "race/r1/cand-1", "/repo/.wt/cand-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_compare_files", {
@@ -365,57 +404,5 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       filePath: "src/a.rs",
       worktreePath: "/repo/.wt/cand-1",
     });
-
-    const baseRace: BestOfNRaceView = {
-      id: "race-1",
-      repo_path: "/repo",
-      base_oid: "abc123",
-      title: "Fix",
-      prompt: "Fix",
-      status: "promoted",
-      winner_id: "cand-1",
-      created_at: "100",
-      candidates: [
-        {
-          id: "cand-1",
-          label: "Claude",
-          provider: "claude",
-          model: null,
-          branch: "race/r1/c1",
-          worktree_path: "/repo/.wt/c1",
-          status: "promoted",
-          ci_passed: true,
-          files_changed: 1,
-          insertions: 2,
-          deletions: 0,
-          duration_ms: 100,
-          cost_usd: 0,
-          score: 90,
-        },
-        {
-          id: "cand-2",
-          label: "Codex",
-          provider: "codex",
-          model: null,
-          branch: "race/r1/c2",
-          worktree_path: "/repo/.wt/c2",
-          status: "completed",
-          ci_passed: false,
-          files_changed: 1,
-          insertions: 1,
-          deletions: 0,
-          duration_ms: 100,
-          cost_usd: 0,
-          score: 50,
-        },
-      ],
-    };
-    expect(hasUnretiredLosingLanes(baseRace)).toBe(true);
-    expect(
-      hasUnretiredLosingLanes({
-        ...baseRace,
-        candidates: [baseRace.candidates[0]!, { ...baseRace.candidates[1]!, status: "retired" }],
-      }),
-    ).toBe(false);
   });
 });

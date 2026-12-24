@@ -16,6 +16,7 @@ import {
   sortNavigatorRepositories,
   summaryLine,
   triggerChips,
+  workspaceMembershipLabel,
   type SortableNavigatorRepository,
   type TaskRepositorySort,
 } from "./taskRepositories";
@@ -340,5 +341,11 @@ describe("sortNavigatorRepositories", () => {
       "r1",
       "r2",
     ]);
+  });
+});
+
+describe("workspaceMembershipLabel", () => {
+  it.each([[-1, "no repositories yet"], [0, "no repositories yet"], [1, "1 repository"], [3, "3 repositories"]])("reads %i as %s", (count, label) => {
+    expect(workspaceMembershipLabel(count)).toBe(label);
   });
 });
