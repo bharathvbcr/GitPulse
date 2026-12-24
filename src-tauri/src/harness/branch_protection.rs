@@ -184,13 +184,17 @@ fn words_of<'a>(tokens: &'a [ShellToken<'_>]) -> Vec<&'a str> {
         // in one the shell reads as the subshell's, whatever was quoted before
         // it: `(cd 'C:\there')`. A `\)` is a literal one and stays.
         let mut raw = tok.raw;
-        while !word.contains('(')
-            && word.ends_with(')')
-            && raw.ends_with(')')
-            && !raw[..raw.len() - 1].ends_with('\\')
-        {
-            word = &word[..word.len() - 1];
-            raw = &raw[..raw.len() - 1];
+        while !word.contains('(') {
+            let (Some(shorter), Some(raw_shorter)) =
+                (word.strip_suffix(')'), raw.strip_suffix(')'))
+            else {
+                break;
+            };
+            if raw_shorter.ends_with('\\') {
+                break;
+            }
+            word = shorter;
+            raw = raw_shorter;
         }
         if !tok.is_redirect && (tok.quoted || !word.is_empty()) {
             words.push(word);
