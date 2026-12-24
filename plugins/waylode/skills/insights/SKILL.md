@@ -124,7 +124,7 @@ waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, thre
 | `0` | Tool answered with no incompleteness flag (still inspect each facet) |
 | `1` | Tool error, schema refusal, or panic |
 | `2` | Bad CLI usage or mutating tool called without `--write` |
-| `3` | Incomplete answer (`ok: false`, `<facet>_ok: false`, `available: false`, non-empty `error`, `deferred: true`, `truncated: true`, `deadline_expired: true`, `walk_incomplete`, or size cut). Partial JSON is still printed; read its error fields |
+| `3` | Incomplete answer (`ok: false`, `<facet>_ok: false`, `available: false`, non-empty `error` or `claims_error`, `claims_truncated: true`, nonzero `worktrees_unscanned` or `unscanned_worktrees`, non-empty `scan_errors`, `deferred: true`, `truncated: true`, `deadline_expired: true`, `walk_incomplete`, or size cut). Partial JSON is still printed; read its error fields |
 | `4` | Timed out (`--timeout-ms`, default 60s read / 600s write). Outcome of a write is unknown — read state back before retrying |
 
 **Large repositories and `waylode_worktree_create`:** a one-shot `--write` create may hit the 600s CLI timeout while an inline DevMap build (`BUILD_DEADLINE = 900s`) finishes. Do not blindly retry — inspect `git worktree list` and `waylode_worktree_radar`, then run `waylode_worktree_overlay_sync` or `devmap build --manifest` inside the created worktree if its index still needs refresh.

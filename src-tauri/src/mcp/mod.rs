@@ -7118,6 +7118,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .as_deref()
                 .map(|cmd| vec!["cmd", "/C", cmd]);
             if let Some(argv) = command_argv.as_deref() {
+                authorize_mcp_host_command("waylode_worktree_create.execute_command")?;
                 crate::harness::guard_command(&a.repo_path, argv)?;
             }
             if layout == crate::engine::worktree::WorktreeLayout::Lane {
@@ -8443,21 +8444,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: RepoArgs = parse(name, arguments)?;
             let report = crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
                 .map_err(CommandError::into_message)?;
-            Ok(json!({
-                "ok": true,
-                "repo_path": a.repo_path,
-                "worktrees_scanned": report.worktrees_scanned,
-                "worktrees_unscanned": report.worktrees_unscanned,
-                "lanes_registered": report.lanes_registered,
-                "csr_graph_available": report.csr_graph_available,
-                "csr_generation": report.csr_generation,
-                "claim_conflicts": report.claim_conflicts,
-                "semantic_conflicts": report.semantic_conflicts,
-                "odb_merge_conflicts": report.odb_merge_conflicts,
-                "truncated": report.truncated,
-                // Depends on zc/fix-engine 9b404787 (RadarReport::scan_errors).
-                "scan_errors": report.scan_errors
-            }))
+            Ok(worktree_radar_payload(&a.repo_path, &report))
         }
         #[cfg(feature = "research-watchdog")]
         "waylode_watchdog_status" => {
@@ -9157,6 +9144,31 @@ fn best_of_n_rpc(method: &str, params: Value) -> Result<Value, String> {
 /// machine has no board.
 const NO_BOARD: &str = "GitPulse has no task board on this machine yet: nothing has been filed.";
 
+/// Builds the `waylode_worktree_radar` JSON payload with an honest `ok` flag:
+/// `ok` is true only when every worktree was scanned with no scan errors and no
+/// layer was truncated.
+fn worktree_radar_payload(
+    repo_path: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+) -> Value {
+    let ok = report.worktrees_unscanned == 0 && report.scan_errors.is_empty() && !report.truncated;
+    json!({
+        "ok": ok,
+        "repo_path": repo_path,
+        "worktrees_scanned": report.worktrees_scanned,
+        "worktrees_unscanned": report.worktrees_unscanned,
+        "lanes_registered": report.lanes_registered,
+        "csr_graph_available": report.csr_graph_available,
+        "csr_generation": report.csr_generation,
+        "claim_conflicts": report.claim_conflicts,
+        "semantic_conflicts": report.semantic_conflicts,
+        "odb_merge_conflicts": report.odb_merge_conflicts,
+        "truncated": report.truncated,
+        // Depends on zc/fix-engine 9b404787 (RadarReport::scan_errors).
+        "scan_errors": report.scan_errors
+    })
+}
+
 /// `waylode_turn_checkpoints`: the worktree's checkpoint list, or one
 /// checkpoint's bounded patch. A read that could not run says `ok: false` and
 /// why; it is never an empty list.
@@ -9711,6 +9723,49 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         "lane_released": lane_released,
         "errors": errors,
     }))
+}
+
+/// Refuses to run a caller-supplied command on the host unless the effective
+/// isolation posture is Native.
+///
+/// A handler here runs in the server process, outside any sandbox, so the
+/// command is held to what the host is configured for: the same rule, and the
+/// same refusal, the orchestrator applies to a lane worktree or an unsandboxed
+/// child. Only handlers that execute a command the caller wrote call this, and
+/// only when one was given, so nothing else reads the policy.
+fn authorize_mcp_host_command(operation: &str) -> Result<(), String> {
+    let policy = host_isolation_policy()?;
+    crate::terminal::orchestrate::authorize_host_mutation(policy.posture, operation)
+}
+
+#[cfg(not(test))]
+fn host_isolation_policy() -> Result<crate::isolation::policy::IsolationPolicy, String> {
+    crate::isolation::effective::effective_isolation_policy()
+}
+
+#[cfg(test)]
+thread_local! {
+    static ISOLATION_CONFIG_DIR_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A test never reads the machine's saved policy, and never the process
+/// environment that names it: the policy comes from the directory the test set
+/// on its own thread, or is the default when it set none. So a test that
+/// installs a non-Native policy cannot be seen by a handler running in another
+/// test, and no handler here waits on the environment lock for this read. The
+/// evaluation is the one the build outside tests reaches through
+/// `effective_isolation_policy`; only where the directories come from differs.
+/// The managed enterprise directories are left out as well: they are fixed
+/// machine paths (`/etc/waylode` on Linux), so a floor an administrator
+/// installed on the machine running the tests would otherwise raise the posture
+/// under a test that expects Native.
+#[cfg(test)]
+fn host_isolation_policy() -> Result<crate::isolation::policy::IsolationPolicy, String> {
+    let dir = ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
+    Ok(
+        crate::isolation::effective::effective_isolation_policy_in_dirs(&[], dir.as_deref())?
+            .policy,
+    )
 }
 
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
@@ -10835,6 +10890,24 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             },
         );
 
+    // A `paths` commit records those paths and nothing else that is staged, and
+    // stages them itself under the lock it commits under. Git refuses a partial
+    // commit while a merge (or any other operation) is parked, and the `--only`
+    // primitive cannot amend, so those two cases alone keep the older behaviour:
+    // stage the paths, then commit the whole index.
+    let only_paths = match a.paths.as_deref() {
+        Some(paths)
+            if !paths.is_empty()
+                && !amend
+                && crate::engine::repo_op::detect_kind(&family.worktree)
+                    .map_err(CommandError::into_message)?
+                    .is_none() =>
+        {
+            Some(paths)
+        }
+        _ => None,
+    };
+
     let output = if stage_all && !amend {
         crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
         crate::harness::guard_command(wt_str, &["git", "commit", "-m", &a.message])?;
@@ -10851,7 +10924,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
             crate::engine::git_cli::git_text(&family.worktree, &["add", "--all"])
                 .map_err(CommandError::into_message)?;
-        } else if let Some(ref paths) = a.paths {
+        } else if let (Some(paths), None) = (&a.paths, only_paths) {
             if !paths.is_empty() {
                 let outcomes =
                     crate::engine::GitWriter::stage_files_attributed_with(wt_str, paths, |argv| {
@@ -10868,8 +10941,13 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
         if amend {
             commit_argv.push("--amend");
         }
+        if let Some(paths) = only_paths {
+            commit_argv.extend(["--only", "--"]);
+            commit_argv.extend(paths.iter().map(String::as_str));
+        }
         crate::harness::guard_command(wt_str, &commit_argv)?;
-        crate::engine::GitWriter::commit_with_session(
+        commit_index_or_only_paths(
+            only_paths,
             wt_str,
             &a.message,
             amend,
@@ -10912,6 +10990,29 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
         "staged_paths": staged_paths,
         "output": output,
     }))
+}
+
+/// The commit step of `waylode_worktree_commit`. With `only_paths` it is the
+/// atomic `git commit --only` of exactly those paths, so whatever else sits in
+/// the worktree's shared index (another agent's staged files) stays staged and
+/// out of a commit advertised as scoped. Without, it commits the whole index.
+fn commit_index_or_only_paths(
+    only_paths: Option<&[String]>,
+    worktree: &str,
+    message: &str,
+    amend: bool,
+    secrets: crate::engine::git_writer::SecretPolicy,
+    no_verify: bool,
+    session: Option<&crate::engine::git_writer::CommitSessionContext>,
+) -> Result<String, CommandError> {
+    match only_paths {
+        Some(paths) => {
+            crate::engine::GitWriter::commit_files_with_session(worktree, message, paths, session)
+        }
+        None => crate::engine::GitWriter::commit_with_session(
+            worktree, message, amend, secrets, no_verify, session,
+        ),
+    }
 }
 
 fn missing_meta(id: Value, field: &str) -> JsonRpcResponse {
@@ -15298,6 +15399,73 @@ mod tests {
         (dir, profile, repo)
     }
 
+    /// A commit advertised as scoped to `paths` records those paths only. What
+    /// another agent staged in the same index stays staged for its own commit.
+    #[test]
+    fn a_paths_commit_leaves_what_others_staged_out_of_it() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap().to_string();
+        crate::test_support::write(dir.path(), "base.txt", "base\n");
+        crate::test_support::git_in(dir.path(), &["add", "base.txt"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+        crate::test_support::write(dir.path(), "theirs.txt", "another agent's work\n");
+        crate::test_support::git_in(dir.path(), &["add", "theirs.txt"]);
+        crate::test_support::write(dir.path(), "mine.txt", "mine\n");
+
+        let (error, committed) = tool_json(
+            "waylode_worktree_commit",
+            json!({"repo_path": repo, "message": "feat: mine", "paths": ["mine.txt"]}),
+        );
+        assert!(!error, "{committed}");
+        assert_eq!(
+            committed["staged_paths"],
+            json!(["mine.txt"]),
+            "{committed}"
+        );
+        assert_eq!(
+            crate::test_support::git_stdout(dir.path(), &["diff", "--cached", "--name-only"])
+                .trim(),
+            "theirs.txt",
+            "the other agent's file is still staged, and not committed"
+        );
+    }
+
+    /// Git refuses a partial commit while a merge is parked, so there a `paths`
+    /// commit still concludes the merge with the whole index, as it always did.
+    #[test]
+    fn a_paths_commit_still_concludes_a_parked_merge() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap().to_string();
+        crate::test_support::write(dir.path(), "base.txt", "base\n");
+        crate::test_support::git_in(dir.path(), &["add", "base.txt"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "-b", "side"]);
+        crate::test_support::write(dir.path(), "side.txt", "side\n");
+        crate::test_support::git_in(dir.path(), &["add", "side.txt"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "side"]);
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "main"]);
+        crate::test_support::git_in(dir.path(), &["merge", "--no-ff", "--no-commit", "side"]);
+        crate::test_support::write(dir.path(), "mine.txt", "mine\n");
+
+        let (error, committed) = tool_json(
+            "waylode_worktree_commit",
+            json!({"repo_path": repo, "message": "merge side", "paths": ["mine.txt"]}),
+        );
+        assert!(!error, "{committed}");
+        assert_eq!(
+            crate::test_support::git_stdout(dir.path(), &["rev-list", "--parents", "-1", "HEAD"])
+                .split_whitespace()
+                .count(),
+            3,
+            "the merge is concluded with both parents"
+        );
+        assert_eq!(
+            crate::test_support::git_stdout(dir.path(), &["status", "--porcelain"]),
+            "",
+            "side.txt and mine.txt are both in the merge commit"
+        );
+    }
+
     /// The task profile belongs to the desktop app. An MCP server that shares
     /// it may be older or newer, so it never moves the schema: a request that
     /// needs the upgrade is refused with a typed error and leaves the profile,
@@ -19622,6 +19790,47 @@ mod tests {
         assert!(radar_after["scan_errors"].is_array(), "{radar_after}");
         assert_eq!(radar_after["lanes_registered"], 1);
         assert_eq!(radar_after["claim_conflicts"].as_array().unwrap().len(), 0);
+        assert_eq!(radar_after["ok"], true, "{radar_after}");
+    }
+
+    #[test]
+    fn worktree_radar_ok_is_false_when_unscanned_errors_or_truncated() {
+        use crate::engine::agent_bus::{ParallelAgentRadarReport, RadarScanError};
+
+        let clean = ParallelAgentRadarReport {
+            worktrees_scanned: 2,
+            worktrees_unscanned: 0,
+            lanes_registered: 1,
+            csr_graph_available: false,
+            csr_generation: None,
+            claim_conflicts: Vec::new(),
+            semantic_conflicts: Vec::new(),
+            odb_merge_conflicts: Vec::new(),
+            truncated: false,
+            scan_errors: Vec::new(),
+        };
+        assert_eq!(worktree_radar_payload("/repo", &clean)["ok"], true);
+
+        let unscanned = ParallelAgentRadarReport {
+            worktrees_unscanned: 1,
+            ..clean.clone()
+        };
+        assert_eq!(worktree_radar_payload("/repo", &unscanned)["ok"], false);
+
+        let with_error = ParallelAgentRadarReport {
+            scan_errors: vec![RadarScanError {
+                worktree: "/repo/wt".to_string(),
+                error: "status failed".to_string(),
+            }],
+            ..clean.clone()
+        };
+        assert_eq!(worktree_radar_payload("/repo", &with_error)["ok"], false);
+
+        let truncated = ParallelAgentRadarReport {
+            truncated: true,
+            ..clean
+        };
+        assert_eq!(worktree_radar_payload("/repo", &truncated)["ok"], false);
     }
 
     /// A trusted one-commit repository for the worktree-tool honesty tests.
@@ -20319,6 +20528,91 @@ mod tests {
                 .is_some_and(|o| o.contains("boom")),
             "{out}"
         );
+    }
+
+    /// `execute_command` is a caller-written command run on the host, so it is
+    /// held to the isolation posture: refused before anything exists when the
+    /// host is not Native, and refused when the policy cannot be read. A create
+    /// without a command is not a command execution and is left alone.
+    #[test]
+    fn create_runs_execute_command_only_under_the_native_isolation_posture() {
+        // The policy directory is set for this thread only, never through the
+        // process environment, so no other test's handler can read it.
+        struct ClearOverride;
+        impl Drop for ClearOverride {
+            fn drop(&mut self) {
+                ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        let cfg = tempfile::tempdir().expect("config dir");
+        ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(cfg.path().into()));
+        let _clear = ClearOverride;
+        let policy_file = cfg.path().join("isolation-policy.json");
+        let (_sandbox, repo) = honesty_repo();
+        let command = if cfg!(windows) {
+            "echo ran"
+        } else {
+            "printf ran"
+        };
+        let create = |branch: &str, with_command: bool| {
+            let mut args = json!({ "repo_path": repo, "branch": branch, "share_cache": false });
+            if with_command {
+                args["execute_command"] = json!(command);
+            }
+            tool_json("waylode_worktree_create", args)
+        };
+
+        // Native, both as the absent-file default and written out: it runs.
+        for (branch, saved) in [
+            ("feat/native-default", None),
+            ("feat/native-saved", Some("native")),
+        ] {
+            if let Some(posture) = saved {
+                std::fs::write(&policy_file, format!(r#"{{"posture":"{posture}"}}"#))
+                    .expect("write policy");
+            }
+            let (err, out) = create(branch, true);
+            assert!(!err, "{branch}: {out}");
+            assert_eq!(out["ok"], true, "{branch}: {out}");
+            assert_eq!(out["command_exit_code"], 0, "{branch}: {out}");
+            assert!(
+                out["command_output"]
+                    .as_str()
+                    .is_some_and(|o| o.contains("ran")),
+                "{branch}: {out}"
+            );
+        }
+
+        for posture in ["contained", "container"] {
+            std::fs::write(&policy_file, format!(r#"{{"posture":"{posture}"}}"#))
+                .expect("write policy");
+            let branch = format!("feat/{posture}-cmd");
+            let (err, out) = create(&branch, true);
+            let text = out.to_string();
+            assert!(err, "{posture}: {out}");
+            assert!(
+                text.contains("isolation violation")
+                    && text.contains(posture)
+                    && text.contains("waylode_worktree_create.execute_command"),
+                "{posture}: {out}"
+            );
+            assert!(
+                !branch_exists(&repo, &branch),
+                "{posture}: a refusal must leave no branch behind"
+            );
+            // No command, no command execution: the gate does not apply.
+            let plain = format!("feat/{posture}-plain");
+            let (err, out) = create(&plain, false);
+            assert!(!err, "{posture}: {out}");
+            assert!(branch_exists(&repo, &plain), "{posture}: {out}");
+        }
+
+        // An unreadable policy fails closed instead of reading as Native.
+        std::fs::write(&policy_file, "{not-json").expect("write corrupt policy");
+        let (err, out) = create("feat/corrupt-cmd", true);
+        assert!(err, "{out}");
+        assert!(out.to_string().contains("isolation policy"), "{out}");
+        assert!(!branch_exists(&repo, "feat/corrupt-cmd"));
     }
 
     #[test]

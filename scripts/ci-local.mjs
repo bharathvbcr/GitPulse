@@ -85,6 +85,8 @@ const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
 const TERM_ENGINE_MANIFEST = "crates/waylode-term/Cargo.toml";
 // A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
 const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
+// The workspace of waylode-core-lib and waylode-protocol, with its own Cargo.lock; waylode-vt is excluded from it.
+const PROTOCOL_WORKSPACE_MANIFEST = "src-tauri/crates/Cargo.toml";
 
 /**
  * The gates, in the order CI runs them.
@@ -450,6 +452,27 @@ export const GATES = [
     args: ["test", "--manifest-path", VT_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${VT_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
     why: "the forwarding contract reads vte's source from the cargo registry, so it needs the crate's dependencies fetched; CI and a normal local build have them",
+  },
+  {
+    id: "protocol-workspace-fmt",
+    name: "Protocol workspace format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", PROTOCOL_WORKSPACE_MANIFEST, "--all", "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${PROTOCOL_WORKSPACE_MANIFEST} --all -- --check`],
+  },
+  {
+    id: "protocol-workspace-clippy",
+    name: "Protocol workspace lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", PROTOCOL_WORKSPACE_MANIFEST, "--workspace", "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${PROTOCOL_WORKSPACE_MANIFEST} --workspace --locked --all-targets -- -D warnings`],
+  },
+  {
+    id: "protocol-workspace-tests",
+    name: "Protocol workspace tests",
+    program: "cargo",
+    args: ["test", "--manifest-path", PROTOCOL_WORKSPACE_MANIFEST, "--workspace", "--locked", "--no-fail-fast", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${PROTOCOL_WORKSPACE_MANIFEST} --workspace --locked --no-fail-fast -- --test-threads=1`],
   },
   {
     // ci.yml's Gusset engine job. It needs DevCouncil and gusset checked out

@@ -5690,6 +5690,25 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
     ]);
   });
 
+  it("move, delete and create given an explicit checkout run there, whatever tab is in front, and leave that tab's error alone", async () => {
+    const { store } = makeStore(makeInvoke({
+      cmd_move_path: record("cmd_move_path"),
+      cmd_delete_path: record("cmd_delete_path", { left_behind: false }),
+      cmd_create_file: record("cmd_create_file"),
+    }));
+    await store.openRepo("/r/a");
+    expect((await store.movePath("x.ts", "y.ts", null, "/r/a-wt")).ok).toBe(true);
+    expect(await store.deletePath("old.ts", null, "/r/a-wt")).toMatchObject({ ok: true, output: { left_behind: false } });
+    expect((await store.createFile("new.ts", store.captureTarget(), "/r/a-wt")).ok).toBe(true);
+    expect(sent).toEqual([
+      { cmd: "cmd_move_path", args: { repoPath: "/r/a-wt", from: "x.ts", to: "y.ts" } },
+      { cmd: "cmd_delete_path", args: { repoPath: "/r/a-wt", path: "old.ts" } },
+      { cmd: "cmd_create_file", args: { repoPath: "/r/a-wt", filePath: "new.ts" } },
+    ]);
+    expect(get(store).error).toBeNull();
+    expect(gitActionCount(get(store.mutationActivity))).toBe(0);
+  });
+
   it("add, remove, lock, unlock, merge-teardown and branch delete send to the target's repository, journalled by kind", async () => {
     const action = vi.spyOn(harnessStore, "recordAction");
     const { store } = makeStore(makeInvoke({

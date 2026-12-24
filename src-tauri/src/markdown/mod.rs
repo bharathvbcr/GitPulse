@@ -18,7 +18,10 @@
 use crate::ipc_error::CommandError;
 use std::path::Path;
 
-use markdev_html::{render_fragment, ExportOptions, FileAccess, Fragment, HTMLExportError};
+use markdev_html::{
+    render_fragment, DialectPolicy, ExportOptions, FileAccess, Fragment, HTMLExportError,
+    SyntaxExtensions,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::git_cli::{sandbox_join_entry, validate_repo};
@@ -135,9 +138,19 @@ fn resolve_note_root(repo_path: &str) -> Result<std::path::PathBuf, CommandError
 
 /// `files` is the repository root and the note's folder inside it.
 fn render_with(text: &str, files: Option<(&Path, &Path)>) -> Result<Fragment, HTMLExportError> {
-    let (vault_root, asset_base, file_access) = match files {
-        Some((repo, folder)) => (Some(repo), Some(folder), FileAccess::Vault),
-        None => (None, None, FileAccess::None),
+    let (vault_root, asset_base, file_access, dialect_policy) = match files {
+        Some((repo, folder)) => (
+            Some(repo),
+            Some(folder),
+            FileAccess::Vault,
+            DialectPolicy::AutoDetectVault,
+        ),
+        None => (
+            None,
+            None,
+            FileAccess::None,
+            DialectPolicy::Explicit(SyntaxExtensions::strict_gfm()),
+        ),
     };
     render_fragment(
         text,
@@ -145,6 +158,7 @@ fn render_with(text: &str, files: Option<(&Path, &Path)>) -> Result<Fragment, HT
             asset_base,
             vault_root,
             file_access,
+            dialect_policy,
             // Repository Markdown is untrusted and the app's CSP admits https
             // images, so a loaded remote picture is a beacon the reader never
             // asked for. They render as `src="#"` with the address in
@@ -320,6 +334,19 @@ mod tests {
         );
     }
 
+    /// Renders `source` as `Note.md` in a detected Obsidian vault: a
+    /// registered folder that directly contains `.obsidian`. This is the only
+    /// place the Obsidian dialect (wikilinks included) is parsed.
+    fn in_vault(source: &str) -> RenderedMarkdown {
+        let root = tempfile::tempdir().unwrap();
+        let vault = root.path().join("vault");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::write(vault.join("Note.md"), source).unwrap();
+        let vault_str = vault.to_str().unwrap();
+        let _ = crate::engine::folder_browse::list_folder_files(vault_str).unwrap();
+        render(source, Some((vault_str, "Note.md"))).unwrap()
+    }
+
     #[test]
     fn hostile_markup_stays_inert() {
         for source in [
@@ -331,20 +358,27 @@ mod tests {
             "[[javascript:alert(1)]]",
         ] {
             // Author HTML may appear as escaped text; it must never be a tag,
-            // and no attribute may carry the active scheme.
-            let rendered = html(source).to_ascii_lowercase();
-            assert!(!rendered.contains("<script"), "{source}: {rendered}");
-            assert!(!rendered.contains("<svg"), "{source}: {rendered}");
-            for tag in rendered
-                .split('<')
-                .skip(1)
-                .filter_map(|rest| rest.split_once('>'))
-            {
-                assert!(!tag.0.contains("onerror"), "{source}: {rendered}");
-                assert!(!tag.0.contains("javascript:"), "{source}: {rendered}");
-                assert!(!tag.0.contains("src=\"x\""), "{source}: {rendered}");
+            // and no attribute may carry the active scheme. Strict GFM and the
+            // Obsidian dialect of a detected vault parse differently (only the
+            // vault turns `[[...]]` into a link), so both are held to it.
+            for rendered in [html(source), in_vault(source).html] {
+                let rendered = rendered.to_ascii_lowercase();
+                assert!(!rendered.contains("<script"), "{source}: {rendered}");
+                assert!(!rendered.contains("<svg"), "{source}: {rendered}");
+                for tag in rendered
+                    .split('<')
+                    .skip(1)
+                    .filter_map(|rest| rest.split_once('>'))
+                {
+                    assert!(!tag.0.contains("onerror"), "{source}: {rendered}");
+                    assert!(!tag.0.contains("javascript:"), "{source}: {rendered}");
+                    assert!(!tag.0.contains("src=\"x\""), "{source}: {rendered}");
+                }
             }
         }
+        // The vault render is the one that reaches the wikilink parser.
+        let wikilink = in_vault("[[javascript:alert(1)]]").html;
+        assert!(!wikilink.contains("[[javascript:"), "{wikilink}");
     }
 
     #[test]
@@ -408,22 +442,29 @@ mod tests {
         );
     }
 
-    /// RUSTSEC-2026-0414: with wikilinks on (MarkDev's options turn them on),
-    /// pulldown-cmark before 0.13.5 leaked each `[[a|]]`'s children into the
-    /// content after it, doubling the events per link. Sixteen links (112
-    /// bytes) made 327,676 events, so a few KiB of repository Markdown could
-    /// exhaust memory well under `MAX_RENDER_BYTES`. The fixed parser renders
-    /// each link once.
+    /// RUSTSEC-2026-0414: with wikilinks on (MarkDev's options turn them on
+    /// only for a note in a detected Obsidian vault; everything else is strict
+    /// GFM and never reaches the wikilink parser), pulldown-cmark before
+    /// 0.13.5 leaked each `[[a|]]`'s children into the content after it,
+    /// doubling the events per link. Sixteen links (112 bytes) made 327,676
+    /// events, so a few KiB of vault Markdown could exhaust memory well under
+    /// `MAX_RENDER_BYTES`. The fixed parser renders each link once.
     #[test]
     fn empty_display_wikilinks_render_once_each() {
         let source = "[[a|]] ".repeat(16);
-        let rendered = render(&source, None).unwrap();
+        let rendered = in_vault(&source);
+        // Parsed as wikilinks, not passed through as literal text.
+        assert!(!rendered.html.contains("[[a|]]"), "{}", rendered.html);
         assert!(
             rendered.html.len() < 4096,
             "{} bytes of HTML from {} bytes of wikilinks",
             rendered.html.len(),
             source.len()
         );
+        // Outside a vault the same text is literal and stays as small.
+        let strict = render(&source, None).unwrap();
+        assert!(strict.html.contains("[[a|]]"), "{}", strict.html);
+        assert!(strict.html.len() < 4096, "{}", strict.html.len());
     }
 
     #[test]
@@ -503,17 +544,117 @@ mod tests {
         assert!(render("x", Some((folder_str, "../outside.md"))).is_err());
     }
 
+    #[test]
+    fn commit_messages_and_plain_repos_render_as_strict_gfm() {
+        let source = "\
+Keep %%text%% and ^block-id and ^[inline] and #tag and ==hi== and [[Wiki]].
+
+- [x] done
+- [/] custom
+
+![caption|300](img.png)
+
+> [!NOTE]
+> GFM alert.
+
+> [!FAQ]- Question
+> Not an Obsidian vault.
+";
+        // Non-file render (e.g. commit message / PR description) uses strict GFM.
+        let commit_html = html(source);
+        assert!(commit_html.contains("%%text%%"), "{commit_html}");
+        assert!(commit_html.contains("^block-id"), "{commit_html}");
+        assert!(commit_html.contains("^[inline]"), "{commit_html}");
+        assert!(commit_html.contains("#tag"), "{commit_html}");
+        assert!(!commit_html.contains("class=\"tag\""), "{commit_html}");
+        assert!(commit_html.contains("==hi=="), "{commit_html}");
+        assert!(!commit_html.contains("<mark>"), "{commit_html}");
+        assert!(commit_html.contains("[[Wiki]]"), "{commit_html}");
+        assert!(commit_html.contains("[/] custom"), "{commit_html}");
+        assert!(!commit_html.contains("data-task=\"/\""), "{commit_html}");
+        assert!(commit_html.contains("alt=\"caption|300\""), "{commit_html}");
+        assert!(!commit_html.contains("width=\"300\""), "{commit_html}");
+        assert!(
+            commit_html.contains("data-callout=\"note\""),
+            "{commit_html}"
+        );
+        assert!(!commit_html.contains("<details"), "{commit_html}");
+
+        // Plain Git repository (even when nested inside a parent containing `.obsidian`)
+        // does not climb above its root and stays strict GFM.
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".obsidian")).unwrap();
+        let repo = root.path().join("plain-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), source).unwrap();
+
+        let repo_html = render(source, Some((repo.to_str().unwrap(), "README.md")))
+            .unwrap()
+            .html;
+        assert!(repo_html.contains("%%text%%"), "{repo_html}");
+        assert!(repo_html.contains("^block-id"), "{repo_html}");
+        assert!(repo_html.contains("^[inline]"), "{repo_html}");
+        assert!(!repo_html.contains("<mark>"), "{repo_html}");
+        assert!(!repo_html.contains("class=\"tag\""), "{repo_html}");
+        assert!(repo_html.contains("[[Wiki]]"), "{repo_html}");
+        assert!(!repo_html.contains("<details"), "{repo_html}");
+    }
+
+    #[test]
+    fn registered_folder_with_obsidian_dir_enables_obsidian_extensions() {
+        let root = tempfile::tempdir().unwrap();
+        let vault = root.path().join("my-vault");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::write(vault.join("Note.md"), "# Note\n").unwrap();
+        let vault_str = vault.to_str().unwrap();
+
+        let _ = crate::engine::folder_browse::list_folder_files(vault_str).unwrap();
+        let source = "\
+Visible %%hidden%% ==hi== #topic [[Other]] ^blk
+
+- [/] wip
+
+> [!FAQ]- Why?
+> Because `.obsidian` is present.
+";
+        let rendered = render(source, Some((vault_str, "Note.md"))).unwrap().html;
+        assert!(!rendered.contains("%%hidden%%"), "{rendered}");
+        assert!(rendered.contains("<mark>hi</mark>"), "{rendered}");
+        assert!(
+            rendered.contains("<span class=\"tag\">#topic</span>"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("href=\"Other.md\""), "{rendered}");
+        assert!(rendered.contains("id=\"^blk\""), "{rendered}");
+        assert!(rendered.contains("data-task=\"/\""), "{rendered}");
+        assert!(
+            rendered.contains("<details class=\"callout\" data-callout=\"question\""),
+            "{rendered}"
+        );
+    }
+
     /// `harness/markdown.html` drives the viewer with this command's answer
     /// for a kitchen-sink note. A hand-written copy of that answer would drift
     /// from the renderer silently, and the harness would then pass against
     /// markup GitPulse no longer produces; so the copy is the renderer's own
     /// output, and this fails the moment the two differ.
     /// `GITPULSE_BLESS_FIXTURES=1` rewrites it.
+    ///
+    /// The note exercises the Obsidian dialect (highlights, tags, wikilinks,
+    /// titled callouts), which only a detected vault renders, so it is
+    /// rendered as a note in one.
     #[test]
     fn the_harness_fixture_is_what_render_returns() {
         let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness");
         let source = std::fs::read_to_string(harness.join("markdown-kitchen-sink.md")).unwrap();
-        let rendered = render(&source, None).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let vault = root.path().join("vault");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::write(vault.join("markdown-kitchen-sink.md"), &source).unwrap();
+        let vault_str = vault.to_str().unwrap();
+        let _ = crate::engine::folder_browse::list_folder_files(vault_str).unwrap();
+        let rendered = render(&source, Some((vault_str, "markdown-kitchen-sink.md"))).unwrap();
         let actual = format!("{}\n", serde_json::to_string_pretty(&rendered).unwrap());
         let fixture = harness.join("markdownRender.fixture.json");
         if std::env::var_os("GITPULSE_BLESS_FIXTURES").is_some() {

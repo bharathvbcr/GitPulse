@@ -1227,32 +1227,36 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         });
       }
     },
-    createFile: async (filePath: string, target?: MutationTarget | null) =>
+    // `repoPath` on create, move and delete names a checkout shown without
+    // being the tab in front (the explorer over another worktree); it wins
+    // over `target`.
+    createFile: async (filePath: string, target?: MutationTarget | null, repoPath?: string | null) =>
       runMutating(
         "create",
         filePath,
         (path) => invokeFn("cmd_create_file", { repoPath: path, filePath }),
         {
           target,
+          repoPath,
           expected: (err) => {
             const refusal = readFileWriteError(err);
             return refusal?.code === "already_exists" && refusal.path === filePath;
           },
         },
       ),
-    movePath: async (from: string, to: string, target?: MutationTarget | null) =>
+    movePath: async (from: string, to: string, target?: MutationTarget | null, repoPath?: string | null) =>
       runMutating(
         "move",
         `${from} → ${to}`,
         (path) => invokeFn("cmd_move_path", { repoPath: path, from, to }),
-        { target },
+        { target, repoPath },
       ),
-    deletePath: async (filePath: string, target?: MutationTarget | null) =>
+    deletePath: async (filePath: string, target?: MutationTarget | null, repoPath?: string | null) =>
       runMutating<DeleteOutcome>(
         "delete",
         filePath,
         (path) => invokeFn("cmd_delete_path", { repoPath: path, path: filePath }),
-        { target },
+        { target, repoPath },
       ),
     pruneWorktrees: async (target?: MutationTarget | null) =>
       runMutating(

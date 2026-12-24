@@ -33,9 +33,9 @@ export function codeGraphThemeFromTokens(read: TokenReader): CodeGraphTheme {
     hover: tone(read, "--c-accent", 1, d.hover),
     plate: tone(read, "--c-surface", 1, d.plate),
     field: tone(read, "--c-text-muted", 1, d.field),
-    dead: tone(read, "--c-status-red", 1, d.dead),
-    unwired: tone(read, "--c-status-amber", 1, d.unwired),
-    entry: tone(read, "--c-status-emerald", 1, d.entry),
+    dead: tone(read, "--c-danger", 1, d.dead),
+    unwired: tone(read, "--c-warn", 1, d.unwired),
+    entry: tone(read, "--c-ok", 1, d.entry),
     // No app token names a boundary-hub colour, so it keeps the renderer's own
     // default. Leaving it out made the renderer paint hubs in `selection`.
     boundary: d.boundary,
