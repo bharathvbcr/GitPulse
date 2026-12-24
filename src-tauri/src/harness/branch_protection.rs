@@ -182,15 +182,20 @@ fn words_of<'a>(tokens: &'a [ShellToken<'_>]) -> Vec<&'a str> {
         let mut word = tok.text.as_str();
         // A quoted span ends in its quote, so a raw word that ends in `)` ends
         // in one the shell reads as the subshell's, whatever was quoted before
-        // it: `(cd 'C:\there')`. A `\)` is a literal one and stays.
+        // it: `(cd 'C:\there')`. A `\)` is a literal one and stays, which takes
+        // an odd run of backslashes: an even one is backslashes alone.
         let mut raw = tok.raw;
-        while !word.contains('(')
-            && word.ends_with(')')
-            && raw.ends_with(')')
-            && !raw[..raw.len() - 1].ends_with('\\')
-        {
-            word = &word[..word.len() - 1];
-            raw = &raw[..raw.len() - 1];
+        while !word.contains('(') {
+            let (Some(shorter), Some(raw_shorter)) =
+                (word.strip_suffix(')'), raw.strip_suffix(')'))
+            else {
+                break;
+            };
+            if raw_shorter.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1 {
+                break;
+            }
+            word = shorter;
+            raw = raw_shorter;
         }
         if !tok.is_redirect && (tok.quoted || !word.is_empty()) {
             words.push(word);
@@ -1404,6 +1409,21 @@ mod tests {
             words(r"git branch -D mine\)"),
             ["git", "branch", "-D", "mine)"]
         );
+        // An even run of backslashes escapes itself and leaves the `)` the
+        // subshell's; an odd one escapes it.
+        assert_eq!(
+            words(r"git branch -D mine\\)"),
+            ["git", "branch", "-D", r"mine\"]
+        );
+        assert_eq!(
+            words(r"git branch -D mine\\\)"),
+            ["git", "branch", "-D", r"mine\)"]
+        );
+        assert_eq!(
+            words(r"git branch -D mine\\\\))"),
+            ["git", "branch", "-D", r"mine\\"]
+        );
+        assert_eq!(words(r"cd 'C:\there'\\)"), ["cd", r"C:\there\"]);
     }
 
     /// Each line is run by a real shell afterwards, where there is one, to see
