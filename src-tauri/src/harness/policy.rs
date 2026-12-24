@@ -374,6 +374,37 @@ pub(crate) fn check_command_on(
     scope: Option<&HostScope>,
     allowed: &[String],
 ) -> PolicyVerdict {
+    ask_command(lane, root, command, scope, allowed, false)
+}
+
+/// [`check_command_on`] for a line an agent typed, which is the one place a
+/// bound task's own `allowed_commands` is enforced rather than merely sent.
+///
+/// The reasoning on [`check_command_allowing`] is about this host's intent
+/// list. A task's list is a different thing: `contracts/lease.schema.md` calls
+/// it "commands the task may run", so a line outside it is refused. A task
+/// that declares no list is asked exactly as [`check_command_on`] asks.
+///
+/// Never used for a command Waylode runs itself: its own Git plumbing in a
+/// bound worktree is not the task's to list.
+pub(crate) fn check_agent_command_on(
+    lane: Lane,
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+) -> PolicyVerdict {
+    let enforce = scope.is_some_and(|s| !s.allowed_commands.is_empty());
+    ask_command(lane, root, command, scope, &[], enforce)
+}
+
+fn ask_command(
+    lane: Lane,
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    enforce_allowlist: bool,
+) -> PolicyVerdict {
     let timeout = match lane {
         Lane::Shared => POLICY_TIMEOUT,
         Lane::Hook => HOOK_LANE_TIMEOUT,
@@ -386,9 +417,22 @@ pub(crate) fn check_command_on(
         params["allowed_commands"] =
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
     }
+    if enforce_allowlist {
+        params["enforce_allowlist"] = serde_json::Value::Bool(true);
+    }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
         Ok(d) => {
             let mut verdict = PolicyVerdict::from_decision(command, d);
+            // A harness that did not act on the flag still answers with the
+            // demoted rung. Enforcement was asked for, so that waiver is not
+            // an allow here; it becomes the soft refusal an enforcing harness
+            // returns, before a grant is given the chance to lift it.
+            if enforce_allowlist
+                && verdict.status == PolicyStatus::Demoted
+                && verdict.rule == "command.not_allowed"
+            {
+                verdict.status = PolicyStatus::Blocked;
+            }
             let wd = scope.map(|s| s.worktree.as_str()).filter(|w| !w.is_empty());
             apply_capability_grant(root, command, wd, &mut verdict);
             verdict

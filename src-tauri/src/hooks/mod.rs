@@ -3322,7 +3322,7 @@ pub(crate) fn judge_command(lane: harness::Lane, cwd: &str, command: &str) -> Sc
                     },
                 };
             }
-            harness::check_command_in_scope(lane, &root.to_string_lossy(), command)
+            harness::check_agent_command_in_scope(lane, &root.to_string_lossy(), command)
         }
         None => ScopedVerdict {
             verdict: harness::policy::check_command_on(lane, cwd, command, None, &[]),
