@@ -4667,7 +4667,8 @@ mod security_hardening_tests {
                 .is_some()
         );
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+            started.elapsed()
+                < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(2)),
             "oversized patterns took {:?}",
             started.elapsed()
         );
