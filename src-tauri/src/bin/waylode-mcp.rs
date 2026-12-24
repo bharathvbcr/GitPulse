@@ -1098,7 +1098,9 @@ EXIT STATUS (call, read):
     2  the command line was wrong: unknown command, tool, option, key or
        resource, or a write without --write
     3  the answer says it is incomplete: ok: false, <facet>_ok: false,
-       available: false, a non-empty error string, deferred: true,
+       available: false, a non-empty error or claims_error string,
+       claims_truncated: true, nonzero worktrees_unscanned or
+       unscanned_worktrees, a non-empty scan_errors array, deferred: true,
        truncated: true, deadline_expired: true or a walk_incomplete reason
        on any object in it (including objects inside lists, where a row's
        own ok: false, available: false or error is data and is not read), the
@@ -2114,7 +2116,9 @@ fn payload_outcome(text: &str, compact: bool, command: &str) -> CliOutput {
 /// Where a result says it is not whole, as paths (`agents.live.ok`,
 /// `items[2].truncated`): `ok: false` or a `<facet>_ok: false`
 /// (`sessions_ok`), `available: false` (DevMap's "could not look"), a
-/// non-empty string `error`, `deferred: true`, `truncated: true` or
+/// non-empty string `error` or `claims_error`, `claims_truncated: true`, a
+/// nonzero `worktrees_unscanned` / `unscanned_worktrees`, a non-empty
+/// `scan_errors` list, `deferred: true`, `truncated: true` or
 /// `deadline_expired: true`, a `walk_incomplete` that is `true` or a
 /// non-empty reason (DevMap's is a string), and the result budget's own cut
 /// marker ([`resources::RESULT_TRUNCATION_KEY`]), on the result or on any
@@ -2132,7 +2136,7 @@ fn incomplete_parts(payload: &Value) -> Vec<String> {
     /// that say the *answer* is cut are read there.
     fn says_partial(key: &str, field: &Value, in_row: bool) -> bool {
         match key {
-            "deferred" | "truncated" | "deadline_expired" => *field == true,
+            "deferred" | "truncated" | "deadline_expired" | "claims_truncated" => *field == true,
             resources::RESULT_TRUNCATION_KEY => !field.is_null(),
             "walk_incomplete" => *field == true || field.as_str().is_some_and(|s| !s.is_empty()),
             "ok" => !in_row && *field == false,
@@ -2141,7 +2145,16 @@ fn incomplete_parts(payload: &Value) -> Vec<String> {
             // `error`. `error: ""` is the success form of some tools and
             // `null` is none, so only a non-empty string counts.
             "available" => !in_row && *field == false,
-            "error" => !in_row && field.as_str().is_some_and(|s| !s.is_empty()),
+            // The claim store's own `error`, for a read that failed or skipped
+            // lines: an empty `file_claims` beside it is not "none".
+            "error" | "claims_error" => !in_row && field.as_str().is_some_and(|s| !s.is_empty()),
+            // A scan that could not read every worktree counts them
+            // (`waylode_collision_risk`, `waylode_worktree_radar`) and the
+            // radar lists why: neither is a clean answer.
+            "worktrees_unscanned" | "unscanned_worktrees" => {
+                !in_row && field.as_u64().is_some_and(|n| n > 0)
+            }
+            "scan_errors" => !in_row && field.as_array().is_some_and(|a| !a.is_empty()),
             other => !in_row && other.ends_with("_ok") && *field == false,
         }
     }
@@ -3032,6 +3045,87 @@ mod cli_tests {
             "text": "{\"a\":1}"
         }] }));
         assert_eq!(read_outcome(&whole, true).code, exit_status::OK);
+    }
+
+    /// A claim read that failed or was cut, and a collision or radar scan that
+    /// could not read every worktree, are incomplete answers even when the
+    /// payload's own `ok` is true.
+    #[test]
+    fn incomplete_parts_flags_claims_and_radar_partial_fields() {
+        for (payload, named) in [
+            (
+                json!({ "ok": true, "claims_error": "unreadable claims.json" }),
+                "claims_error",
+            ),
+            (
+                json!({ "ok": true, "claims_truncated": true }),
+                "claims_truncated",
+            ),
+            (
+                json!({ "ok": true, "worktrees_unscanned": 2 }),
+                "worktrees_unscanned",
+            ),
+            (
+                json!({ "ok": true, "unscanned_worktrees": 1 }),
+                "unscanned_worktrees",
+            ),
+            (
+                json!({
+                    "ok": true,
+                    "scan_errors": [{ "worktree": "/wt", "error": "git status failed" }]
+                }),
+                "scan_errors",
+            ),
+            (
+                json!({
+                    "collisions": { "ok": true, "claims_error": "corrupt line" }
+                }),
+                "collisions.claims_error",
+            ),
+        ] {
+            let call_out = call_outcome(&text_result(&payload), true);
+            assert_eq!(call_out.code, exit_status::INCOMPLETE, "{payload}");
+            assert!(
+                call_out.stderr.contains(named),
+                "{payload}: {}",
+                call_out.stderr
+            );
+
+            let read_resp = response(json!({
+                "contents": [{
+                    "uri": "waylode://radar/repo",
+                    "mimeType": "application/json",
+                    "text": payload.to_string()
+                }]
+            }));
+            let read_out = read_outcome(&read_resp, true);
+            assert_eq!(read_out.code, exit_status::INCOMPLETE, "{payload}");
+            assert!(
+                read_out.stderr.contains(named),
+                "{payload}: {}",
+                read_out.stderr
+            );
+        }
+
+        // Clean zero/empty/false values must not trigger exit 3.
+        for clean in [
+            json!({
+                "ok": true,
+                "claims_error": "",
+                "claims_truncated": false,
+                "worktrees_unscanned": 0,
+                "unscanned_worktrees": 0,
+                "scan_errors": []
+            }),
+            json!({
+                "ok": true,
+                "claims_error": null,
+                "scan_errors": []
+            }),
+        ] {
+            let out = call_outcome(&text_result(&clean), true);
+            assert_eq!(out.code, exit_status::OK, "{clean}: {out:?}");
+        }
     }
 
     #[test]
