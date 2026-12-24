@@ -72,4 +72,19 @@ describe("RunnersPanel", () => {
     const session = read("TerminalSession.svelte");
     expect(session).toMatch(/if \(adopted\) \{[\s\S]*?return Promise\.resolve\(adopted\);\s*\}\s*if \(attachTo\) \{/);
   });
+
+  it("does not restart a runner's tab as a local session", () => {
+    const session = readFileSync(join(here, "..", "TerminalSession.svelte"), "utf8");
+    // Only a runner's session is handed over with its acknowledgement.
+    expect(session).toContain("const runnerAdopted = untrack(() => Boolean(attachSpawned));");
+    // Restart is disabled and says why,
+    expect(session).toContain("onclick={restart} disabled={!!taskRunId || runnerAdopted}");
+    expect(session).toContain(': runnerAdopted ? RUNNER_NO_RESTART : "Restart this terminal"');
+    // and any second start (Try again, Resume, the exported restart) is
+    // refused before the local spawn, while the first one still adopts.
+    const refuse = session.indexOf("if (runnerAdopted && !attachTo) return Promise.reject(new Error(RUNNER_NO_RESTART));");
+    expect(refuse).toBeGreaterThan(session.indexOf("const attachTo = attachPending;"));
+    expect(refuse).toBeLessThan(session.indexOf("return Promise.resolve(adopted);"));
+    expect(refuse).toBeLessThan(session.indexOf('invoke<TerminalSpawned>("cmd_terminal_spawn"'));
+  });
 });

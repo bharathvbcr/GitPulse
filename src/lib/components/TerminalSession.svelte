@@ -2023,6 +2023,15 @@
   let attachPending: string | null = untrack(() => attachSessionId ?? null);
   /** That session's acknowledgement, when its output is already bound on the bus (`attachSpawned`). */
   let attachSpawnedPending: TerminalSpawned | null = untrack(() => attachSpawned ?? null);
+  /**
+   * Whether this tab shows a session a remote runner started (`attachSpawned`
+   * is set for nothing else). Such a tab has no restart: the only start this
+   * view can make is a local `cmd_terminal_spawn` in `workPath`, which would
+   * run a local agent under the runner's title. Reconnecting is the runners
+   * panel's, which hands over a new tab.
+   */
+  const runnerAdopted = untrack(() => Boolean(attachSpawned));
+  const RUNNER_NO_RESTART = "This tab showed a remote runner session, so it is not restarted here. Reconnect it from Remote SSH Runners in Fleet.";
 
   /**
    * Runs a command that starts or takes over a session with that session's
@@ -2080,6 +2089,9 @@
           attachPending = null;
           const adopted = attachTo && attachSpawnedPending?.id === attachTo ? attachSpawnedPending : null;
           attachSpawnedPending = null;
+          // Whatever asked (Restart, Try again, Resume): past its first
+          // start, a runner's tab would start a local process.
+          if (runnerAdopted && !attachTo) return Promise.reject(new Error(RUNNER_NO_RESTART));
           const hadResumeOverride = resumeOverride !== null;
           const resumeId = resumeOverride ?? forkedId ?? resume?.sessionId ?? null;
           resumeOverride = null;
@@ -4155,7 +4167,7 @@
             <RotateCw size={12} /> Resume
           </button>
         {/if}
-        <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId} title={taskRunId ? "Start a new run from the task details." : "Restart this terminal"}>
+        <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId || runnerAdopted} title={taskRunId ? "Start a new run from the task details." : runnerAdopted ? RUNNER_NO_RESTART : "Restart this terminal"}>
           <RotateCw size={12} /> Restart
         </button>
       {:else if hoveredLink}
