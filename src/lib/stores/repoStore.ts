@@ -169,6 +169,7 @@ import type {
   RepoStoreDeps,
 } from "../repos/storeTypes";
 import { createProjectionCache, emptyProjected, project } from "../repos/projection";
+import { parsePopoutQuery } from "../windowing/popout";
 
 export type {
   MutationOutcome,
@@ -248,6 +249,7 @@ export function deriveRepoStatusViewState(
 export function createRepoStore(deps: RepoStoreDeps = {}) {
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
   const storage = deps.storage === undefined ? browserStorage() : deps.storage;
+  const persistWorkspace = deps.persistWorkspace ?? true;
   const options: PathIdentityOptions = {
     caseInsensitive: deps.caseInsensitive ?? isCaseInsensitiveFs(),
   };
@@ -399,7 +401,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   }
 
   function persist() {
-    if (persistSuspended > 0) return;
+    if (!persistWorkspace || persistSuspended > 0) return;
     if (persistTimer !== null || typeof setTimeout === "undefined") return;
     persistTimer = setTimeout(() => flushPersist(), PERSIST_DEBOUNCE_MS);
   }
@@ -409,7 +411,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       clearTimeout(persistTimer);
       persistTimer = null;
     }
-    if (persistSuspended > 0) return;
+    if (!persistWorkspace || persistSuspended > 0) return;
     const data = workspaceToPersisted(internal.workspace, internal.sessions, workspaceEpoch);
     const recents = internal.workspace.recents.slice(0, MENU_RECENT_CAP);
     const payload = JSON.stringify({ data, recents, dropped: droppedPaths });
@@ -1863,7 +1865,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   return store;
 }
 
-export const repoStore = createRepoStore();
+// A detached popout opens one repository; it reads the saved workspace but
+// never writes it back over the main window's.
+const isPopoutWindow =
+  typeof window !== "undefined" && parsePopoutQuery(window.location?.search ?? "") !== null;
+
+export const repoStore = createRepoStore({ persistWorkspace: !isPopoutWindow });
 /** `repoStore.currentPath`, importable as a store of its own. */
 export const currentRepoPath = repoStore.currentPath;
 /** `repoStore.repoStatusViewState`, importable as a store of its own. */

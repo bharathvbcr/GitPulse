@@ -240,6 +240,10 @@
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
 
+  // A detached diff or terminal window runs this same component around
+  // PopoutShell. It is not the main window: it must not answer a quit, arm the
+  // exit guard, drive the native menu, take the pending open or report main as
+  // ready, and its capability (capabilities/popout.json) grants none of those.
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
 
@@ -790,22 +794,25 @@
 
     // Arm the native side only after its listener exists. This prevents a
     // startup failure from trapping an exit request with nobody to answer it.
-    const exitListenReady = listen<void>("gitpulse-exit-requested", () => {
-      // Before any await: this is what tells the native side the page lives.
-      void invoke("cmd_exit_request_answer", { answer: "seen" }).catch((error) =>
-        diagnostics.warn("desktop:exit-seen", error),
-      );
-      void answerNativeExitRequest();
-    }).then(
-      (unlisten) => {
-        track(unlisten);
-        if (listeners.disposed) return;
-        void invoke("cmd_set_exit_guard_ready").catch((error) =>
-          diagnostics.warn("boot:exit-guard", error),
+    // The quit request is broadcast to every window; only main answers it.
+    const exitListenReady = isPopoutMode
+      ? Promise.resolve()
+      : listen<void>("gitpulse-exit-requested", () => {
+          // Before any await: this is what tells the native side the page lives.
+          void invoke("cmd_exit_request_answer", { answer: "seen" }).catch((error) =>
+            diagnostics.warn("desktop:exit-seen", error),
+          );
+          void answerNativeExitRequest();
+        }).then(
+          (unlisten) => {
+            track(unlisten);
+            if (listeners.disposed) return;
+            void invoke("cmd_set_exit_guard_ready").catch((error) =>
+              diagnostics.warn("boot:exit-guard", error),
+            );
+          },
+          (error) => diagnostics.warn("boot:exit-listener", error),
         );
-      },
-      (error) => diagnostics.warn("boot:exit-listener", error),
-    );
 
     // The command palette opens Diagnostics through this window event.
     const openDiagnostics = () => {
@@ -1216,7 +1223,7 @@
     window.addEventListener("keydown", handleGlobalKeydown);
     track(() => window.removeEventListener("keydown", handleGlobalKeydown));
 
-    if (isTauri()) {
+    if (isTauri() && !isPopoutMode) {
       let notified = false;
       const sync = createMenuSync(
         (state) => invoke<void>("cmd_set_menu_state", { presentation: state }),
@@ -1392,11 +1399,13 @@
         subscribeNativeShell,
         bootSnapshot: isTauri() ? fetchBootSnapshot : undefined,
         applyBootSnapshot,
-        takePendingOpen,
+        takePendingOpen: isPopoutMode ? async () => null : takePendingOpen,
         restoreWorkspace: () => repoStore.restoreWorkspace({ deferBackground: true }),
         safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
-        syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),
+        syncRecentMenu: isPopoutMode
+          ? async () => undefined
+          : () => syncRecentMenu([...get(repoStore).recentRepos]),
         handleRepoChanged: (path, change) => {
           activity.noteWatcherEvent();
           const blocked = path
@@ -1514,7 +1523,9 @@
 
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
-    if (isTauri()) {
+    // A popout is not main: saying so would finish main's wake and drain the
+    // events queued for it.
+    if (isTauri() && !isPopoutMode) {
       void Promise.allSettled([
         bootPromise,
         waitForBootListeners(),
