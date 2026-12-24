@@ -366,8 +366,12 @@ fn as_host_binds(paths: Vec<String>) -> Vec<(String, Option<String>)> {
 /// The fields of a mount in Docker's `--mount` form, which is one line of CSV: a field may
 /// stand in quotes, and `""` in it is one quote. `None` when the line is not one, and when a
 /// quoted field holds a comma that readers without CSV would split at. Driver options may:
-/// [`volume_opt_host_paths`] judges their pieces either way.
+/// [`volume_opt_host_paths`] judges their pieces either way. A line break ends the record for
+/// Docker, so a text with one is not one line.
 fn mount_fields(text: &str) -> Option<Vec<String>> {
+    if text.contains(['\n', '\r']) {
+        return None;
+    }
     if !text.contains('"') {
         return Some(text.split(',').map(str::to_owned).collect());
     }
@@ -410,13 +414,22 @@ fn mount_fields(text: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Whether each named value of a mount object stays one field once it is written as a
+/// `--mount` line. One with a comma, a quote or a line break would add fields of its own.
+fn is_plain_mount_object(map: &BTreeMap<String, Value>) -> bool {
+    ["type", "source", "src", "target", "dst", "destination"]
+        .iter()
+        .filter_map(|key| map.get(*key).and_then(Value::as_str))
+        .all(|value| !value.contains([',', '"', '\n', '\r']))
+}
+
 /// Every host path `mount` reaches, with the mount type it is judged as.
 fn extract_mount_sources(mount: &MountSpec) -> Vec<(String, Option<String>)> {
     match mount {
         MountSpec::Str(s) => {
             // The short form, `source:target`, has no quotes that mean anything.
             let Some(fields) = mount_fields(s).or_else(|| {
-                let is_short_form = !s.contains('=');
+                let is_short_form = !s.contains(['=', '\n', '\r']);
                 is_short_form.then(|| vec![s.clone()])
             }) else {
                 return Vec::new();
@@ -469,6 +482,9 @@ fn extract_mount_sources(mount: &MountSpec) -> Vec<(String, Option<String>)> {
                 .collect()
         }
         MountSpec::Obj(map) => {
+            if !is_plain_mount_object(map) {
+                return Vec::new();
+            }
             let options = match map.get("volume-opt") {
                 Some(Value::String(option)) => vec![option.as_str()],
                 Some(Value::Array(options)) => options.iter().filter_map(Value::as_str).collect(),
@@ -563,6 +579,9 @@ fn is_valid_sourceless_mount_spec(mount: &MountSpec) -> bool {
     match mount {
         MountSpec::Str(s) => is_valid_sourceless_mount(s),
         MountSpec::Obj(map) => {
+            if !is_plain_mount_object(map) {
+                return false;
+            }
             let text = |key: &str| {
                 map.get(key)
                     .and_then(Value::as_str)
@@ -1547,6 +1566,8 @@ mod tests {
             r#"type=volume,"source=/"x,target=/x"#,
             r#"type=volume,"source=/,target=/x"#,
             r#"type=volume,"source=/""",target=/x"#,
+            "type=bind,source=/,target=/x\n,source=/srv/data",
+            "type=bind,source=/,target=/x\r\n,source=/srv/data",
         ] {
             for audit in audits(mount) {
                 assert!(!audit.admitted, "{mount}: {:?}", audit.findings);
@@ -1564,6 +1585,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A value of the object form that would become several fields of a `--mount` line is
+    /// refused, whatever field it stands in.
+    #[test]
+    fn a_mount_object_whose_value_holds_more_fields_is_refused() {
+        let audit = |mount: &str| {
+            let raw = format!(r#"{{ "image": "u", "mounts": [{mount}] }}"#);
+            evaluate_devcontainer(&parse_devcontainer_jsonc(&raw).unwrap(), false)
+        };
+        for mount in [
+            r#"{ "type": "volume", "source": "x", "target": "/x,type=bind,source=/" }"#,
+            r#"{ "type": "volume,source=/", "target": "/x" }"#,
+            r#"{ "type": "volume", "source": "x,source=/", "target": "/x" }"#,
+            r#"{ "type": "volume", "source": "x", "target": "/x\nsource=/" }"#,
+            r#"{ "type": "volume", "source": "x", "target": "/x\"" }"#,
+        ] {
+            let audit = audit(mount);
+            assert!(!audit.admitted, "{mount}: {:?}", audit.findings);
+        }
+        let named = audit(r#"{ "type": "volume", "source": "cache", "target": "/cache" }"#);
+        assert!(named.admitted, "{:?}", named.findings);
     }
 
     #[test]
