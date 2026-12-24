@@ -20,6 +20,8 @@ export interface SessionSpendRow {
   output_tokens: number;
   cache_read_tokens: number;
   cache_creation_tokens: number;
+  last_activity_ts?: string;
+  last_turn_context_tokens?: number;
   cost_usd: number;
   cost_nano_usd: number;
   tripped: boolean;
@@ -41,6 +43,10 @@ export interface SpendSummary {
   today_cost_nano_usd: number;
   month_cost_usd: number;
   month_cost_nano_usd: number;
+  today_input_tokens?: number;
+  today_output_tokens?: number;
+  today_cache_read_tokens?: number;
+  today_cache_creation_tokens?: number;
   total_input_tokens: number;
   total_output_tokens: number;
   total_cache_read_tokens: number;
@@ -50,6 +56,7 @@ export interface SpendSummary {
   breaker_status: SpendBreakerStatus;
 }
 
+export type SpendHudVariant = "statusbar" | "terminal" | "run";
 export type BudgetAlertLevel = "ok" | "warn" | "tripped";
 
 export interface LiveSpendHudModel {
@@ -153,12 +160,132 @@ export function estimateUsdFromTokens(tokens: Pick<TokenTotals, "input" | "outpu
 }
 
 /**
+ * The session whose newest usage row is the most recent. `summary.sessions` is
+ * sorted by cost, so its first row is the costliest session, not the latest.
+ * Rows with no timestamp (an older backend) leave the first row standing.
+ */
+function pickLatestSession(sessions: readonly SessionSpendRow[]): SessionSpendRow | null {
+  if (sessions.length === 0) return null;
+  let best = sessions[0];
+  let bestTs = best.last_activity_ts ?? "";
+  for (let i = 1; i < sessions.length; i++) {
+    const ts = sessions[i].last_activity_ts ?? "";
+    if (ts && (!bestTs || ts > bestTs)) {
+      best = sessions[i];
+      bestTs = ts;
+    }
+  }
+  return best;
+}
+
+/** What the context window held on the session's latest turn, not its lifetime total. */
+function sessionContextTokens(session: SessionSpendRow): number {
+  if (typeof session.last_turn_context_tokens === "number" && Number.isFinite(session.last_turn_context_tokens)) {
+    return session.last_turn_context_tokens;
+  }
+  return session.input_tokens + session.cache_read_tokens + session.cache_creation_tokens;
+}
+
+function runContextTokens(runTokens: TokenTotals | null): number {
+  if (!runTokens) return 0;
+  if (typeof runTokens.lastTurnContextTokens === "number" && Number.isFinite(runTokens.lastTurnContextTokens)) {
+    return runTokens.lastTurnContextTokens;
+  }
+  return runTokens.input + runTokens.cacheRead + runTokens.cacheCreation;
+}
+
+function contextPercentOf(contextTokens: number, contextWindowTokens: number | null): number | null {
+  return contextWindowTokens && contextTokens > 0
+    ? Math.min(100, Math.round((contextTokens / contextWindowTokens) * 100))
+    : null;
+}
+
+/**
+ * The `run` variant: one run's own figures. Only the summary's sessions named
+ * by `sessionIds` count, so the repository's totals and unrelated sessions
+ * stay out; with no matching row yet, the run's own ledger tokens stand in.
+ */
+function computeRunSpendHud(input: {
+  sessionIds?: readonly string[];
+  summary: SpendSummary | null;
+  runTokens: TokenTotals | null;
+  model?: string | null;
+}): LiveSpendHudModel {
+  const { summary, runTokens } = input;
+  const ids = new Set((input.sessionIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0));
+  const matched = summary && ids.size > 0 ? summary.sessions.filter((s) => ids.has(s.session_id.trim())) : [];
+  const hasMatch = matched.length > 0;
+  const latestSession = pickLatestSession(matched);
+  const activeModel = input.model ?? latestSession?.model ?? null;
+
+  const totalTokens = hasMatch
+    ? matched.reduce(
+        (acc, s) => acc + s.input_tokens + s.output_tokens + s.cache_read_tokens + s.cache_creation_tokens,
+        0,
+      )
+    : (runTokens?.total ?? 0);
+  const costUsd = hasMatch
+    ? matched.reduce((acc, s) => acc + (Number.isFinite(s.cost_usd) ? s.cost_usd : 0), 0)
+    : runTokens && runTokens.total > 0
+      ? estimateUsdFromTokens(runTokens)
+      : 0;
+
+  const contextWindowTokens = activeModel || totalTokens > 0 ? inferContextWindowTokens(activeModel) : null;
+  const contextPercent = contextPercentOf(
+    latestSession ? sessionContextTokens(latestSession) : runContextTokens(runTokens),
+    contextWindowTokens,
+  );
+
+  const sessionTripped =
+    matched.some((s) => s.tripped) ||
+    (summary?.breaker_status.tripped_sessions.some((id) => ids.has(id.trim())) ?? false);
+
+  let alertLevel: BudgetAlertLevel = "ok";
+  let alertReason: string | null = null;
+  if (sessionTripped) {
+    alertLevel = "tripped";
+    alertReason = summary?.breakers.session_cap_usd
+      ? `Session spend cap reached (${formatUsd(costUsd)} / ${formatUsd(summary.breakers.session_cap_usd)})`
+      : (summary?.breaker_status.reason ?? "Session spend circuit breaker tripped");
+  } else if (summary?.breaker_status.daily_tripped) {
+    alertLevel = "tripped";
+    alertReason = summary.breaker_status.reason ?? "Daily spend circuit breaker tripped";
+  } else if (
+    summary?.breakers.enabled &&
+    summary.breakers.session_cap_usd &&
+    costUsd >= summary.breakers.session_cap_usd * 0.8
+  ) {
+    alertLevel = "warn";
+    alertReason = `Session spend at ${Math.round((costUsd / summary.breakers.session_cap_usd) * 100)}% of ${formatUsd(summary.breakers.session_cap_usd)} cap`;
+  } else if (contextPercent !== null && contextPercent >= 85) {
+    alertLevel = "warn";
+    alertReason = `Context window ${contextPercent}% full`;
+  }
+
+  return {
+    totalTokens,
+    costUsd,
+    contextPercent,
+    contextWindowTokens,
+    alertLevel,
+    alertReason,
+    source: hasMatch ? "backend" : "live_sessions",
+  };
+}
+
+/**
  * Projects a compact live token / `$` spend / context-% HUD model from:
  * - Backend `SpendSummary` (when available from `author-w2-primary`),
  * - Live Mavi session summaries (`maviStore.summaryOf(record)`),
  * - Optional active `RunTimeline` token totals (e.g. in `RunActivity.svelte`).
+ *
+ * The `statusbar` and `terminal` variants show today's tokens beside today's
+ * cost and the latest-turn context of the most recently active session. The
+ * `run` variant is scoped to `sessionIds` (see `computeRunSpendHud`).
  */
 export function computeLiveSpendHud(input: {
+  variant?: SpendHudVariant;
+  sessionIds?: readonly string[];
   summary?: SpendSummary | null;
   maviSummaries?: readonly MaviSummary[];
   runTokens?: TokenTotals | null;
@@ -168,15 +295,32 @@ export function computeLiveSpendHud(input: {
   const maviSummaries = input.maviSummaries ?? [];
   const runTokens = input.runTokens ?? null;
 
+  if (input.variant === "run") {
+    return computeRunSpendHud({ sessionIds: input.sessionIds, summary, runTokens, model: input.model });
+  }
+
   const liveCostFromMavi = maviSummaries.reduce((acc, s) => {
     return acc + (Number.isFinite(s.cost_usd) ? s.cost_usd : 0);
   }, 0);
 
+  // The cost shown is today's, so the tokens beside it are today's too. A
+  // summary with no day counts (an older backend) falls back to the month's.
+  const hasTodayTokens =
+    summary !== null &&
+    (summary.today_input_tokens !== undefined ||
+      summary.today_output_tokens !== undefined ||
+      summary.today_cache_read_tokens !== undefined ||
+      summary.today_cache_creation_tokens !== undefined);
   const summaryTokens = summary
-    ? summary.total_input_tokens +
-      summary.total_output_tokens +
-      summary.total_cache_read_tokens +
-      summary.total_cache_creation_tokens
+    ? hasTodayTokens
+      ? (summary.today_input_tokens ?? 0) +
+        (summary.today_output_tokens ?? 0) +
+        (summary.today_cache_read_tokens ?? 0) +
+        (summary.today_cache_creation_tokens ?? 0)
+      : summary.total_input_tokens +
+        summary.total_output_tokens +
+        summary.total_cache_read_tokens +
+        summary.total_cache_creation_tokens
     : 0;
   const runTokenTotal = runTokens ? runTokens.total : 0;
   const totalTokens = Math.max(summaryTokens, runTokenTotal);
@@ -186,25 +330,21 @@ export function computeLiveSpendHud(input: {
   const summaryCost = summary ? summary.today_cost_usd : 0;
   const costUsd = Math.max(summaryCost, liveCostFromMavi, estimatedRunUsd);
 
+  const latestSession = summary ? pickLatestSession(summary.sessions) : null;
   const activeModel =
     input.model ??
     maviSummaries.find((s) => s.phase !== "ended")?.model ??
     maviSummaries[0]?.model ??
-    summary?.sessions[0]?.model ??
+    latestSession?.model ??
     null;
   const contextWindowTokens = activeModel || totalTokens > 0 ? inferContextWindowTokens(activeModel) : null;
 
-  // Estimate context fill from latest session row or run tokens when available.
-  const latestSession = summary?.sessions[0];
-  const contextTokens = latestSession
-    ? latestSession.input_tokens + latestSession.cache_read_tokens + latestSession.cache_creation_tokens
-    : runTokens
-      ? runTokens.input + runTokens.cacheRead + runTokens.cacheCreation
-      : 0;
-  const contextPercent =
-    contextWindowTokens && contextTokens > 0
-      ? Math.min(100, Math.round((contextTokens / contextWindowTokens) * 100))
-      : null;
+  // Context fill is the latest turn of the most recently active session, or
+  // of the run's own tokens when no session row is available.
+  const contextPercent = contextPercentOf(
+    latestSession ? sessionContextTokens(latestSession) : runContextTokens(runTokens),
+    contextWindowTokens,
+  );
 
   let alertLevel: BudgetAlertLevel = "ok";
   let alertReason: string | null = null;

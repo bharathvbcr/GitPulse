@@ -21,11 +21,14 @@
   let {
     variant = "statusbar",
     repoPath = null,
+    sessionIds = undefined,
     runTokens = null,
     model = null,
   }: {
     variant?: "statusbar" | "terminal" | "run";
     repoPath?: string | null;
+    /** The `run` variant counts only these sessions of the summary. */
+    sessionIds?: readonly string[];
     runTokens?: TokenTotals | null;
     model?: string | null;
   } = $props();
@@ -80,6 +83,8 @@
 
   const hud = $derived(
     computeLiveSpendHud({
+      variant,
+      sessionIds,
       summary,
       maviSummaries,
       runTokens,
