@@ -193,7 +193,7 @@ describe("CodeViewer", () => {
   });
 
   describe("reveal requests", () => {
-    const effect = source.slice(source.indexOf("const target = consumeReveal(path)") - 400);
+    const effect = source.slice(source.indexOf("const target = consumeReveal(path, undefined, revealScope)") - 400);
 
     it("waits for rows before acting on a reveal", () => {
       // The request is recorded before the file is read. Scrolling a viewer
@@ -207,12 +207,14 @@ describe("CodeViewer", () => {
       // consumeReveal reads the slot untracked, so without a tracked read of
       // the store a hit for the open file would never scroll.
       expect(effect).toContain("const pending = $revealRequest");
-      expect(effect).toContain("pending.path !== path");
+      expect(effect).toContain("!revealIsFor(pending, path, revealScope)");
     });
 
-    it("asks only for a reveal naming this viewer's own file", () => {
+    it("asks only for a reveal naming this viewer's own file, in this viewer", () => {
       // A request for another file must stay in the slot, not be eaten here.
-      expect(effect).toContain("consumeReveal(path)");
+      // Nor may one for the Code page be eaten by a terminal pane showing a
+      // file of the same path: the scope says which viewer it was made for.
+      expect(effect).toContain("consumeReveal(path, undefined, revealScope)");
     });
 
     it("clamps a line past the end of the file rather than refusing it", () => {

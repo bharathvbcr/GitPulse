@@ -26,7 +26,7 @@ export const MARKDOWN_ID_PREFIX = "gp-md-";
 export type MarkdownLinkAction =
   | { kind: "fragment"; id: string }
   | { kind: "external"; url: string }
-  | { kind: "file"; path: string; fragment: string | null }
+  | { kind: "file"; path: string; fragment: string | null; line?: number; column?: number | null }
   | { kind: "refused"; reason: string };
 
 /** Where the rendered note lives; `null` for bodies that are not files. */
@@ -83,7 +83,28 @@ export function resolveMarkdownLink(href: string, note: MarkdownNote | null): Ma
   if (!resolved) {
     return { kind: "refused", reason: `${decoded} is outside this repository — Waylode only opens files inside it.` };
   }
+  // `file.rs#L10` names a line, as it does on GitHub, not a section.
+  const at = fragment ? parseLineFragment(fragment) : null;
+  if (at) return { kind: "file", path: resolved.path, fragment: null, line: at.line, column: at.column };
   return { kind: "file", path: resolved.path, fragment };
+}
+
+/** Largest line a link may name; `revealRequests` holds the same bound. */
+const MAX_LINK_LINE = 10_000_000;
+
+/**
+ * The line a GitHub-style fragment names: `L10`, `L10C3`, and the start of a
+ * range (`L10-L20`, `L10C3-L12C5`). The `L` is upper case only, which is
+ * what keeps a heading from being read as a line: heading slugs are lower
+ * case, so a section called "L10" is `#l10`.
+ */
+export function parseLineFragment(fragment: string): { line: number; column: number | null } | null {
+  const match = /^L(\d{1,8})(?:C(\d{1,8}))?(?:-L?\d{1,8}(?:C\d{1,8})?)?$/.exec(fragment);
+  if (!match) return null;
+  const line = Number(match[1]);
+  if (line < 1 || line > MAX_LINK_LINE) return null;
+  const column = match[2] ? Number(match[2]) : null;
+  return { line, column: column !== null && column >= 1 ? column : null };
 }
 
 function isMailto(url: string): boolean {
@@ -120,7 +141,8 @@ export interface MarkdownClickContext {
   container: ParentNode;
   note: MarkdownNote | null;
   openExternal: (url: string) => Promise<void>;
-  openFile: (path: string, fragment: string | null) => void;
+  /** `at` is set when the link named a line; `fragment` is then null. */
+  openFile: (path: string, fragment: string | null, at?: { line: number; column: number | null }) => void;
   copy: (text: string) => Promise<boolean>;
   /** Says why a click did nothing — silence reads as a click that missed. */
   report: (message: string) => void;
@@ -214,7 +236,11 @@ export function handleMarkdownClick(event: MouseEvent, context: MarkdownClickCon
       });
       return;
     case "file":
-      context.openFile(action.path, action.fragment);
+      if (action.line !== undefined) {
+        context.openFile(action.path, null, { line: action.line, column: action.column ?? null });
+      } else {
+        context.openFile(action.path, action.fragment);
+      }
       return;
     case "refused":
       context.report(action.reason);
@@ -349,7 +375,9 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
       action.kind === "external"
         ? `Open ${action.url} in your browser`
         : action.kind === "file"
-          ? `Open ${action.path}`
+          ? action.line !== undefined
+            ? `Open ${action.path} at line ${action.line}`
+            : `Open ${action.path}`
           : action.kind === "refused"
             ? action.reason
             : "";
