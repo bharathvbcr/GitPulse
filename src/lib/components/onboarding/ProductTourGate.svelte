@@ -12,6 +12,7 @@
   import { onMount, type ComponentProps } from "svelte";
   import type ProductTour from "./ProductTour.svelte";
   import { productTour } from "../../tools/productTour";
+  import { surfaceForProductTour } from "../../tools/onboardingCoordinator";
   import LazyView from "../LazyView.svelte";
   import { loadProductTour } from "../lazyLoaders";
 
@@ -22,6 +23,7 @@
   // mounted, and `$tour` needs a plain store binding, not a reactive one.
   // svelte-ignore state_referenced_locally
   const tour = props.tour ?? productTour;
+  const activeSurface = surfaceForProductTour(tour);
   // The saved progress decides whether the tour opens at launch (first run, or
   // left mid-way). ProductTour used to read it on its own mount, but it now
   // mounts only once the tour is open, so the gate reads it, at launch. It is
@@ -39,6 +41,6 @@
   });
 </script>
 
-{#if $tour.open}
+{#if $activeSurface === "product-tour"}
   <LazyView load={loadProductTour} name="the product tour" {props} />
 {/if}

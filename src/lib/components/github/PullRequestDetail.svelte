@@ -432,7 +432,7 @@
         ? failure("merge", `#${number}`, error)
         : failure("submit", "the review", error);
       if (submittedInline) {
-        actionError = `${baseError} Local inline comments were kept — refresh the pull request diff and try again.`;
+        actionError = `${baseError} Local inline comments were kept. If the pull request has changed, refresh its diff and try again.`;
       } else {
         actionError = baseError;
       }

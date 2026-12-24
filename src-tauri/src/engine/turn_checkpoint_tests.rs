@@ -980,6 +980,31 @@ fn a_fifo_a_symlink_an_unreadable_and_a_huge_file_among_the_untracked_do_not_sta
 }
 
 #[test]
+fn an_untracked_database_is_left_out_and_counted() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join("keep.txt"), "k\n").unwrap();
+    for name in ["app.db", "app.db-wal", "cache.sqlite"] {
+        std::fs::write(root.join(name), "not opened\n").unwrap();
+    }
+    let rig = rig(1_000_000);
+    let result = take(&dir, &rig.cfg);
+    assert_eq!(result.outcome, CaptureOutcome::Captured, "{result:?}");
+    assert_eq!(result.omissions.database_files, 3, "{:?}", result.omissions);
+    assert_eq!(
+        Omissions::from_trailer(&result.omissions.trailer()).database_files,
+        3
+    );
+    let names = tree_names(root, &result.commit.unwrap());
+    assert!(names.contains(&"keep.txt".to_string()), "{names:?}");
+    assert!(!names.iter().any(|name| name.contains("db")), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name.contains("sqlite")),
+        "{names:?}"
+    );
+}
+
+#[test]
 fn an_untracked_file_that_vanishes_between_the_scan_and_the_staging_does_not_fail_the_capture() {
     let dir = init();
     let root = dir.path().to_path_buf();
@@ -1290,7 +1315,15 @@ fn restore_turn_checkpoint_restores_tracked_contents_keeps_branch_attached_and_s
         "refs/heads/main"
     );
 
-    let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, false).unwrap();
+    // The line the caller asks the gate about is the line that runs.
+    let (restored, mut seen) = crate::harness::same_folder::during(|| {
+        crate::harness::same_folder::allowed(&restore_command(&checkpoint_ref).args());
+        restore_turn_checkpoint(root, root, &checkpoint_ref, false)
+    });
+    seen.started
+        .retain(|line| !line.contains(" refs/gitpulse/ops/"));
+    seen.assert_only_what_was_allowed_ran();
+    let restored = restored.unwrap();
     assert_eq!(restored.checkpoint_ref, checkpoint_ref);
     assert_eq!(restored.tree, checkpoint_tree);
     assert_eq!(restored.branch.as_deref(), Some("refs/heads/main"));
@@ -1336,7 +1369,13 @@ fn restore_turn_checkpoint_with_force_overwrites_dirty_mutations_and_deletions()
 
     // Mutate and delete uncommitted working tree state.
     std::fs::write(root.join("tracked.txt"), "dirty-edit\n").unwrap();
-    let err = restore_turn_checkpoint(root, root, &checkpoint_ref, false).unwrap_err();
+    let refused = restore_turn_checkpoint(root, root, &checkpoint_ref, false).unwrap_err();
+    // The kind is what the frontend asks a person about; it reads no text.
+    assert_eq!(
+        refused.origin(),
+        Some(crate::ipc_error::IpcErrorKind::RestoreWouldOverwrite)
+    );
+    let err = refused.into_message();
     assert!(
         err.contains("uncommitted") || err.contains("force"),
         "{err}"
@@ -1389,7 +1428,9 @@ fn restore_turn_checkpoint_refuses_bad_refs_decoys_and_parked_ops() {
         &overlong,
         &prefix_only,
     ] {
-        let err = restore_turn_checkpoint(root, root, bad_ref, true).unwrap_err();
+        let err = restore_turn_checkpoint(root, root, bad_ref, true)
+            .unwrap_err()
+            .into_message();
         assert!(!err.is_empty(), "expected refusal for {bad_ref:?}");
     }
 
@@ -1404,7 +1445,9 @@ fn restore_turn_checkpoint_refuses_bad_refs_decoys_and_parked_ops() {
         crate::test_support::git_merge_in(root, &["merge", "other"]),
         "expected merge conflict"
     );
-    let parked_err = restore_turn_checkpoint(root, root, &valid_ref, true).unwrap_err();
+    let parked_err = restore_turn_checkpoint(root, root, &valid_ref, true)
+        .unwrap_err()
+        .into_message();
     assert!(
         parked_err.contains("in progress") || parked_err.contains("merge"),
         "{parked_err}"

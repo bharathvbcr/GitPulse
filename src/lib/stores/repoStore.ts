@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { AgreedRestack, RestackRecord, StackRestack } from "../workbench/postLandRestack";
 import type { RebaseRangeCommit, RebaseStep } from "../rebase/planner";
 import type { CommitSignatureCheck } from "../pulse/types";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
@@ -77,7 +78,8 @@ import {
 import { shallowRecordListEqual } from "../repos/statusPoll";
 import { readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence } from "../runtime/loadCadence";
-import { parseRemoteList, type RemoteChange, type RemoteInfo } from "../repos/remotes";
+import { parsePruneTagsPreview, parseRemoteList, type FetchOptions, type PruneTagsPreview, type RemoteChange, type RemoteInfo } from "../repos/remotes";
+export type { FetchOptions };
 import { parseConfigEntries, type ConfigEntry, type ConfigScope } from "../repos/repoConfig";
 export type { ConfigEntry, ConfigScope };
 import { parseSubmoduleList, type SubmoduleChange, type SubmoduleInfo } from "../repos/submodules";
@@ -142,6 +144,7 @@ import {
   REPOSITORY_CHANGED,
   WORKTREE_ONLY,
 } from "../repos/mutationRunner";
+import { RestoreNeedsConfirmation } from "../repos/storeTypes";
 import type {
   CheckoutOutcome,
   MutationOutcome,
@@ -156,6 +159,7 @@ import type {
   DiffPayload,
   RepoSession,
   RepoState,
+  RestoreLoss,
   RepoStatusViewState,
   InternalState,
   RepoStoreDeps,
@@ -892,19 +896,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { session, ...WORKTREE_ONLY },
       );
     },
-    stageSelectivePatch: async (filePatch: FilePatch, isStaging: boolean = true) => {
+    stageSelectivePatch: async (filePatch: FilePatch, isStaging: boolean, indexId: string) => {
       if (isStaging) {
         return runMutating(
           "stage-patch",
           filePatch.new_path,
-          (path) => invokeFn("cmd_stage_selective_patch", { repoPath: path, filePatch }),
+          (path) => invokeFn("cmd_stage_selective_patch", { repoPath: path, filePatch, indexId }),
           WORKTREE_ONLY,
         );
       } else {
         return runMutating(
           "unstage-patch",
           filePatch.new_path,
-          (path) => invokeFn("cmd_unstage_selective_patch", { repoPath: path, filePatch }),
+          (path) => invokeFn("cmd_unstage_selective_patch", { repoPath: path, filePatch, indexId }),
           WORKTREE_ONLY,
         );
       }
@@ -923,18 +927,28 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       filePath: string,
       parent: boolean = false,
       target?: MutationTarget | null,
+      confirmed: string | null = null,
     ) =>
       runMutating(
         "restore",
         filePath,
-        (path) =>
-          invokeFn("cmd_restore_file_from_commit", {
+        async (path) => {
+          const result = await invokeFn("cmd_restore_file_from_commit", {
             repoPath: path,
             commitId,
             filePath,
             parent,
-          }),
-        { target, ...WORKTREE_ONLY },
+            confirmed,
+          });
+          const loss = mutationOutput<RestoreLoss | null>(result);
+          if (loss) throw new RestoreNeedsConfirmation(loss);
+          return result;
+        },
+        {
+          target,
+          ...WORKTREE_ONLY,
+          expected: (err) => err instanceof RestoreNeedsConfirmation,
+        },
       ),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.
@@ -1091,6 +1105,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         throw new Error("The remote list was not readable.");
       }
       return { remotes: parsed.remotes, truncated: parsed.truncated };
+    },
+    /** The local tags a fetch from `remote` with "Prune tags" would delete. Asks the remote. */
+    pruneTagsPreview: async (remote: string): Promise<PruneTagsPreview> => {
+      const session = activeSession();
+      if (!session) throw new Error("No repository is open.");
+      return parsePruneTagsPreview(
+        await invokeFn<unknown>("cmd_fetch_prune_tags_preview", { repoPath: session.path, remote }),
+      );
     },
     remoteChange: async (change: RemoteChange) =>
       runMutating(`remote-${change.kind}`, change.name, (path) =>
@@ -1287,6 +1309,35 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           }),
         { target, expected: handled ? () => true : undefined },
       ),
+    restackBranch: async (
+      request: { branch: string; onto: string },
+      agreed: AgreedRestack,
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating<StackRestack>(
+        "restack",
+        `${request.branch} onto ${request.onto}`,
+        (path) =>
+          invokeFn("cmd_restack", {
+            repoPath: path,
+            branch: request.branch,
+            onto: request.onto,
+            agreed,
+          }),
+        { target, expected: handled ? () => true : undefined },
+      ),
+    undoPostLandRestack: async (
+      id: string,
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating<RestackRecord>(
+        "restack-undo",
+        `restack ${id}`,
+        (path) => invokeFn("cmd_undo_post_land_restack", { repoPath: path, id }),
+        { target, expected: handled ? () => true : undefined },
+      ),
     removeWorktree: async (
       targetPath: string,
       force: boolean,
@@ -1459,11 +1510,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
       ),
-    fetch: async (remote?: string, target?: MutationTarget | null) =>
+    fetch: async (remote?: string, target?: MutationTarget | null, options?: FetchOptions) =>
       runMutating(
         "fetch",
         remote ?? "origin",
-        (path) => invokeFn("cmd_fetch", { repoPath: path, remote }),
+        (path) =>
+          invokeFn("cmd_fetch", {
+            repoPath: path,
+            remote,
+            ...(options ? { options } : {}),
+          }),
         { target },
       ),
     pull: async (

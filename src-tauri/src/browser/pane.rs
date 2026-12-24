@@ -15,7 +15,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
-    NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
+    NewWindowResponse, PageLoadEvent, PermissionResponse, Rect, WebView, WebViewBuilder,
+    WebViewBuilderExtDarwin,
 };
 
 /// Where a pane reports what its page did.
@@ -69,10 +70,11 @@ fn builder(
         // own webview or with another pane, nothing written to disk.
         .with_incognito(true)
         .with_devtools(cfg!(debug_assertions))
-        // Asked for every frame's navigations, so a remote iframe is refused;
-        // the refusal is reported, since it is otherwise silent.
+        // Asked for every frame's navigations, so a remote iframe is refused
+        // too under the local-only setting; the refusal is reported, since it
+        // is otherwise silent.
         .with_navigation_handler(move |url| {
-            let allowed = policy::allows_navigation(&url);
+            let allowed = policy::allows_navigation(&url, policy::reach());
             if !allowed {
                 on_nav(
                     PageEvent::Refused {
@@ -102,6 +104,8 @@ fn builder(
         .with_on_web_content_process_terminate_handler(move || {
             on_terminate(PageEvent::Terminated, &terminate_id);
         })
+        // Without a handler wry grants every page the camera and microphone.
+        .with_permission_handler(|_| PermissionResponse::Deny)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
     // No download handler: wry cancels a navigation that asks to download
     // when none is installed (`wkwebview/navigation.rs`).
@@ -117,7 +121,7 @@ pub fn open(
     sink: Option<EventSink>,
 ) -> Result<(), BrowserError> {
     main_thread()?;
-    let url = policy::check_loopback(url).map_err(BrowserError::Refused)?;
+    let url = policy::check_url(url, policy::reach()).map_err(BrowserError::Refused)?;
     PANES.with(|panes| {
         {
             let panes = panes.borrow();

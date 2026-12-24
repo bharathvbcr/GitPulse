@@ -13,7 +13,7 @@ describe("devmap stress frame budget", () => {
 
   it("gives a software-rendered page its own budget and names it on the row", () => {
     const budget = stressFrameBudget("?check=1&report=/__gp_result/x&render=software");
-    expect(budget.ms).toBe(1000);
+    expect(budget.ms).toBe(2500);
     expect(budget.label).toContain("software rendering");
   });
 });

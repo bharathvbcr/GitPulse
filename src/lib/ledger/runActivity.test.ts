@@ -19,6 +19,24 @@ describe("runSessionIds", () => {
     expect(runSessionIds({ id: "claude-uuid", session_id: null })).toEqual(["claude-uuid"]);
     expect(runSessionIds({ id: "claude-uuid", session_id: "" })).toEqual(["claude-uuid"]);
   });
+
+  it("includes provider_thread_id and deduplicates repeated ids", () => {
+    expect(
+      runSessionIds({ id: "run-1", session_id: "pty-1", provider_thread_id: "thread-codex-1" }),
+    ).toEqual(["run-1", "pty-1", "thread-codex-1"]);
+    expect(
+      runSessionIds({ id: "thread-1", session_id: "pty-1", provider_thread_id: "thread-1" }),
+    ).toEqual(["thread-1", "pty-1"]);
+    expect(
+      runSessionIds({ id: "run-1", session_id: "thread-1", provider_thread_id: "thread-1" }),
+    ).toEqual(["run-1", "thread-1"]);
+    expect(
+      runSessionIds({ id: "run-1", session_id: null, provider_thread_id: "" }),
+    ).toEqual(["run-1"]);
+    expect(
+      runSessionIds({ id: "run-1", session_id: null, provider_thread_id: undefined }),
+    ).toEqual(["run-1"]);
+  });
 });
 
 describe("runWindowOf", () => {
@@ -78,6 +96,24 @@ describe("readRunRows", () => {
       limit: RUN_ACTIVITY_ROWS,
       newest: true,
       sessionIds: ["claude-uuid", "pty-1"],
+      action: null,
+    });
+  });
+
+  it("includes provider_thread_id in sessionIds sent to cmd_ledger_tail", async () => {
+    invoke.mockResolvedValue([]);
+    await readRunRows({
+      id: "run-1",
+      session_id: "pty-1",
+      provider_thread_id: "codex-thread-9",
+      cwd: "/work/tree",
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_ledger_tail", {
+      repoPath: "/work/tree",
+      cursor: 0,
+      limit: RUN_ACTIVITY_ROWS,
+      newest: true,
+      sessionIds: ["run-1", "pty-1", "codex-thread-9"],
       action: null,
     });
   });

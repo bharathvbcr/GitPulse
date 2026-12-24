@@ -19,6 +19,7 @@ import { isTauri } from "../platform";
 import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { formatError } from "../ui/formatError";
 import { isPermissionMode, type PermissionMode } from "./agentDefaults";
+import { askConfirm } from "../stores/modalStore";
 import { repoStoreFocus, type RepoFocusActions } from "./sessionFocus";
 import { launcherLabel } from "./tabs";
 import { enqueueTaskTerminal, type TaskTerminalRequest } from "./taskLaunches";
@@ -36,6 +37,8 @@ export type SessionEndState =
 export interface TerminalResume {
   session_id: string;
   fork: boolean;
+  /** See `ResumeLaunch.acknowledgeUncertain`. The backend asks the host again and may still refuse. */
+  acknowledge_uncertain?: boolean;
 }
 
 /** One recovery row projected from the durable backend ledger. */
@@ -53,6 +56,11 @@ export interface SessionLedgerOffer {
   end_state: SessionEndState;
   signal: string | null;
   resumable: boolean;
+  /**
+   * Not `resumable` only because an older terminal host could not be asked
+   * whether it still runs this: a person may reopen it once told so.
+   */
+  unverified?: boolean;
   reason: string | null;
   last_error: string | null;
   title?: string;
@@ -74,6 +82,8 @@ export interface SessionLedgerView {
    * needs recovering. Absent from older backends: read it as false.
    */
   reconcile_pending?: boolean;
+  /** Why nothing of this run is saved. Absent while saving works, and from older backends. */
+  not_saved?: string;
 }
 
 /** Reactive store state extending the backend wire view with client-side load/subscription error state. */
@@ -101,12 +111,17 @@ export const sessionLedgerStore: Readable<SessionLedgerStoreState> = {
   subscribe: ledgerStore.subscribe,
 };
 
-function recomputeCounts(offers: readonly SessionLedgerOffer[], reconcilePending = false): SessionLedgerView {
+/** The view over `offers`; what the backend said about the list itself comes from `about`. */
+function recomputeCounts(
+  offers: readonly SessionLedgerOffer[],
+  about: Pick<SessionLedgerView, "reconcile_pending" | "not_saved">,
+): SessionLedgerView {
   return {
     offers: [...offers],
     reopenable_count: offers.filter((offer) => offer.resumable).length,
     unreadable_count: offers.filter((offer) => offer.end_state === "unreadable").length,
-    ...(reconcilePending ? { reconcile_pending: true } : {}),
+    ...(about.reconcile_pending === true ? { reconcile_pending: true } : {}),
+    ...(typeof about.not_saved === "string" && about.not_saved ? { not_saved: about.not_saved } : {}),
   };
 }
 
@@ -117,7 +132,7 @@ function mergeOfferInStore(updated: SessionLedgerOffer): void {
       idx === -1
         ? [updated, ...current.offers]
         : current.offers.map((item, i) => (i === idx ? updated : item));
-    return recomputeCounts(nextOffers, current.reconcile_pending === true);
+    return recomputeCounts(nextOffers, current);
   });
 }
 
@@ -129,21 +144,21 @@ function recordOfferError(rowId: string, error: string): SessionLedgerOffer | nu
       recorded = { ...item, last_error: error };
       return recorded;
     });
-    return recorded ? recomputeCounts(nextOffers, current.reconcile_pending === true) : current;
+    return recorded ? recomputeCounts(nextOffers, current) : current;
   });
   return recorded;
 }
 
 /** Replaces the reactive ledger snapshot in unit tests. */
 export function setSessionLedgerViewForTest(view: SessionLedgerView): void {
-  ledgerStore.set(recomputeCounts(view.offers, view.reconcile_pending === true));
+  ledgerStore.set(recomputeCounts(view.offers, view));
 }
 
 export function normalizeSessionLedgerView(raw: unknown): SessionLedgerView {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return EMPTY_VIEW;
   const candidate = raw as Partial<SessionLedgerView>;
   if (!Array.isArray(candidate.offers)) return EMPTY_VIEW;
-  return recomputeCounts(candidate.offers, candidate.reconcile_pending === true);
+  return recomputeCounts(candidate.offers, candidate);
 }
 
 /** Reads the current durable session ledger from the backend. */
@@ -212,7 +227,7 @@ export async function dismissSessionLedgerRow(rowId: string): Promise<SessionLed
     ledgerStore.update((current) => {
       next = recomputeCounts(
         current.offers.filter((offer) => offer.row_id !== rowId),
-        current.reconcile_pending === true,
+        current,
       );
       return next;
     });
@@ -328,6 +343,7 @@ export function describeEndState(state: SessionEndState, signal?: string | null)
 
 export interface ReopenOfferDeps {
   check?: (rowId: string) => Promise<SessionReopenCheck>;
+  confirm?: typeof askConfirm;
   repo?: Pick<
     RepoFocusActions,
     "showRepositorySurface" | "snapshot" | "activateTab" | "openRepo" | "setTerminalOpen" | "identity"
@@ -359,7 +375,14 @@ export async function reopenSessionLedgerOffer(
   }
 
   const latest = checked.offer;
-  if (!latest.resumable || !latest.native_id) {
+  const confirmed = !latest.resumable && latest.unverified === true && await (deps.confirm ?? askConfirm)({
+    title: "Reopen this session anyway?",
+    message: `${latest.reason ?? ""} If it is, two agents would continue the same conversation.`,
+    confirmLabel: "Reopen",
+    cancelLabel: "Keep waiting",
+    destructive: true,
+  });
+  if (!(latest.resumable || confirmed) || !latest.native_id) {
     const error = latest.last_error ?? latest.reason ?? "Session cannot be reopened.";
     return { reopened: false, offer: latest, error };
   }
@@ -402,6 +425,7 @@ export async function reopenSessionLedgerOffer(
         sessionId: latest.native_id,
         mode,
         ledgerRowId: latest.row_id,
+        ...(confirmed ? { acknowledgeUncertain: true as const } : {}),
       },
       ...(latest.start_dir ? { startDir: latest.start_dir } : {}),
     });

@@ -847,3 +847,18 @@ describe("an unsendable payload is repaired rather than dropped", () => {
     expect(byteLength(clampText("é".repeat(5000), MENU_LIMITS.text))).toBeLessThanOrEqual(MENU_LIMITS.text);
   });
 });
+
+describe("repairing accelerators", () => {
+  it("keeps only usable shortcuts for known actions, and cleans control characters", () => {
+    const healthy = buildMenuState(base(), prefs(), "system", {}, false);
+    const broken = {
+      ...healthy,
+      enabled: [...healthy.enabled, "not-an-action"],
+      accelerators: { fetch: "Cmd+F", "not-an-action": "Cmd+N", pull: "", push: "\u0007Cmd+P" },
+    } as unknown as MenuState;
+    const { state, problem } = sendableMenuState(broken);
+    expect(problem).not.toBeNull();
+    expect(state.accelerators).toEqual({ fetch: "Cmd+F", push: "Cmd+P" });
+    expect(menuStateProblem(state)).toBeNull();
+  });
+});

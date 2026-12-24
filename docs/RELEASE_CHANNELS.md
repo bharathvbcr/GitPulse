@@ -1,9 +1,9 @@
 # Release channels
 
 Waylode ships on four channels (`stable`, `labs`, `beta`, and `nightly`). An installed app follows one of them, and the
-updater (`tauri-plugin-updater`) reads that channel's manifest to learn whether a
+updater (`src-tauri/src/desktop/updater.rs`) reads that channel's manifest to learn whether a
 newer signed build exists. Legacy `"preview"` channel preferences in
-`~/.config/waylode/channel.json` are normalized to `"labs"` on load without failing. This page is the maintainer's reference for how the
+`channel.json` in Waylode's settings folder are normalized to `"labs-stable"` on load without failing. This page is the maintainer's reference for how the
 channels are produced, how the signing key is kept, and how to cut a nightly by
 hand. The workflows are `release.yml`, `nightly.yml`, `build-installers.yml`,
 `sign-installers.yml` and `channel-manifests.yml`; the scripts are
@@ -109,12 +109,15 @@ NSIS installers, the AppImages and (stable only) the MSIs, verifies each result,
 then writes and signs `Waylode_<version>_update-meta.json`. The `.sig` files and the
 meta are uploaded as the `release-signatures` artifact.
 
-The key is **environment-only**. The sign job declares `environment: release-signing`
-and reads `secrets.TAURI_SIGNING_PRIVATE_KEY` and
-`secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD` itself. The workflow has no
-`secrets:` input and neither `release.yml` nor `nightly.yml` passes one, and a test
-(`scripts/channel-workflows.test.ts`) fails if `secrets.TAURI_SIGNING_*` appears
-anywhere else. The password is optional: GitHub refuses to store an empty secret,
+The key is **environment-only**, and exactly two jobs read it: `sign` in
+`sign-installers.yml`, and `sign-manifests` in `release.yml`, which signs the
+release's updater manifest (see [RELEASE_SIGNING.md](RELEASE_SIGNING.md)). Each
+declares `environment: release-signing`, holds only `contents: read`, and reads
+`secrets.TAURI_SIGNING_PRIVATE_KEY` and `secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+itself, in one step. `sign-installers.yml` has no `secrets:` input and neither
+`release.yml` nor `nightly.yml` passes one, and a test
+(`scripts/channel-workflows.test.ts`) fails if `TAURI_SIGNING_*` appears in any
+other job or step. The password is optional: GitHub refuses to store an empty secret,
 so an unencrypted key has no password secret, and tauri-cli assumes an empty
 password when it is unset and stdin is not a terminal.
 
@@ -137,7 +140,7 @@ this payload.
    `nightly-*` that restricts creation to the owner. The environment rule admits
    those tag patterns, so anyone who can push such a tag could otherwise run the
    signing job on a workflow of their choosing.
-5. Supply the updater public key in `plugins.updater.pubkey` (see below), and configure Apple Developer ID and notarization secrets replacing ad-hoc `"signingIdentity": "-"`.
+5. Keep the Apple secrets in the environment: the Developer ID certificate, and an App Store Connect API key for notarization (see [Release signing](RELEASE_SIGNING.md)). `WINDOWS_AUTHENTICODE=unsigned` declares that the Windows installers ship without a signature.
 
 *Unverified:* that an environment secret reaches a job in a *called* reusable
 workflow. The job declares the environment itself, which is the documented
@@ -158,10 +161,7 @@ To run it again for a release: `gh workflow run publish-homebrew.yml -f tag=vX.Y
 The public key is compiled into every install (`plugins.updater.pubkey` in
 `src-tauri/tauri.conf.json`). An installed app trusts that key and no other.
 
-**The pubkey is not in `tauri.conf.json` on this branch.** The owner supplies it
-and the backend lane adds the `plugins.updater` block; until then the sign job
-fails loudly with `updater public key missing from tauri.conf.json`. This branch
-therefore must merge together with, or after, the backend lane. After signing,
+The key after it is in `nextPubkey`. After signing,
 `sign-updater-assets.mjs` verifies every `.sig` and the meta's against that key with
 node:crypto, and the publisher repeats the check before ANY write
 (`verifyUpdaterSignature`): the key id, the global signature over the signature

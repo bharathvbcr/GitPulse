@@ -9,6 +9,7 @@ import {
   mapReviewCommentSide,
   mapReviewCommentsToGitHub,
   openPullRequestWorktree,
+  withVerdict,
   type PrWorktreeOpened,
 } from "./prActions";
 import type { PullRequestDetail } from "./types";
@@ -271,5 +272,13 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+});
+
+describe("withVerdict", () => {
+  it("appends the gate's verdict only when there is one", () => {
+    expect(withVerdict("Checked out", null)).toBe("Checked out");
+    expect(withVerdict("Checked out", undefined)).toBe("Checked out");
+    expect(withVerdict("Checked out", { status: "allowed" } as never)).toBe("Checked out — Policy: clean");
   });
 });

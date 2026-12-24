@@ -34,6 +34,8 @@ The overlap list needs two dirty worktrees, so from a clean worktree it is empty
 
 For landing, Waylode's `LandQueue` (`waylode_worktree_merge_batch`) uses a cross-process `mutation.lock` (`flock`), sorted-path SQLite WAL FIFO tickets (`land_tickets.sqlite`), and disjoint-dirty target advancement (`merge_tree::land`). See `waylode:commit-and-merge` and `waylode:worktrees`.
 
+Research builds only (`--features research-watchdog` with `WAYLODE_RESEARCH_WATCHDOG=1`): `waylode_watchdog_status` is a read-only sweep of lane claims, registered peers and watchdog state. The published builds do not list it, so its absence says nothing about collisions.
+
 If `sessions_ok` is false, some agent kind could not be observed (check each `agents.live.kinds` entry's `ok` field), so an empty `shared_worktrees` is not proof you are alone in your checkout.
 
 A parked merge, rebase, cherry-pick, or revert (`operation_kind` on a worktree, or `operation` on change context) is blocked on a person. Do not push more edits into that worktree until it is continued or aborted in Waylode.

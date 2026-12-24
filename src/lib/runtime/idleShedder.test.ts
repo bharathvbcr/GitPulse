@@ -4,7 +4,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import {
+  clearWakeSkeletonHint,
   createIdleShedder,
+  WAKE_HINT_STORAGE_KEY,
+  writeWakeSkeletonHint,
   IDLE_MEMORY_SCHEDULES,
   type IdleShedderActions,
   type IdleShedderTimers,
@@ -236,5 +239,66 @@ describe("idleShedder", () => {
     expect(get(shedder.stage)).toBe("hibernating");
     expect(events).toEqual(["soft", "deep", "hibernate"]);
     shedder.stop();
+  });
+});
+
+describe("wake skeleton hint", () => {
+  const hint = { surface: "repository", sidebarWidth: 280, hasTerminalDock: true, savedAt: 5 };
+
+  it("is stored under its key and removed again", () => {
+    const stored = new Map<string, string>();
+    writeWakeSkeletonHint(hint, { setItem: (k, v) => void stored.set(k, v) });
+    expect(JSON.parse(stored.get(WAKE_HINT_STORAGE_KEY)!)).toEqual(hint);
+    clearWakeSkeletonHint({ removeItem: (k) => void stored.delete(k) });
+    expect(stored.size).toBe(0);
+  });
+
+  it("never throws when storage refuses or is missing", () => {
+    const refuse = () => {
+      throw new Error("quota");
+    };
+    expect(() => writeWakeSkeletonHint(hint, { setItem: refuse })).not.toThrow();
+    expect(() => clearWakeSkeletonHint({ removeItem: refuse })).not.toThrow();
+    expect(() => writeWakeSkeletonHint(hint, null)).not.toThrow();
+    expect(() => clearWakeSkeletonHint(null)).not.toThrow();
+  });
+});
+
+describe("the shedder on the real clock", () => {
+  it("arms a global timer, and stopping cancels it", () => {
+    vi.useFakeTimers();
+    try {
+      resetForegroundFocus();
+      let focused = true;
+      const listeners = new Map<string, () => void>();
+      const target = {
+        addEventListener: (type: string, fn: () => void) => void listeners.set(type, fn),
+        removeEventListener: (type: string) => void listeners.delete(type),
+      };
+      const doc = Object.assign({ hidden: false, visibilityState: "visible", hasFocus: () => focused }, target);
+      const soft = vi.fn();
+      const actions: IdleShedderActions = {
+        onSoftShed: soft,
+        onDeepShed: vi.fn(),
+        onResume: vi.fn(),
+        hibernateBlocker: () => null,
+        onHibernate: () => false,
+      };
+      const shedder = createIdleShedder(actions, {
+        initialMode: "balanced",
+        doc: doc as never,
+        win: { ...target } as never,
+      });
+      focused = false;
+      listeners.get("blur")!();
+      expect(vi.getTimerCount()).toBe(1);
+      shedder.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(IDLE_MEMORY_SCHEDULES.balanced.softShedMs);
+      expect(soft).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      resetForegroundFocus();
+    }
   });
 });

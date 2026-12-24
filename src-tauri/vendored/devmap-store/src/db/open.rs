@@ -783,41 +783,86 @@ impl Store {
         let mut wal = path.as_os_str().to_os_string();
         wal.push("-wal");
         let wal_present = std::path::Path::new(&wal).is_file();
-        if wal_present || !Self::file_header_is_wal(path)? {
-            match Connection::open_with_flags(
-                path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            ) {
-                Ok(conn) => Ok(conn),
-                Err(error) if Self::directory_refused_the_wal(&error) => Self::open_immutable(path),
-                Err(error) => Err(error),
+        if !wal_present {
+            // Immutable, so asking creates no sidecar and takes no lock, and it
+            // is already the answer when the store is a WAL database.
+            let peek = Self::open_immutable(path).map_err(|error| {
+                refusal(format!(
+                    "cannot inspect devmap store {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if Self::header_is_wal(&peek, path)? {
+                return Ok(peek);
             }
-        } else {
-            Self::open_immutable(path)
+        }
+        match Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(conn) => Ok(conn),
+            Err(error) if Self::directory_refused_the_wal(&error) => Self::open_immutable(path),
+            Err(error) => Err(error),
         }
     }
 
-    /// Whether `path` is a WAL database, from the write-version byte.
+    /// Whether `conn`'s database, at `path`, is a WAL database, from the
+    /// write-version byte.
     ///
     /// A short header is not WAL. The open that follows reports a file that
     /// is not a database. A header that cannot be read is an error: guessing
     /// either creates a sidecar or skips the lock wait.
-    fn file_header_is_wal(path: &Path) -> Result<bool> {
+    fn header_is_wal(conn: &Connection, path: &Path) -> Result<bool> {
         let mut header = [0u8; 20];
-        let mut file = std::fs::File::open(path).map_err(|error| {
-            refusal(format!(
-                "cannot inspect devmap store {}: {error}",
-                path.display()
-            ))
-        })?;
-        match std::io::Read::read(&mut file, &mut header) {
-            Ok(20) => Ok(header[18] == 2),
-            Ok(_) => Ok(false),
+        match Self::read_database_start(conn, &mut header) {
+            Ok(whole) => Ok(whole && header[18] == 2),
             Err(error) => Err(refusal(format!(
                 "cannot read devmap store header {}: {error}",
                 path.display()
             ))),
+        }
+    }
+
+    /// Fill `buf` with the first bytes of `conn`'s database file; `Ok(false)`
+    /// when the file is shorter.
+    ///
+    /// The bytes on disk, not the connection's view: pages still in the WAL are
+    /// not seen. Read through SQLite's own handle, because opening the file here
+    /// and closing it again would drop every POSIX lock this process holds on
+    /// it, under any connection it has open ("How To Corrupt An SQLite Database
+    /// File", 2.2).
+    pub(super) fn read_database_start(conn: &Connection, buf: &mut [u8]) -> Result<bool> {
+        use rusqlite::ffi;
+        let failure = |code| rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+        let len = i32::try_from(buf.len()).map_err(|_| failure(ffi::SQLITE_TOOBIG))?;
+        let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+        // SAFETY: `conn` is open and borrowed for this whole function, and a
+        // `Connection` is not shared between threads, so nothing closes it or
+        // uses its file meanwhile. `FILE_POINTER` writes one `sqlite3_file *`
+        // to the pointer it is given. That object belongs to SQLite and lives as
+        // long as the connection; its method table is checked for null (an
+        // in-memory database has none) before `xRead`, which writes at most
+        // `len` bytes, the length of `buf`.
+        let code = unsafe {
+            let code = ffi::sqlite3_file_control(
+                conn.handle(),
+                c"main".as_ptr(),
+                ffi::SQLITE_FCNTL_FILE_POINTER,
+                std::ptr::addr_of_mut!(file).cast(),
+            );
+            if code != ffi::SQLITE_OK {
+                return Err(failure(code));
+            }
+            let methods = file.as_ref().and_then(|file| file.pMethods.as_ref());
+            let Some(read) = methods.and_then(|methods| methods.xRead) else {
+                return Err(failure(ffi::SQLITE_IOERR_READ));
+            };
+            read(file, buf.as_mut_ptr().cast(), len, 0)
+        };
+        match code {
+            ffi::SQLITE_OK => Ok(true),
+            ffi::SQLITE_IOERR_SHORT_READ => Ok(false),
+            code => Err(failure(code)),
         }
     }
 
@@ -947,15 +992,14 @@ impl Store {
     fn repair_sidecar_modes(db_path: &Path) -> Result<()> {
         #[cfg(unix)]
         {
-            use devmap_extract::safe_fs::{Access, Creation, EntryStatus, SafeFile};
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            use devmap_extract::safe_fs::{grant_owner_write, inspect_regular, EntryStatus};
             let sidecars = Self::checked_sidecars(db_path)?;
             const OWNER_WRITE: u32 = 0o200;
             // Decided from directory entries, with no descriptor on the store:
             // this runs before every writable open, usually in a process that
             // already holds a connection to this store, and closing a handle on
             // it would release that connection's locks. See `checked_sidecars`.
-            let own = match devmap_extract::safe_fs::inspect_regular(db_path) {
+            let own = match inspect_regular(db_path) {
                 Ok(entry) => entry,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(refusal(error.to_string())),
@@ -969,54 +1013,6 @@ impl Store {
                 .filter(|(_, entry)| entry.uid == own.uid && entry.mode & OWNER_WRITE == 0)
                 .collect();
             if needing.is_empty() {
-                return Ok(());
-            }
-            // The repair itself needs handles: `fchmod` and the replacement
-            // checks below are descriptor operations. Reaching here means a
-            // sidecar this user owns lacks the owner-write bit, which SQLite
-            // never leaves on a sidecar a writable connection created — it
-            // takes a read of a store that was read-only at the time. A
-            // connection this process opened *then* and still holds is the one
-            // whose locks these handles' close can release; that is named here
-            // rather than handled, because the alternative is chmod by path.
-            let same_entry = |file: &SafeFile, entry: &EntryStatus| -> Result<bool> {
-                let held = file
-                    .metadata()
-                    .map_err(|error| refusal(error.to_string()))?;
-                Ok(held.dev() == entry.dev && held.ino() == entry.ino)
-            };
-            let database = match SafeFile::open(db_path, Access::Read, Creation::Never) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(refusal(error.to_string())),
-            };
-            if !same_entry(&database, &own)? {
-                return Err(refusal(format!(
-                    "database {} was replaced while its sidecars were being examined",
-                    db_path.display()
-                )));
-            }
-            let mut repairs = Vec::new();
-            for (path, entry) in needing {
-                let file = match SafeFile::open(&path, Access::Read, Creation::Never) {
-                    Ok(file) => file,
-                    // Deleted by SQLite since it was inspected: nothing to repair.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(refusal(error.to_string())),
-                };
-                if !same_entry(&file, &entry)? {
-                    return Err(refusal(format!(
-                        "sidecar {} was replaced while being examined",
-                        path.display()
-                    )));
-                }
-                let permissions = file
-                    .metadata()
-                    .map_err(|error| refusal(error.to_string()))?
-                    .permissions();
-                repairs.push((file, permissions));
-            }
-            if repairs.is_empty() {
                 return Ok(());
             }
             // An immutable read cannot modify the database or its sidecars.
@@ -1060,18 +1056,28 @@ impl Store {
                 }
             }
             drop(probe);
-            database
-                .check_unchanged()
-                .map_err(|error| refusal(error.to_string()))?;
-            for (file, mut permissions) in repairs {
-                file.require_owned()
-                    .map_err(|error| refusal(error.to_string()))?;
-                file.check_unchanged()
-                    .map_err(|error| refusal(error.to_string()))?;
-                // Restore only owner-write, never database group/other bits.
-                permissions.set_mode(permissions.mode() | OWNER_WRITE);
-                file.set_permissions(permissions)
-                    .map_err(|error| refusal(error.to_string()))?;
+            let now = inspect_regular(db_path).map_err(|error| refusal(error.to_string()))?;
+            if !now.is_same_file(&own) {
+                return Err(refusal(format!(
+                    "database {} was replaced while its sidecars were being examined",
+                    db_path.display()
+                )));
+            }
+            for (path, entry) in needing {
+                // Only owner-write is restored, never the database's group or
+                // other bits. By name in the pinned directory, not through a
+                // handle: closing one on `-shm` would drop the locks above.
+                match grant_owner_write(&path, &entry) {
+                    Ok(()) => {}
+                    // Deleted by SQLite since it was inspected: nothing to repair.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(refusal(format!(
+                            "cannot make sidecar {} writable: {error}",
+                            path.display()
+                        )))
+                    }
+                }
             }
         }
         #[cfg(not(unix))]

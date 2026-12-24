@@ -230,6 +230,150 @@ export function createTabActions(deps: TabActionsDeps) {
 
   const deferredResolveIds = new Set<string>();
   let deferredSecondaryTabId: string | null = null;
+  let deferredActiveTab: {
+    id: string;
+    path: string;
+    generation: number;
+    bootMinimal: boolean;
+    needsHydrate: boolean;
+  } | null = null;
+  let activeHydrationPromise: Promise<void> | null = null;
+
+  function settleSupersededDeferredActive(newActiveId: string | null): void {
+    if (!deferredActiveTab || deferredActiveTab.id === newActiveId) return;
+    const superseded = deferredActiveTab;
+    deferredActiveTab = null;
+    if (deferredSecondaryTabId === superseded.id) {
+      deferredSecondaryTabId = null;
+    }
+    const live = deps.getInternal().sessions[superseded.id];
+    if (
+      live &&
+      live.generation === superseded.generation &&
+      !live.hasHydrated &&
+      !live.error &&
+      !live.trustRequired
+    ) {
+      if (watchCoordinator.admitWatch(superseded.id, false).admitted) {
+        deferredBackgroundQueue.add(superseded.id);
+        deps.applyToSession(superseded.id, superseded.generation, { isLoading: false });
+      } else {
+        deps.applyToSession(superseded.id, superseded.generation, {
+          watch: WATCH_PARKED,
+          isLoading: false,
+        });
+      }
+    }
+  }
+
+  async function runDeferredActiveHydration(): Promise<void> {
+    if (activeHydrationPromise) {
+      await activeHydrationPromise;
+      return;
+    }
+    const pending = deferredActiveTab;
+    if (!pending) return;
+    deferredActiveTab = null;
+    const run = deferredHydrationRun;
+    const work = (async () => {
+      const live = deps.getInternal().sessions[pending.id];
+      if (
+        run !== deferredHydrationRun ||
+        !live ||
+        live.generation !== pending.generation ||
+        live.error ||
+        live.trustRequired
+      ) {
+        return;
+      }
+      if (deps.getInternal().workspace.activeId !== pending.id) {
+        // Another tab (e.g. from an external open-repo intent) became active
+        // before post-ready hydration began: clear the spinner and let
+        // background hydration handle it if watch capacity allows.
+        if (!live.hasHydrated) {
+          if (watchCoordinator.admitWatch(pending.id, false).admitted) {
+            deferredBackgroundQueue.add(pending.id);
+            deps.applyToSession(pending.id, pending.generation, { isLoading: false });
+          } else {
+            deps.applyToSession(pending.id, pending.generation, {
+              watch: WATCH_PARKED,
+              isLoading: false,
+            });
+          }
+        }
+        if (deferredSecondaryTabId === pending.id) {
+          deferredSecondaryTabId = null;
+        }
+        return;
+      }
+      const tasks: Promise<void>[] = [
+        watchCoordinator.acquireWatch(pending.id, pending.path, true),
+      ];
+      if (pending.needsHydrate) {
+        tasks.push(
+          pending.bootMinimal
+            ? hydration.hydrate(pending.id, pending.path, pending.generation, "boot")
+            : hydration.hydrate(pending.id, pending.path, pending.generation),
+        );
+      }
+      await Promise.all(tasks);
+      if (run !== deferredHydrationRun) return;
+      const after = deps.getInternal().sessions[pending.id];
+      if (
+        after &&
+        after.generation === pending.generation &&
+        deps.getInternal().workspace.activeId === pending.id
+      ) {
+        statusPoller.ensure();
+        deps.flushPersist();
+      }
+    })();
+    activeHydrationPromise = work;
+    try {
+      await work;
+    } finally {
+      if (activeHydrationPromise === work) {
+        activeHydrationPromise = null;
+      }
+    }
+  }
+
+  /** Ends the active tab's boot: its deferred scan, then its secondary metadata. */
+  async function finishActiveTab(run: number): Promise<void> {
+    if (deferredActiveTab || activeHydrationPromise) {
+      await runDeferredActiveHydration();
+    }
+    if (run !== deferredHydrationRun) return;
+    const secondaryId = deferredSecondaryTabId;
+    deferredSecondaryTabId = null;
+    if (secondaryId) {
+      const activeSession = deps.getInternal().sessions[secondaryId];
+      if (
+        activeSession &&
+        deps.getInternal().workspace.activeId === secondaryId &&
+        !activeSession.error &&
+        !activeSession.trustRequired
+      ) {
+        await hydration.hydrate(
+          secondaryId,
+          activeSession.path,
+          activeSession.generation,
+          "metadata",
+        );
+        if (
+          run === deferredHydrationRun &&
+          deps.getInternal().workspace.activeId === secondaryId &&
+          deps.getInternal().sessions[secondaryId]?.generation === activeSession.generation
+        ) {
+          void hydration.fetchBranchStats?.(
+            secondaryId,
+            activeSession.path,
+            activeSession.generation,
+          );
+        }
+      }
+    }
+  }
 
   async function resolveDeferredTab(id: string): Promise<boolean> {
     if (!deferredResolveIds.has(id)) return true;
@@ -572,6 +716,10 @@ export function createTabActions(deps: TabActionsDeps) {
     deps.putSession(session);
     const shouldPresent = activate && deps.getInternal().workspace.activeId === opened.id;
     if (shouldPresent) {
+      settleSupersededDeferredActive(opened.id);
+      if (deferredActiveTab?.id === opened.id) {
+        deferredActiveTab = null;
+      }
       deps.syncFilterFromSession(session);
       graph.showRepo(session.path);
     }
@@ -613,9 +761,15 @@ export function createTabActions(deps: TabActionsDeps) {
 
   async function activateTab(
     id: string,
-    extras: { force?: boolean; bootMinimal?: boolean } = {},
+    extras: { force?: boolean; bootMinimal?: boolean; deferHydration?: boolean } = {},
   ): Promise<void> {
     deferredBackgroundQueue.delete(id);
+    if (!extras.deferHydration) {
+      settleSupersededDeferredActive(id);
+      if (deferredActiveTab?.id === id) {
+        deferredActiveTab = null;
+      }
+    }
     deps.bumpOpenEpoch();
     const current = deps.getInternal().sessions[id];
     if (!extras.force && current?.trustRequired) {
@@ -662,6 +816,21 @@ export function createTabActions(deps: TabActionsDeps) {
       extras.force ||
       refreshOwed ||
       !hydration.snapshotIsFresh(id, activation.generation);
+    if (extras.deferHydration) {
+      watchCoordinator.admitWatch(id, true);
+      deferredActiveTab = {
+        id,
+        path: session.path,
+        generation: activation.generation,
+        bootMinimal: extras.bootMinimal === true,
+        needsHydrate,
+      };
+      if (extras.bootMinimal && needsHydrate) {
+        deferredSecondaryTabId = id;
+      }
+      deps.flushPersist();
+      return;
+    }
     const activationTasks: Promise<void>[] = [
       watchCoordinator.acquireWatch(id, session.path, true),
     ];
@@ -1046,6 +1215,8 @@ export function createTabActions(deps: TabActionsDeps) {
       statusPoller.stop();
       deferredResolveIds.clear();
       deferredSecondaryTabId = null;
+      deferredActiveTab = null;
+      activeHydrationPromise = null;
       deferredBackgroundQueue.clear();
       deferredHydrationRun += 1;
       const resumePersist = deps.suspendPersist();
@@ -1058,7 +1229,7 @@ export function createTabActions(deps: TabActionsDeps) {
           lastClosed: persisted.lastClosed,
         });
         deps.setSessions({});
-        familyUnknown.clear();
+        sessionBook.forgetSnapshots();
         const ordered = [...persisted.tabs];
         let activated = false;
         const isActive = (path: string) =>
@@ -1074,7 +1245,11 @@ export function createTabActions(deps: TabActionsDeps) {
             deps.publish();
             return;
           }
-          await activateTab(id, { force: true, bootMinimal: deferBackground });
+          await activateTab(id, {
+            force: true,
+            bootMinimal: deferBackground,
+            deferHydration: deferBackground,
+          });
         };
 
         const releasePublish = deps.holdPublish();
@@ -1151,6 +1326,7 @@ export function createTabActions(deps: TabActionsDeps) {
             const session = deps.getInternal().sessions[tab.id];
             if (
               !session ||
+              tab.id === deps.getInternal().workspace.activeId ||
               session.hasHydrated ||
               session.error ||
               session.trustRequired
@@ -1178,6 +1354,15 @@ export function createTabActions(deps: TabActionsDeps) {
       }
     },
     /**
+     * Acquires the filesystem watch and runs `"boot"` hydration for the active
+     * tab deferred by `restoreWorkspace({ deferBackground: true })`.
+     *
+     * Checks session generation and active tab identity before and after async
+     * work so an external `open-repo` intent or tab switch during startup is
+     * never clobbered by a stale restored scan.
+     */
+    hydrateActiveTab: runDeferredActiveHydration,
+    /**
      * Hydrates non-active tabs queued by `restoreWorkspace` (and finishes
      * active-tab secondary metadata when booted with `deferBackground: true`)
      * after `cmd_main_ready` resolves.
@@ -1191,24 +1376,12 @@ export function createTabActions(deps: TabActionsDeps) {
      */
     hydrateBackgroundTabs: async () => {
       const run = deferredHydrationRun;
-      const secondaryId = deferredSecondaryTabId;
-      deferredSecondaryTabId = null;
-      if (secondaryId) {
-        const activeSession = deps.getInternal().sessions[secondaryId];
-        if (activeSession && !activeSession.error && !activeSession.trustRequired) {
-          await hydration.hydrate(
-            secondaryId,
-            activeSession.path,
-            activeSession.generation,
-            "metadata",
-          );
-          void hydration.fetchBranchStats?.(
-            secondaryId,
-            activeSession.path,
-            activeSession.generation,
-          );
-        }
-      }
+      // A failed active tab must not cost the queued tabs their scan. It is
+      // thrown again after them, for the caller to log.
+      const [activeTab] = await Promise.allSettled([finishActiveTab(run)]);
+      const reportActiveTab = () => {
+        if (activeTab.status === "rejected") throw activeTab.reason;
+      };
       if (run !== deferredHydrationRun) return;
       const ids = [...deferredBackgroundQueue];
       deferredBackgroundQueue.clear();
@@ -1292,7 +1465,7 @@ export function createTabActions(deps: TabActionsDeps) {
       }
 
       if (run !== deferredHydrationRun) return;
-      if (ids.length === 0) return;
+      if (ids.length === 0) return reportActiveTab();
       await mapItems(ids, DEFAULT_FAN_OUT, async (id) => {
         if (run !== deferredHydrationRun) return;
         const session = deps.getInternal().sessions[id];
@@ -1326,6 +1499,7 @@ export function createTabActions(deps: TabActionsDeps) {
         }
       });
       statusPoller.ensure();
+      reportActiveTab();
     },
     targetForPath: async (
       rawPath: string,

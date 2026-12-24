@@ -128,23 +128,6 @@ fn filtered_tail(
     Ok(rows)
 }
 
-/// Reports whether the ledger is recording for this repository.
-///
-/// Separate from the events themselves on purpose. A repository whose ledger
-/// cannot be opened returns an empty history, and an empty history is exactly
-/// what a repository with nothing in it returns; without this, the two would be
-/// the same picture.
-#[tauri::command(async)]
-pub async fn cmd_ledger_status(repo_path: String) -> Result<crate::ledger::LedgerStatus, IpcError> {
-    off_thread(move || {
-        let repo = validate_repo(&repo_path)?;
-        crate::ledger::bindings::repository_status(&repo.to_string_lossy())
-            .map_err(|e| e.to_string())
-            .map_err(CommandError::from)
-    })
-    .await
-}
-
 /// Reads both ledger status and the newest event tail after `cursor` under one
 /// repository validation and worktree-family lookup.
 #[tauri::command(async)]

@@ -856,8 +856,27 @@ fn check_state_is_failure(state: &str) -> bool {
 fn check_state_is_pending(state: &str) -> bool {
     matches!(
         state,
-        "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING"
+        "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING" | "REQUESTED"
     )
+}
+
+/// The terminal states that do not block. `SKIPPED` and `NEUTRAL` are
+/// non-blocking by GitHub's own rules; a state in none of the three lists is
+/// one we do not know and must never read as passing. `COMPLETED` is such a one:
+/// it is a status, read only when the check has no conclusion.
+fn check_state_is_passing(state: &str) -> bool {
+    matches!(state, "SUCCESS" | "NEUTRAL" | "SKIPPED")
+}
+
+/// A string property of a check entry, with `null` and `""` read as absent: a
+/// CheckRun in progress carries an empty conclusion, and the fallback to
+/// `status` must still happen.
+fn check_str<'a>(check: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    check
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn summarize_checks(value: &Option<serde_json::Value>) -> String {
@@ -875,11 +894,9 @@ fn summarize_checks(value: &Option<serde_json::Value>) -> String {
     let mut failed = false;
     let mut unknown = false;
     for check in &checks {
-        let state = check
-            .get("state")
-            .or_else(|| check.get("conclusion"))
-            .or_else(|| check.get("status"))
-            .and_then(|s| s.as_str())
+        let state = check_str(check, "state")
+            .or_else(|| check_str(check, "conclusion"))
+            .or_else(|| check_str(check, "status"))
             .unwrap_or("")
             .to_ascii_uppercase();
         if state.is_empty() {
@@ -890,9 +907,9 @@ fn summarize_checks(value: &Option<serde_json::Value>) -> String {
             failed = true;
         } else if check_state_is_pending(&state) {
             pending = true;
+        } else if !check_state_is_passing(&state) {
+            unknown = true;
         }
-        // SUCCESS / NEUTRAL / SKIPPED / COMPLETED fall through as passing:
-        // a rollup of only those genuinely has nothing red or in flight.
     }
     if failed {
         "failure".into()
@@ -2965,7 +2982,7 @@ fn classify_check_bucket(status: &str, conclusion: &str) -> String {
         "pending".into()
     } else if matches!(effective, "SKIPPED" | "NEUTRAL") {
         "skipping".into()
-    } else if matches!(effective, "SUCCESS" | "COMPLETED") {
+    } else if check_state_is_passing(effective) {
         "pass".into()
     } else {
         "unknown".into()
@@ -2990,21 +3007,13 @@ pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun
             .and_then(Value::as_str)
             .map(sanitize_gh_title)
             .unwrap_or_default();
-        let raw_status = entry
-            .get("status")
-            .and_then(Value::as_str)
+        let raw_status = check_str(entry, "status")
             .unwrap_or("")
             .to_ascii_uppercase();
-        let raw_conclusion = entry
-            .get("conclusion")
-            .and_then(Value::as_str)
+        let raw_conclusion = check_str(entry, "conclusion")
             .unwrap_or("")
             .to_ascii_uppercase();
-        let raw_state = entry
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_uppercase();
+        let raw_state = check_str(entry, "state").unwrap_or("").to_ascii_uppercase();
 
         // StatusContext entries only carry `state` (`SUCCESS`, `FAILURE`, `PENDING`, `ERROR`).
         let (status, conclusion) = if raw_status.is_empty() && raw_conclusion.is_empty() {
@@ -3444,33 +3453,144 @@ pub fn build_radar_check_request(
     let total_conflicts = claim_count + semantic_count + odb_confirmed;
     let incomplete = report.truncated || !report.scan_errors.is_empty() || odb_unknown > 0;
 
-    let (title, summary) = if total_conflicts > 0 {
-        (
-            format!("Collision radar detected {total_conflicts} conflict(s)"),
-            format!(
-                "Active parallel-agent collisions found: {odb_confirmed} ODB merge, \
-                 {claim_count} claim, {semantic_count} semantic across {} scanned worktree(s).",
-                report.worktrees_scanned
-            ),
-        )
-    } else if incomplete {
-        (
-            "Collision radar scan was incomplete".to_string(),
-            format!(
-                "No conflicts found in scanned worktrees, but scan was incomplete \
-                 (truncated={}, scan_errors={}, unknown_odb={odb_unknown}).",
-                report.truncated,
-                report.scan_errors.len()
-            ),
-        )
+    let (title, summary, check_conclusion, status_state) = if let Some(ref verdict) =
+        report.gate_verdict
+    {
+        let effective_fail_on_incomplete = options.fail_on_incomplete || verdict.fail_on_incomplete;
+        let blocking = verdict.blocking_conflicts;
+        let advisory = verdict.advisory_conflicts;
+        let verdict_incomplete = verdict.incomplete || incomplete;
+        let is_failed = matches!(
+            verdict.decision,
+            crate::engine::agent_bus::RadarGateDecision::Fail
+        ) || blocking > 0;
+        let is_incomplete = !is_failed
+            && (matches!(
+                verdict.decision,
+                crate::engine::agent_bus::RadarGateDecision::Incomplete
+            ) || verdict_incomplete);
+
+        let fail_on_label = if verdict.fail_on.is_empty() {
+            "none".to_string()
+        } else {
+            verdict.fail_on.join(", ")
+        };
+
+        let (t, s) = if is_failed {
+            (
+                format!("Collision radar detected {blocking} blocking conflict(s)"),
+                format!(
+                    "Blocking parallel-agent collisions for fail-on [{fail_on_label}]: \
+                     {blocking} blocking, {advisory} advisory ({odb_confirmed} ODB merge, \
+                     {claim_count} claim, {semantic_count} semantic) across {} scanned worktree(s).",
+                    report.worktrees_scanned
+                ),
+            )
+        } else if is_incomplete {
+            (
+                "Collision radar scan was incomplete".to_string(),
+                format!(
+                    "No blocking conflicts for fail-on [{fail_on_label}] ({advisory} advisory), \
+                     but scan was incomplete (truncated={}, scan_errors={}, unknown_odb={odb_unknown}).",
+                    report.truncated,
+                    report.scan_errors.len()
+                ),
+            )
+        } else if advisory > 0 {
+            (
+                format!("Collision radar passed ({advisory} advisory conflict(s))"),
+                format!(
+                    "No blocking collisions for fail-on [{fail_on_label}]; {advisory} advisory \
+                     conflict(s) ({odb_confirmed} ODB merge, {claim_count} claim, \
+                     {semantic_count} semantic) across {} scanned worktree(s).",
+                    report.worktrees_scanned
+                ),
+            )
+        } else {
+            (
+                "Collision radar clean".to_string(),
+                format!(
+                    "No claim, semantic, or ODB merge collisions across {} scanned worktree(s).",
+                    report.worktrees_scanned
+                ),
+            )
+        };
+
+        let conclusion = if is_failed {
+            "failure"
+        } else if is_incomplete {
+            if effective_fail_on_incomplete {
+                "failure"
+            } else {
+                "neutral"
+            }
+        } else {
+            "success"
+        };
+        let state = if is_failed {
+            "failure"
+        } else if is_incomplete {
+            if effective_fail_on_incomplete {
+                "failure"
+            } else {
+                "error"
+            }
+        } else {
+            "success"
+        };
+        (t, s, conclusion, state)
     } else {
-        (
-            "Collision radar clean".to_string(),
-            format!(
-                "No claim, semantic, or ODB merge collisions across {} scanned worktree(s).",
-                report.worktrees_scanned
-            ),
-        )
+        let (t, s) = if total_conflicts > 0 {
+            (
+                format!("Collision radar detected {total_conflicts} conflict(s)"),
+                format!(
+                    "Active parallel-agent collisions found: {odb_confirmed} ODB merge, \
+                     {claim_count} claim, {semantic_count} semantic across {} scanned worktree(s).",
+                    report.worktrees_scanned
+                ),
+            )
+        } else if incomplete {
+            (
+                "Collision radar scan was incomplete".to_string(),
+                format!(
+                    "No conflicts found in scanned worktrees, but scan was incomplete \
+                     (truncated={}, scan_errors={}, unknown_odb={odb_unknown}).",
+                    report.truncated,
+                    report.scan_errors.len()
+                ),
+            )
+        } else {
+            (
+                "Collision radar clean".to_string(),
+                format!(
+                    "No claim, semantic, or ODB merge collisions across {} scanned worktree(s).",
+                    report.worktrees_scanned
+                ),
+            )
+        };
+        let conclusion = if total_conflicts > 0 {
+            "failure"
+        } else if incomplete {
+            if options.fail_on_incomplete {
+                "failure"
+            } else {
+                "neutral"
+            }
+        } else {
+            "success"
+        };
+        let state = if total_conflicts > 0 {
+            "failure"
+        } else if incomplete {
+            if options.fail_on_incomplete {
+                "failure"
+            } else {
+                "error"
+            }
+        } else {
+            "success"
+        };
+        (t, s, conclusion, state)
     };
 
     let mut details_lines = Vec::new();
@@ -3531,22 +3651,11 @@ pub fn build_radar_check_request(
 
     let (endpoint, payload) = match target {
         RadarCheckTarget::CheckRun => {
-            let conclusion = if total_conflicts > 0 {
-                "failure"
-            } else if incomplete {
-                if options.fail_on_incomplete {
-                    "failure"
-                } else {
-                    "neutral"
-                }
-            } else {
-                "success"
-            };
             let mut body = serde_json::json!({
                 "name": name,
                 "head_sha": sha,
                 "status": "completed",
-                "conclusion": conclusion,
+                "conclusion": check_conclusion,
                 "output": {
                     "title": title,
                     "summary": summary,
@@ -3566,22 +3675,11 @@ pub fn build_radar_check_request(
             )
         }
         RadarCheckTarget::CommitStatus => {
-            let state = if total_conflicts > 0 {
-                "failure"
-            } else if incomplete {
-                if options.fail_on_incomplete {
-                    "failure"
-                } else {
-                    "error"
-                }
-            } else {
-                "success"
-            };
             // GitHub Commit Status description has a 140-character limit.
             let description = truncate_chars(&summary, 140);
             let mut body = serde_json::json!({
                 "context": name,
-                "state": state,
+                "state": status_state,
                 "description": description,
             });
             if let Some(url) = options
@@ -5216,6 +5314,81 @@ mod tests {
             {"conclusion": "SUCCESS"}, {"weird": 1}
         ]));
         assert_eq!(summarize_checks(&mixed), "unknown");
+    }
+
+    /// Regression: an unrecognized state used to fall through as passing, and a
+    /// JSON `null` conclusion hid the `status` that says the run is in flight.
+    #[test]
+    fn unrecognized_and_null_check_states_fail_closed() {
+        let bogus = Some(serde_json::json!([{"status": "COMPLETED", "conclusion": "BOGUS_STATE"}]));
+        assert_eq!(summarize_checks(&bogus), "unknown");
+        let bogus_beside_pass = Some(serde_json::json!([
+            {"conclusion": "SUCCESS"},
+            {"state": "MYSTERY"}
+        ]));
+        assert_eq!(summarize_checks(&bogus_beside_pass), "unknown");
+        let in_progress = Some(serde_json::json!([{"status": "IN_PROGRESS", "conclusion": null}]));
+        assert_eq!(summarize_checks(&in_progress), "pending");
+        let requested = Some(serde_json::json!([{"status": "REQUESTED", "conclusion": null}]));
+        assert_eq!(summarize_checks(&requested), "pending");
+        let all_null = Some(serde_json::json!([{"status": null, "conclusion": null}]));
+        assert_eq!(summarize_checks(&all_null), "unknown");
+        for conclusion in [serde_json::Value::Null, serde_json::json!("")] {
+            let ended = Some(serde_json::json!([
+                {"status": "COMPLETED", "conclusion": conclusion},
+                {"status": "COMPLETED", "conclusion": "SUCCESS"}
+            ]));
+            assert_eq!(summarize_checks(&ended), "unknown", "{conclusion}");
+        }
+        let skipped_neutral = Some(serde_json::json!([
+            {"status": "COMPLETED", "conclusion": "SKIPPED"},
+            {"status": "COMPLETED", "conclusion": "NEUTRAL"},
+            {"status": "COMPLETED", "conclusion": "SUCCESS"}
+        ]));
+        assert_eq!(summarize_checks(&skipped_neutral), "success");
+    }
+
+    /// The list of checks and the summary above it read the same states the same way.
+    #[test]
+    fn a_completed_check_with_no_conclusion_is_not_a_pass() {
+        let bucket = |check: serde_json::Value| {
+            parse_check_runs(&Some(serde_json::json!([check])))[0]
+                .bucket
+                .clone()
+        };
+        for conclusion in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!(" "),
+        ] {
+            let check = serde_json::json!({"status": "COMPLETED", "conclusion": conclusion});
+            assert_eq!(bucket(check), "unknown", "{conclusion}");
+        }
+        for (check, expected) in [
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "SUCCESS"}),
+                "pass",
+            ),
+            (serde_json::json!({"state": "SUCCESS"}), "pass"),
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "NEUTRAL"}),
+                "skipping",
+            ),
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "STALE"}),
+                "fail",
+            ),
+            (
+                serde_json::json!({"status": "IN_PROGRESS", "conclusion": ""}),
+                "pending",
+            ),
+            (
+                serde_json::json!({"status": "COMPLETED", "conclusion": "NEW"}),
+                "unknown",
+            ),
+        ] {
+            assert_eq!(bucket(check.clone()), expected, "{check}");
+        }
     }
 
     #[test]
@@ -8067,6 +8240,7 @@ mod non_ascii_tail_tests {
             odb_merge_conflicts: Vec::new(),
             truncated: false,
             scan_errors: Vec::new(),
+            gate_verdict: None,
         };
         let opts = RadarCheckOptions::default();
 
@@ -8149,6 +8323,64 @@ mod non_ascii_tail_tests {
         )
         .expect("colliding commit status");
         assert_eq!(fail_cs.payload["state"], "failure");
+
+        // 2b. Report with `gate_verdict` from `--fail-on odb`: advisory claim/semantic conflicts
+        //     publish as `success` without failing the PR check.
+        let mut advisory_only = base_report.clone();
+        advisory_only.claim_conflicts.push(ClaimConflict {
+            agent_a: "alice".into(),
+            branch_a: "feat/a".into(),
+            agent_b: "bob".into(),
+            branch_b: "feat/b".into(),
+            overlapping_files: vec!["src/main.rs".into()],
+            overlapping_symbols: vec!["run".into()],
+        });
+        advisory_only.semantic_conflicts.push(SemanticLaneConflict {
+            worktree_a: "/tmp/a".into(),
+            branch_a: Some("feat/a".into()),
+            worktree_b: "/tmp/b".into(),
+            branch_b: Some("feat/b".into()),
+            relation: "caller_callee_1hop".into(),
+            direct_dirty_node_overlap: 0,
+            caller_callee_linked_nodes: 1,
+        });
+        advisory_only.gate_verdict = Some(crate::engine::agent_bus::RadarGateVerdict {
+            fail_on: vec!["odb".to_string()],
+            fail_on_incomplete: false,
+            failed_layers: Vec::new(),
+            blocking_conflicts: 0,
+            advisory_conflicts: 2,
+            blocking_by_layer: crate::engine::agent_bus::RadarLayerCounts::default(),
+            advisory_by_layer: crate::engine::agent_bus::RadarLayerCounts {
+                claim: 1,
+                semantic: 1,
+                odb: 0,
+            },
+            incomplete: false,
+            decision: crate::engine::agent_bus::RadarGateDecision::Pass,
+        });
+        let adv_cr = build_radar_check_request(
+            &remote,
+            sha,
+            &advisory_only,
+            RadarCheckTarget::CheckRun,
+            &opts,
+        )
+        .expect("advisory check run");
+        assert_eq!(adv_cr.payload["conclusion"], "success");
+        assert!(adv_cr.payload["output"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("advisory"));
+        let adv_cs = build_radar_check_request(
+            &remote,
+            sha,
+            &advisory_only,
+            RadarCheckTarget::CommitStatus,
+            &opts,
+        )
+        .expect("advisory commit status");
+        assert_eq!(adv_cs.payload["state"], "success");
 
         // 3. Incomplete report -> `neutral` / `error` by default, `failure` when fail_on_incomplete=true.
         let mut incomplete = base_report;
@@ -8239,6 +8471,7 @@ mod non_ascii_tail_tests {
             }],
             truncated: false,
             scan_errors: Vec::new(),
+            gate_verdict: None,
         };
         let opts = RadarCheckOptions::default();
 

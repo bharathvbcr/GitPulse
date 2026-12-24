@@ -123,6 +123,7 @@ const statusLoad = (fresh: boolean, degraded = !fresh): DevmapCliStatus => ({
   status: {
     is_fresh: fresh,
     schema_outdated: false,
+    // Invented on purpose: the panel shows these and compares nothing.
     schema_version: 99,
     expected_schema_version: 99,
     generation_id: 12,

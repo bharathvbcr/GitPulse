@@ -337,6 +337,7 @@
   import {
     buildFilePatchForHunk,
     buildFilePatchFromLines,
+    shownIndexId,
   } from "../diff/patchBuilder";
   import {
     buildSplitRows,
@@ -1439,11 +1440,12 @@
   /** Last commit this effect asked for. A plain `let`, never $state. */
   let fetchedFor: string | null = null;
   let filesGuard: AsyncGuard | null = null;
+  const selectedCommitParentIndex = $derived($repoStore.selectedCommitParentIndex);
 
   $effect(() => {
     const repo = $currentRepoPath;
     const commitId = currentCommitId;
-    const parentIndex = $repoStore.selectedCommitParentIndex;
+    const parentIndex = selectedCommitParentIndex;
     const fetchKey = commitId ? `${commitId}:${parentIndex ?? 1}` : null;
     void filesRetry;
     // Nothing to fetch when there is no commit, when the graph store's
@@ -2198,7 +2200,7 @@
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
     if (!patch) return;
-    const outcome = await repoStore.stageSelectivePatch(patch, !isStaged);
+    const outcome = await repoStore.stageSelectivePatch(patch, !isStaged, shownIndexId(lines, !isStaged));
     if (!outcome.ok) return;
     selectedLines = new Set();
   }
@@ -2231,7 +2233,7 @@
     if (stagingBlocked || !$repoStore.selectedFilePath || selectedLines.size === 0) return;
     const patch = buildFilePatchFromLines(lines, $repoStore.selectedFilePath, selectedLines);
     if (!patch) return;
-    const outcome = await repoStore.stageSelectivePatch(patch, isStaging);
+    const outcome = await repoStore.stageSelectivePatch(patch, isStaging, shownIndexId(lines, isStaging));
     if (!outcome.ok) return;
     selectedLines = new Set();
   }

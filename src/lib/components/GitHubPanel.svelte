@@ -128,7 +128,7 @@
   import { runTimelineRow, runTimelineRows } from "../github/runLifecycle";
   import { anyInFlight } from "../delivery/transitions";
   import { createLivePoll, type LiveState } from "../delivery/livePoll";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
   import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
@@ -269,7 +269,7 @@
   }
 
   $effect(() => {
-    const repoPath = $repoStore.currentPath;
+    const repoPath = $currentRepoPath;
     const prs = ctx?.pull_requests ?? [];
     if (!repoPath || prs.length === 0) {
       prTriageBatchGuard?.cancel();
@@ -365,7 +365,7 @@
   }
 
   $effect(() => {
-    const repoPath = $repoStore.currentPath;
+    const repoPath = $currentRepoPath;
     const prs = ctx?.pull_requests ?? [];
     if (!repoPath || prs.length === 0) {
       lastPrOrderSig = "";
@@ -447,9 +447,11 @@
   let fetchedAt = $state<number | null>(null);
   /** Ticks the relative stamp without refetching anything. */
   let clockTick = $state(Date.now());
+  const surface = createSurfaceActivity(() => $interfaceStore.globalSurface === "repository");
+
   // Visibility-aware: a ticker whose only job is to re-render a relative
-  // stamp must not wake the renderer behind other windows.
-  $effect(() => createAdaptiveTimer(() => (clockTick = Date.now()), 30_000));
+  // stamp must not wake the renderer behind other windows or global surfaces.
+  $effect(() => surface.createAdaptiveTimer(() => (clockTick = Date.now()), 30_000, { immediate: true }));
   // One read a minute while the pane is on screen and the window is in front;
   // the timer itself pauses behind other windows. Switching to another Work
   // section unmounts the pane, but the global Tasks, Agents and Fleet surfaces
@@ -457,7 +459,7 @@
   $effect(() => {
     const repo = $currentRepoPath;
     if (!repo || $interfaceStore.globalSurface !== "repository") return;
-    return createAdaptiveTimer(() => void refreshQuietly(repo), BACKGROUND_REFRESH_MS);
+    return surface.createAdaptiveTimer(() => void refreshQuietly(repo), BACKGROUND_REFRESH_MS);
   });
   const fetchedAgo = $derived(
     fetchedAt === null ? "" : relativeAge(new Date(fetchedAt).toISOString(), clockTick),
@@ -559,7 +561,7 @@
     // this one fires every second, and `liveState` stays "live" while the
     // window is hidden — the poll's own timer stops, but this ticker would
     // not have.
-    return createAdaptiveTimer(() => (timelineNow = Date.now()), 1_000);
+    return surface.createAdaptiveTimer(() => (timelineNow = Date.now()), 1_000, { immediate: true });
   });
 
   function clearPrFilter() {

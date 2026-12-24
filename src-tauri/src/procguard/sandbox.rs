@@ -868,13 +868,16 @@ mod tests {
             "bwrap-flood",
             "i=0; while [ $i -lt 4096 ]; do printf '%064d\\n' 0; i=$((i+1)); done; exit 3",
         );
+        // One reading of the host's load for both, so the limit stays below the
+        // timeout it is told apart from.
+        let second = crate::test_support::coverage_relaxed(Duration::from_secs(1));
         let started = std::time::Instant::now();
-        let err = run_bounded_launcher_probe("bwrap", &flood, &[], Duration::from_secs(5))
+        let err = run_bounded_launcher_probe("bwrap", &flood, &[], second * 5)
             .expect_err("a launcher that exits 3 fails the probe");
         assert!(!err.transient, "a launcher's own failure is its verdict");
         let err = err.message;
         assert!(
-            started.elapsed() < Duration::from_secs(4),
+            started.elapsed() < second * 4,
             "the probe waited for its timeout instead of draining: {err}"
         );
         assert!(!err.contains("timed out"), "{err}");

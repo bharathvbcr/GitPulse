@@ -6,6 +6,7 @@ mod ancestors;
 /// The door `benches/watcher.rs` measures the event classifier through.
 #[doc(hidden)]
 pub mod bench_seam;
+pub(crate) mod budget_controller;
 pub(crate) mod common_dir_hub;
 pub mod debouncer;
 pub(crate) mod filter;
@@ -134,13 +135,20 @@ pub struct WatcherState {
     /// watches installed via [`scan_watch::install`]) onto 1 native stream per
     /// shared parent directory.
     mux: Arc<multiplexer::WorktreeWatchMultiplexer>,
+    /// Shared priority-tiered budget controller coordinating Tier 1 foreground
+    /// tab, Tier 2 background tab, and Tier 3 scan-watch budgets and Linux
+    /// descriptor reclamation.
+    controller: Arc<budget_controller::WatcherBudgetController>,
 }
 
 impl Default for WatcherState {
     fn default() -> Self {
+        let mux = multiplexer::WorktreeWatchMultiplexer::new();
+        let controller = Arc::clone(mux.controller());
         Self {
             sessions: std::sync::Arc::new(Mutex::new(HashMap::new())),
-            mux: multiplexer::WorktreeWatchMultiplexer::new(),
+            mux,
+            controller,
         }
     }
 }
@@ -343,6 +351,24 @@ impl WatcherState {
         Arc::clone(&self.mux)
     }
 
+    /// Shared [`budget_controller::WatcherBudgetController`] coordinating
+    /// priority tiers across `WatcherState`, `ScanWatches`, and
+    /// `WorktreeWatchMultiplexer`.
+    pub(crate) fn controller(&self) -> Arc<budget_controller::WatcherBudgetController> {
+        Arc::clone(&self.controller)
+    }
+
+    /// Marks `key` (a canonical worktree path) as the active Tier 1 foreground
+    /// tab, demoting other open tabs to Tier 2.
+    #[allow(dead_code)]
+    pub(crate) fn set_foreground_tab(&self, key: Option<&str>) {
+        self.controller.set_foreground(key.map(ToOwned::to_owned));
+        if let Some(active) = key {
+            self.mux
+                .set_tab_tier(active, budget_controller::WatchTier::ForegroundTab);
+        }
+    }
+
     /// Number of active multiplexed native stream groups used by tab watches
     /// in this state.
     pub(crate) fn stream_count(&self) -> usize {
@@ -498,10 +524,16 @@ impl IgnoreRules {
         }
     }
 
+    /// Folded, `/`-separated ignored directory prefixes discovered by
+    /// [`Self::load`].
+    pub(crate) fn prefixes(&self) -> &HashSet<String> {
+        &self.prefixes
+    }
+
     /// One bounded `git ls-files` for directories the ignore rules already cover.
     /// A failed or truncated query keeps the built-in build-dir names and
     /// records why: it does not pretend the tree was scanned and found clean.
-    fn load(repo: &Path) -> Self {
+    pub(crate) fn load(repo: &Path) -> Self {
         match git_text_with_timeout(
             repo,
             &[
@@ -3541,8 +3573,9 @@ mod tests {
         thread::sleep(DEBOUNCE_QUIET + Duration::from_millis(100));
 
         // 2. A .git-only write still triggers through the recursive watch.
-        //    Retry-bounded for the same reason as above; each attempt uses a
-        //    fresh name inside `.git` so no state carries between attempts.
+        //    Retry-bounded for the same reason as above; each attempt writes
+        //    fresh content. The file is one the filter passes on: names it does
+        //    not know inside the git directory are dropped as noise.
         //    `.git` writes are not listed in `paths`, so a probe cannot be
         //    named: the predicate ignores it and ANY GitState callback
         //    satisfies it, including a stray one from earlier setup. The
@@ -3553,7 +3586,7 @@ mod tests {
             &rx,
             PRIME_DEADLINE,
             "gitpulse-probe",
-            |name| std::fs::write(root.join(".git").join(name), "x").unwrap(),
+            |name| std::fs::write(root.join(".git/MERGE_HEAD"), name).unwrap(),
             |payload, _| payload.change.kinds.contains(&ChangeKind::GitState),
         );
         assert!(
@@ -5211,8 +5244,8 @@ mod tests {
     }
 
     /// The leaf-name rules target transient FILES: a directory whose name
-    /// matches the deny list (`gc.log*`, `*.lock`, ...) must still fire
-    /// repo-changed when it appears inside the git directory.
+    /// matches the deny list (`gc.log*`, ...) must still fire repo-changed when
+    /// it appears among the refs, where it is the first part of a branch name.
     #[test]
     fn watch_loop_directory_named_like_noise_still_triggers() {
         let temp = TempDir::new().unwrap();
@@ -5223,7 +5256,8 @@ mod tests {
         let dir_deadline = Instant::now() + PRIME_DEADLINE;
         let mut n = 0u32;
         loop {
-            std::fs::create_dir_all(git_dir.join(format!("gc.log.attempt-{n}"))).unwrap();
+            std::fs::create_dir_all(git_dir.join(format!("refs/heads/gc.log.attempt-{n}")))
+                .unwrap();
             n += 1;
             if rx
                 .recv_timeout(DEBOUNCE_QUIET + Duration::from_millis(200))
@@ -5233,7 +5267,7 @@ mod tests {
             }
             assert!(
                 Instant::now() < dir_deadline,
-                "directory creation inside .git must not be swallowed by the noise filter \
+                "directory creation among the refs must not be swallowed by the noise filter \
                  ({n} attempts within {PRIME_DEADLINE:?})"
             );
         }
@@ -6274,7 +6308,7 @@ mod tests {
 
     // ---- The recursive worktree-root watch (macOS) ---------------------------
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + PRIME_DEADLINE;
         while !condition() {
@@ -6788,8 +6822,11 @@ mod tests {
         });
     }
 
-    /// Any event at all ends the skip: a plain edit, a write into an ignored
-    /// directory, and a touch of git-internal noise.
+    /// Any event that could change a status ends the skip: a plain edit, a
+    /// write into an ignored directory, and a change of this checkout's own Git
+    /// state. A lock file inside the git directory is none of those and leaves
+    /// it, or every idle sibling of a busy worktree would read again
+    /// (`EventFilter::is_ignorable_common_dir_event`).
     #[cfg(target_os = "macos")]
     #[test]
     fn any_event_at_all_makes_the_next_poll_read() {
@@ -6810,8 +6847,8 @@ mod tests {
                 ("a write into an ignored directory", |root| {
                     std::fs::write(root.join("out/build.o"), "x").unwrap()
                 }),
-                ("git-internal noise", |root| {
-                    std::fs::write(root.join(".git/index.lock"), "").unwrap()
+                ("this checkout's merge state", |root| {
+                    std::fs::write(root.join(".git/MERGE_HEAD"), "").unwrap()
                 }),
             ];
             for (what, act) in cases {
@@ -6828,6 +6865,63 @@ mod tests {
                 poll(state, path);
                 assert_eq!(reads_of(reads), before + 1, "and the read is kept again");
             }
+            wait_for_a_still_epoch(filter.skip());
+            let (epoch, before) = (filter.skip().epoch_now(), reads_of(reads));
+            std::fs::write(root.join(".git/index.lock"), "").unwrap();
+            thread::sleep(Duration::from_millis(1500));
+            assert_eq!(filter.skip().epoch_now(), epoch, "a lock file");
+            poll(state, path);
+            assert_eq!(reads_of(reads), before, "a lock file reads nothing");
+            // The same stream was alive all along: what comes after is seen.
+            std::fs::write(root.join("after.txt"), "x").unwrap();
+            wait_for("an edit after the lock file", || {
+                filter.skip().epoch_now() != epoch
+            });
+            poll(state, path);
+            assert_eq!(reads_of(reads), before + 1);
+        });
+    }
+
+    /// With real Git: a stash and a linked worktree added, switched and removed
+    /// elsewhere refresh this checkout, and its sibling staging a file does not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stashes_and_linked_worktrees_refresh_and_a_siblings_index_does_not() {
+        watched_repo_counting_status_reads(|state, path, root, _| {
+            std::fs::write(root.join("a.txt"), "one\n").unwrap();
+            git_in(root, &["add", "a.txt"]);
+            git_in(root, &["commit", "-m", "seed"]);
+            let elsewhere = TempDir::new().unwrap();
+            let sibling = elsewhere.path().join("sibling");
+            let named = sibling.to_string_lossy().into_owned();
+            start_watch_inner(state, path.to_string(), |_| {}).unwrap();
+            let filter = skip_of(state, path);
+            let moves = |what: &str, act: &dyn Fn()| {
+                wait_for_a_still_epoch(filter.skip());
+                let epoch = filter.skip().epoch_now();
+                act();
+                wait_for(what, || filter.skip().epoch_now() != epoch);
+            };
+            moves("a worktree added", &|| {
+                git_in(root, &["worktree", "add", "--detach", &named]);
+            });
+            // Made in the sibling, so this checkout's files stay as they are.
+            std::fs::write(sibling.join("a.txt"), "two\n").unwrap();
+            moves("a stash made in the sibling", &|| {
+                git_in(&sibling, &["stash", "push"]);
+            });
+            moves("the sibling's HEAD", &|| {
+                git_in(&sibling, &["checkout", "-b", "topic"]);
+            });
+            wait_for_a_still_epoch(filter.skip());
+            let epoch = filter.skip().epoch_now();
+            std::fs::write(sibling.join("b.txt"), "b\n").unwrap();
+            git_in(&sibling, &["add", "b.txt"]);
+            thread::sleep(Duration::from_millis(1500));
+            assert_eq!(filter.skip().epoch_now(), epoch, "a sibling's index");
+            moves("a worktree removed", &|| {
+                git_in(root, &["worktree", "remove", "--force", &named]);
+            });
         });
     }
 
@@ -7233,9 +7327,9 @@ mod tests {
         );
     }
 
-    /// Linux and Windows: the root watch is not recursive, so nothing can show
-    /// a worktree unchanged and every poll reads.
-    #[cfg(not(target_os = "macos"))]
+    /// Linux: inotify also reports each file that is opened, so a poll's own read counts
+    /// as an event and the next poll reads again.
+    #[cfg(target_os = "linux")]
     #[test]
     fn without_a_recursive_root_watch_every_poll_reads() {
         watched_repo_counting_status_reads(|state, path, _, reads| {
@@ -7244,6 +7338,29 @@ mod tests {
                 poll(state, path);
             }
             assert_eq!(reads_of(reads), 4);
+        });
+    }
+
+    /// Windows: one kernel-recursive stream covers a tab's worktree (see
+    /// [`multiplexer`]), so an idle poll starts no Git, and an edit below the top level
+    /// is read by the next poll, long before a kept read would be too old to serve.
+    #[cfg(windows)]
+    #[test]
+    fn an_idle_poll_is_skipped_until_a_nested_edit_is_seen() {
+        watched_repo_counting_status_reads(|state, path, root, reads| {
+            let nested = root.join("src").join("deep");
+            std::fs::create_dir_all(&nested).unwrap();
+            start_watch_inner(state, path.to_string(), |_| {}).unwrap();
+            // Events of making the fixture may still arrive.
+            wait_for("a poll that needs no read", || {
+                let before = reads_of(reads);
+                assert!(poll(state, path).is_empty());
+                reads_of(reads) == before
+            });
+            std::fs::write(nested.join("edited.rs"), "x").unwrap();
+            wait_for("a poll that sees the nested edit", || {
+                !poll(state, path).is_empty()
+            });
         });
     }
 

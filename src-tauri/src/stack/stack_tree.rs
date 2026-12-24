@@ -10,6 +10,9 @@ use std::collections::{HashMap, HashSet};
 pub struct StackBranchMeta {
     pub parent_branch: String,
     pub base_oid: Option<String>,
+    /// Saved while several branches were on its commit and this one was not known
+    /// to be the branch. It says where that commit was cut, and nothing more.
+    pub one_of_several: bool,
 }
 
 /// Parsed local stack config: parented branch metadata and all recorded base OIDs.
@@ -64,6 +67,7 @@ pub fn parse_stack_metadata_with_bases(entries: &HashMap<String, String>) -> Par
             StackBranchMeta {
                 parent_branch,
                 base_oid,
+                one_of_several: false,
             },
         );
     }
@@ -163,6 +167,56 @@ fn persisted_parent_is_valid<'a>(
     None
 }
 
+/// Whether `branch` sits on `on`, directly or over others, going by `parents`.
+fn sits_on(parents: &HashMap<&str, &str>, branch: &str, on: &str) -> bool {
+    let mut at = branch;
+    for _ in 0..=parents.len() {
+        if at == on {
+            return true;
+        }
+        match parents.get(at) {
+            Some(parent) => at = parent,
+            None => return false,
+        }
+    }
+    // More steps than there are branches is a loop, and nothing goes onto one.
+    true
+}
+
+fn first_parent<'a>(
+    commit_parents: &'a HashMap<String, Vec<String>>,
+    commit: &str,
+) -> Option<&'a str> {
+    commit_parents.get(commit)?.first().map(String::as_str)
+}
+
+/// How many first parents the tip of each of `branches` has, as far as
+/// `commit_parents` goes. Two tips on one line of history are in the right order.
+fn first_parent_depths<'a>(
+    branches: &[&str],
+    branch_tips: &'a HashMap<String, String>,
+    commit_parents: &'a HashMap<String, Vec<String>>,
+) -> HashMap<&'a str, usize> {
+    let mut depths: HashMap<&str, usize> = HashMap::new();
+    for branch in branches {
+        let mut line = Vec::new();
+        let mut at = Some(branch_tips[*branch].as_str());
+        while let Some(commit) = at.filter(|commit| !depths.contains_key(commit)) {
+            // Known from here on, so that a loop in the input ends too.
+            depths.insert(commit, 0);
+            line.push(commit);
+            at = first_parent(commit_parents, commit);
+        }
+        let mut below = at.map(|commit| depths[commit]);
+        for commit in line.into_iter().rev() {
+            let depth = below.map_or(0, |depth| depth + 1);
+            depths.insert(commit, depth);
+            below = Some(depth);
+        }
+    }
+    depths
+}
+
 fn ahead_count_to_parent(
     tip_id: &str,
     parent_tip: &str,
@@ -204,6 +258,8 @@ impl StackTreeEngine {
     /// into O(depth + tips). Ties resolve deterministically: the default
     /// branch wins, otherwise the lexicographically smallest name — where the
     /// old scan depended on HashMap iteration order.
+    ///
+    /// Following the parents from any branch always ends.
     pub fn build_stack_hierarchy(
         branch_tips: &HashMap<String, String>, // branch_name -> commit_id
         commit_parents: &HashMap<String, Vec<String>>, // commit_id -> parents
@@ -227,120 +283,102 @@ impl StackTreeEngine {
         default_branch: &str,
         persisted_meta: &HashMap<String, StackBranchMeta>,
     ) -> Vec<StackedBranchNode> {
-        // One pass builds tip -> owning branch, so the per-branch walk is a
-        // hash lookup instead of a scan over every tip at every step. Ties
-        // (two branches on one commit) resolve deterministically: the default
-        // branch wins, otherwise the lexicographically smallest name.
-        let mut tip_owner: HashMap<&str, &str> = HashMap::with_capacity(branch_tips.len());
+        // A valid record is taken as it is. These never form a loop.
+        let mut parents: HashMap<&str, &str> = HashMap::with_capacity(branch_tips.len());
+        let mut ahead: HashMap<&str, usize> = HashMap::with_capacity(branch_tips.len());
+        let mut unrecorded: Vec<&str> = Vec::new();
         for (name, tip) in branch_tips {
-            match tip_owner.get(tip.as_str()) {
-                None => {
-                    tip_owner.insert(tip.as_str(), name.as_str());
+            if name == default_branch {
+                continue;
+            }
+            match persisted_parent_is_valid(name, default_branch, branch_tips, persisted_meta) {
+                Some(meta) => {
+                    let parent = meta.parent_branch.as_str();
+                    let base = meta.base_oid.as_deref();
+                    let count =
+                        ahead_count_to_parent(tip, &branch_tips[parent], base, commit_parents);
+                    parents.insert(name, parent);
+                    ahead.insert(name, count);
                 }
-                Some(&existing) => {
-                    let better = name == default_branch
-                        || (existing != default_branch && name.as_str() < existing);
-                    if better {
-                        tip_owner.insert(tip.as_str(), name.as_str());
-                    }
+                None => unrecorded.push(name),
+            }
+        }
+
+        // The branches on each commit, so that a walk looks a commit up instead of
+        // scanning every tip at every step. The first of them owns the commit: the
+        // default branch, otherwise the lexicographically smallest name of those
+        // that are not recorded on another one there.
+        let mut on_commit: HashMap<&str, Vec<&str>> = HashMap::with_capacity(branch_tips.len());
+        for (name, tip) in branch_tips {
+            on_commit.entry(tip).or_default().push(name);
+        }
+        let mut place: HashMap<&str, usize> = HashMap::with_capacity(branch_tips.len());
+        for (tip, names) in &mut on_commit {
+            names.sort_by_key(|name| {
+                let recorded_on = parents
+                    .get(name)
+                    .and_then(|parent| branch_tips.get(*parent));
+                let sits_on_twin = recorded_on.is_some_and(|parent_tip| parent_tip == tip);
+                (*name != default_branch, sits_on_twin, *name)
+            });
+            place.extend(names.iter().enumerate().map(|(at, name)| (*name, at)));
+        }
+
+        // The rest is inferred from the first-parent history: the first branch met on
+        // the way down that does not itself sit on the one being placed. A record can
+        // point upwards, so without that two branches could each sit on the other,
+        // and with everything above them on nothing. From the top down, because then
+        // it is the lower branch that passes over such a record: `feat` on `b` on a
+        // backup recorded on `feat` becomes `feat` on `b`, and `b` on what is below.
+        let depths = first_parent_depths(&unrecorded, branch_tips, commit_parents);
+        unrecorded.sort_by_key(|name| {
+            let tip = branch_tips[*name].as_str();
+            let last_first = std::cmp::Reverse(place[name]);
+            (std::cmp::Reverse(depths[tip]), tip, last_first)
+        });
+        for name in unrecorded {
+            let mut commit = branch_tips[name].as_str();
+            let mut visited: HashSet<&str> = HashSet::from([commit]);
+            let mut count = 0usize;
+            loop {
+                // On its own commit only those before it: the first one owns that.
+                let found = on_commit
+                    .get(commit)
+                    .into_iter()
+                    .flatten()
+                    .take_while(|other| **other != name)
+                    .find(|other| !sits_on(&parents, other, name));
+                if let Some(&parent) = found {
+                    parents.insert(name, parent);
+                    ahead.insert(name, count);
+                    break;
                 }
+                // Exhausting the chain means no discoverable base: reporting none is
+                // honest; grafting onto the default branch with the whole depth as
+                // "ahead" invented hierarchy that does not exist in git.
+                let Some(next) = first_parent(commit_parents, commit) else {
+                    break;
+                };
+                if count == MAX_FIRST_PARENT_WALK || !visited.insert(next) {
+                    break;
+                }
+                count += 1;
+                commit = next;
             }
         }
 
         let mut names: Vec<&String> = branch_tips.keys().collect();
         names.sort();
-
-        let mut nodes = Vec::with_capacity(names.len());
-        for branch_name in names {
-            let tip_id = &branch_tips[branch_name.as_str()];
-            if branch_name == default_branch {
-                nodes.push(StackedBranchNode {
-                    branch_name: branch_name.clone(),
-                    tip_commit_id: tip_id.clone(),
-                    parent_branch_name: None,
-                    child_branch_names: Vec::new(),
-                    commit_count_ahead_of_parent: 0,
-                });
-                continue;
-            }
-
-            if let Some(meta) =
-                persisted_parent_is_valid(branch_name, default_branch, branch_tips, persisted_meta)
-            {
-                let parent_tip = &branch_tips[meta.parent_branch.as_str()];
-                let ahead = ahead_count_to_parent(
-                    tip_id,
-                    parent_tip,
-                    meta.base_oid.as_deref(),
-                    commit_parents,
-                );
-                nodes.push(StackedBranchNode {
-                    branch_name: branch_name.clone(),
-                    tip_commit_id: tip_id.clone(),
-                    parent_branch_name: Some(meta.parent_branch.clone()),
-                    child_branch_names: Vec::new(),
-                    commit_count_ahead_of_parent: ahead,
-                });
-                continue;
-            }
-
-            // Twin branches share a tip: when another branch owns THIS tip,
-            // the relationship is "based on that owner, zero ahead". The
-            // check must happen before any walk — stepping to first_parent
-            // first would skip past the sibling entirely and report a
-            // grandparent base with an inflated count.
-            if let Some(owner) = tip_owner.get(tip_id.as_str()) {
-                if *owner != branch_name.as_str() {
-                    nodes.push(StackedBranchNode {
-                        branch_name: branch_name.clone(),
-                        tip_commit_id: tip_id.clone(),
-                        parent_branch_name: Some((*owner).to_string()),
-                        child_branch_names: Vec::new(),
-                        commit_count_ahead_of_parent: 0,
-                    });
-                    continue;
-                }
-            }
-
-            // Walk first-parent history until landing on another branch's
-            // literal tip. Exhausting the chain means no discoverable base:
-            // reporting none is honest; grafting onto the default branch with
-            // the whole depth as "ahead" invented hierarchy that does not
-            // exist in git.
-            let mut current: &str = tip_id;
-            let mut count = 0usize;
-            let mut parent_branch: Option<String> = None;
-            let mut visited = std::collections::HashSet::new();
-            visited.insert(current.to_string());
-
-            for _ in 0..MAX_FIRST_PARENT_WALK {
-                let Some(parents) = commit_parents.get(current) else {
-                    break;
-                };
-                let Some(first_parent) = parents.first() else {
-                    break;
-                };
-                if !visited.insert(first_parent.clone()) {
-                    break;
-                }
-                count += 1;
-                if let Some(owner) = tip_owner.get(first_parent.as_str()) {
-                    if *owner != branch_name.as_str() {
-                        parent_branch = Some((*owner).to_string());
-                        break;
-                    }
-                }
-                current = first_parent.as_str();
-            }
-
-            nodes.push(StackedBranchNode {
-                branch_name: branch_name.clone(),
-                tip_commit_id: tip_id.clone(),
-                parent_branch_name: parent_branch.clone(),
+        let mut nodes: Vec<StackedBranchNode> = names
+            .into_iter()
+            .map(|name| StackedBranchNode {
+                branch_name: name.clone(),
+                tip_commit_id: branch_tips[name].clone(),
+                parent_branch_name: parents.get(name.as_str()).map(|p| (*p).to_string()),
                 child_branch_names: Vec::new(),
-                commit_count_ahead_of_parent: if parent_branch.is_some() { count } else { 0 },
-            });
-        }
+                commit_count_ahead_of_parent: ahead.get(name.as_str()).copied().unwrap_or(0),
+            })
+            .collect();
 
         let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
         for node in &nodes {
@@ -405,6 +443,149 @@ impl StackTreeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A backup recorded on its branch, with a name that sorts first. The branch used
+    /// to be put on the backup and the backup on the branch, and neither on `main`.
+    #[test]
+    fn a_branch_never_sits_on_one_that_is_recorded_on_it() {
+        let tips = [("main", "m"), ("bak", "b"), ("feat", "b")];
+        let tips = tips.map(|(name, tip)| (name.to_string(), tip.to_string()));
+        let parents = [("b", vec!["m".to_string()]), ("m", vec![])];
+        let recorded = StackBranchMeta {
+            parent_branch: "feat".to_string(),
+            base_oid: Some("b".to_string()),
+            one_of_several: false,
+        };
+        let nodes = StackTreeEngine::build_stack_hierarchy_with_metadata(
+            &HashMap::from(tips),
+            &HashMap::from(parents.map(|(id, of)| (id.to_string(), of))),
+            "main",
+            &HashMap::from([("bak".to_string(), recorded)]),
+        );
+        let parent = |name: &str| {
+            let node = nodes.iter().find(|node| node.branch_name == name);
+            node.unwrap().parent_branch_name.as_deref()
+        };
+        assert_eq!(parent("feat"), Some("main"));
+        assert_eq!(parent("bak"), Some("feat"));
+    }
+
+    /// `parents[i]` is the first parent of commit `i`; branches are on commits by
+    /// number, and `recorded` are pairs of a branch and its recorded parent.
+    fn tree(
+        parents: &[Option<usize>],
+        tips: &[(&str, usize)],
+        recorded: &[(&str, &str)],
+    ) -> HashMap<String, Option<String>> {
+        let id = |commit: usize| format!("c{commit}");
+        let mut history: HashMap<String, Vec<String>> = HashMap::new();
+        for (at, on) in parents.iter().enumerate() {
+            history.insert(id(at), on.iter().map(|on| id(*on)).collect());
+        }
+        let mut records: HashMap<String, StackBranchMeta> = HashMap::new();
+        for (branch, parent) in recorded {
+            let meta = StackBranchMeta {
+                parent_branch: parent.to_string(),
+                base_oid: None,
+                one_of_several: false,
+            };
+            records.insert(branch.to_string(), meta);
+        }
+        let mut branches: HashMap<String, String> = HashMap::new();
+        for (name, at) in tips {
+            branches.insert(name.to_string(), id(*at));
+        }
+        let nodes = StackTreeEngine::build_stack_hierarchy_with_metadata(
+            &branches, &history, "main", &records,
+        );
+        let edge = |node: StackedBranchNode| (node.branch_name, node.parent_branch_name);
+        nodes.into_iter().map(edge).collect()
+    }
+
+    /// A backup that is recorded on a branch further up used to pull everything in
+    /// between into a loop: the first branch met on the way down was the backup.
+    #[test]
+    fn a_record_that_points_upwards_leaves_nothing_on_a_loop() {
+        let line = [None, Some(0), Some(1), Some(2), Some(3)];
+        let expect = |tips: &[(&str, usize)], recorded: &[(&str, &str)], want: &[(&str, &str)]| {
+            let got = tree(&line, tips, recorded);
+            for (branch, parent) in want {
+                assert_eq!(got[*branch].as_deref(), Some(*parent), "{branch}: {got:?}");
+            }
+        };
+        // `feat` got one more commit after its backup was made.
+        expect(
+            &[("main", 0), ("a", 1), ("bak", 2), ("feat", 3), ("child", 4)],
+            &[("bak", "feat")],
+            &[("bak", "feat"), ("feat", "a"), ("child", "feat")],
+        );
+        // A ring of three over three commits.
+        expect(
+            &[("main", 0), ("x1", 1), ("x2", 2), ("x3", 3)],
+            &[("x1", "x3")],
+            &[("x1", "x3"), ("x3", "x2"), ("x2", "main")],
+        );
+        // Recorded on a later branch of the same stack.
+        expect(
+            &[("main", 0), ("a", 1), ("bak", 2), ("b", 3), ("c", 4)],
+            &[("bak", "c")],
+            &[("bak", "c"), ("c", "b"), ("b", "a")],
+        );
+        // Another branch on the backup's commit is still a parent.
+        expect(
+            &[("main", 0), ("bak", 2), ("other", 2), ("feat", 3)],
+            &[("bak", "feat")],
+            &[("feat", "other"), ("other", "main")],
+        );
+    }
+
+    /// Whatever is recorded: following the parents ends for every branch, and a
+    /// branch with `main` in its history is placed.
+    #[test]
+    fn no_record_makes_a_loop() {
+        let mut seed: u64 = 0x5eed;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const NAMES: [&str; 7] = ["main", "a", "b", "c", "d", "e", "gone"];
+        for case in 0..5_000 {
+            let mut history = vec![None];
+            for at in 1..1 + below(8) {
+                let on = if below(3) == 0 { below(at) } else { at - 1 };
+                history.push(Some(on));
+            }
+            let branches = 2 + below(5);
+            let tips: Vec<(&str, usize)> = NAMES[..branches]
+                .iter()
+                .map(|name| (*name, below(history.len())))
+                .collect();
+            let mut recorded = Vec::new();
+            for name in &NAMES[1..branches] {
+                if below(2) == 0 {
+                    recorded.push((*name, NAMES[below(NAMES.len())]));
+                }
+            }
+            let got = tree(&history, &tips, &recorded);
+            let shown = format!("{case}: {history:?} {tips:?} {recorded:?} {got:?}");
+            for (branch, tip) in &tips {
+                let mut at = *branch;
+                for step in 0.. {
+                    assert!(step <= branches, "{branch} is on a loop, {shown}");
+                    let Some(parent) = got[at].as_deref() else {
+                        break;
+                    };
+                    at = parent;
+                }
+                let mut line = std::iter::successors(Some(*tip), |at| history[*at]);
+                if *branch != "main" && line.any(|commit| commit == tips[0].1) {
+                    assert!(got[*branch].is_some(), "{branch} is on nothing, {shown}");
+                }
+            }
+        }
+    }
 
     /// Agent-farm shape: many long-lived stacked branches over one spine.
     /// The tip index must keep this linear-ish; the old all-tips scan per
@@ -714,6 +895,7 @@ mod tests {
             StackBranchMeta {
                 parent_branch: "main".to_string(),
                 base_oid: Some("m1".to_string()),
+                one_of_several: false,
             },
         );
         persisted.insert(
@@ -721,6 +903,7 @@ mod tests {
             StackBranchMeta {
                 parent_branch: "feat-parent".to_string(),
                 base_oid: Some("p1".to_string()),
+                one_of_several: false,
             },
         );
         let nodes = StackTreeEngine::build_stack_hierarchy_with_metadata(
@@ -759,6 +942,7 @@ mod tests {
             StackBranchMeta {
                 parent_branch: "deleted-branch".to_string(),
                 base_oid: None,
+                one_of_several: false,
             },
         );
         // Cyclic edge feat-b -> feat-a with feat-a -> feat-b would loop; ensure fallback still works.
@@ -767,6 +951,7 @@ mod tests {
             StackBranchMeta {
                 parent_branch: "feat-a".to_string(),
                 base_oid: Some("a1".to_string()),
+                one_of_several: false,
             },
         );
         let nodes = StackTreeEngine::build_stack_hierarchy_with_metadata(
@@ -783,6 +968,7 @@ mod tests {
             StackBranchMeta {
                 parent_branch: "feat-b".to_string(),
                 base_oid: None,
+                one_of_several: false,
             },
         );
         let nodes_cycle = StackTreeEngine::build_stack_hierarchy_with_metadata(

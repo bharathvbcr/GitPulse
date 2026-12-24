@@ -63,6 +63,30 @@ export interface CheckoutOutcome {
   detached: boolean;
 }
 
+/**
+ * Mirrors the Rust `RestoreLoss` (engine/restore_loss.rs): the `output` of
+ * `cmd_restore_file_from_commit` when it restored nothing because a person has
+ * to see first what stands at the path.
+ */
+export interface RestoreLoss {
+  /** The file as it is called on disk, which may differ in case. */
+  path: string;
+  /** The index or `HEAD` holds this very content. */
+  saved: boolean;
+  tracked: boolean;
+  ignored: boolean;
+  /** Passed back as `confirmed`; anything changed since then asks again. */
+  token: string;
+}
+
+/** The `cause` of a restore outcome that waits for a yes to {@link RestoreLoss}. */
+export class RestoreNeedsConfirmation extends Error {
+  constructor(readonly loss: RestoreLoss) {
+    super(`Restoring would overwrite ${loss.path}`);
+    this.name = "RestoreNeedsConfirmation";
+  }
+}
+
 /** Mirrors the Rust `ResetMode` under `rename_all = "lowercase"`. */
 export type ResetMode = "soft" | "mixed" | "keep" | "hard";
 export type IndexAction = "stage" | "unstage";

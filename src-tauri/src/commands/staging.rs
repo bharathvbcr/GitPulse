@@ -4,6 +4,7 @@
 //! Index and commit commands: staging, selective patches, committing, discarding changes.
 
 use super::*;
+use crate::diff::IndexEntry;
 use crate::engine::git_writer::{CommitSessionContext, SecretPolicy};
 use crate::ipc_error::CommandError;
 
@@ -67,12 +68,14 @@ pub async fn cmd_change_index(
 pub async fn cmd_stage_selective_patch(
     repo_path: String,
     file_patch: FilePatch,
+    index_id: String,
 ) -> Result<(), IpcError> {
     off_thread(move || {
         // Paths and line contents are interpolated verbatim into the patch
         // text; validate before anything reaches `git apply`.
         PatchBuilder::validate_file_patch(&file_patch)?;
         let patch = PatchBuilder::build_selective_patch(&file_patch, true);
+        let shown = IndexEntry::shown_by(&file_patch, true, &index_id);
         // This is a mutating git action (index rewrite via `git apply
         // --cached`), so it goes through the same command gate as every
         // other mutation. The argv is the one
@@ -82,7 +85,7 @@ pub async fn cmd_stage_selective_patch(
         // would break the frontend contract — an allow proceeds silently, a
         // refusal surfaces as Err either way.
         guard(&repo_path, &GitWriter::apply_patch_to_index_argv())?;
-        GitWriter::apply_patch_to_index(&repo_path, &patch)
+        GitWriter::apply_patch_to_index(&repo_path, &patch, &shown)
     })
     .await
 }
@@ -91,12 +94,14 @@ pub async fn cmd_stage_selective_patch(
 pub async fn cmd_unstage_selective_patch(
     repo_path: String,
     file_patch: FilePatch,
+    index_id: String,
 ) -> Result<(), IpcError> {
     off_thread(move || {
         PatchBuilder::validate_file_patch(&file_patch)?;
         let patch = PatchBuilder::build_selective_patch(&file_patch, false);
+        let shown = IndexEntry::shown_by(&file_patch, false, &index_id);
         guard(&repo_path, &GitWriter::apply_patch_to_index_argv())?;
-        GitWriter::apply_patch_to_index(&repo_path, &patch)
+        GitWriter::apply_patch_to_index(&repo_path, &patch, &shown)
     })
     .await
 }
@@ -216,26 +221,33 @@ pub async fn cmd_discard_changes(
 /// Restores a single file's working-tree content from a historical commit (or
 /// its first parent when `parent` is true, to recover a file deleted in that
 /// commit). Judges both the exact `git restore` command line and the target
-/// file path before touching the working tree.
+/// file path before touching the working tree. The output is what a person
+/// must confirm first (nothing was restored then), or `null` once it is done.
 #[tauri::command(async)]
 pub async fn cmd_restore_file_from_commit(
     repo_path: String,
     commit_id: String,
     file_path: String,
     parent: Option<bool>,
-) -> Result<Guarded<()>, IpcError> {
+    confirmed: Option<String>,
+) -> Result<Guarded<Option<crate::engine::restore_loss::RestoreLoss>>, IpcError> {
     off_thread(move || {
         let use_parent = parent.unwrap_or(false);
         let repo = validate_repo(&repo_path)?;
         let _dest = crate::engine::git_cli::sandbox_join(&repo, &file_path)?;
         let argv_owned =
             GitWriter::restore_file_from_commit_argv(&commit_id, &file_path, use_parent)?;
-        let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-        let cmd_policy = guard(&repo_path, &argv)?;
+        let cmd_policy = guard_argv(&repo_path, &argv_owned.line())?;
         let file_policy = guard_file(&repo_path, &file_path, "modify")?;
         let policy = strictest_verdict(cmd_policy, file_policy);
-        GitWriter::restore_file_from_commit(&repo_path, &commit_id, &file_path, use_parent)?;
-        Ok(Guarded { policy, output: () })
+        let output = GitWriter::restore_file_from_commit(
+            &repo_path,
+            &commit_id,
+            &file_path,
+            use_parent,
+            confirmed.as_deref(),
+        )?;
+        Ok(Guarded { policy, output })
     })
     .await
 }

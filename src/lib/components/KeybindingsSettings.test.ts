@@ -8,6 +8,7 @@ import { buildCommands } from "../palette/catalog";
 import { buildMenuState } from "../desktop/menuState";
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore } from "../stores/repoStore";
+import { hostPlatform } from "../stores/platformStore";
 
 afterEach(() => {
   keymapStore.resetToDefaults({ force: true });
@@ -48,14 +49,17 @@ describe("KeybindingsSettings & unified shortcut sync", () => {
   });
 
   it("syncs ShortcutsModal, command palette catalog, and native menu accelerators from keymapStore", () => {
-    keymapStore.rebindAction("global", "palette.open", "CmdOrCtrl+Shift+J");
+    keymapStore.rebindAction("global", "palette.open", "CmdOrCtrl+Shift+X");
     keymapStore.rebindAction("global", "git.fetch", "Alt+Shift+F");
     keymapStore.rebindAction("global", "view.code", "Ctrl+Shift+8");
 
     // ShortcutsModal reflects custom rebind
     const modal = render(ShortcutsModal, { props: { isOpen: true } });
     expect(modal.body).toContain("Command palette");
-    expect(modal.body).toContain("Shift+J");
+    // The editor row prints the chord as this host does: ⇧⌘X on macOS, Ctrl+Shift+X elsewhere.
+    expect(modal.body).toContain(keymapStore.formattedChordForAction("palette.open", get(hostPlatform).os));
+    expect(keymapStore.formattedChordForAction("palette.open", "macos")).toBe("⇧⌘X");
+    expect(keymapStore.formattedChordForAction("palette.open", "linux")).toBe("Ctrl+Shift+X");
     expect(modal.body).toContain("Stage file");
     expect(modal.body).toContain("Create branch");
 

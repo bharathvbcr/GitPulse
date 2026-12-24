@@ -8,7 +8,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(
 const answer = (value: unknown) => invoke.mockResolvedValue(JSON.stringify(value));
 const sent = () => invoke.mock.calls.map(([, args]) => JSON.parse((args as { input: string }).input));
 
-import { MAX_VERDICT_BATCH, MAX_VERDICT_READS, getBoardVerdicts, getVerdicts, sameVerdicts, type CardVerdict } from "./verification";
+import { MAX_VERDICT_BATCH, MAX_VERDICT_READS, getBoardVerdicts, getVerdicts, sameVerdicts, runVerification, getVerification, type CardVerdict } from "./verification";
 
 describe("sameVerdicts", () => {
   const v = (state: CardVerdict["state"], stale = false): CardVerdict => ({ state, stale });
@@ -96,5 +96,24 @@ describe("verdict labels", () => {
     expect(VERDICT_STATES).toContain("could_not_run");
     expect(VERDICT_LABELS.could_not_run).toBe("Couldn't run");
     for (const state of VERDICT_STATES) expect(VERDICT_LABELS[state]).not.toMatch(/could not/i);
+  });
+});
+
+describe("one task's verification", () => {
+  it("starts a run for the task and refuses a reply that is not a record", async () => {
+    answer({ ok: true });
+    await expect(runVerification("task-1")).resolves.toBeUndefined();
+    expect(invoke.mock.calls[0]?.[1]).toMatchObject({ method: "verifications.run" });
+    expect(sent()).toEqual([{ id: "task-1" }]);
+    answer(null);
+    await expect(runVerification("task-1")).rejects.toMatchObject({ code: "protocol_error" });
+  });
+
+  it("reads the task's status and refuses an undecodable one", async () => {
+    answer({ ok: true, state: "none" });
+    await expect(getVerification("task-1")).resolves.toMatchObject({ state: "none" });
+    expect(invoke.mock.calls[0]?.[1]).toMatchObject({ method: "verifications.status" });
+    answer({ ok: true });
+    await expect(getVerification("task-1")).rejects.toMatchObject({ code: "protocol_error" });
   });
 });

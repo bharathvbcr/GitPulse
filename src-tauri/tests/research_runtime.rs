@@ -52,6 +52,14 @@ use waylode_lib::engine::research_runtime::{
     SEMANTIC_COLLISION_ENV_FLAG, SPECULATIVE_TRAIN_ENV_FLAG, TASK_ROUTING_ENV_FLAG,
     WATCHDOG_ENV_FLAG,
 };
+#[cfg(all(
+    feature = "research-patch-fusion",
+    feature = "research-watchdog",
+    feature = "research-semantic-collision",
+    feature = "research-speculative-train",
+    feature = "research-task-routing"
+))]
+use waylode_lib::harness::GateArgv;
 use waylode_lib::procguard::LockedSpawn;
 
 fn init_trusted_repo() -> TempDir {
@@ -454,6 +462,6 @@ fn research_all_executes_all_five_studies_through_production_callers_and_writes_
         }
 
         // Clean up race worktrees
-        let _ = coord.cancel_race(&race.id, &mut |_: &[&str]| Ok(()));
+        let _ = coord.cancel_race(&race.id, &mut |_: &GateArgv<'_>| Ok(()));
     }
 }

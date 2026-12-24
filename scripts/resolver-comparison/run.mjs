@@ -20,10 +20,12 @@ import { fileURLToPath } from "node:url";
 const OLD_RESOLVER_COMMIT = "6b162b8ea8";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..");
+/** @param {...string} args */
 const git = (...args) =>
   execFileSync("git", ["-C", root, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 
 const [cases = "20000", seed = "1", revision] = process.argv.slice(2);
+/** @param {string} path */
 const source = (path) =>
   revision ? git("show", `${revision}:${path}`) : readFileSync(join(root, path), "utf8");
 
@@ -34,7 +36,10 @@ const end = oldFile.indexOf("\n}\n", start) + 3;
 if (start < 0 || end < 3) throw new Error("The old resolver was not found in its commit");
 
 const lock = readFileSync(join(root, "src-tauri/Cargo.lock"), "utf8");
-/** The newest locked version; older ones belong to other dependencies. */
+/**
+ * The newest locked version; older ones belong to other dependencies.
+ * @param {string} name
+ */
 const pinned = (name) => {
   const versions = lock.matchAll(new RegExp(`name = "${name}"\\nversion = "([^"]+)"`, "g"));
   const version = [...versions].at(-1)?.[1];
@@ -43,10 +48,12 @@ const pinned = (name) => {
 };
 
 const build = join(root, ".gitpulse", "scratch", "resolver-comparison");
+/** @param {string} path @param {string} text */
 const write = (path, text) => {
   mkdirSync(dirname(join(build, path)), { recursive: true });
   writeFileSync(join(build, path), text);
 };
+/** @param {string} name @param {string[]} [dependencies] */
 const manifest = (name, dependencies = []) =>
   write(
     `${name}/Cargo.toml`,

@@ -11,6 +11,7 @@ import {
   defaultHandoff,
   describeHandoff,
   handoffGate,
+  handoffFromTarget,
   holdPendingPreparation,
   MAX_PENDING_PREPARATIONS,
   pendingPreparationFor,
@@ -695,5 +696,14 @@ describe("handoffGate preflight conflicts", () => {
       preflight: { status: "error", verdict: null, error: "git status timed out" },
       overrideConflicts: true,
     }).ok).toBe(true);
+  });
+});
+
+describe("handoffFromTarget", () => {
+  it("takes the card action's provider and kind, keeping the remembered permission", () => {
+    expect(handoffFromTarget({ provider: "claude", kind: "managed" }, { provider: "codex", kind: "external_terminal", permission: "ask", keepWarm: true }))
+      .toEqual({ provider: "claude", kind: "managed", permission: "ask", keepWarm: true });
+    expect(handoffFromTarget({ provider: "claude", kind: "external_terminal" }, { provider: "claude", kind: "managed", permission: "ask", keepWarm: true }))
+      .toEqual({ provider: "claude", kind: "external_terminal", permission: "ask" });
   });
 });

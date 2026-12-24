@@ -21,6 +21,10 @@
    * Each tab is a 28px row that fills its share of the track. `gp-seg-btn` is
    * not a flex box on its own: before this the icon sat on its own baseline
    * at the left edge and the label floated centred beside it.
+   *
+   * Its side padding is 8px on every platform. The Mac's liquid tabs pad 13px,
+   * which the narrowest sidebar has no room for: a tab never shrinks below its
+   * words, so the Explorer tab ran past the end of the track.
    */
   import { FolderTree, GitBranch, GitGraph } from "@lucide/svelte";
   import { crossfade } from "svelte/transition";
@@ -84,7 +88,7 @@
       data-active={isActive ? "true" : "false"}
       title={tab.title}
       onclick={() => onSelect(id)}
-      class="gp-seg-btn relative inline-flex h-7 flex-1 items-center justify-center gap-1.5"
+      class="gp-seg-btn relative inline-flex h-7 flex-1 items-center justify-center gap-1.5 px-2!"
     >
       {#if macos && isActive}
         <span

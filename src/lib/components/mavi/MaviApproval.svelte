@@ -30,6 +30,7 @@
     onAnswer,
     compact = false,
     bypass = false,
+    focused = true,
   }: {
     tool: ToolItem;
     root: string | null;
@@ -37,7 +38,11 @@
     compact?: boolean;
     /** The thread runs in Bypass, so this request came from a check Bypass does not switch off. */
     bypass?: boolean;
+    /** The enclosing pane is focused; only its cards answer the global shortcuts. */
+    focused?: boolean;
   } = $props();
+
+  let sectionEl: HTMLElement | undefined = $state();
 
   let busy = $state(false);
   let pendingDecision = $state<"allow" | "deny" | null>(null);
@@ -107,7 +112,9 @@
 
   /** The keymap's `mavi.approve` / `mavi.deny` actions, answered as the buttons would. */
   function onKeymapAction(rawEvent: Event) {
-    if (busy || rawEvent.defaultPrevented) return;
+    // The event is window-wide: a card in another pane, or one covered by the
+    // expanded terminal dock, must not be answered by it.
+    if (!focused || busy || rawEvent.defaultPrevented || sectionEl?.closest("[inert]")) return;
     const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
     if (action === "mavi.approve") {
       rawEvent.preventDefault();
@@ -137,6 +144,7 @@
      card takes focus only programmatically (tabindex -1, the composer's Review). -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
+  bind:this={sectionEl}
   class="mavi-approval gp-card overflow-hidden"
   aria-label="Permission request: {tool.name}"
   data-request={tool.approval?.requestId}

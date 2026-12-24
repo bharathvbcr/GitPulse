@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 
 const wave = vi.hoisted(() => ({ record: null as unknown }));
 vi.mock("../workbench/waveHost", () => ({
-  beginWave: vi.fn(), resumeActiveWave: vi.fn(async () => ({ runner: null, complete: true })),
+  beginWave: vi.fn(), resumeLeftover: vi.fn(), stopLeftover: vi.fn(), stopUnreadable: vi.fn(), leftoverWave: vi.fn(async () => ({ left: null, unreadable: [], complete: true })),
   currentWave: () => (wave.record ? { record: () => wave.record, finished: new Promise(() => {}), cancel: async () => {} } : null),
 }));
 const { default: WavePanel } = await import("./WavePanel.svelte");
@@ -85,9 +85,21 @@ describe("WavePanel", () => {
     expect(urgent).toMatch(/data-testid="wave-priority"[^>]*>Asks for tasks at priority Urgent or higher/);
   });
 
+  it("begins a wave only in answer to a click: Start, or Resume on one left running", () => {
+    const panel = readFileSync(new URL("./WavePanel.svelte", import.meta.url), "utf8");
+    // Each call that begins a wave has one place, in the function its button calls, and nothing else calls that function.
+    for (const [call, handler, button] of [["await beginWave(", "start", "wave-start"], ["await resumeLeftover(", "resume", "wave-left-resume"], ["await stopLeftover(", "stopLeft", "wave-left-stop"], ["await stopUnreadable(", "clear", "wave-unreadable-stop"]]) {
+      expect(panel.split(call), call).toHaveLength(2);
+      const body = panel.slice(panel.indexOf(`async function ${handler}()`));
+      expect(body.slice(0, body.indexOf("\n  }\n")), call).toContain(call);
+      expect(panel.match(new RegExp(`\\b${handler}\\(\\)`, "g")), handler).toHaveLength(2);
+      expect(panel).toMatch(new RegExp(`onclick=\\{\\(\\) => void ${handler}\\(\\)\\}[^>]*data-testid="${button}"|onclick=\\{\\(\\) => void ${handler}\\(\\)\\}[\\s\\S]{0,400}?data-testid="${button}"`));
+    }
+  });
+
   it("is mounted on the board beside Suggest next, scoped to the repository board only", () => {
     const board = readFileSync(new URL("./TaskBoard.svelte", import.meta.url), "utf8");
     // And bounded by the priority ceiling Suggest next is set to, which its note and its asks read.
-    expect(board).toContain('<WavePanel repositoryId={scope.kind === "repository" ? scope.id : null} maxPriority={suggestPriority} />');
+    expect(board).toContain('<WavePanel {active} repositoryId={scope.kind === "repository" ? scope.id : null} maxPriority={suggestPriority} />');
   });
 });

@@ -17,6 +17,7 @@ import { adoptOutput } from "./tauriMocks";
   const terminalWrites = [];
   const errors = [];
   let openFails = null;
+  let localOnly = false, saveFails = null;
   const fixturePng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
   const makeMockPick = (args) => {
     const x = Number(args?.x ?? 120);
@@ -346,6 +347,12 @@ import { adoptOutput } from "./tauriMocks";
     if (cmd.startsWith("cmd_browser_")) {
       calls.push({ cmd, args: structuredClone(args) }); show();
       if (cmd === "cmd_browser_open" && openFails) { const why = openFails; openFails = null; throw why; }
+      if (cmd === "cmd_browser_settings") return { local_only: localOnly };
+      if (cmd === "cmd_browser_settings_save") {
+        if (saveFails) throw saveFails;
+        localOnly = args.settings.local_only;
+        return { local_only: localOnly };
+      }
       if (cmd === "cmd_browser_snapshot_preview") return { path: "/tmp/fixture-preview.png", data_url: fixturePng };
       if (cmd === "cmd_browser_inspect_point") return makeMockPick(args);
       return null;
@@ -823,7 +830,7 @@ import { adoptOutput } from "./tauriMocks";
       await wait(() => session(), "a second browser tab");
       const second = session().dataset.browserSession;
       check("A new session's id is its own", () => second !== id);
-      openFails = "Browser sessions open local development servers only: \"https://example.com/\" is not a loopback address";
+      openFails = "Browser sessions are limited to local addresses in Settings: \"https://example.com/\" is not a loopback address";
       await type("https://example.com/");
       byText("button", "Open").click();
       await wait(() => session().querySelector("[data-testid=browser-session-error]"), "the refused open");
@@ -870,6 +877,28 @@ import { adoptOutput } from "./tauriMocks";
       host().setMounted(false);
       await wait(() => of("cmd_browser_close").some(c => c.args.id === second), "the close on unmount");
       check("Unmounting the panel closes its open pages", () => of("cmd_browser_close").some(c => c.args.id === second));
+
+      // ---- the Settings card ----------------------------------------------
+      const { default: BrowserSettingsSection } = await import("../src/lib/components/settings/BrowserSettingsSection.svelte");
+      const card = document.body.appendChild(document.createElement("div"));
+      // Over the emptied dock, so it is on screen to be pressed.
+      card.style.cssText = "position:fixed;inset:0 auto auto 0;z-index:9999;width:480px";
+      const toggle = () => card.querySelector("[role=switch]");
+      const settled = (on) => wait(() => toggle() && !toggle().disabled && toggle().getAttribute("aria-checked") === String(on), `the switch to read ${on}`);
+      mount(BrowserSettingsSection, { target: card });
+      await settled(false);
+      check("Settings shows sessions open to any site by default", () => toggle().getAttribute("aria-checked") === "false");
+      toggle().click();
+      await settled(true);
+      check("Turning it on saves the limit", () => of("cmd_browser_settings_save").at(-1).args.settings.local_only === true && localOnly);
+      saveFails = "tools.json is not writable";
+      toggle().click();
+      await wait(() => card.querySelector("[data-testid=browser-settings-error]"), "the failed save");
+      check("A save that fails is said, and the switch keeps what is in force", () => card.textContent.includes("tools.json is not writable") && toggle().getAttribute("aria-checked") === "true" && localOnly);
+      saveFails = null;
+      toggle().click();
+      await settled(false);
+      check("Turning it off opens any site again and clears the error", () => !localOnly && !card.querySelector("[data-testid=browser-settings-error]"));
       check(`No browser runtime errors${errors.length ? ` (${errors.join(" | ")})` : ""}`, () => errors.length === 0);
     } catch (error) {
       stopped(error);

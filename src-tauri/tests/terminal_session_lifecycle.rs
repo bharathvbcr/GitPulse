@@ -146,7 +146,9 @@ fn a_shell_that_exits_is_over_even_while_a_background_job_holds_the_terminal() {
     assert_eq!(exit["id"], session.id.as_str());
     assert_eq!(exit["exit_code"], 3);
     assert!(
-        String::from_utf8_lossy(&h.output.lock().unwrap()).contains("shell-done"),
+        common::output_arrived(|| {
+            String::from_utf8_lossy(&h.output.lock().unwrap()).contains("shell-done")
+        }),
         "output printed before the exit is still delivered"
     );
     // The slot is free again: Close on an ended session is a no-op, not a retry.
@@ -308,10 +310,11 @@ fn a_session_starts_in_the_requested_directory_inside_the_repository() {
     h.exits.recv_timeout(Duration::from_secs(5)).unwrap();
     let expected = dir.path().join("crates/core").canonicalize().unwrap();
     assert_eq!(std::path::Path::new(&spawned.cwd), expected);
-    let printed = String::from_utf8_lossy(&h.output.lock().unwrap()).to_string();
+    let printed = || String::from_utf8_lossy(&h.output.lock().unwrap()).to_string();
     assert!(
-        printed.contains(expected.to_str().unwrap()),
-        "shell printed {printed:?}"
+        common::output_arrived(|| printed().contains(expected.to_str().unwrap())),
+        "shell printed {:?}",
+        printed()
     );
 }
 

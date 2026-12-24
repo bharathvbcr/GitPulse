@@ -101,10 +101,6 @@ export function docsRefresh(repoPath: string, options?: { background?: boolean }
   return invoke<DocsStatus>("cmd_docs_refresh", { repoPath, ...(options?.background ? { background: true } : {}) });
 }
 
-export function docsStatus(repoPath: string): Promise<DocsStatus> {
-  return invoke<DocsStatus>("cmd_docs_status", { repoPath });
-}
-
 export function docsSearch(
   repoPath: string,
   query: string,
@@ -132,12 +128,4 @@ export function docsGraph(
     tag: opts?.tag ?? null,
     folder: opts?.folder ?? null,
   });
-}
-
-export function docsRename(
-  repoPath: string,
-  from: string,
-  to: string,
-): Promise<{ policy: unknown; output: DocRenameOutcome }> {
-  return invoke("cmd_docs_rename", { repoPath, from, to });
 }

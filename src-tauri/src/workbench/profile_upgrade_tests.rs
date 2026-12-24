@@ -169,7 +169,7 @@ fn a_real_profile_upgrades_to_the_current_schema_and_keeps_everything_it_held() 
     let source = Path::new(&source)
         .canonicalize()
         .expect("the profile copy exists");
-    if let Ok(live) = crate::workbench::intake::default_profile_path() {
+    if let Ok(live) = crate::workbench::intake::board_path() {
         if let Ok(live) = live.canonicalize() {
             assert_ne!(
                 source, live,

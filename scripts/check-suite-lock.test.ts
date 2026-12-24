@@ -66,6 +66,7 @@ describe("suite-lock.json contract and validator", () => {
   it("passes repository-level suite lockfile compatibility checks without a committed placeholder", () => {
     const result = checkRepositorySuiteLock(REPO_ROOT);
     expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.errors.join("; "));
     expect(result.pins.devmap_rev).toMatch(/^[0-9a-f]{40}$/);
     expect(result.pins.dc_compat_rev).toBe(result.pins.devmap_rev);
     expect(result.pins.manvi_rev).toMatch(/^[0-9a-f]{40}$/);

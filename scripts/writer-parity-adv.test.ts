@@ -40,7 +40,7 @@ function fnBody(source: string, name: string): string {
 const TABLE: Array<[string, string[], string, string[]]> = [
   ["cmd_create_branch", ["create_branch_argv"], "create_branch", ["create_branch_argv"]],
   ["cmd_create_orphan_branch", ["create_orphan_branch_argv"], "create_orphan_branch", ["create_orphan_branch_argv"]],
-  ["cmd_delete_branch", ["delete_branch_argv"], "delete_branch", ["delete_branch_argv"]],
+  ["cmd_delete_branch", ["delete_branch_argv"], "delete_branch_confirmed", ["delete_branch_argv"]],
   ["cmd_rename_branch", ["rename_branch_argv"], "rename_branch", ["rename_branch_argv"]],
   ["cmd_force_move_branch", ["force_move_branch_argv"], "force_move_branch", ["force_move_branch_argv"]],
   ["cmd_create_tag", ["create_tag_argv"], "create_tag", ["create_tag_argv"]],

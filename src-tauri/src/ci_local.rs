@@ -352,6 +352,7 @@ pub struct DeclarativeLandQueueConfig {
     pub speculative_train_enabled: Option<bool>,
     pub speculative_train_depth: Option<usize>,
     pub speculative_lookahead: Option<bool>,
+    pub post_land_restack: Option<crate::engine::land_queue::PostLandRestackMode>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -670,14 +671,42 @@ pub fn load_declarative_ci_config(
     repo_root: &Path,
 ) -> Result<Option<DeclarativeCiConfig>, CommandError> {
     let path = repo_root.join(".waylode").join("ci.toml");
-    if !path.is_file() {
-        return Ok(None);
+    // Only a file that is not there means "no configuration". One that is there
+    // and cannot be opened (a dangling link, a folder that may not be entered)
+    // may protect something.
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) && std::fs::symlink_metadata(&path).is_err() =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("Failed to read {}: {e}", path.display()).into()),
     }
     crate::repository_trust::require(repo_root)?;
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    // Bounded and non-blocking: a pipe or an endless device under this name
+    // must not hang whoever asks whether a branch is protected.
+    use crate::fs_entry::BoundedRead;
+    let raw = crate::fs_entry::read_bounded_regular(&path, MAX_CI_TOML_BYTES).map_err(|e| {
+        let why = match e {
+            BoundedRead::Io(e) => e.to_string(),
+            BoundedRead::NotRegular => "it is not a regular file".into(),
+            BoundedRead::TooLarge | BoundedRead::Grew => {
+                format!("it is larger than {} KiB", MAX_CI_TOML_BYTES / 1024)
+            }
+        };
+        format!("Failed to read {}: {why}", path.display())
+    })?;
+    let raw = String::from_utf8(raw)
+        .map_err(|_| format!("Failed to read {}: it is not UTF-8 text", path.display()))?;
     parse_declarative_ci_toml(&raw).map(Some)
 }
+
+/// Far above any real configuration.
+const MAX_CI_TOML_BYTES: usize = 1024 * 1024;
 
 fn parse_toml_branch_key(raw: &str, line_no: usize) -> Result<String, CommandError> {
     let trimmed = raw.trim();
@@ -723,7 +752,25 @@ fn parse_policy_value(
     })
 }
 
+/// Parses the file; every error names the line it is about.
 fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandError> {
+    let mut line = 1;
+    parse_declarative_ci_lines(text, &mut line).map_err(|e| {
+        e.wrap(|words| {
+            if words.contains(&format!("on line {line} of")) {
+                words.to_string()
+            } else {
+                format!("{words} (line {line} of .waylode/ci.toml)")
+            }
+        })
+    })
+}
+
+/// `at` is the line being read or, for a `[[step]]` as a whole, its header.
+fn parse_declarative_ci_lines(
+    text: &str,
+    at: &mut usize,
+) -> Result<DeclarativeCiConfig, CommandError> {
     enum Section {
         TopLevel,
         Step(RawStepTable),
@@ -733,6 +780,7 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
 
     let mut cfg = DeclarativeCiConfig::default();
     let mut section = Section::TopLevel;
+    let mut header = 1;
 
     for (line_no, raw_line) in text.lines().enumerate() {
         let clean = strip_toml_comment(raw_line).trim();
@@ -741,8 +789,11 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
         }
         if clean.starts_with('[') {
             if let Section::Step(prev) = std::mem::replace(&mut section, Section::TopLevel) {
+                *at = header;
                 cfg.steps.push(finalize_step_table(prev)?);
             }
+            header = line_no + 1;
+            *at = header;
             match clean {
                 "[[step]]" | "[[steps]]" => {
                     section = Section::Step(RawStepTable::default());
@@ -767,6 +818,7 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
             }
             continue;
         }
+        *at = line_no + 1;
         let Some((key, val)) = clean.split_once('=') else {
             return Err(format!(
                 "Invalid assignment `{clean}` on line {} of .waylode/ci.toml",
@@ -852,6 +904,20 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
                             .into())
                         }
                     });
+                } else if key == "post_land_restack" {
+                    let raw = parse_toml_string(val)?;
+                    lq.post_land_restack = Some(match raw.as_str() {
+                        "off" => crate::engine::land_queue::PostLandRestackMode::Off,
+                        "suggest" => crate::engine::land_queue::PostLandRestackMode::Suggest,
+                        "auto" => crate::engine::land_queue::PostLandRestackMode::Auto,
+                        other => {
+                            return Err(format!(
+                                "Invalid [land_queue].post_land_restack `{other}` on line {} of .waylode/ci.toml (expected \"off\", \"suggest\", or \"auto\")",
+                                line_no + 1
+                            )
+                            .into())
+                        }
+                    });
                 } else if let Some(branch_raw) = key
                     .strip_prefix("target_branch_policies.")
                     .or_else(|| key.strip_prefix("branches."))
@@ -913,6 +979,7 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
         }
     }
     if let Section::Step(last) = section {
+        *at = header;
         cfg.steps.push(finalize_step_table(last)?);
     }
     Ok(cfg)
@@ -4588,7 +4655,7 @@ speculative_train_depth = 1
 
     #[test]
     fn finish_run_injects_waylode_rustc_cache_vars_and_preserves_overrides() {
-        let _serial = crate::test_support::env::env_serial();
+        let serial = crate::test_support::env::env_serial();
         let dir = crate::test_support::git_repo();
         let repo = dir.path();
         crate::test_support::trust_repo(repo);
@@ -4604,21 +4671,13 @@ speculative_train_depth = 1
         });
         std::fs::write(&fake_wrapper, "#!/bin/sh\nexit 0\n").unwrap();
 
-        let prev_bin = std::env::var_os("WAYLODE_RUSTC_BIN");
-        let prev_legacy = std::env::var_os("GITPULSE_RUSTC_BIN");
-        let prev_wrapper = std::env::var_os("RUSTC_WRAPPER");
-        let prev_inc = std::env::var_os("CARGO_INCREMENTAL");
-        let prev_cache = std::env::var_os("WAYLODE_BUILD_CACHE_DIR");
-        let prev_root = std::env::var_os("WAYLODE_WORKTREE_ROOT");
-        // SAFETY: guarded by `env_serial()` for the duration of this test.
-        unsafe {
-            std::env::set_var("WAYLODE_RUSTC_BIN", &fake_wrapper);
-            std::env::remove_var("GITPULSE_RUSTC_BIN");
-            std::env::remove_var("RUSTC_WRAPPER");
-            std::env::remove_var("CARGO_INCREMENTAL");
-            std::env::remove_var("WAYLODE_BUILD_CACHE_DIR");
-            std::env::remove_var("WAYLODE_WORKTREE_ROOT");
-        }
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_RUSTC_BIN", &fake_wrapper)
+            .remove("GITPULSE_RUSTC_BIN")
+            .remove("RUSTC_WRAPPER")
+            .remove("CARGO_INCREMENTAL")
+            .remove("WAYLODE_BUILD_CACHE_DIR")
+            .remove("WAYLODE_WORKTREE_ROOT");
 
         let env_pairs = ci_step_env_with(repo, |_| None);
         let env_map: std::collections::HashMap<&str, String> = env_pairs.into_iter().collect();
@@ -4709,34 +4768,6 @@ speculative_train_depth = 1
                 detail.contains(&format!("ROOT={}", repo.to_string_lossy())),
                 "finish_run step must receive WAYLODE_WORKTREE_ROOT, got detail: {detail:?}"
             );
-        }
-
-        // Restore environment variables.
-        unsafe {
-            match prev_bin {
-                Some(v) => std::env::set_var("WAYLODE_RUSTC_BIN", v),
-                None => std::env::remove_var("WAYLODE_RUSTC_BIN"),
-            }
-            match prev_legacy {
-                Some(v) => std::env::set_var("GITPULSE_RUSTC_BIN", v),
-                None => std::env::remove_var("GITPULSE_RUSTC_BIN"),
-            }
-            match prev_wrapper {
-                Some(v) => std::env::set_var("RUSTC_WRAPPER", v),
-                None => std::env::remove_var("RUSTC_WRAPPER"),
-            }
-            match prev_inc {
-                Some(v) => std::env::set_var("CARGO_INCREMENTAL", v),
-                None => std::env::remove_var("CARGO_INCREMENTAL"),
-            }
-            match prev_cache {
-                Some(v) => std::env::set_var("WAYLODE_BUILD_CACHE_DIR", v),
-                None => std::env::remove_var("WAYLODE_BUILD_CACHE_DIR"),
-            }
-            match prev_root {
-                Some(v) => std::env::set_var("WAYLODE_WORKTREE_ROOT", v),
-                None => std::env::remove_var("WAYLODE_WORKTREE_ROOT"),
-            }
         }
     }
 }

@@ -632,6 +632,23 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
     );
   });
 
+  it("scans the background tabs although the active tab's scan failed, and reports the failure", async () => {
+    const h = await buildRestoreHarness(
+      ["/repo/active", "/repo/bg-1", "/repo/bg-2"],
+      "/repo/active",
+      {
+        hydrateImpl: async (_id, path) => {
+          if (path === "/repo/active") throw new Error("active scan failed");
+        },
+      },
+    );
+    await h.actions.restoreWorkspace({ deferBackground: true });
+
+    await expect(h.actions.hydrateBackgroundTabs()).rejects.toThrow("active scan failed");
+    expect(h.hydrateCalls).toContain("/repo/bg-1");
+    expect(h.hydrateCalls).toContain("/repo/bg-2");
+  });
+
   it("bounds background hydration concurrency to DEFAULT_FAN_OUT", async () => {
     const { DEFAULT_FAN_OUT } = await import("../async/pool");
     let inFlight = 0;
@@ -1010,6 +1027,64 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
     expect(state.trustRequired).toBe(true);
   });
 
+  it("reads a restored background tab's branches on first activation, though it was fully loaded just before the restore", async () => {
+    const { get, writable } = await import("svelte/store");
+    const { createRepoStore } = await import("../stores/repoStore");
+    const { memoryStorage } = await import("./persist");
+    const invoke = async (cmd: string, args?: Record<string, unknown>) => {
+      const repoPath = String(args?.repoPath ?? "");
+      switch (cmd) {
+        case "cmd_resolve_repo":
+          return { path: repoPath, name: repoPath.split("/").pop() ?? "repo", is_bare: false, common_dir: `${repoPath}/.git` };
+        case "cmd_resolve_repo_paths_batch":
+          return (args?.repoPaths as string[]).map((path) => ({
+            inputPath: path,
+            ok: true,
+            resolved: { path, name: path.split("/").pop() ?? "repo", is_bare: false, common_dir: `${path}/.git` },
+            error: null,
+            errorKind: null,
+          }));
+        case "cmd_watch_repo":
+          return repoPath;
+        case "cmd_get_status":
+          return [];
+        case "cmd_list_branches":
+          return [{ name: `${repoPath}-branch`, is_current: true, is_default: true, is_remote: false, tip_commit_id: "a1" }];
+        case "cmd_list_tags":
+          return { tags: [], truncated: false };
+        case "cmd_stash_list":
+          return { entries: [], truncated: false };
+        case "cmd_branch_stats":
+          return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false, compute_failures: 0 };
+        default:
+          return null;
+      }
+    };
+    const store = createRepoStore({
+      invoke: invoke as never,
+      storage: memoryStorage(),
+      caseInsensitive: false,
+      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
+    });
+
+    // A folder opened from the shell while the app starts, then the saved workspace comes back over it.
+    await store.openRepo("/workspace/alpha", { activate: true });
+    await store.openRepo("/workspace/beta", { activate: false });
+    await store.restoreWorkspace({ deferBackground: true });
+    await store.hydrateBackgroundTabs();
+
+    const beta = get(store).openTabs.find((tab) => tab.path === "/workspace/beta")!;
+    await store.activateTab(beta.id);
+    expect(get(store).currentPath).toBe("/workspace/beta");
+    expect(get(store).branches.map((branch) => branch.name)).toEqual(["/workspace/beta-branch"]);
+  });
+
   it("batch-resolves deferred background tabs, restores worktree grouping, and skips untrusted or closed tabs", async () => {
     const { get, writable } = await import("svelte/store");
     const { createRepoStore } = await import("../stores/repoStore");
@@ -1159,5 +1234,216 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
     expect(
       ipcCalls.filter((c) => c.repoPath === "/workspace/closing" && (c.cmd === "cmd_watch_repo" || c.cmd === "cmd_get_status")),
     ).toHaveLength(0);
+  });
+
+  it("resolves restoreWorkspace({ deferBackground: true }) before status/branch scans finish with active isLoading: true, then populates on hydrateActiveTab", async () => {
+    const { get, writable } = await import("svelte/store");
+    const { createRepoStore } = await import("../stores/repoStore");
+    const { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } = await import("./persist");
+
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      activePath: "/workspace/large-repo",
+      tabs: [
+        {
+          path: "/workspace/large-repo",
+          pinned: false,
+          viewTab: "work",
+          terminalOpen: false,
+          searchQuery: "",
+          selectedBranch: null,
+        },
+        {
+          path: "/workspace/secondary",
+          pinned: false,
+          viewTab: "work",
+          terminalOpen: false,
+          searchQuery: "",
+          selectedBranch: null,
+        },
+      ],
+      recents: ["/workspace/large-repo", "/workspace/secondary"],
+      lastClosed: [],
+    });
+
+    let releaseStatus!: () => void;
+    let releaseBranches!: () => void;
+    const statusGate = new Promise<void>((resolve) => {
+      releaseStatus = resolve;
+    });
+    const branchesGate = new Promise<void>((resolve) => {
+      releaseBranches = resolve;
+    });
+    const ipcCalls: string[] = [];
+
+    const invoke = async (cmd: string, args?: Record<string, unknown>) => {
+      const repoPath = String(args?.repoPath ?? "");
+      ipcCalls.push(`${cmd}:${repoPath}`);
+      switch (cmd) {
+        case "cmd_resolve_repo":
+          return {
+            path: repoPath,
+            name: repoPath.split("/").pop() ?? "repo",
+            is_bare: false,
+            common_dir: `${repoPath}/.git`,
+          };
+        case "cmd_watch_repo":
+          return repoPath;
+        case "cmd_get_status":
+          await statusGate;
+          return [{ path: "src/index.ts", status: "Modified", staged: false }];
+        case "cmd_list_branches":
+          await branchesGate;
+          return [{ name: "main", is_head: true, is_remote: false, tip_commit_id: "abc123" }];
+        case "cmd_list_tags":
+          return { tags: [], truncated: false };
+        case "cmd_repo_operation":
+          return null;
+        case "cmd_stash_list":
+          return { entries: [], truncated: false };
+        case "cmd_branch_stats":
+          return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false };
+        default:
+          return null;
+      }
+    };
+
+    const store = createRepoStore({
+      invoke: invoke as never,
+      storage,
+      caseInsensitive: false,
+      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
+    });
+
+    // Boot restore resolves immediately while status and branch gates are still blocked.
+    await store.restoreWorkspace({ deferBackground: true });
+    expect(get(store).currentPath).toBe("/workspace/large-repo");
+    expect(get(store).isLoading).toBe(true);
+    expect(ipcCalls.some((c) => c.startsWith("cmd_watch_repo:"))).toBe(false);
+    expect(ipcCalls.some((c) => c.startsWith("cmd_get_status:"))).toBe(false);
+    expect(ipcCalls.some((c) => c.startsWith("cmd_list_branches:"))).toBe(false);
+
+    // Post-ready active hydration starts watch + boot scans concurrently.
+    const activeHydration = store.hydrateActiveTab();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(ipcCalls).toContain("cmd_watch_repo:/workspace/large-repo");
+    expect(ipcCalls).toContain("cmd_get_status:/workspace/large-repo");
+    expect(ipcCalls).toContain("cmd_list_branches:/workspace/large-repo");
+    expect(get(store).isLoading).toBe(true);
+
+    releaseStatus();
+    releaseBranches();
+    await activeHydration;
+
+    const after = get(store);
+    expect(after.isLoading).toBe(false);
+    expect(after.statuses).toHaveLength(1);
+    expect(after.branches).toHaveLength(1);
+  });
+
+  it("handles external open-repo replay cleanly without race conditions against restored active tab hydration", async () => {
+    const { get, writable } = await import("svelte/store");
+    const { createRepoStore } = await import("../stores/repoStore");
+    const { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } = await import("./persist");
+
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      activePath: "/workspace/prior-active",
+      tabs: [
+        {
+          path: "/workspace/prior-active",
+          pinned: false,
+          viewTab: "work",
+          terminalOpen: false,
+          searchQuery: "",
+          selectedBranch: null,
+        },
+      ],
+      recents: ["/workspace/prior-active"],
+      lastClosed: [],
+    });
+
+    let releasePriorStatus!: () => void;
+    const priorStatusGate = new Promise<void>((resolve) => {
+      releasePriorStatus = resolve;
+    });
+
+    const invoke = async (cmd: string, args?: Record<string, unknown>) => {
+      const repoPath = String(args?.repoPath ?? "");
+      switch (cmd) {
+        case "cmd_resolve_repo":
+          return {
+            path: repoPath,
+            name: repoPath.split("/").pop() ?? "repo",
+            is_bare: false,
+            common_dir: `${repoPath}/.git`,
+          };
+        case "cmd_watch_repo":
+          return repoPath;
+        case "cmd_get_status":
+          if (repoPath === "/workspace/prior-active") {
+            await priorStatusGate;
+            return [{ path: "prior.ts", status: "Modified", staged: false }];
+          }
+          return [{ path: "external.ts", status: "Modified", staged: false }];
+        case "cmd_list_branches":
+          return [
+            {
+              name: repoPath === "/workspace/external-target" ? "external-branch" : "prior-branch",
+              is_head: true,
+              is_remote: false,
+              tip_commit_id: "abc123",
+            },
+          ];
+        case "cmd_list_tags":
+          return { tags: [], truncated: false };
+        case "cmd_repo_operation":
+          return null;
+        case "cmd_stash_list":
+          return { entries: [], truncated: false };
+        case "cmd_branch_stats":
+          return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false };
+        default:
+          return null;
+      }
+    };
+
+    const store = createRepoStore({
+      invoke: invoke as never,
+      storage,
+      caseInsensitive: false,
+      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
+    });
+
+    await store.restoreWorkspace({ deferBackground: true });
+    // Start post-ready hydration of prior-active, then immediately replay
+    // PendingMainEvent::OpenRepo for /workspace/external-target while prior scan is in flight.
+    const priorHydration = store.hydrateActiveTab();
+    await store.openRepo("/workspace/external-target");
+
+    // Release the slow prior-active scan after external-target is already open and active.
+    releasePriorStatus();
+    await priorHydration;
+    await store.hydrateBackgroundTabs();
+
+    const state = get(store);
+    expect(state.currentPath).toBe("/workspace/external-target");
+    expect(state.isLoading).toBe(false);
+    expect(state.statuses.map((f) => f.path)).toEqual(["external.ts"]);
+    expect(state.branches.map((b) => b.name)).toEqual(["external-branch"]);
   });
 });

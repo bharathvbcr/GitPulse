@@ -924,7 +924,12 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.1");
           check("without the confirmation, Push release tag is disabled and nothing is sent", () =>
             button("Push release tag", releases()).disabled && count("cmd_publish_release") === 0);
-          $('input[type="checkbox"]', releases()).click();
+          const releaseBox = (label) => $$("label", releases()).find((el) => words(el).startsWith(label))?.querySelector('input[type="checkbox"]');
+          releaseBox("Sign tag").click();
+          await settle();
+          check("asking for a signed tag is not the confirmation: the push stays disabled", () => button("Push release tag", releases()).disabled);
+          releaseBox("Sign tag").click();
+          releaseBox("I confirm the working tree is ready.").click();
           await settle();
           check("confirming enables it", () => !button("Push release tag", releases()).disabled);
           await input($('input[aria-label="Release tag"]', releases()), "");

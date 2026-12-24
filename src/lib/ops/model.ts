@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { invoke } from "../ipc/invoke";
 import type { PolicyVerdict } from "../stores/harnessStore";
 
 export interface BranchCleanupCandidate {
@@ -247,6 +246,8 @@ export interface OpUndoOutcome {
   restored_refs: number;
   head_before: string | null;
   head_after: string | null;
+  /** The branches that stay as they are, each with the reason. */
+  kept: string[];
 }
 
 export interface NonStandardRefSample {
@@ -270,8 +271,4 @@ export interface NonStandardRefNamespaceSummary {
 export interface NonStandardRefInventory {
   total_refs: number;
   namespaces: NonStandardRefNamespaceSummary[];
-}
-
-export async function nonStandardRefInventory(repoPath: string): Promise<NonStandardRefInventory> {
-  return invoke<NonStandardRefInventory>("cmd_non_standard_ref_inventory", { repoPath });
 }

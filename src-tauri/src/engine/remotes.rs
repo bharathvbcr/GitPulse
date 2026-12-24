@@ -19,13 +19,15 @@
 //! clone path uses, rather than a second copy that could drift. It is what
 //! keeps a "URL" of `--upload-pack=…` from becoming a flag.
 
+use crate::engine::campaign_formal::hex_sha256;
 use crate::engine::git_cli::{git_captured, git_text, git_text_network, validate_repo};
 use crate::engine::git_writer::{repo_mutation_lock, validate_clone_url, validate_ref_name};
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::ledger::redact::url_for_display;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 /// Upper bound on remotes reported. Far above any real configuration; present
@@ -525,6 +527,7 @@ where
     // The judge, the verdict it returns (`PolicyVerdict.target` crosses IPC)
     // and the ledger row see the display form: scheme, host and path, never a
     // password or token. Only the argv that runs carries the credentialed URL.
+    // So it is not judged exactly as run, and the credentials are all that differs.
     let judged = executed.redacted();
     let judged_argv = judged.argv();
     let verdict = judge(&judged_argv.line())?;
@@ -605,6 +608,89 @@ fn keep_stored_credentials(
         return Ok(Some(resolved));
     }
     Ok(None)
+}
+
+/// Tag names a [`PruneTagsPreview`] carries; `total` counts them all.
+const MAX_PREVIEWED_TAGS: usize = 200;
+
+/// The local tags a fetch with `--prune-tags` would delete, read before it
+/// runs so a person can see them. Deleting a tag leaves no reflog, and a tag
+/// that was never pushed exists nowhere else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneTagsPreview {
+    pub remote: String,
+    /// The first [`MAX_PREVIEWED_TAGS`] names, in ref order.
+    pub tags: Vec<String>,
+    /// How many tags would be deleted, listed above or not.
+    pub total: usize,
+    /// Names exactly this set: the remote and every tag with the object it
+    /// points at. A fetch that prunes tags sends it back as
+    /// `confirmed_prune_tags`, so what is deleted is what was shown.
+    pub token: String,
+}
+
+/// Compares the local tags with the ones `remote` has now. Asks the remote
+/// (`git ls-remote`), so it can fail offline; a failure is an error and never
+/// an empty list.
+pub fn prune_tags_preview(repo_path: &str, remote: &str) -> Result<PruneTagsPreview, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    tags_to_prune(&repo, remote)
+}
+
+/// The body of [`prune_tags_preview`], also run by the fetch itself right
+/// before it prunes.
+///
+/// `--prune-tags` adds `refs/tags/*:refs/tags/*` to the remote's refspecs and
+/// deletes a local tag none of them finds on the remote, so every tag it can
+/// delete is local and missing from the remote's listing. Both reads fail when
+/// their output was cut: a short remote listing would name tags the remote has.
+pub(crate) fn tags_to_prune(repo: &Path, remote: &str) -> Result<PruneTagsPreview, CommandError> {
+    require_configured(repo, remote)?;
+    validate_ref_name(remote)?;
+    let listing = git_text(repo, &["ls-remote", "--tags", "--refs", remote])?;
+    let on_remote: HashSet<&str> = listing
+        .lines()
+        .filter_map(|line| line.split_once('\t').map(|(_, refname)| refname.trim_end()))
+        .collect();
+    let local = git_text(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/tags/",
+        ],
+    )?;
+    let mut digest = Sha256::new();
+    digest.update(remote.as_bytes());
+    let mut tags = Vec::new();
+    let mut total = 0;
+    for line in local.lines() {
+        let Some((_, refname)) = line.split_once(' ') else {
+            return Err(
+                format!("git for-each-ref printed an unreadable tag line: {line:?}").into(),
+            );
+        };
+        if on_remote.contains(refname) {
+            continue;
+        }
+        digest.update(b"\n");
+        digest.update(line.as_bytes());
+        total += 1;
+        if tags.len() < MAX_PREVIEWED_TAGS {
+            tags.push(
+                refname
+                    .strip_prefix("refs/tags/")
+                    .unwrap_or(refname)
+                    .to_string(),
+            );
+        }
+    }
+    Ok(PruneTagsPreview {
+        remote: remote.to_string(),
+        tags,
+        total,
+        token: hex_sha256(&digest.finalize().into()),
+    })
 }
 
 /// Refuses `name` unless it is a configured remote, so a path or an arbitrary

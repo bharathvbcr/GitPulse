@@ -51,6 +51,7 @@
     sameBounds,
     samplePoints,
     toWindowPoints,
+    refusedMessage,
     unreachableMessage,
     pageEventsReady,
     type BrowserElementPick,
@@ -296,7 +297,7 @@
       case "refused":
         loading = false;
         unreachable = false;
-        error = `Blocked ${event.url.slice(0, 200)}: browser sessions open local development servers only.`;
+        error = refusedMessage(event.url);
         break;
       case "unreachable":
         loading = false;
@@ -612,7 +613,7 @@
       bind:this={addressInput}
       bind:value={address}
       aria-label="Address"
-      placeholder="localhost:3000"
+      placeholder="example.com or localhost:3000"
       spellcheck="false"
       autocomplete="off"
       maxlength="2048"
@@ -696,8 +697,8 @@
           </div>
         {:else}
           <Globe size={18} />
-          <span>Open a local development server, like <code>localhost:3000</code> or just <code>5173</code>.</span>
-          <span class="text-micro max-w-sm">The page runs in its own browser with no access to Waylode and its own storage. Only localhost addresses open; sessions close when the window reloads.</span>
+          <span>Open a website, like <code>example.com</code>, or a local development server, like <code>localhost:3000</code> or just <code>5173</code>.</span>
+          <span class="text-micro max-w-sm">The page runs in its own browser with no access to Waylode and its own storage. Sign-ins are not kept, and sessions close when the window reloads.</span>
         {/if}
 
         {#if (serverDiscovery?.servers.length ?? 0) > 0 || serverDiscovery?.run_script}

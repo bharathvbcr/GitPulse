@@ -17,12 +17,12 @@ use crate::ipc_error::CommandError;
 /// as "you are up to date".
 ///
 /// `async fn` + [`off_thread`]: a sync body under `(async)` still runs on an
-/// async runtime worker, and this one is a network `git ls-remote` that may
-/// take its full timeout — holding a worker every other command needs.
+/// async runtime worker, and this one is a network request that may take its
+/// full timeout — holding a worker every other command needs.
 ///
 /// `include_betas` is the user's "include beta releases" preference. Absent
 /// means stable only, so a caller that predates the preference never offers
-/// a beta. It filters the tag list locally and is never sent anywhere.
+/// a beta. It chooses which channel manifest is fetched.
 /// `manual` is true for user-initiated "Check now" / menu actions and bypasses
 /// the 24h fail-closed backoff cache so a newly published release is detected
 /// immediately.
@@ -329,6 +329,13 @@ pub async fn cmd_lappi_settings_save(
 #[tauri::command(async)]
 pub async fn cmd_host_load_status() -> Result<crate::sysload::HostLoadStatus, IpcError> {
     off_thread(|| Ok(crate::sysload::status())).await
+}
+
+/// Recent bounded host-load pulse ring buffer, fetched on demand when the
+/// status-bar popover opens or Health mounts.
+#[tauri::command(async)]
+pub async fn cmd_host_load_history() -> Result<Vec<crate::sysload::HostLoadPulse>, IpcError> {
+    off_thread(|| Ok(crate::sysload::history())).await
 }
 
 /// The build leases as Health shows them: who holds each slot, who waits, how

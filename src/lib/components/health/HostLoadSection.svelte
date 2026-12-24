@@ -28,6 +28,7 @@
     admitAnyway,
     hostLoadStatus,
     refreshHostLoad,
+    retainHostLoadHistory,
     terminateOrphan,
     type Orphan,
   } from "../../stores/hostLoadStore";
@@ -112,6 +113,7 @@
   let terminating = $state(false);
   let outcome = $state("");
   let stopRefresh: (() => void) | null = null;
+  let releaseHistory: (() => void) | null = null;
 
   const status = $derived($hostLoadStatus);
   const snap = $derived(status?.snapshot ?? null);
@@ -196,6 +198,7 @@
   }
 
   onMount(() => {
+    releaseHistory = retainHostLoadHistory();
     void refresh();
     void refreshSteward();
     // Stops while the window is hidden and refreshes once when it returns.
@@ -203,6 +206,7 @@
   });
   onDestroy(() => {
     stopRefresh?.();
+    releaseHistory?.();
   });
 
   let admitting = $state(false);

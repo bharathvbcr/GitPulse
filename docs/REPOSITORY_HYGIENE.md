@@ -321,10 +321,14 @@ until this build is installed again: the two scope defaults flipped from off to
 on, and an older reader would otherwise misread what an omitted field means.
 Version 2 reads a version 1 file, pins the omitted fields of its recorded preview
 off (its saved scopes take the new defaults), and writes it back as version 2 on
-the next save. When the Waylode profile has no `hygiene/state.json` and the
-pre-rename `GitPulse` profile has a valid one, it is copied once into the Waylode
-profile (the old file is left in place); an invalid or newer one is
-skipped. Nothing is adopted while `WAYLODE_TOOL_CONFIG` is set. A scope turned off is written explicitly
+the next save. While the Waylode profile has no `hygiene/state.json`, the one an
+earlier version saved applies: on Linux first the one in Waylode's configuration
+folder, then on every system the one in the pre-rename `GitPulse` profile. The
+first change is saved in the Waylode profile and the old file is left in place.
+If that earlier file cannot be read, or a newer version wrote it, nothing is
+cleaned up and the panel says why, because it may hold limits you set; repair the
+file or move it away. Earlier files are not read while `WAYLODE_TOOL_CONFIG` is
+set. A scope turned off is written explicitly
 (`false`) so it reads back off.
 
 The newest 20 runs retain exact target paths, before/after logical bytes, skips,
@@ -371,8 +375,10 @@ active work. A single `CARGO_TARGET_DIR` also mixes final binaries from differen
 projects and invalidation contexts. Give each concurrent lane its own target
 directory (`<repo>/.gitpulse/scratch/target-<label>`, `CARGO_INCREMENTAL=0` for
 throwaway builds) and remove it when the lane ends; never point two concurrent
-lanes at one target. Waylode does not install a compiler cache, set
-`RUSTC_WRAPPER`, or rewrite shell/Cargo configuration. Cargo's newer
+lanes at one target. Waylode does not rewrite shell or Cargo configuration. In the
+agent terminals it starts, it sets `RUSTC_WRAPPER` to its own compiler cache,
+`waylode-rustc`, when that program is installed and you have not set
+`RUSTC_WRAPPER` yourself, and then `CARGO_INCREMENTAL=0` unless you set that. Cargo's newer
 `build.build-dir` can separate intermediates from final artifacts, but any
 shared-directory policy must use distinct workspace paths and explicit retention.
 See [Cargo build cache](https://doc.rust-lang.org/cargo/reference/build-cache.html).

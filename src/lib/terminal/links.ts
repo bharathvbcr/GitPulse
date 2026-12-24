@@ -247,6 +247,16 @@ export function isOpenableUrl(url: string): boolean {
   return OPENABLE_URL_SCHEMES.has(parsed.protocol.slice(0, -1));
 }
 
+/**
+ * Cuts a sentence that names a parsed web address around the part that says whose site it is:
+ * a user name, if there is one, the host and the port. Its end decides, so that has to stay in sight.
+ */
+export function splitAtHost(title: string): { before: string; host: string; after: string } {
+  const from = title.indexOf("//") + 2;
+  const to = title.indexOf("/", from);
+  return { before: title.slice(0, from), host: title.slice(from, to), after: title.slice(to) };
+}
+
 function parsePositiveLineCol(digits: string): number | null {
   if (digits.length === 0 || digits.length > 9) return null;
   for (let i = 0; i < digits.length; i++) {
@@ -967,7 +977,9 @@ export function resolveLinkAction(
   if (!trimmed) return { kind: "refused", reason: "Empty link." };
   // A path can never carry an http(s) scheme, so asking the URL question
   // first costs nothing and keeps the two branches mutually exclusive.
-  if (isOpenableUrl(trimmed)) return { kind: "url", url: trimmed };
+  // As the browser reads it, so that what is shown, what is asked about and what is opened are one address:
+  // the system's parser may read the text another way, and look-alike letters are spelled out here.
+  if (isOpenableUrl(trimmed)) return { kind: "url", url: new URL(trimmed).href };
   const target = parseFileTarget(trimmed);
   if (!target) {
     return {
