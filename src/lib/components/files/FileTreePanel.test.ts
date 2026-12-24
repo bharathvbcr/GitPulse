@@ -92,12 +92,14 @@ describe("FileTreePanel source contracts", () => {
    */
   it("keeps filter focus on the rounded pill, with no rectangular ring and the forced-colours floor intact", () => {
     const css = readFileSync(new URL("../../../app.css", import.meta.url), "utf8");
-    const ringRuleStart = css.indexOf("button:focus-visible");
+    const ringRuleStart = css.indexOf("  :where(\n      button,");
     expect(ringRuleStart).toBeGreaterThan(-1);
     const ringRule = css.slice(ringRuleStart, css.indexOf("}", ringRuleStart) + 1);
+    expect(ringRule).toContain("):focus-visible {");
     expect(ringRule).toContain("box-shadow: var(--ring-focus)");
     // The ring goes to controls you operate, never to a text box you type in.
-    expect(ringRule).not.toMatch(/(^|[\s,])input:focus-visible/);
+    expect(ringRule).not.toMatch(/(^|[\s,])input,?\s*$/m);
+    expect(ringRule).not.toMatch(/(^|[\s,])textarea,?\s*$/m);
     const textRuleStart = css.indexOf("input:not([type=\"checkbox\"]");
     expect(textRuleStart).toBeGreaterThan(-1);
     const textRule = css.slice(textRuleStart, css.indexOf("}", textRuleStart) + 1);

@@ -20,6 +20,17 @@ function block(header: string): string {
   throw new Error(`unterminated block for ${header}`);
 }
 
+/** The operated-control ring rule: one `:where(...)` list, then `:focus-visible`. */
+const RING_RULE = "  :where(\n      button,";
+
+/** The hosts the ring rule names, one per entry of its `:where(...)` list. */
+function ringHosts(): string[] {
+  const rule = block(RING_RULE);
+  const list = /^\s*:where\(([^{]*)\):focus-visible \{/.exec(rule);
+  expect(list, "ring rule is not `:where(...):focus-visible`").not.toBeNull();
+  return list![1].split(",").map((host) => host.trim());
+}
+
 describe("focus is visible when the system paints the colours", () => {
   /**
    * The base rule is `outline: none` plus a box-shadow ring. Forced-colours
@@ -32,21 +43,18 @@ describe("focus is visible when the system paints the colours", () => {
   });
 
   it("rings every operated control, and forced colours outline those plus every text field", () => {
-    const base = block("  button:focus-visible");
     const forced = block("@media (forced-colors: active)");
-    for (const role of [
-      "button:focus-visible",
-      '[role="button"]:focus-visible',
-      '[role="tab"]:focus-visible',
-      'input[type="checkbox"]:focus-visible',
-      'input[type="radio"]:focus-visible',
-      'input[type="range"]:focus-visible',
-      'input[type="color"]:focus-visible',
-      'input[type="file"]:focus-visible',
-      "select:focus-visible",
-    ]) {
-      expect(base).toContain(role);
-    }
+    expect(ringHosts()).toEqual([
+      "button",
+      '[role="button"]',
+      '[role="tab"]',
+      'input[type="checkbox"]',
+      'input[type="radio"]',
+      'input[type="range"]',
+      'input[type="color"]',
+      'input[type="file"]',
+      "select",
+    ]);
     for (const role of [
       "button:focus-visible",
       '[role="button"]:focus-visible',
@@ -63,9 +71,47 @@ describe("focus is visible when the system paints the colours", () => {
     // A focused text box always matches :focus-visible, so the base ring drew
     // a box inside every search pill while typing. The caret marks it; the
     // forced-colours outline above still applies.
-    const base = block("  button:focus-visible");
-    expect(base).not.toMatch(/^\s*input:focus-visible,?$/m);
-    expect(base).not.toMatch(/^\s*textarea:focus-visible,?$/m);
+    const hosts = ringHosts();
+    expect(hosts).not.toContain("input");
+    expect(hosts).not.toContain("textarea");
+  });
+
+  it("keeps the operated-control ring in the utilities layer, drawn over the resting shadow", () => {
+    // Every `@utility` lands in the utilities layer, which outranks base
+    // whatever the specificity: from base, the resting box-shadow of these
+    // five replaced the ring on a focused button.
+    const ring = block(RING_RULE);
+    expect(ring).toContain("box-shadow: var(--ring-focus), var(--gp-shadow-base, 0 0 transparent);");
+    const ringAt = css.indexOf(RING_RULE);
+    const layerAt = css.lastIndexOf("\n@layer ", ringAt);
+    expect(css.slice(layerAt + 1, css.indexOf("{", layerAt))).toBe("@layer utilities ");
+
+    for (const utility of [
+      "@utility gp-btn {",
+      "@utility gp-btn-primary {",
+      "@utility gp-btn-danger {",
+      "@utility gp-scroll-cue-pill {",
+      "@utility gp-seg-btn {",
+    ]) {
+      const body = block(utility);
+      expect(body, utility).toContain("--gp-shadow-base:");
+      // One box-shadow, at the utility's own level, reading the variable. A
+      // variant or state that set box-shadow itself would outrank the ring.
+      expect(body.match(/box-shadow:[^;]*;/g), utility).toEqual([
+        expect.stringMatching(/^box-shadow: var\(--gp-shadow-base(?:, 0 0 transparent)?\);$/),
+      ]);
+    }
+  });
+
+  it("keeps the ring at one class of specificity so a call site's focus-visible utility wins on any host", () => {
+    // Later in the layer, `[role="tab"]:focus-visible` (two classes) tied with
+    // `focus-visible:ring-1` and won, so a role="tab" div lost the ring its
+    // call site asked for while a real <button> kept it. `:where()` counts
+    // for nothing, leaving `:focus-visible` alone: one class on every host.
+    const rule = block(RING_RULE);
+    const selector = rule.slice(0, rule.indexOf("{")).trim();
+    expect(selector).toMatch(/^:where\([^()]*\):focus-visible$/);
+    expect(ringHosts().every((host) => !host.includes(":"))).toBe(true);
   });
 
   it("uses system colour keywords rather than theme tokens", () => {
