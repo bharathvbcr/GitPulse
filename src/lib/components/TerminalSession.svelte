@@ -396,6 +396,7 @@
     rememberEndedTail,
     shouldReleaseEndedBuffer,
   } from "../terminal/endedBuffer";
+  import { isRunnerSession } from "../terminal/runnerSessions";
   import { afterPendingWrites, createEndedHydrator, formatSessionClosedBanner } from "../terminal/endedHydration";
   import type { AgentArtifactRead, TerminalSpawned } from "../terminal/runResult";
   import type { EffectiveIsolation } from "../isolation/types";
@@ -2261,13 +2262,14 @@
   /** That session's acknowledgement, when its output is already bound on the bus (`attachSpawned`). */
   let attachSpawnedPending: TerminalSpawned | null = untrack(() => attachSpawned ?? null);
   /**
-   * Whether this tab shows a session a remote runner started (`attachSpawned`
-   * is set for nothing else). Such a tab has no restart: the only start this
+   * Whether this tab shows a session a remote runner started: handed over with
+   * `attachSpawned` (set for nothing else), or, after a reload or from
+   * Sessions, known by its id (`runnerSessions`). Such a tab has no restart: the only start this
    * view can make is a local `cmd_terminal_spawn` in `workPath`, which would
    * run a local agent under the runner's title. Reconnecting is the runners
    * panel's, which hands over a new tab.
    */
-  const runnerAdopted = untrack(() => Boolean(attachSpawned));
+  const runnerAdopted = untrack(() => Boolean(attachSpawned) || isRunnerSession(attachSessionId));
   const RUNNER_NO_RESTART = "This tab showed a remote runner session, so it is not restarted here. Reconnect it from Remote SSH Runners in Fleet.";
 
   /**

@@ -47,12 +47,11 @@
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
-    describeReviewCommentDispatch,
-    dispatchReviewCommentsToAgent,
     NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
     planReviewCommentSend,
-    recordReviewCommentSend,
+    reviewSendProgressStore,
+    sendReviewQueue,
     reviewCommentsStore,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
@@ -583,8 +582,7 @@
   // A queue too large for one agent message goes one batch per send. Progress is
   // kept per comment, not as a batch index, so removing or editing a comment
   // between sends cannot make another one skip its turn.
-  let prSendProgress = $state.raw(NO_REVIEW_COMMENT_SEND_PROGRESS);
-  const prSendPlan = $derived(planReviewCommentSend(prComments, reviewScopeKey, prSendProgress));
+  const prSendPlan = $derived(planReviewCommentSend(prComments, reviewScopeKey, $reviewSendProgressStore[reviewScopeKey] ?? NO_REVIEW_COMMENT_SEND_PROGRESS));
   const prBatch = $derived(
     partitionReviewCommentsForAgent(prSendPlan.pending, { prNumber: number, alreadySent: prSendPlan.alreadySent })[0],
   );
@@ -600,23 +598,16 @@
   async function sendPrCommentsToAgent(target: "terminal" | "mavi") {
     if (prComments.length === 0 || sendingComments) return;
     sendingComments = true;
-    // The queue can change while the send is in flight; record against what was planned.
-    const plan = prSendPlan;
-    const scopeKey = reviewScopeKey;
     try {
-      const res = await dispatchReviewCommentsToAgent(
-        plan.pending,
-        { target, checkout: repoPath, prNumber: number, alreadySent: plan.alreadySent },
+      const outcome = await sendReviewQueue(
+        prComments,
+        { scopeKey: reviewScopeKey, target, checkout: repoPath, prNumber: number },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text) => composeMaviThread(text),
+          sendToMavi: (text, onSent) => composeMaviThread(text, { onSent }),
         },
       );
-      if (res.sent) {
-        const outcome = describeReviewCommentDispatch(res, target);
-        toastStore[outcome.kind](outcome.message);
-        prSendProgress = recordReviewCommentSend(plan.progress, scopeKey, res);
-      }
+      if (outcome) toastStore[outcome.kind](outcome.message);
     } finally {
       sendingComments = false;
     }

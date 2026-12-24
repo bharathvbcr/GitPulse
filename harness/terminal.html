@@ -5863,8 +5863,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await wait(300);
             written = [];
             let typed = "", moved = 0;
-            // Work that the hand-over has to wait for, so that it takes a while.
-            void output(shell, "漢\x1b[99999b".repeat(600));
+            // Work that the hand-over has to wait for, so that it takes a while. All of it is handed over
+            // before the switch: a half that arrives after goes to the new terminal and freezes the page.
+            await output(shell, "漢\x1b[99999b".repeat(600));
             interfaceStore.setTerminalScreenReader(true);
             const field = () => front().querySelector("textarea.xterm-helper-textarea");
             for (let i = 0; i < 4000 && moved < 40; i += 1) {
@@ -6039,15 +6040,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               target[dark] = ink();
             }
           };
-          /** Shows each terminal in turn and prints a full screen to it, dark and light by turns: those whose picture did not get it. */
+          /** Whether the screen each terminal was last given was the dark one. */
+          const wasDark = new Map();
+          /** Shows each terminal in turn and prints a full screen to it, dark and light by turns: those that did not redraw what they held, or whose picture did not get it. */
           const standing = async (some) => {
             round += 1;
             const still = [], dark = round % 2 === 1;
             for (const id of some) {
               const shown = await show(id);
+              const held = !wasDark.has(id) || await until(() => shows(wasDark.get(id)), 8000);
               printTo(id, screen(id, dark));
               const drawn = await until(() => shows(dark), 8000);
-              if (!shown || !drawn || pane().dataset.engine !== "rust") still.push([round, id, shown, drawn, pane()?.dataset.engine, ink(), target]);
+              wasDark.set(id, dark);
+              if (!shown || !held || !drawn || pane()?.dataset.engine !== "rust") still.push([round, id, shown, held, drawn, pane()?.dataset.engine, ink(), target]);
             }
             return still;
           };
@@ -6064,7 +6069,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             round += 1;
             const dark = round % 2 === 1, late = [], took = [];
             await show(ids[7]);
-            for (const id of ids.slice(0, 7)) printTo(id, screen(id, dark));
+            for (const id of ids.slice(0, 7)) { printTo(id, screen(id, dark)); wasDark.set(id, dark); }
             await wait(300);
             for (const id of ids.slice(0, 7)) {
               tabOf(id).click();

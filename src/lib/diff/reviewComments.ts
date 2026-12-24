@@ -10,7 +10,7 @@
  * `composeMaviThread`).
  */
 
-import { writable } from "svelte/store";
+import { get, writable } from "svelte/store";
 import { movedPathKey } from "../repos/pathKey";
 import { safeText } from "../terminal/agentPromptText";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
@@ -475,12 +475,21 @@ export function describeReviewCommentDispatch(
   const plural = (n: number, word: string, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
   const count = plural(result.includedCount, "review comment");
   const shortened = result.truncated ? " A comment too long for one message was shortened." : "";
-  if (result.batchCount <= 1) {
-    const message = target === "mavi" ? `Opened Mavi composer with ${count}.` : `Sent ${count} to agent.`;
-    return { kind: result.truncated ? "warning" : "success", message: `${message}${shortened}` };
-  }
   const batch = `batch ${result.batchIndex + 1} of ${result.batchCount} (${count})`;
-  const message = target === "mavi" ? `Opened Mavi composer with ${batch}.` : `Sent ${batch} to agent.`;
+  // Mavi's message box only holds the text: nothing has been sent until the
+  // person starts the thread, so this never says that anything was.
+  if (target === "mavi") {
+    const what = result.batchCount <= 1 ? count : batch;
+    const later = result.remainingCount === 0 ? "" : " The next batch is offered once this one is sent.";
+    return {
+      kind: result.truncated || result.remainingCount > 0 ? "warning" : "success",
+      message: `Placed ${what} in Mavi's message box. Start the thread to send ${result.batchCount <= 1 && result.includedCount > 1 ? "them" : "it"}.${later}${shortened}`,
+    };
+  }
+  if (result.batchCount <= 1) {
+    return { kind: result.truncated ? "warning" : "success", message: `Sent ${count} to agent.${shortened}` };
+  }
+  const message = `Sent ${batch} to agent.`;
   if (result.remainingCount === 0) {
     const total = plural(result.previouslySentCount + result.includedCount, "review comment");
     return {
@@ -490,4 +499,61 @@ export function describeReviewCommentDispatch(
   }
   const rest = `${result.remainingCount} remaining in ${plural(result.remainingBatches, "more batch", "more batches")}; send again for the next batch.`;
   return { kind: "warning", message: `${message} ${rest}${shortened}` };
+}
+
+/**
+ * How far each scope's multi-message send has got. Module state, not a
+ * component's: handing a batch to Mavi switches the view, which unmounts the
+ * component that asked for it.
+ */
+export const reviewSendProgressStore = writable<Readonly<Record<string, ReviewCommentSendProgress>>>({});
+
+export interface ReviewQueueDeps {
+  sendToTerminal: (text: string, checkout?: string) => Promise<boolean>;
+  /** Puts `text` in Mavi's message box; calls `onSent` with the message if the person sends it. */
+  sendToMavi: (text: string, onSent: (message: string) => void) => void;
+}
+
+/**
+ * Hands the next batch of a scope's queue to its target and keeps the record
+ * of what has gone. A terminal batch counts once the terminal took it. A Mavi
+ * batch counts only when Mavi sends a message that still holds it, so until
+ * then the same batch is offered again and no later one replaces it.
+ * Resolves to the toast to show, or null when nothing was handed over.
+ */
+export async function sendReviewQueue(
+  comments: readonly ReviewComment[],
+  options: { scopeKey: string; target: "terminal" | "mavi"; checkout?: string; label?: string; prNumber?: number; maxBytes?: number },
+  deps: ReviewQueueDeps,
+): Promise<{ kind: "success" | "warning"; message: string } | null> {
+  const { scopeKey, target } = options;
+  const atPlanning = get(reviewSendProgressStore)[scopeKey] ?? NO_REVIEW_COMMENT_SEND_PROGRESS;
+  const plan = planReviewCommentSend(comments, scopeKey, atPlanning);
+  let handed: ReviewCommentDispatchResult | null = null;
+  let recorded = false;
+  const record = () => {
+    if (recorded || !handed) return;
+    recorded = true;
+    const result = handed;
+    reviewSendProgressStore.update((all) => {
+      const current = all[scopeKey] ?? NO_REVIEW_COMMENT_SEND_PROGRESS;
+      const base = current === atPlanning ? plan.progress : current;
+      return { ...all, [scopeKey]: recordReviewCommentSend(base, scopeKey, result) };
+    });
+  };
+  const result = await dispatchReviewCommentsToAgent(
+    plan.pending,
+    { ...options, alreadySent: plan.alreadySent },
+    {
+      sendToTerminal: deps.sendToTerminal,
+      sendToMavi: (text) =>
+        deps.sendToMavi(text, (message) => {
+          if (message.includes(text.trim())) record();
+        }),
+    },
+  );
+  if (!result.sent) return null;
+  handed = result;
+  if (target === "terminal") record();
+  return describeReviewCommentDispatch(result, target);
 }

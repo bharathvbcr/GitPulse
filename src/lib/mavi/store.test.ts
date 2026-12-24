@@ -7,6 +7,7 @@
  * pins down what the page does with them: replays, the queue, drafts kept
  * across a quit, resume and adopt, forget, and what counts as seen.
  */
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MaviAttachmentDraft, MaviAttachmentInput, MaviEntry, MaviSummary } from "./types";
 import { MAX_SHARED_CONTEXTS as MAX_SHARES } from "./sharedContext";
@@ -173,6 +174,33 @@ describe("maviStore", () => {
     expect(store.records).toHaveLength(1);
     expect(store.drafts[key]).toBe("Profile it");
     expect(store.errors[key]).toBe("The agent has ended.");
+  });
+
+  it("tells whoever asked once the first message is taken, and not when its send fails", async () => {
+    const store = await freshStore();
+    const taken = vi.fn();
+    await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go", onFirstMessageSent: taken });
+    expect(taken).toHaveBeenCalledTimes(1);
+    host.sendError = new Error("The agent has ended.");
+    const refused = vi.fn();
+    await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/x" }, mode: "ask", firstMessage: "go", onFirstMessageSent: refused });
+    expect(refused).not.toHaveBeenCalled();
+  });
+
+  it("hands a compose request's sent callback to the form that takes it", async () => {
+    const store = await freshStore();
+    const onSent = vi.fn();
+    store.requestCompose("batch", { onSent });
+    expect(store.composeRequest?.onSent).toBe(onSent);
+    const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
+    const pane = read("../components/mavi/MaviPane.svelte");
+    expect(pane).toContain("composeSent = request.onSent;");
+    expect(pane).toContain("onSent={composeSent}");
+    // A form refilled for something else no longer answers to the batch.
+    expect(pane.split("composeSent = undefined;")).toHaveLength(3);
+    const form = read("../components/mavi/MaviNewThread.svelte");
+    expect(form).toContain("onFirstMessageSent: () => onSent?.(finalMessage),");
+    expect(form).toMatch(/await opened;\s*onSent\?\.\(finalMessage\);/);
   });
 
   it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
