@@ -49,8 +49,8 @@
 //! 12. **Location.** A page that asks for the location is refused. On its own
 //!     page and last, because WebKit asks nobody while a page is hidden: the
 //!     answer then never comes, and no other step may wait for it. So this
-//!     step shows the window, and it does that only in CI; elsewhere it says
-//!     that the answer was not checked.
+//!     step shows the window, and it does that only on a GitHub runner;
+//!     elsewhere the closing line says that the location was not checked.
 //!
 //! Each page names its step in its report, so a step reads only its own page's
 //! report and never a late one from a page that was there before.
@@ -330,6 +330,8 @@ say({ who: 'location', visibility: document.visibilityState }).then(() => {
 
     struct Check {
         failures: Vec<String>,
+        /// Steps that did not run here; the closing line names them.
+        not_checked: Vec<&'static str>,
     }
 
     impl Check {
@@ -392,6 +394,7 @@ say({ who: 'location', visibility: document.visibilityState }).then(() => {
     ) -> Check {
         let mut check = Check {
             failures: Vec::new(),
+            not_checked: Vec::new(),
         };
         check.fact(format!("tauri::is_dev() = {}", tauri::is_dev()));
 
@@ -1077,9 +1080,13 @@ say({ who: 'location', visibility: document.visibilityState }).then(() => {
                 return check;
             }
         }
-        // Nobody sits at a CI machine, so the window may be shown there.
-        if std::env::var_os("CI").is_none() {
-            check.fact("location: NOT CHECKED, WebKit asks only for a page on the screen and this window stays off it");
+        // Nobody sits at a GitHub runner, so the window may be shown there. `CI`
+        // alone does not say that: a person's shell can have it set.
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+            check.fact(
+                "location: WebKit asks only for a page on the screen, and this window stays off it",
+            );
+            check.not_checked.push("location");
             return check;
         }
         let show = |visible: bool| {
@@ -1190,7 +1197,11 @@ say({ who: 'location', visibility: document.visibilityState }).then(() => {
                 }
                 let check = scenario(&handle, &main_reports, other_port, &other_reports, &dev_origin);
                 if check.failures.is_empty() {
-                    println!("PASS browser_pane_isolation: the pane has no route to Rust; the control does");
+                    let mut line = "PASS browser_pane_isolation: the pane has no route to Rust; the control does".to_owned();
+                    for step in &check.not_checked {
+                        line.push_str(&format!("; {step} NOT CHECKED"));
+                    }
+                    println!("{line}");
                     handle.exit(0);
                 } else {
                     for failure in &check.failures {
