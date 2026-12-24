@@ -1600,7 +1600,7 @@
   function showAgain(): Promise<boolean> {
     for (const owed of credit.releaseAll()) acknowledgeOutput(owed.sessionId, owed.bytes);
     return lifecycle?.reattach({
-      settled() { acks.flush(); return acksAnswered; },
+      settled() { acks.flush(); return acks.answered(); },
       holds: async (sessionId) => {
         const listed = await invoke<unknown>("cmd_terminal_sessions");
         return Array.isArray(listed) && listed.some((row) => parseListing(row)?.id === sessionId);
@@ -1948,16 +1948,15 @@
   /**
    * Released credit is owed here and sent once per frame (or at once past
    * `ACK_FLUSH_THRESHOLD`), not as one IPC call per 4 KiB chunk. Teardown
-   * flushes it synchronously.
+   * flushes it synchronously. One the backend refused before running it is
+   * sent again (`createAckCoalescer`); one that fails for good is a warning,
+   * not the end of keyboard input to a process that is still running.
    */
-  const acks = createAckCoalescer((sessionId, bytes) => {
-    const answered = invoke("cmd_terminal_ack", { sessionId, bytes }).catch((err: unknown) => {
-      if (lifecycle?.isCurrent(sessionId)) lifecycle.fail(`Output acknowledgement failed: ${describeError(err, "terminal")}`, true);
-    });
-    acksAnswered = Promise.all([acksAnswered, answered]).then(() => {});
+  const acks = createAckCoalescer((sessionId, bytes) => invoke("cmd_terminal_ack", { sessionId, bytes }), undefined, {
+    onError(sessionId, err) {
+      if (lifecycle?.isCurrent(sessionId)) lifecycle.warn(`Output acknowledgement failed: ${describeError(err, "terminal")}`);
+    },
   });
-  /** Settles when every acknowledgement sent so far has been answered. */
-  let acksAnswered: Promise<void> = Promise.resolve();
 
   /** Cancel (0x18): aborts an escape sequence a gap in the output cut short. */
   const CAN = Uint8Array.of(0x18);
@@ -3784,7 +3783,8 @@
       rafWrites.discard();
       for (const owed of credit.releaseAll()) acknowledgeOutput(owed.sessionId, owed.bytes);
       // Before `lifecycle` goes: nothing owed waits for a frame this view
-      // will not see, and a failure is still reported against the session.
+      // will not see. A process kept running is still repaid by a send that
+      // has to be made again; nothing is reported once `lifecycle` is gone.
       acks.flush();
       if (nativeSessionId) { terminalAttendance.forget(nativeSessionId); sessionActivity.forget(nativeSessionId); }
       stopAgentMeta?.();

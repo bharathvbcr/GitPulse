@@ -615,6 +615,10 @@ export function createSessionLifecycle(options: {
       void resizeLatest();
     },
     fail,
+    /** A notice in the status row that leaves keyboard input open. */
+    warn(message: string) {
+      if (!disposed) hooks.warning(message);
+    },
     retitle(nextTitle: string | undefined) {
       currentTitle = nextTitle;
       slot?.retitle(nextTitle);

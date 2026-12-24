@@ -53,7 +53,7 @@ use executor::Executor;
 use flow::{OutputFlow, Route};
 #[cfg(unix)]
 pub use host::legacy::LegacyHostReport;
-pub use ipc::{control_async, deliver_peer_wake_async, resize_async, write_async};
+pub use ipc::{ack_async, control_async, deliver_peer_wake_async, resize_async, write_async};
 pub use lifecycle::{KillOrigin, KillOutcome};
 pub use ring::RING_BYTES;
 use serde::{Deserialize, Serialize};
@@ -121,10 +121,23 @@ pub const INPUT_QUEUE_CAPACITY: usize = 64;
 pub const GEOMETRY_QUEUE_CAPACITY: usize = 16;
 /// Slow terminal commands (context, close, attach) that may wait for a thread.
 const CONTROL_QUEUE_CAPACITY: usize = 256;
+/// Threads that release output credit on Unix. Its own pool, so slow control
+/// commands filling theirs cannot refuse or delay an acknowledgement.
+#[cfg(unix)]
+const ACK_MAX_THREADS: usize = 8;
+/// Output acknowledgements that may wait for one of those threads.
+#[cfg(unix)]
+const ACK_QUEUE_CAPACITY: usize = 256;
 /// How long a session's lane thread outlives its last job.
 const LANE_IDLE: Duration = Duration::from_secs(30);
 /// How long a control-pool thread outlives its last job.
 const CONTROL_IDLE: Duration = Duration::from_secs(5);
+
+/// The pool output acknowledgements run on (`ipc::ack_async`).
+#[cfg(unix)]
+fn ack_executor() -> Executor {
+    Executor::new("ack", ACK_MAX_THREADS, ACK_QUEUE_CAPACITY, CONTROL_IDLE)
+}
 /// Words that mark an answer as "there is no session any more". The frontend
 /// ends a tab's input on an answer carrying one (`inputQueue.ts::sessionIsGone`,
 /// matched as whole words, ignoring case) and on nothing else a backend says;
@@ -1765,6 +1778,9 @@ pub struct TerminalSessions {
     /// Where slow terminal commands run, outside Tauri's runtime so a blocking
     /// host call never stalls other IPC commands.
     control: Executor,
+    /// Where output acknowledgements run: apart from `control`, so slow
+    /// commands (kill, context, attach, transcript) cannot hold up credit.
+    pub(in crate::terminal) ack: Executor,
     host: host::client::HostClient,
     /// Remote `waylode-ptyd` tab handles keyed by local tab session id.
     remote_sessions: Arc<Mutex<HashMap<String, Arc<dyn RemoteTerminalHandle>>>>,
@@ -1875,6 +1891,7 @@ impl Default for TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: ack_executor(),
             host,
             remote_sessions: Arc::default(),
             leave_running: Arc::new(AtomicBool::new(true)),
@@ -1903,6 +1920,7 @@ struct SessionParts {
     output_stall_ms: Arc<AtomicU64>,
     incidents: Arc<incident::Recorder>,
     control: Executor,
+    ack: Executor,
     remote_sessions: Arc<Mutex<HashMap<String, Arc<dyn RemoteTerminalHandle>>>>,
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
@@ -1924,6 +1942,7 @@ impl TerminalSessions {
                 output_stall_ms: self.output_stall_ms.clone(),
                 incidents: self.incidents.clone(),
                 control: self.control.clone(),
+                ack: self.ack.clone(),
                 remote_sessions: self.remote_sessions.clone(),
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
@@ -1947,6 +1966,7 @@ impl WeakTerminalSessions {
             output_stall_ms: rest.output_stall_ms.clone(),
             incidents: rest.incidents.clone(),
             control: rest.control.clone(),
+            ack: rest.ack.clone(),
             host: self.host.upgrade()?,
             remote_sessions: rest.remote_sessions.clone(),
             leave_running: rest.leave_running.clone(),
@@ -2172,6 +2192,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: ack_executor(),
             host: host::client::HostClient::with_shared_state(
                 config,
                 orchestration.clone(),
@@ -2202,6 +2223,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: ack_executor(),
             host: host::client::HostClient::unavailable(
                 reason,
                 orchestration.clone(),
@@ -12463,6 +12485,81 @@ mod tests {
         );
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
         assert!(list_sessions(&state).unwrap().is_empty());
+    }
+
+    /// The defect: Unix `cmd_terminal_ack` ran on `state.control`, shared with
+    /// slow control commands (kill, context, attach, transcript), so a full
+    /// control queue refused the acknowledgement that frees the reader.
+    #[cfg(unix)]
+    #[test]
+    fn a_saturated_control_pool_does_not_refuse_or_delay_acks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_script(&state, dir.path(), "read finish".into());
+        // Credit to repay, reserved on the session's own flow.
+        let flow = state
+            .test_engine
+            .lock_sessions()
+            .get(&spawned.id)
+            .map(|s| s.flow.clone())
+            .expect("live session flow");
+        assert_eq!(flow.reserve(16, Duration::ZERO).unwrap(), Route::Deliver);
+
+        // Every control thread busy, then every queue slot taken.
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        for _ in 0..MAX_PTY_SESSIONS {
+            let release = release.clone();
+            let started = started.clone();
+            state
+                .control
+                .spawn("test_slow_control", move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (lock, wake) = &*release;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = wake.wait(done).unwrap();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                started.load(Ordering::SeqCst) == MAX_PTY_SESSIONS
+            }),
+            "every control thread should be busy"
+        );
+        for _ in 0..CONTROL_QUEUE_CAPACITY {
+            state
+                .control
+                .spawn("test_queued_control", || Ok(()))
+                .unwrap();
+        }
+        let refused =
+            crate::rt::block_on(control_async(&state, "test_overflow", |_| Ok(()))).unwrap_err();
+        assert!(refused.contains("queue is full"), "{refused}");
+
+        let asked = Instant::now();
+        crate::rt::block_on(ack_async(&state, spawned.id.clone(), 4))
+            .expect("an acknowledgement is not refused by a full control pool");
+        assert!(
+            asked.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
+            "the acknowledgement waited on the control pool"
+        );
+        // Still the flow's own answer: more than is owed is refused.
+        let invalid = crate::rt::block_on(ack_async(&state, spawned.id.clone(), 64)).unwrap_err();
+        assert!(
+            invalid.contains("Invalid terminal output acknowledgement"),
+            "{invalid}"
+        );
+
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
     }
 
     /// The defect: shutdown returned on a poisoned map before killing any PTY.
