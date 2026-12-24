@@ -4,11 +4,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  assertRequestedRelease,
   buildDistManifest,
   canonicalSidecarManifestPayload,
   parseVerifyingKey,
-  parseVerifyingKeys,
   readVendoredSchemas,
+  trustedKeys,
   validateDistManifest,
   verifyAndConvertSignedManifest,
 } from "./sync-sidecar-manifest.mjs";
@@ -230,11 +231,21 @@ describe("sync-sidecar-manifest", () => {
     ).toThrow(/asset_url/i);
   });
 
-  it("supports labeled active + rotation WAYLODE_SIDECAR_VERIFYING_KEYS lists and rejects private keys", () => {
+  it("refuses a manifest of another release than the one asked for", () => {
+    expect(() => assertRequestedRelease("manvi", { version: "v0.2.0" }, "v0.2.0")).not.toThrow();
+    for (const manifest of [{ version: "v0.1.0" }, { version: "v0.2.0-rc.1" }, {}]) {
+      expect(() => assertRequestedRelease("manvi", manifest, "v0.2.0")).toThrow(/not for the requested v0\.2\.0/);
+    }
+    const script = readFileSync(path.join(REPO_ROOT, "scripts/sync-sidecar-manifest.mjs"), "utf8");
+    for (const tool of ["devmap", "manvi"]) {
+      expect(script).toMatch(new RegExp(`${tool}Signed = await fetchHttpsJson\\(url\\);\\s+assertRequestedRelease\\("${tool}", ${tool}Signed, opts\\.${tool}Tag\\)`));
+    }
+  });
+
+  it("accepts a manifest signed with either key while two are trusted, and with no other", () => {
     const keyA = makeEd25519Pair();
     const keyB = makeEd25519Pair();
-    const labeledList = `prod-2026-a=${keyA.publicHex},prod-2026-b=${keyB.publicBase64}`;
-    expect(parseVerifyingKeys(labeledList)).toHaveLength(2);
+    const publicKeys = [keyA.publicHex, keyB.publicHex].map((hex) => parseVerifyingKey(hex));
 
     const signedByB = signManifest(
       {
@@ -260,15 +271,20 @@ describe("sync-sidecar-manifest", () => {
 
     const pin = verifyAndConvertSignedManifest(signedByB, {
       expectedTool: "manvi",
-      publicKeyRaw: labeledList,
+      publicKeys,
       vendored,
     });
     expect(pin.version).toBe("v0.1.0");
-    expect(() => parseVerifyingKeys("-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----")).toThrow(
-      /private key/i,
-    );
-    expect(() => parseVerifyingKeys(`dup=${keyA.publicHex},dup=${keyB.publicBase64}`)).toThrow(
-      /duplicate/i,
-    );
+    expect(() =>
+      verifyAndConvertSignedManifest(signedByB, { expectedTool: "manvi", publicKeys: publicKeys.slice(0, 1), vendored }),
+    ).toThrow(/signature verification failed/);
+
+    // The same with the keys written as a list, as `--verifying-keys` takes them.
+    const check = (list: string) =>
+      verifyAndConvertSignedManifest(signedByB, { expectedTool: "manvi", publicKeys: trustedKeys(list), vendored });
+    expect(check(`a=${keyA.publicHex},b=${keyB.publicBase64}`).version).toBe("v0.1.0");
+    expect(() => check(`a=${keyA.publicHex}`)).toThrow(/signature verification failed/);
+    expect(() => check(`a=${keyA.publicHex},a=${keyB.publicHex}`)).toThrow(/--verifying-keys cannot be read/);
+    expect(() => check("-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----")).toThrow(/private key/i);
   });
 });

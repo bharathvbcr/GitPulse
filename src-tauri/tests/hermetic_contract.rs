@@ -430,6 +430,14 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "HOSTNAME",
         "read-only host name the daemon's status report shows (falling back to /etc/hostname), no state location",
     ),
+    (
+        "CARGO_MANIFEST_DIR",
+        "set by cargo for the compile that waylode-rustc serves; a test that starts it sets or removes it on the child",
+    ),
+    (
+        "OUT_DIR",
+        "set by cargo for the compile that waylode-rustc serves; a test that starts it sets or removes it on the child",
+    ),
 ];
 
 /// Every `const NAME: &str = "literal"` under `src`, by name. A name may be

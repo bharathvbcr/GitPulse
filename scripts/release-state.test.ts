@@ -170,7 +170,7 @@ function fixture(change: {
   return {run, calls, patches, uploadedBytes};
 }
 
-const binaries = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"];
+const binaries = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "waylode-rustc", "wayloded", "wl"];
 const scratch: string[] = [];
 afterAll(() => { for (const dir of scratch) rmSync(dir, {recursive: true, force: true}); });
 

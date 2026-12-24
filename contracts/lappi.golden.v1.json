@@ -214,6 +214,16 @@
       "append_bytes": 100,
       "max_store_bytes": 268435456
     },
+    "store_accounting": {
+      "files": [
+        { "path": "2026-10-05.jsonl", "bytes": 100 },
+        { "path": "pr_triage_pending.json", "bytes": 300 },
+        { "path": "pr_triage_pending.lock", "bytes": 0 },
+        { "path": "notes.txt", "bytes": 50 },
+        { "path": "nested/2026-10-04.jsonl", "bytes": 2048 }
+      ],
+      "counted_bytes": 450
+    },
     "held_out_path_cases": [
       { "relative_path": "Lappi/heldout/caller-records", "allowed": true },
       { "relative_path": "Lappi/held_out/caller-records", "allowed": true },

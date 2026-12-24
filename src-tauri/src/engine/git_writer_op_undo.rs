@@ -743,7 +743,7 @@ fn run_steps(
         switch(repo, attach, to).map_err(|e| Stopped::after(e, go_back(true)))?;
     }
     if let Some(stash) = &steps.stash {
-        git_text(repo, &stash.args()).map_err(|error| {
+        crate::engine::stash::stash_once(repo, &stash.args()).map_err(|error| {
             let error = error.wrap(|why| {
                 format!(
                     "the uncommitted changes it kept (`git {}`) did not apply: {why}",

@@ -23,6 +23,7 @@ pub mod ai;
 pub mod alerts;
 pub mod analyzer;
 pub mod browser;
+pub mod build_cache;
 pub mod campaigns;
 pub mod ci_local;
 pub mod cli;
@@ -847,17 +848,48 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
             attach_land_queue_event_sink(app.handle());
-            #[cfg(all(unix, not(target_os = "macos")))]
+            #[cfg(not(target_os = "macos"))]
             {
                 if let Some(dir) = path_layout::runtime_dir() {
-                    if let desktop::instance::Claim::Primary(primary) =
-                        desktop::instance::claim(&dir, desktop::instance::CLAIM_DEADLINE)
-                    {
-                        let deliver_app = app.handle().clone();
-                        primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
-                            desktop::serve_agent_deliver(&deliver_app, request)
-                        }));
-                        let _ = UNIX_INSTANCE_PRIMARY.set(primary);
+                    // Without the mailbox no agent reaches this app, so every
+                    // way of not getting it is said, never passed over.
+                    match desktop::instance::claim(&dir, desktop::instance::CLAIM_DEADLINE) {
+                        desktop::instance::Claim::Primary(primary) => {
+                            if let Some(error) = primary.mailbox_error() {
+                                log::error!(target: "desktop", "agents cannot reach this app: {error}");
+                            }
+                            let orchestrate_app = app.handle().clone();
+                            primary.attach_terminal_orchestrate(std::sync::Arc::new(move |call| {
+                                use tauri::Manager as _;
+                                let terminals =
+                                    orchestrate_app.state::<crate::terminal::TerminalSessions>();
+                                let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(
+                                    orchestrate_app.clone(),
+                                );
+                                crate::terminal::orchestrate::execute(&terminals, &ui, call)
+                            }));
+                            let deliver_app = app.handle().clone();
+                            primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
+                                desktop::serve_agent_deliver(&deliver_app, request)
+                            }));
+                            let _ = DESKTOP_INSTANCE_PRIMARY.set(primary);
+                        }
+                        desktop::instance::Claim::Secondary(other) => {
+                            log::warn!(
+                                target: "desktop",
+                                "process {} already answers for this profile; agents reach that one",
+                                other.owner_pid()
+                            );
+                        }
+                        desktop::instance::Claim::Blocked { pid, reason } => {
+                            log::error!(
+                                target: "desktop",
+                                "agents cannot reach this app: its mailbox is held by another process (recorded pid {pid:?}): {reason}"
+                            );
+                        }
+                        desktop::instance::Claim::Unavailable(reason) => {
+                            log::error!(target: "desktop", "agents cannot reach this app: {reason}");
+                        }
                     }
                 }
             }
@@ -1038,6 +1070,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_stash_list,
             cmd_stash_show,
             cmd_stash_action,
+            cmd_stash_clear,
+            cmd_stash_backups,
+            cmd_stash_bring_back,
             cmd_cherry_pick,
             cmd_revert,
             cmd_reset,
@@ -1046,6 +1081,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_list_submodules,
             cmd_submodule_change,
             cmd_discard_changes,
+            cmd_preview_discard,
+            cmd_discard_changes_batch,
             cmd_restore_file_from_commit,
             cmd_github_context,
             cmd_github_runs,
@@ -1096,6 +1133,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_lock_worktree,
             cmd_unlock_worktree,
             cmd_prune_worktree,
+            cmd_move_worktree,
+            cmd_worktree_repair_preview,
+            cmd_repair_worktree,
             cmd_worktree_merge_teardown,
             cmd_worktree_merge_batch,
             cmd_worktree_merge_queue_plan,
@@ -1288,6 +1328,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_turn_checkpoint_settings_save,
             cmd_claim_guard_settings,
             cmd_claim_guard_settings_save,
+            cmd_compiler_cache_status,
+            cmd_compiler_cache_set_enabled,
+            cmd_compiler_cache_clear,
             cmd_agent_defaults,
             cmd_agent_defaults_save,
             cmd_agent_models,
@@ -1387,6 +1430,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             commands::cmd_best_of_n_cancel,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
+            commands::cmd_campaign_start,
+            campaigns::commands::cmd_campaign_cancel,
+            commands::cmd_campaign_land,
             campaigns::commands::cmd_campaign_export_replay,
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
@@ -1396,6 +1442,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_isolation_audit_devcontainer,
             cmd_isolation_get_policy,
             cmd_isolation_set_policy,
+            cmd_isolation_signing_settings,
             cmd_isolation_enforce_floor,
             cmd_isolation_reconcile_lanes,
             cmd_isolation_egress_log,
@@ -1419,8 +1466,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
-                #[cfg(all(unix, not(target_os = "macos")))]
-                if let Some(primary) = UNIX_INSTANCE_PRIMARY.get() {
+                #[cfg(not(target_os = "macos"))]
+                if let Some(primary) = DESKTOP_INSTANCE_PRIMARY.get() {
                     primary.shutdown();
                 }
                 if let Some(reaper) = app.try_state::<idle_trim::RuntimeResourceReaper>() {
@@ -1428,6 +1475,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 }
                 let _ = devmap::serve::clear_mcp_client_pool();
                 teardown::run(&app.state::<terminal::TerminalSessions>());
+                // No campaign starts another agent from here on.
+                campaigns::shared_campaign_runner().shut_down();
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
             }
@@ -1435,8 +1484,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
         });
 }
 
-#[cfg(all(feature = "gui", unix, not(target_os = "macos")))]
-static UNIX_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
+#[cfg(all(feature = "gui", not(target_os = "macos")))]
+static DESKTOP_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
     std::sync::OnceLock::new();
 
 #[cfg(all(test, feature = "gui"))]

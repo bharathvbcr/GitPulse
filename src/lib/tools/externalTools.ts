@@ -281,6 +281,15 @@ export function toolStatusSummary(status: ToolStatus): string {
   return status.reason ?? `${status.tool} is not installed`;
 }
 
+/**
+ * Why no ready-made download is offered, for a row that can be installed another
+ * way. A row that cannot be installed at all shows it in `install_block`.
+ */
+export function prebuiltNote(status: ToolStatus): string | null {
+  if (!status.install_ready) return null;
+  return status.ladder?.find((r) => r.rung === "prebuilt_release" && !r.available)?.block ?? null;
+}
+
 export function installButtonLabel(status: ToolStatus): string {
   if (status.installed) return `Update ${status.tool}`;
   return `Install ${status.tool}`;

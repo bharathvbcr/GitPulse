@@ -69,7 +69,7 @@
 //!   a worktree whose capture is running is answered `coalesced`.
 
 use crate::harness::HostCommand;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -87,7 +87,7 @@ use crate::engine::git_cli::{
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_oid, validate_ref_name, worktree_mutation_lock,
-    GitWriter, MAX_OPS, MAX_REFERENCE_NAME_LENGTH, OP_EXPIRY_SECS, SNAPSHOT_IDENTITY_ARGS,
+    GitWriter, OpAsk, MAX_OPS, MAX_REFERENCE_NAME_LENGTH, OP_EXPIRY_SECS, SNAPSHOT_IDENTITY_ARGS,
 };
 use crate::engine::process::BoundedRun;
 use crate::ipc_error::{CommandError, IpcErrorKind};
@@ -763,21 +763,33 @@ fn wholesale(mut omissions: Omissions, code: &str, detail: String) -> Untracked 
 /// Decides which untracked files may enter the checkpoint. Every path that is
 /// not admitted is counted under the reason it was left out.
 fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked {
-    let mut om = Omissions {
-        cap_files: cfg.max_untracked_files,
-        cap_bytes: cfg.max_untracked_bytes,
-        ..Omissions::default()
-    };
     let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
     args.extend(["ls-files", "--others", "--exclude-standard", "-z"]);
     let listing = match git_with_index(repo, index, &args, b"") {
         Ok(bytes) => bytes,
-        Err(e) => return wholesale(om, "listing_failed", e.message().to_string()),
+        Err(e) => {
+            return wholesale(
+                Omissions::default(),
+                "listing_failed",
+                e.message().to_string(),
+            )
+        }
     };
     let entries: Vec<&[u8]> = listing
         .split(|b| *b == 0)
         .filter(|entry| !entry.is_empty())
         .collect();
+    admit(repo, &entries, cfg)
+}
+
+/// Which of `entries`, untracked and not ignored, a snapshot takes: the one
+/// rule for a checkpoint and for what a restore saves first.
+fn admit(repo: &Path, entries: &[&[u8]], cfg: &CaptureConfig) -> Untracked {
+    let mut om = Omissions {
+        cap_files: cfg.max_untracked_files,
+        cap_bytes: cfg.max_untracked_bytes,
+        ..Omissions::default()
+    };
     om.untracked_found = entries.len();
     if entries.is_empty() {
         return Untracked {
@@ -796,7 +808,7 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
 
     let mut candidates: Vec<(Vec<u8>, Candidate)> = Vec::new();
     let mut total_bytes: u64 = 0;
-    for entry in entries {
+    for &entry in entries {
         if entry.ends_with(b"/") {
             om.nested_repos += 1;
             continue;
@@ -968,6 +980,40 @@ fn resolve_line(repo: &Path) -> Result<Line, String> {
     })
 }
 
+/// A private copy of the worktree's index, which a snapshot is built in.
+/// The second value is false when the real index could not be copied and `HEAD`
+/// stands in for it: good enough for a checkpoint, not for what a restore saves.
+fn private_index(repo: &Path, cfg: &CaptureConfig) -> Result<(TempIndex, bool), Stop> {
+    let temp = TempIndex::create(cfg.index_dir.as_deref())?;
+    let real_index = run_ok(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )?;
+    // An index that is absent or cannot be copied is seeded from HEAD instead:
+    // never an empty index, which would read as "every tracked file deleted".
+    let seeded = matches!(temp.seed_from(Path::new(&real_index)), Ok(true));
+    if !seeded {
+        let _ = std::fs::write(&temp.path, b"");
+        let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
+        args.extend(["read-tree", "HEAD"]);
+        git_with_index(repo, &temp.path, &args, b"")
+            .map_err(|e| Stop::Fail(e.message().to_string()))?;
+    }
+
+    // A parked merge, rebase or cherry-pick leaves unmerged entries, which
+    // `add -u` would resolve by staging the working file. Look first.
+    let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
+    args.extend(["ls-files", "--unmerged", "-z"]);
+    let unmerged = git_with_index(repo, &temp.path, &args, b"")
+        .map_err(|e| Stop::Fail(e.message().to_string()))?;
+    if !unmerged.is_empty() {
+        return Err(Stop::Skip(
+            "the index holds unmerged entries: a merge or rebase is parked".into(),
+        ));
+    }
+    Ok((temp, seeded))
+}
+
 /// Takes one checkpoint of the worktree at `repo_path`. Never panics and
 /// never errors: the outcome says what happened.
 pub fn capture_turn_checkpoint(
@@ -1016,32 +1062,7 @@ fn capture_inner(
     };
     let line = resolve_line(repo)?;
 
-    let temp = TempIndex::create(cfg.index_dir.as_deref())?;
-    let real_index = run_ok(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    )?;
-    // An index that is absent or cannot be copied is seeded from HEAD instead:
-    // never an empty index, which would read as "every tracked file deleted".
-    if !matches!(temp.seed_from(Path::new(&real_index)), Ok(true)) {
-        let _ = std::fs::write(&temp.path, b"");
-        let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-        args.extend(["read-tree", "HEAD"]);
-        git_with_index(repo, &temp.path, &args, b"")
-            .map_err(|e| Stop::Fail(e.message().to_string()))?;
-    }
-
-    // A parked merge, rebase or cherry-pick leaves unmerged entries, which
-    // `add -u` would resolve by staging the working file. Look first.
-    let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-    args.extend(["ls-files", "--unmerged", "-z"]);
-    let unmerged = git_with_index(repo, &temp.path, &args, b"")
-        .map_err(|e| Stop::Fail(e.message().to_string()))?;
-    if !unmerged.is_empty() {
-        return Err(Stop::Skip(
-            "the index holds unmerged entries: a merge or rebase is parked".into(),
-        ));
-    }
+    let (temp, _) = private_index(repo, cfg)?;
 
     let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
     args.extend(["add", "-u"]);
@@ -1601,6 +1622,443 @@ fn ensure_no_parked_op(worktree: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// One NUL-separated listing, whole or not at all.
+fn listed_whole(worktree: &Path, args: &[&str]) -> Result<Vec<u8>, CommandError> {
+    let run = git_captured(worktree, args)?;
+    if !run.success || run.incomplete.is_some() {
+        return Err("Couldn't list what the restore would overwrite.".into());
+    }
+    Ok(run.stdout)
+}
+
+/// The names in a NUL-separated listing.
+fn names(listing: &[u8]) -> impl Iterator<Item = &[u8]> {
+    listing.split(|byte| *byte == 0).filter(|e| !e.is_empty())
+}
+
+/// What a checkpoint has at a path: its mode and object.
+type Has = (String, String);
+
+/// Every file and link a restore of `commit` would remove or overwrite that the
+/// index does not have, by path, with what the checkpoint has at that path.
+/// Only the paths of the checkpoint and of the index are looked at.
+fn victims(worktree: &Path, commit: &str) -> Result<BTreeMap<Vec<u8>, Option<Has>>, CommandError> {
+    let index = listed_whole(worktree, &["ls-files", "-s", "-z"])?;
+    let mut tracked: HashSet<&[u8]> = HashSet::new();
+    let mut submodules: HashSet<&[u8]> = HashSet::new();
+    for entry in names(&index) {
+        let tab = entry
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .ok_or_else(|| CommandError::from("Couldn't read the index's file list."))?;
+        tracked.insert(&entry[tab + 1..]);
+        if entry.starts_with(b"160000 ") {
+            submodules.insert(&entry[tab + 1..]);
+        }
+    }
+    let tree = listed_whole(worktree, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
+    let mut wanted: BTreeMap<&[u8], Option<Has>> =
+        tracked.iter().map(|name| (*name, None)).collect();
+    for entry in names(&tree) {
+        let unreadable = || CommandError::from("Couldn't read the checkpoint's file list.");
+        let tab = entry
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .ok_or_else(unreadable)?;
+        let about = std::str::from_utf8(&entry[..tab]).map_err(|_| unreadable())?;
+        let fields: Vec<&str> = about.split(' ').collect();
+        let [mode, _kind, oid] = fields.as_slice() else {
+            return Err(unreadable());
+        };
+        wanted.insert(&entry[tab + 1..], Some(((*mode).into(), (*oid).into())));
+    }
+
+    let mut found = BTreeMap::new();
+    for (name, has) in &wanted {
+        let path = crate::engine::stash::path_from_git(name);
+        let unknown = |e: std::io::Error| {
+            CommandError::from(format!("Couldn't look at {}: {e}", path.display()))
+        };
+        // A file or a link where a folder is needed is removed.
+        if let Some(file) = crate::engine::stash::file_in_place_of_folder(worktree, &path) {
+            let file = file.as_os_str().as_encoded_bytes();
+            if !tracked.contains(file) {
+                found.insert(file.to_vec(), wanted.get(file).cloned().unwrap_or_default());
+            }
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(worktree.join(&path)) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unknown(e)),
+        };
+        if meta.is_dir() {
+            // A submodule's folder stays where it is one, or leaves the index.
+            let stays = match has {
+                Some((mode, _)) => mode == "160000",
+                None => submodules.contains(name),
+            };
+            if !stays {
+                untracked_below(worktree, name, (&tracked, &submodules), &mut found)?;
+            }
+        } else if !tracked.contains(name) && has.is_some() {
+            found.insert(name.to_vec(), has.clone());
+        }
+    }
+    Ok(found)
+}
+
+/// Adds every file in the folder at `folder` that the index does not have.
+/// A repository of its own there cannot be saved, and stops the restore.
+fn untracked_below(
+    worktree: &Path,
+    folder: &[u8],
+    (tracked, submodules): (&HashSet<&[u8]>, &HashSet<&[u8]>),
+    found: &mut BTreeMap<Vec<u8>, Option<Has>>,
+) -> Result<(), CommandError> {
+    let mut folders = vec![folder.to_vec()];
+    while let Some(folder) = folders.pop() {
+        let path = worktree.join(crate::engine::stash::path_from_git(&folder));
+        let unknown = |e: std::io::Error| {
+            CommandError::from(format!("Couldn't look in {}: {e}", path.display()))
+        };
+        for entry in std::fs::read_dir(&path).map_err(unknown)? {
+            let entry = entry.map_err(unknown)?;
+            if entry.file_name().as_encoded_bytes() == b".git" {
+                return Err(unsaved(&[folder.clone()].into()));
+            }
+            let mut name = folder.clone();
+            name.push(b'/');
+            name.extend_from_slice(entry.file_name().as_encoded_bytes());
+            // A folder can stand where the index has a file, so it is looked
+            // into whatever the index says, unless it is a submodule.
+            if entry.file_type().map_err(unknown)?.is_dir() {
+                if !submodules.contains(name.as_slice()) {
+                    folders.push(name);
+                }
+            } else if !tracked.contains(name.as_slice()) {
+                found.insert(name, None);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The refusal that names what a restore would take and no snapshot can hold.
+fn unsaved(names: &BTreeSet<Vec<u8>>) -> CommandError {
+    let shown: Vec<String> = names
+        .iter()
+        .map(|name| {
+            crate::engine::stash::path_from_git(name)
+                .display()
+                .to_string()
+        })
+        .collect();
+    let named =
+        crate::engine::stash::first_of(shown.iter().map(String::as_str)).unwrap_or_default();
+    format!(
+        "{named}: the restore would overwrite this, and the undo snapshot can't hold it. \
+         Move it somewhere else first."
+    )
+    .into()
+}
+
+/// Which of `names` are under a `filter` attribute: a filter of the person's
+/// own may drop content on the way into Git.
+fn filtered<'a>(worktree: &Path, names: &[&'a [u8]]) -> Result<BTreeSet<&'a [u8]>, CommandError> {
+    if names.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let stdin: Vec<u8> = names
+        .iter()
+        .flat_map(|name| name.iter().copied().chain([0]))
+        .collect();
+    let run =
+        git_captured_with_stdin(worktree, &["check-attr", "-z", "--stdin", "filter"], &stdin)?;
+    // `path NUL filter NUL value NUL`, one triple a path, in the order asked.
+    let said: Vec<&[u8]> = run.stdout.split(|byte| *byte == 0).collect();
+    if !run.success || run.incomplete.is_some() || said.len() < names.len() * 3 {
+        return Err(
+            "Couldn't read the attributes of the files the restore would overwrite.".into(),
+        );
+    }
+    Ok(names
+        .iter()
+        .zip(said.chunks(3))
+        .filter(|(_, triple)| triple[2] != b"unspecified" && triple[2] != b"unset")
+        .map(|(name, _)| *name)
+        .collect())
+}
+
+/// Which of `found` already hold what the checkpoint has there, compared as Git
+/// would store them. Their content is in Git, ignored or not.
+fn already_stored(
+    worktree: &Path,
+    found: &BTreeMap<Vec<u8>, Option<Has>>,
+) -> Result<BTreeSet<Vec<u8>>, CommandError> {
+    let mut same = BTreeSet::new();
+    // Files to hash in one go.
+    let mut compare: Vec<(&str, &str)> = Vec::new();
+    for (name, has) in found {
+        let (Some((mode, oid)), Ok(path)) = (has, std::str::from_utf8(name)) else {
+            continue;
+        };
+        let meta = std::fs::symlink_metadata(worktree.join(path))
+            .map_err(|e| format!("Couldn't look at {path}: {e}"))?;
+        if meta.file_type().is_symlink() {
+            if mode == "120000"
+                && crate::engine::restore_loss::content_id(worktree, path, true)? == *oid
+            {
+                same.insert(name.clone());
+            }
+        // A name that cannot go in the list below counts as differing.
+        } else if mode.starts_with("100") && !path.contains('\n') && !path.starts_with('"') {
+            compare.push((path, oid));
+        }
+    }
+    if compare.is_empty() {
+        return Ok(same);
+    }
+    let stdin: String = compare
+        .iter()
+        .map(|(path, _)| format!("{path}\n"))
+        .collect();
+    let run = git_captured_with_stdin(
+        worktree,
+        &["hash-object", "--stdin-paths"],
+        stdin.as_bytes(),
+    )?;
+    let hashed = String::from_utf8_lossy(&run.stdout);
+    let on_disk: Vec<&str> = hashed.lines().collect();
+    if !run.success || on_disk.len() != compare.len() {
+        return Err("Couldn't compare the files the restore would overwrite.".into());
+    }
+    same.extend(
+        compare
+            .iter()
+            .zip(on_disk)
+            .filter(|((_, oid), now)| oid == now)
+            .map(|((path, _), _)| path.as_bytes().to_vec()),
+    );
+    Ok(same)
+}
+
+/// An index with unmerged entries cannot be saved, whether or not an operation
+/// is in progress.
+fn refuse_unmerged(worktree: &Path) -> Result<(), CommandError> {
+    let listed = listed_whole(worktree, &["ls-files", "--unmerged", "-z"])?;
+    let Some(entry) = names(&listed).next() else {
+        return Ok(());
+    };
+    let name = entry.split(|byte| *byte == b'\t').nth(1).unwrap_or(entry);
+    let name = crate::engine::stash::path_from_git(name)
+        .display()
+        .to_string();
+    let named = crate::engine::stash::first_of([name.as_str()].into_iter()).unwrap_or_default();
+    Err(format!(
+        "{named} is unmerged, so what is there now can't be saved. Resolve or reset the \
+         conflict first."
+    )
+    .into())
+}
+
+/// With `submodule.recurse` on, a restore reaches inside submodules, which the
+/// snapshot does not cover.
+fn refuse_recursed_submodules(worktree: &Path, commit: &str) -> Result<(), CommandError> {
+    if crate::engine::git_writer::config_flag(worktree, "submodule.recurse")? != Some(true) {
+        return Ok(());
+    }
+    let status = listed_whole(
+        worktree,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    // `1 XY S<commit><modified><untracked> mH mI mW hH hI path`.
+    let mut changed: BTreeSet<String> = names(&status)
+        .filter_map(|line| {
+            let fields: Vec<&[u8]> = line.splitn(9, |byte| *byte == b' ').collect();
+            let [kind, _, state, .., path] = fields.as_slice() else {
+                return None;
+            };
+            let dirty = state.first() == Some(&b'S')
+                && (state.get(2) == Some(&b'M') || state.get(3) == Some(&b'U'));
+            (*kind == b"1" && fields.len() == 9 && dirty).then(|| {
+                crate::engine::stash::path_from_git(path)
+                    .display()
+                    .to_string()
+            })
+        })
+        .collect();
+    // One the checkpoint has and the index no longer does: status says nothing
+    // about what is inside it.
+    let index = listed_whole(worktree, &["ls-files", "-z"])?;
+    let tracked: HashSet<&[u8]> = names(&index).collect();
+    let tree = listed_whole(worktree, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
+    for entry in names(&tree).filter(|entry| entry.starts_with(b"160000 ")) {
+        let Some(name) = entry.split(|byte| *byte == b'\t').nth(1) else {
+            continue;
+        };
+        let path = crate::engine::stash::path_from_git(name);
+        if !tracked.contains(name) && worktree.join(&path).join(".git").exists() {
+            changed.insert(path.display().to_string());
+        }
+    }
+    let Some(named) = crate::engine::stash::first_of(changed.iter().map(String::as_str)) else {
+        return Ok(());
+    };
+    Err(format!(
+        "{named}: a submodule with uncommitted work, which your submodule.recurse setting \
+         lets the restore overwrite. Commit it there, or turn that off, first."
+    )
+    .into())
+}
+
+/// The untracked files the snapshot before a restore of `commit` must hold, or
+/// the refusal that names what it cannot: what a checkpoint would leave out
+/// (ignored, over a bound, flagged by the secret scan, a repository of its own)
+/// unless Git already stores exactly what is there, and an edit to a file marked
+/// assume-unchanged. Forced or not. Writes nothing.
+fn files_to_keep(
+    worktree: &Path,
+    commit: &str,
+    cfg: &CaptureConfig,
+) -> Result<Vec<Vec<u8>>, CommandError> {
+    refuse_unmerged(worktree)?;
+    crate::engine::stash::refuse_marked_edits(worktree, "Clear the mark first")?;
+    refuse_recursed_submodules(worktree, commit)?;
+    let found = victims(worktree, commit)?;
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths: Vec<&[u8]> = found.keys().map(Vec::as_slice).collect();
+    let lossy = filtered(worktree, &paths)?;
+    let stored = already_stored(worktree, &found)?;
+    let listing = listed_whole(
+        worktree,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    let not_ignored: HashSet<&[u8]> = names(&listing).collect();
+
+    let mut keep = Vec::new();
+    let mut ask = Vec::new();
+    for name in paths {
+        if lossy.contains(name) {
+            continue;
+        }
+        if stored.contains(name) {
+            keep.push(name.to_vec());
+        } else if not_ignored.contains(name) {
+            ask.push(name);
+        }
+    }
+    keep.extend(admit(worktree, &ask, cfg).admitted);
+
+    let held: HashSet<&[u8]> = keep.iter().map(Vec::as_slice).collect();
+    let lost: BTreeSet<Vec<u8>> = found
+        .keys()
+        .filter(|name| !held.contains(name.as_slice()))
+        .cloned()
+        .collect();
+    if lost.is_empty() {
+        Ok(keep)
+    } else {
+        Err(unsaved(&lost))
+    }
+}
+
+/// A commit in the form `git stash push -u` makes, of `HEAD`, the index, the
+/// tracked files as they are and `untracked`, so that `git stash apply --index`
+/// puts all of it back. Writes objects only: no ref, index or file changes.
+fn snapshot_before_restore(
+    worktree: &Path,
+    untracked: &[Vec<u8>],
+    cfg: &CaptureConfig,
+) -> Result<String, String> {
+    let Some(head) = resolve_head(worktree)? else {
+        return Err("there is no commit yet to save them on".into());
+    };
+    let said = |stop: Stop| match stop {
+        Stop::Skip(why) | Stop::Fail(why) => why,
+    };
+    let tree = |index: &Path| -> Result<String, String> {
+        let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
+        args.push("write-tree");
+        let out =
+            git_with_index(worktree, index, &args, b"").map_err(|e| e.message().to_string())?;
+        let oid = String::from_utf8_lossy(&out).trim().to_string();
+        validate_oid(&oid).map_err(|e| e.message().to_string())?;
+        Ok(oid)
+    };
+    let commit = |tree: &str, parents: &[&str], message: &str| -> Result<String, String> {
+        let mut args: Vec<&str> = SNAPSHOT_IDENTITY_ARGS.to_vec();
+        args.extend(["commit-tree", tree]);
+        for parent in parents {
+            args.extend(["-p", *parent]);
+        }
+        args.extend(["-F", "-"]);
+        let run = git_captured_with_stdin(worktree, &args, message.as_bytes())
+            .map_err(|e| e.message().to_string())?;
+        if !run.success {
+            return Err(format!("git commit-tree failed: {}", stderr_text(&run)));
+        }
+        let oid = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        validate_oid(&oid).map_err(|e| e.message().to_string())?;
+        Ok(oid)
+    };
+
+    let (tracked, seeded) = private_index(worktree, cfg).map_err(said)?;
+    if !seeded {
+        return Err("Git's index couldn't be read".into());
+    }
+    let indexed = tree(&tracked.path)?;
+    let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
+    args.extend(["add", "-u"]);
+    git_with_index(worktree, &tracked.path, &args, b"").map_err(|e| e.message().to_string())?;
+    let working = tree(&tracked.path)?;
+    let indexed = commit(&indexed, &[&head], "index before a checkpoint restore")?;
+    let others;
+    let mut parents = vec![head.as_str(), indexed.as_str()];
+
+    if !untracked.is_empty() {
+        let temp = TempIndex::create(cfg.index_dir.as_deref())?;
+        // Git takes a missing index for an empty one, not an empty file.
+        std::fs::remove_file(&temp.path).map_err(|e| e.to_string())?;
+        let stdin: Vec<u8> = untracked
+            .iter()
+            .flat_map(|path| path.iter().copied().chain([0]))
+            .collect();
+        let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
+        // `-f`: a file Git already stores may be one it now ignores.
+        args.extend([
+            "--literal-pathspecs",
+            "add",
+            "-f",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ]);
+        git_with_index(worktree, &temp.path, &args, &stdin).map_err(|e| e.message().to_string())?;
+        others = commit(
+            &tree(&temp.path)?,
+            &[],
+            "untracked files before a checkpoint restore",
+        )?;
+        parents.push(&others);
+    }
+    commit(&working, &parents, "before a checkpoint restore")
+}
+
+/// What a restore of `commit` is refused for before anything is judged.
+fn refuse_unsaveable(worktree: &Path, commit: &str) -> Result<(), CommandError> {
+    files_to_keep(worktree, commit, &CaptureConfig::production())
+        .map(drop)
+        .map_err(|e| e.wrap(|why| format!("Nothing was restored: {why}")))
+}
+
 /// `git read-tree --reset -u <checkpoint_ref>`: the line a restore is judged by.
 pub(crate) fn restore_command(checkpoint_ref: &str) -> HostCommand {
     HostCommand::git(["read-tree", "--reset", "-u"]).checked_reference(
@@ -1640,8 +2098,9 @@ pub(crate) fn check_restore(
 
     // Preflight checks before recording an op snapshot so refused calls do not
     // pollute `refs/gitpulse/ops/*`.
-    let _ = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     ensure_no_parked_op(&wt_canon)?;
+    refuse_unsaveable(&wt_canon, &commit)?;
     if !force && working_tree_has_user_changes(&wt_canon)? {
         return Err(CommandError::typed(
             IpcErrorKind::RestoreWouldOverwrite,
@@ -1665,23 +2124,9 @@ pub fn restore_turn_checkpoint(
 ) -> Result<TurnCheckpointRestore, CommandError> {
     let (repo_canon, wt_canon) = check_restore(repo, worktree_path, checkpoint_ref, force)?;
 
-    // `record_op_snapshot_with_limits` acquires `repo_mutation_lock` itself, so
-    // record the pre-restore snapshot before taking our own guard, then re-verify
-    // invariants under the guard.
     let wt_canon_str = wt_canon
         .to_str()
         .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
-    let op_snapshot = GitWriter::record_op_snapshot_with_limits(
-        wt_canon_str,
-        "turn_checkpoint.restore",
-        None,
-        None,
-        crate::ledger::ids::now_millis(),
-        MAX_OPS,
-        OP_EXPIRY_SECS,
-    )
-    .map_err(|e| e.message().to_string())?;
-
     let lock = worktree_mutation_lock(&wt_canon);
     let _guard = lock
         .lock()
@@ -1695,6 +2140,32 @@ pub fn restore_turn_checkpoint(
         ));
     }
     let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+
+    // All of what is there now is saved and recorded before a file changes.
+    let not_saved = |why: String| {
+        CommandError::from(format!(
+            "Nothing was restored: the current files couldn't be saved first: {why}"
+        ))
+    };
+    let cfg = CaptureConfig::production();
+    let keep = files_to_keep(&wt_canon, &commit, &cfg)
+        .map_err(|e| e.wrap(|why| format!("Nothing was restored: {why}")))?;
+    let saved = snapshot_before_restore(&wt_canon, &keep, &cfg).map_err(not_saved)?;
+    let op_snapshot = GitWriter::record_op_snapshot_with_limits_asked(
+        wt_canon_str,
+        "turn_checkpoint.restore",
+        None,
+        None,
+        crate::ledger::ids::now_millis(),
+        MAX_OPS,
+        OP_EXPIRY_SECS,
+        &OpAsk {
+            stash: Some(&saved),
+            ..OpAsk::default()
+        },
+    )
+    .map_err(|e| not_saved(e.message().to_string()))?;
+
     let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
     validate_oid(&tree).map_err(|e| e.message().to_string())?;
 

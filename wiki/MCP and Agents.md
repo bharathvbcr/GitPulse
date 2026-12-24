@@ -146,7 +146,7 @@ Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **105 tool
 | `waylode_provenance` | Verification freshness for a commit, and where it sits relative to the base (`landed_on_base`, `ahead`, `behind`). `verified` is true only when the commit's verification note records a pass of the whole suite; `confidence` is null (and `verified` false) when there is no note or the note records a failure, an affected-tests-only pass (`passed-affected`) or an unrecognised verdict, which `verification.verdict` names. A verification is keyed to the commit's sha and does not survive a rewrite: a rebased, amended or squashed commit is a new commit with none, even when `waylode_landed` finds its work on the base |
 | `waylode_landed` | Whether a commit's work reached a base, and how (`ff`, `merge`, `squash`, `rebase`, `tree`). `landed: false` only when absence is provable; otherwise null with a `reason` (`partial_clone_fetch_required`, `search_depth_exceeded`, `content_not_provable`, ...). `reverted` is true only when a revert commit is found by ancestry; `landed_at` comes from the base branch's own reflog (never `HEAD`'s). Never writes to the repository: the content comparison (`git merge-tree --write-tree`) runs in a quarantined object directory deleted afterwards |
 | `waylode_host_load` | Read-only snapshot of machine pressure, memory/swap/disk/thermal readings, governor admission tier, pressure-relief supervisor status, and `recommended_max_workers` for throttling parallel fan-out |
-| `waylode_browser_open` | Ask the running desktop app over the single-instance mailbox to open a web address in a supervised Browser session (refuses untrusted repos, and non-loopback URLs when the person limited sessions to local addresses) |
+| `waylode_browser_open` | Ask the running desktop app over the single-instance mailbox to open a local address in a supervised Browser session (refuses untrusted repos and non-loopback URLs) |
 | `waylode_terminal_spawn` / `_open_file` / `_list` / `_wait` / `_read` / `_send` / `_close` / `waylode_terminal_adopt_pool` | Supervised PTY sessions inside Waylode's terminal dock: spawn shells (`model`, `mode`, `settings` options for agent children) or open files (`_open_file`), list, wait on output/exit, read bounded buffers, send input, close, and adopt an `outlive_parent` worker pool using its one-time `pool_token` (`waylode_terminal_adopt_pool`) |
 | `waylode_kickoff_agent`, `waylode_agent_register` / `waylode_agent_deregister` / `_peers` / `_send` / `_inbox` / `_wait`, `waylode_session_teardown` | Orchestrate supervised agent sessions (`waylode_kickoff_agent`), manage peer registrations and bounded peer-to-peer A2A messaging across worktrees (including idempotent wrap-up deregistration via `waylode_agent_deregister`), and safely tear down idle/kickoff terminal sessions or managed runs on wrap-up (`waylode_session_teardown`) |
 | `waylode_inbox_post`, `waylode_inbox_read`, `waylode_inbox_answer`, `waylode_inbox_withdraw` | Persistent structured asks for any MCP client: post an ask, read open/answered threads, answer an open ask (`waylode_inbox_answer`), or withdraw an ask resolved independently (`waylode_inbox_withdraw`) |
@@ -184,12 +184,14 @@ It serves no MCP requests (that is `waylode-mcp`'s job) and never takes a lease.
 - `waylode_pr_list_refs`: List tracked pull request refs and branch heads for the active repository.
 - `waylode_pr_cluster`: Partition open pull requests into conflict clusters for wave-based merging.
 - `waylode_pr_plan_dry_run`: Run a dry-run merge plan across clustered pull requests without mutating the working tree.
-- `waylode_pr_execute_plan`: Execute a verified PR merge plan with preflight guards.
+- `waylode_pr_execute_plan`: Execute a verified PR merge plan with preflight guards. The `approval_receipt` must contain the whole `plan_hash`; a shortened hash is refused.
 - `waylode_set_task_symbols`: Persist structured planned symbol scopes for a task in `dc-store`.
+
+A merge plan skips a pull request while the one it is stacked on, or one its code depends on, is skipped, and while it is in a dependency cycle. The code dependencies are a guess that DevMap makes. A person can ignore them in Waylode, under **Remote > Merge Queue & Orchestration**. The MCP tools and `wl pr` take no such choice: they refuse `dependency_policy` and `--dependency-policy`, and they cannot execute a plan that was made with it.
 
 ### Best-of-N Race Tools (via `wayloded --listen`)
 
 - `waylode_best_of_n_list`: List a trusted repository's Best-of-N races and their status.
 - `waylode_best_of_n_compare`: Compare a race's candidates, with uncommitted changes and verification status.
 
-A person starts, verifies, promotes and cancels races in Waylode, under **Tasks > Campaigns & Races**. Over MCP, the daemon and `wl best-of-n` those actions are always refused.
+A person starts, verifies, promotes and cancels races in Waylode, under **Tasks > Campaigns & Races**. Over MCP, the daemon and `wl best-of-n` those actions are always refused. Campaigns are also started and landed only there; MCP and the command line have no way to do either.

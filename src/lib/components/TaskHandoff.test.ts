@@ -274,6 +274,9 @@ describe("the agent handoff has one implementation", () => {
     expect(form).toContain('data-testid="handoff-preflight-checking"');
     expect(form).toContain('data-testid="handoff-preflight-error"');
     expect(form).toContain('data-testid="handoff-preflight-degraded"');
+    // Shown whatever the verdict: an allowed launch over a map in another
+    // format was not checked for symbol collisions.
+    expect(form).toContain('{#if preflightVerdict?.semantic_unchecked}');
     expect(form).toContain("scope_source");
     expect(form).toContain("overrideConflicts");
     expect(form).toContain("override_conflicts");

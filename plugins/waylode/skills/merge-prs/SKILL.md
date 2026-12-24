@@ -149,4 +149,4 @@ Use these canonical Waylode MCP tools for local PR triage and wave execution:
 - `waylode_pr_list_refs`
 - `waylode_pr_cluster`
 - `waylode_pr_plan_dry_run`
-- `waylode_pr_execute_plan`
+- `waylode_pr_execute_plan` (its `approval_receipt` must contain the whole `plan_hash`, so give the owner the full hash to approve, not a shortened one)

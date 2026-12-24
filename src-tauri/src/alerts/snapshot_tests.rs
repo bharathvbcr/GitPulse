@@ -74,9 +74,21 @@ fn hub_state_transitions_preserve_age_across_restatements_and_clear_on_end() {
         Some("sid-1")
     );
 
-    // Matching tool_finished transitions to working.
+    // A report that names no session says nothing about the question.
     let _ = admit(
         hook_notice("term-1", Some("tool_finished"), None, None),
+        t0 + Duration::from_millis(6500),
+        &mut tracked,
+        &counters,
+    );
+    assert_eq!(
+        snapshot_of(&tracked, 42, 100, 2500).sessions[0].state,
+        "blocked"
+    );
+
+    // Matching tool_finished transitions to working.
+    let _ = admit(
+        hook_notice("term-1", Some("tool_finished"), Some("sid-1"), None),
         t0 + Duration::from_secs(7),
         &mut tracked,
         &counters,

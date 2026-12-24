@@ -1082,6 +1082,15 @@ pub const EVENTS: &[Event] = &[
         role: Role::Resolve,
         urgency: Urgency::Clear,
     },
+    // `SessionStart` (startup, resume, clear): the session before this one is
+    // over, and the hooks that will report this one's permissions run.
+    Event {
+        name: "session_start",
+        phrase: "started a session",
+        need: Need::Clear,
+        role: Role::Resolve,
+        urgency: Urgency::Clear,
+    },
     // `SessionEnd`, or the PTY's process exiting: nobody can answer a
     // question from a session that is gone.
     Event {
@@ -2952,7 +2961,7 @@ mod tests {
 
     #[test]
     fn every_event_carries_its_canonical_urgency_and_need() {
-        assert_eq!(EVENTS.len(), 12);
+        assert_eq!(EVENTS.len(), 13);
         for (name, expected_urgency, expected_str, expected_need) in [
             (
                 "permission_prompt",
@@ -3005,6 +3014,7 @@ mod tests {
             ),
             ("prompt_submitted", Urgency::Clear, "clear", Need::Clear),
             ("tool_finished", Urgency::Clear, "clear", Need::Clear),
+            ("session_start", Urgency::Clear, "clear", Need::Clear),
             ("session_ended", Urgency::Clear, "clear", Need::Clear),
         ] {
             let ev = event(name).unwrap_or_else(|| panic!("missing event {name}"));

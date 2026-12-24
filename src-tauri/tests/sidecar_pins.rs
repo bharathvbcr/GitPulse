@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The revisions `build.rs` compiles in are the ones the manifests name, and
-//! its reader of those manifests refuses anything that is not a full one.
+//! its reader of those manifests refuses anything that is not a full one. The
+//! public keys for signed helper downloads are the ones the build was given.
 
 // The hermetic test environment: a per-process home, git config and trust
 // store, rewritten before `main`. See `src/test_support/env.rs`.
@@ -13,6 +14,8 @@ mod hermetic_env;
 // modules the contract tests walk.
 #[path = "../build_support/sidecar_pins.rs"]
 mod build_sidecar_pins;
+#[path = "../build_support/verifying_keys.rs"]
+mod build_verifying_keys;
 
 use std::fs;
 use std::path::Path;
@@ -91,4 +94,24 @@ fn sidecar_pin_parser_rejects_missing_malformed_or_mismatched_shas() {
     assert!(build_sidecar_pins::extract_devmap_rev(r#"{"crates": []}"#).is_err());
     let short_sha_vendor = r#"{"crates": [{"name": "devmap-store", "origin": {"repo": "devcouncil", "commit": "a123c9ee"}}]}"#;
     assert!(build_sidecar_pins::extract_devmap_rev(short_sha_vendor).is_err());
+}
+
+/// Holds for a build without keys and for a release's build with them: the
+/// release runs this suite with the variable its installers are built with.
+#[test]
+fn compiled_verifying_keys_are_the_ones_the_build_was_given() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
+    let given = option_env!("WAYLODE_SIDECAR_VERIFYING_KEYS").unwrap_or_default();
+    let given = build_verifying_keys::parse_verifying_keys(given).expect("build.rs accepted it");
+    let compiled = waylode_lib::tool_install::release::PRODUCTION_SIDECAR_VERIFYING_KEYS;
+    assert_eq!(compiled.len(), given.len());
+    for (compiled, given) in compiled.iter().zip(&given) {
+        assert_eq!(compiled.id, given.id);
+        assert_eq!(compiled.bytes, given.bytes, "{}", given.id);
+        // 32 bytes are not yet a key: about half of all values are none, and a
+        // few are keys no signature is accepted for.
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&compiled.bytes)
+            .unwrap_or_else(|error| panic!("{} is not an Ed25519 key: {error}", given.id));
+        assert!(!key.is_weak(), "{} is a weak Ed25519 key", given.id);
+    }
 }

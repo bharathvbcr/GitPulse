@@ -2068,12 +2068,13 @@ fn pr_triage_batch_records_completed_items_skips_budget_exhausted_and_pairs_with
         merge_method: crate::github::orchestrate::PrMergeMethod::Squash,
         delete_branch: true,
         locked_branches: vec![],
+        ..Default::default()
     })
     .expect("plan dry run");
     assert_eq!(plan.ready_to_merge, 1);
     assert_eq!(plan.duplicate_closures, 1);
 
-    let receipt = format!("approved {}", &plan.plan_hash[..12]);
+    let receipt = format!("approved {}", plan.plan_hash);
     let exec_req = PrExecuteRequest {
         repo_path: repo_str.to_string(),
         base_ref: Some("main".to_string()),

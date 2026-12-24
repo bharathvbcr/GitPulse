@@ -179,15 +179,14 @@ site | src/engine/land_queue.rs | branch_wide_and_file_level_tickets_are_mutuall
 site | src/engine/land_queue.rs | cas_rebuild_recovers_after_concurrent_move_and_does_not_complete_early_when_cur_moved | 0 | race-widen
 site | src/engine/land_queue.rs | concurrent_submit_queued_cancel_and_close_is_deadlock_free | 0 | race-widen
 site | src/engine/land_queue.rs | concurrent_submit_queued_cancel_and_close_is_deadlock_free | 1 | race-widen
-site | src/engine/land_queue.rs | five_lane_batch_with_conflicting_third_lane_lands_four_in_one_quarantine_and_one_cas | 0 | spacing
 site | src/engine/land_queue.rs | hook_rejection_falls_back_to_solo_landing_and_split_dependents_isolates_failures | 0 | race-widen
 site | src/engine/land_queue.rs | opposite_order_sqlite_fifo_tickets_are_deadlock_free | 0 | hold
 site | src/engine/land_queue.rs | opposite_order_sqlite_fifo_tickets_are_deadlock_free | 1 | hold
 site | src/engine/land_queue.rs | split_dependents_isolates_failed_member_and_retries_dependent_lane | 0 | race-widen
+site | src/engine/land_queue.rs | submit_in_turn | 0 | bounded-poll
 site | src/engine/land_queue.rs | the_later_half_settles_however_the_earlier_half_ends | 0 | bounded-poll
 site | src/engine/land_queue.rs | can_parallel_bisect_gates_on_sysload_shed_and_blocks_concurrent_scratch_workers | 0 | race-widen
 site | src/engine/land_queue.rs | canceling_queued_request_aborts_speculative_work_cleanly | 0 | race-widen   # lets the lane to be canceled submit first
-site | src/engine/land_queue.rs | devmap_ordering_puts_independent_branches_ahead_of_coupled_and_falls_back_to_fifo | 0 | spacing
 site | src/engine/land_queue.rs | discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb | 0 | bounded-poll
 site | src/engine/land_queue.rs | discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb | 1 | bounded-poll
 site | src/engine/land_queue.rs | discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb | 2 | bounded-poll

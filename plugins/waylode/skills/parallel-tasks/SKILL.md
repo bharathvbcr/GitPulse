@@ -3,7 +3,7 @@ name: parallel-tasks
 description: Orchestrate multi-agent parallel execution across Waylode tasks — partition cards by DevMap blast radius and collision radar, cap concurrency by host load, isolate worktrees, spawn workers via kickoff or terminal launchers, coordinate over A2A, bridge to DevCouncil verification, and hand off to commit-and-merge or wrap-up.
 argument-hint: "[audit | task [id] | build | land] [focus]"
 license: MIT
-compatibility: Requires waylode-mcp on PATH, a running Waylode desktop window on macOS for terminal/kickoff spawning, a trusted git repository, and optionally devmap/devcouncil/manvi.
+compatibility: Requires waylode-mcp on PATH, a running Waylode desktop window for terminal/kickoff spawning, a trusted git repository, and optionally devmap/devcouncil/manvi.
 metadata:
   mcp-protocol: "2026-07-28"
   agent-plugins: "1.0.0"

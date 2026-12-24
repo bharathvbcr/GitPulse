@@ -209,6 +209,53 @@ fn restore_readme_confirmed(root: &str, commit: &str) -> Result<(), crate::ipc_e
     Ok(())
 }
 
+fn confirm_discard(root: &str) -> Vec<crate::engine::discard::ShownFile> {
+    tauri::async_runtime::block_on(cmd_preview_discard(root.to_string(), false))
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|file| crate::engine::discard::ShownFile {
+            path: file.path,
+            token: file.token,
+        })
+        .collect()
+}
+
+#[test]
+fn batch_discard_runs_through_the_gate_and_is_never_shed_under_memory_pressure() {
+    use crate::sysload::{GovernorInput, Level};
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    std::fs::write(dir.path().join("README.md"), "# edited\n").unwrap();
+    let _pressed = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
+    let guarded = tauri::async_runtime::block_on(cmd_discard_changes_batch(
+        root.clone(),
+        confirm_discard(&root),
+    ))
+    .unwrap();
+    assert_eq!(guarded.output.discarded, 2);
+    assert_eq!(guarded.output.new_files, 1);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# t\n"
+    );
+    assert!(!dir.path().join("fresh.txt").exists());
+}
+
+#[test]
+fn discarding_a_folder_stashes_its_files_instead_of_cleaning_them() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    std::fs::create_dir(dir.path().join("new dir")).unwrap();
+    std::fs::write(dir.path().join("new dir/a.txt"), "a\n").unwrap();
+    tauri::async_runtime::block_on(cmd_discard_changes(root.clone(), "new dir".to_string()))
+        .unwrap();
+    assert!(!dir.path().join("new dir").exists());
+    assert!(dir.path().join("fresh.txt").exists());
+    let stashes = crate::engine::stash::list(&root).unwrap();
+    assert_eq!(stashes.entries.len(), 1);
+}
+
 #[test]
 fn restore_file_from_commit_is_never_shed_under_memory_pressure() {
     use crate::sysload::{GovernorInput, Level};
@@ -2513,4 +2560,62 @@ fn the_app_ui_commands_still_post_as_a_person_at_hop_zero() {
     ))
     .expect("the inbox command accepts the person's name");
     assert_eq!(posted.message.hop, Some(0));
+}
+
+/// The desktop commands are the one way to a plan that ignores guessed
+/// dependencies. A call that names no policy gets the strict one, and a plan
+/// made with the other one is executed only by a call that names it too: with
+/// nothing to merge, that call gets as far as "the plan is empty".
+#[test]
+fn a_person_in_the_app_may_ignore_guessed_dependencies() {
+    use crate::github::orchestrate::{PrDependencyPolicy, PrRefusalCode};
+
+    let dir = repo_with_tracked_and_untracked();
+    let repo = dir.path().to_str().unwrap().to_string();
+    let plan = |policy: Option<PrDependencyPolicy>| {
+        tauri::async_runtime::block_on(cmd_github_pr_plan_dry_run(
+            repo.clone(),
+            Some("main".into()),
+            None,
+            None,
+            None,
+            policy,
+        ))
+        .expect("plan")
+    };
+    let strict = plan(None);
+    assert_eq!(strict.dependency_policy, PrDependencyPolicy::Strict);
+    assert_eq!(
+        plan(Some(PrDependencyPolicy::Strict)).plan_hash,
+        strict.plan_hash
+    );
+    let ignoring = plan(Some(PrDependencyPolicy::StackedOnly));
+    assert_eq!(ignoring.dependency_policy, PrDependencyPolicy::StackedOnly);
+    assert_ne!(ignoring.plan_hash, strict.plan_hash);
+
+    let refusal = |policy: Option<PrDependencyPolicy>| {
+        tauri::async_runtime::block_on(cmd_github_pr_execute_plan(
+            repo.clone(),
+            ignoring.plan_hash.clone(),
+            format!("approved {}", ignoring.plan_hash),
+            None,
+            Some("main".into()),
+            None,
+            None,
+            None,
+            policy,
+            None,
+            Some(0),
+            None,
+        ))
+        .expect("execute")
+        .refusal
+        .expect("nothing to merge, so always refused")
+        .code
+    };
+    assert_eq!(refusal(None), PrRefusalCode::PlanHashMismatch);
+    assert_eq!(
+        refusal(Some(PrDependencyPolicy::StackedOnly)),
+        PrRefusalCode::EmptyPlan
+    );
 }

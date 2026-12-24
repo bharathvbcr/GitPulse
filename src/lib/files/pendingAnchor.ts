@@ -69,8 +69,8 @@ export interface LinkedFileTarget {
 }
 
 /**
- * How a pane opens a file itself (the Code page, a terminal file pane, a
- * detached preview). It returns why it left the file shut, when it did.
+ * How a pane opens a file itself (the Code page, a terminal file pane). It
+ * returns why it left the file shut, when it did.
  */
 export type NoteFileHost = (path: string, line: number | null, column: number | null) => string | void;
 
@@ -87,13 +87,12 @@ export interface LinkedFileRoutes {
  * Opens the file a link in `note` names, in the pane that shows the note.
  *
  * A note is read in several panes, and each holds its own file: the Code page
- * through `repoStore`, a terminal file pane through its tab, a detached
- * preview through its window. A link that always selected the file on the
- * Code page changed a page the reader was not looking at and left the pane
- * they clicked in where it was, so the host comes first. Without one the Code
- * page is the route, and only for its own repository: `selectFilePath` acts
- * on the active tab, and a note from another checkout must not open a
- * same-named file there.
+ * through `repoStore`, a terminal file pane through its tab. A link that
+ * always selected the file on the Code page changed a page the reader was not
+ * looking at and left the pane they clicked in where it was, so the host
+ * comes first. Without one the Code page is the route, and only for its own
+ * repository: `selectFilePath` acts on the active tab, and a note from
+ * another checkout must not open a same-named file there.
  *
  * A link to a line carries no section, so no anchor waits for it.
  *

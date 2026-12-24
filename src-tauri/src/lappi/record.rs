@@ -1055,11 +1055,12 @@ mod tests {
                 & 0o777,
             0o600
         );
-        assert_eq!(
-            scan_store(&store_dir).expect("scan_store"),
-            0,
-            "pending index files must not count toward .jsonl bytes"
-        );
+        // Every file in a store folder counts toward its cap, which is why
+        // `Store::pending_index` keeps the index beside the folder, not in it.
+        let index_bytes = std::fs::metadata(writer.index_path())
+            .expect("index meta")
+            .len();
+        assert_eq!(scan_store(&store_dir).expect("scan_store"), index_bytes);
 
         let fresh = PendingIndex::new(store_dir.clone());
         assert_eq!(

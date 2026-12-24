@@ -43,7 +43,7 @@ describe("pendingAnchor", () => {
   });
 
   it("is wired from the link click to the markdown viewer", () => {
-    expect(component).toContain("await openLinkFromNote(note, target, onOpenFile)");
+    expect(component).toContain("await openLinkFromNote(from, target, onOpenFile, undefined, wanted)");
     expect(component).not.toMatch(/repoStore\.selectFilePath\(path\)/);
     expect(viewer).toContain("takeAnchor(");
   });
@@ -83,8 +83,8 @@ describe("openLinkedFile", () => {
   });
 
   it("says why a host left the file shut, and leaves no section waiting", () => {
-    const { inCode, routes: r } = routes(() => "This window previews Markdown.");
-    expect(openLinkedFile(note, { path: "src/main.rs", fragment: "setup" }, r)).toBe("This window previews Markdown.");
+    const { inCode, routes: r } = routes(() => "This pane shows one file.");
+    expect(openLinkedFile(note, { path: "src/main.rs", fragment: "setup" }, r)).toBe("This pane shows one file.");
     expect(inCode).toEqual([]);
     expect(takeAnchor("/work/wt-a", "src/main.rs")).toBeNull();
   });
@@ -117,7 +117,7 @@ describe("openLinkedFile", () => {
   });
 
   it("every pane that shows a note hands it its own way to open a file", () => {
-    expect(component).toContain("await openLinkFromNote(note, target, onOpenFile)");
+    expect(component).toContain("await openLinkFromNote(from, target, onOpenFile, undefined, wanted)");
     expect(route).toContain("return openLinkedFile(note, target, {");
     expect(route).toContain("    host,");
     expect(viewer).toContain("<MarkdownContent html={rendered.html} {note} onOpenFile={onOpenLinkedFile} />");

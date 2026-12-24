@@ -273,3 +273,37 @@ fn stop_or_notify_past_limit_retains_termination_reason_and_error() {
         assert_eq!(input.session_id, "91a8ef12-3456-4789-abcd-ef0123456789");
     }
 }
+
+/// A question waits for a report from the session that asked, so each host's
+/// session id has to survive the walk on the question and on every later
+/// report. Claude Code and Codex send `session_id`, Antigravity
+/// `conversationId`, and Grok `sessionId` with `session_id` beside it.
+#[test]
+fn every_report_of_a_host_names_the_session_that_asked() {
+    let hosts = [
+        json!({"session_id": "S-1"}),
+        json!({"conversationId": "S-1", "toolCall": {"name": "run_command", "args": {}}}),
+        json!({"sessionId": "S-1", "session_id": "S-1", "hookEventName": "stop"}),
+    ];
+    let events = [
+        ("PermissionRequest", "permission_request"),
+        ("Notification", "permission_prompt"),
+        ("PostToolUse", "tool_finished"),
+        ("Stop", "turn_finished"),
+        ("SessionEnd", "session_ended"),
+    ];
+    for host in &hosts {
+        for (hook_event, report) in events {
+            let mut body = host.clone();
+            body["hook_event_name"] = json!(hook_event);
+            body["cwd"] = json!("/work/repo");
+            let input =
+                read_notify_input(Cursor::new(body.to_string().into_bytes()), MAX_READ_BYTES)
+                    .unwrap();
+            let event = crate::alerts::bridge::event(report).unwrap();
+            let sent: serde_json::Value =
+                serde_json::from_str(&notify_payload(event, &input)).unwrap();
+            assert_eq!(sent["provider_session_id"], "s-1", "{body}");
+        }
+    }
+}

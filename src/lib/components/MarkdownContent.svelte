@@ -11,6 +11,7 @@
    * follows one. A link GitPulse will not open says why, inline.
    */
   import "../styles/markdown.css";
+  import { onDestroy } from "svelte";
   import { openExternal } from "../desktop/openExternal";
   import { copyText } from "../desktop/clipboard";
   import { openLinkFromNote } from "../files/openNoteFile";
@@ -45,7 +46,7 @@
   let notice = $state<string | null>(null);
   const prepared = $derived(prepareRenderedMarkdown(html, note));
 
-  /** Counts link clicks and documents, so a late answer cannot speak for an earlier one. */
+  /** Counts link clicks and documents, so a late answer cannot open a file or speak for an earlier one. */
   let opening = 0;
 
   $effect(() => {
@@ -53,6 +54,10 @@
     void prepared;
     opening += 1;
     notice = null;
+  });
+  // A click whose note has left the screen opens nothing.
+  onDestroy(() => {
+    opening += 1;
   });
 
   async function openFile(path: string, fragment: string | null, at?: { line: number; column: number | null }) {
@@ -65,8 +70,12 @@
     }
     const ticket = ++opening;
     const target = { path, fragment, line: at?.line ?? null, column: at?.column ?? null };
-    const refusal = await openLinkFromNote(note, target, onOpenFile);
-    if (refusal && ticket === opening) notice = refusal;
+    // The note the click was made in. Another checkout can show the same text,
+    // which leaves `prepared` equal and the count where it was.
+    const from: MarkdownNote = { repoPath: note.repoPath, path: note.path };
+    const wanted = () => ticket === opening && note?.repoPath === from.repoPath && note.path === from.path;
+    const refusal = await openLinkFromNote(from, target, onOpenFile, undefined, wanted);
+    if (refusal && wanted()) notice = refusal;
   }
 
   function onActivate(event: MouseEvent) {

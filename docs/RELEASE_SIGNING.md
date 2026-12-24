@@ -37,3 +37,138 @@ Waylode ships release signing in two deliberate phases so cryptographic updater 
   - Unset: signs with `WINDOWS_SIGNING_CERT_BASE64` and `WINDOWS_SIGNING_CERT_PASSWORD`, and requires a signature on every installer.
   - `unsigned`: ships without a signature, checks that no installer carries even a partial one, and adds a SmartScreen notice to the release notes.
   - Any other value fails.
+
+## Helper downloads
+
+Waylode uses two helper programs, `devmap` (from DevCouncil) and `manvi`. It can
+download them ready-made, but only after checking a signature. A key pair does that:
+
+- The **private key** signs the list of downloads, `waylode-sidecar-manifest.json`,
+  whenever DevCouncil or Manvi publishes a release. Whoever has it can sign programs
+  that Waylode installs.
+- The **public key** is built into Waylode and checks that signature. It is not secret.
+
+The updater and GPG keys above have nothing to do with it.
+
+### What a release does without the key
+
+It is built and published as usual. The release run shows a warning, and that version
+of Waylode cannot check signed downloads, so it does not offer them. Setup, Settings
+and `waylode doctor` say so. Helpers can still be built from a local checkout or named with
+`WAYLODE_DEVMAP_BIN` and `WAYLODE_MANVI_BIN`. A key made later works from the next
+release on; it does not reach versions that are already out.
+
+If the variable is set but cannot be read, the release stops before anything is built.
+
+DevCouncil and Manvi are stricter: their release workflows stop when the private key is
+missing.
+
+### Make the key pair
+
+The owner does this in a terminal on their own Mac. Do not paste the private key into a
+chat, an issue or a file in a repository, and do not let an agent run these commands.
+
+The `openssl` that comes with macOS (LibreSSL) cannot make this kind of key, and the
+files `ssh-keygen` writes are not accepted. Use OpenSSL 3 from Homebrew
+(`brew install openssl@3`). Do all steps but step 6 in one terminal window.
+
+1. Make the private key in a new folder that only you can read:
+
+   ```sh
+   OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+   umask 077
+   cd "$(mktemp -d)"
+   "$OPENSSL" genpkey -algorithm ED25519 -out helper-key.pem
+   ```
+
+2. Make the offline copy. It asks for a new passphrase twice:
+
+   ```sh
+   "$OPENSSL" pkcs8 -topk8 -in helper-key.pem -out helper-key.backup.pem
+   ```
+
+   Put `helper-key.backup.pem` on a USB stick or in a password manager, and the
+   passphrase somewhere else.
+
+3. Get the public key, and check that the copy gives the same one (it asks for the
+   passphrase). Both lines must be equal, 44 characters long, and end in `=`:
+
+   ```sh
+   PUBLIC="$("$OPENSSL" pkey -in helper-key.pem -pubout -outform DER | tail -c 32 | "$OPENSSL" base64)"
+   echo "$PUBLIC"
+   "$OPENSSL" pkey -in helper-key.backup.pem -pubout -outform DER | tail -c 32 | "$OPENSSL" base64
+   ```
+
+4. Store the private key as a GitHub Actions **secret** in both repositories that sign:
+
+   ```sh
+   gh secret set WAYLODE_RELEASE_MANIFEST_SIGNING_KEY --repo bharathvbcr/DevCouncil < helper-key.pem
+   gh secret set WAYLODE_RELEASE_MANIFEST_SIGNING_KEY --repo bharathvbcr/Manvi < helper-key.pem
+   ```
+
+5. Store the public key as a repository **variable** here. `2027-a` is a name you
+   choose, so that you can tell keys apart later:
+
+   ```sh
+   gh variable set WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/GitPulse --body "2027-a=$PUBLIC"
+   ```
+
+   Never put the private key into a variable: GitHub shows variables in build logs, and
+   those are public. A bare 32-byte private key looks exactly like a public one, so no
+   check here can notice the mistake. That is why step 1 keeps it as a PEM file.
+
+   If it happened anyway, even for a moment, stop: treat that private key as leaked.
+   Delete the variable, start again at step 1 with a new key pair, and store the new
+   private key over the old one in both repositories.
+
+   ```sh
+   gh variable delete WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/GitPulse
+   ```
+
+6. In a second window, check the variable from a checkout of this repository. It should
+   name one key:
+
+   ```sh
+   WAYLODE_SIDECAR_VERIFYING_KEYS="$(gh variable get WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/GitPulse)" node scripts/sidecar-verifying-keys.mjs
+   ```
+
+7. Once the offline copy is stored, delete both files in the first window and close it:
+
+   ```sh
+   rm helper-key.pem helper-key.backup.pem
+   ```
+
+That the two halves belong together is proven by the first DevCouncil or Manvi release
+made with the key: `sync-release-train.yml` checks its signature and stops if it does
+not match.
+
+### Change the key
+
+A list of downloads carries one signature, so Waylode has to know the new key before
+anything is signed with it.
+
+1. Make a new pair (steps 1 to 3) and add its public key beside the old one. This
+   replaces the whole variable, so name both:
+
+   ```sh
+   gh variable set WAYLODE_SIDECAR_VERIFYING_KEYS --repo bharathvbcr/GitPulse --body "2027-a=<old public key>,2027-b=$PUBLIC"
+   ```
+
+2. Publish a Waylode release, and give people time to update to it.
+3. Replace the secret in DevCouncil and Manvi (step 4).
+4. Later, remove the old public key from the variable.
+
+A Waylode from before step 2 refuses downloads signed with the new key, says that the
+signature check failed, and suggests updating Waylode first. Helpers that are already
+installed keep working.
+
+### If the private key leaks, or is lost
+
+- **Leaked:** delete the secret in both repositories. Make a new pair and replace the
+  whole variable, so that the old public key is gone. Publish a Waylode release, then
+  store the new secret. Until people update, their Waylode still trusts the leaked key;
+  it cannot be withdrawn from a version that is out. To misuse it, someone must also be
+  able to change a DevCouncil or Manvi release, so check who has write access there.
+- **Lost:** restore it from the offline copy with
+  `"$OPENSSL" pkey -in helper-key.backup.pem -out helper-key.pem`. Without a copy,
+  change the key as above; GitHub does not show a stored secret again.

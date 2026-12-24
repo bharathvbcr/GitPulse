@@ -11,6 +11,7 @@
  */
 
 import { writable } from "svelte/store";
+import { movedPathKey } from "../repos/pathKey";
 import { safeText } from "../terminal/agentPromptText";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 
@@ -104,6 +105,16 @@ function createReviewCommentsStore() {
       const next = list.filter((c) => c.id !== id);
       if (next.length === 0) byScope.delete(scopeKey);
       else byScope.set(scopeKey, next);
+      publish();
+    },
+    /** Takes the comments of a repository whose folder moved to its new path. */
+    follow(from: string, to: string): void {
+      for (const [key, list] of [...byScope]) {
+        const scopeKey = movedPathKey(key, from, to);
+        if (scopeKey === null) continue;
+        byScope.delete(key);
+        byScope.set(scopeKey, [...(byScope.get(scopeKey) ?? []), ...list.map((c) => ({ ...c, scopeKey }))]);
+      }
       publish();
     },
     clearScope(scopeKey: string): void {

@@ -7171,11 +7171,11 @@ fn parse_ls_files_entries(raw: &str) -> Vec<String> {
 
 /// One `git status --porcelain=v1 -z` record decoded into typed fields.
 #[derive(Debug)]
-struct RawStatusRecord {
-    index_status: char,
-    work_status: char,
+pub(crate) struct RawStatusRecord {
+    pub(crate) index_status: char,
+    pub(crate) work_status: char,
     /// Post-image path; for rename/copy records this is the NEW name.
-    path: String,
+    pub(crate) path: String,
     /// Pre-image path, present only for rename/copy records.
     old_path: Option<String>,
 }
@@ -7199,7 +7199,7 @@ fn read_nul_field(bytes: &[u8], cursor: &mut usize) -> Option<String> {
 /// renders the non-z `old -> new` arrow, so a tracked file literally named
 /// "a -> b" cannot be misread as a rename. Records truncated mid-stream are
 /// dropped whole rather than half-decoded.
-fn parse_status_records(bytes: &[u8]) -> Vec<RawStatusRecord> {
+pub(crate) fn parse_status_records(bytes: &[u8]) -> Vec<RawStatusRecord> {
     let mut records = Vec::new();
     let mut i = 0usize;
     while i + 3 <= bytes.len() {

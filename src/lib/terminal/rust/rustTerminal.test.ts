@@ -378,6 +378,79 @@ describe("what a session reads", () => {
     expect(t.term.buffer.active.getLine(9)?.translateToString(true)).toBe("row 9");
   });
 
+  describe("around a place", () => {
+    const at = (t: Page, line: number | null) => (line === null ? null : t.term.linkBuffer().row(line + 1)?.text);
+
+    it("are asked for, also when output let go of those loaded before", async () => {
+      const t = setup();
+      for (const lines of [1, 2]) {
+        t.state({ lines });
+        expect(at(t, 20)).toBeUndefined();
+        const loading = t.term.loadAround(20, 1_000);
+        expect(t.of("rows").at(-1)).toMatchObject({ from: 12, to: 29, normal: false, links: true });
+        await t.answerRows([row(20, `badge.svg ${lines}`)]);
+        expect(at(t, await loading)).toBe(`badge.svg ${lines}`);
+      }
+    });
+
+    it("are those of the row meant, when history dropped rows before the answer", async () => {
+      const t = setup();
+      t.state({ evicted: 100, lines: 1 });
+      const loading = t.term.loadAround(20, 1_000);
+      t.state({ evicted: 103, lines: 2 });
+      await t.answerRows([row(17, "the one"), row(20, "another")]);
+      await expect(loading).resolves.toBe(17);
+      expect(at(t, 17)).toBe("the one");
+    });
+
+    it("are asked for again when the answer left out the row meant, and not for ever", async () => {
+      const t = setup();
+      t.state({ evicted: 100, lines: 1 });
+      const loading = t.term.loadAround(60, 1_000);
+      for (const [evicted, from] of [[120, 52], [140, 32], [160, 12]]) {
+        expect(t.of("rows").at(-1)).toMatchObject({ from });
+        t.state({ evicted, lines: evicted });
+        await t.answerRows([row(from + 8, "another")]);
+      }
+      await expect(loading).resolves.toBeNull();
+      expect(t.of("rows")).toHaveLength(3);
+    });
+
+    it("are nobody's once the row is gone, or the other screen is shown", async () => {
+      const t = setup();
+      const gone = t.term.loadAround(2, 1_000);
+      t.state({ evicted: 3, lines: 1 });
+      await t.answerRows([row(2, "another")]);
+      await expect(gone).resolves.toBeNull();
+      const switched = t.term.loadAround(2, 1_000);
+      t.state({ evicted: 3, lines: 2, alternate: true });
+      await t.answerRows([row(2, "another")]);
+      await expect(switched).resolves.toBeNull();
+    });
+
+    it("are not waited for longer than told, nor once the engine is lost", async () => {
+      vi.useFakeTimers();
+      try {
+        const t = setup();
+        const done = vi.fn();
+        void t.term.loadAround(20, 500).then(done);
+        await vi.advanceTimersByTimeAsync(499);
+        expect(done).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(done).toHaveBeenCalledExactlyOnceWith(null);
+        // A late answer asks nothing more.
+        const late = t.answerRows([]);
+        await vi.advanceTimersByTimeAsync(10);
+        await late;
+        expect(t.of("rows")).toHaveLength(1);
+        const lost = t.term.loadAround(20, 500);
+        t.say({ t: "failed", id: t.term.id, reason: "lost", alive: false });
+        await expect(lost).resolves.toBeNull();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally { vi.useRealTimers(); }
+    });
+  });
+
   it("asks for a long history in parts", async () => {
     const t = setup();
     const loading = t.term.load(0, 5_000);

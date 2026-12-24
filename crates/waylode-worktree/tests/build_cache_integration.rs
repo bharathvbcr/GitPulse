@@ -103,6 +103,13 @@ fn run_cli_with(home: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
         // exist.
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR")
+        // Cargo sets these for test processes; the compiler wrapper below this
+        // command reads them.
+        .env_remove("OUT_DIR")
+        .env_remove("CARGO_MANIFEST_DIR")
+        // A nightly cargo (the coverage job's) passes `-Z embed-metadata=no` by
+        // default, which the cache passes through. Stable cargo ignores this.
+        .env("CARGO_UNSTABLE_EMBED_METADATA", "true")
         .output_locked()
         .expect("spawn gitpulse-worktree")
 }
@@ -218,6 +225,8 @@ fn exe_suffix() -> &'static str {
 fn gitpulse_rustc_cli_contracts_and_untrusted_build_gates_fail_closed() {
     let help = Command::new(rustc_wrapper_bin())
         .arg("--help")
+        .env_remove("OUT_DIR")
+        .env_remove("CARGO_MANIFEST_DIR")
         .output_locked()
         .expect("spawn gitpulse-rustc --help");
     assert_eq!(help.status.code(), Some(0));
@@ -225,12 +234,16 @@ fn gitpulse_rustc_cli_contracts_and_untrusted_build_gates_fail_closed() {
 
     let ver = Command::new(rustc_wrapper_bin())
         .arg("--version")
+        .env_remove("OUT_DIR")
+        .env_remove("CARGO_MANIFEST_DIR")
         .output_locked()
         .expect("spawn waylode-rustc --version");
     assert_eq!(ver.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&ver.stdout).contains("waylode-rustc"));
 
     let missing_args = Command::new(rustc_wrapper_bin())
+        .env_remove("OUT_DIR")
+        .env_remove("CARGO_MANIFEST_DIR")
         .output_locked()
         .expect("spawn gitpulse-rustc with no args");
     assert_eq!(missing_args.status.code(), Some(2));
@@ -884,6 +897,8 @@ fn gitpulse_rustc_expands_response_files_and_claim_cli_isolates_caller_conflicts
         .current_dir(&wt_a)
         .arg("rustc")
         .arg(format!("@{}", rsp_a.display()))
+        .env_remove("OUT_DIR")
+        .env_remove("CARGO_MANIFEST_DIR")
         .env("WAYLODE_BUILD_CACHE_DIR", &cache_dir)
         .env("WAYLODE_WORKTREE_ROOT", &wt_a)
         .status_locked()
@@ -903,6 +918,8 @@ fn gitpulse_rustc_expands_response_files_and_claim_cli_isolates_caller_conflicts
         .current_dir(&wt_b)
         .arg("rustc")
         .arg(format!("@{}", rsp_b.display()))
+        .env_remove("OUT_DIR")
+        .env_remove("CARGO_MANIFEST_DIR")
         .env("WAYLODE_BUILD_CACHE_DIR", &cache_dir)
         .env("WAYLODE_WORKTREE_ROOT", &wt_b)
         .status_locked()

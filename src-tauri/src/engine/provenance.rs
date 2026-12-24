@@ -1629,7 +1629,7 @@ fn left_right_count(repo: &Path, commit: &str, base: &str) -> Result<(u32, u32),
     }
 }
 
-fn is_shallow(repo: &Path) -> Result<bool, CommandError> {
+pub(crate) fn is_shallow(repo: &Path) -> Result<bool, CommandError> {
     git_complete_text(
         repo,
         &["rev-parse", "--is-shallow-repository"],

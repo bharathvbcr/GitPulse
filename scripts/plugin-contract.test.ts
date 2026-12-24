@@ -537,14 +537,14 @@ describe("the package's executables are installable", () => {
     }
   });
 
-  it("pins the six [[bin]] names the release bundles must hold, and every executable the manifests spawn is one", () => {
+  it("pins the seven [[bin]] names the release bundles must hold, and every executable the manifests spawn is one", () => {
     // release.yml's verify step requires exactly these names inside each
     // installer (check-release-assets.mjs reads them from this same manifest),
     // so a binary a plugin spawns that is not a [[bin]] would never ship, and a
     // new [[bin]] becomes required in every bundle the moment it is declared.
     const cargo = readFileSync(path.join(ROOT, "src-tauri", "Cargo.toml"), "utf8");
     const bins = declaredBinaryNames(cargo);
-    expect([...bins].sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"]);
+    expect([...bins].sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "waylode-rustc", "wayloded", "wl"]);
     for (const bin of spawnedExecutables()) {
       expect(bins, `a manifest spawns ${bin}, which no [[bin]] builds`).toContain(bin);
     }
@@ -989,7 +989,7 @@ describe("notify routes", () => {
     for (const route of wanted) if (!have.includes(route)) out.push(`missing ${route}`);
     for (const route of have) if (!wanted.includes(route)) out.push(`unexpected ${route}`);
     if (have.length !== wanted.length && out.length === 0) out.push("a route is registered twice");
-    const routed = new Set(have.map((route) => route.split("|")[2]));
+    const routed = new Set(have.map((route) => route.slice(route.lastIndexOf("|") + 1)));
     for (const name of EVENTS) if (!routed.has(name)) out.push(`EVENTS has ${name}, which nothing routes`);
     for (const name of routed) if (!EVENTS.includes(name)) out.push(`a route reports ${name}, which EVENTS lacks`);
     for (const route of have) {
@@ -1012,7 +1012,7 @@ describe("notify routes", () => {
 
   it("reads the events and the routes it checks against", () => {
     expect(EVENTS.length).toBeGreaterThanOrEqual(12);
-    expect(fixture.routes.length).toBe(13);
+    expect(fixture.routes.length).toBe(14);
   });
 
   it("routes exactly the events the socket serves, through exactly the table's entries", () => {
@@ -1024,12 +1024,12 @@ describe("notify routes", () => {
     const list = /const INJECTED_EVENTS: \[&str; \d+\] = \[([^\]]*)\]/.exec(claudeHook)?.[1] ?? "";
     const injected = [...list.matchAll(/"([A-Za-z]+)"/g)].map((match) => match[1]);
     const flagged = [...new Set(fixture.routes.filter((row) => row.injected).map((row) => row.hook))];
-    expect([...flagged, "PreToolUse", "SessionStart"].sort()).toEqual([...injected].sort());
+    expect([...new Set([...flagged, "PreToolUse", "SessionStart"])].sort()).toEqual([...injected].sort());
   });
 
   it("fails when any notify entry is deleted", () => {
     const at = positions(shipped);
-    expect(at.length).toBe(13);
+    expect(at.length).toBe(14);
     for (const [hook, g, h] of at) {
       const copy = structuredClone(shipped);
       copy[hook][g].hooks.splice(h, 1);

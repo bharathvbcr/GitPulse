@@ -852,7 +852,7 @@
         <ExplorerRail
           {repoPath}
           selectedFile={filePath ?? null}
-          onSelectFile={(p) => chooseFile(p)}
+          onSelectFile={(p, line, col) => chooseFile(p, line ?? null, col ?? null)}
           onPinFile={(p) => {
             chooseFile(p);
             onKeepFile?.(p);

@@ -23,6 +23,7 @@
   import Checkbox from "./Checkbox.svelte";
   import TurnCheckpointsSetting from "./TurnCheckpointsSetting.svelte";
   import ClaimGuardSettings from "./ClaimGuardSettings.svelte";
+  import CompilerCacheSettings from "./CompilerCacheSettings.svelte";
   import { LAYERS } from "../ui/layers";
   import {
     Settings,
@@ -2048,7 +2049,7 @@
                     <ClaimGuardSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "compiler-cache"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
                     <AgentLimitSetting
@@ -2082,6 +2083,9 @@
                   </div>
                   <div data-setting="agent-shell-reads" hidden={!shown("agent-shell-reads")}>
                     <AgentShellReadsSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="compiler-cache" hidden={!shown("compiler-cache")}>
+                    <CompilerCacheSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks"])}>
@@ -2398,8 +2402,8 @@
                     <p class="text-textMuted text-micro">
                       Install or update <span class="font-mono">{CLI_NAMES.codeMap}</span> (the code map) and
                       <span class="font-mono">{CLI_NAMES.policy}</span> (policy checks) via the install ladder:
-                      PATH → prebuilt release → cargo/go install → local checkout. Env vars still win
-                      over saved config.
+                      PATH → prebuilt release → local checkout. A prebuilt release is offered only if this
+                      version can check it. Env vars still win over saved config.
                     </p>
                     <button
                       type="button"

@@ -254,7 +254,10 @@
     persistTabs(hydratedRepo);
   }
 
-  /** A link in the note shown here: the file opens on this page, at the line the link named. */
+  /**
+   * A link in the note shown here, or a path typed in this page's explorer:
+   * the file opens on this page, at the line that came with it.
+   */
   function openLinkedFile(path: string, line: number | null, column: number | null) {
     if (line !== null) requestReveal(path, line, column);
     previewFile(path);
@@ -1162,7 +1165,7 @@
     <ExplorerRail
       selectedFile={activeTabPath}
       revealRequest={$treeRevealRequest}
-      onSelectFile={(path) => previewFile(path)}
+      onSelectFile={(path, line, col) => openLinkedFile(path, line ?? null, col ?? null)}
       onPinFile={(path) => pinFile(path)}
       onOpenRepo={openOtherRepo}
       supportsBrowseFolder={true}

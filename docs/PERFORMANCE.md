@@ -3582,3 +3582,31 @@ Every new line also raises xterm's scroll event, for the longer range or for fol
 **Checks.** `harness/terminal-shift.html` runs a real xterm in both engines and with both renderers, resting between two rows: selection, links, search highlight, cursor (DOM renderer only), the last row, following output, the alternate screen, mouse reporting, font size, resize, reduced motion, and that nothing is drawn or restyled at rest.
 
 **Not measured:** the installed app, a real wheel or trackpad, displays over 60 Hz, a second display with another scale, processor use, and time from input to screen. No other terminal was compared.
+
+## 2026-12-23: the terminal engines in the real app
+
+**Setup.** Apple M5 Pro, 120 Hz built-in display, macOS 27.3. Waylode is a debug build of this change with its page built for production and served from `localhost`, "Render the interface above 60 Hz" on (it is off by default). The control is a plain AppKit list, the most this Mac and the bench can show. `scripts/terminal-motion-bench.swift` films the windows; the arms take turns, in another order each round. The Mac was not idle: swap was nearly full, about 22,500 pages came in and 11,400 went out during the 9 minutes of scrolling, and another build started near the end.
+
+**Scrolling.** 22 rounds of a flick up and one down, the same 4,000 lines in each terminal, load 5 to 11. Median [quartiles] of 44 flicks.
+
+| | Rust engine | xterm | control |
+| --- | --- | --- | --- |
+| new pictures a second | 75.7 [71.4-83.7] | 81.7 [73.1-91.6] | 106.2 [94.5-111.6] |
+| delay, ms | 27.0 [24.5-29.5] | 29.0 [25.5-31.5] | 15.0 [13.5-17.5] |
+| longest pause, ms | 22.9 [20.7-26.6] | 25.5 [24.1-27.6] | 20.4 [17.9-25.0] |
+| unevenness, pt | 22.5 [20.0-23.5] | 21.0 [20.0-23.0] | 11.0 [2.0-14.0] |
+
+- Both engines move the text 1.25 to 1.28 points for each point asked; the control moves it one.
+- The Rust engine drew 4.6 fewer pictures a second than xterm (95% 0.5 to 7.5, 18 of 22 rounds) and was 1.1 ms quicker (0.5 to 3.5). A busy window, which it is made for, was not part of this.
+
+**From a key to its letter.** Timed as `--keys` does, with `cat` in each terminal. The worker used to wait for the page's next frame before it drew any output. The first short output within 80 ms of a key is now drawn when it arrives. Both versions ran in one app, as two tabs; the change was in the second tab for 10 rounds and in the first for 3, when the load rose above the limit of 14 and ended the run. The first key after each change of window is left out: it took 55 to 61 ms in every arm.
+
+| ms | median [quartiles] | p95 | keys |
+| --- | --- | --- | --- |
+| Rust engine before | 21.6 [18.2-26.1] | 29.9 | 195 |
+| Rust engine now | 15.6 [11.3-19.5] | 24.6 | 210 |
+| xterm | 22.0 [18.9-25.9] | 30.5 | 195 |
+
+Now against before: 5.5 ms less in the median round, less in 13 of 13.
+
+**Not measured:** a release build, this engine with the setting off, which is the default, a display at 60 Hz, a real trackpad or keyboard (the events are made by the bench), programs that send the answer to a key in several pieces (the first is then drawn alone; zsh, bash and vim were seen to send one), and any system but macOS.

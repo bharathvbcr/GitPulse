@@ -93,6 +93,7 @@
   import { askConfirm, askText } from "../../stores/modalStore";
   import { invoke } from "../../ipc/invoke";
   import { reportFailure } from "../../stores/mutationOutcome";
+  import { runBatchDiscard } from "../../files/discardFlow";
   import { toastStore } from "../../stores/toastStore";
   import type { MutationTarget } from "../../repos/storeTypes";
   import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
@@ -127,7 +128,12 @@
   }: {
     /** Optional checkout path override (e.g. a hosted worktree's `TerminalFilePane`). */
     repoPath?: string | null;
-    onSelectFile?: (path: string) => void;
+    /**
+     * Opens a file in the host. A line typed after the path (`src/a.rs:40`)
+     * comes with it: the host knows which of its viewers will show the file,
+     * and a request left in the shared slot would land in whichever asked first.
+     */
+    onSelectFile?: (path: string, line?: number | null, column?: number | null) => void;
     onPinFile?: (path: string) => void;
     /** Optional callback for switching to another Git repository (e.g. pasted external repo path). */
     onOpenRepo?: (repoRoot: string, relativePath: string | null) => Promise<void> | void;
@@ -446,10 +452,7 @@
       repoStore.setActiveTab("code", "explorer");
       return;
     }
-    if (fileName) {
-      if (line !== null) requestReveal(fileName, line, column);
-      chooseFile(fileName);
-    }
+    if (fileName) chooseFile(fileName, line, column);
   }
 
   async function openGitRepoTarget(
@@ -522,10 +525,7 @@
           await tick();
           if (!guard.isLive() || $currentRepoPath !== originRepo) return;
           if (target.targetKind === "file" && target.relativeToGitRoot) {
-            if (intent.line !== null) {
-              requestReveal(target.relativeToGitRoot, intent.line, intent.column);
-            }
-            chooseFile(target.relativeToGitRoot);
+            chooseFile(target.relativeToGitRoot, intent.line, intent.column);
           } else if (target.targetKind === "directory" && target.relativeToGitRoot) {
             openDirectoryInTree(target.relativeToGitRoot);
           }
@@ -608,11 +608,10 @@
       }
       const exactFile = findExactListedFile(pathIntent.relativePath);
       if (exactFile) {
-        if (pathIntent.line !== null) {
-          requestReveal(exactFile, pathIntent.line, pathIntent.column);
-        }
+        // Read first: `pathIntent` follows the field, which is cleared next.
+        const { line, column } = pathIntent;
         clearNames();
-        chooseFile(exactFile);
+        chooseFile(exactFile, line, column);
         return;
       }
       const exactDir = findExactListedDir(pathIntent.relativePath);
@@ -629,10 +628,7 @@
     const immediateQuery = parseFileQuery(query, effectiveRepoPath);
     const immediateMatches = filterPathsByFileQuery(listedPaths, immediateQuery).paths;
     if (immediateMatches.length === 1) {
-      if (pathIntent?.line != null) {
-        requestReveal(immediateMatches[0], pathIntent.line, pathIntent.column);
-      }
-      chooseFile(immediateMatches[0]);
+      chooseFile(immediateMatches[0], pathIntent?.line ?? null, pathIntent?.column ?? null);
       return;
     }
     if (rows.length === 1) {
@@ -907,15 +903,30 @@
     collapsed = next;
   }
 
-  function chooseFile(path: string) {
+  /**
+   * Over another worktree, only the host's own handler can open one of its
+   * files: the store's selection, diff and blame read the repository in front,
+   * where the same path is a different file.
+   */
+  const unopenable = () => isOverrideRepo && typeof onSelectFile !== "function";
+
+  /**
+   * Opens `path`, at `line` when the reader typed one. The line goes the way
+   * the file goes: to the host that opens it, or to the Code page's own
+   * (unscoped) request when the Code page is where it opens.
+   */
+  function chooseFile(path: string, line: number | null = null, column: number | null = null) {
+    if (unopenable()) return;
     if (isBrowseFolder && !supportsBrowseFolder) {
+      if (line !== null) requestReveal(path, line, column);
       repoStore.selectFilePath(path);
       repoStore.setActiveTab("code", "explorer");
       return;
     }
     if (typeof onSelectFile === "function") {
-      onSelectFile(path);
+      onSelectFile(path, line, column);
     } else {
+      if (line !== null) requestReveal(path, line, column);
       repoStore.selectFilePath(path);
     }
   }
@@ -934,6 +945,7 @@
     if (mode === "preview") {
       consumeReveal(path);
     }
+    if (unopenable()) return closeContextMenu();
     requestHtmlViewMode(effectiveRepoPath, path, mode);
     if (isBrowseFolder && !supportsBrowseFolder) {
       repoStore.selectFilePath(path);
@@ -951,6 +963,7 @@
     if (mode === "preview") {
       consumeReveal(path);
     }
+    if (unopenable()) return closeContextMenu();
     requestSvgViewMode(effectiveRepoPath, path, mode);
     if (isBrowseFolder && !supportsBrowseFolder) {
       repoStore.selectFilePath(path);
@@ -1051,6 +1064,13 @@
       menuEl?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
     }, 0);
     return () => window.clearTimeout(timer);
+  });
+
+  // A menu opened on one checkout's row is not acted on against another's: the
+  // dock can switch trees under it.
+  $effect(() => {
+    effectiveRepoPath;
+    untrack(() => closeContextMenu());
   });
 
   function handleMenuKeydown(e: KeyboardEvent) {
@@ -1287,7 +1307,12 @@
     });
     if (!confirmed || !stillShowing(scope)) return;
     const deleted = await repoStore.deletePath(row.path, scope.target, scope.repoPath);
-    if (!reportFailure(deleted, "Couldn't delete it")) return;
+    if (!reportFailure(deleted, "Couldn't delete it")) {
+      // A delete can fail part way, and nothing else reloads another
+      // worktree's listing.
+      if (scope.repoPath !== null && stillShowing(scope)) await loadFiles(repo, true);
+      return;
+    }
     if (!stillShowing(scope)) return;
     const outcome = deleted.output;
     // The store's selection belongs to the repository in front, not to a
@@ -1333,6 +1358,34 @@
     if (!confirmed) return;
     const outcome = await repoStore.discardChanges(path, target);
     reportFailure(outcome, "Couldn't discard the changes");
+  }
+
+  // Only the open checkout's changes are listed: a tree of another folder offers no discard.
+  let discardableCount = $derived(
+    effectiveStatuses.filter((s) => hasUnstagedChanges(s)).length,
+  );
+  let untrackedCount = $derived(
+    effectiveStatuses.filter((s) => isUntrackedStatusCode(s.status_code)).length,
+  );
+
+  /** The agents at work, by path. The Mavi store loads only here, so the panel does not pull it into boot. */
+  async function editingAgents(repo: string) {
+    const { maviStore } = await import("../../mavi/store.svelte");
+    return new Map(maviStore.touchedIn(repo).map((e) => [e.path, e]));
+  }
+
+  async function discardBatch(newOnly: boolean) {
+    closeContextMenu();
+    const shownPath = effectiveRepoPath;
+    if (!shownPath) return;
+    await runBatchDiscard({
+      store: { ...repoStore, discardShown: repoStore.discardChangesBatch },
+      ask: askConfirm,
+      say: toastStore.add,
+      shownPath,
+      newOnly,
+      agentByPath: () => editingAgents(shownPath),
+    });
   }
 
   async function openInSystem(filePath: string) {
@@ -1595,6 +1648,30 @@
       >
         <FolderPlus size={13} />
       </button>
+      {#if discardableCount > 0}
+        <button
+          type="button"
+          onclick={() => discardBatch(false)}
+          title="Discard all working-tree changes"
+          aria-label="Discard all working-tree changes"
+          class="gp-icon-btn text-danger"
+          data-size="sm"
+        >
+          <Undo2 size={13} />
+        </button>
+      {/if}
+      {#if untrackedCount > 0}
+        <button
+          type="button"
+          onclick={() => discardBatch(true)}
+          title="Delete new files"
+          aria-label="Delete new files"
+          class="gp-icon-btn text-danger"
+          data-size="sm"
+        >
+          <Trash2 size={13} />
+        </button>
+      {/if}
       {/if}
       <button
         type="button"
@@ -2224,7 +2301,7 @@
           <span>Open SVG Code</span>
         </button>
       {:else}
-        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { chooseFile(row.path); repoStore.setActiveTab('code', 'explorer'); closeContextMenu(); }}>
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { chooseFile(row.path); if (!isOverrideRepo) repoStore.setActiveTab('code', 'explorer'); closeContextMenu(); }}>
           <FileCode size={13} class="text-accent" />
           <span>Open in viewer</span>
         </button>
@@ -2254,16 +2331,18 @@
           {/if}
         {/if}
 
-        <div class="gp-menu-sep" role="separator"></div>
+        {#if !isOverrideRepo}
+          <div class="gp-menu-sep" role="separator"></div>
 
-        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('history', 'diff'); closeContextMenu(); }}>
-          <Layers size={13} class="text-info" />
-          <span>View in diff tab</span>
-        </button>
-        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('code', 'blame'); closeContextMenu(); }}>
-          <GitCommit size={13} class="text-accent" />
-          <span>View Git blame</span>
-        </button>
+          <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('history', 'diff'); closeContextMenu(); }}>
+            <Layers size={13} class="text-info" />
+            <span>View in diff tab</span>
+          </button>
+          <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('code', 'blame'); closeContextMenu(); }}>
+            <GitCommit size={13} class="text-accent" />
+            <span>View Git blame</span>
+          </button>
+        {/if}
 
         <div class="gp-menu-sep" role="separator"></div>
 

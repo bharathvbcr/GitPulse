@@ -1252,110 +1252,6 @@ fn background_process_admission_reserves_foreground_capacity() {
     drop(first);
 }
 
-/// The land queue on a three-core host: the limit is 6, so the background
-/// class has one share. A background thread opened its long-lived
-/// `git merge-tree --stdin` stream, which took that share, and then started
-/// `git rev-parse` beside it. The only holder of the share was the caller
-/// itself, so the second spawn waited its whole 90 s and the landing failed
-/// with "timed out ... waiting for a process slot". A stream that has given
-/// its class share back keeps its slot and lets its owner spawn.
-#[test]
-fn a_stream_that_released_its_class_share_does_not_block_its_own_thread() {
-    use crate::test_support::coverage_relaxed;
-    for limit in [4, 6] {
-        let gate = super::SpawnGate::new(limit);
-        assert_eq!((limit / 4).max(1), 1, "the class cap under test is one");
-        super::with_background_processes(|| {
-            let mut stream = gate
-                .acquire(Instant::now() + coverage_relaxed(Duration::from_secs(5)))
-                .expect("the stream's slot");
-            // The defect, as CI reported it: the same thread asks again and is
-            // told the slot never came free.
-            let refused = gate
-                .acquire_until(Instant::now() + Duration::from_millis(20), &|| false)
-                .err();
-            assert!(
-                matches!(refused, Some(Refusal::TimedOut { .. })),
-                "a stream still holding the only class share blocks its own thread: {refused:?}"
-            );
-
-            stream.release_class_share();
-            {
-                let state = gate.state.lock().unwrap();
-                assert_eq!(
-                    (state.in_flight, state.background),
-                    (1, 0),
-                    "the stream keeps its slot and gives back only the class share"
-                );
-            }
-            let nested = gate
-                .acquire_until(
-                    Instant::now() + coverage_relaxed(Duration::from_secs(5)),
-                    &|| false,
-                )
-                .unwrap_or_else(|refusal| {
-                    panic!("limit {limit}: the stream's own thread was refused: {refusal:?}")
-                });
-            {
-                let state = gate.state.lock().unwrap();
-                assert_eq!((state.in_flight, state.background), (2, 1));
-            }
-            // The nested child holds the share now, so the class cap still
-            // binds every other background spawn.
-            assert!(
-                gate.acquire(Instant::now() + Duration::from_millis(20))
-                    .is_none(),
-                "the class cap must still hold for one-shot children"
-            );
-
-            // Releasing twice gives back one share, and the stream's drop
-            // gives back none: the nested child's share is still counted.
-            stream.release_class_share();
-            assert_eq!(gate.state.lock().unwrap().background, 1);
-            drop(stream);
-            {
-                let state = gate.state.lock().unwrap();
-                assert_eq!((state.in_flight, state.background), (1, 1));
-            }
-            drop(nested);
-        });
-        let state = gate.state.lock().unwrap();
-        assert_eq!(
-            (state.in_flight, state.background, state.waiting_background),
-            (0, 0, 0)
-        );
-        assert_eq!(state.peak, 2);
-    }
-}
-
-/// Only the background class has a share to give back. For any other permit
-/// the call changes nothing, and a background child running beside it keeps
-/// its count through the other permit's drop.
-#[test]
-fn releasing_the_class_share_of_a_reactive_permit_changes_nothing() {
-    use crate::test_support::coverage_relaxed;
-    let gate = super::SpawnGate::new(4);
-    let wait = coverage_relaxed(Duration::from_secs(5));
-    let mut reactive = gate
-        .acquire(Instant::now() + wait)
-        .expect("a reactive slot");
-    let background = super::with_background_processes(|| gate.acquire(Instant::now() + wait))
-        .expect("the background share");
-    reactive.release_class_share();
-    {
-        let state = gate.state.lock().unwrap();
-        assert_eq!((state.in_flight, state.background), (2, 1));
-    }
-    drop(reactive);
-    {
-        let state = gate.state.lock().unwrap();
-        assert_eq!((state.in_flight, state.background), (1, 1));
-    }
-    drop(background);
-    let state = gate.state.lock().unwrap();
-    assert_eq!((state.in_flight, state.background), (0, 0));
-}
-
 #[test]
 #[cfg(unix)]
 fn audit_capture_refuses_incomplete_stderr() {
@@ -3995,6 +3891,61 @@ fn spawn_gate_parks_callers_once_the_limit_is_reached() {
         2,
         "the high-water mark must never exceed the limit"
     );
+}
+
+/// A child that runs already and gave its slot back while idle takes a slot
+/// again and nothing else: with every token spent it still gets one, it is not
+/// counted as another start, and it waits like anyone for a slot in use.
+#[test]
+fn a_resting_child_takes_a_slot_again_without_a_token() {
+    use super::{frozen_gate, is_slot_wait_timeout, with_admission, Admission, SpawnGate};
+    let gate = frozen_gate(SpawnGate::with_rate(4, 4, 1));
+    gate.state.lock().unwrap().tokens = 0;
+    with_admission(Admission::Background, || {
+        assert!(
+            gate.acquire(Instant::now() + Duration::from_millis(50))
+                .is_none(),
+            "a new start is refused: every token is spent"
+        );
+        let held = gate
+            .resume("git merge-tree", Duration::from_secs(5))
+            .expect("a slot is free");
+        let refused = gate
+            .resume("git merge-tree", Duration::from_millis(50))
+            .err()
+            .expect("the class has one slot of four, and it is taken")
+            .into_message();
+        assert!(is_slot_wait_timeout(&refused), "{refused}");
+        drop(held);
+        gate.resume("git merge-tree", Duration::from_secs(5))
+            .expect("the slot was given back");
+    });
+    let state = gate.state.lock().unwrap();
+    assert_eq!(state.counters[Admission::Background.index()].admitted, 0);
+    assert_eq!((state.in_flight, state.background), (0, 0));
+}
+
+/// The load governor answers when a child starts. One that runs already and
+/// only takes its slot again is not refused in the middle of its work.
+#[test]
+fn a_resting_child_takes_a_slot_again_under_memory_pressure() {
+    use super::{with_admission, Admission, Refusal, SpawnGate};
+    use crate::sysload::{GovernorInput, Level};
+    let gate = SpawnGate::new(4);
+    let _critical = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
+    for class in [Admission::Background, Admission::Reactive] {
+        with_admission(class, || {
+            assert!(
+                matches!(
+                    gate.acquire_until(Instant::now() + Duration::from_secs(5), &|| false),
+                    Err(Refusal::Pressure { .. })
+                ),
+                "a new start is refused"
+            );
+            gate.resume("git merge-tree", Duration::from_secs(5))
+                .expect("a running child gets its slot");
+        });
+    }
 }
 
 #[cfg(unix)]

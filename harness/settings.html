@@ -1132,10 +1132,10 @@
           check("the licences of what Waylode is built from can be read in the app", () => ["Tauri", "Stencil Labs, Inc.", "Christopher Jeffrey", "Permission is hereby granted"].every((part) => licences.querySelector("[data-licences]")?.textContent.includes(part)));
           tab("terminal").click();
           await wait(400);
-          // The Browser card is for macOS, so it has a pill only where its row is shown.
-          const browserRow = [...panel("terminal").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "terminal-browser");
-          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|")
-            === ["Dock & new tab", "Font & scrollback", "Input & rendering", ...(browserRow && !browserRow.hidden ? ["Browser"] : [])].join("|"));
+          // The Browser card is for macOS. This page has no backend to ask, so the app
+          // goes by the browser it runs in, and so does the expectation.
+          const terminalCards = ["Dock & new tab", "Font & scrollback", "Input & rendering", ...(/Mac/.test(navigator.platform) ? ["Browser"] : [])];
+          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === terminalCards.join("|"));
           check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input", "terminal-browser"].every((id) =>
             [...panel("terminal").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === id)?.querySelector(".gp-card"))));
           await typeSearch("voiceover");

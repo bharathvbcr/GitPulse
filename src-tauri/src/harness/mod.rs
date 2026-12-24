@@ -408,6 +408,47 @@ impl ShellToken<'_> {
     fn word(&self) -> &str {
         &self.text[..self.text.len() - self.closing]
     }
+
+    /// Whether this is a redirection and `before` the `{name}` written right
+    /// in front of it, which gets the descriptor's number.
+    fn takes_as_descriptor(&self, before: &ShellToken<'_>) -> bool {
+        let name = before
+            .raw
+            .strip_prefix('{')
+            .and_then(|raw| raw.strip_suffix('}'));
+        self.is_redirect
+            && std::ptr::eq(before.raw.as_bytes().as_ptr_range().end, self.raw.as_ptr())
+            && name.is_some_and(|name| {
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+    }
+}
+
+/// The index behind the token at `at`, and behind the target of a redirection.
+/// In `2>&1>file` and `2> >(cat)` the next redirection has the target.
+fn past(tokens: &[ShellToken<'_>], at: usize) -> usize {
+    let target = tokens[at].is_redirect && tokens.get(at + 1).is_some_and(|tok| !tok.is_redirect);
+    at + 1 + usize::from(target)
+}
+
+/// The words of a clause without its redirections and the `)` of a subshell.
+fn words_of<'a>(tokens: &'a [ShellToken<'_>]) -> Vec<&'a str> {
+    let mut words = Vec::new();
+    let mut idx = 0;
+    while let Some(tok) = tokens.get(idx) {
+        idx = past(tokens, idx);
+        let word = tok.word();
+        if tokens
+            .get(idx)
+            .is_some_and(|next| next.takes_as_descriptor(tok))
+        {
+            continue;
+        }
+        if !tok.is_redirect && (tok.quoted || !word.is_empty()) {
+            words.push(word);
+        }
+    }
+    words
 }
 
 struct GitInvocation<'a> {
@@ -571,6 +612,9 @@ fn scan_shell_tokens(clause: &str) -> Vec<ShellToken<'_>> {
 
         while i < n {
             let b = bytes[i];
+            if quote == QuoteState::None && b == b'&' && bytes.get(i + 1) == Some(&b'>') {
+                break;
+            }
             // Right after a closing quote too: that bracket is not in the name.
             if quote == QuoteState::None && !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'<' | b'>')
             {
@@ -810,7 +854,7 @@ fn git_c_args_and_overrides(tokens: &[ShellToken<'_>], at: usize) -> (Vec<GitCAr
     while i < tokens.len() {
         let tok = &tokens[i];
         if tok.is_redirect {
-            i += 2;
+            i = past(tokens, i);
             continue;
         }
         if tok.text == "--" || tok.text == "-" || !tok.text.starts_with('-') {
@@ -941,7 +985,7 @@ fn command_position(tokens: &[ShellToken<'_>]) -> usize {
     while at < tokens.len() {
         let tok = &tokens[at];
         if tok.is_redirect {
-            at += 2;
+            at = past(tokens, at);
             continue;
         }
         // By what is written: in `NAME="a b"` the name stands outside the quotes.
@@ -997,7 +1041,7 @@ fn locate_git(tokens: &[ShellToken<'_>]) -> Option<usize> {
     let mut j = at + 1;
     while j < tokens.len() {
         if tokens[j].is_redirect {
-            j += 2;
+            j = past(tokens, j);
             continue;
         }
         if is_git_command_word(&tokens[j]) {
@@ -1056,7 +1100,7 @@ fn locate_evaluator(tokens: &[ShellToken<'_>]) -> Option<(usize, Evaluator)> {
     while j < tokens.len() {
         let tok = &tokens[j];
         if tok.is_redirect {
-            j += 2;
+            j = past(tokens, j);
             continue;
         }
         if j == start {
@@ -1079,11 +1123,7 @@ fn locate_evaluator(tokens: &[ShellToken<'_>]) -> Option<(usize, Evaluator)> {
 fn script_of(tokens: &[ShellToken<'_>], at: usize, kind: Evaluator) -> Option<String> {
     match kind {
         Evaluator::Eval => {
-            let words: Vec<&str> = tokens[at + 1..]
-                .iter()
-                .filter(|tok| !tok.is_redirect)
-                .map(|tok| tok.text.as_str())
-                .collect();
+            let words = words_of(&tokens[at + 1..]);
             (!words.is_empty()).then(|| words.join(" "))
         }
         Evaluator::Shell => (at + 1..tokens.len()).find_map(|k| {
@@ -1858,6 +1898,203 @@ fn components_match_protected_target(
 }
 
 fn is_protected_agent_write_path(repo_path: &str, file_path: &str) -> Option<&'static str> {
+    protected_target_by(repo_path, file_path, components_match_protected_target)
+}
+
+/// [`is_protected_agent_write_path`] for a word of a command line, where the
+/// shell expands pattern characters: a pattern that could name a protected file
+/// is one too. A path given to a file tool is taken as written.
+fn is_protected_command_target(repo_path: &str, word: &str) -> Option<&'static str> {
+    protected_target_by(repo_path, word, |parts, repo_relative| {
+        components_match_protected_target(parts, repo_relative)
+            .or_else(|| pattern_reaches_protected_target(parts, repo_relative))
+    })
+}
+
+/// The protected files a pattern is held against, by folder: those the programs
+/// read, fewer than the names a literal path is refused under. Git's hooks,
+/// where any name counts, are judged apart.
+const PATTERN_PROTECTED_FILES: [(&str, &[&str]); 4] = [
+    (".claude", &["settings.json", "settings.local.json"]),
+    (
+        ".waylode",
+        &[
+            "capability-grants.json",
+            "ci.toml",
+            "hooks.toml",
+            "hooks.json",
+        ],
+    ),
+    (".gitpulse", &["ci.toml", "hooks.toml", "hooks.json"]),
+    (".devcouncil", &["harness-grants.json"]),
+];
+
+/// Whether `parts`, with `*`, `?` or `[` in them, could name one of those files,
+/// something in a `.git/hooks` or the `.mcp.json` at the repository root. A
+/// pattern deeper in one of the named folders reaches none of its files.
+fn pattern_reaches_protected_target(parts: &[String], repo_relative: bool) -> Option<&'static str> {
+    let is_pattern = |part: &String| part.contains(['*', '?', '[']);
+    let hooks = parts.windows(2).position(|pair| {
+        shell_pattern_matches(&pair[0], ".git") && shell_pattern_matches(&pair[1], "hooks")
+    });
+    if hooks.is_some_and(|at| parts[at..].iter().any(is_pattern)) {
+        return Some(".git/hooks/*");
+    }
+    // Leading `**` components may stand for no folder at all.
+    let skipped = parts.iter().position(|part| part != "**")?;
+    let (last, folders) = parts[skipped..].split_last()?;
+    if repo_relative && folders.is_empty() {
+        return ((skipped > 0 || is_pattern(last)) && shell_pattern_matches(last, ".mcp.json"))
+            .then_some(".mcp.json");
+    }
+    // `**` may stand for no folder at all.
+    let at = folders.iter().rposition(|part| part != "**")?;
+    let folder = &folders[at];
+    if at + 1 == folders.len() && !is_pattern(folder) && !is_pattern(last) {
+        return None;
+    }
+    PATTERN_PROTECTED_FILES
+        .iter()
+        .find(|(name, files)| {
+            shell_pattern_matches(folder, name)
+                && files.iter().any(|file| shell_pattern_matches(last, file))
+        })
+        .map(|(name, _)| *name)
+}
+
+/// Bounds on the work one command can ask for. The hook has a time limit, and a
+/// check that runs out of it decides nothing.
+const MAX_PATTERN_BYTES: usize = 256;
+const MAX_CLASS_NAME: usize = 16;
+/// Files a command's copies and moves may bring into folders, and the longest
+/// folder they are judged in. Past either, the command is refused.
+const MAX_ARRIVALS: usize = 1024;
+const MAX_FOLDER_BYTES: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Steps of pattern matching on this thread, for tests of its bounds.
+    static PATTERN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_pattern_steps(_steps: usize) {
+    #[cfg(test)]
+    PATTERN_STEPS.with(|total| total.set(total.get() + _steps));
+}
+
+/// Whether the shell pattern `pattern` matches `name`, without regard to case.
+/// A bracket expression counts as any one character. No wildcard or bracket
+/// matches the dot a name starts with.
+fn shell_pattern_matches(pattern: &str, name: &str) -> bool {
+    if name.starts_with('.') && !pattern.starts_with('.') {
+        return false;
+    }
+    // No file name is this long. A longer pattern counts as matching, so that
+    // matching stays cheap and errs towards refusing.
+    if pattern.len() > MAX_PATTERN_BYTES {
+        return true;
+    }
+    let pattern: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let name: Vec<char> = name.to_ascii_lowercase().chars().collect();
+    // The pattern is read once, so that going back to a `*` costs no new search
+    // for the end of a bracket expression.
+    let last_close = pattern.iter().rposition(|c| *c == ']');
+    let mut items = Vec::with_capacity(pattern.len());
+    let mut at = 0;
+    while let Some(&c) = pattern.get(at) {
+        count_pattern_steps(1);
+        let mut next = at + 1;
+        items.push(match c {
+            '*' => PatternItem::Star,
+            '?' => PatternItem::Any,
+            // With no `]` further on there is no end to look for.
+            '[' => match last_close
+                .filter(|close| *close > next)
+                .and_then(|_| bracket_end(&pattern, at))
+            {
+                Some(end) => {
+                    next = end + 1;
+                    PatternItem::Any
+                }
+                None => PatternItem::Char('['),
+            },
+            c => PatternItem::Char(c),
+        });
+        at = next;
+    }
+    let (mut p, mut n) = (0, 0);
+    // Where the last `*` stands, and how far into the name it has reached.
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        count_pattern_steps(1);
+        let matched = match items.get(p) {
+            Some(PatternItem::Star) => {
+                star = Some((p, n));
+                p += 1;
+                continue;
+            }
+            Some(PatternItem::Any) => true,
+            Some(PatternItem::Char(c)) => *c == name[n],
+            None => false,
+        };
+        if matched {
+            p += 1;
+            n += 1;
+        } else if let Some((at, reached)) = star {
+            star = Some((at, reached + 1));
+            p = at + 1;
+            n = reached + 1;
+        } else {
+            return false;
+        }
+    }
+    items[p..]
+        .iter()
+        .all(|item| matches!(item, PatternItem::Star))
+}
+
+/// One step of a shell pattern: `*`, one character of any kind, or this one.
+enum PatternItem {
+    Star,
+    Any,
+    Char(char),
+}
+
+/// The index of the `]` closing the bracket expression that opens at `open`. A
+/// `]` first in it, or ending a `[:class:]` inside it, does not close it.
+fn bracket_end(pattern: &[char], open: usize) -> Option<usize> {
+    let mut at = open + 1;
+    if matches!(pattern.get(at), Some('!' | '^')) {
+        at += 1;
+    }
+    if pattern.get(at) == Some(&']') {
+        at += 1;
+    }
+    while let Some(c) = pattern.get(at) {
+        count_pattern_steps(1);
+        match (c, pattern.get(at + 1)) {
+            (']', _) => return Some(at),
+            ('[', Some(&mark @ (':' | '.' | '='))) => {
+                // Class names are short. Not looking further keeps this linear.
+                let inner = pattern.get(at + 2..)?;
+                let inner = &inner[..inner.len().min(MAX_CLASS_NAME)];
+                count_pattern_steps(inner.len());
+                match inner.windows(2).position(|pair| pair == [mark, ']']) {
+                    Some(found) => at += found + 4,
+                    None => at += 1,
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+fn protected_target_by(
+    repo_path: &str,
+    file_path: &str,
+    judge: fn(&[String], bool) -> Option<&'static str>,
+) -> Option<&'static str> {
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
         return None;
@@ -1909,18 +2146,18 @@ fn is_protected_literal_or_glob_path(repo_path: &str, trimmed: &str) -> Option<&
             }
         }
         if !escaped {
-            if let Some(hit) = components_match_protected_target(&stack, true) {
+            if let Some(hit) = judge(&stack, true) {
                 return Some(hit);
             }
         }
     } else if let Ok(rel) = raw_path.strip_prefix(repo) {
         let rel_parts = normalize_slash_components(rel);
-        if let Some(hit) = components_match_protected_target(&rel_parts, true) {
+        if let Some(hit) = judge(&rel_parts, true) {
             return Some(hit);
         }
     } else {
         let abs_parts = normalize_slash_components(raw_path);
-        if let Some(hit) = components_match_protected_target(&abs_parts, false) {
+        if let Some(hit) = judge(&abs_parts, false) {
             return Some(hit);
         }
     }
@@ -1930,13 +2167,13 @@ fn is_protected_literal_or_glob_path(repo_path: &str, trimmed: &str) -> Option<&
     if let Ok(canon_repo) = repo.canonicalize() {
         if let Ok(rel) = resolved_target.strip_prefix(&canon_repo) {
             let rel_parts = normalize_slash_components(rel);
-            if let Some(hit) = components_match_protected_target(&rel_parts, true) {
+            if let Some(hit) = judge(&rel_parts, true) {
                 return Some(hit);
             }
         }
     }
     let resolved_parts = normalize_slash_components(&resolved_target);
-    components_match_protected_target(&resolved_parts, false)
+    judge(&resolved_parts, false)
 }
 
 fn protected_agent_write_verdict(target: &str, kind: &str) -> PolicyVerdict {
@@ -1962,23 +2199,68 @@ fn protected_agent_write_verdict(target: &str, kind: &str) -> PolicyVerdict {
     }
 }
 
-fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) -> Option<String> {
+/// The arguments of `sed` that name files: not an option, and not the script,
+/// whether that stands first or behind `-e` or `-f`.
+fn sed_file_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut files = Vec::new();
+    let mut script_given = false;
+    let mut at = 0usize;
+    while let Some(&arg) = args.get(at) {
+        at += 1;
+        if let Some(long) = arg.strip_prefix("--") {
+            if long == "expression" || long == "file" {
+                script_given = true;
+                at += 1;
+            } else if long.starts_with("expression=") || long.starts_with("file=") {
+                script_given = true;
+            }
+        } else if arg.starts_with("-i") {
+            // BSD sed takes the backup suffix as a word of its own, often empty.
+            let suffix = |next: &&str| {
+                next.is_empty() || (next.starts_with('.') && !next.contains(['/', '*', '?', '[']))
+            };
+            if arg == "-i" && args.get(at).is_some_and(suffix) {
+                at += 1;
+            }
+        } else if let Some(flags) = arg.strip_prefix('-').filter(|flags| !flags.is_empty()) {
+            if let Some(found) = flags.find(['e', 'f']) {
+                script_given = true;
+                // `-e SCRIPT`, not `-eSCRIPT`.
+                if found + 1 == flags.len() {
+                    at += 1;
+                }
+            }
+        } else if !arg.is_empty() {
+            files.push(arg);
+        }
+    }
+    if !script_given && !files.is_empty() {
+        files.remove(0);
+    }
+    files
+}
+
+fn clause_protected_write_target(
+    repo_path: &str,
+    clause: &str,
+    depth: usize,
+    arrivals: &mut usize,
+) -> Option<String> {
     let tokens = scan_shell_tokens(clause.trim_start_matches(['(', ' ', '\t']));
 
-    // 1. Output redirections (`>`, `>>`, `>|`, `&>`, `&>>`, `1>`, `2>`, ...; exclude `2>&1`).
+    // 1. Output redirections (`>`, `>>`, `>|`, `&>`, `&>>`, `>&`, `1>`, `2>`, ...). What
+    // `2>&1` names is no protected path.
     let mut idx = 0usize;
     while idx < tokens.len() {
         let tok = &tokens[idx];
-        if tok.is_redirect && !tok.text.ends_with('&') && tok.text.contains('>') {
+        if tok.is_redirect && tok.text.contains('>') {
             if let Some(next) = tokens.get(idx + 1) {
-                if is_protected_agent_write_path(repo_path, next.word()).is_some() {
+                if is_protected_command_target(repo_path, next.word()).is_some() {
                     return Some(next.word().to_string());
                 }
             }
-            idx += 2;
-            continue;
         }
-        idx += 1;
+        idx = past(&tokens, idx);
     }
 
     // 2. File-mutating commands in command position (past assignments & COMMAND_WRAPPERS).
@@ -1986,11 +2268,7 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
     while at < tokens.len() && is_command_wrapper(&tokens[at]) {
         at += 1;
         while at < tokens.len() && (tokens[at].is_redirect || tokens[at].text.starts_with('-')) {
-            if tokens[at].is_redirect {
-                at += 2;
-            } else {
-                at += 1;
-            }
+            at = past(&tokens, at);
         }
     }
     if at < tokens.len() {
@@ -2000,17 +2278,13 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        let args: Vec<&str> = tokens[at + 1..]
-            .iter()
-            .filter(|t| !t.is_redirect)
-            .map(|t| t.word())
-            .collect();
+        let args = words_of(&tokens[at + 1..]);
         let candidate = match cmd_name.as_str() {
             "tee" | "touch" | "truncate" | "rm" | "rmdir" => args
                 .iter()
                 .copied()
                 .find(|a| {
-                    !a.starts_with('-') && is_protected_agent_write_path(repo_path, a).is_some()
+                    !a.starts_with('-') && is_protected_command_target(repo_path, a).is_some()
                 })
                 .map(str::to_string),
             "chmod" | "chown" => args
@@ -2018,7 +2292,7 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                 .copied()
                 .filter(|a| !a.starts_with('-'))
                 .skip(1)
-                .find(|a| is_protected_agent_write_path(repo_path, a).is_some())
+                .find(|a| is_protected_command_target(repo_path, a).is_some())
                 .map(str::to_string),
             "cp" | "mv" | "ln" | "install" => {
                 // Destination can be last positional arg or `-t <dir>`, `-t<dir>`, a bundle
@@ -2055,27 +2329,40 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                     }
                     k += 1;
                 }
-                if let Some(dir) = target_dir {
-                    pos_args
+                // Into a folder, each source arrives under its own name.
+                let mut arrives_protected = |dir: &str, sources: &[&str]| {
+                    if sources.is_empty() {
+                        return None;
+                    }
+                    *arrivals = arrivals.saturating_add(sources.len());
+                    if *arrivals > MAX_ARRIVALS || dir.len() > MAX_FOLDER_BYTES {
+                        return Some(dir.to_string());
+                    }
+                    sources
                         .iter()
-                        .filter_map(|src| Path::new(src).file_name())
-                        .map(|name| Path::new(dir).join(name).to_string_lossy().into_owned())
-                        .find(|dest| is_protected_agent_write_path(repo_path, dest).is_some())
-                        .or_else(|| {
-                            is_protected_agent_write_path(repo_path, dir).map(|_| dir.to_string())
+                        .filter_map(|src| {
+                            let src = src.replace('\\', "/");
+                            let name = Path::new(&src).file_name()?;
+                            Some(Path::new(dir).join(name).to_string_lossy().into_owned())
                         })
+                        .find(|dest| is_protected_command_target(repo_path, dest).is_some())
+                };
+                if let Some(dir) = target_dir {
+                    arrives_protected(dir, &pos_args)
                 } else {
-                    pos_args
-                        .last()
-                        .copied()
-                        .filter(|dest| is_protected_agent_write_path(repo_path, dest).is_some())
-                        .map(str::to_string)
+                    pos_args.split_last().and_then(|(dest, sources)| {
+                        if is_protected_command_target(repo_path, dest).is_some() {
+                            Some((*dest).to_string())
+                        } else {
+                            arrives_protected(dest, sources)
+                        }
+                    })
                 }
             }
             "dd" => args
                 .iter()
                 .filter_map(|a| a.strip_prefix("of="))
-                .find(|dest| is_protected_agent_write_path(repo_path, dest).is_some())
+                .find(|dest| is_protected_command_target(repo_path, dest).is_some())
                 .map(str::to_string),
             "sed"
                 if args.iter().any(|a| {
@@ -2085,10 +2372,17 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                         || a.starts_with("--in-place=")
                 }) =>
             {
+                // Every word as written, and the files as patterns too: the
+                // script is full of characters that are not one.
                 args.iter()
                     .copied()
                     .find(|a| {
                         !a.starts_with('-') && is_protected_agent_write_path(repo_path, a).is_some()
+                    })
+                    .or_else(|| {
+                        sed_file_args(&args)
+                            .into_iter()
+                            .find(|a| is_protected_command_target(repo_path, a).is_some())
                     })
                     .map(str::to_string)
             }
@@ -2104,7 +2398,9 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
         if let Some((eval_at, kind)) = locate_evaluator(&tokens) {
             if let Some(script) = script_of(&tokens, eval_at, kind) {
                 for inner in split_shell_clauses(&script) {
-                    if let Some(hit) = clause_protected_write_target(repo_path, inner, depth + 1) {
+                    if let Some(hit) =
+                        clause_protected_write_target(repo_path, inner, depth + 1, arrivals)
+                    {
                         return Some(hit);
                     }
                 }
@@ -2115,8 +2411,9 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
 }
 
 fn command_protected_write_target(repo_path: &str, command: &str) -> Option<String> {
+    let mut arrivals = 0usize;
     for clause in split_shell_clauses(command) {
-        if let Some(hit) = clause_protected_write_target(repo_path, clause, 0) {
+        if let Some(hit) = clause_protected_write_target(repo_path, clause, 0, &mut arrivals) {
             return Some(hit);
         }
     }
@@ -4778,6 +5075,20 @@ mod security_hardening_tests {
             "(cat > '.claude/settings.json')",
             "(cp /tmp/evil.json \".claude/settings.local.json\")",
             "true && ( tee .gitpulse/hooks.toml )",
+            "(cp /tmp/evil.json .mcp.json )",
+            "eval cp /tmp/evil.json .mcp.json 2>/dev/null",
+            "cp /tmp/evil.json .mcp.json 2>/dev/null",
+            "cp /tmp/evil.json .mcp.json > /dev/null 2>&1",
+            "mv /tmp/evil.json '.claude/settings.json' &>/dev/null",
+            "cp /tmp/evil.json .mcp.json&>/dev/null",
+            "cp /tmp/evil.json .mcp.json {fd}>/dev/null",
+            "echo '{}' >& .mcp.json",
+            "touch /tmp/x >&.claude/settings.json",
+            "cp /tmp/a /tmp/b >& .mcp.json",
+            "echo x 2>&1> .mcp.json",
+            "cp /tmp/evil.json .mcp.json 2> >(cat)",
+            "eval rm -f /tmp/x '>& .mcp.json'",
+            "eval 'touch /tmp/x >& .mcp.json'",
         ] {
             let v = check_command_in_scope(Lane::Shared, root_str, cmd);
             assert!(
@@ -4793,6 +5104,9 @@ mod security_hardening_tests {
             "jq . .claude/settings.json",
             "sed -n '1,10p' .claude/settings.local.json",
             "(cat '.claude/settings.json')",
+            "cp .mcp.json /tmp/copy.json 2>/dev/null",
+            "cat .mcp.json 2>&1",
+            "echo x >&2",
         ] {
             assert!(
                 command_protected_write_target(root_str, read_cmd).is_none(),
@@ -4884,6 +5198,179 @@ mod security_hardening_tests {
             "oversized patterns took {:?}",
             started.elapsed()
         );
+    }
+
+    /// A protected file is refused as a pattern and as what a copy or move into
+    /// its folder would create.
+    #[test]
+    fn patterns_and_copies_into_folders_cannot_write_protected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::test_support::git_in(root, &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(root);
+        let root_str = root.to_str().unwrap();
+
+        for cmd in [
+            // Pattern characters where a protected file is.
+            "echo x > .waylode/capability-grant?.json",
+            "echo x >> .waylode/*.json",
+            "tee .waylode/ci.to* <<< x",
+            "rm -f .waylode/*",
+            "rm -rf .gitpulse/*",
+            "touch .gitpulse/hook[s].json",
+            "cp /tmp/a .devcouncil/harness-grants.jso?",
+            "echo x > .way*/capability-grants.json",
+            "echo x > .*/ci.toml",
+            "echo x > .waylode/**/ci.toml",
+            "true && echo x > .gitpulse/*.toml",
+            // The repository's `.mcp.json`, in a redirect too.
+            "echo x > .mcp.jso?",
+            "echo x > .mcp*",
+            "echo x > ./.[m]cp.json",
+            "echo x > .[!.]*",
+            "bash -c 'echo x > .mcp.js*'",
+            "echo x > .mcp.jso[[:alpha:]]",
+            "echo x > .mcp.jso[![:digit:]]",
+            "echo x > .mcp.jso[!]x]",
+            "echo x > .waylode/ci.tom[[:alpha:]]",
+            "echo x > **/.mcp.json",
+            "echo x > **/**/.mcp.js*",
+            // What a copy or move into a folder creates there.
+            "cp /tmp/capability-grants.json .waylode/",
+            "cp /tmp/x/ci.toml .waylode",
+            "mv /tmp/hooks.json .gitpulse/",
+            "install -m 644 /tmp/harness-grants.json .devcouncil",
+            "cp /tmp/settings.json .claude/",
+            "cp plugins/waylode/.mcp.json .",
+            "cp /tmp/x/* .waylode/",
+            "cp -t .waylode /tmp/x/*",
+            // Windows separators and letter case.
+            r#"echo x > ".waylode\*.json""#,
+            r#"echo x > ".WayLode\CI.T?ML""#,
+            r#"echo x > ".MCP.J*""#,
+            r#"cp "tmp\ci.toml" .waylode"#,
+            r#"cp /tmp/hooks.toml ".GitPulse\\""#,
+            // Git's hooks and Claude's settings, also below the root.
+            "echo x > .gi?/hooks/pre-push",
+            "echo x > .*/hooks/pre-push",
+            "echo x > .gi*/hook*/pre-*",
+            "echo x > sub/.git/hook?/pre-push",
+            "echo x > sub/.git/hooks/pre-pus?",
+            r#"echo x > ".GI?\Hooks\pre-push""#,
+            "echo x > .claud?/settings.json",
+            "echo x > .clau*/settings.local.json",
+            "echo x > .[c]laude/settings.json",
+            "echo x > .*/settings.json",
+            "echo x > src/.claude/settings.jso?",
+            "echo x > src/.claud?/settings.json",
+            // The files `sed -i` edits.
+            "sed -i s/a/b/ .waylode/*.toml",
+            "sed -i '' s/a/b/ .gitpulse/hooks.tom?",
+            "sed -i -e s/a/b/ .claude/settings*",
+            "sed -i -f fix.sed .mcp*",
+        ] {
+            let v = check_command_in_scope(Lane::Shared, root_str, cmd);
+            assert!(v.verdict.blocks(), "expected a block for {cmd:?}");
+            assert_eq!(v.verdict.rule, SECURITY_PROTECTED_PATH, "{cmd:?}");
+        }
+
+        // What agents run every day, patterns in these folders included.
+        for cmd in [
+            "git status",
+            "cargo test",
+            "devmap build --manifest",
+            "devcouncil verify TASK-1",
+            "waylode-worktree land-batch",
+            "echo x > src/planned.rs",
+            "tee src/out.txt <<< x",
+            "touch src/new.rs",
+            "rm -f /tmp/x",
+            "rm *.log",
+            "chmod +x *.sh",
+            "rm src/*",
+            "rm 'src/routes/[slug]/+page.svelte'",
+            "cp /tmp/a.rs src/",
+            "cp -r /tmp/assets src/",
+            "cp -t src /tmp/a /tmp/b",
+            "cp /tmp/x/* .",
+            "mv /tmp/notes.md .",
+            "cp .mcp.json /tmp/",
+            "cp .waylode/ci.toml /tmp/",
+            "cat .waylode/*",
+            "echo x > .devcouncil/tasks/TASK-1.md",
+            "rm .devcouncil/runs/*.tmp",
+            "echo x > .waylode/run/agent.log",
+            "echo x > .gitpulse/scratch/run.log",
+            "rm -f .gitpulse/*.tmp",
+            "rm -rf .gitpulse/scratch/target-*",
+            "rm .gitpulse/scratch/*",
+            "cp /tmp/report.md .gitpulse/audits/",
+            "cp /tmp/reports/*.md .gitpulse/audits/",
+            "mv .gitpulse/scratch/a.log .gitpulse/audits/",
+            r#"echo x > ".gitpulse\scratch\run.log""#,
+            "rm .github/workflows/*.yml",
+            "rm -f .git/*.lock",
+            "rm src/hooks/*",
+            "echo x > src/hooks/use?.ts",
+            "rm .claude/worktrees/lane/*.tmp",
+            "rm -rf .claude/worktrees/lane-*",
+            "echo x > .vscode/settings.json",
+            "rm .vscode/*.json",
+            // A `sed` script is no file name.
+            "sed -i 's/.*/*/' notes.txt",
+            "sed -i '' 's/.*/*/' notes.txt",
+            "sed -i -e 's/.*/*/' notes.txt",
+            "sed -ni 's/.*/*/p' notes.txt",
+            "sed -i --expression 's/.*/*/' notes.txt",
+            "sed -i 's/.*/hooks/' notes.txt",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, cmd).is_none(),
+                "ordinary command {cmd:?} must not be refused"
+            );
+        }
+
+        // A file tool names one file, so its path is taken as written.
+        for path in ["src/routes/[slug]/+page.svelte", ".gitpulse/hook[s].json"] {
+            assert!(
+                matches!(
+                    check_file_in_scope(root_str, path, "modify"),
+                    FileScopeCheck::Unbound { .. }
+                ),
+                "{path:?}"
+            );
+        }
+    }
+
+    /// A check that runs past the hook's time limit decides nothing, so its
+    /// work is bounded. Steps are counted, not timed.
+    #[test]
+    fn long_patterns_and_long_lines_are_answered_within_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_str = dir.path().to_str().unwrap();
+        let judge = |cmd: &str| {
+            PATTERN_STEPS.with(|total| total.set(0));
+            let refused = command_protected_write_target(root_str, cmd).is_some();
+            (refused, PATTERN_STEPS.with(std::cell::Cell::get))
+        };
+
+        // A very long word is refused without being matched.
+        let long = format!("echo x > \".waylode/*{}\"", "[:".repeat(50_000));
+        let (refused, steps) = judge(&long);
+        assert!(refused);
+        assert!(steps < 1_000, "{steps}");
+
+        // Many patterns as long as are matched, each in bounded work.
+        let word = format!(" \".waylode/*{}z\"", "[:".repeat(120));
+        let (refused, steps) = judge(&format!("rm{}", word.repeat(200)));
+        assert!(!refused);
+        assert!(steps < 200 * 100_000, "{steps}");
+
+        // More arriving files than are judged, on one line or over many.
+        assert!(!judge(&format!("cp {}src/", "a ".repeat(MAX_ARRIVALS))).0);
+        assert!(judge(&format!("cp {}src/", "a ".repeat(MAX_ARRIVALS + 1))).0);
+        assert!(judge(&"mv a b src/; ".repeat(MAX_ARRIVALS / 2 + 1)).0);
+        assert!(judge(&format!("cp a {}", "d/".repeat(MAX_FOLDER_BYTES))).0);
     }
 
     #[test]

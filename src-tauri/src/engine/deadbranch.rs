@@ -20,13 +20,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::engine::git_cli::{git_captured, git_text, validate_repo};
+use crate::engine::git_cli::{git_captured, git_text, validate_repo, without_lazy_fetch};
 use crate::engine::git_reader::{compute_default_base, default_base, GitReader};
 use crate::engine::git_writer::{
     checked_out_branches, is_full_oid, repo_mutation_lock, validate_oid, validate_ref_name,
     BranchDeleteJournal,
 };
-use crate::engine::object_quarantine::{merge_tree_candidate, MergeCandidate, ObjectQuarantine};
+use crate::engine::object_quarantine::{
+    merge_tree_candidate, resolve_commit, MergeCandidate, ObjectQuarantine,
+};
 use crate::engine::process::canonicalize_plain;
 use crate::ledger::Outcome;
 
@@ -671,16 +673,30 @@ pub(crate) fn tree_merge_checks(
         "the {}s tree-check deadline was reached",
         TREE_CHECKS_DEADLINE.as_secs()
     );
+    // A branch that came without its commit is looked up here, before the merge
+    // stream opens: the stream holds a process slot, and a lookup beside it would
+    // wait for a second one.
+    let heads: Vec<Result<String, String>> = branches
+        .iter()
+        .zip(&selected)
+        .map(|((name, tip), &chosen)| {
+            if !chosen || is_full_oid(tip) {
+                return Ok((*tip).to_string());
+            }
+            without_lazy_fetch(|| resolve_commit(repo, name, deadline))
+                .map_err(CommandError::into_message)
+        })
+        .collect();
     let any_selected = selected.iter().any(|&s| s);
     let mut stream = if any_selected {
         Some(ObjectQuarantine::open_stream(repo, deadline))
     } else {
         None
     };
-    let verdicts: Vec<TreeMerge> = branches
+    let verdicts: Vec<TreeMerge> = heads
         .iter()
         .enumerate()
-        .map(|(at, (name, tip))| {
+        .map(|(at, head)| {
             if !selected[at] {
                 return TreeMerge::Unknown(over_budget.clone());
             }
@@ -688,13 +704,12 @@ pub(crate) fn tree_merge_checks(
                 return TreeMerge::Unknown(deadline_msg.clone());
             }
             let candidate = match stream.as_mut() {
-                Some(Ok(stream)) => {
-                    if is_full_oid(tip) {
-                        stream.merge_candidate(base_oid, tip)
-                    } else {
-                        stream.merge_candidate_or_resolve(base_oid, name)
-                    }
-                }
+                Some(Ok(stream)) => match head {
+                    Ok(head) => stream.merge_candidate(base_oid, head),
+                    Err(reason) => MergeCandidate::Unknown {
+                        reason: reason.clone(),
+                    },
+                },
                 Some(Err(err)) => MergeCandidate::Unknown {
                     reason: err.to_string(),
                 },
@@ -2644,6 +2659,28 @@ mod tests {
             merge_trees, 1,
             "expected 1 merge-tree stream spawn for 20 branches: {used:#?}"
         );
+    }
+
+    /// Branches that come without their commit are looked up by name. With one
+    /// process slot a lookup beside the open merge stream would wait for that
+    /// stream until the deadline.
+    #[cfg(unix)]
+    #[test]
+    fn tree_merge_checks_with_a_single_process_slot_look_names_up_first() {
+        use crate::engine::process::{leak_gate, with_gate_for_test, SpawnGate};
+        let (_dir, repo) = seeded_repo();
+        let root = rev(&repo, "HEAD").unwrap();
+        for name in ["feat/a", "feat/b"] {
+            git_in(&repo, &["branch", name]);
+        }
+        let named = [("feat/a", ""), ("feat/gone", ""), ("feat/b", "")];
+        let checks = with_gate_for_test(leak_gate(SpawnGate::new(1)), || {
+            tree_merge_checks(&repo, &root, &named)
+        });
+        assert_eq!(checks.unchecked, 1, "{:?}", checks.reason);
+        assert!(matches!(checks.verdicts[0], TreeMerge::Merged));
+        assert!(matches!(checks.verdicts[1], TreeMerge::Unknown(_)));
+        assert!(matches!(checks.verdicts[2], TreeMerge::Merged));
     }
 
     #[test]

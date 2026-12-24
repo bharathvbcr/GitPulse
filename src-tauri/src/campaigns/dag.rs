@@ -25,6 +25,8 @@ use std::path::PathBuf;
 
 /// Default maximum concurrency cap accepted for a Campaign DAG (configurable via `fleet_limits.max_campaign_concurrency`).
 pub const MAX_CAMPAIGN_CONCURRENCY: usize = 128;
+/// Most steps a campaign that runs agents may have.
+pub const MAX_CAMPAIGN_STEPS: usize = 8;
 
 /// Execution role of a node in a Campaign DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -68,6 +70,10 @@ pub struct CampaignNode {
     pub started_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
 }
 
 impl CampaignNode {
@@ -99,6 +105,8 @@ impl CampaignNode {
             error: None,
             started_at_ms: None,
             finished_at_ms: None,
+            branch: None,
+            worktree_path: None,
         }
     }
 }
@@ -350,6 +358,37 @@ impl CampaignDag {
         false
     }
 
+    /// What may run agents: one chain, each step after the one before it,
+    /// starting with an author and ending with a verifier. Only then is there
+    /// one commit that holds everything, is checked as a whole and lands by one
+    /// fast-forward.
+    pub fn check_runnable(&self) -> Result<(), String> {
+        let steps = self.nodes.len();
+        if !(2..=MAX_CAMPAIGN_STEPS).contains(&steps) {
+            return Err(format!(
+                "A campaign runs 2 to {MAX_CAMPAIGN_STEPS} steps, not {steps}."
+            ));
+        }
+        let chained = self.nodes.iter().enumerate().all(|(i, node)| match i {
+            0 => node.depends_on.is_empty(),
+            _ => node.depends_on.len() == 1 && node.depends_on[0] == self.nodes[i - 1].id,
+        });
+        if !chained {
+            return Err(
+                "A campaign's steps run one after the other: each depends on the one before it alone."
+                    .to_string(),
+            );
+        }
+        if self.nodes[0].role != NodeRole::Author
+            || self.nodes[steps - 1].role != NodeRole::Verifier
+        {
+            return Err(
+                "A campaign starts with an author step and ends with a verifier step.".to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Enforces the adversarial verifier gate:
     /// - All nodes must be `Passed`.
     /// - At least one `Verifier` node must exist.
@@ -413,6 +452,32 @@ pub struct CampaignDagSummary {
     pub bulletin_len: usize,
 }
 
+/// What running a campaign left behind. Empty until a person starts it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CampaignRunRecord {
+    /// Set when a person starts the campaign, and never cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// The branch checked out when the campaign was created, at its base
+    /// commit: the only branch it can land on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    /// The author step whose work a person has to commit before the campaign
+    /// goes on; see lane_hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_commit: Option<String>,
+    /// The commit each passed step ended at.
+    #[serde(default)]
+    pub commits: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_into: Option<String>,
+    /// What the clean-up after a landing kept, saved or could not do.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
 /// Runtime supervisor pairing a [`CampaignDag`] with [`CampaignController`] formal invariants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CampaignDagSupervisor {
@@ -420,6 +485,8 @@ pub struct CampaignDagSupervisor {
     pub controller: CampaignController,
     pub integrator_lane: String,
     pub landed: bool,
+    #[serde(default)]
+    pub run: CampaignRunRecord,
     #[cfg(feature = "research-watchdog")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub watchdog_telemetry:
@@ -452,6 +519,7 @@ impl CampaignDagSupervisor {
             controller,
             integrator_lane,
             landed: false,
+            run: CampaignRunRecord::default(),
             #[cfg(feature = "research-watchdog")]
             watchdog_telemetry: BTreeMap::new(),
             #[cfg(feature = "research-watchdog")]
@@ -691,9 +759,56 @@ impl CampaignDagSupervisor {
         }
     }
 
+    /// Records one real `LandQueue`-landed commit OID for `proposal_id` through
+    /// the sole `Integrator` lane after checking the adversarial `Verifier` gate.
+    pub fn land_campaign_step(
+        &mut self,
+        proposal_id: u64,
+        landed_oid: &str,
+    ) -> Result<TargetCommitRecord, CampaignDagError> {
+        self.dag.check_adversarial_verifier_gate()?;
+        validate_revision_oid(landed_oid)?;
+        let parent = self.controller.target_oid().to_string();
+        if let Some(prop) = self.controller.proposals().get(&proposal_id).cloned() {
+            if prop.base_oid != parent {
+                let files_owned: Vec<String> = prop.touched_files.iter().cloned().collect();
+                let files_refs: Vec<&str> = files_owned.iter().map(String::as_str).collect();
+                let rebased_pid =
+                    self.controller
+                        .stage_proposal(&prop.worker_lane, &parent, &files_refs)?;
+                return Ok(self.controller.commit_target_branch(
+                    &self.integrator_lane,
+                    rebased_pid,
+                    &parent,
+                    landed_oid,
+                    true,
+                )?);
+            }
+        }
+        Ok(self.controller.commit_target_branch(
+            &self.integrator_lane,
+            proposal_id,
+            &parent,
+            landed_oid,
+            true,
+        )?)
+    }
+
+    /// Marks the campaign landed after the adversarial `Verifier` gate passes
+    /// and all real `LandQueue` steps have been committed.
+    pub fn mark_landed(&mut self, now_ms: u64) -> Result<(), CampaignDagError> {
+        self.dag.check_adversarial_verifier_gate()?;
+        self.landed = true;
+        self.dag.updated_at_ms = now_ms;
+        Ok(())
+    }
+
     /// Lands the campaign onto `new_target_oid` ONLY after the adversarial
     /// `Verifier` gate passes and commits staged proposals through the sole
     /// `Integrator` lane.
+    ///
+    /// Multi-proposal landings must record real per-step commit OIDs from
+    /// `LandQueue` via [`Self::land_campaign_step`] rather than synthetic step IDs.
     pub fn land_campaign(
         &mut self,
         new_target_oid: &str,
@@ -708,48 +823,15 @@ impl CampaignDagSupervisor {
             .filter_map(|n| n.proposal_id)
             .collect();
 
+        if proposal_ids.len() > 1 {
+            return Err(CampaignDagError::Io(
+                "multi-proposal campaign landing requires real LandQueue commit OIDs via land_campaign_step".to_string(),
+            ));
+        }
+
         let mut records = Vec::new();
-        if !proposal_ids.is_empty() {
-            // Advance target branch monotonically across staged proposals.
-            for (i, pid) in proposal_ids.iter().enumerate() {
-                let parent = self.controller.target_oid().to_string();
-                let step_oid = if i + 1 == proposal_ids.len() {
-                    new_target_oid.to_string()
-                } else {
-                    format!("{new_target_oid}-step-{}", i + 1)
-                };
-                // Ensure subsequent proposals stay rebased on the updated target_oid.
-                if let Some(prop) = self.controller.proposals().get(pid).cloned() {
-                    if prop.base_oid != parent {
-                        // Re-stage under current target_oid to reflect linear integration.
-                        let files_owned: Vec<String> = prop.touched_files.iter().cloned().collect();
-                        let files_refs: Vec<&str> =
-                            files_owned.iter().map(String::as_str).collect();
-                        let rebased_pid = self.controller.stage_proposal(
-                            &prop.worker_lane,
-                            &parent,
-                            &files_refs,
-                        )?;
-                        let rec = self.controller.commit_target_branch(
-                            &self.integrator_lane,
-                            rebased_pid,
-                            &parent,
-                            &step_oid,
-                            true,
-                        )?;
-                        records.push(rec);
-                        continue;
-                    }
-                }
-                let rec = self.controller.commit_target_branch(
-                    &self.integrator_lane,
-                    *pid,
-                    &parent,
-                    &step_oid,
-                    true,
-                )?;
-                records.push(rec);
-            }
+        if let Some(&pid) = proposal_ids.first() {
+            records.push(self.land_campaign_step(pid, new_target_oid)?);
         }
         self.landed = true;
         Ok(records)

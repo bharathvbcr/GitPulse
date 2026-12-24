@@ -213,6 +213,11 @@ describe("TerminalPanel dock sections", () => {
     expect(source).toContain('{#if section === "agents"}');
   });
 
+  it("stops the agents lens's clock while this panel or the repository view is off screen", () => {
+    const lens = source.slice(source.indexOf("<DockAgentsSection"), source.indexOf("onToggleFollow={"));
+    expect(lens).toContain('active={visible && $interfaceStore.globalSurface === "repository"}');
+  });
+
   it("keeps the explorer's open-target row to the shared control, without a second Explorer title", () => {
     const aside = source.slice(source.indexOf('data-testid="terminal-explorer-sidebar"'), source.indexOf("</aside>"));
     // The rail draws the shared "Open in" row (ExplorerOpenTarget.test.ts) and

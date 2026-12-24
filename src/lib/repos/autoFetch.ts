@@ -108,6 +108,15 @@ export function withAutoFetchSetting(prefs: AutoFetchPrefs, path: string, settin
   return next;
 }
 
+/** The preferences with those of a repository whose folder moved at its new path. */
+export function movedAutoFetchPrefs(prefs: AutoFetchPrefs, from: string, to: string): AutoFetchPrefs {
+  const setting = prefs[from];
+  if (!setting || from === to) return prefs;
+  const next = { ...prefs, [to]: setting };
+  delete next[from];
+  return next;
+}
+
 export function saveAutoFetchPrefs(prefs: AutoFetchPrefs, storage: StorageLike | null = browserStorage()): void {
   storage?.setItem(AUTO_FETCH_STORAGE_KEY, JSON.stringify(prefs));
 }

@@ -1845,6 +1845,12 @@ fn insert_once(
 fn typed_value(tool: &Value, key: &str, raw: &str) -> Result<Value, String> {
     let properties = &tool["inputSchema"]["properties"];
     let Some(schema) = properties.get(key) else {
+        if let Some(refusal) = tool["name"]
+            .as_str()
+            .and_then(|name| mcp::person_only_argument_refusal(name, key))
+        {
+            return Err(refusal.to_owned());
+        }
         let mut accepted: Vec<&str> = properties
             .as_object()
             .map(|p| p.keys().map(String::as_str).collect())
@@ -2873,6 +2879,14 @@ mod cli_tests {
             (
                 &["call", "waylode_best_of_n_start", "--write"],
                 "a person starts and decides races",
+            ),
+            (
+                &[
+                    "call",
+                    "gitpulse_pr_plan_dry_run",
+                    "dependency_policy=stacked_only",
+                ],
+                "Only a person can choose to ignore guessed dependencies",
             ),
             (&["call", "waylode_status", "--yes"], "unknown option"),
             (&["call", "waylode_status", "repo_path"], "key=value"),

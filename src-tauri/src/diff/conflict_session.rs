@@ -1692,6 +1692,13 @@ pub fn build_resolved_proposal_tree(
         target_tip_oid,
         &pkg.summary.source_commit_oid,
     )?;
+    if inspection.conflict_without_file {
+        return Err(
+            "Git also reports a conflict that names no file, which a proposal cannot settle. \
+             Merge the two branches in a checkout instead"
+                .into(),
+        );
+    }
 
     let recorded_keys: Option<Vec<ConflictFileKey>> = if target_tip_oid != pkg.summary.tip_oid {
         Some(land_proposals::extract_conflict_keys(

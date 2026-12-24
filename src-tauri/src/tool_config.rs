@@ -869,7 +869,12 @@ fn is_default_idle_memory_mode(mode: &IdleMemoryMode) -> bool {
 /// `local_only` is off by default: a session opens any `http` or `https`
 /// address. On, only this machine's own addresses open
 /// (`browser::policy::check_loopback`).
+///
+/// A key this does not know makes the block unreadable, which reads as limited
+/// ([`lenient_browser`]): a misspelt `local_only` is somebody asking for the
+/// limit. The next save of the file writes that reading down.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BrowserSettings {
     #[serde(default)]
     pub local_only: bool,
@@ -931,6 +936,12 @@ where
         );
         SupervisorMode::Act
     }))
+}
+
+/// A "turned off" flag that is not a boolean still reads as turned off.
+fn lenient_opt_out<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(true))
 }
 
 /// An opt-in switch read leniently: anything but a real `true` is "no", and
@@ -2700,6 +2711,14 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub host_load_supervisor_terminate: bool,
+    /// The person turned the compiler cache off for agent terminals. It is on
+    /// unless this says otherwise; only the difference is stored.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_out",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub compiler_cache_off: bool,
     /// Periodic Manvi system steward settings (host-wide and per-repository).
     #[serde(
         default,
@@ -2866,6 +2885,7 @@ impl Default for ToolConfig {
             fleet_limits: FleetLimits::default(),
             host_load_supervisor: SupervisorMode::default(),
             host_load_supervisor_terminate: false,
+            compiler_cache_off: false,
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
@@ -5724,6 +5744,30 @@ pub fn host_load_supervisor_terminate() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether agent terminals build through the compiler cache. On by default; an
+/// unreadable file is "off", so a broken config cannot undo a person's "off".
+pub fn compiler_cache_enabled() -> bool {
+    load().map(|cfg| !cfg.compiler_cache_off).unwrap_or(false)
+}
+
+/// The switch as the settings file at `path` has it: what a wrapper in a
+/// terminal reads, since that terminal may have another `WAYLODE_HOME`. No file
+/// is the default, on; one that cannot be read as settings is "off".
+pub fn compiler_cache_enabled_at(path: &std::path::Path) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_config(&text).is_ok_and(|settings| !settings.compiler_cache_off),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Stores the compiler cache switch.
+pub fn set_compiler_cache_enabled(enabled: bool) -> Result<(), String> {
+    update(|cfg| {
+        cfg.compiler_cache_off = !enabled;
+        Ok(())
+    })
+}
+
 /// Stores the supervisor's mode (`off`, `advise`, `act`).
 pub fn set_host_load_supervisor(mode: SupervisorMode) -> Result<(), String> {
     update(|cfg| {
@@ -8279,7 +8323,13 @@ mod tests {
                 serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
             assert!(stored.get("browser").is_none(), "the default is omitted");
 
-            for raw in [r#""yes""#, "true", r#"{"local_only":"yes"}"#] {
+            for raw in [
+                r#""yes""#,
+                "true",
+                r#"{"local_only":"yes"}"#,
+                r#"{"localOnly":true}"#,
+                r#"{"local_only":false,"local-only":true}"#,
+            ] {
                 write_raw(
                     path,
                     &format!(r#"{{"version":1,"host_load":{{"enabled":false}},"browser":{raw}}}"#),
@@ -8293,6 +8343,24 @@ mod tests {
                     "an unreadable browser block ({raw}) must not discard other settings"
                 );
             }
+
+            for raw in ["{}", r#"{"local_only":false}"#] {
+                write_raw(path, &format!(r#"{{"version":1,"browser":{raw}}}"#));
+                assert!(!browser_settings().local_only, "{raw} asks for no limit");
+            }
+            write_raw(path, r#"{"version":1}"#);
+            assert!(!browser_settings().local_only, "no block asks for no limit");
+
+            // What another setting's save leaves of a misspelt key: the limit.
+            write_raw(path, r#"{"version":1,"browser":{"localOnly":true}}"#);
+            update(|cfg| {
+                cfg.host_load.enabled = false;
+                Ok(())
+            })
+            .unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["browser"]["local_only"], true);
 
             write_raw(path, "{ not json");
             assert!(
@@ -10618,3 +10686,24 @@ mod model_setting_tests {
 #[cfg(test)]
 #[path = "tool_config_turn_checkpoint_tests.rs"]
 mod turn_checkpoint_tests;
+
+#[cfg(test)]
+mod compiler_cache_switch_tests {
+    use super::compiler_cache_enabled_at;
+
+    #[test]
+    fn the_wrapper_reads_the_switch_from_the_settings_file_it_is_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("tools.json");
+        assert!(compiler_cache_enabled_at(&file), "no file is the default");
+        for (text, on) in [
+            (r#"{"version":1}"#, true),
+            (r#"{"version":1,"compiler_cache_off":true}"#, false),
+            (r#"{"version":1,"compiler_cache_off":"yes"}"#, false),
+            ("not settings", false),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(compiler_cache_enabled_at(&file), on, "{text}");
+        }
+    }
+}

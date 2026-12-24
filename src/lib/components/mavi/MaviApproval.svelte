@@ -20,6 +20,7 @@
   import type { ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
+  import { reachesReader } from "../../mavi/onScreen";
   import { createCopyFlash } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
   import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
@@ -69,15 +70,6 @@
   let inputCut = $derived(inputJson.length > INPUT_PREVIEW_CHARS);
   let showAllInput = $state(false);
 
-  /**
-   * Mounted but not shown: the repository surface stays in the DOM under
-   * `hidden` while Fleet, Tasks or Agents is open, and under `inert` beneath
-   * the expanded terminal dock. A request nobody can read is not answered.
-   */
-  function hiddenFromReader(): boolean {
-    return !sectionEl || sectionEl.closest("[inert], .hidden") !== null;
-  }
-
   async function answer(decision: "allow" | "deny") {
     if (busy) return;
     busy = true;
@@ -100,6 +92,7 @@
 
   function handleKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || busy) return;
+    if (!reachesReader(sectionEl)) return;
     if (event.key === "Escape" && denying) {
       event.preventDefault();
       event.stopPropagation();
@@ -128,12 +121,10 @@
 
   /** The keymap's `mavi.approve` / `mavi.deny` actions, answered as the buttons would. */
   function onKeymapAction(rawEvent: Event) {
-    // The event is window-wide: a card in another pane, or one covered by the
-    // expanded terminal dock, must not be answered by it.
-    if (!focused || busy || rawEvent.defaultPrevented || sectionEl?.closest("[inert]")) return;
+    // The event is window-wide: a card in another pane, or one that something
+    // covers, must not be answered by it.
+    if (!focused || busy || rawEvent.defaultPrevented || !reachesReader(sectionEl)) return;
     const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
-    if (action !== "mavi.approve" && action !== "mavi.deny") return;
-    if (hiddenFromReader()) return;
     if (action === "mavi.approve") {
       rawEvent.preventDefault();
       void answer(denying ? "deny" : "allow");

@@ -73,6 +73,7 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { liveIndex } from "../codeintel/liveIndex";
   import { buildBlockReason } from "../codeintel/buildBlock";
+  import { outdatedIndexDirection } from "../tools/graphGap";
   import { deferredStripText, isStatusDeferred } from "../codeintel/indexDeferral";
   import { bindHorizontalWheel, scrollChildIntoHorizontalView } from "../dom/overflowHint";
   import { focusTabAt, handleTablistKeydown, panelId, tabId, tabProps } from "../dom/tablist";
@@ -449,7 +450,13 @@
   const indexSnapshots = liveIndex.snapshots;
   const indexPhase = $derived(currentRepo ? $indexSnapshots[currentRepo]?.phase : undefined);
   const indexBusy = $derived(indexPhase === "scheduled" || indexPhase === "running");
-  const buildBlockedReason = $derived(buildBlockReason(cliKnownAbsent, indexPhase));
+  const indexDirection = $derived(outdatedIndexDirection(statusPayload));
+  // Nothing this reader runs writes a newer format, so no build is offered.
+  const buildBlockedReason = $derived(
+    indexDirection === "newer"
+      ? "A newer version built this index. Update the code map tool or Waylode."
+      : buildBlockReason(cliKnownAbsent, indexPhase),
+  );
   const contentRevisions = repoStore.contentRevisions;
   const indexRevision = $derived(currentRepo ? ($indexSnapshots[currentRepo]?.revision ?? 0) : 0);
   const contentRevision = $derived(currentRepo ? ($contentRevisions[currentRepo] ?? "") : "");
@@ -1005,8 +1012,12 @@
         {statusPayload.is_fresh ? "Fresh" : "Stale"}
       </span>
       <span title="Index build number">index {statusPayload.generation_id ?? "—"}</span>
-      {#if statusPayload.schema_outdated}
-        <span class="gp-chip" data-tone="danger" title="The index format is older than this version of Waylode expects">
+      {#if indexDirection === "newer"}
+        <span class="gp-chip" data-tone="danger" title="A newer version built this index. Update the code map tool or Waylode.">
+          index format too new (found {statusPayload.schema_version}, reads {statusPayload.expected_schema_version})
+        </span>
+      {:else if indexDirection === "older"}
+        <span class="gp-chip" data-tone="danger" title="An older version built this index. Rebuild the index to update it. If this stays after rebuilding, update the code map tool.">
           index format out of date ({statusPayload.schema_version ?? "?"} → {statusPayload.expected_schema_version ?? "?"})
         </span>
       {:else if statusPayload.schema_version != null}
@@ -1361,9 +1372,13 @@
       <div class="flex-1 flex items-center justify-center" role="status">
         <EmptyState
           icon={Network}
-          title="No code map yet"
-          hint={mapFailureText ?? boundStrip(errorMsg) ?? "Build the code map to navigate subsystems, entry points and area tests."}
-          action={{
+          title={indexDirection === null ? "No code map yet" : indexDirection === "newer" ? "Code map from a newer version" : "Code map from an older version"}
+          hint={indexDirection === "newer"
+            ? "Update the code map tool or Waylode."
+            : indexDirection === "older"
+              ? "Build index rebuilds it. If this stays, update the code map tool."
+              : mapFailureText ?? boundStrip(errorMsg) ?? "Build the code map to navigate subsystems, entry points and area tests."}
+          action={indexDirection === "newer" ? undefined : {
             label: building && buildKind === "build" ? "Building…" : "Build index",
             onClick: () => void runBuild("build"),
             variant: "secondary",

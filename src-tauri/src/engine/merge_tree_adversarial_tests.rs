@@ -794,6 +794,20 @@ fn gitignored_file_collision_refuses_without_overwriting() {
 #[cfg(unix)]
 #[test]
 fn submodule_gitlink_advance_on_dirty_holder_refuses() {
+    submodule_advance_on_dirty_holder_refuses(None);
+}
+
+/// The same with `ignore = all` in `.gitmodules`.
+#[cfg(unix)]
+#[test]
+fn ignored_submodule_advance_on_dirty_holder_refuses() {
+    submodule_advance_on_dirty_holder_refuses(Some(
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+    ));
+}
+
+#[cfg(unix)]
+fn submodule_advance_on_dirty_holder_refuses(gitmodules: Option<&str>) {
     let sub_dir = tempfile::tempdir().unwrap();
     init_repo(sub_dir.path(), None);
     let c1 = git(sub_dir.path(), &["rev-parse", "HEAD"]);
@@ -804,6 +818,10 @@ fn submodule_gitlink_advance_on_dirty_holder_refuses() {
     let dir = tempfile::tempdir().unwrap();
     init_repo(dir.path(), None);
     let repo = dir.path();
+    if let Some(gitmodules) = gitmodules {
+        std::fs::write(repo.join(".gitmodules"), gitmodules).unwrap();
+        git(repo, &["add", ".gitmodules"]);
+    }
     git(
         repo,
         &[
@@ -836,6 +854,8 @@ fn submodule_gitlink_advance_on_dirty_holder_refuses() {
             &format!("160000,{c2},sub"),
         ],
     );
+    std::fs::write(lane.path().join("lane.txt"), "lane\n").unwrap();
+    git(lane.path(), &["add", "lane.txt"]);
     git(lane.path(), &["commit", "-q", "-m", "advance gitlink"]);
 
     std::fs::write(repo.join("unrelated.txt"), "user wip\n").unwrap();
