@@ -363,10 +363,64 @@ fn as_host_binds(paths: Vec<String>) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+/// The fields of a mount in Docker's `--mount` form, which is one line of CSV: a field may
+/// stand in quotes, and `""` in it is one quote. `None` when the line is not one, and when a
+/// quoted field holds a comma that readers without CSV would split at. Driver options may:
+/// [`volume_opt_host_paths`] judges their pieces either way.
+fn mount_fields(text: &str) -> Option<Vec<String>> {
+    if !text.contains('"') {
+        return Some(text.split(',').map(str::to_owned).collect());
+    }
+    let mut fields = Vec::new();
+    let mut rest = text;
+    loop {
+        let (field, after) = if let Some(quoted) = rest.strip_prefix('"') {
+            let mut field = String::new();
+            let mut tail = quoted;
+            loop {
+                let end = tail.find('"')?;
+                field.push_str(&tail[..end]);
+                tail = &tail[end + 1..];
+                let Some(more) = tail.strip_prefix('"') else {
+                    break;
+                };
+                field.push('"');
+                tail = more;
+            }
+            let is_driver_option = field
+                .trim_start()
+                .get(.."volume-opt=".len())
+                .is_some_and(|head| head.eq_ignore_ascii_case("volume-opt="));
+            if field.contains(',') && !is_driver_option {
+                return None;
+            }
+            (field, tail)
+        } else {
+            let end = rest.find(',').unwrap_or(rest.len());
+            (rest[..end].to_owned(), &rest[end..])
+        };
+        if field.contains('"') {
+            return None;
+        }
+        fields.push(field);
+        if after.is_empty() {
+            return Some(fields);
+        }
+        rest = after.strip_prefix(',')?;
+    }
+}
+
 /// Every host path `mount` reaches, with the mount type it is judged as.
 fn extract_mount_sources(mount: &MountSpec) -> Vec<(String, Option<String>)> {
     match mount {
         MountSpec::Str(s) => {
+            // The short form, `source:target`, has no quotes that mean anything.
+            let Some(fields) = mount_fields(s).or_else(|| {
+                let is_short_form = !s.contains('=');
+                is_short_form.then(|| vec![s.clone()])
+            }) else {
+                return Vec::new();
+            };
             // A volume with a device is a bind mount of that device by another name.
             let paths = volume_opt_host_paths(s);
             if !paths.is_empty() {
@@ -377,7 +431,7 @@ fn extract_mount_sources(mount: &MountSpec) -> Vec<(String, Option<String>)> {
             // `type=` or a target key marks the `--mount` long form, which has no
             // `source:target` reading: `type=tmpfs,target=/tmp:exec` names no host path.
             let mut is_long_form = false;
-            for part in s.split(',') {
+            for part in &fields {
                 if let Some((k, v)) = part.split_once('=') {
                     let key = k.trim().to_ascii_lowercase();
                     let val = v.trim().to_owned();
@@ -456,7 +510,10 @@ fn is_valid_sourceless_mount(vol_val: &str) -> bool {
         let mut is_sourceless_type = true;
         let mut has_target = false;
         let mut has_source = false;
-        for part in trimmed.split(',') {
+        let Some(fields) = mount_fields(trimmed) else {
+            return false;
+        };
+        for part in &fields {
             let Some((k, v)) = part.split_once('=') else {
                 if part.trim().is_empty() || part.contains(':') {
                     return false;
@@ -1463,6 +1520,50 @@ mod tests {
             "volume-opt": ["type=none", "o=bind", "device=/etc"] }] }"#;
         let audit = evaluate_devcontainer(&parse_devcontainer_jsonc(object).unwrap(), false);
         assert!(!audit.admitted, "{:?}", audit.findings);
+    }
+
+    /// Quotes around a field change nothing about what it mounts, and a line that
+    /// cannot be read as Docker reads it is refused.
+    #[test]
+    fn a_quoted_mount_field_is_judged_like_the_plain_one() {
+        let audits = |mount: &str| {
+            let quoted = serde_json::to_string(mount).unwrap();
+            [
+                format!(r#"{{ "image": "u", "runArgs": ["--mount", {quoted}] }}"#),
+                format!(r#"{{ "image": "u", "mounts": [{quoted}] }}"#),
+                format!(r#"{{ "image": "u", "workspaceMount": {quoted} }}"#),
+            ]
+            .map(|raw| evaluate_devcontainer(&parse_devcontainer_jsonc(&raw).unwrap(), false))
+        };
+        for mount in [
+            r#""type=bind","source=/",target=/x"#,
+            r#""type=bind","src=/etc","target=/x""#,
+            r#"type=volume,"source=/",target=/x"#,
+            r#"type=bind,"SOURCE=/",target=/x"#,
+            r#"type=volume,"source=/srv,source=/",target=/x"#,
+            r#""type=volume,source=/",target=/x"#,
+            r#"type=volume, "source=/",target=/x"#,
+            r#"type=volume,source"=/",target=/x"#,
+            r#"type=volume,"source=/"x,target=/x"#,
+            r#"type=volume,"source=/,target=/x"#,
+            r#"type=volume,"source=/""",target=/x"#,
+        ] {
+            for audit in audits(mount) {
+                assert!(!audit.admitted, "{mount}: {:?}", audit.findings);
+            }
+        }
+        for mount in [
+            r#""type=volume",target=/cache"#,
+            r#""type=bind","source=/srv/data","target=/x""#,
+        ] {
+            for audit in audits(mount) {
+                assert!(
+                    audit.admitted && !audit.findings.is_empty(),
+                    "{mount}: {:?}",
+                    audit.findings
+                );
+            }
+        }
     }
 
     #[test]
