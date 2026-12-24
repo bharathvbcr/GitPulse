@@ -79,7 +79,17 @@
     interfaceStore.setGlobalSurface("repository");
     const attached = terminalLaunchRequests.requestAttach(at, { terminal: tab.terminal, launcher: tab.launcher, title: tab.title });
     repoStore.setTerminalOpen(true);
-    await attached;
+    try {
+      await attached;
+    } catch (err) {
+      // Fleet, and the runners panel that would show this, are hidden by now:
+      // the surface switched before the dock could refuse the tab (its strip
+      // is full, say). So it is said where the person is looking, and still
+      // thrown for the panel to keep.
+      const reason = err instanceof Error ? err.message : String(err);
+      toastStore.error(`The runner session is running, but its terminal tab did not open: ${reason}`);
+      throw err;
+    }
   }
   /**
    * The Fleet dashboard: every open repository, and every recent one, on a
