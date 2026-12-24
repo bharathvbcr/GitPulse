@@ -393,6 +393,25 @@ pub(crate) fn reach_desktop_agent_deliver(
     prompt: Option<String>,
     task_id: Option<String>,
 ) -> Option<Result<Value, String>> {
+    reach_desktop_agent_deliver_as(
+        repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id, None,
+    )
+}
+
+/// [`reach_desktop_agent_deliver`] with the caller's terminal session token, which
+/// only a teardown request carries ([`reach_desktop_teardown`]).
+#[allow(clippy::too_many_arguments)]
+fn reach_desktop_agent_deliver_as(
+    repo_root: &str,
+    peer_id: &str,
+    msg_id: &str,
+    spawn: Option<String>,
+    provider: Option<String>,
+    branch: Option<String>,
+    prompt: Option<String>,
+    task_id: Option<String>,
+    caller_token: Option<String>,
+) -> Option<Result<Value, String>> {
     #[cfg(unix)]
     {
         let profile = crate::browser::profile_dir()?;
@@ -407,6 +426,7 @@ pub(crate) fn reach_desktop_agent_deliver(
             branch,
             prompt,
             task_id,
+            caller_token,
         };
         Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
     }
@@ -415,7 +435,15 @@ pub(crate) fn reach_desktop_agent_deliver(
         // Non-Unix hosts have no local Unix-domain socket for `desktop::instance`;
         // callers fall back explicitly to the atomic `agent_mailbox` deposit path.
         let _ = (
-            repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
+            repo_root,
+            peer_id,
+            msg_id,
+            spawn,
+            provider,
+            branch,
+            prompt,
+            task_id,
+            caller_token,
         );
         None
     }
@@ -573,13 +601,17 @@ pub(crate) fn unreached_spawn_outcome(headless: bool) -> &'static str {
     }
 }
 
+/// Asks the desktop owner for a `teardown:*` operation. `caller_session_id` and
+/// `caller_token` go together or not at all: the owner checks the pair before it
+/// spares that session or records it as the actor.
 pub(crate) fn reach_desktop_teardown(
     repo_root: &str,
     op: &str,
     target_id: Option<&str>,
     caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
 ) -> Option<Result<Value, String>> {
-    reach_desktop_agent_deliver(
+    reach_desktop_agent_deliver_as(
         repo_root,
         op,
         target_id.unwrap_or("teardown"),
@@ -588,6 +620,7 @@ pub(crate) fn reach_desktop_teardown(
         caller_session_id.map(str::to_string),
         None,
         target_id.map(str::to_string),
+        caller_token.map(str::to_string),
     )
 }
 
@@ -5429,5 +5462,76 @@ mod unit_tests {
         .expect("owning caller may tear down its own peer");
         assert_eq!(ok["ok"], true);
         assert_eq!(ok["deregistered_peer"], victim_id);
+    }
+
+    /// `waylode_session_teardown` used to drop `caller_token` unread, so any session id
+    /// passed as the caller's. Half a pair or a malformed token is now refused before
+    /// anything is torn down; the desktop owner checks a well-formed pair.
+    #[test]
+    fn teardown_refuses_unusable_caller_credentials_before_it_tears_anything_down() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let peer_id = "claude:teardown-sibling";
+        agent_bus::upsert_peer(
+            &repo_str,
+            PeerUpsert {
+                peer_id: Some(peer_id.into()),
+                provider: "claude".into(),
+                surface: "terminal".into(),
+                provider_session_id: None,
+                terminal_session_id: None,
+                run_id: None,
+                worktree_path: repo_str.clone(),
+                branch: Some("main".into()),
+                role: None,
+                turn_state: None,
+                auto_wake: Some(false),
+                pid: None,
+                proc_identity: None,
+                proc_start_ns: None,
+                transcript_path: None,
+            },
+        )
+        .expect("register sibling peer");
+        let registered = || {
+            agent_bus::list_reconciled_peers(&repo_str)
+                .unwrap()
+                .iter()
+                .any(|p| p.record.peer_id == peer_id)
+        };
+        let teardown = |token: &str| {
+            super::super::handle_tool_call(
+                "waylode_session_teardown",
+                &json!({
+                    "repo_path": repo_str,
+                    "peer_id": peer_id,
+                    "release_lane": false,
+                    "caller_session_id": "term-1-1",
+                    "caller_token": token,
+                }),
+            )
+        };
+
+        let upper = format!("gpst_{}", "A".repeat(64));
+        for token in [
+            "invalid-bogus-token",
+            "gpst_0123456789abcdef",
+            upper.as_str(),
+        ] {
+            let err = teardown(token).expect_err("a malformed caller token must be refused");
+            assert_eq!(
+                err,
+                crate::terminal::orchestrate::CREDENTIAL_REFUSAL,
+                "{token}"
+            );
+            assert!(registered(), "{token}: the sibling peer was torn down");
+        }
+
+        // A peer-only teardown reaches no desktop owner; the peer checks above decide it.
+        let token = crate::terminal::orchestrate::mint_session_token().unwrap();
+        let ok = teardown(&token).expect("a well-formed pair is passed on");
+        assert_eq!(ok["deregistered_peer"], peer_id, "{ok}");
+        assert!(!registered());
     }
 }

@@ -227,6 +227,7 @@ fn serve_agent_deliver_rejects_untrusted_repository_on_unix() {
         branch: None,
         prompt: None,
         task_id: None,
+        caller_token: None,
     };
     let err = waylode_lib::desktop::serve_agent_deliver(app.handle(), &req)
         .expect_err("serve_agent_deliver must refuse untrusted repository");

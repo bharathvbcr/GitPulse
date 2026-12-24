@@ -731,6 +731,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         branch,
         prompt,
         task_id,
+        caller_token,
         ..
     } = request
     else {
@@ -764,6 +765,18 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or("managed teardown requires run_id")?;
+        // The session the caller says it is must be proven before its word stops a run.
+        if branch.is_some() || caller_token.is_some() {
+            let terminals = app
+                .try_state::<crate::terminal::TerminalSessions>()
+                .ok_or("terminal sessions state is unavailable")?;
+            crate::terminal::orchestrate::authorize_teardown_caller(
+                terminals.inner(),
+                repo,
+                branch.as_deref(),
+                caller_token.as_deref(),
+            )?;
+        }
         let wb = app
             .try_state::<crate::workbench::WorkbenchState>()
             .map(|s| s.inner().clone())
@@ -800,6 +813,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             repo,
             target_sid,
             branch.as_deref(),
+            caller_token.as_deref(),
             force_busy,
         );
     }
@@ -816,6 +830,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             &ui,
             repo,
             branch.as_deref(),
+            caller_token.as_deref(),
             force_busy,
             dry_run,
         );
@@ -2512,6 +2527,7 @@ mod tests {
                 branch: None,
                 prompt: None,
                 task_id: None,
+                caller_token: None,
             };
             let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
             assert_eq!(
@@ -2840,6 +2856,7 @@ mod tests {
             branch: None,
             prompt: None,
             task_id: None,
+            caller_token: None,
         };
         let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
         assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");
