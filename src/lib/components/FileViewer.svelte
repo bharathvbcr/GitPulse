@@ -9,7 +9,7 @@
   import type { FileSidePane } from "../files/filePaneLayout";
   import { livePulsePref } from "../files/livePulsePref";
   import { consumePin, pinRequest } from "../files/pinRequests";
-  import { requestTreeReveal, revealRequest, treeRevealRequest } from "../files/revealRequests";
+  import { requestReveal, requestTreeReveal, revealIsFor, revealRequest, treeRevealRequest } from "../files/revealRequests";
   import { overwriteNote } from "../files/overwriteNote";
   import { draftPaths } from "../files/openDocuments";
   import { loadPersistedEditorTabs, savePersistedEditorTabs } from "../files/editorTabPersist";
@@ -254,6 +254,15 @@
     persistTabs(hydratedRepo);
   }
 
+  /**
+   * A link in the note shown here, or a path typed in this page's explorer:
+   * the file opens on this page, at the line that came with it.
+   */
+  function openLinkedFile(path: string, line: number | null, column: number | null) {
+    if (line !== null) requestReveal(path, line, column);
+    previewFile(path);
+  }
+
   function pinFile(path: string) {
     if (!path) return;
     compactPane = null;
@@ -469,7 +478,7 @@
     const repo = activeRoot;
     if (!repo || !activeTabPath || isBrowseFolder) return;
     const revealed = $revealRequest;
-    const line = revealed && revealed.path === activeTabPath && revealed.line && revealed.line > 0
+    const line = revealIsFor(revealed, activeTabPath) && revealed.line > 0
       ? revealed.line
       : undefined;
     try {
@@ -1156,7 +1165,7 @@
     <ExplorerRail
       selectedFile={activeTabPath}
       revealRequest={$treeRevealRequest}
-      onSelectFile={(path) => previewFile(path)}
+      onSelectFile={(path, line, col) => openLinkedFile(path, line ?? null, col ?? null)}
       onPinFile={(path) => pinFile(path)}
       onOpenRepo={openOtherRepo}
       supportsBrowseFolder={true}
@@ -1222,6 +1231,7 @@
               handleDraftChange(activeTabPath, newContent, sourceContent)}
             onRequestDiscard={() => requestDiscardDraft(activeTabPath)}
             onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}
+            onOpenLinkedFile={openLinkedFile}
           />
         {:else}
           <EmptyState

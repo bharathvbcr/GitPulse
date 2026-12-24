@@ -58,6 +58,17 @@ export interface CampaignDagView {
   max_parallel: number;
   created_at: string;
   nodes: CampaignNodeView[];
+  /** The only branch it can land on; null if none was checked out at creation. */
+  target_branch?: string | null;
+  /** What landed, what has not and what is kept, in words for the person. */
+  notes?: string[];
+}
+
+/** Mirrors Rust campaigns::runner::AgreedCampaign. */
+export interface AgreedCampaign {
+  title: string;
+  target_branch: string | null;
+  nodes: Pick<CampaignNodeView, "id" | "title" | "launcher" | "role">[];
 }
 
 export interface ReplayBundleExport {
@@ -106,7 +117,12 @@ export interface CandidatePromotionState {
 export function getCandidatePromotionState(candidate: {
   status: CandidateStatus;
   ci_passed: boolean | null;
+  own_checks?: string | null;
 }): CandidatePromotionState {
+  // No override either.
+  if (candidate.own_checks) {
+    return { canPromote: false, canOverrideCi: false, reason: candidate.own_checks };
+  }
   if (candidate.status === "completed") {
     if (candidate.ci_passed === true) {
       return { canPromote: true, canOverrideCi: false, reason: null };
@@ -181,6 +197,10 @@ export interface BestOfNCandidateResult {
   worktree_path: string;
   status: CandidateStatus;
   ci_passed: boolean | null;
+  /** Why its run is no verdict: it changes what its check runs. */
+  own_checks?: string | null;
+  /** Why its agent was not given the permission to edit without asking. */
+  edits_withheld?: string | null;
   files_changed: number;
   insertions: number;
   deletions: number;
@@ -336,6 +356,10 @@ export interface ComparisonRow {
   branch: string;
   status: CandidateStatus;
   ci_passed: boolean | null;
+  /** Why its run is no verdict: it changes what its check runs. */
+  own_checks?: string | null;
+  /** Why its agent was not given the permission to edit without asking. */
+  edits_withheld?: string | null;
   ci_summary: string;
   files_changed: number;
   insertions: number;
@@ -377,17 +401,20 @@ export function createCampaign(
 }
 
 /**
- * Starts a persisted Campaign DAG in-process. Every node runs preapproved, so
- * the backend refuses unless `acknowledged` is the user's explicit consent.
+ * Starts a campaign. Every step's agent runs preapproved, so the backend refuses
+ * unless `acknowledged` is the user's explicit consent and `agreed` is still
+ * what it would start.
  */
 export function startCampaign(
   repoPath: string,
   campaignId: string,
+  agreed: AgreedCampaign,
   acknowledged: boolean,
 ): Promise<CampaignDagView> {
   return invoke<CampaignDagView>("cmd_campaign_start", {
     repoPath,
     campaignId,
+    agreed,
     acknowledged,
   });
 }
@@ -404,16 +431,9 @@ export function cancelCampaign(
   });
 }
 
-export function landCampaign(
-  repoPath: string,
-  campaignId: string,
-  targetBranch?: string | null,
-): Promise<CampaignDagView> {
-  return invoke<CampaignDagView>("cmd_campaign_land", {
-    repoPath,
-    campaignId,
-    ...(targetBranch ? { targetBranch } : {}),
-  });
+/** Fast-forwards the checked-out branch to the verified commit. */
+export function landCampaign(repoPath: string, campaignId: string): Promise<CampaignDagView> {
+  return invoke<CampaignDagView>("cmd_campaign_land", { repoPath, campaignId });
 }
 
 export function exportCampaignReplayBundle(
@@ -671,6 +691,8 @@ export function syncMatrixWithRaceUpdate(
           ...row,
           status: cand.status,
           ci_passed: cand.ci_passed,
+          own_checks: cand.own_checks,
+          edits_withheld: cand.edits_withheld,
           files_changed: cand.files_changed,
           insertions: cand.insertions,
           deletions: cand.deletions,

@@ -19,6 +19,7 @@
  */
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import type { MaviModeId } from "../mavi/client";
+import { movedPathKey } from "../repos/pathKey";
 import type { MaviAttachmentDraft, MaviAttachmentKind } from "../mavi/types";
 
 export {
@@ -102,6 +103,8 @@ export interface ComposerDraftStore {
   clear(): void;
   /** Number of drafts currently held in memory. */
   size(): number;
+  /** Takes the drafts of a repository whose folder moved to its new path. */
+  follow(from: string, to: string): void;
   /** Flushes any pending deferred write to `sessionStorage` immediately. */
   flush(): void;
 }
@@ -403,6 +406,15 @@ export function createComposerDraftStore(options: ComposerDraftStoreOptions = {}
     },
     size(): number {
       return drafts.size;
+    },
+    follow(from: string, to: string): void {
+      for (const [key, draft] of [...drafts]) {
+        const moved = movedPathKey(key, from, to);
+        if (moved === null || drafts.has(moved)) continue;
+        drafts.delete(key);
+        drafts.set(moved, draft.kind === "mavi-new-thread" && draft.dir === from ? { ...draft, dir: to } : draft);
+        schedulePersist();
+      }
     },
     flush(): void {
       writer?.flush();

@@ -25,6 +25,8 @@ use std::path::PathBuf;
 
 /// Default maximum concurrency cap accepted for a Campaign DAG (configurable via `fleet_limits.max_campaign_concurrency`).
 pub const MAX_CAMPAIGN_CONCURRENCY: usize = 128;
+/// Most steps a campaign that runs agents may have.
+pub const MAX_CAMPAIGN_STEPS: usize = 8;
 
 /// Execution role of a node in a Campaign DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -356,6 +358,37 @@ impl CampaignDag {
         false
     }
 
+    /// What may run agents: one chain, each step after the one before it,
+    /// starting with an author and ending with a verifier. Only then is there
+    /// one commit that holds everything, is checked as a whole and lands by one
+    /// fast-forward.
+    pub fn check_runnable(&self) -> Result<(), String> {
+        let steps = self.nodes.len();
+        if !(2..=MAX_CAMPAIGN_STEPS).contains(&steps) {
+            return Err(format!(
+                "A campaign runs 2 to {MAX_CAMPAIGN_STEPS} steps, not {steps}."
+            ));
+        }
+        let chained = self.nodes.iter().enumerate().all(|(i, node)| match i {
+            0 => node.depends_on.is_empty(),
+            _ => node.depends_on.len() == 1 && node.depends_on[0] == self.nodes[i - 1].id,
+        });
+        if !chained {
+            return Err(
+                "A campaign's steps run one after the other: each depends on the one before it alone."
+                    .to_string(),
+            );
+        }
+        if self.nodes[0].role != NodeRole::Author
+            || self.nodes[steps - 1].role != NodeRole::Verifier
+        {
+            return Err(
+                "A campaign starts with an author step and ends with a verifier step.".to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Enforces the adversarial verifier gate:
     /// - All nodes must be `Passed`.
     /// - At least one `Verifier` node must exist.
@@ -419,6 +452,32 @@ pub struct CampaignDagSummary {
     pub bulletin_len: usize,
 }
 
+/// What running a campaign left behind. Empty until a person starts it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CampaignRunRecord {
+    /// Set when a person starts the campaign, and never cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// The branch checked out when the campaign was created, at its base
+    /// commit: the only branch it can land on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    /// The author step whose work a person has to commit before the campaign
+    /// goes on; see lane_hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_commit: Option<String>,
+    /// The commit each passed step ended at.
+    #[serde(default)]
+    pub commits: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_into: Option<String>,
+    /// What the clean-up after a landing kept, saved or could not do.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
 /// Runtime supervisor pairing a [`CampaignDag`] with [`CampaignController`] formal invariants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CampaignDagSupervisor {
@@ -426,6 +485,8 @@ pub struct CampaignDagSupervisor {
     pub controller: CampaignController,
     pub integrator_lane: String,
     pub landed: bool,
+    #[serde(default)]
+    pub run: CampaignRunRecord,
     #[cfg(feature = "research-watchdog")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub watchdog_telemetry:
@@ -458,6 +519,7 @@ impl CampaignDagSupervisor {
             controller,
             integrator_lane,
             landed: false,
+            run: CampaignRunRecord::default(),
             #[cfg(feature = "research-watchdog")]
             watchdog_telemetry: BTreeMap::new(),
             #[cfg(feature = "research-watchdog")]

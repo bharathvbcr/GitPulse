@@ -17,8 +17,9 @@ pub(crate) fn normalized_program(program: &str) -> String {
 /// Whether argv[0] names git: the program's file name, either path separator
 /// accepted, folded by [`normalized_program`] (lower-case, `.exe`/`.cmd`/`.bat`
 /// stripped), so `git`, `/usr/bin/GIT`, `C:\Git\bin\git.exe` and `git.cmd` all
-/// are.
+/// are. `=git` is read as git.
 pub(crate) fn is_git_program(program: &str) -> bool {
+    let program = program.strip_prefix('=').unwrap_or(program);
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     // Windows resolves `git.` and `git ` to `git.exe`, so trailing dots and
     // spaces are not part of the name. Unix has no such rule; gating there is

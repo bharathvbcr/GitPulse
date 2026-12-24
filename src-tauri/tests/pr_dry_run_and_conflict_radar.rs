@@ -95,6 +95,7 @@ fn cumulative_dry_run_detects_inter_pr_conflict_and_adds_zero_odb_objects() {
 
     let before = snapshot_object_store(dir.path());
     let plan = plan_dry_run(&PrPlanRequest {
+        dependency_policy: Default::default(),
         repo_path: dir.path().to_string_lossy().to_string(),
         base_ref: Some("main".to_string()),
         merge_method: PrMergeMethod::Squash,
@@ -191,6 +192,7 @@ fn clustering_and_stacked_prs_work_on_main() {
 
     let before = snapshot_object_store(dir.path());
     let plan = plan_dry_run(&PrPlanRequest {
+        dependency_policy: Default::default(),
         repo_path: dir.path().to_string_lossy().to_string(),
         base_ref: Some("main".to_string()),
         merge_method: PrMergeMethod::Squash,
@@ -210,7 +212,8 @@ fn clustering_and_stacked_prs_work_on_main() {
     let pr22 = plan.actions.iter().find(|a| a.pr_number == 22).unwrap();
 
     assert_eq!(pr10.action, PrPlanActionKind::SkipConflict);
-    assert_eq!(pr11.action, PrPlanActionKind::SkipConflict);
+    // Clean itself, and held back because the one it is stacked on conflicts.
+    assert_eq!(pr11.action, PrPlanActionKind::SkipDependency);
     assert_eq!(pr20.action, PrPlanActionKind::Merge);
     assert_eq!(pr21.action, PrPlanActionKind::Merge);
     assert_eq!(pr22.action, PrPlanActionKind::CloseDuplicate);
@@ -227,6 +230,7 @@ fn dry_run_refuses_partial_clone() {
     common::run_git(dir.path(), &["config", "remote.origin.promisor", "true"]);
 
     let err = plan_dry_run(&PrPlanRequest {
+        dependency_policy: Default::default(),
         repo_path: dir.path().to_string_lossy().to_string(),
         base_ref: Some("main".to_string()),
         merge_method: PrMergeMethod::Squash,

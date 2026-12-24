@@ -12,7 +12,16 @@
  */
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -102,9 +111,171 @@ export function readContractLock(repoRoot = REPO_ROOT) {
 }
 
 /**
+ * `lstat`, or null when nothing is there. Never follows a link.
+ * @param {string} target
+ */
+function lstatOrNull(target) {
+  try {
+    return lstatSync(target);
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+/**
+ * The bytes of `rel` below `root`, or null unless every step down is a real
+ * directory and the last a regular file.
+ * @param {string} root
+ * @param {string} rel
+ */
+function readPlainFile(root, rel) {
+  let current = root;
+  const parts = rel.split("/");
+  for (let i = 0; i < parts.length; i++) {
+    if (!lstatOrNull(current)?.isDirectory()) return null;
+    current = path.join(current, parts[i]);
+  }
+  return lstatOrNull(current)?.isFile() ? readFileSync(current) : null;
+}
+
+/**
+ * Whether an earlier extraction still holds the pinned `CHECKSUMS` and every
+ * file it lists, unchanged. A temp cleaner removes files and leaves folders, so
+ * that a folder is there says nothing.
+ * @param {string} extractRoot
+ * @param {string} checksumsSha
+ */
+function extractionIsIntact(extractRoot, checksumsSha) {
+  if (!lstatOrNull(extractRoot)?.isDirectory()) return false;
+  const pkgDir = path.join(extractRoot, "package");
+  const checksumsBytes = readPlainFile(pkgDir, "CHECKSUMS");
+  if (checksumsBytes === null || sha256Hex(checksumsBytes) !== checksumsSha) return false;
+  for (const [rel, sha] of parseChecksumsText(checksumsBytes.toString("utf8"))) {
+    const bytes = readPlainFile(pkgDir, rel);
+    if (bytes === null || sha256Hex(bytes) !== sha) return false;
+  }
+  return true;
+}
+
+/**
+ * Every folder and file below `root`, parents first. Anything else, a link
+ * included, is refused.
+ * @param {string} root
+ * @returns {{ rel: string, isDirectory: boolean }[]}
+ */
+function listTree(root, rel = "") {
+  return readdirSync(path.join(root, rel), { withFileTypes: true }).flatMap((dirent) => {
+    const name = path.join(rel, dirent.name);
+    if (dirent.isDirectory()) return [{ rel: name, isDirectory: true }, ...listTree(root, name)];
+    if (dirent.isFile()) return [{ rel: name, isDirectory: false }];
+    throw new Error(`${path.join(root, name)} is neither a file nor a folder; refusing to use it`);
+  });
+}
+
+/**
+ * The default cache folder. The temp folder is shared between users on Linux,
+ * so the name carries the user's id.
+ */
+function defaultCacheRoot() {
+  const uid = process.getuid?.();
+  return path.join(tmpdir(), uid === undefined ? "waylode-contracts-cache" : `waylode-contracts-cache-${uid}`);
+}
+
+/**
+ * Create the cache folder, or refuse the one that is there unless it is a real
+ * folder of ours that nobody else can write.
+ *
+ * Windows gives each user a temp folder of their own and Node reports no owner
+ * or write bits for it, so only the real-folder check applies there.
+ *
+ * @param {string} cacheRoot
+ */
+function requireOwnCacheRoot(cacheRoot) {
+  mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(cacheRoot);
+  if (!stat.isDirectory()) {
+    throw new Error(`contracts cache ${cacheRoot} is not a folder; refusing to use it`);
+  }
+  if (process.getuid === undefined) return;
+  if (stat.uid !== process.getuid()) {
+    throw new Error(`contracts cache ${cacheRoot} belongs to another user; refusing to use it`);
+  }
+  if ((stat.mode & 0o022) !== 0) {
+    throw new Error(`contracts cache ${cacheRoot} is writable by group or others; refusing to use it`);
+  }
+}
+
+/**
+ * Extract a digest-verified tarball to `<cacheRoot>/<tarballSha>`.
+ *
+ * A folder already there is filled in, one file at a time, by atomic renames:
+ * nothing is removed or moved aside, so a reader of a good copy, or a second
+ * process doing the same, only ever sees the package's own bytes. A folder that
+ * holds anything the package does not is refused before anything is written.
+ *
+ * @param {string} tarballPath
+ * @param {string} cacheRoot
+ * @param {string} tarballSha
+ */
+function extractPackage(tarballPath, cacheRoot, tarballSha) {
+  const extractRoot = path.join(cacheRoot, tarballSha);
+  const stage = mkdtempSync(path.join(cacheRoot, `.stage-${tarballSha.slice(0, 12)}-`));
+  try {
+    execFileSync("tar", ["-xzf", tarballPath, "-C", stage]);
+    if (lstatOrNull(extractRoot) === null) {
+      try {
+        renameSync(stage, extractRoot);
+        return;
+      } catch (err) {
+        // Another reader published it first; fill in whatever it lacks.
+        if (lstatOrNull(extractRoot) === null) throw err;
+      }
+    }
+    if (!lstatOrNull(extractRoot)?.isDirectory()) {
+      throw new Error(`contracts cache entry ${extractRoot} is not a folder; refusing to use it`);
+    }
+
+    const wanted = listTree(stage);
+    const types = new Map(wanted.map((item) => [item.rel, item.isDirectory]));
+    for (const found of listTree(extractRoot)) {
+      if (types.get(found.rel) !== found.isDirectory) {
+        throw new Error(
+          `contracts cache entry ${extractRoot} holds ${found.rel}, which the package does not; refusing to touch it`,
+        );
+      }
+    }
+    for (const { rel, isDirectory } of wanted) {
+      const target = path.join(extractRoot, rel);
+      if (isDirectory) {
+        mkdirSync(target, { recursive: true });
+        continue;
+      }
+      const source = path.join(stage, rel);
+      const wantedSha = sha256File(source);
+      const present = lstatOrNull(target) !== null;
+      if (present && sha256File(target) === wantedSha) continue;
+      try {
+        renameSync(source, target);
+      } catch (err) {
+        // Windows will not replace a file that is open; another process that
+        // already put the right one there has done this step.
+        if (lstatOrNull(target)?.isFile() && sha256File(target) === wantedSha) continue;
+        throw err;
+      }
+      if (present) {
+        process.stderr.write(`contracts cache: replaced ${target}, which differed from the package\n`);
+      }
+    }
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+/**
  * Verify a pinned package's tarball digest, extract into a digest-keyed cache
- * directory if not already extracted, and verify embedded `CHECKSUMS` and all
- * pinned file digests.
+ * directory unless an intact extraction is there, and verify embedded
+ * `CHECKSUMS` and all pinned file digests.
  *
  * @param {string} pkgName
  * @param {string} [repoRoot]
@@ -135,25 +306,13 @@ export function ensureExtractedPackage(pkgName, repoRoot = REPO_ROOT, opts = {})
     );
   }
 
-  const cacheRoot = opts.cacheRoot ?? path.join(tmpdir(), "waylode-contracts-cache");
+  const cacheRoot = opts.cacheRoot ?? defaultCacheRoot();
+  requireOwnCacheRoot(cacheRoot);
   const extractRoot = path.join(cacheRoot, entry.tarball_sha256);
   const pkgDir = path.join(extractRoot, "package");
 
-  if (!existsSync(path.join(pkgDir, "CHECKSUMS"))) {
-    mkdirSync(cacheRoot, { recursive: true });
-    const stage = mkdtempSync(path.join(cacheRoot, `.stage-${entry.tarball_sha256.slice(0, 12)}-`));
-    try {
-      execFileSync("tar", ["-xzf", tarballPath, "-C", stage]);
-      try {
-        renameSync(stage, extractRoot);
-      } catch {
-        // Another concurrent reader populated the digest-keyed directory first.
-        rmSync(stage, { recursive: true, force: true });
-      }
-    } catch (err) {
-      rmSync(stage, { recursive: true, force: true });
-      throw err;
-    }
+  if (!extractionIsIntact(extractRoot, entry.checksums_sha256)) {
+    extractPackage(tarballPath, cacheRoot, entry.tarball_sha256);
   }
 
   const checksumsPath = path.join(pkgDir, "CHECKSUMS");

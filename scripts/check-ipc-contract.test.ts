@@ -457,15 +457,22 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 535 after pruning 7 commands nothing in the UI reached (cmd_research_runtime_status,
     // cmd_docs_rename, cmd_docs_status, cmd_non_standard_ref_inventory,
     // cmd_isolation_resign_and_push_lane, cmd_best_of_n_record_run, cmd_ledger_status).
-    // 537 with cmd_browser_settings and cmd_browser_settings_save (whether Browser
-    // sessions open any website or local addresses only).
-    // 540 with the in-process campaign runner (cmd_campaign_start, cmd_campaign_cancel,
-    // cmd_campaign_land); the count is the checker's own.
-    // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(540);
+    // 536 with cmd_isolation_signing_settings, which fills the signing form.
+    // 538 with batch discard and the preview before it (cmd_discard_changes_batch,
+    // cmd_preview_discard).
+    // 541 with the in-process campaign runner (cmd_campaign_start, cmd_campaign_cancel,
+    // cmd_campaign_land).
     expect(found.has("cmd_campaign_start")).toBe(true);
     expect(found.has("cmd_campaign_cancel")).toBe(true);
     expect(found.has("cmd_campaign_land")).toBe(true);
+    // 544 with the compiler cache's status, switch and clear (cmd_compiler_cache_*).
+    // This is the annotated-command count `bun run check:ipc` reports.
+    // 538 with cmd_move_worktree, cmd_repair_worktree and cmd_worktree_repair_preview (which
+    // folders a repair would write a `.git` file into).
+    // 550 with cmd_stash_clear, cmd_stash_backups and cmd_stash_bring_back.
+    // 552 with cmd_browser_settings and cmd_browser_settings_save (whether Browser
+    // sessions open any website or local addresses only).
+    expect(found.size).toBe(552);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
@@ -499,6 +506,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
       "cmd_isolation_audit_devcontainer",
       "cmd_isolation_get_policy",
       "cmd_isolation_set_policy",
+      "cmd_isolation_signing_settings",
       "cmd_isolation_enforce_floor",
       "cmd_isolation_reconcile_lanes",
       "cmd_isolation_egress_log",

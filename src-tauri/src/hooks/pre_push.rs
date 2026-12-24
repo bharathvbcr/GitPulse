@@ -2223,6 +2223,30 @@ mod tests {
         );
     }
 
+    /// Waylode's guard is a `pre-push` hook, which no call in a lane starts, so
+    /// it alone never makes an agent's work wait for a person's commit. A hook
+    /// of the person's that it passes on still does.
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_alone_is_no_hook_a_lane_would_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _folders = Folders::new();
+        let repo = git_repo();
+        install_pre_push_hook(repo.path(), None).unwrap();
+        assert!(crate::engine::lane_hooks::unattended_hooks(repo.path()).is_empty());
+
+        let own = git_repo();
+        let hook = own.path().join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_pre_push_hook(own.path(), None).unwrap();
+        assert_eq!(
+            crate::engine::lane_hooks::unattended_hooks(own.path()),
+            ["pre-commit"]
+        );
+    }
+
     /// Separate state and runtime folders, as on Linux. On macOS they are one, so
     /// a test that does not name them proves nothing here.
     struct Folders {

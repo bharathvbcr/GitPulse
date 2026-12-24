@@ -321,7 +321,9 @@ pub async fn cmd_github_pr_cluster(
 }
 
 /// Runs cumulative speculative merge simulation inside `ObjectQuarantine` and
-/// returns a deterministic, SHA-256 `plan_hash`-pinned dry-run plan.
+/// returns a deterministic, SHA-256 `plan_hash`-pinned dry-run plan. A person
+/// may pick a `dependency_policy` here and in [`cmd_github_pr_execute_plan`];
+/// MCP and the command line always plan and execute with the strict one.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_plan_dry_run(
     repo_path: String,
@@ -329,6 +331,7 @@ pub async fn cmd_github_pr_plan_dry_run(
     merge_method: Option<crate::github::orchestrate::PrMergeMethod>,
     delete_branch: Option<bool>,
     locked_branches: Option<Vec<String>>,
+    dependency_policy: Option<crate::github::orchestrate::PrDependencyPolicy>,
 ) -> Result<crate::github::orchestrate::PrDryRunPlan, IpcError> {
     off_thread(move || {
         let req = crate::github::orchestrate::PrPlanRequest {
@@ -337,6 +340,7 @@ pub async fn cmd_github_pr_plan_dry_run(
             merge_method: merge_method.unwrap_or_default(),
             delete_branch: delete_branch.unwrap_or(false),
             locked_branches: locked_branches.unwrap_or_default(),
+            dependency_policy: app_dependency_policy(dependency_policy.unwrap_or_default()),
         };
         crate::github::orchestrate::plan_dry_run(&req)
     })
@@ -360,6 +364,7 @@ pub async fn cmd_github_pr_execute_plan(
     merge_method: Option<crate::github::orchestrate::PrMergeMethod>,
     delete_branch: Option<bool>,
     locked_branches: Option<Vec<String>>,
+    dependency_policy: Option<crate::github::orchestrate::PrDependencyPolicy>,
     expected_head_shas: Option<std::collections::BTreeMap<u64, String>>,
     rate_limit_delay_ms: Option<u64>,
     admin: Option<bool>,
@@ -380,6 +385,7 @@ pub async fn cmd_github_pr_execute_plan(
             merge_method: merge_method.unwrap_or_default(),
             delete_branch: delete_branch.unwrap_or(false),
             locked_branches: locked_branches.unwrap_or_default(),
+            dependency_policy: app_dependency_policy(dependency_policy.unwrap_or_default()),
             expected_head_shas: expected_head_shas.unwrap_or_default(),
             rate_limit_delay_ms,
             admin: admin.unwrap_or(false),

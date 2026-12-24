@@ -220,7 +220,7 @@ describe("RepoMapPanel build gating", () => {
   it("renders the no-map state through EmptyState, keeping its reason, title and aria-busy", () => {
     const empty = template.slice(template.indexOf("<EmptyState"));
     // Main named the empty state "No code map yet" (the title says what would be here).
-    expect(empty).toContain('title="No code map yet"');
+    expect(empty).toContain('"No code map yet"');
     expect(empty).toContain('title: buildBlockedReason ?? "Build the map index"');
     expect(empty).toContain('busy: building && buildKind === "build"');
     expect(empty).toContain("disabled: building || !$repoStore.currentPath || buildBlockedReason != null");
@@ -315,6 +315,17 @@ describe("RepoMapPanel docs search", () => {
 });
 
 const TREEITEM_SELECTED = "aria-selected={row.subsystemIndex === null ? undefined : isSelected}";
+
+describe("RepoMapPanel index format chip", () => {
+  it("does not call a newer index out of date", () => {
+    expect(source).toContain("index format too new");
+    // No build beside it, in the strip or in the empty state.
+    expect(source).toContain('indexDirection === "newer"\n      ? "A newer version built this index.');
+    expect(source).toContain('action={indexDirection === "newer" ? undefined : {');
+    expect(source).toContain("A newer version built this index.");
+    expect(source).toContain("An older version built this index.");
+  });
+});
 
 describe("RepoMapPanel map view tablist", () => {
   const template = source.slice(source.lastIndexOf("</script>"));

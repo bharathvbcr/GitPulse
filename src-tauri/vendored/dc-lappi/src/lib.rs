@@ -19,7 +19,9 @@ pub use client::{
 pub use record::{
     collect_forced_off, is_day, new_record_id, Appended, Store, StoreStatus,
     ADMISSION_NOT_ADMITTED, COLLECT_ENV, HELD_OUT_MARKERS, MAX_DAY_FILE_BYTES, MAX_RECORD_BYTES,
-    MAX_STORE_BYTES, RECORD, RECORD_VERSION, STORE_FILE_EXTENSION, STORE_RELATIVE_TO_HOME,
+    MAX_STORE_BYTES, RECORD, RECORD_VERSION, STOPPED_DAY_FILE_OVER_CAP, STOPPED_NOT_A_PLAIN_FILE,
+    STOPPED_NOT_OUR_FILE, STOPPED_SHORT_WRITE, STOPPED_STORE_OVER_CAP, STOPPED_TOO_MANY_FILES,
+    STORE_FILE_EXTENSION, STORE_RELATIVE_TO_HOME,
 };
 pub use request::{
     ask_pr_triage, build_pr_triage_context, commit_type_request, commit_type_slots,

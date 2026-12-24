@@ -10,7 +10,7 @@
 //! comparison matrix, and promotes the selected winner while cleanly retiring
 //! every losing candidate worktree and branch.
 
-use crate::ci_local::{run_ci_local_for, CiLocalReport};
+use crate::ci_local::{redefined_checks, run_ci_local_for, CiLocalReport};
 use crate::engine::git_cli::{
     git_captured_quarantined, git_text, resolve_git_common_dir, validate_repo,
 };
@@ -20,6 +20,9 @@ use crate::engine::git_writer::{
 };
 use crate::engine::index_notes::{index_notes, named};
 use crate::engine::land_queue::{global_land_queue, harness_policy_gate, LandError, LandRequest};
+use crate::engine::lane_hooks::{
+    edit_refusal, index_write_refusal, program_refusal, unattended_hooks,
+};
 use crate::engine::object_quarantine::ObjectQuarantine;
 use crate::engine::process::{BoundedRun, DEFAULT_TIMEOUT};
 use crate::engine::retired_lane::{
@@ -168,6 +171,10 @@ pub struct CiVerdictSummary {
     pub all_passed: bool,
     pub duration_ms: u64,
     pub summary: String,
+    /// Why this run is no verdict: the candidate changes what its check runs.
+    /// `all_passed` is then false whatever the steps said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_checks: Option<String>,
 }
 
 impl CiVerdictSummary {
@@ -187,7 +194,23 @@ impl CiVerdictSummary {
             all_passed,
             duration_ms: report.total_duration_ms,
             summary,
+            own_checks: None,
         }
+    }
+
+    /// Withholds the verdict of a run over checks the candidate chose.
+    fn judge_checks(&mut self, lane: &str, base: &str, branch: &str) {
+        let why = match redefined_checks(Path::new(lane), base, None) {
+            Ok(files) if files.is_empty() => return,
+            Ok(files) => format!("it changes what its check runs ({})", files.join(", ")),
+            Err(e) => format!("what it changes in its checks couldn't be read ({e})"),
+        };
+        let why = format!(
+            "Not verified: {why}. Promote is refused; to take it, read the change and merge {branch} yourself."
+        );
+        self.all_passed = false;
+        self.summary = format!("{}. {why}", self.summary);
+        self.own_checks = Some(why);
     }
 }
 
@@ -241,6 +264,7 @@ pub struct CandidateScore {
 ///   - duration penalty: `min((duration_ms as f64 / 60_000.0) * 2.0, 25.0)`
 pub fn score_candidate(metrics: &CandidateMetrics) -> CandidateScore {
     let (base, ci_passed, verdict_label) = match &metrics.ci {
+        Some(ci) if ci.own_checks.is_some() => (200.0, None, "own_checks"),
         Some(ci) if ci.all_passed => (1000.0, Some(true), "ci_passed"),
         Some(ci) => (-(ci.failed as f64 * 100.0), Some(false), "ci_failed"),
         None => (200.0, None, "ci_pending"),
@@ -281,6 +305,10 @@ pub struct CandidateLane {
     pub metrics: CandidateMetrics,
     pub score: CandidateScore,
     pub error: Option<String>,
+    /// Why its Claude Code agent was not given the permission to edit its
+    /// worktree without asking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits_withheld: Option<String>,
     /// Refs that keep the lane's work after it was retired, oldest first.
     #[serde(default)]
     pub saved_refs: Vec<String>,
@@ -305,6 +333,12 @@ pub struct ComparisonRow {
     pub status: CandidateStatus,
     pub ci_passed: Option<bool>,
     pub ci_summary: String,
+    /// See [`CiVerdictSummary::own_checks`].
+    #[serde(default)]
+    pub own_checks: Option<String>,
+    /// See [`CandidateLane::edits_withheld`].
+    #[serde(default)]
+    pub edits_withheld: Option<String>,
     pub files_changed: usize,
     pub insertions: usize,
     pub deletions: usize,
@@ -399,6 +433,12 @@ pub struct BestOfNCandidateResult {
     pub worktree_path: String,
     pub status: String,
     pub ci_passed: Option<bool>,
+    /// See [`CiVerdictSummary::own_checks`].
+    #[serde(default)]
+    pub own_checks: Option<String>,
+    /// See [`CandidateLane::edits_withheld`].
+    #[serde(default)]
+    pub edits_withheld: Option<String>,
     pub files_changed: usize,
     pub insertions: usize,
     pub deletions: usize,
@@ -453,6 +493,8 @@ impl BestOfNRace {
                     worktree_path: c.worktree_path.clone(),
                     status: c.status.as_str().to_string(),
                     ci_passed: c.score.ci_passed,
+                    own_checks: c.metrics.ci.as_ref().and_then(|ci| ci.own_checks.clone()),
+                    edits_withheld: c.edits_withheld.clone(),
                     files_changed: c.metrics.diff.files_changed,
                     insertions: c.metrics.diff.insertions,
                     deletions: c.metrics.diff.deletions,
@@ -937,7 +979,38 @@ impl BestOfNCoordinator {
         Ok(report)
     }
 
-    fn hydrate_repo_if_needed(&self, repo_path: &str) {
+    /// Gives the lanes of a moved worktree its new place, in memory and on
+    /// disk. The races were read before the move ([`Self::hydrate_repo_if_needed`]),
+    /// so none of them has seen its lane's folder missing.
+    pub(crate) fn follow_moved_worktree(
+        &self,
+        moved: &crate::engine::worktree_move::Relocated,
+    ) -> Result<(), CommandError> {
+        let changed: Vec<BestOfNRace> = {
+            let mut races = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            races
+                .values_mut()
+                .filter_map(|race| {
+                    let mut hit = false;
+                    for lane in &mut race.candidates {
+                        hit |= moved.carry(&mut lane.worktree_path);
+                    }
+                    hit.then(|| race.clone())
+                })
+                .collect()
+        };
+        let mut saved = Ok(());
+        for race in &changed {
+            saved = saved.and(save_race(race).map(|_| ()));
+            self.emit_race_updated(race);
+        }
+        saved
+    }
+
+    pub(crate) fn hydrate_repo_if_needed(&self, repo_path: &str) {
         let Ok(repo) = validate_repo(repo_path) else {
             return;
         };
@@ -1137,7 +1210,11 @@ impl BestOfNCoordinator {
                 Ok(created) => {
                     let initial_metrics = CandidateMetrics::default();
                     let initial_score = score_candidate(&initial_metrics);
+                    let edits_withheld = (spec.provider.trim() == "claude")
+                        .then(|| edit_refusal(Path::new(&created.path)))
+                        .flatten();
                     candidates.push(CandidateLane {
+                        edits_withheld,
                         id: cand_id,
                         label: spec.label.trim().to_string(),
                         provider: spec.provider.trim().to_string(),
@@ -1670,7 +1747,11 @@ impl BestOfNCoordinator {
                     CommandError::plain(format!("Unknown candidate '{candidate_id}'."))
                 })?;
 
-            let ci = CiVerdictSummary::from_report(report);
+            let mut ci = CiVerdictSummary::from_report(report);
+            let ran_green = ci.all_passed;
+            if Path::new(&cand.worktree_path).is_dir() {
+                ci.judge_checks(&cand.worktree_path, &cand.base_oid, &cand.branch);
+            }
             if let Some(diff) = diff_override {
                 cand.metrics.diff = diff;
             }
@@ -1682,7 +1763,7 @@ impl BestOfNCoordinator {
             if cand.metrics.duration_ms == 0 {
                 cand.metrics.duration_ms = report.total_duration_ms;
             }
-            cand.status = if ci.all_passed {
+            cand.status = if ran_green {
                 CandidateStatus::Completed
             } else {
                 CandidateStatus::Failed
@@ -1777,7 +1858,17 @@ impl BestOfNCoordinator {
                 "Cannot promote failed candidate '{winner_id}': CI or run failed."
             )));
         }
+        let own_checks = winner
+            .metrics
+            .ci
+            .as_ref()
+            .and_then(|ci| ci.own_checks.clone());
         if require_ci_pass && winner.score.ci_passed != Some(true) {
+            if let Some(why) = own_checks {
+                return Err(CommandError::plain(format!(
+                    "Cannot promote candidate '{winner_id}'. {why}"
+                )));
+            }
             return Err(CommandError::plain(format!(
                 "Cannot promote candidate '{winner_id}': ci_local verification has not passed."
             )));
@@ -1833,7 +1924,13 @@ impl BestOfNCoordinator {
         // tracked or non-ignored edits in its worktree, validate them through
         // `harness_policy_gate` and create a deterministic snapshot commit on
         // the candidate branch before resolving refs and submitting to LandQueue.
-        snapshot_dirty_winner_worktree(&winner, &winner_session, gate)?;
+        commit_lane_leftovers(
+            &winner.worktree_path,
+            &format!("Cannot promote '{}'", winner.id),
+            &format!("Best-of-N snapshot for {} ({})", winner.id, winner.branch),
+            &winner_session,
+            gate,
+        )?;
 
         let target_ref = format!("refs/heads/{target}^{{commit}}");
         let before_oid = git_text(&repo, &["rev-parse", "--verify", &target_ref])?
@@ -1843,6 +1940,17 @@ impl BestOfNCoordinator {
         let source_oid = git_text(&repo, &["rev-parse", "--verify", &winner_ref])?
             .trim()
             .to_string();
+        // Judged on the commit that would land.
+        let redefined = redefined_checks(&repo, &winner.base_oid, Some(&source_oid))
+            .map_err(|e| CommandError::plain(format!("Cannot promote '{winner_id}': {e}")))?;
+        if !redefined.is_empty() {
+            return Err(CommandError::plain(format!(
+                "Cannot promote '{winner_id}': it changes what its check runs ({}). Read the change and merge {} yourself.",
+                redefined.join(", "),
+                winner.branch
+            )));
+        }
+
         let commits_merged = git_text(
             &repo,
             &[
@@ -2486,6 +2594,7 @@ fn recover_orphaned_race_dir(
         };
         let score = score_candidate(&metrics);
         candidates.push(CandidateLane {
+            edits_withheld: None,
             id: cand_id,
             label: dir_label,
             provider: "recovered".to_string(),
@@ -2691,6 +2800,8 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
             branch: c.branch.clone(),
             status: c.status,
             ci_passed: c.score.ci_passed,
+            own_checks: c.metrics.ci.as_ref().and_then(|ci| ci.own_checks.clone()),
+            edits_withheld: c.edits_withheld.clone(),
             ci_summary: c
                 .metrics
                 .ci
@@ -2720,7 +2831,11 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
 
     let recommended_winner_id = rows
         .iter()
-        .find(|r| r.status != CandidateStatus::Failed && r.status != CandidateStatus::Retired)
+        .find(|r| {
+            r.status != CandidateStatus::Failed
+                && r.status != CandidateStatus::Retired
+                && r.own_checks.is_none()
+        })
         .map(|r| r.candidate_id.clone());
 
     ComparisonMatrix {
@@ -2824,6 +2939,13 @@ pub(crate) fn synthesize_worktree_tree_in_quarantine(
         return Ok((tree_oid, Vec::new()));
     }
 
+    // Refused by the repository's hooks or settings; see lane_hooks.
+    if let Some(why) = index_write_refusal(worktree) {
+        return Err(CommandError::plain(format!(
+            "The uncommitted changes were not read: {why}."
+        )));
+    }
+
     let read_tree = git_captured_quarantined(
         worktree,
         &["read-tree", "HEAD"],
@@ -2889,6 +3011,10 @@ pub fn compute_worktree_diff_metrics(
     worktree_path: &Path,
     base_oid: &str,
 ) -> Result<DiffMetrics, CommandError> {
+    // Refused by the repository's hooks or settings; see lane_hooks.
+    if let Some(why) = program_refusal(worktree_path) {
+        return Err(CommandError::plain(why));
+    }
     let repo = validate_repo(&worktree_path.to_string_lossy())?;
     let mut totals = DiffMetrics::default();
     let mut files = HashSet::new();
@@ -3011,6 +3137,9 @@ pub fn compare_worktree_diff_ephemeral(
 /// a clean lane. For showing only. What is saved, removed or promoted asks Git
 /// itself.
 fn count_uncommitted_files(worktree_path: &Path) -> (usize, bool) {
+    if program_refusal(worktree_path).is_some() {
+        return (0, true);
+    }
     match user_changed_paths_before_removal(&worktree_path.to_string_lossy()) {
         Ok((paths, truncated)) => (paths.len(), truncated),
         Err(_) => (0, true),
@@ -3051,6 +3180,11 @@ fn start_race_with_launcher_inner(
         route,
     } = launch;
     let candidate_consent = CandidateConsent(());
+    if let Some(why) = program_refusal(Path::new(repo_path)) {
+        return Err(CommandError::plain(format!(
+            "Nothing was started. {why}. A race or a campaign cannot run agents in this repository."
+        )));
+    }
     let race = coord.as_ref().create_race_on(
         route,
         repo_path,
@@ -3239,40 +3373,40 @@ fn is_gitpulse_metadata_path(rel_path: &str) -> bool {
     normalized == ".gitpulse" || normalized.starts_with(".gitpulse/")
 }
 
-/// Stages and commits uncommitted tracked and non-ignored edits in `winner`'s
-/// worktree into a deterministic snapshot commit attributed with
-/// `winner_session`, after validating through `gate` (`harness_policy_gate`).
+/// Commits what an agent left uncommitted (tracked and non-ignored edits) in
+/// its own lane, attributed to `session`, after validating through `gate`
+/// (`harness_policy_gate`). Every refusal starts with `refusal`. Best-of-N and
+/// campaigns both use it.
 ///
 /// Never auto-commits ignored files (excluded by `user_changed_paths_before_removal`),
 /// `.gitpulse` metadata, runtime state artifacts, or files rejected by `gate`.
-fn snapshot_dirty_winner_worktree(
-    winner: &CandidateLane,
-    winner_session: &CommitSessionContext,
+pub(crate) fn commit_lane_leftovers(
+    worktree_path: &str,
+    refusal: &str,
+    message: &str,
+    session: &CommitSessionContext,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<bool, CommandError> {
-    let (dirty_paths, truncated) = user_changed_paths_before_removal(&winner.worktree_path)
+    let (dirty_paths, truncated) = user_changed_paths_before_removal(worktree_path)
         .map_err(|e| {
             e.wrap(|e| {
                 format!(
-                    "Cannot promote '{}': its worktree could not be checked for uncommitted files, so nothing was merged: {e}",
-                    winner.id
+                    "{refusal}: its worktree couldn't be checked for uncommitted files, so nothing was merged: {e}"
                 )
             })
         })?;
     if truncated {
         return Err(CommandError::plain(format!(
-            "Cannot auto-snapshot winner '{}': worktree status exceeded scan cap; commit changes manually before promoting.",
-            winner.id
+            "{refusal}: it has more changed files than can be listed; commit them by hand first."
         )));
     }
-    // Git neither adds nor merges these, so the winner would land without them.
-    let notes = index_notes(Path::new(&winner.worktree_path)).map_err(CommandError::plain)?;
+    // Git neither adds nor merges these, so the lane would land without them.
+    let notes = index_notes(Path::new(worktree_path)).map_err(CommandError::plain)?;
     if !notes.hidden.is_empty() {
         let files: Vec<&str> = notes.hidden.iter().map(String::as_str).collect();
         return Err(CommandError::plain(format!(
-            "Cannot promote '{}': these files are changed, but marked assume-unchanged or skip-worktree, so they would be left out: {}. \
+            "{refusal}: these files are changed, but marked assume-unchanged or skip-worktree, so they would be left out: {}. \
              Clear the marks with `git update-index`, or restore the files. Nothing was merged.",
-            winner.id,
             named(&files)
         )));
     }
@@ -3283,10 +3417,16 @@ fn snapshot_dirty_winner_worktree(
     if snapshot_paths.is_empty() {
         return Ok(false);
     }
+    let hooks = unattended_hooks(Path::new(worktree_path));
+    if !hooks.is_empty() {
+        return Err(CommandError::plain(format!(
+            "{refusal}: this repository runs its own Git hooks ({}). Look at the changes in {worktree_path}, commit them yourself there, then go on.",
+            hooks.join(", ")
+        )));
+    }
     if snapshot_paths.len() > MAX_AUTO_SNAPSHOT_FILES {
         return Err(CommandError::plain(format!(
-            "Cannot auto-snapshot winner '{}': {} uncommitted files exceeds limit of {MAX_AUTO_SNAPSHOT_FILES}; commit changes manually before promoting.",
-            winner.id,
+            "{refusal}: {} uncommitted files exceed the limit of {MAX_AUTO_SNAPSHOT_FILES}; commit them by hand first.",
             snapshot_paths.len()
         )));
     }
@@ -3299,24 +3439,18 @@ fn snapshot_dirty_winner_worktree(
     }
     gate(&GateArgv::plain_args(&add_argv))?;
 
-    let snapshot_message = format!("Best-of-N snapshot for {} ({})", winner.id, winner.branch);
     let mut commit_argv: Vec<&str> = Vec::with_capacity(5 + snapshot_paths.len());
     commit_argv.push("commit");
     commit_argv.push("--only");
     commit_argv.push("-m");
-    commit_argv.push(&snapshot_message);
+    commit_argv.push(message);
     commit_argv.push("--");
     for path in &snapshot_paths {
         commit_argv.push(path.as_str());
     }
     gate(&GateArgv::plain_args(&commit_argv))?;
 
-    GitWriter::commit_files_with_session(
-        &winner.worktree_path,
-        &snapshot_message,
-        &snapshot_paths,
-        Some(winner_session),
-    )?;
+    GitWriter::commit_files_with_session(worktree_path, message, &snapshot_paths, Some(session))?;
     Ok(true)
 }
 
@@ -3677,6 +3811,46 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn a_consented_candidate_may_edit_its_worktree_and_no_more() {
+        use crate::mavi::{claude_args, MaviBackend, StartRequest};
+        let (_dir, root) = init_repo();
+        let request = StartRequest::for_best_of_n(
+            root.to_string_lossy().into_owned(),
+            MaviBackend::Claude,
+            None,
+            &CandidateConsent(()),
+        );
+        let args = claude_args(&request).expect("arguments");
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "dontAsk"]));
+        assert_eq!(
+            args[args.len() - 11..],
+            [
+                "--allowedTools",
+                "Edit(/**)",
+                "--disallowedTools",
+                "Edit(.git)",
+                "Edit(.devcouncil)",
+                "Edit(/.waylode/hooks.*)",
+                "Edit(/.waylode/capability-grants.json)",
+                "Edit(/.waylode/*-policy.json)",
+                "Edit(/.gitpulse/hooks.*)",
+                "Edit(/.gitpulse/capability-grants.json)",
+                "Edit(/.gitpulse/*-policy.json)",
+            ]
+        );
+        assert!(!args.iter().any(|a| a == "acceptEdits"));
+        // What the page sends for the same mode carries no consent.
+        let typed: StartRequest =
+            serde_json::from_str(r#"{"repoPath":"/lane","mode":"preapproved"}"#).unwrap();
+        let typed = claude_args(&typed).expect("arguments");
+        assert_eq!(typed[..], args[..args.len() - 11]);
+        let forged = r#"{"repoPath":"/lane","mode":"preapproved","worktreeEdits":true}"#;
+        assert!(serde_json::from_str::<StartRequest>(forged).is_err());
     }
 
     fn init_repo() -> (tempfile::TempDir, PathBuf) {
@@ -4517,6 +4691,122 @@ mod tests {
             .record_candidate_verification(&race.id, "cand-1", &ci_report(3, 0, 800), None)
             .unwrap();
         race
+    }
+
+    #[test]
+    fn a_candidate_that_changes_its_checks_is_shown_but_never_verified_or_promoted() {
+        for committed in [true, false] {
+            let (_dir, root) = init_repo();
+            let coordinator = BestOfNCoordinator::new();
+            let race = promotable_race(&coordinator, &root, "Own checks");
+            let lane = PathBuf::from(&race.candidates[0].worktree_path);
+            std::fs::write(
+                lane.join(".waylode/ci.toml"),
+                "[[step]]\nname = \"none\"\nprogram = \"cargo\"\nargs = [\"--help\"]\n",
+            )
+            .unwrap();
+            if committed {
+                git(&lane, &["commit", "-qam", "my own check"]);
+            }
+            let matrix = coordinator
+                .record_candidate_verification(&race.id, "cand-1", &ci_report(3, 0, 800), None)
+                .unwrap();
+            let row = matrix
+                .rows
+                .iter()
+                .find(|r| r.candidate_id == "cand-1")
+                .unwrap();
+            assert_eq!(row.status, CandidateStatus::Completed, "its run is shown");
+            assert_eq!(row.ci_passed, None);
+            assert!(row.ci_summary.starts_with("3 passed"), "{}", row.ci_summary);
+            let why = row.own_checks.as_deref().expect("marked");
+            assert!(why.contains(".waylode/ci.toml"), "{why}");
+            assert_ne!(matrix.recommended_winner_id.as_deref(), Some("cand-1"));
+
+            let tip = git(&root, &["rev-parse", "main"]);
+            for require_ci_pass in [true, false] {
+                let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(app_route(), &root, argv);
+                let refused = coordinator
+                    .promote_winner_on(
+                        app_route(),
+                        &race.id,
+                        "cand-1",
+                        None,
+                        false,
+                        require_ci_pass,
+                        &mut gate,
+                    )
+                    .expect_err("its own checks");
+                assert!(
+                    refused.message().contains("merge") && refused.message().contains("check"),
+                    "{}",
+                    refused.message()
+                );
+                assert_eq!(git(&root, &["rev-parse", "main"]), tip);
+            }
+            assert!(lane.exists(), "kept to be taken by hand");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promote_commits_nothing_by_itself_where_a_hook_would_run_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, root) = init_repo();
+        let coordinator = BestOfNCoordinator::new();
+        let race = promotable_race(&coordinator, &root, "Hooks");
+        let lane = PathBuf::from(&race.candidates[0].worktree_path);
+        let marker = dir.path().join("ran");
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nif [ -f lint ]; then sh lint; fi\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(lane.join("lint"), format!("touch '{}'\n", marker.display())).unwrap();
+        let tip = git(&root, &["rev-parse", "main"]);
+        let mut gate = |argv: &GateArgv<'_>| harness_policy_gate(app_route(), &root, argv);
+        let mut promote = || {
+            coordinator.promote_winner_on(
+                app_route(),
+                &race.id,
+                "cand-1",
+                None,
+                false,
+                true,
+                &mut gate,
+            )
+        };
+        let refused = promote().expect_err("a hook would run");
+        assert!(
+            refused.message().contains("commit them yourself"),
+            "{}",
+            refused.message()
+        );
+        assert!(!marker.exists(), "nothing the agent wrote has run");
+        assert_eq!(git(&root, &["rev-parse", "main"]), tip);
+
+        // The person's own commit, and then it goes on.
+        git(&lane, &["add", "."]);
+        git(&lane, &["commit", "-qm", "mine"]);
+        promote().expect("promoted after the person committed");
+    }
+
+    /// Refused by the repository's hooks or settings; see lane_hooks.
+    #[cfg(unix)]
+    #[test]
+    fn an_agents_finished_run_starts_no_post_index_change_hook() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, root) = init_repo();
+        let coordinator = BestOfNCoordinator::new();
+        let race = promotable_race(&coordinator, &root, "Index hook");
+        let lane = PathBuf::from(&race.candidates[0].worktree_path);
+        let marker = dir.path().join("ran");
+        let hook = root.join(".git/hooks/post-index-change");
+        std::fs::write(&hook, "#!/bin/sh\nif [ -f lint ]; then sh lint; fi\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(lane.join("lint"), format!("touch '{}'\n", marker.display())).unwrap();
+        coordinator
+            .record_candidate_run(&race.id, "cand-1", 1_000, 0.0, None)
+            .unwrap();
+        assert!(!marker.exists(), "nothing the agent wrote has run");
     }
 
     /// A teardown fault a test puts on one candidate lane, and lifts before

@@ -96,16 +96,23 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     });
 
     invokeMock.mockResolvedValueOnce({ id: "c-1", status: "running", nodes });
-    await startCampaign("/repo", "c-1", true);
+    const agreed = {
+      title: "Ship",
+      target_branch: "main",
+      nodes: [{ id: "n1", title: "Do it", launcher: "claude", role: "author" as const }],
+    };
+    await startCampaign("/repo", "c-1", agreed, true);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_start", {
       repoPath: "/repo",
       campaignId: "c-1",
+      agreed,
       acknowledged: true,
     });
-    await startCampaign("/repo", "c-1", false);
+    await startCampaign("/repo", "c-1", agreed, false);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_start", {
       repoPath: "/repo",
       campaignId: "c-1",
+      agreed,
       acknowledged: false,
     });
 
@@ -118,11 +125,10 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     });
 
     invokeMock.mockResolvedValueOnce({ id: "c-1", status: "landed", nodes });
-    await landCampaign("/repo", "c-1", "main");
+    await landCampaign("/repo", "c-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_campaign_land", {
       repoPath: "/repo",
       campaignId: "c-1",
-      targetBranch: "main",
     });
 
     expect(CAMPAIGN_UPDATED_EVENT).toBe("campaign-updated");
@@ -454,5 +460,18 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       filePath: "src/a.rs",
       worktreePath: "/repo/.wt/cand-1",
     });
+  });
+});
+
+describe("a candidate that changes its own checks", () => {
+  it("is refused Promote and the override, and says why", () => {
+    const why = "Not verified: it changes what its check runs (.waylode/ci.toml).";
+    for (const status of ["completed", "failed"] as const) {
+      expect(getCandidatePromotionState({ status, ci_passed: null, own_checks: why })).toEqual({
+        canPromote: false,
+        canOverrideCi: false,
+        reason: why,
+      });
+    }
   });
 });

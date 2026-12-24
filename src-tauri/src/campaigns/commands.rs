@@ -14,9 +14,7 @@ use super::replay_bundle::{
     export_replay_bundle, PolicyVerdictEntry, ReplayBundleRequest, ToolTraceEntry,
 };
 #[cfg(feature = "gui")]
-use super::runner::{
-    shared_campaign_runner, CampaignConsent, CampaignLaunch, MaviCampaignLauncher,
-};
+use super::runner::{check_launcher, shared_campaign_runner};
 #[cfg(feature = "gui")]
 use crate::commands::off_thread;
 use crate::engine::git_cli::{git_text, validate_repo};
@@ -26,8 +24,6 @@ use crate::ipc_error::IpcError;
 use crate::ledger::ids;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-#[cfg(feature = "gui")]
-use std::sync::Arc;
 
 /// Input node spec accepted by `cmd_campaign_create`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +66,13 @@ pub struct CampaignDagView {
     pub max_parallel: usize,
     pub created_at: String,
     pub nodes: Vec<CampaignNodeView>,
+    /// The only branch the campaign can land on; none if no branch was
+    /// checked out when it was created.
+    #[serde(default)]
+    pub target_branch: Option<String>,
+    /// What landed, what has not and what is kept, in words for the person.
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 /// Wire payload returned by `cmd_campaign_export_replay`.
@@ -112,51 +115,172 @@ fn status_label(status: NodeStatus) -> &'static str {
     }
 }
 
-fn aggregate_campaign_status(sup: &CampaignDagSupervisor) -> &'static str {
+/// `live` says whether this process is running or landing the campaign.
+fn aggregate_campaign_status(sup: &CampaignDagSupervisor, live: bool) -> &'static str {
+    let any = |status: NodeStatus| sup.dag.nodes.iter().any(|n| n.status == status);
     if sup.landed {
-        return "landed";
-    }
-    if sup.dag.nodes.iter().any(|n| n.status == NodeStatus::Failed) {
-        return "failed";
-    }
-    if sup
-        .dag
-        .nodes
-        .iter()
-        .any(|n| n.status == NodeStatus::Running)
+        "landed"
+    } else if any(NodeStatus::Failed) {
+        "failed"
+    } else if any(NodeStatus::Cancelled) {
+        "cancelled"
+    } else if !sup.dag.nodes.is_empty()
+        && sup.dag.nodes.iter().all(|n| n.status == NodeStatus::Passed)
     {
-        return "running";
+        "verified"
+    } else if sup.run.awaiting_commit.is_some() && !live {
+        "waiting"
+    } else if sup.run.started_at_ms.is_some() || any(NodeStatus::Running) {
+        if live {
+            "running"
+        } else {
+            "interrupted"
+        }
+    } else {
+        "pending"
     }
-    if !sup.dag.nodes.is_empty() && sup.dag.nodes.iter().all(|n| n.status == NodeStatus::Passed) {
-        return "verified";
-    }
-    "pending"
 }
 
-pub fn to_dag_view(sup: &CampaignDagSupervisor) -> CampaignDagView {
+const INTERRUPTED: &str = "Waylode quit or stopped while this agent was running.";
+
+/// What a person needs to know about a started campaign that is not running.
+fn statement(sup: &CampaignDagSupervisor, status: &str) -> Vec<String> {
+    if let (Some(commit), Some(target)) = (&sup.run.landed_commit, &sup.run.landed_into) {
+        let mut notes = vec![format!(
+            "Landed commit {} into {target}.",
+            commit.get(..12).unwrap_or(commit)
+        )];
+        notes.extend(sup.run.notes.iter().cloned());
+        return notes;
+    }
+    if sup.run.started_at_ms.is_none() {
+        return Vec::new();
+    }
+    if status == "running" {
+        return sup.run.notes.clone();
+    }
+    let mut notes = vec!["Nothing has landed.".to_string()];
+    if status == "verified" {
+        let short = |oid: &str| oid.get(..12).unwrap_or(oid).to_string();
+        let verified = sup
+            .dag
+            .nodes
+            .last()
+            .and_then(|n| sup.run.commits.get(&n.id));
+        if let (Some(commit), Some(target)) = (verified, &sup.run.target_branch) {
+            let (base, commit) = (short(&sup.dag.base_oid), short(commit));
+            notes.push(format!(
+                "Land fast-forwards {target} from {base} to the verified commit {commit}. The repository's checks run the changed code on this computer."
+            ));
+            notes.push(format!(
+                "To read the change first: git diff {base} {commit}"
+            ));
+        }
+    }
+    for node in &sup.dag.nodes {
+        let Some(branch) = &node.branch else {
+            continue;
+        };
+        let name = if node.title.is_empty() {
+            &node.id
+        } else {
+            &node.title
+        };
+        match node.worktree_path.as_deref() {
+            Some(path) if Path::new(path).is_dir() => notes.push(format!(
+                "Kept from \"{name}\": branch {branch}, worktree {path}."
+            )),
+            _ => notes.push(format!("Kept from \"{name}\": branch {branch}.")),
+        }
+    }
+    notes.extend(sup.run.notes.iter().cloned());
+    if status == "waiting" {
+        notes.push(added_since_the_step(sup));
+    }
+    if status != "verified" && status != "waiting" {
+        notes.push(
+            "A started campaign does not run again. To try again, create a new one.".to_string(),
+        );
+    }
+    notes
+}
+
+/// The commits Continue would take from the waiting step, which the agent may
+/// have made itself: the person sees them before confirming.
+fn added_since_the_step(sup: &CampaignDagSupervisor) -> String {
+    const UNREADABLE: &str = "The commits added since the step couldn't be listed.";
+    let Some(index) = sup
+        .run
+        .awaiting_commit
+        .as_ref()
+        .and_then(|id| sup.dag.nodes.iter().position(|n| n.id == *id))
+    else {
+        return UNREADABLE.to_string();
+    };
+    let input = match index.checked_sub(1) {
+        None => Some(&sup.dag.base_oid),
+        Some(before) => sup.run.commits.get(&sup.dag.nodes[before].id),
+    };
+    let (Some(input), Some(lane)) = (input, &sup.dag.nodes[index].worktree_path) else {
+        return UNREADABLE.to_string();
+    };
+    let range = format!("{input}..HEAD");
+    match crate::engine::git_cli::git_text(
+        Path::new(lane),
+        &["log", "--max-count=20", "--format=%h %an: %s", &range],
+    ) {
+        Ok(log) if log.trim().is_empty() => {
+            "No commit has been added since the step yet. After you commit, press Refresh."
+                .to_string()
+        }
+        Ok(log) => format!(
+            "Continue takes these commits, added since the step: {}. If you committed since, press Refresh.",
+            log.lines().collect::<Vec<_>>().join("; ")
+        ),
+        Err(_) => UNREADABLE.to_string(),
+    }
+}
+
+pub fn to_dag_view(sup: &CampaignDagSupervisor, live: bool) -> CampaignDagView {
+    let status = aggregate_campaign_status(sup, live);
     let nodes = sup
         .dag
         .nodes
         .iter()
-        .map(|n| CampaignNodeView {
-            id: n.id.clone(),
-            title: if n.title.is_empty() {
-                n.id.clone()
-            } else {
-                n.title.clone()
-            },
-            task_id: if n.task_id.is_empty() || n.task_id == n.id {
-                None
-            } else {
-                Some(n.task_id.clone())
-            },
-            depends_on: n.depends_on.clone(),
-            launcher: n.launcher.clone(),
-            role: role_label(n.role).to_string(),
-            status: status_label(n.status).to_string(),
-            error: n.error.clone(),
-            branch: n.branch.clone(),
-            worktree_path: n.worktree_path.clone(),
+        .map(|n| {
+            let waiting = !live && sup.run.awaiting_commit.as_deref() == Some(n.id.as_str());
+            let cut_off = n.status == NodeStatus::Running && !live && !waiting;
+            CampaignNodeView {
+                id: n.id.clone(),
+                title: if n.title.is_empty() {
+                    n.id.clone()
+                } else {
+                    n.title.clone()
+                },
+                task_id: if n.task_id.is_empty() || n.task_id == n.id {
+                    None
+                } else {
+                    Some(n.task_id.clone())
+                },
+                depends_on: n.depends_on.clone(),
+                launcher: n.launcher.clone(),
+                role: role_label(n.role).to_string(),
+                status: if waiting && n.status == NodeStatus::Running {
+                    "waiting"
+                } else if cut_off {
+                    status_label(NodeStatus::Failed)
+                } else {
+                    status_label(n.status)
+                }
+                .to_string(),
+                error: if cut_off {
+                    Some(INTERRUPTED.to_string())
+                } else {
+                    n.error.clone()
+                },
+                branch: n.branch.clone(),
+                worktree_path: n.worktree_path.clone(),
+            }
         })
         .collect();
     CampaignDagView {
@@ -167,11 +291,20 @@ pub fn to_dag_view(sup: &CampaignDagSupervisor) -> CampaignDagView {
         } else {
             sup.dag.title.clone()
         },
-        status: aggregate_campaign_status(sup).to_string(),
+        status: status.to_string(),
         max_parallel: sup.dag.max_concurrency,
         created_at: ids::iso8601_utc(sup.dag.created_at_ms),
         nodes,
+        target_branch: sup.run.target_branch.clone(),
+        notes: statement(sup, status),
     }
+}
+
+/// [`to_dag_view`] as the app's own runner sees the campaign.
+#[cfg(feature = "gui")]
+pub(crate) fn current_view(sup: &CampaignDagSupervisor) -> CampaignDagView {
+    let live = shared_campaign_runner().is_live(&sup.dag.repo_path, &sup.dag.id);
+    to_dag_view(sup, live)
 }
 
 #[cfg(feature = "gui")]
@@ -213,7 +346,7 @@ pub async fn cmd_campaign_list(
         for sup in &mut sups {
             crate::engine::research_runtime::on_campaign_supervisor_tick(sup, now_ms);
         }
-        Ok(sups.iter().map(to_dag_view).collect())
+        Ok(sups.iter().map(current_view).collect())
     })
     .await
 }
@@ -231,14 +364,13 @@ pub async fn cmd_campaign_create(
     shared_campaign_runner().ensure_tauri_emitter(&app);
     off_thread(move || {
         let repo = validate_repo(&repo_path)?;
-        let base_oid = git_text(&repo, &["rev-parse", "HEAD"])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| "0000000000000000000000000000000000000000".to_string());
+        let base_oid = git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
         let ms = ids::now_millis();
         let id = slug_campaign_id(&title, ms);
         let mut dag_nodes = Vec::with_capacity(nodes.len());
         for spec in nodes {
             let role = parse_role(&spec.role)?;
+            check_launcher(&spec.launcher)?;
             let task_id = spec
                 .task_id
                 .filter(|t| !t.trim().is_empty())
@@ -270,39 +402,16 @@ pub async fn cmd_campaign_create(
             created_at_ms: ms,
             updated_at_ms: ms,
         };
+        dag.check_runnable().map_err(CommandError::plain)?;
         let mut sup =
             CampaignDagSupervisor::new(dag).map_err(|e| CommandError::plain(e.to_string()))?;
+        sup.run.target_branch = git_text(&repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         crate::engine::research_runtime::on_campaign_supervisor_tick(&mut sup, ms);
         save_supervisor(&sup).map_err(|e| CommandError::plain(e.to_string()))?;
-        Ok(to_dag_view(&sup))
-    })
-    .await
-}
-
-/// Starts a persisted Campaign DAG in-process after verifying explicit launch
-/// consent, provisioning isolated worktrees for ready nodes and spawning Mavi
-/// sessions.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_campaign_start(
-    app: tauri::AppHandle,
-    mavi: tauri::State<'_, crate::mavi::MaviState>,
-    repo_path: String,
-    campaign_id: String,
-    acknowledged: Option<bool>,
-) -> Result<CampaignDagView, IpcError> {
-    shared_campaign_runner().ensure_tauri_emitter(&app);
-    let mavi = mavi.inner().clone();
-    off_thread(move || {
-        let consent = CampaignConsent::from_acknowledgement(acknowledged)?;
-        let launcher = Arc::new(MaviCampaignLauncher::new(app, mavi));
-        let sup = shared_campaign_runner().start_campaign_static(
-            &repo_path,
-            &campaign_id,
-            None,
-            CampaignLaunch { launcher, consent },
-        )?;
-        Ok(to_dag_view(&sup))
+        Ok(current_view(&sup))
     })
     .await
 }
@@ -326,30 +435,7 @@ pub async fn cmd_campaign_cancel(
             node_id.as_deref(),
             None,
         )?;
-        Ok(to_dag_view(&sup))
-    })
-    .await
-}
-
-/// Lands a verified Campaign DAG onto `target_branch` (or the repository's
-/// current branch) via `global_land_queue().submit_static`, recording real
-/// commit OIDs and retiring temporary node worktrees and branches.
-#[cfg(feature = "gui")]
-#[tauri::command(async)]
-pub async fn cmd_campaign_land(
-    app: tauri::AppHandle,
-    repo_path: String,
-    campaign_id: String,
-    target_branch: Option<String>,
-) -> Result<CampaignDagView, IpcError> {
-    shared_campaign_runner().ensure_tauri_emitter(&app);
-    off_thread(move || {
-        let sup = shared_campaign_runner().land_campaign(
-            &repo_path,
-            &campaign_id,
-            target_branch.as_deref(),
-        )?;
-        Ok(to_dag_view(&sup))
+        Ok(current_view(&sup))
     })
     .await
 }

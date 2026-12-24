@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use super::policy::{PolicyStatus, PolicyVerdict};
 use super::{
     command_position, is_git_program, locate_evaluator, locate_git, scan_shell_tokens, script_of,
-    shell_dir, split_shell_clauses, ShellToken, MAX_SCRIPT_DEPTH,
+    shell_dir, split_shell_clauses, words_of, ShellToken, MAX_SCRIPT_DEPTH,
 };
 use crate::ipc_error::CommandError;
 
@@ -171,32 +171,6 @@ fn gate_shell_command_inner(
         }
     }
     None
-}
-
-/// The words of a clause without its redirections and the `)` of a subshell.
-fn words_of<'a>(tokens: &'a [ShellToken<'_>]) -> Vec<&'a str> {
-    let mut words = Vec::new();
-    let mut idx = 0;
-    while let Some(tok) = tokens.get(idx) {
-        idx += if tok.is_redirect { 2 } else { 1 };
-        let mut word = tok.text.as_str();
-        // A quoted span ends in its quote, so a raw word that ends in `)` ends
-        // in one the shell reads as the subshell's, whatever was quoted before
-        // it: `(cd 'C:\there')`. A `\)` is a literal one and stays.
-        let mut raw = tok.raw;
-        while !word.contains('(')
-            && word.ends_with(')')
-            && raw.ends_with(')')
-            && !raw[..raw.len() - 1].ends_with('\\')
-        {
-            word = &word[..word.len() - 1];
-            raw = &raw[..raw.len() - 1];
-        }
-        if !tok.is_redirect && (tok.quoted || !word.is_empty()) {
-            words.push(word);
-        }
-    }
-    words
 }
 
 /// Where a `cd`, `pushd` or `popd` leads from each place, or `None` when the
@@ -1379,6 +1353,23 @@ mod tests {
         assert!(gate_shell_command(here, "git -C store.git branch -D main").is_none());
     }
 
+    #[test]
+    fn the_bracket_that_closes_a_subshell_is_in_no_word() {
+        for (clause, words) in [
+            ("cd plain)", ["cd", "plain"]),
+            ("cd 'a b')", ["cd", "a b"]),
+            ("cd \"a b\"))", ["cd", "a b"]),
+            ("cd a' 'b)", ["cd", "a b"]),
+            ("cd 'a b' )", ["cd", "a b"]),
+            ("cd 'a (b)')", ["cd", "a (b)"]),
+            ("cd 'a b)'", ["cd", "a b)"]),
+            ("cd a\\)", ["cd", "a)"]),
+            ("cd $(date)", ["cd", "$(date)"]),
+        ] {
+            assert_eq!(words_of(&scan_shell_tokens(clause)), words, "{clause}");
+        }
+    }
+
     /// The `)` that closes a subshell is not part of the word before it,
     /// quoted or not. A Windows path is always quoted, and a folder read as
     /// `C:\\there)` is one that cannot be found.
@@ -1475,6 +1466,8 @@ mod tests {
             "(cd \"{o}\"); git branch -D mine",
             "(git branch -D mine)",
             "(git branch -D 'mine')",
+            "( (git branch -D \"mine\"))",
+            "(cd {o}); git branch -D 'mine'",
             "cd {o} | cat; git branch -D mine",
             "cd {o} && true & git branch -D mine; wait",
             "true || cd {o}; git branch -D mine",
@@ -1538,6 +1531,8 @@ mod tests {
             "'C:\\Program Files\\Git\\cmd\\git.exe'",
             "\"C:/Program Files/Git/cmd/git.exe\"",
             "env git.exe",
+            "=git",
+            "env =/usr/bin/git",
         ] {
             let command = format!("{program} branch -D release/1.0");
             let verdict = gate_shell_command(root, &command)
@@ -1556,6 +1551,25 @@ mod tests {
             let command = format!("{program} branch -D release/1.0");
             assert!(gate_shell_command(root, &command).is_none(), "{command}");
         }
+    }
+
+    #[test]
+    fn a_program_name_and_a_closing_bracket_are_read_in_one_line() {
+        let dir = repo_with_ci_toml("[land_queue]\nprotected_branches = [\"keep\"]\n");
+        let root = dir.path().to_str().unwrap();
+        for line in [
+            "(=git branch -D 'keep')",
+            "( (env =/usr/bin/git branch -D \"keep\"))",
+        ] {
+            let verdict = gate_shell_command(root, line);
+            assert_eq!(
+                verdict.map(|v| v.rule).as_deref(),
+                Some(RULE_PROTECTED_BRANCH),
+                "{line}"
+            );
+        }
+        // Another branch: this bracket is part of its name.
+        assert!(gate_shell_command(root, "(=git branch -D 'keep)')").is_none());
     }
 
     #[test]

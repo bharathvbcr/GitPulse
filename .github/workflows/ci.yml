@@ -23,12 +23,12 @@ env:
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: 61c736a67f9673fc22d11b87dfbf7c3203df70c9
+  DEVMAP_REV: 5fd773d26878ca71e8493432c83a47a1442cd144
   # The Manvi commit the MANVI gate tests run against (see the manvi steps),
   # kept in lockstep with sidecar-pins.json. Its own scripts/module-pins.txt
   # pins the DevCouncil and gusset it builds with, and manvi/go.mod must have
   # no local `replace` directives so Rung 3 `go install` succeeds.
-  MANVI_REV: ceb9770f926cda57211ed9b75dd9f1279343a591
+  MANVI_REV: c6741bf443d3006a2109d697c9448183a3b979a1
 
 jobs:
   # One job per OS used to run everything in a row: the contract checks, the
@@ -767,7 +767,9 @@ jobs:
   rust-test-windows:
     name: Rust Tests (Windows, shard ${{ matrix.shard }}/4)
     runs-on: windows-latest
-    timeout-minutes: 120
+    # Each shard builds the suite before it runs its part. The four took 70 to
+    # 108 min in run 51405116156, too close to 120 for a slow runner.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:

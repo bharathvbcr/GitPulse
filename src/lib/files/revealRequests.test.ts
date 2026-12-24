@@ -10,6 +10,7 @@ import {
   parseColonLineJump,
   parseGoToLineInput,
   requestReveal,
+  revealIsFor,
   revealRequest,
   MAX_REVEAL_LINE,
   MAX_REVEAL_PATH,
@@ -48,6 +49,32 @@ describe("tree reveal requests", () => {
 
 describe("reveal requests", () => {
   beforeEach(() => clearReveal());
+
+  /**
+   * A request was matched by path alone, so a jump to README.md on the Code
+   * page also moved a terminal pane showing a README.md (of any checkout),
+   * and whichever viewer ran first took the line from the other.
+   */
+  it("is for the viewer it names: the Code page by default, a pane when the pane asked", () => {
+    requestReveal("README.md", 7, null, 1_000);
+    expect(revealIsFor(get(revealRequest), "README.md")).toBe(true);
+    expect(revealIsFor(get(revealRequest), "README.md", "terminal-file:1")).toBe(false);
+    expect(consumeReveal("README.md", 1_100, "terminal-file:1")).toBeNull();
+    expect(consumeReveal("README.md", 1_100)).toMatchObject({ line: 7, scope: null });
+
+    requestReveal("README.md", 9, null, 2_000, "terminal-file:1");
+    expect(revealIsFor(get(revealRequest), "README.md")).toBe(false);
+    expect(consumeReveal("README.md", 2_100)).toBeNull();
+    expect(consumeReveal("README.md", 2_100, "terminal-file:2")).toBeNull();
+    expect(consumeReveal("README.md", 2_100, "terminal-file:1")).toMatchObject({ line: 9 });
+    expect(revealIsFor(null, "README.md")).toBe(false);
+  });
+
+  it("expires for every viewer, whoever it was for", () => {
+    requestReveal("README.md", 7, null, 1_000, "terminal-file:1");
+    expect(consumeReveal("other.md", 1_000 + REVEAL_TTL_MS + 1)).toBeNull();
+    expect(get(revealRequest)).toBeNull();
+  });
 
   it("hands the request to the file that asked for it", () => {
     expect(requestReveal("src/a.ts", 12, 5, 1_000)).toBe(true);

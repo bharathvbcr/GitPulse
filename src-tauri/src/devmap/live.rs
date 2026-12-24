@@ -1371,18 +1371,23 @@ fn store_dbs(root: &Path) -> [PathBuf; 2] {
 /// not there. Both refuse, and both leave the worktree in place. The two are
 /// told apart by the kernel's own contention wording, so a rewording upstream
 /// degrades to the second message, which still carries the cause.
-fn writer_lock_refusal(path: &str, bound: Duration, error: &dyn std::fmt::Display) -> String {
+fn writer_lock_refusal(
+    path: &str,
+    bound: Duration,
+    error: &dyn std::fmt::Display,
+    act: &str,
+) -> String {
     if error.to_string().contains("another devmap writer holds") {
         format!(
             "another process is still writing the devmap index of {path} \
-             ({error}) after {:.1}s; the worktree was left in place, retry the removal shortly",
+             ({error}) after {:.1}s; the worktree was left in place, retry the {act} shortly",
             bound.as_secs_f32()
         )
     } else {
         format!(
             "the devmap index writer lock of {path} could not be taken ({error}); \
              the worktree was left in place. Check that the lock file is a regular \
-             file in a writable directory, then retry the removal"
+             file in a writable directory, then retry the {act}"
         )
     }
 }
@@ -1399,6 +1404,7 @@ fn lock_store_writers(
     deadline: Instant,
     bound: Duration,
     path: &str,
+    act: &str,
 ) -> Result<Vec<devmap_query::devmap_store::WriterLock>, String> {
     use devmap_query::devmap_store::Store;
     let mut locks = Vec::new();
@@ -1418,7 +1424,7 @@ fn lock_store_writers(
         };
         match taken {
             Ok(lock) => locks.push(lock),
-            Err(error) => return Err(writer_lock_refusal(path, bound, &error)),
+            Err(error) => return Err(writer_lock_refusal(path, bound, &error, act)),
         }
     }
     Ok(locks)
@@ -1444,6 +1450,12 @@ fn lock_store_writers(
 /// it in this process, so it holds no slot; its stores, if it has any, are
 /// still locked.
 fn quiesce_for_removal_within(path: &str, bound: Duration) -> Result<RemovalHold, String> {
+    quiesce_within(path, bound, "removal")
+}
+
+/// [`quiesce_for_removal_within`] for any `act` ("move") that takes the folder
+/// away from under a build.
+fn quiesce_within(path: &str, bound: Duration, act: &str) -> Result<RemovalHold, String> {
     let deadline = Instant::now() + bound;
     let permit = loop {
         match cli::claim_build(path) {
@@ -1457,7 +1469,7 @@ fn quiesce_for_removal_within(path: &str, bound: Duration) -> Result<RemovalHold
             Err(cli::ClaimRefusal::Busy(_)) => {
                 if Instant::now() >= deadline {
                     return Err(format!(
-                        "a devmap index build is still writing into {path} after {:.1}s; the worktree was left in place, retry the removal shortly",
+                        "a devmap index build is still writing into {path} after {:.1}s; the worktree was left in place, retry the {act} shortly",
                         bound.as_secs_f32()
                     ));
                 }
@@ -1465,7 +1477,7 @@ fn quiesce_for_removal_within(path: &str, bound: Duration) -> Result<RemovalHold
             }
         }
     };
-    let locks = lock_store_writers(Path::new(path), deadline, bound, path)?;
+    let locks = lock_store_writers(Path::new(path), deadline, bound, path, act)?;
     Ok(RemovalHold {
         _permit: permit,
         // Released here, before the delete, where an open handle would block it.
@@ -1477,6 +1489,11 @@ fn quiesce_for_removal_within(path: &str, bound: Duration) -> Result<RemovalHold
 /// ([`REMOVAL_QUIESCE_BOUND`]).
 pub fn quiesce_for_removal(path: &str) -> Result<RemovalHold, String> {
     quiesce_for_removal_within(path, REMOVAL_QUIESCE_BOUND)
+}
+
+/// [`quiesce_for_removal`] before a worktree's folder is moved.
+pub(crate) fn quiesce_for_move(path: &str) -> Result<RemovalHold, String> {
+    quiesce_within(path, REMOVAL_QUIESCE_BOUND, "move")
 }
 
 pub(crate) fn live_refresh(

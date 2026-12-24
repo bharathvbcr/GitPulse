@@ -136,9 +136,31 @@ describe("CampaignsMatrixPanel", () => {
     expect(body).toContain('data-testid="campaigns-matrix-panel"');
     expect(body).toContain('data-testid="campaign-title-input"');
     expect(body).toContain('data-testid="campaign-create-btn"');
-    expect(body).toContain('data-testid="campaign-consent-checkbox"');
+    // Consent belongs to one campaign, so a panel without campaigns asks for none.
+    expect(body).not.toContain('data-testid="campaign-consent-checkbox"');
     expect(body).toContain("Campaign DAGs");
     expect(body).toContain("Best-of-N Matrix");
+  });
+
+  it("asks for consent per campaign, for exactly the campaign shown", () => {
+    // Creating never starts.
+    const create = source.slice(
+      source.indexOf("async function handleCreateCampaign"),
+      source.indexOf("async function handleStartCampaign"),
+    );
+    expect(create).not.toContain("startCampaign(");
+    const start = source.slice(
+      source.indexOf("async function handleStartCampaign"),
+      source.indexOf("async function handleCancelCampaign"),
+    );
+    expect(start).toContain("agreedCampaignKey !== consentKey(campaign)) return;");
+    const clearAt = start.indexOf("agreedCampaignKey = null;");
+    const awaitAt = start.indexOf("await startCampaign(");
+    expect(clearAt).toBeGreaterThan(-1);
+    expect(clearAt).toBeLessThan(awaitAt);
+    expect(source).toContain("description={campaignConsentText(campaign)}");
+    expect(source).toContain("disabled={busy || agreedCampaignKey !== consentKey(campaign)}");
+    expect(source).toContain("{#each campaign.notes as line");
   });
 
   it("wires campaign-updated live subscription, launch consent, and Start/Cancel/Land controls", () => {
@@ -598,5 +620,25 @@ describe("CampaignsMatrixPanel", () => {
   it("passes candidate worktree_path into ephemeral compare helpers", () => {
     expect(source).toContain("getBestOfNCandidateCompareFiles(repo, race.base_oid, row.branch, worktreePath)");
     expect(source).toContain("getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch, undefined, worktreePath)");
+  });
+
+  it("offers Continue, with a fresh consent, for a campaign waiting for the person's commit", () => {
+    const actions = source.slice(source.indexOf('{#if campaign.status === "pending" || campaign.status === "waiting"}'));
+    expect(actions.slice(0, actions.indexOf("</button>"))).toContain('data-testid="campaign-start-btn"');
+    expect(actions.slice(0, actions.indexOf("</button>"))).toContain("disabled={busy || agreedCampaignKey !== consentKey(campaign)}");
+    expect(source).toContain('campaign.status === "waiting" ? "Continue" : "Start"');
+    expect(source).toMatch(
+      /\{#if campaign\.status === "pending" \|\| campaign\.status === "waiting"\}\s*<Checkbox[\s\S]*?testId="campaign-consent-checkbox"/,
+    );
+  });
+
+  it("says on a candidate's row why it was not given the permission to edit", () => {
+    expect(source).toMatch(
+      /\{#if c\.edits_withheld\}\s*<div[^>]*data-testid="candidate-edits-withheld">\s*Not given permission to edit without asking, because \{c\.edits_withheld\}\./,
+    );
+    const race = makeRace();
+    race.candidates[0]!.edits_withheld = "Git would run a filter";
+    const rows = syncMatrixWithRaceUpdate({ [race.id]: makeMatrix(race) }, race)[race.id]!.rows;
+    expect(rows[0]!.edits_withheld).toBe("Git would run a filter");
   });
 });

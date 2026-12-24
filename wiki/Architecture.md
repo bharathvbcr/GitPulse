@@ -133,7 +133,7 @@ flowchart LR
 | `waylode-hook` | Host hook JSON on stdin/stdout | Agent hook dispatcher (legacy alias `gitpulse-hook`); failures report no decision and leave host permissions in control, except a bare invocation with no subcommand, which exits 2 (blocks) so a host that drops the hook's arguments cannot read it as allow. |
 | `waylode-ptyd` | Unix socket to the app | Unix terminal host (protocol 5, legacy alias `gitpulse-ptyd`): holds PTY terminal sessions on Unix (`#[cfg(unix)]`) so shells and TUI agents survive app restarts or crashes. See [Terminal host](https://github.com/bharathvbcr/GitPulse/blob/main/docs/TERMINAL_HOST.md). |
 | `waylode-worktree` | CLI (`--json` or text) | Standalone zero-copy worktree & `--cone` sparse-checkout orchestrator, `StackedStore` (`delta.sqlite`) overlay sync, `land-batch` merge train, ODB `proposals`, and `<git-common-dir>/gitpulse/lanes/` multi-agent coordination CLI. See [Zero-copy agentic worktrees](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ZERO_COPY_AGENTIC_WORKTREES.md). |
-| `waylode-rustc` | `RUSTC_WRAPPER` | Two-stage Blake3 + `.d` dep-info / `# env-dep:` Rust compiler cache materializing artifacts via APFS `clonefile` / Linux `FICLONE` from `<git-common-dir>/gitpulse/build-cache/`. |
+| `waylode-rustc` | `RUSTC_WRAPPER` | Two-stage Blake3 + `.d` dep-info / `# env-dep:` Rust compiler cache materializing artifacts via APFS `clonefile` / Linux `FICLONE` from a per-user cache folder. Bundled with the app and used by agent terminals. |
 
 ```sh
 wayloded --interval 300 /path/to/repo

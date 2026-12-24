@@ -169,6 +169,14 @@ const ALLOWED: &[(&str, &str)] = &[
          1 MiB cap; it was `child.output()`, unbounded",
     ),
     (
+        "src/build_cache.rs",
+        "`waylode-rustc` `RUSTC_WRAPPER`: invokes the underlying `rustc` binary \
+         directly on compiler probes (`-vV`), passthroughs, and cache misses via \
+         `procguard::LockedSpawn`. Holding a git descriptor-gate permit or \
+         imposing a short command timeout/output cap would break long Cargo \
+         compilations",
+    ),
+    (
         "src/secrets/run.rs",
         "the kingfisher secret scanner: `scrubbed_command` builds a `Command` \
          with `env_clear()` and a scrubbed environment, which the git seam's \
@@ -746,6 +754,32 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
         1,
         Outside::Definition,
         "the definition of the detached spawn",
+    ),
+    (
+        "src/build_cache.rs",
+        ".output_locked(",
+        1,
+        Outside::Passthrough,
+        "`waylode-rustc` asks the compiler cargo named for its version (`-vV`) and waits for it; \
+         it is cargo's build step, in cargo's process group or job, and ends with the build",
+    ),
+    (
+        "src/build_cache.rs",
+        ".spawn_locked(",
+        1,
+        Outside::Passthrough,
+        "`waylode-rustc` runs the compile it stands for: stdin and stdout inherited, stderr \
+         forwarded as it arrives, waited for and its status returned, so cargo's own \
+         interruption and jobserver reach it",
+    ),
+    (
+        "src/build_cache.rs",
+        ".status_locked(",
+        1,
+        Outside::Passthrough,
+        "Windows only: `waylode-rustc` hands an invocation it does not cache to the compiler or \
+         the person's own wrapper with inherited stdio and waits for it (Unix replaces itself \
+         with `exec`)",
     ),
     (
         "src/terminal/mod.rs",

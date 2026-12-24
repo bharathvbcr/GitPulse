@@ -48,6 +48,18 @@ fn check_web(raw: &str) -> Result<Url, String> {
     ))
 }
 
+/// What an agent's request may open: this machine's own addresses, whatever the
+/// person's setting is. A string check, with no name looked up and nothing
+/// connected to.
+pub fn check_agent_url(raw: &str) -> Result<Url, String> {
+    check_loopback(raw).map_err(|why| {
+        format!(
+            "Agents can open local addresses only; the person can open this page themselves in \
+             a Browser session in the dock: {why}"
+        )
+    })
+}
+
 /// Why a URL was refused, or `Ok` with the parsed URL.
 pub fn check_loopback(raw: &str) -> Result<Url, String> {
     let url = Url::parse(raw).map_err(|e| format!("{raw:?} is not a URL: {e}"))?;
@@ -189,6 +201,27 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("not a loopback address"), "{why}");
+    }
+
+    #[test]
+    fn an_agent_opens_local_addresses_only() {
+        for url in [
+            "http://localhost:5173/",
+            "http://127.0.0.1:8080/",
+            "http://[::1]/",
+        ] {
+            assert!(check_agent_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "https://example.com/",
+            "http://10.0.0.1/",
+            "http://localhost.example.com/",
+            "http://localhost@example.com/",
+            "file:///etc/passwd",
+        ] {
+            let why = check_agent_url(url).unwrap_err();
+            assert!(why.contains("themselves"), "{url}: {why}");
+        }
     }
 
     #[test]

@@ -810,8 +810,8 @@ pub(crate) mod sys {
         sids
     }
 
-    /// The SID a `TOKEN_USER` or `TOKEN_OWNER` class names: both are one
-    /// structure whose first field points at the SID stored after it.
+    /// The SID a `TOKEN_USER`, `TOKEN_OWNER` or `TOKEN_MANDATORY_LABEL` class
+    /// names: each begins with a pointer to the SID stored after it.
     fn token_sid(process: *mut c_void, class: u32) -> Option<Vec<u8>> {
         let mut token: *mut c_void = std::ptr::null_mut();
         // SAFETY: `process` is a live handle or the current-process pseudo
@@ -843,6 +843,30 @@ pub(crate) mod sys {
         // alignment requirement.
         let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), used) };
         sid_in_token_user(bytes)
+    }
+
+    /// Who a process is to Windows' access checks: the account its token
+    /// names (`TokenUser`) and the integrity level it runs at
+    /// (`TokenIntegrityLevel`), each as SID bytes. The desktop mailbox
+    /// accepts the other end of its pipe only when both match.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct Principal {
+        pub(crate) user: Vec<u8>,
+        pub(crate) integrity: Vec<u8>,
+    }
+
+    /// `TOKEN_INFORMATION_CLASS::TokenIntegrityLevel`: a
+    /// `TOKEN_MANDATORY_LABEL`, which also begins with the SID pointer.
+    const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+
+    /// The [`Principal`] of `pid`, or `None` when its token cannot be read
+    /// (the process is gone, or it is not ours to ask about).
+    pub(crate) fn principal_of(pid: u32) -> Option<Principal> {
+        let process = open(pid, QUERY_LIMITED).ok()?;
+        Some(Principal {
+            user: token_sid(process.0, TOKEN_USER)?,
+            integrity: token_sid(process.0, TOKEN_INTEGRITY_LEVEL)?,
+        })
     }
 
     pub(crate) fn owner_of(handle: &Handle) -> Owner {
