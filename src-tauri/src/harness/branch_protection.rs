@@ -180,8 +180,17 @@ fn words_of<'a>(tokens: &'a [ShellToken<'_>]) -> Vec<&'a str> {
     while let Some(tok) = tokens.get(idx) {
         idx += if tok.is_redirect { 2 } else { 1 };
         let mut word = tok.text.as_str();
-        if !tok.quoted && !word.contains('(') {
-            word = word.trim_end_matches(')');
+        // A quoted span ends in its quote, so a raw word that ends in `)` ends
+        // in one the shell reads as the subshell's, whatever was quoted before
+        // it: `(cd 'C:\there')`. A `\)` is a literal one and stays.
+        let mut raw = tok.raw;
+        while !word.contains('(')
+            && word.ends_with(')')
+            && raw.ends_with(')')
+            && !raw[..raw.len() - 1].ends_with('\\')
+        {
+            word = &word[..word.len() - 1];
+            raw = &raw[..raw.len() - 1];
         }
         if !tok.is_redirect && (tok.quoted || !word.is_empty()) {
             words.push(word);
@@ -1370,6 +1379,33 @@ mod tests {
         assert!(gate_shell_command(here, "git -C store.git branch -D main").is_none());
     }
 
+    /// The `)` that closes a subshell is not part of the word before it,
+    /// quoted or not. A Windows path is always quoted, and a folder read as
+    /// `C:\\there)` is one that cannot be found.
+    #[test]
+    fn a_subshells_closing_paren_is_dropped_after_a_quoted_word_too() {
+        let words = |clause: &str| -> Vec<String> {
+            let tokens = super::super::scan_shell_tokens(clause);
+            words_of(&tokens).into_iter().map(str::to_owned).collect()
+        };
+        assert_eq!(words("cd there)"), ["cd", "there"]);
+        assert_eq!(words(r"cd 'C:\a b\there')"), ["cd", r"C:\a b\there"]);
+        assert_eq!(words("cd \"/a b/there\")"), ["cd", "/a b/there"]);
+        assert_eq!(
+            words("git branch -D 'mine'))"),
+            ["git", "branch", "-D", "mine"]
+        );
+        // Quoted or escaped, it is the name's own.
+        assert_eq!(
+            words("git branch -D 'mine)'"),
+            ["git", "branch", "-D", "mine)"]
+        );
+        assert_eq!(
+            words(r"git branch -D mine\)"),
+            ["git", "branch", "-D", "mine)"]
+        );
+    }
+
     /// Each line is run by a real shell afterwards, where there is one, to see
     /// that it deletes the branch the gate judged it for.
     #[test]
@@ -1435,7 +1471,10 @@ mod tests {
         // background, a command that did not run, a folder left again.
         for line in [
             "(cd {o}); git branch -D mine",
+            // Quoted as a Windows path always is, on every platform.
+            "(cd \"{o}\"); git branch -D mine",
             "(git branch -D mine)",
+            "(git branch -D 'mine')",
             "cd {o} | cat; git branch -D mine",
             "cd {o} && true & git branch -D mine; wait",
             "true || cd {o}; git branch -D mine",
