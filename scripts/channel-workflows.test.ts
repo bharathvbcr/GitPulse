@@ -87,6 +87,21 @@ describe("the signing key", () => {
     expect(code(sign)).not.toMatch(/\n\s{4}secrets:/);
   });
 
+  it("keeps the GPG release key to the same two signing jobs", () => {
+    const keyJobs = [
+      ["sign-installers.yml", sign, "sign"],
+      ["release.yml", release, "sign-manifests"],
+    ] as const;
+    for (const name of all) {
+      if (!keyJobs.some(([file]) => file === name)) expect(code(read(name)), name).not.toMatch(/GPG_PRIVATE_KEY|GPG_PASSPHRASE/);
+    }
+    for (const [name, yaml, id] of keyJobs) {
+      const text = code(yaml);
+      expect(text.replace(code(job(yaml, id)), ""), `${name} outside its ${id} job`).not.toMatch(/secrets\.GPG_/);
+      expect([...text.matchAll(/secrets\.GPG_\w+/g)].map((m) => m[0]).sort(), name).toEqual(["secrets.GPG_PASSPHRASE", "secrets.GPG_PRIVATE_KEY"]);
+    }
+  });
+
   it("is read in release.yml's sign-manifests job under the same rules as the sign job", () => {
     // Read-only token, no cache restored into the job that holds the key, no
     // dependency install scripts, no persisted checkout credentials, and the

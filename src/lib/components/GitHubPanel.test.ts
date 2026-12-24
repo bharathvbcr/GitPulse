@@ -218,6 +218,13 @@ describe("GitHubPanel keys its loads on the repository, not on every repoStore p
     // loadPrOrder runs synchronously inside that effect up to its first await.
     const load = source.slice(source.indexOf("async function loadPrOrder"), source.indexOf("await invoke<PrOrderReport>"));
     expect(load).not.toContain("$repoStore");
+    // No per-run teardown: a re-run for a fresh but equal listing (the cached
+    // context replaced by the loaded one) cancelled the load and the memo hit
+    // started none, so "loading" stuck. The load runs untracked, and only the
+    // panel's own teardown cancels it.
+    expect(effect).toContain("untrack(() => void loadPrOrder());");
+    expect(effect).not.toContain("return () =>");
+    expect(source).toContain("$effect(() => () => prOrderGuard?.cancel());");
   });
 
   it("hands child panels a repository key that notifies only on a switch", () => {

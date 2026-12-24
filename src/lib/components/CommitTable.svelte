@@ -833,6 +833,11 @@
     // store keeps that identity across selection and detail publishes, and a
     // slice already present costs no IPC (requestViewportRange skips it).
     void filteredRows;
+    // A load aborts the slice in flight at its start, and a reload that finds
+    // nothing changed keeps every row identity: only its settling says the
+    // aborted range still needs asking for. Re-asking for a present range is
+    // free (see above).
+    void graphLoading;
     if (!handle || !path) return;
     const count = Math.max(1, endIndex - startIndex);
     void graphStore.requestViewportRange(startIndex, count, path);

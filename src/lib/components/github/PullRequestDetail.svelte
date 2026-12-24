@@ -410,6 +410,18 @@
     untrack(() => void load());
   });
 
+  // An override is consent to merge past one head's preflight. When the
+  // reviewed head moves (an in-place reload after a push), the consent and
+  // its reason do not carry over to commits the reader has not seen.
+  const detailHead = $derived(detail?.head_oid ?? "");
+  $effect(() => {
+    void detailHead;
+    untrack(() => {
+      overridePreflight = false;
+      overrideReason = "";
+    });
+  });
+
   const open = $derived(detail?.state === "OPEN");
   const checks = $derived(detail?.checks ?? []);
   const effectivePrOrder = $derived(sharedPrOrder !== undefined ? sharedPrOrder : prOrder);
@@ -496,6 +508,14 @@
     let latestPreflight = preflight;
     if (!latestPreflight) {
       latestPreflight = await loadPreflight();
+      // No report and no error means another read (an in-place reload for a
+      // moved listing) superseded this one: that is "not checked yet", not
+      // "not blocked". Ask once more, and stop if it is superseded again.
+      if (!latestPreflight && !preflightError) latestPreflight = await loadPreflight();
+      if (!latestPreflight && !preflightError) {
+        actionError = "The preflight check was still being refreshed. Try Merge again.";
+        return;
+      }
     }
     const hasConflict = latestPreflight?.mergeability.state === "conflict";
     const hasStaleHead =

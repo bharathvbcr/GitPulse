@@ -340,6 +340,9 @@ describe("CommitTable store publishes", () => {
     // A same-handle reload resets the window to slice 0: the rows' identity
     // keeps that re-request, which the whole-store read used to do by accident.
     expect(effect).toContain("void filteredRows;");
+    // A load aborts the slice in flight, and an unchanged reload keeps every
+    // row identity: the load settling is what re-asks for the aborted range.
+    expect(effect).toContain("void graphLoading;");
   });
 
   it("re-measures the lane gutter and scroll landing from strictly-equal inputs", () => {

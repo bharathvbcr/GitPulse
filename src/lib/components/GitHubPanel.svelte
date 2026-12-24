@@ -336,8 +336,8 @@
   );
 
   async function loadPrOrder(): Promise<PrOrderReport | null> {
-    // Read before the first await, so the effect below that calls this tracks
-    // it: the repository key, never the whole store.
+    // The repository key, never the whole store: a caller that runs this
+    // inside an effect would otherwise track every repoStore publish.
     const repoPath = $currentRepoPath;
     if (!repoPath || !ctx || ctx.pull_requests.length === 0) {
       prOrder = null;
@@ -370,10 +370,11 @@
   }
 
   // The memo below returns early on an unchanged signature, and Svelte runs
-  // the teardown before every re-run: a re-run on an unrelated repoStore
-  // publish cancelled the load in flight and the memo hit started none,
-  // leaving "loading" on for good. Only the repository key and the listing
-  // re-run it now.
+  // an effect's teardown before every re-run, so this effect has none: a
+  // re-run for a fresh but equal listing (a cached context replaced by the
+  // loaded one, a background refresh) would cancel the load in flight and the
+  // memo hit would start none, leaving "loading" on for good. `loadPrOrder`
+  // cancels its own predecessor; the panel's teardown cancels the last one.
   $effect(() => {
     const repoPath = $currentRepoPath;
     const prs = ctx?.pull_requests ?? [];
@@ -386,11 +387,9 @@
     const sig = `${repoPath}|${prs.map((p) => `${p.number}:${p.updated_at}`).join(",")}`;
     if (sig === lastPrOrderSig) return;
     lastPrOrderSig = sig;
-    void loadPrOrder();
-    return () => {
-      prOrderGuard?.cancel();
-    };
+    untrack(() => void loadPrOrder());
   });
+  $effect(() => () => prOrderGuard?.cancel());
   /**
    * The canonical run list for everything on screen.
    *

@@ -118,3 +118,21 @@ describe("PullRequestDetail background freshness", () => {
     }
   });
 });
+
+describe("PullRequestDetail merge consent across an in-place reload", () => {
+  const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+
+  it("drops a ticked override when the reviewed head moves", () => {
+    expect(source).toContain('const detailHead = $derived(detail?.head_oid ?? "");');
+    const start = source.indexOf("void detailHead;");
+    const effect = source.slice(start, source.indexOf("\n  });\n", start));
+    expect(effect).toContain("overridePreflight = false;");
+    expect(effect).toContain('overrideReason = "";');
+  });
+
+  it("reads a superseded preflight as not checked, never as not blocked", () => {
+    const merge = source.slice(source.indexOf("async function merge()"), source.indexOf("const hasConflict ="));
+    expect(merge).toContain("if (!latestPreflight && !preflightError) latestPreflight = await loadPreflight();");
+    expect(merge).toMatch(/if \(!latestPreflight && !preflightError\) \{\n\s+actionError = [^\n]+\n\s+return;/);
+  });
+});
