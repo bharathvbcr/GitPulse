@@ -919,6 +919,16 @@
     }
   }
 
+  /**
+   * Select a path a mutation just produced. In a worktree shown by override
+   * the store's selection belongs to the repository in front, so without the
+   * host's own handler there is nowhere correct to select it.
+   */
+  function chooseMutated(path: string, overrideRepoPath: string | null) {
+    if (overrideRepoPath !== null && typeof onSelectFile !== "function") return;
+    chooseFile(path);
+  }
+
   function openHtmlInMode(path: string, mode: HtmlViewMode) {
     if (mode === "preview") {
       consumeReveal(path);
@@ -1188,7 +1198,7 @@
     );
     if (!created) return;
     await loadFiles(repo, true);
-    chooseFile(created);
+    chooseMutated(created, scope.repoPath);
   }
 
   async function createNewFolder(parentDir: string = "") {
@@ -1239,7 +1249,7 @@
     // worktree shown by override.
     const selected = scope.repoPath === null ? $repoStore.selectedFilePath : null;
     await loadFiles(repo, true);
-    if (row.kind === "file") chooseFile(to);
+    if (row.kind === "file") chooseMutated(to, scope.repoPath);
     else if (selected && isAtOrUnder(selected, row.path)) chooseFile(remapPath(selected, row.path, to));
   }
 

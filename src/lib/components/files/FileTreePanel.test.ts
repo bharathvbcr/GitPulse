@@ -291,6 +291,14 @@ describe("FileTreePanel source contracts", () => {
     expect(functionBody(source, "untrackedIn")).toContain('invoke<FileStatus[]>("cmd_get_status", { repoPath: repo })');
   });
 
+  it("does not select a created or renamed path in the front repository's store for a worktree shown by override", () => {
+    const guard = functionBody(source, "chooseMutated");
+    expect(guard).toContain('if (overrideRepoPath !== null && typeof onSelectFile !== "function") return;');
+    expect(guard.indexOf("return;")).toBeLessThan(guard.indexOf("chooseFile(path)"));
+    expect(functionBody(source, "createNewFile")).toContain("chooseMutated(created, scope.repoPath);");
+    expect(functionBody(source, "movePath")).toContain('if (row.kind === "file") chooseMutated(to, scope.repoPath);');
+  });
+
   it("offers no index action or discard on a worktree shown by override", () => {
     for (const name of ["stageFile", "unstageFile", "discardFile"]) {
       const body = functionBody(source, name);
