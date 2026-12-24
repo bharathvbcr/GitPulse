@@ -46,7 +46,9 @@
   }
 
   const customizableBindings = $derived.by(() => {
-    const _state = $keymapStore;
+    // Read for the dependency: chords come from keymapStore's methods, which
+    // the compiler cannot see, so a rebind must re-run this through the store.
+    void $keymapStore;
     const os = $hostPlatform.os;
     return UNIFIED_ACTION_CATALOG.filter(
       (spec) => !spec.feature || featureReason(spec.feature, $featureStore.disabled) === undefined,
@@ -146,7 +148,9 @@
   // rebinds and unbinds appear immediately; static entries cover only surface-local
   // or OS-level bindings outside the managed catalog.
   function shortcutCategories(os: HostOS): ShortcutCategory[] {
-    const _state = $keymapStore;
+    // Read for the dependency: chords come from keymapStore's methods, which
+    // the compiler cannot see, so a rebind must re-run this through the store.
+    void $keymapStore;
     const derivedViewRows = [
       ...viewShortcutRows(os, $featureStore.disabled),
     ].map((row) => ({
