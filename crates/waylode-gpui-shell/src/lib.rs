@@ -14,6 +14,12 @@
 //! - measuring repeated-run latency, resident memory, and idle CPU against a
 //!   Tauri-equivalent JSON IPC baseline (`bench`).
 
+/// The test home, set up before `main`: this target links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[cfg(test)]
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
 pub mod bench;
 pub mod bridge;
 pub mod handle;

@@ -15,9 +15,11 @@ use super::client::{
     self, NotAskedReason, Outcome, UnavailableReason, MAX_PAYLOAD_BYTES, SCHEMA_VERSION,
     SOCKET_ENV, SOCKET_RELATIVE_TO_HOME,
 };
+#[cfg(unix)]
+use super::record::Appended;
 use super::record::{
-    self, Appended, Store, ADMISSION_NOT_ADMITTED, MAX_DAY_FILE_BYTES, MAX_RECORD_BYTES,
-    MAX_STORE_BYTES, RECORD, RECORD_VERSION, STORE_RELATIVE_TO_HOME,
+    self, Store, ADMISSION_NOT_ADMITTED, MAX_DAY_FILE_BYTES, MAX_RECORD_BYTES, MAX_STORE_BYTES,
+    RECORD, RECORD_VERSION, STORE_RELATIVE_TO_HOME,
 };
 
 const WIRE_SCHEMA_JSON: &str = include_str!("../../../contracts/lappi.wire.schema.json");
@@ -87,14 +89,30 @@ struct NotAskedVector {
 
 #[derive(Deserialize)]
 struct RecordOverCap {
+    #[cfg(unix)]
     line_bytes: usize,
     max_record_bytes: usize,
 }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 struct FileCap {
     existing_bytes: u64,
     append_bytes: usize,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+struct StoreAccounting {
+    files: Vec<AccountedFile>,
+    counted_bytes: u64,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+struct AccountedFile {
+    path: String,
+    bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -106,8 +124,12 @@ struct HeldOutPathCase {
 #[derive(Deserialize)]
 struct CapErrorVectors {
     record_over_cap: RecordOverCap,
+    #[cfg(unix)]
     day_file_over_cap: FileCap,
+    #[cfg(unix)]
     store_over_cap: FileCap,
+    #[cfg(unix)]
+    store_accounting: StoreAccounting,
     held_out_path_cases: Vec<HeldOutPathCase>,
 }
 
@@ -166,7 +188,9 @@ struct PrTriageReplyVector {
 
 #[derive(Deserialize)]
 struct PrTriageCallerRecordVector {
+    #[cfg(unix)]
     name: String,
+    #[cfg(unix)]
     record: serde_json::Value,
 }
 
@@ -431,6 +455,21 @@ fn rust_lappi_store_matches_canonical_golden_cap_and_held_out_vectors() {
         assert_eq!(
             day_store.append("2026-10-06", &day_line).expect("append"),
             Appended::Dropped("day_file_over_cap")
+        );
+
+        // Every regular file directly in the folder counts, as in the Go writer.
+        let counted = tempfile::tempdir().expect("tempdir");
+        for file in &caps.store_accounting.files {
+            let path = counted.path().join(&file.path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::File::create(&path)
+                .expect("create")
+                .set_len(file.bytes)
+                .expect("set_len");
+        }
+        assert_eq!(
+            dc_lappi::record::scan_store(counted.path()).expect("scan"),
+            caps.store_accounting.counted_bytes
         );
 
         // Store over cap (> 256 MiB).

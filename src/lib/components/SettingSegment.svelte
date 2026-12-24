@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
-<script lang="ts" generics="T extends string">
+<script lang="ts" generics="T extends string | number">
   /**
    * One owner for the settings segmented control. Five preferences now use
    * this shape; hand-writing each one is how `aria-pressed` and `data-active`

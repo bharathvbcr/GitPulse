@@ -53,6 +53,7 @@ pub struct BinariesSummary {
     pub waylode_version: String,
     pub devmap: BinaryVersionInfo,
     pub manvi: BinaryVersionInfo,
+    pub helper_downloads: crate::cli::doctor::HelperDownloads,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,8 +89,6 @@ pub struct StorageHygieneSummary {
     pub cache_wiring_status: String,
     #[serde(default)]
     pub snapshot_fallback_count: u64,
-    #[serde(default)]
-    pub lru_eviction_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -175,14 +174,17 @@ impl RedactionContext {
 }
 
 /// Wave-3 IPC entry point (registered in `lib.rs` at Wave-3 integration).
+///
+/// Returns the bundle and writes nothing. The webview names no path here: a
+/// path argument let any script in the page create directories and overwrite any
+/// file the user can write. Settings saves the returned JSON as a download.
 #[tauri::command(async)]
 pub async fn cmd_export_diagnostics_bundle(
     repo_path: Option<String>,
-    output_path: Option<String>,
 ) -> Result<DiagnosticsBundleReceipt, IpcError> {
     tokio::task::spawn_blocking(move || {
         crate::ipc_error::run_command_as(Some("cmd_export_diagnostics_bundle"), move || {
-            export_diagnostics_bundle(repo_path.as_deref(), output_path.as_deref())
+            export_diagnostics_bundle(repo_path.as_deref(), None)
         })
     })
     .await
@@ -197,8 +199,10 @@ pub fn build_diagnostics_bundle(repo_path: Option<&str>) -> DiagnosticsBundle {
 }
 
 /// Collects, redacts, and optionally writes the bundle to `output_path`
-/// (`.zip` writes a valid PKZIP archive; any other path writes UTF-8 JSON).
-pub fn export_diagnostics_bundle(
+/// (`.zip` writes a valid PKZIP archive; any other path writes UTF-8 JSON). The path
+/// is one the app chose, such as the crash reporter's own directory; no IPC command
+/// passes a caller's.
+pub(crate) fn export_diagnostics_bundle(
     repo_path: Option<&str>,
     output_path: Option<&str>,
 ) -> Result<DiagnosticsBundleReceipt, CommandError> {
@@ -310,6 +314,7 @@ fn collect_live_inputs(repo_path: Option<&str>) -> DiagnosticsBundle {
             path: tools.manvi.path,
             detail: tools.manvi.stale_config.or(tools.manvi.reason),
         },
+        helper_downloads: crate::cli::doctor::helper_downloads(),
     };
 
     let sys = crate::sysload::status();
@@ -407,7 +412,6 @@ fn collect_hygiene() -> StorageHygieneSummary {
     let budget = crate::storage::hygiene::global::clone_budget();
     let cache_wiring_status = crate::terminal::cache_wiring_status().to_owned();
     let snapshot_fallback_count = crate::engine::cow_clone::snapshot_fallback_count();
-    let lru_eviction_count = crate::engine::cow_clone::lru_eviction_count();
     match crate::storage::hygiene::cache_inventory() {
         Ok(inv) => {
             let total_bytes: u64 = inv.entries.iter().filter_map(|e| e.bytes).sum();
@@ -420,7 +424,6 @@ fn collect_hygiene() -> StorageHygieneSummary {
                 cache_error: None,
                 cache_wiring_status,
                 snapshot_fallback_count,
-                lru_eviction_count,
             }
         }
         Err(err) => StorageHygieneSummary {
@@ -432,7 +435,6 @@ fn collect_hygiene() -> StorageHygieneSummary {
             cache_error: Some(err.into_message()),
             cache_wiring_status,
             snapshot_fallback_count,
-            lru_eviction_count,
         },
     }
 }
@@ -511,13 +513,12 @@ pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, u
     });
     let auth_header_re = AUTH_HEADER_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(x-api-key|x-auth-token|x-access-token|authorization)\s*([:=])\s*[^\s,;]+",
+            r"(?i)\b(x-api-key|x-auth-token|x-access-token|private-token|authorization)\s*([:=])\s*[^\s,;]+",
         )
         .expect("valid header regex")
     });
     let url_cred_re = URL_CRED_RE.get_or_init(|| {
-        Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
-            .expect("valid url cred regex")
+        Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s@]+)@").expect("valid url cred regex")
     });
     let query_secret_re = QUERY_SECRET_RE.get_or_init(|| {
         Regex::new(r"(?i)([?&](?:token|api_key|apikey|access_token|secret|password|auth)=)[^&#\s]+")
@@ -775,6 +776,7 @@ mod tests {
                     path: Some(r"C:\Users\bob_win\bin\manvi.exe".to_owned()),
                     detail: Some("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload.sig123".to_owned()),
                 },
+                helper_downloads: crate::cli::doctor::helper_downloads(),
             },
             host_load: HostLoadSummary {
                 platform: "advise".to_owned(),
@@ -804,7 +806,6 @@ mod tests {
                 cache_error: Some("password=mySuperSecretPassword123".to_owned()),
                 cache_wiring_status: "active".to_owned(),
                 snapshot_fallback_count: 1,
-                lru_eviction_count: 2,
             },
             mcp_health: McpHealthSummary {
                 protocol_version: "2024-11-05".to_owned(),
@@ -916,6 +917,7 @@ mod tests {
                         path: None,
                         detail: None,
                     },
+                    helper_downloads: crate::cli::doctor::helper_downloads(),
                 },
                 host_load: HostLoadSummary {
                     platform: "governed".to_owned(),
@@ -942,7 +944,6 @@ mod tests {
                     cache_error: None,
                     cache_wiring_status: "unavailable".to_owned(),
                     snapshot_fallback_count: 0,
-                    lru_eviction_count: 0,
                 },
                 mcp_health: McpHealthSummary {
                     protocol_version: "2024-11-05".to_owned(),
@@ -967,5 +968,45 @@ mod tests {
             &RedactionContext::default(),
         );
         assert!(export_bundle_with_target(&bundle, Some("../escape.json")).is_err());
+    }
+
+    #[test]
+    fn scrub_diagnostics_text_redacts_private_token_and_single_token_url_without_corrupting_emails()
+    {
+        let ctx = RedactionContext::default();
+        let input = concat!(
+            "PRIVATE-TOKEN: glpat-superSecret123456\n",
+            "private-token=glpat-anotherSecret789\n",
+            "clone https://glpat-urlTokenOnly999@gitlab.com/org/repo.git failed\n",
+            "clone https://bob:mySecretPass42@github.com/org/repo.git failed\n",
+            "contact maintainer@example.com for support\n",
+        );
+        let (scrubbed, count, kinds) = scrub_diagnostics_text(input, &ctx);
+        assert!(count >= 4, "expected at least 4 redactions, got {count}");
+        assert!(kinds.contains(&"auth_header".to_owned()));
+        assert!(kinds.contains(&"url_credentials".to_owned()));
+        for secret in [
+            "glpat-superSecret123456",
+            "glpat-anotherSecret789",
+            "glpat-urlTokenOnly999",
+            "mySecretPass42",
+        ] {
+            assert!(
+                !scrubbed.contains(secret),
+                "leaked secret `{secret}` in:\n{scrubbed}"
+            );
+        }
+        assert!(
+            scrubbed.contains("https://[REDACTED]@gitlab.com/org/repo.git"),
+            "single-token URL userinfo must be redacted:\n{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("https://[REDACTED]@github.com/org/repo.git"),
+            "user:pass URL credentials must be redacted:\n{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("contact maintainer@example.com for support"),
+            "plain email address must not be corrupted:\n{scrubbed}"
+        );
     }
 }

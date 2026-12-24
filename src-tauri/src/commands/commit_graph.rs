@@ -11,7 +11,7 @@ use crate::graph::{
     SessionKey, SessionMetadata, SolvedCommitRow, SolvedGraph, SolvedGraphSession,
 };
 pub use crate::graph::{window_key_from_session, window_key_with_digest};
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::stack::StackedBranchNode;
 use std::path::Path;
 use std::sync::Arc;
@@ -66,9 +66,10 @@ pub fn commit_graph_slice(
         cache.get_by_handle(handle)
     };
     let Some(session) = session else {
-        return Err(CommandError::from(format!(
-            "graph session evicted: handle {handle} not found"
-        )));
+        return Err(CommandError::typed(
+            IpcErrorKind::GraphSessionEvicted,
+            format!("graph session evicted: handle {handle} not found"),
+        ));
     };
     Ok(session.slice(start_row, count))
 }
@@ -1498,6 +1499,36 @@ pub(super) fn graph_fetch_limit(max_commits: usize) -> usize {
 /// are found by the repair pass in [`stack_hierarchy`].
 const STACK_HISTORY_WINDOW: usize = 2000;
 
+/// Most rounds of the repair pass. A branch that needs more is counted as unresolved.
+const STACK_REPAIR_ROUNDS: usize = 8;
+
+/// The tips that the search for a parent of `node` goes past: its own, and those that
+/// only have branches which sit on `node` themselves. `on_tip` counts the branches on
+/// each tip.
+///
+/// Follows the child lists, so it costs one step for each branch above `node`. What is
+/// above two branches without a parent never overlaps: together, all the searches of
+/// one round take at most one step for each branch.
+fn tips_to_pass(
+    node: &StackedBranchNode,
+    by_name: &HashMap<&str, &StackedBranchNode>,
+    on_tip: &HashMap<&str, usize>,
+) -> HashSet<String> {
+    let mut above: HashMap<&str, usize> = HashMap::new();
+    let mut queue = vec![node];
+    while let Some(branch) = queue.pop() {
+        *above.entry(&branch.tip_commit_id).or_default() += 1;
+        let children = branch.child_branch_names.iter();
+        queue.extend(children.filter_map(|name| by_name.get(name.as_str()).copied()));
+    }
+    let own = node.tip_commit_id.as_str();
+    above
+        .into_iter()
+        .filter(|(tip, count)| *tip == own || on_tip.get(tip) == Some(count))
+        .map(|(tip, _)| tip.to_string())
+        .collect()
+}
+
 /// Limits on the stack's repair pass. `max_commits` bounds the commits one
 /// pass may emit; `deadline` bounds how long it may run.
 #[derive(Debug, Clone, Copy)]
@@ -1515,18 +1546,33 @@ impl StackWalkBudget {
     };
 }
 
+/// Resolves the local stack hierarchy for `repo_path` with production walk budgets.
+pub(crate) fn stack_hierarchy_for_repo(
+    repo_path: &str,
+) -> Result<crate::stack::StackHierarchyPayload, CommandError> {
+    #[cfg(test)]
+    if let Some(deadline) = STACK_DEADLINE.get() {
+        let budget = StackWalkBudget {
+            deadline,
+            ..StackWalkBudget::PRODUCTION
+        };
+        return stack_hierarchy(repo_path, STACK_HISTORY_WINDOW, budget);
+    }
+    stack_hierarchy(repo_path, STACK_HISTORY_WINDOW, StackWalkBudget::PRODUCTION)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Another deadline for [`stack_hierarchy_for_repo`] on this thread.
+    pub(crate) static STACK_DEADLINE: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[tauri::command(async)]
 pub async fn cmd_get_stack_hierarchy(
     repo_path: String,
 ) -> Result<crate::stack::StackHierarchyPayload, IpcError> {
-    off_thread(move || {
-        stack_hierarchy(
-            &repo_path,
-            STACK_HISTORY_WINDOW,
-            StackWalkBudget::PRODUCTION,
-        )
-    })
-    .await
+    off_thread(move || stack_hierarchy_for_repo(&repo_path)).await
 }
 
 pub(super) fn stack_hierarchy(
@@ -1581,70 +1627,123 @@ pub(super) fn stack_hierarchy(
     // parentless. A branch the pass could not finish (commit cap, deadline,
     // or a failed git) also stays parentless, but is COUNTED, so "we did not
     // get to it" never reads as "it sits on nothing".
-    let tip_oids: HashSet<String> = branch_tips.values().cloned().collect();
-    let candidates: Vec<&StackedBranchNode> = nodes
-        .iter()
-        .filter(|node| node.parent_branch_name.is_none() && node.branch_name != default_branch)
-        .collect();
+    //
+    // One round is the rule. A branch that is recorded further up can make another
+    // one necessary: once the branches above are placed, what is below them passes
+    // it over and looks for something further down.
+    let mut stop_at: HashSet<String> = branch_tips.values().cloned().collect();
     let mut unresolved_branches = 0;
     let mut cut_short = false;
-    let mut enriched = false;
-    if !candidates.is_empty() {
+    let mut settled: HashSet<String> = HashSet::new();
+    // Commits of whole histories that the tree was given, over all rounds.
+    let mut kept = 0usize;
+    let started = std::time::Instant::now();
+    for round in 0..=STACK_REPAIR_ROUNDS {
+        let candidates: Vec<&StackedBranchNode> = nodes
+            .iter()
+            .filter(|node| node.parent_branch_name.is_none() && node.branch_name != default_branch)
+            .filter(|node| !settled.contains(&node.branch_name))
+            .collect();
+        if candidates.is_empty() {
+            break;
+        }
+        let left = budget.deadline.saturating_sub(started.elapsed());
+        if round == STACK_REPAIR_ROUNDS || (round > 0 && left.is_zero()) {
+            cut_short = true;
+            unresolved_branches += candidates.len();
+            break;
+        }
         let tips: Vec<String> = candidates
             .iter()
             .map(|node| node.tip_commit_id.clone())
             .collect();
-        let started = std::time::Instant::now();
-        match GitReader::first_parent_pass(repo_path, &tips, budget.max_commits, budget.deadline) {
-            Ok(pass) => {
-                cut_short = pass.truncated();
-                for node in &candidates {
-                    let mut stop_at = tip_oids.clone();
-                    stop_at.remove(&node.tip_commit_id);
-                    let mut outcome = pass.chain(&node.tip_commit_id, &stop_at);
-                    // The commit cap is shared, and a pass is read newest
-                    // first across every tip, so one deep unrelated branch
-                    // can spend the cap before a shallow branch's fork point
-                    // is reached. The per-branch walks this pass replaced
-                    // would have placed that branch, so a chain the shared
-                    // cap cut gets its own pass over the time that is left.
-                    // Only reached once the shared cap is exhausted.
-                    if outcome == FirstParentChain::Unfinished && pass.truncated() {
-                        let left = budget.deadline.saturating_sub(started.elapsed());
-                        if !left.is_zero() {
-                            if let Ok(own) = GitReader::first_parent_pass(
-                                repo_path,
-                                std::slice::from_ref(&node.tip_commit_id),
-                                budget.max_commits,
-                                left,
-                            ) {
-                                outcome = own.chain(&node.tip_commit_id, &stop_at);
-                            }
-                        }
-                    }
-                    match outcome {
-                        FirstParentChain::Reached(chain) => {
-                            for edge in chain.windows(2) {
-                                // Never overwrite richer multi-parent data
-                                // already present from the global window.
-                                commit_parents
-                                    .entry(edge[1].clone())
-                                    .or_insert_with(|| vec![edge[0].clone()]);
-                            }
-                            enriched = true;
-                        }
-                        FirstParentChain::Rooted => {}
-                        FirstParentChain::Unfinished => unresolved_branches += 1,
+        let Ok(pass) = GitReader::first_parent_pass(repo_path, &tips, budget.max_commits, left)
+        else {
+            cut_short = true;
+            unresolved_branches += candidates.len();
+            break;
+        };
+        cut_short |= pass.truncated();
+        let mut enriched = false;
+        let by_name: HashMap<&str, &StackedBranchNode> = nodes
+            .iter()
+            .map(|node| (node.branch_name.as_str(), node))
+            .collect();
+        let mut on_tip: HashMap<&str, usize> = HashMap::new();
+        for node in &nodes {
+            *on_tip.entry(&node.tip_commit_id).or_default() += 1;
+        }
+        for node in &candidates {
+            if started.elapsed() > budget.deadline {
+                cut_short = true;
+                settled.insert(node.branch_name.clone());
+                unresolved_branches += 1;
+                continue;
+            }
+            let passed = tips_to_pass(node, &by_name, &on_tip);
+            for tip in &passed {
+                stop_at.remove(tip);
+            }
+            let mut outcome = pass.chain(&node.tip_commit_id, &stop_at);
+            // The commit cap is shared, and a pass is read newest
+            // first across every tip, so one deep unrelated branch
+            // can spend the cap before a shallow branch's fork point
+            // is reached. The per-branch walks this pass replaced
+            // would have placed that branch, so a chain the shared
+            // cap cut gets its own pass over the time that is left.
+            // Only reached once the shared cap is exhausted.
+            if outcome == FirstParentChain::Unfinished && pass.truncated() {
+                let left = budget.deadline.saturating_sub(started.elapsed());
+                if !left.is_zero() {
+                    if let Ok(own) = GitReader::first_parent_pass(
+                        repo_path,
+                        std::slice::from_ref(&node.tip_commit_id),
+                        budget.max_commits,
+                        left,
+                    ) {
+                        outcome = own.chain(&node.tip_commit_id, &stop_at);
                     }
                 }
             }
-            Err(_) => {
-                cut_short = true;
-                unresolved_branches = candidates.len();
+            stop_at.extend(passed.iter().cloned());
+            let chain = match outcome {
+                FirstParentChain::Reached(chain) => chain,
+                FirstParentChain::Rooted(chain) => {
+                    settled.insert(node.branch_name.clone());
+                    // It went past a branch only because that sits on this one as far
+                    // as is known. This history can be what was missing: with it, that
+                    // branch may turn out to be below. The tree has it from here on,
+                    // so there is nothing left to search.
+                    let below_it = chain.split_last().map_or(&[][..], |(_, below)| below);
+                    if !below_it.iter().any(|commit| passed.contains(commit)) {
+                        continue;
+                    }
+                    kept += chain.len();
+                    if kept > budget.max_commits {
+                        cut_short = true;
+                        unresolved_branches += 1;
+                        continue;
+                    }
+                    chain
+                }
+                FirstParentChain::Unfinished => {
+                    settled.insert(node.branch_name.clone());
+                    unresolved_branches += 1;
+                    continue;
+                }
+            };
+            for edge in chain.windows(2) {
+                // Never overwrite richer multi-parent data
+                // already present from the global window.
+                commit_parents
+                    .entry(edge[1].clone())
+                    .or_insert_with(|| vec![edge[0].clone()]);
             }
+            enriched = true;
         }
-    }
-    if enriched {
+        if !enriched {
+            break;
+        }
         nodes = StackTreeEngine::build_stack_hierarchy_with_metadata(
             &branch_tips,
             &commit_parents,

@@ -11,7 +11,6 @@ import {
   withTauriDevUrl,
 } from "./dev-port.mjs";
 import { applySigningIdentity } from "./macos-signing.mjs";
-import { stageWaylodeRustcSidecar } from "./waylode-rustc-sidecar.mjs";
 
 const repoRoot = defaultRepoRoot();
 const args = process.argv.slice(2);
@@ -32,7 +31,5 @@ if (isTauriDevArgs(args)) {
   if (notice) console.info(notice);
   args.splice(0, args.length, ...withTauriDevUrl(args, result.port));
 }
-
-stageWaylodeRustcSidecar({ repoRoot, args, env });
 
 spawnLocalBin(repoRoot, "tauri", args, env);

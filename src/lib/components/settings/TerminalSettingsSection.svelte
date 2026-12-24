@@ -137,6 +137,11 @@
       onchange={(next) => interfaceStore.setTerminalGpu(next)}
     />
     <Checkbox
+      label="Rust terminal engine (new terminals)"
+      checked={$interfaceStore.terminalRustEngine}
+      onchange={(next) => interfaceStore.setTerminalRustEngine(next)}
+    />
+    <Checkbox
       label="Screen-reader accessibility tree (VoiceOver)"
       checked={$interfaceStore.terminalScreenReader}
       onchange={(next) => interfaceStore.setTerminalScreenReader(next)}

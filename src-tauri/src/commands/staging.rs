@@ -4,6 +4,8 @@
 //! Index and commit commands: staging, selective patches, committing, discarding changes.
 
 use super::*;
+use crate::diff::IndexEntry;
+use crate::engine::discard;
 use crate::engine::git_writer::{CommitSessionContext, SecretPolicy};
 use crate::ipc_error::CommandError;
 
@@ -67,12 +69,14 @@ pub async fn cmd_change_index(
 pub async fn cmd_stage_selective_patch(
     repo_path: String,
     file_patch: FilePatch,
+    index_id: String,
 ) -> Result<(), IpcError> {
     off_thread(move || {
         // Paths and line contents are interpolated verbatim into the patch
         // text; validate before anything reaches `git apply`.
         PatchBuilder::validate_file_patch(&file_patch)?;
         let patch = PatchBuilder::build_selective_patch(&file_patch, true);
+        let shown = IndexEntry::shown_by(&file_patch, true, &index_id);
         // This is a mutating git action (index rewrite via `git apply
         // --cached`), so it goes through the same command gate as every
         // other mutation. The argv is the one
@@ -82,7 +86,7 @@ pub async fn cmd_stage_selective_patch(
         // would break the frontend contract — an allow proceeds silently, a
         // refusal surfaces as Err either way.
         guard(&repo_path, &GitWriter::apply_patch_to_index_argv())?;
-        GitWriter::apply_patch_to_index(&repo_path, &patch)
+        GitWriter::apply_patch_to_index(&repo_path, &patch, &shown)
     })
     .await
 }
@@ -91,12 +95,14 @@ pub async fn cmd_stage_selective_patch(
 pub async fn cmd_unstage_selective_patch(
     repo_path: String,
     file_patch: FilePatch,
+    index_id: String,
 ) -> Result<(), IpcError> {
     off_thread(move || {
         PatchBuilder::validate_file_patch(&file_patch)?;
         let patch = PatchBuilder::build_selective_patch(&file_patch, false);
+        let shown = IndexEntry::shown_by(&file_patch, false, &index_id);
         guard(&repo_path, &GitWriter::apply_patch_to_index_argv())?;
-        GitWriter::apply_patch_to_index(&repo_path, &patch)
+        GitWriter::apply_patch_to_index(&repo_path, &patch, &shown)
     })
     .await
 }
@@ -205,10 +211,65 @@ pub async fn cmd_discard_changes(
     file_path: String,
 ) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        // A folder's name says nothing about what is in it: each file is listed
+        // and judged, and they go to a stash entry instead of being removed.
+        if discard::is_folder(&repo_path, &file_path)? {
+            let files = discard::in_folder(&repo_path, &file_path)?;
+            let (verdicts, _) = discard::discard_with(
+                &repo_path,
+                &files,
+                |path, op| guard_file(&repo_path, path, op).map_err(CommandError::from),
+                |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
+            )?;
+            let policy = verdicts
+                .into_iter()
+                .reduce(strictest_verdict)
+                .ok_or("No files were evaluated")?;
+            return Ok(Guarded { policy, output: () });
+        }
         let op = discard_file_op(&repo_path, &file_path);
         let policy = guard_file(&repo_path, &file_path, op)?;
         GitWriter::discard_changes(&repo_path, &file_path)?;
         Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Lists what discarding this checkout's unstaged changes would take, for the
+/// person to confirm. With `new_only`, only the files that are not in Git.
+#[tauri::command(async)]
+pub async fn cmd_preview_discard(
+    repo_path: String,
+    new_only: bool,
+) -> Result<discard::DiscardPlan, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        discard::plan(&repo_path, new_only)
+    })
+    .await
+}
+
+/// Discards exactly the files the person confirmed, into one stash entry.
+/// Every file and the command are judged before anything is written.
+#[tauri::command(async)]
+pub async fn cmd_discard_changes_batch(
+    repo_path: String,
+    files: Vec<discard::ShownFile>,
+) -> Result<Guarded<discard::Discarded>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let (verdicts, output) = discard::discard_with(
+            &repo_path,
+            &files,
+            |file_path, op| guard_file(&repo_path, file_path, op).map_err(CommandError::from),
+            |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
+        )?;
+        let policy = verdicts
+            .into_iter()
+            .reduce(strictest_verdict)
+            .ok_or("No files were evaluated")?;
+        Ok(Guarded { policy, output })
     })
     .await
 }
@@ -232,8 +293,7 @@ pub async fn cmd_restore_file_from_commit(
         let _dest = crate::engine::git_cli::sandbox_join(&repo, &file_path)?;
         let argv_owned =
             GitWriter::restore_file_from_commit_argv(&commit_id, &file_path, use_parent)?;
-        let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
-        let cmd_policy = guard(&repo_path, &argv)?;
+        let cmd_policy = guard_argv(&repo_path, &argv_owned.line())?;
         let file_policy = guard_file(&repo_path, &file_path, "modify")?;
         let policy = strictest_verdict(cmd_policy, file_policy);
         let output = GitWriter::restore_file_from_commit(

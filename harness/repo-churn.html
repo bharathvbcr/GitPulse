@@ -24,6 +24,7 @@
       import { mount, unmount, tick } from "svelte";
       import { get } from "svelte/store";
       import { createChecks } from "./checks";
+      import { restackFixtures } from "./restackFixture";
       import { mockIPC } from "@tauri-apps/api/mocks";
 
       const params = new URLSearchParams(location.search);
@@ -70,11 +71,12 @@
         workflow_runs: [], runs_error: null, runs_truncated: false, releases: [], releases_truncated: false,
         releases_error: null, warnings: [], error: "" };
       const fixtures = {
+        ...restackFixtures,
         // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
         cmd_mavi_list: () => [],
         cmd_resolve_repo: (a) => ({ path: a.repoPath ?? a.path, name: "churn", is_bare: false }),
         // The missing-tool notice: no code index, devmap not installed.
-        cmd_codeintel_status: () => ({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture"}),
+        cmd_codeintel_status: () => ({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture",index_state:null,recovery_command:null}),
         cmd_tool_capability_refresh: () => null,
         cmd_external_tools_status: () => ({devmap:{tool:"devmap",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""},manvi:{tool:"manvi",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""}}),
         cmd_list_branches: () => [branch("main", "m1"), branch("feature/a", "a1")],
@@ -104,6 +106,8 @@
         cmd_repository_trust: () => ({ path: REPO, git_dir: `${REPO}/.git`, common_dir: `${REPO}/.git`, identity: "fixture", scope: "repository", worktrees: 2 }),
         cmd_task_view: () => ({ available: false, store_path: "", leases: [], error: "" }),
         cmd_worktree_task: () => null,
+        // The view's local facets arrive in one call, assembled from the per-facet fixtures here.
+        cmd_work_snapshot: async (a) => (await import("./workSnapshotFixture.ts")).workSnapshotFixture(fixtures, a),
         // The Remote panel asks which forge the origin remote names: github.com here.
         cmd_forge_discover: () => ({ kind: "git_hub", host: githubContext.host, owner: githubContext.owner, name: githubContext.repo, full_path: `${githubContext.owner}/${githubContext.repo}` }),
         cmd_github_context: () => new Promise((resolve) => { releaseContext = () => resolve(githubContext); }),

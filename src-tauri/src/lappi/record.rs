@@ -22,7 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::client::Outcome;
@@ -664,19 +664,22 @@ pub fn now_epoch_secs() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 struct PendingIndexEntry {
     key: String,
     record_id: String,
     recorded_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 struct PendingIndexFile {
     version: u32,
     entries: Vec<PendingIndexEntry>,
 }
 
+#[cfg(unix)]
 impl Default for PendingIndexFile {
     fn default() -> Self {
         Self {
@@ -705,7 +708,9 @@ impl PendingIndex {
     /// Maximum age before a pending PR triage entry expires without pairing.
     pub const TTL: Duration = Duration::from_secs(6 * 60 * 60);
     pub const FILENAME: &str = "pr_triage_pending.json";
+    #[cfg(unix)]
     const LOCK_FILENAME: &str = "pr_triage_pending.lock";
+    #[cfg(unix)]
     const FORMAT_VERSION: u32 = 1;
     #[cfg(unix)]
     const MAX_INDEX_FILE_BYTES: u64 = 1024 * 1024;
@@ -950,6 +955,9 @@ impl PendingIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dc_lappi::record::is_day;
+    #[cfg(unix)]
+    use dc_lappi::record::scan_store;
 
     #[cfg(unix)]
     #[test]
@@ -997,9 +1005,9 @@ mod tests {
 
     #[test]
     fn days_cannot_name_a_path() {
-        assert!(dc_lappi::is_day("2026-10-06"));
+        assert!(is_day("2026-10-06"));
         for bad in ["2026-10-6", "../../etc", "2026/10/06", "2026-10-06x", ""] {
-            assert!(!dc_lappi::is_day(bad), "{bad}");
+            assert!(!is_day(bad), "{bad}");
         }
     }
 
@@ -1047,11 +1055,12 @@ mod tests {
                 & 0o777,
             0o600
         );
-        assert_eq!(
-            dc_lappi::record::scan_store(&store_dir).expect("scan_store"),
-            0,
-            "pending index files must not count toward .jsonl bytes"
-        );
+        // Every file in a store folder counts toward its cap, which is why
+        // `Store::pending_index` keeps the index beside the folder, not in it.
+        let index_bytes = std::fs::metadata(writer.index_path())
+            .expect("index meta")
+            .len();
+        assert_eq!(scan_store(&store_dir).expect("scan_store"), index_bytes);
 
         let fresh = PendingIndex::new(store_dir.clone());
         assert_eq!(

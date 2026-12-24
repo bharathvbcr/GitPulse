@@ -13,6 +13,7 @@ use crate::procguard::LockedSpawn as _;
 use crate::test_support::{coverage_relaxed, isolated_libtest_command};
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
 
@@ -189,10 +190,6 @@ fn requests_are_bounded_before_anything_acts_on_them() {
         },
         Request::Browse {
             repo: "/r".into(),
-            url: "https://example.com/".into(),
-        },
-        Request::Browse {
-            repo: "/r".into(),
             url: "file:///etc/passwd".into(),
         },
         Request::Browse {
@@ -262,28 +259,62 @@ fn requests_are_bounded_before_anything_acts_on_them() {
     }
 }
 
+/// This request is an agent's, so a website is refused by the app and by the
+/// sender, with the person's own setting at its open default.
+#[test]
+fn an_agents_browse_request_is_for_local_addresses_only() {
+    let dir = profile();
+    let site = Request::Browse {
+        repo: "/r".into(),
+        url: "https://example.com/".into(),
+    };
+    let local = Request::Browse {
+        repo: "/r".into(),
+        url: "http://localhost:5173/".into(),
+    };
+    let refused = site.validate().expect_err("the app refuses it");
+    assert!(refused.contains("local addresses only"), "{refused}");
+    let refused = crate::browser::ask_app_to_browse(dir.path(), "/r", "https://example.com/")
+        .expect_err("the sender refuses it");
+    assert!(refused.contains("local addresses only"), "{refused}");
+    assert_eq!(local.validate(), Ok(()));
+}
+
 /// What `gitpulse_browser_open` sends reaches the owner's sink as is, and an
 /// owner that does not know the request (a GitPulse built before browser
-/// sessions) refuses it with a reason rather than accepting it silently.
+/// sessions) refuses it with a reason rather than accepting it silently. Where
+/// there are no browser sessions nothing is sent, and the caller is told so.
 #[test]
 fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     let dir = profile();
     let owner = primary(dir.path());
     let requests = recorder(&owner);
-    crate::browser::ask_app_to_browse(dir.path(), "/repo", "http://localhost:5173/")
-        .expect("the owner takes a browse request");
-    assert_eq!(
-        requests
-            .recv_timeout(Duration::from_secs(5))
-            .expect("delivered"),
-        Request::Browse {
-            repo: "/repo".into(),
-            url: "http://localhost:5173/".into(),
-        }
-    );
-    let refused = crate::browser::ask_app_to_browse(dir.path(), "/repo", "https://example.com/")
-        .expect_err("a remote URL is refused before it is sent");
-    assert!(refused.contains("loopback"), "{refused}");
+    let asked = crate::browser::ask_app_to_browse(dir.path(), "/repo", "http://localhost:5173/");
+    if cfg!(target_os = "macos") {
+        asked.expect("the owner takes a browse request");
+        assert_eq!(
+            requests
+                .recv_timeout(Duration::from_secs(5))
+                .expect("delivered"),
+            Request::Browse {
+                repo: "/repo".into(),
+                url: "http://localhost:5173/".into(),
+            }
+        );
+    } else {
+        assert_eq!(asked, Err(crate::browser::UNSUPPORTED.to_owned()));
+        // Handed over in order, so nothing came before this one.
+        secondary(dir.path())
+            .forward(&Request::Reveal)
+            .expect("forward");
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(5)),
+            Ok(Request::Reveal)
+        );
+    }
+    let refused = crate::browser::ask_app_to_browse(dir.path(), "/repo", "file:///etc/passwd")
+        .expect_err("a file is refused before it is sent");
+    assert!(refused.contains("local addresses only"), "{refused}");
 
     // The frame an older owner would have to parse: an unknown variant.
     let (mut stream, mut reader) = raw(dir.path());
@@ -308,7 +339,12 @@ fn a_browse_request_with_no_app_running_says_so() {
     let dir = profile();
     let error = crate::browser::ask_app_to_browse(dir.path(), "/repo", "http://localhost:5173/")
         .expect_err("nobody owns this profile");
-    assert!(error.contains("not running"), "{error}");
+    let said = if cfg!(target_os = "macos") {
+        "not running"
+    } else {
+        crate::browser::UNSUPPORTED
+    };
+    assert!(error.contains(said), "{error}");
 }
 
 #[test]
@@ -1571,6 +1607,41 @@ fn a_dead_owners_socket_is_replaced() {
         received.recv_timeout(Duration::from_secs(5)),
         Ok(Request::Reveal)
     );
+}
+
+/// 0.2.0-beta.2 keeps its lock and its mailbox in the settings folder on Linux,
+/// so neither is where this build has its own.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn an_app_that_locks_in_the_settings_folder_keeps_the_profile() {
+    use crate::test_support::env::{bind_env, env_serial, profile_vars};
+    let home = profile();
+    let serial = env_serial();
+    let mut env = bind_env(&serial).set("XDG_RUNTIME_DIR", home.path().join("r"));
+    for name in ["HOME", "CONFIG_DIR", "STATE_DIR", "RUNTIME_DIR"] {
+        env = env.remove(format!("WAYLODE_{name}"));
+    }
+    for (name, value) in profile_vars(home.path()) {
+        env = env.set(name, value);
+    }
+    let settings = crate::path_layout::config_dir().unwrap();
+    let runtime = crate::path_layout::runtime_dir().unwrap();
+    assert!(settings.starts_with(home.path()) && runtime.starts_with(home.path()));
+
+    let held = crate::daemon_lock::acquire_named(&settings, LOCK_FILE, "0.2.0-beta.2");
+    assert!(matches!(held, crate::daemon_lock::Acquire::Held(_)));
+    match claim(&runtime, Duration::from_millis(200)) {
+        Claim::Blocked { pid, reason } => {
+            assert_eq!(pid, Some(std::process::id()));
+            assert!(reason.contains("earlier version"), "{reason}");
+        }
+        other => panic!("expected Blocked, got {}", describe(&other)),
+    }
+    // The file stays behind when its owner goes, and refuses nobody.
+    drop(held);
+    assert!(settings.join(LOCK_FILE).exists());
+    drop(primary(&runtime));
+    drop(env);
 }
 
 #[test]

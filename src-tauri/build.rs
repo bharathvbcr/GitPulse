@@ -8,6 +8,10 @@ mod app_commands;
 #[path = "build_support/dist_manifest.rs"]
 mod dist_manifest;
 
+#[cfg(feature = "gui")]
+#[path = "build_support/generated_permissions.rs"]
+mod generated_permissions;
+
 #[path = "build_support/sidecar_pins.rs"]
 mod sidecar_pins;
 
@@ -89,8 +93,10 @@ fn emit_build_id() {
     println!("cargo:rerun-if-env-changed=WAYLODE_BUILD_ID");
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown-target".to_string());
     let git = |args: &[&str]| tool_output("git", args);
-    // The files git moves when the commit or the index changes, so the id is
-    // recomputed after a commit or an edit without a clean rebuild.
+    // The files git moves on a checkout and when something is staged, so the id
+    // is recomputed then without a clean rebuild. An edit that is not staged and
+    // a commit that leaves the index alone move neither: until the script runs
+    // again, the id can still name the commit before, or a clean tree.
     for name in ["HEAD", "index"] {
         if let Some(path) = git(&["rev-parse", "--git-path", name]) {
             if std::path::Path::new(&path).exists() {
@@ -105,12 +111,19 @@ fn emit_build_id() {
             let commit = git(&["rev-parse", "--short=12", "HEAD"])
                 .filter(|c| !c.is_empty())
                 .unwrap_or_else(|| "unknown".to_string());
-            let dirty = git(&["status", "--porcelain", "--untracked-files=no"])
-                .is_some_and(|status| !status.is_empty());
+            // A plain `git status` writes the index it has refreshed, and the
+            // index is watched above: this script would then have run too early
+            // by its own doing, and the next build compile everything again.
+            let dirty = git(&[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+            ])
+            .is_some_and(|status| !status.is_empty());
             format!("{commit}{} {target}", if dirty { "-dirty" } else { "" })
         });
     println!("cargo:rustc-env=WAYLODE_BUILD_ID={}", id.trim());
-    println!("cargo:rustc-env=WAYLODE_TARGET_TRIPLE={target}");
 }
 
 /// Derives `leak_scan::ENGINE` from the vendored tree, so the label cannot be
@@ -277,17 +290,19 @@ fn emit_sidecar_pins() {
     println!("cargo:rustc-env=WAYLODE_MANVI_GO_INSTALL={manvi_go_install}");
 }
 
-/// Parses optional build-time `WAYLODE_SIDECAR_VERIFYING_KEYS` (labeled 32-byte
-/// Ed25519 public keys, active + optional rotation keys) and writes the
-/// generated `PRODUCTION_SIDECAR_VERIFYING_KEYS` slice to
-/// `$OUT_DIR/sidecar_verifying_keys.rs`.
-///
-/// Local and fork builds leave `WAYLODE_SIDECAR_VERIFYING_KEYS` unset and
-/// compile with an empty slice `&[]`. Official release builds set the variable
-/// in CI and fail closed at build time on any malformed or wrong-length key.
+/// Compiles the public keys in `WAYLODE_SIDECAR_VERIFYING_KEYS` in as
+/// `PRODUCTION_SIDECAR_VERIFYING_KEYS`. Without the variable the table is empty
+/// and the app offers no signed helper download; a value it cannot read in full
+/// stops the build.
 fn emit_sidecar_verifying_keys() {
     println!("cargo:rerun-if-env-changed=WAYLODE_SIDECAR_VERIFYING_KEYS");
-    let raw = std::env::var("WAYLODE_SIDECAR_VERIFYING_KEYS").unwrap_or_default();
+    let raw = match std::env::var("WAYLODE_SIDECAR_VERIFYING_KEYS") {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            panic!("invalid WAYLODE_SIDECAR_VERIFYING_KEYS: it is not UTF-8")
+        }
+    };
     let parsed = verifying_keys::parse_verifying_keys(&raw)
         .unwrap_or_else(|error| panic!("invalid WAYLODE_SIDECAR_VERIFYING_KEYS: {error}"));
     let generated = verifying_keys::render_verifying_keys_rs(&parsed);
@@ -330,29 +345,25 @@ fn build_tauri() {
         .map(|name| &*Box::leak(name.into_boxed_str()))
         .collect();
     let commands: &'static [&'static str] = Box::leak(commands.into_boxed_slice());
-    let target = std::env::var("TARGET").unwrap_or_default();
-    let profile = std::env::var("PROFILE").unwrap_or_default();
-    let sidecar_ext = if target.contains("windows") {
-        ".exe"
-    } else {
-        ""
-    };
-    let sidecar_rel = format!("binaries/waylode-rustc-{target}{sidecar_ext}");
-    println!("cargo:rerun-if-changed={sidecar_rel}");
-    if profile != "release"
-        && std::env::var_os("TAURI_CONFIG").is_none()
-        && !std::path::Path::new(&sidecar_rel).is_file()
-    {
-        // Debug/test/clippy builds may run before `waylode-rustc` has been staged
-        // into `src-tauri/binaries/`; release builds still fail closed if missing.
-        std::env::set_var("TAURI_CONFIG", r#"{"bundle":{"externalBin":[]}}"#);
-    }
+    let permissions = std::path::Path::new("permissions");
+    // Before tauri-build: a file removed while it runs is gone afterwards.
+    let only_generated = generated_permissions::holds_only_generated(permissions);
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(commands))
             .windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest()),
     )
     .unwrap_or_else(|error| panic!("error found during tauri-build: {error}"));
+    // A failure here costs one more build, never a wrong one.
+    if let Err(error) = only_generated.and_then(|only_generated| {
+        generated_permissions::date_like_source(
+            permissions,
+            std::path::Path::new("src/lib.rs"),
+            only_generated,
+        )
+    }) {
+        println!("cargo:warning=cannot date the generated permissions, so the next build starts over: {error}");
+    }
 }
 
 /// Gives every Windows MSVC artifact of this crate an application manifest

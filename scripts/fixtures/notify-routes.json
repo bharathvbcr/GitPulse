@@ -7,6 +7,7 @@
     { "hook": "UserPromptSubmit", "matcher": null, "event": "prompt_submitted", "injected": true },
     { "hook": "Stop", "matcher": null, "event": "turn_finished", "injected": true },
     { "hook": "StopFailure", "matcher": null, "event": "error", "injected": false },
+    { "hook": "SessionStart", "matcher": "startup|resume|clear", "event": "session_start", "injected": true },
     { "hook": "SessionEnd", "matcher": null, "event": "session_ended", "injected": true },
     { "hook": "Notification", "matcher": "permission_prompt", "event": "permission_prompt", "injected": false },
     { "hook": "Notification", "matcher": "idle_prompt", "event": "idle_prompt", "injected": false },

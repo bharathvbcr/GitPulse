@@ -282,6 +282,10 @@ export function shortcutKeyLabels(keys: readonly string[], os: HostOS): string[]
   return keys.map((key) => shortcutKeyLabel(key, os));
 }
 
+/** Why turn checkpoints cannot be captured automatically on this host. */
+export const TURN_CHECKPOINT_CAPTURE_UNSUPPORTED =
+  "Automatic turn checkpoint capture is currently available on macOS only.";
+
 /** Folder access guidance is descriptive; it never claims an OS permission probe. */
 export function repositoryAccessGuidance(os: HostOS): string {
   switch (os) {

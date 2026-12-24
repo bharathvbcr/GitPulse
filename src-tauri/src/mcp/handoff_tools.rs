@@ -13,6 +13,7 @@ use crate::engine::agent_bus::{self, HandoffStatus, MessageOrigin, WorkHandoffOf
 use crate::engine::handoff::{
     self, HandoffEnvelope, OpenHandoff, ResultEnvelope, ResultStatus, RESULT_KIND,
 };
+use crate::harness::{HostRoute, McpTool};
 use crate::ipc_error::CommandError;
 use crate::workbench::intake;
 use serde_json::{json, Value};
@@ -83,6 +84,8 @@ pub(crate) struct OfferParams {
     pub base_commit: Option<String>,
     pub handoff_id: Option<String>,
     pub transfer_claims: bool,
+    /// How the command that keeps the uncommitted work is judged.
+    pub route: HostRoute,
 }
 
 /// An offer that is on the bus and on the record.
@@ -105,7 +108,12 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     let agent = p.origin == MessageOrigin::Agent;
     if agent {
         gate(&p.repo_path, &p.from_peer)?;
-        a2a::require_caller_is(&p.repo_path, &p.from_peer)?;
+        if p.files.is_empty() && p.symbols.is_empty() {
+            a2a::require_caller_is(&p.repo_path, &p.from_peer)?;
+        } else {
+            // Accepting the offer can move these claims, on this offer's authority.
+            a2a::require_claims_owner(&p.repo_path, &p.from_peer)?;
+        }
     }
     let acceptance: Vec<String> = p
         .acceptance
@@ -176,8 +184,13 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     envelope.to_body()?;
 
     let snapshot = if p.include_uncommitted {
-        crate::harness::guard_command(&p.repo_path, &["git", "update-ref", &work_ref, &base_oid])?;
-        let snap = handoff::snapshot_work(repo, &handoff_id, &envelope.files, p.force_ignored)?;
+        let snap = handoff::snapshot_work(
+            repo,
+            &handoff_id,
+            &envelope.files,
+            p.force_ignored,
+            &mut |argv| p.route.guard(&p.repo_path, argv).map(drop),
+        )?;
         envelope.base_oid = snap.base_oid.clone();
         envelope.work_ref = Some(snap.work_ref.clone());
         envelope.work_oid = Some(snap.work_oid.clone());
@@ -305,6 +318,7 @@ pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String>
                 base_commit: a.base_commit.clone(),
                 handoff_id: a.handoff_id.clone(),
                 transfer_claims: a.transfer_claims.unwrap_or(false),
+                route: HostRoute::tool(McpTool::AgentHandoff, a.force_ignored.unwrap_or(false)),
                 repo_path: a.repo_path.clone(),
             })
         }

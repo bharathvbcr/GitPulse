@@ -54,6 +54,7 @@
   } from "../terminal/symbolQuickLens";
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import MediaViewer from "./files/MediaViewer.svelte";
+  import type { NoteFileHost } from "../files/pendingAnchor";
   import EditorConflictBanner from "./files/EditorConflictBanner.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import { isCommitSearchChord } from "../views/commitFilter";
@@ -438,6 +439,13 @@
     if (!path) return;
     onSelectFile?.(path, line, column);
   }
+
+  // A link in a note shown here opens in this pane, as a click in its explorer
+  // does. Without `onSelectFile` the pane cannot move, and the link takes the
+  // Code page's route instead of doing nothing.
+  const openLinkedFile = $derived<NoteFileHost | undefined>(
+    onSelectFile ? (path, line, column) => chooseFile(path, line, column) : undefined,
+  );
 
   function handleDraftChange(newContent: string, sourceContent: string) {
     if (isReadOnly || !repoPath || !filePath) return;
@@ -844,7 +852,7 @@
         <ExplorerRail
           {repoPath}
           selectedFile={filePath ?? null}
-          onSelectFile={(p) => chooseFile(p)}
+          onSelectFile={(p, line, col) => chooseFile(p, line ?? null, col ?? null)}
           onPinFile={(p) => {
             chooseFile(p);
             onKeepFile?.(p);
@@ -862,7 +870,9 @@
           {repoPath}
           readOnly={true}
           {revealTarget}
+          revealScope={holder}
           onSendSelectionToAgent={onSendToAgent}
+          onOpenLinkedFile={openLinkedFile}
         />
       {:else if !filePath}
         <div class="h-full flex flex-col items-center justify-center gap-2 p-4 text-center text-textMuted text-xs">
@@ -1030,8 +1040,10 @@
               onDraftChange={handleDraftChange}
               onRequestDiscard={requestDiscardCurrent}
               {revealTarget}
+              revealScope={holder}
               onSendSelectionToAgent={onSendToAgent}
               agentSend={agentRepoPath ? { repoPath: agentRepoPath, checkout: repoPath } : undefined}
+              onOpenLinkedFile={openLinkedFile}
             />
           </div>
         </div>

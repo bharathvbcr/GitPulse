@@ -237,6 +237,7 @@ pub fn repository_address_readonly(repo_path: &str) -> Result<BindingAddress, Le
 /// Status is the one family entrypoint that can still return a useful object
 /// when an old sibling ledger is unreadable. Reads and binding resolution fail
 /// closed; status names the canonical destination and loudly marks it degraded.
+#[cfg(test)]
 pub(crate) fn repository_status(repo_path: &str) -> Result<super::LedgerStatus, LedgerError> {
     let family = resolve_address(repo_path, repo_path)?;
     match super::consolidate_worktree_ledgers(&family.address.anchor, &family.members) {
@@ -355,23 +356,20 @@ fn family_member_keys(
     family: &FamilyAddress,
     raw_repo_path: Option<&str>,
 ) -> std::collections::HashSet<String> {
-    let mut keys: std::collections::HashSet<String> = family
+    use std::path::Path;
+    if family.members.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let anchor = Path::new(&family.address.anchor);
+    let named = [anchor, Path::new(&family.address.worktree)];
+    family
         .members
         .iter()
-        .map(|member| super::transcript_key(member))
-        .collect();
-    if !keys.is_empty() {
-        keys.insert(super::transcript_key(std::path::Path::new(
-            &family.address.anchor,
-        )));
-        keys.insert(super::transcript_key(std::path::Path::new(
-            &family.address.worktree,
-        )));
-        if let Some(raw) = raw_repo_path {
-            keys.insert(super::transcript_key(std::path::Path::new(raw)));
-        }
-    }
-    keys
+        .map(|member| -> &Path { member.as_ref() })
+        .chain(named)
+        .chain(raw_repo_path.map(Path::new))
+        .flat_map(|worktree| super::WorktreeKey::of(anchor, worktree).spellings())
+        .collect()
 }
 
 fn readonly_status_of(family: &FamilyAddress, raw_repo_path: Option<&str>) -> super::LedgerStatus {
@@ -585,6 +583,80 @@ pub fn unbind_with(
     })?;
     close_fresh_family_window(&anchor);
     Ok(row)
+}
+
+/// What the ledger holds for one worktree by its place, read while git still has
+/// it there, for [`BeforeMove::follow`].
+pub(crate) struct BeforeMove {
+    anchor: String,
+    keys: Vec<String>,
+    /// Its task, and the spelling of the old place that is bound to it.
+    bound: Option<(String, String)>,
+}
+
+/// `None` when the repository has no ledger. `places` are the spellings of the
+/// worktree's place.
+pub(crate) fn before_move(
+    repo_path: &str,
+    places: &[String],
+) -> Result<Option<BeforeMove>, LedgerError> {
+    let anchor = repository_address_readonly(repo_path)?.anchor;
+    if !super::is_initialised(&anchor) {
+        return Ok(None);
+    }
+    let root = std::path::Path::new(&anchor);
+    let mut keys: Vec<String> = places
+        .iter()
+        .flat_map(|place| super::WorktreeKey::of(root, std::path::Path::new(place)).spellings())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let mut bound = None;
+    for place in places {
+        let address = BindingAddress {
+            anchor: anchor.clone(),
+            worktree: place.clone(),
+        };
+        if let Some(found) = binding_at(&address)? {
+            bound = Some((found.task_id, place.clone()));
+            break;
+        }
+    }
+    Ok(Some(BeforeMove {
+        anchor,
+        keys,
+        bound,
+    }))
+}
+
+impl BeforeMove {
+    /// Gives the worktree now at `worktree_path` what was kept for its old
+    /// place. The binding is recorded again rather than rewritten, and the old
+    /// place is unbound: a worktree made there later is a new one.
+    pub(crate) fn follow(&self, worktree_path: &str) -> Result<(), LedgerError> {
+        super::rekey_worktree(
+            &self.anchor,
+            &self.keys,
+            std::path::Path::new(worktree_path),
+        )?;
+        let Some((task, old)) = &self.bound else {
+            return Ok(());
+        };
+        bind_with(&self.anchor, worktree_path, task, |_| {
+            Some(serde_json::json!({ "moved_from": old }).to_string())
+        })?;
+        append(Draft {
+            repo_path: self.anchor.clone(),
+            worktree_path: Some(old.clone()),
+            action: UNBIND.to_string(),
+            object: Some(old.clone()),
+            actor_kind: Some(ActorKind::Human),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(serde_json::json!({ "moved_to": worktree_path }).to_string()),
+            ..Default::default()
+        })?;
+        Ok(())
+    }
 }
 
 /// The task `worktree_path` is bound to, if any.
@@ -1031,6 +1103,125 @@ mod tests {
         (dir, path)
     }
 
+    fn note(repo: &str) -> crate::ledger::Draft {
+        crate::ledger::Draft {
+            repo_path: repo.to_owned(),
+            action: "test.note".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn unfinished(why: &str) -> crate::ledger::freshness::CatchUpRecord {
+        crate::ledger::freshness::CatchUpRecord {
+            truncated: true,
+            error: why.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// A repository with a portable id: its worktrees' keys are not digests of
+    /// their paths. A pass that did not finish in a live worktree is said; one
+    /// of a worktree that is gone is not held against the others.
+    #[test]
+    fn an_unfinished_pass_is_reported_for_live_worktrees_of_a_repository_with_an_id() {
+        let (_dir, path) = repo();
+        let (_parent, live) = linked_worktree_named(std::path::Path::new(&path), "live");
+        let (_other, gone) = linked_worktree_named(std::path::Path::new(&path), "gone");
+        crate::portable_repo_id::ensure_for_checkout(std::path::Path::new(&path)).unwrap();
+        let anchor = resolve_address(&path, &path).unwrap().address.anchor;
+        let root = std::path::Path::new(&anchor);
+        let key = crate::ledger::WorktreeKey::of(root, std::path::Path::new(&live));
+        assert!(key.legacy.is_some(), "{key:?}");
+        crate::ledger::append(note(&anchor)).unwrap();
+        let now = crate::ledger::ids::now_millis();
+        let record = |worktree: &str, why: &str| {
+            crate::ledger::freshness::record_catch_up(&anchor, worktree, &unfinished(why), now)
+                .unwrap();
+        };
+        record(&gone, "the gone one");
+        git_in(root, &["worktree", "remove", "--force", &gone]);
+        let covered = repository_freshness_readonly(&path)
+            .unwrap()
+            .catch_up
+            .unwrap();
+        assert!(!covered.truncated, "{covered:?}");
+        assert_eq!(covered.stale_worktrees, 1, "{covered:?}");
+        record(&live, "the live one");
+        let covered = repository_freshness_readonly(&path)
+            .unwrap()
+            .catch_up
+            .unwrap();
+        assert!(covered.truncated, "{covered:?}");
+        assert!(covered.error.contains("the live one"), "{covered:?}");
+    }
+
+    /// Progress recorded before a repository had its portable id is found and
+    /// carried on afterwards, by every reader and writer of the per-worktree
+    /// tables, whether or not the rows were moved in one go in between.
+    #[test]
+    fn progress_survives_the_change_to_portable_worktree_keys() {
+        for moved_at_once in [false, true] {
+            let (_dir, path) = repo();
+            let (_parent, lane) = linked_worktree_named(std::path::Path::new(&path), "lane");
+            let root = std::path::Path::new(&path);
+            let advance = |file: &str, from: Option<u64>, to: u64| {
+                let advance = crate::ledger::TranscriptAdvance {
+                    file_key: file.to_owned(),
+                    from,
+                    to,
+                    fingerprint: None,
+                    drafts: vec![note(&path)],
+                };
+                crate::ledger::advance_transcripts(&path, &lane, vec![advance]).unwrap()
+            };
+            let mark = |unix: i64| crate::ledger::ReflogWatermark {
+                unix,
+                oid: "a".repeat(40),
+                msg_hash: "h".to_owned(),
+                ordinal: 0,
+            };
+            let settle = |unix: i64| {
+                let row = crate::ledger::ReflogRow {
+                    draft: None,
+                    ordinal: 0,
+                    mark: mark(unix),
+                    untimed: false,
+                };
+                crate::ledger::record_reflog_batch(&path, &lane, "HEAD", vec![row]).unwrap();
+            };
+            let watermark = || crate::ledger::reflog_watermark(&path, &lane, "HEAD").unwrap();
+            let progress = || crate::ledger::transcript_progress(&path, &lane).unwrap();
+
+            assert_eq!(advance("f", None, 10), 1);
+            settle(1);
+            crate::ledger::freeze_transcript_baseline(&path, &lane, "2026-01-01").unwrap();
+
+            crate::portable_repo_id::ensure_for_checkout(root).unwrap();
+            if moved_at_once {
+                crate::ledger::migrate_ledger_to_portable(&path, &[std::path::Path::new(&lane)])
+                    .unwrap();
+            }
+            assert_eq!(watermark(), Some(mark(1)));
+            assert_eq!(progress().offsets.get("f"), Some(&10));
+            assert_eq!(progress().baseline.as_deref(), Some("2026-01-01"));
+
+            assert_eq!(advance("f", Some(10), 20), 1, "catch-up goes on");
+            assert_eq!(advance("g", None, 5), 1);
+            settle(2);
+            assert_eq!(watermark(), Some(mark(2)));
+            let now = progress();
+            assert_eq!(now.offsets.get("f"), Some(&20));
+            assert_eq!(now.offsets.get("g"), Some(&5));
+            assert_eq!(
+                crate::ledger::freeze_transcript_baseline(&path, &lane, "2027-01-01").unwrap(),
+                "2026-01-01",
+                "the first baseline stands"
+            );
+            crate::ledger::forget_transcripts(&path, &lane, &["f".to_owned()]).unwrap();
+            assert_eq!(progress().offsets.len(), 1);
+        }
+    }
+
     /// Regression (ft-9cfa5374 adversarial review, medium): the `does not
     /// belong` verdict quotes the worktree path, and the deferral arm of
     /// `classify` is tested before the unrelated arm with a bare substring
@@ -1122,9 +1313,10 @@ mod tests {
     #[test]
     fn the_hooks_scope_lookup_still_sees_a_failure_it_does_not_special_case() {
         let (_dir, path) = repo();
-        // Only a checkout whose repository holds a ledger reaches
-        // `git worktree list`; without one the lookup answers "unbound" from
-        // metadata and never spawns Git, which is not what this pins.
+        // Only a checkout whose repository holds a ledger reaches the
+        // worktree listing (read in-process, behind the same gate as a spawn);
+        // without one the lookup answers "unbound" from metadata, which is not
+        // what this pins.
         bind(&path, &path, "TASK-1").unwrap();
         let (_linked_parent, linked) = linked_worktree(std::path::Path::new(&path));
         let error =
@@ -1136,7 +1328,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("git worktree deferred under load"),
+                .contains("gix worktree list deferred under load"),
             "the text the hook shows still carries the gate's own sentence: {error}"
         );
 
@@ -2151,7 +2343,7 @@ mod readonly_tests {
 
     /// The shortcut is a necessary condition, never a verdict on its own: a
     /// ledger anywhere in the family — here only in a linked sibling — sends
-    /// the lookup on to Git.
+    /// the lookup on to the authenticated worktree listing.
     #[test]
     fn a_ledger_in_any_checkout_is_not_shortcut() {
         let dir = fresh_repo();
@@ -2159,12 +2351,15 @@ mod readonly_tests {
         let (_parent, worktree) = linked(dir.path());
         record(&worktree);
 
-        let (_, spawned) = spawned_by(&repo, || resolve_binding_readonly(&repo, &repo));
+        // The authenticated listing, by either route: it is read in-process,
+        // so it leaves nothing in the spawn log.
+        use crate::engine::worktree::read_log;
+        let listings = || read_log::reads_of(read_log::Kind::Listing, std::path::Path::new(&repo));
+        let before = listings();
+        let _ = resolve_binding_readonly(&repo, &repo);
         assert!(
-            spawned
-                .iter()
-                .any(|argv| argv.iter().any(|arg| arg == "worktree")),
-            "a sibling's ledger must not be answered from metadata: {spawned:?}"
+            listings() > before,
+            "a sibling's ledger must not be answered from metadata"
         );
     }
 

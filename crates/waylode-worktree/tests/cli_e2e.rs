@@ -19,15 +19,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use waylode_lib::procguard::LockedSpawn;
 
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
+mod common;
+use common::{allowing_gate, gate_stub, GATE};
+
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_waylode-worktree")
 }
 
-fn profile_env(home: &Path) -> [(&'static str, PathBuf); 3] {
+/// Every per-user directory, moved under `home`. On Linux the runtime and state
+/// directories come from their own variables when a login session sets them, so
+/// moving `HOME` alone would leave the shared spawn record on the real profile.
+fn profile_env(home: &Path) -> [(&'static str, PathBuf); 5] {
     [
         ("HOME", home.to_path_buf()),
         ("APPDATA", home.join("AppData")),
         ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_STATE_HOME", home.join(".local").join("state")),
+        ("XDG_RUNTIME_DIR", home.join(".run")),
     ]
 }
 
@@ -59,6 +70,7 @@ fn exhaust_budget_subprocess_helper() {
 
 /// Leaves the isolated profile's per-user git spawn budget empty, as a storm
 /// does: every CLI run in `home` then finds the shared bucket at zero.
+#[cfg(unix)]
 fn try_exhaust_budget_in_isolated_home(home: &Path) -> bool {
     fs::create_dir_all(home).unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
@@ -71,6 +83,7 @@ fn try_exhaust_budget_in_isolated_home(home: &Path) -> bool {
 
 /// [`try_exhaust_budget_in_isolated_home`], retried: one failed helper start
 /// (a loaded host) is not a failed test.
+#[cfg(unix)]
 fn exhaust_budget_in_isolated_home(home: &Path) {
     for attempt in 0..5 {
         if attempt > 0 {
@@ -88,6 +101,7 @@ fn exhaust_budget_in_isolated_home(home: &Path) {
 /// one spend followed by a slow start (a loaded host) would hand the command
 /// under test a budget it should not have had, and a test of "not shed when
 /// the budget is spent" would pass on code that sheds.
+#[cfg(unix)]
 fn with_budget_kept_spent<T>(home: &Path, body: impl FnOnce() -> T) -> T {
     use std::sync::atomic::{AtomicBool, Ordering};
     /// Stops the keeper however `body` ends, so a panicking body fails the test
@@ -135,20 +149,35 @@ fn devmap_stub_path(home: &Path) -> PathBuf {
 }
 
 fn run_cli(home: &Path, args: &[&str]) -> Output {
+    run_cli_with(home, args, &[])
+}
+
+fn run_cli_with(home: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
     Command::new(bin_path())
         .args(args)
         .envs(profile_env(home))
         .env("GITPULSE_DEVMAP_BIN", devmap_stub_path(home))
+        .envs(env.iter().copied())
         .output_locked()
         .expect("spawn gitpulse-worktree")
 }
 
+/// Where a new worktree goes without `--target`.
+fn own_place(anchor: &Path, branch: &str) -> PathBuf {
+    let name = anchor.file_name().unwrap().to_str().unwrap();
+    anchor.with_file_name(format!("{name}.{}", branch.replace('/', "-")))
+}
+
 fn run_cli_json_ok(home: &Path, args: &[&str]) -> Value {
+    run_cli_json_ok_with(home, args, &[])
+}
+
+fn run_cli_json_ok_with(home: &Path, args: &[&str], env: &[(&str, &Path)]) -> Value {
     let mut full_args: Vec<&str> = args.to_vec();
     if !full_args.contains(&"--json") {
         full_args.push("--json");
     }
-    let out = run_cli(home, &full_args);
+    let out = run_cli_with(home, &full_args, env);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -419,7 +448,7 @@ fn cli_create_seeds_the_worktree_store_and_builds_it_in_place() {
     .unwrap();
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let wt = workspace.path().join("wt-seeded");
+    let wt = own_place(&anchor, "agent/seeded");
     let created = run_cli_json_ok(
         home.path(),
         &[
@@ -428,8 +457,6 @@ fn cli_create_seeds_the_worktree_store_and_builds_it_in_place() {
             anchor.to_str().unwrap(),
             "--branch",
             "agent/seeded",
-            "--target",
-            wt.to_str().unwrap(),
         ],
     );
     assert_eq!(created["devmap_seeded"], true, "{created}");
@@ -516,14 +543,13 @@ fn assert_built_with_the_budget_spent(home: &Path, args: &[&str]) -> Value {
 #[cfg(unix)]
 #[test]
 fn cli_create_builds_the_seeded_store_even_when_the_git_spawn_budget_is_spent() {
-    let (home, workspace, anchor) = spent_budget_fixture();
+    let (home, _workspace, anchor) = spent_budget_fixture();
     // Copy-mode provisioning rebuilds a missing anchor CSR sidecar, which needs
     // a git read (`check-ignore`) on a thread of its own.
     let anchor_csr = Store::csr_sidecar_path(&devmap_query::paths::store_path(
         anchor.canonicalize().unwrap(),
     ));
     fs::remove_file(&anchor_csr).expect("the fixture seeds an anchor CSR");
-    let wt = workspace.path().join("wt-spent-budget");
     assert_built_with_the_budget_spent(
         home.path(),
         &[
@@ -532,8 +558,6 @@ fn cli_create_builds_the_seeded_store_even_when_the_git_spawn_budget_is_spent() 
             anchor.to_str().unwrap(),
             "--branch",
             "agent/spent-budget",
-            "--target",
-            wt.to_str().unwrap(),
             "--json",
         ],
     );
@@ -630,7 +654,7 @@ fn cli_create_reports_a_failed_seeded_refresh_and_exits_three() {
     .unwrap();
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let wt = workspace.path().join("wt-failed-refresh");
+    let wt = own_place(&anchor, "agent/failed-refresh");
     let out = run_cli(
         home.path(),
         &[
@@ -639,8 +663,6 @@ fn cli_create_reports_a_failed_seeded_refresh_and_exits_three() {
             anchor.to_str().unwrap(),
             "--branch",
             "agent/failed-refresh",
-            "--target",
-            wt.to_str().unwrap(),
             "--json",
         ],
     );
@@ -689,7 +711,7 @@ fn cli_create_that_fails_to_add_the_worktree_still_exits_one() {
     approve_in_isolated_home(&anchor, home.path());
     git(&anchor, &["branch", "agent/taken"]);
 
-    let wt = workspace.path().join("wt-branch-taken");
+    let wt = own_place(&anchor, "agent/taken");
     let out = run_cli(
         home.path(),
         &[
@@ -698,8 +720,6 @@ fn cli_create_that_fails_to_add_the_worktree_still_exits_one() {
             anchor.to_str().unwrap(),
             "--branch",
             "agent/taken",
-            "--target",
-            wt.to_str().unwrap(),
             "--json",
         ],
     );
@@ -788,7 +808,7 @@ fn cli_zero_copy_lane_from_a_donor_indexed_by_a_real_devmap_build() {
     );
     approve_in_isolated_home(&anchor, home.path());
 
-    let lane = workspace.path().join("lane");
+    let lane = own_place(&anchor, "agent/real-donor");
     let created = run_cli_json_ok(
         home.path(),
         &[
@@ -797,8 +817,6 @@ fn cli_zero_copy_lane_from_a_donor_indexed_by_a_real_devmap_build() {
             anchor.to_str().unwrap(),
             "--branch",
             "agent/real-donor",
-            "--target",
-            lane.to_str().unwrap(),
             "--zero-copy",
             "--agent",
             "claude-real",
@@ -858,7 +876,7 @@ fn cli_end_to_end_zero_copy_sparse_overlay_agent_bus_radar_and_merge() {
     );
 
     // 2. `create --sparse packages/app --zero-copy --agent claude-a`
-    let wt_a_target = workspace.path().join("wt-lane-a");
+    let wt_a_target = own_place(&anchor, "agent/lane-a");
     let created_a = run_cli_json_ok(
         home.path(),
         &[
@@ -867,8 +885,6 @@ fn cli_end_to_end_zero_copy_sparse_overlay_agent_bus_radar_and_merge() {
             anchor_str,
             "--branch",
             "agent/lane-a",
-            "--target",
-            wt_a_target.to_str().unwrap(),
             "--sparse",
             "packages/app",
             "--zero-copy",
@@ -914,7 +930,7 @@ fn cli_end_to_end_zero_copy_sparse_overlay_agent_bus_radar_and_merge() {
     );
 
     // 3. Create parallel zero-copy `agent/lane-b` scoped to `packages/shared`
-    let wt_b_target = workspace.path().join("wt-lane-b");
+    let wt_b_target = own_place(&anchor, "agent/lane-b");
     let created_b = run_cli_json_ok(
         home.path(),
         &[
@@ -923,8 +939,6 @@ fn cli_end_to_end_zero_copy_sparse_overlay_agent_bus_radar_and_merge() {
             anchor_str,
             "--branch",
             "agent/lane-b",
-            "--target",
-            wt_b_target.to_str().unwrap(),
             "--sparse",
             "packages/shared",
             "--zero-copy",
@@ -1045,7 +1059,8 @@ fn cli_end_to_end_zero_copy_sparse_overlay_agent_bus_radar_and_merge() {
     );
     assert_eq!(pre_verify["verification"]["is_integrated"], false);
 
-    let merged = run_cli_json_ok(
+    let gate = allowing_gate(home.path());
+    let merged = run_cli_json_ok_with(
         home.path(),
         &[
             "merge",
@@ -1058,6 +1073,7 @@ fn cli_end_to_end_zero_copy_sparse_overlay_agent_bus_radar_and_merge() {
             "--message",
             "feat: squash merge agent/lane-a",
         ],
+        &[(GATE, &gate)],
     );
     assert_eq!(merged["ok"], true, "merge result: {merged}");
     assert_eq!(merged["worktree_removed"], true, "merge result: {merged}");
@@ -1557,7 +1573,7 @@ fn cli_cross_process_concurrent_claims_messages_and_auto_release_on_merge() {
 
     // Create an agent worktree with `--agent merge-worker`, commit, and `merge` without manual `release` —
     // teardown MUST automatically release `merge-worker`'s lane slot!
-    let wt_target = workspace.path().join("wt-merge-worker");
+    let wt_target = own_place(&anchor, "agent/merge-worker");
     run_cli_json_ok(
         home.path(),
         &[
@@ -1566,8 +1582,6 @@ fn cli_cross_process_concurrent_claims_messages_and_auto_release_on_merge() {
             anchor_str,
             "--branch",
             "agent/merge-worker",
-            "--target",
-            wt_target.to_str().unwrap(),
             "--agent",
             "merge-worker",
         ],
@@ -1576,7 +1590,8 @@ fn cli_cross_process_concurrent_claims_messages_and_auto_release_on_merge() {
     git(&wt_target, &["add", "worker.rs"]);
     git(&wt_target, &["commit", "-q", "-m", "feat: worker"]);
 
-    let merged = run_cli_json_ok(
+    let gate = allowing_gate(home.path());
+    let merged = run_cli_json_ok_with(
         home.path(),
         &[
             "merge",
@@ -1587,6 +1602,7 @@ fn cli_cross_process_concurrent_claims_messages_and_auto_release_on_merge() {
             "--target",
             "main",
         ],
+        &[(GATE, &gate)],
     );
     assert_eq!(merged["worktree_removed"], true, "merge result: {merged}");
 
@@ -1743,4 +1759,446 @@ fn cli_campaign_init_audit_and_tamper_conviction_e2e() {
             .contains("refs/gitpulse/campaign/state"),
         "expected ODB rollback refusal, got: {rollback_payload}"
     );
+}
+
+/// The Manvi this run was given, or the one on the path, or else a stand-in
+/// that refuses what Manvi refuses unless the request says the command is
+/// Waylode's own.
+fn refusing_gate(dir: &Path) -> PathBuf {
+    let named = [GATE, "GITPULSE_MANVI_BIN"]
+        .iter()
+        .find_map(|name| std::env::var_os(name).map(PathBuf::from));
+    let on_the_path = || {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join("manvi"))
+            .find(|bin| bin.is_file())
+    };
+    named.or_else(on_the_path).unwrap_or_else(|| {
+        gate_stub(
+            dir,
+            "refusing-gate",
+            r#"    *'"host_argv"'*) reply "$line" "$allow" ;;
+    *'git worktree '*|*'git read-tree '*|*'git update-ref '*|*'push --force'*|*'--manifest-path /'*) reply "$line" "$deny" ;;
+"#,
+        )
+    })
+}
+
+/// An approved one-commit repository in a folder of its own.
+struct Fixture {
+    home: tempfile::TempDir,
+    folder: tempfile::TempDir,
+    repo: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let repo = folder.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("base.txt"), "base\n").unwrap();
+        fs::write(repo.join(".gitignore"), "ignored/\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        approve_in_isolated_home(&repo, home.path());
+        Self { home, folder, repo }
+    }
+
+    fn repo(&self) -> &str {
+        self.repo.to_str().unwrap()
+    }
+
+    /// Runs the tool under `gate`: its exit code, and its answer.
+    fn run(&self, gate: &Path, args: &[&str]) -> (i32, Value) {
+        let mut all = vec!["--json", args[0], "--repo", self.repo()];
+        all.extend_from_slice(&args[1..]);
+        let out = run_cli_with(self.home.path(), &all, &[(GATE, gate)]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let answer = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON from {args:?}: {e}\nstdout: {stdout}\nstderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code().unwrap(), answer)
+    }
+
+    /// A lane with one commit of its own, made by git itself.
+    fn lane(&self, branch: &str) -> PathBuf {
+        let at = own_place(&self.repo, branch);
+        git(
+            &self.repo,
+            &["worktree", "add", "-q", "-b", branch, at.to_str().unwrap()],
+        );
+        let file = format!("{}.txt", branch.replace('/', "-"));
+        fs::write(at.join(&file), "lane\n").unwrap();
+        git(&at, &["add", &file]);
+        git(&at, &["commit", "-q", "-m", branch]);
+        at
+    }
+
+    fn has_branch(&self, branch: &str) -> bool {
+        !git(&self.repo, &["branch", "--list", branch]).is_empty()
+    }
+}
+
+/// `answer` is a refusal by the gate that also says `instead`.
+fn assert_refused((code, answer): (i32, Value), instead: &str) {
+    assert_eq!(code, 1, "{answer}");
+    assert_eq!(answer["ok"], false, "{answer}");
+    let error = answer.to_string();
+    assert!(error.contains("Blocked by "), "{answer}");
+    assert!(error.contains(instead), "{answer}");
+}
+
+#[test]
+fn create_and_switch_make_a_worktree_in_waylodes_own_place_under_manvi() {
+    let f = Fixture::new();
+    let gate = refusing_gate(f.home.path());
+    let create = |branch: &str, more: &[&str]| {
+        let mut args = vec!["create", "--branch", branch];
+        args.extend_from_slice(more);
+        let (code, answer) = f.run(&gate, &args);
+        assert_eq!(code, 0, "{branch}: {answer}");
+        assert!(own_place(&f.repo, branch).join("base.txt").is_file());
+    };
+    create("feat/seeded", &["--devmap-mode", "none"]);
+    create("feat/based", &["--base", "main", "--devmap-mode", "none"]);
+    create("feat/zero-copy", &["--zero-copy"]);
+    create(
+        "feat/then-run",
+        &["--devmap-mode", "none", "--exec", "echo ran > ran.txt"],
+    );
+    assert!(own_place(&f.repo, "feat/then-run")
+        .join("ran.txt")
+        .is_file());
+
+    let switch = [
+        "switch",
+        "--branch",
+        "feat/switched",
+        "--create",
+        "--devmap-mode",
+        "none",
+    ];
+    for created in [true, false] {
+        let (code, answer) = f.run(&gate, &switch);
+        assert_eq!(code, 0, "{answer}");
+        assert_eq!(answer["created"], created, "{answer}");
+    }
+    assert!(own_place(&f.repo, "feat/switched").is_dir());
+}
+
+#[test]
+fn a_chosen_target_works_when_allowed_and_leaves_nothing_when_refused() {
+    let f = Fixture::new();
+    let chosen = f.folder.path().join("chosen");
+    let args = [
+        "create",
+        "--branch",
+        "feat/chosen",
+        "--devmap-mode",
+        "none",
+        "--target",
+        chosen.to_str().unwrap(),
+    ];
+    let gate = refusing_gate(f.home.path());
+    assert_refused(f.run(&gate, &args), "Leave out --target");
+    assert!(!chosen.exists());
+    assert!(!f.has_branch("feat/chosen"));
+
+    let (code, answer) = f.run(&allowing_gate(f.home.path()), &args);
+    assert_eq!(code, 0, "{answer}");
+    assert!(chosen.join("base.txt").is_file());
+    assert!(f.has_branch("feat/chosen"));
+}
+
+#[test]
+fn a_switched_off_worktree_family_is_named_and_leaves_nothing() {
+    let f = Fixture::new();
+    let tools = f.home.path().join("tools.json");
+    fs::write(&tools, r#"{"version":1,"mcp":{"worktrees":false}}"#).unwrap();
+    let gate = refusing_gate(f.home.path());
+    for args in [
+        ["create", "--branch", "feat/off"].as_slice(),
+        ["switch", "--branch", "feat/off", "--create"].as_slice(),
+    ] {
+        let mut all = vec!["--json", args[0], "--repo", f.repo()];
+        all.extend_from_slice(&args[1..]);
+        let out = run_cli_with(
+            f.home.path(),
+            &all,
+            &[(GATE, &gate), ("WAYLODE_TOOL_CONFIG", &tools)],
+        );
+        let answer = serde_json::from_slice(&out.stdout).unwrap();
+        assert_refused(
+            (out.status.code().unwrap(), answer),
+            "The worktree tools are turned off",
+        );
+        assert!(!own_place(&f.repo, "feat/off").exists());
+        assert!(!f.has_branch("feat/off"));
+    }
+}
+
+/// The caller's own words are judged as the caller's, before anything exists.
+#[test]
+fn a_refused_exec_or_build_exits_with_an_error_and_runs_nothing() {
+    let f = Fixture::new();
+    let gate = refusing_gate(f.home.path());
+    let push = "echo ran > ran.txt; git push --force origin main";
+    assert_refused(
+        f.run(&gate, &["create", "--branch", "feat/exec", "--exec", push]),
+        "push",
+    );
+    assert!(!own_place(&f.repo, "feat/exec").exists());
+    assert!(!f.has_branch("feat/exec"));
+    assert!(!f.repo.join("ran.txt").exists());
+
+    let outside = f.folder.path().join("outside/Cargo.toml");
+    let manifest = ["--manifest-path", outside.to_str().unwrap()];
+    assert_refused(
+        f.run(&gate, &["build", "--", "build", manifest[0], manifest[1]]),
+        "--manifest-path",
+    );
+    assert!(!f.repo.join("target").exists());
+}
+
+#[test]
+fn a_refused_prune_exits_with_an_error_and_says_what_to_do() {
+    let f = Fixture::new();
+    let lane = f.lane("feat/lane");
+    git(&f.repo, &["merge", "-q", "feat/lane"]);
+    let gate = refusing_gate(f.home.path());
+    assert_refused(
+        f.run(&gate, &["prune", "--branch", "feat/lane"]),
+        "The person can remove it in the Worktrees panel",
+    );
+    fs::write(lane.join("unsaved.txt"), "x").unwrap();
+    assert_refused(
+        f.run(&gate, &["prune", "--branch", "feat/lane", "--force"]),
+        "only a person may do it",
+    );
+    assert!(lane.join("unsaved.txt").is_file());
+}
+
+/// A worktree that has to stay does not keep the others: they go, and the answer
+/// names the one that stays and why.
+#[test]
+fn a_prune_goes_on_past_a_worktree_that_stays() {
+    let f = Fixture::new();
+    for branch in ["feat/one", "feat/two", "feat/three"] {
+        f.lane(branch);
+        git(&f.repo, &["merge", "-q", "--no-edit", branch]);
+    }
+    let locked = own_place(&f.repo, "feat/two");
+    git(&f.repo, &["worktree", "lock", locked.to_str().unwrap()]);
+
+    let (code, answer) = f.run(&allowing_gate(f.home.path()), &["prune"]);
+
+    assert_eq!(code, 1, "{answer}");
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(
+        answer["pruned_worktrees"].as_array().map(Vec::len),
+        Some(2),
+        "{answer}"
+    );
+    let kept = answer["kept_worktrees"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "{answer}");
+    assert!(
+        kept[0]["path"].as_str().unwrap().ends_with("two"),
+        "{answer}"
+    );
+    assert!(
+        answer["error"].as_str().unwrap().contains("locked"),
+        "{answer}"
+    );
+    assert!(locked.is_dir());
+    assert!(!own_place(&f.repo, "feat/one").exists());
+    assert!(!own_place(&f.repo, "feat/three").exists());
+}
+
+/// Merges `branch` under `gate`: it lands, the worktree stays, and the answer and
+/// stderr give the reason. Returns what they say.
+fn merge_that_keeps(f: &Fixture, gate: &Path, branch: &str) -> String {
+    let lane = own_place(&f.repo, branch);
+    let args = [
+        "--json",
+        "merge",
+        "--repo",
+        f.repo(),
+        "--source",
+        branch,
+        "--target",
+        "main",
+    ];
+    let out = run_cli_with(f.home.path(), &args, &[(GATE, gate)]);
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{answer}");
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["worktree_removed"], false, "{answer}");
+    let landed = f.repo.join(format!("{}.txt", branch.replace('/', "-")));
+    assert!(landed.is_file(), "{answer}");
+    assert!(lane.is_dir(), "{answer}");
+    let said = answer["worktree_stays"].as_str().unwrap().to_string();
+    let why = answer["worktree_kept_reason"].as_str().unwrap();
+    let merged = format!("{branch} was merged into main. Its worktree and branch stay: {why}");
+    assert!(said.starts_with(&merged), "{said}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&said), "{stderr}");
+    said
+}
+
+#[test]
+fn a_merge_whose_removal_is_refused_says_where_a_person_can_remove_the_worktree() {
+    let f = Fixture::new();
+    let lane = f.lane("feat/lane");
+    fs::create_dir(lane.join("ignored")).unwrap();
+    fs::write(lane.join("ignored/kept.txt"), "x").unwrap();
+    let said = merge_that_keeps(&f, &refusing_gate(f.home.path()), "feat/lane");
+    assert!(said.contains("Blocked by "), "{said}");
+    assert!(said.contains("Worktrees panel"), "{said}");
+    assert!(said.contains("Git ignores"), "{said}");
+    assert!(lane.join("ignored/kept.txt").is_file());
+}
+
+/// The branch's name stands in the reason and decides nothing.
+#[test]
+fn a_merge_that_keeps_the_worktree_for_another_reason_does_not_offer_to_remove_it() {
+    let f = Fixture::new();
+    let branch = "kept/Manvi-process-refused";
+    f.lane(branch);
+    git(
+        &f.repo,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "gitpulse.lockedBranch",
+            "kept",
+        ],
+    );
+    let said = merge_that_keeps(&f, &allowing_gate(f.home.path()), branch);
+    assert!(said.contains("locked-in"), "{said}");
+    assert_eq!(said.matches(branch).count(), 2, "{said}");
+    assert!(!said.contains("Worktrees panel"), "{said}");
+    assert!(!said.contains("Git ignores"), "{said}");
+}
+
+#[test]
+fn checkpoint_restore_restores_when_allowed_and_says_what_to_do_when_refused() {
+    let f = Fixture::new();
+    let base = f.repo.join("base.txt");
+    // This process approves the fixture for itself: capturing reads the repository.
+    let view = waylode_lib::repository_trust::inspect(f.repo()).unwrap();
+    waylode_lib::repository_trust::grant(f.repo(), &view.identity, false).unwrap();
+    fs::write(&base, "checkpoint-state\n").unwrap();
+    let cap = waylode_lib::engine::turn_checkpoint::capture_turn_checkpoint(
+        f.repo(),
+        &waylode_lib::engine::turn_checkpoint::CaptureRequest {
+            event: waylode_lib::engine::turn_checkpoint::TurnEvent::TurnEnd,
+            session_id: Some("cli-sess"),
+            label: Some("cli checkpoint"),
+        },
+        &waylode_lib::engine::turn_checkpoint::CaptureConfig::production(),
+    );
+    let cp_ref = cap.ref_name.expect("checkpoint ref");
+    fs::write(&base, "dirty-after-checkpoint\n").unwrap();
+    let plain = ["checkpoint-restore", "--ref", &cp_ref];
+    let forced = ["checkpoint-restore", "--ref", &cp_ref, "--force"];
+
+    let manvi = refusing_gate(f.home.path());
+    for args in [plain.as_slice(), forced.as_slice()] {
+        assert_refused(
+            f.run(&manvi, args),
+            "Restore the checkpoint in the Waylode app",
+        );
+        assert_eq!(
+            fs::read_to_string(&base).unwrap(),
+            "dirty-after-checkpoint\n"
+        );
+    }
+
+    let allowing = allowing_gate(f.home.path());
+    let (code, answer) = f.run(&allowing, &plain);
+    assert_eq!(code, 1, "unsaved work must be refused: {answer}");
+    assert_eq!(answer["ok"], false, "{answer}");
+    let (code, answer) = f.run(&allowing, &forced);
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["restore"]["checkpoint_ref"], cp_ref.as_str());
+    assert_eq!(fs::read_to_string(&base).unwrap(), "checkpoint-state\n");
+}
+
+#[test]
+fn land_batch_lands_when_allowed_and_says_what_to_do_when_refused() {
+    let f = Fixture::new();
+    let repo = &f.repo;
+    let branch = |name: &str, file: &str, text: &str| {
+        git(repo, &["checkout", "-q", "-b", name, "main"]);
+        fs::write(repo.join(file), text).unwrap();
+        git(repo, &["add", file]);
+        git(repo, &["commit", "-q", "-m", name]);
+        git(repo, &["checkout", "-q", "main"]);
+    };
+    branch("batch/one", "one.txt", "one\n");
+    branch("batch/conflict", "base.txt", "conflict-branch\n");
+    branch("batch/two", "two.txt", "two\n");
+    fs::write(repo.join("base.txt"), "conflict-main\n").unwrap();
+    git(repo, &["add", "base.txt"]);
+    git(repo, &["commit", "-q", "-m", "advance main"]);
+    git(repo, &["branch", "integration", "main"]);
+    let land_unverified_on = |gate: &Path, target: &str| {
+        let branches = "batch/one,batch/conflict,batch/two";
+        let args = [
+            "land-batch",
+            "--branches",
+            branches,
+            "--target",
+            target,
+            "--squash",
+        ];
+        f.run(gate, &args)
+    };
+
+    let before = git(repo, &["rev-parse", "integration"]);
+    let manvi = refusing_gate(f.home.path());
+    let answer = land_unverified_on(&manvi, "integration");
+    assert!(
+        answer.1["error"]
+            .as_str()
+            .unwrap()
+            .contains("Land it in the Waylode app"),
+        "{}",
+        answer.1
+    );
+    assert_refused(answer, "Land it in the Waylode app.");
+    assert_eq!(git(repo, &["rev-parse", "integration"]), before);
+
+    // `main` is protected by default: an unverified batch lands nothing on it.
+    let allowing = allowing_gate(f.home.path());
+    let main_before = git(repo, &["rev-parse", "main"]);
+    let (code, refused) = land_unverified_on(&allowing, "main");
+    assert_eq!(code, 1, "refused={refused:#}");
+    assert_eq!(refused["ok"], false, "refused={refused:#}");
+    assert_eq!(refused["failed"], 3, "refused={refused:#}");
+    for outcome in refused["outcomes"].as_array().expect("outcomes") {
+        assert_eq!(outcome["error_code"], "rejected", "{outcome:#}");
+    }
+    assert_eq!(git(repo, &["rev-parse", "main"]), main_before);
+
+    let (code, batch) = land_unverified_on(&allowing, "integration");
+    assert_eq!(code, 1, "one branch conflicts: batch={batch:#}");
+    assert_eq!(batch["ok"], false, "batch={batch:#}");
+    assert_eq!(batch["succeeded"], 2, "batch={batch:#}");
+    assert_eq!(batch["failed"], 1);
+    assert_eq!(batch["outcomes"][0]["ok"], true);
+    assert_eq!(batch["outcomes"][1]["ok"], false);
+    assert_eq!(batch["outcomes"][1]["error_code"], "conflict");
+    assert_eq!(batch["outcomes"][2]["ok"], true);
+    assert_eq!(git(repo, &["show", "integration:one.txt"]), "one");
+    assert_eq!(git(repo, &["show", "integration:two.txt"]), "two");
 }

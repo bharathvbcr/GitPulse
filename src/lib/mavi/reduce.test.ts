@@ -99,6 +99,12 @@ describe("replay without deltas", () => {
     expect(text(replayed)).toEqual(text(live));
   });
 
+  it("shows a line of Waylode's own as a warning in the thread", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_notice", text: "Not enforced here." }), 1);
+    expect(state.items).toMatchObject([{ kind: "notice", tone: "warn", text: "Not enforced here." }]);
+  });
+
   it("skips lines at or below the last sequence number", () => {
     const state = emptyThread();
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "hi", turn: 1 }), 5);

@@ -69,3 +69,19 @@ describe("mods boot", () => {
     expect(report).not.toHaveBeenCalled();
   });
 });
+
+describe("a change announced by the app", () => {
+  it("re-reads the mods", async () => {
+    refresh.mockClear();
+    let changed: () => void = () => {};
+    listen.mockImplementation(async (_event: string, handler: () => void) => {
+      changed = handler;
+      return () => {};
+    });
+    startMods(vi.fn(), vi.fn());
+    expect(listen).toHaveBeenCalledWith("waylode:mods-changed", expect.any(Function));
+    refresh.mockClear();
+    changed();
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+});

@@ -408,6 +408,9 @@ thread_local! {
     /// Whether this thread's spawns draw no git rate token (see
     /// [`with_unmetered_spawn_rate`]).
     static UNMETERED: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread asks for a slot for a child that already runs (see
+    /// [`SpawnGate::resume`]).
+    static RESUMING: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread's background spawns wait for budget; a thread
     /// starts in the process default, like [`ADMISSION`].
     static AWAITS_BUDGET: Cell<bool> =
@@ -612,7 +615,7 @@ pub(crate) fn deferred_under_load_error(label: &str, waited: Duration, why: &str
 /// it: the refusal the gate gives under pressure, or `None` when the class is
 /// not shed (a user action never is) or the disk remedy's relief applies.
 fn pressure_refusal(class: Admission) -> Option<Refusal> {
-    if class == Admission::Interactive || EXEC_PROBE.get() {
+    if class == Admission::Interactive || EXEC_PROBE.get() || RESUMING.get() {
         return None;
     }
     let background = class == Admission::Background;
@@ -1418,7 +1421,8 @@ impl SpawnGate {
         let rate_limited = self.refill_per_sec != u32::MAX
             && !PROCESS_UNLIMITED_RATE.load(std::sync::atomic::Ordering::Relaxed)
             && !EXEC_PROBE.get()
-            && !UNMETERED.get();
+            && !UNMETERED.get()
+            && !RESUMING.get();
         let entered = self.clock.now();
         // Declared before the state guard so that, unwinding, the guard is
         // released first and the reservation can take the lock to give its
@@ -1699,12 +1703,33 @@ impl SpawnGate {
         if rate_limited && !interactive {
             state.tokens = state.tokens.saturating_sub(1);
         }
-        state.counters[class.index()].admitted += 1;
+        if !RESUMING.get() {
+            state.counters[class.index()].admitted += 1;
+        }
         state.peak = state.peak.max(state.in_flight);
         Ok(SpawnPermit {
             gate: self,
             background,
         })
+    }
+
+    /// Waits for a slot for a child that was admitted before, still runs, and
+    /// gave its slot back while it had nothing to do.
+    ///
+    /// Only the slot is asked for, in the class of the calling thread. Nothing
+    /// is started, so no rate token is spent and no admission is counted, and
+    /// the load governor is not asked: it answered when the child started, and
+    /// refusing now would end work that is half done.
+    pub(super) fn resume(
+        &self,
+        label: &str,
+        timeout: Duration,
+    ) -> Result<SpawnPermit<'_>, CommandError> {
+        let _restore = std::mem::DropGuard::new(RESUMING.replace(true), |prev| {
+            RESUMING.set(prev);
+        });
+        self.acquire_judged(self.clock.now() + timeout, &|| false)
+            .map_err(|(refusal, cause)| refusal_message_at(label, refusal, cause))
     }
 
     /// The `top: ...` attribution line, rendered under a brief lock.
@@ -1860,6 +1885,15 @@ impl Drop for SpawnPermit<'_> {
         drop(state);
         // Waking only an ineligible class can strand an otherwise free slot.
         self.gate.released.notify_all();
+    }
+}
+
+/// Children the calling thread's class may have running at once. Work that fans
+/// out wider than this only queues behind itself, and is refused for waiting.
+pub(crate) fn class_slots() -> usize {
+    match current_admission() {
+        Admission::Background => (spawn_limit() / 4).max(1),
+        Admission::Interactive | Admission::Reactive => spawn_limit(),
     }
 }
 

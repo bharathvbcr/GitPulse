@@ -105,122 +105,6 @@ static INVENTORY: Mutex<()> = Mutex::new(());
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const TTL: Duration = Duration::from_secs(300);
 const MAX_PLANS: usize = 4;
-/// Default maximum retained blob bytes for `<git-common-dir>/gitpulse/build-cache`
-/// pruning (4 GiB, matching `crates/waylode-worktree/src/build_cache.rs`).
-pub const DEFAULT_BUILD_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Strict execution timeout for invoking the bundled `waylode-rustc` prune CLI.
-pub(crate) const BUILD_CACHE_CLI_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_BUILD_CACHE_CLI_STDOUT_BYTES: usize = 64 * 1024;
-
-/// Structured JSON report emitted by `waylode-rustc --cache-stats` and `--prune`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WaylodeRustcCacheReport {
-    pub cache_dir: String,
-    pub blob_count: usize,
-    pub manifest_count: usize,
-    pub total_blob_bytes: u64,
-    pub pruned_blobs: usize,
-    pub pruned_manifests: usize,
-    pub pruned_bytes: u64,
-}
-
-/// Invokes the bundled `waylode-rustc` binary in `--prune` mode with a strict
-/// timeout and validates its structured JSON output. Returns an error on
-/// timeout, non-zero exit, oversize stdout, or corrupt JSON so callers can
-/// fail gracefully without blocking other hygiene steps.
-pub(crate) fn invoke_waylode_rustc_prune(
-    wrapper_bin: &Path,
-    cache_dir: &Path,
-    max_bytes: Option<u64>,
-    timeout: Duration,
-) -> Result<WaylodeRustcCacheReport, CommandError> {
-    let program = wrapper_bin
-        .to_str()
-        .ok_or("waylode-rustc path is not valid UTF-8")?;
-    let cache_dir_str = cache_dir
-        .to_str()
-        .ok_or("build-cache path is not valid UTF-8")?;
-    let max_bytes_str = max_bytes.map(|v| v.to_string());
-    let mut args: Vec<&str> = vec!["--prune", "--cache-dir", cache_dir_str];
-    if let Some(ref cap) = max_bytes_str {
-        args.push("--max-bytes");
-        args.push(cap.as_str());
-    }
-    let out = capture_command(program, &args, None, timeout, &[])?;
-    if !out.success {
-        let stderr = out.stderr_text();
-        let detail = if stderr.is_empty() {
-            format!("exit {}", out.status_code)
-        } else {
-            format!("exit {}: {stderr}", out.status_code)
-        };
-        return Err(format!("waylode-rustc prune failed ({detail})").into());
-    }
-    if out.stdout.len() > MAX_BUILD_CACHE_CLI_STDOUT_BYTES {
-        return Err("waylode-rustc prune output exceeded its safety budget".into());
-    }
-    serde_json::from_slice::<WaylodeRustcCacheReport>(&out.stdout)
-        .map_err(|e| CommandError::from(format!("waylode-rustc prune returned invalid JSON: {e}")))
-}
-
-/// Resolves `<git-common-dir>/gitpulse/build-cache` for a repository checkout
-/// or linked worktree, returning `Some` only when the cache directory exists.
-pub(crate) fn resolve_existing_repo_build_cache_dir(repo: &Path) -> Option<PathBuf> {
-    let common_dir = crate::engine::git_cli::resolve_git_common_dir(repo).ok()?;
-    let cache_dir = common_dir.join("gitpulse").join("build-cache");
-    if cache_dir.is_dir() {
-        Some(crate::engine::process::canonicalize_plain(&cache_dir).unwrap_or(cache_dir))
-    } else {
-        None
-    }
-}
-
-/// Measures `<git-common-dir>/gitpulse/build-cache` across `repos`,
-/// deduplicating shared Git common directories.
-pub(crate) fn build_cache_inventory_entries(repos: &[PathBuf]) -> Vec<CacheEntry> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut entries = Vec::new();
-    let wrapper_available = crate::terminal::resolve_waylode_rustc_bin().is_some();
-    for repo in repos {
-        let Some(cache_dir) = resolve_existing_repo_build_cache_dir(repo) else {
-            continue;
-        };
-        if !seen.insert(cache_dir.clone()) {
-            continue;
-        }
-        let repo_name = repo
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("repository");
-        let idx = entries.len();
-        let mut item = CacheEntry {
-            id: if idx == 0 {
-                "waylode-build-cache".into()
-            } else {
-                format!("waylode-build-cache:{idx}")
-            },
-            label: format!("Waylode Rust build cache ({repo_name})"),
-            path: Some(cache_dir.to_string_lossy().into_owned()),
-            bytes: None,
-            action: wrapper_available.then(|| "Prune stale compiler cache blobs".into()),
-            note: "Shared content-addressed Rust compiler cache (<git-common-dir>/gitpulse/build-cache) pruned via waylode-rustc --prune.".into(),
-            error: None,
-            modified_at: None,
-            confirm_only: false,
-        };
-        match tree::snapshot(&cache_dir, false, &AtomicBool::new(false)) {
-            Ok(measured) => {
-                item.bytes = Some(measured.bytes);
-            }
-            Err(error) => {
-                item.error = Some(error);
-                item.action = None;
-            }
-        }
-        entries.push(item);
-    }
-    entries
-}
 
 struct Cancellation<'a>(&'a AtomicBool);
 impl ProcessObserver for Cancellation<'_> {
@@ -271,7 +155,7 @@ pub(crate) fn requires_user_confirmation(target: &str) -> bool {
 }
 
 fn profile_path() -> Result<PathBuf, CommandError> {
-    crate::workbench::intake::default_profile_path().map_err(|e| CommandError::from(e.message))
+    crate::workbench::intake::board_path().map_err(|e| CommandError::from(e.message))
 }
 
 fn home_dir() -> Result<PathBuf, CommandError> {
@@ -494,17 +378,43 @@ pub fn cache_inventory() -> Result<CacheInventory, CommandError> {
     }
     let profile = profile_path();
     entries.extend(profile_backup::entries(profile.as_deref()));
-    let registered_roots = global::registered_roots();
-    if !registered_roots.is_empty() {
-        let mut repos = Vec::new();
-        let discovered = discovery::discover(&registered_roots, &[], &AtomicBool::new(false));
-        repos.extend(discovered.repos);
-        entries.extend(build_cache_inventory_entries(&repos));
-    }
+    entries.push(compiler_cache_entry(
+        crate::build_cache::default_build_cache_dir(),
+    ));
     Ok(CacheInventory {
         entries,
         measured_at: now(),
     })
+}
+
+/// The compiler cache, listed so its size is seen. It has no action here:
+/// clearing it is in Settings, and nothing clears it on a schedule.
+fn compiler_cache_entry(dir: Result<PathBuf, String>) -> CacheEntry {
+    let mut item = CacheEntry {
+        id: "compiler-cache".into(),
+        label: "Waylode compiler cache".into(),
+        path: None,
+        bytes: None,
+        action: None,
+        note: "Compiled Rust dependencies shared by agent terminals. Nothing is deleted unless you clear it in Settings, Agents.".into(),
+        error: None,
+        modified_at: None,
+        confirm_only: false,
+    };
+    let status = dir.and_then(|dir| {
+        item.path = Some(dir.to_string_lossy().into_owned());
+        crate::build_cache::status_of(&dir, true)
+    });
+    match status {
+        Ok(status) => {
+            item.bytes = Some(status.bytes);
+            if status.full {
+                item.note = "Full: nothing new is stored. Clear it in Settings, Agents.".into();
+            }
+        }
+        Err(error) => item.error = Some(error),
+    }
+    item
 }
 
 fn local_checks(repo: &Path, relative: &str) -> Result<PathBuf, CommandError> {
@@ -937,3 +847,21 @@ fn execute_with_profile<T>(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod compiler_cache_entry_tests {
+    use super::compiler_cache_entry;
+
+    #[test]
+    fn the_compiler_cache_is_listed_with_no_action_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = compiler_cache_entry(Ok(tmp.path().join("build-cache")));
+        assert_eq!(entry.id, "compiler-cache");
+        assert_eq!(entry.bytes, Some(0));
+        assert!(entry.action.is_none() && entry.error.is_none());
+
+        let unknown = compiler_cache_entry(Err("no state folder".into()));
+        assert_eq!(unknown.bytes, None);
+        assert_eq!(unknown.error.as_deref(), Some("no state folder"));
+    }
+}

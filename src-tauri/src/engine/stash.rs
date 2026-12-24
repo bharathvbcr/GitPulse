@@ -21,27 +21,38 @@
 //! object id directly (git allows it there), so it addresses the exact commit
 //! and needs no index at all.
 
-use crate::engine::git_cli::{git_text, validate_repo};
-use crate::engine::git_reader::DiffPayload;
-use crate::engine::git_writer::{repo_mutation_lock, validate_oid, worktree_mutation_lock};
+use crate::engine::git_cli::{
+    git_captured, git_captured_with_stdin, git_preflight, git_text, git_text_once_with_config,
+    is_transient_git_lock_error, parse_git_version, resolve_git_dir, validate_repo, GitPreflight,
+    STASH_STAGED,
+};
+use crate::engine::git_reader::{symbolic_ref_target, DiffPayload};
+use crate::engine::git_writer::{
+    config_get_exact, repo_mutation_lock, validate_oid, worktree_mutation_lock,
+};
+use crate::engine::index_notes::index_notes;
+use crate::engine::lane_hooks::known_not_to_take_code;
+use crate::engine::lane_hooks::plain_words;
+use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 /// The closing sentence of both stale-stack refusals.
 pub(crate) const STALE_STACK_HINT: &str = "Refresh the stash list and try again.";
 
 /// A stale-stack refusal, typed where it is written (see `crate::ipc_error`):
 /// the panel refreshes on the `StaleStash` kind and never reads the sentence.
-fn stale(message: String) -> CommandError {
+pub(super) fn stale(message: String) -> CommandError {
     CommandError::typed(crate::ipc_error::IpcErrorKind::StaleStash, message)
 }
 
 /// Upper bound on entries returned in one listing. A stash stack this deep is
 /// already pathological; the bound keeps a runaway `.git` from pulling an
 /// unbounded payload through the IPC boundary.
-const MAX_STASH_ENTRIES: usize = 500;
+pub(super) const MAX_STASH_ENTRIES: usize = 500;
 const MAX_STASH_LIST_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +216,882 @@ pub fn list(repo_path: &str) -> Result<StashList, CommandError> {
     list_in(&repo)
 }
 
+/// Why a `git stash push` did not succeed, and whether it had saved anything.
+#[derive(Debug)]
+pub(crate) enum PushError {
+    /// Refused before Git ran: see [`changed_places`].
+    Refused(CommandError),
+    /// No entry was made.
+    NothingSaved(CommandError),
+    /// Git made an entry and then failed; the message says where the work is.
+    Saved(CommandError),
+}
+
+/// The commit `refs/stash` points at, if there is one.
+pub(crate) fn tip(repo: &Path) -> Result<Option<String>, CommandError> {
+    let run = git_captured(repo, &["rev-parse", "-q", "--verify", "refs/stash"])?;
+    match run.status_code {
+        0 => Ok(Some(
+            String::from_utf8_lossy(&run.stdout).trim().to_string(),
+        )),
+        1 => Ok(None),
+        code => Err(format!(
+            "Git couldn't read the stash list (exit {code}): {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into()),
+    }
+}
+
+/// What the stash list held, and where this checkout stood, before a push.
+pub(crate) struct Before {
+    entries: HashSet<String>,
+    head: Option<String>,
+    /// As `git stash` writes it in an entry's subject.
+    branch: String,
+}
+
+/// The entry a push made. Every checkout shares the stash list, so the newest
+/// entry need not be this push's.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Made {
+    Nothing,
+    One(String),
+    /// More than one new entry fits, as two detached checkouts at one commit
+    /// with one message do.
+    Unsure,
+}
+
+/// `(commit, parents, subject)` of every stash entry.
+fn entries(repo: &Path) -> Result<Vec<(String, String, String)>, CommandError> {
+    if tip(repo)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let log = git_text(
+        repo,
+        &[
+            "log",
+            "-g",
+            "--no-show-signature",
+            "--format=%H%x00%P%x00%gs",
+            "refs/stash",
+            "--",
+        ],
+    )?;
+    Ok(log
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\0');
+            Some((
+                fields.next()?.to_string(),
+                fields.next()?.to_string(),
+                fields.next()?.to_string(),
+            ))
+        })
+        .collect())
+}
+
+pub(crate) fn before(repo: &Path) -> Result<Before, CommandError> {
+    let head = git_captured(repo, &["rev-parse", "-q", "--verify", "HEAD"])?;
+    let head = match head.status_code {
+        0 => Some(String::from_utf8_lossy(&head.stdout).trim().to_string()),
+        1 => None,
+        code => {
+            return Err(format!(
+                "Git couldn't read HEAD (exit {code}): {}",
+                String::from_utf8_lossy(&head.stderr).trim()
+            )
+            .into())
+        }
+    };
+    let name = git_captured(repo, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
+    let name = String::from_utf8_lossy(&name.stdout);
+    let branch = match name.trim() {
+        "HEAD" => "(no branch)",
+        full => full.strip_prefix("refs/heads/").unwrap_or(full),
+    };
+    Ok(Before {
+        entries: entries(repo)?.into_iter().map(|(oid, ..)| oid).collect(),
+        head,
+        branch: branch.to_string(),
+    })
+}
+
+/// The entry made since `before` by a push of this checkout with `message`: its
+/// first parent is the commit the checkout stood on and its subject names the
+/// branch, and the message when one was given.
+pub(crate) fn made_since(
+    repo: &Path,
+    before: &Before,
+    message: Option<&str>,
+) -> Result<Made, CommandError> {
+    let Some(head) = before.head.as_deref() else {
+        return Ok(Made::Nothing);
+    };
+    // Git joins the lines of a message and collapses its blanks.
+    let words = |text: &str| text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+    let message = message.map(words).filter(|text| !text.is_empty());
+    let mut ours = entries(repo)?
+        .into_iter()
+        .filter(|(oid, parents, subject)| {
+            !before.entries.contains(oid)
+                && parents.split(' ').next() == Some(head)
+                && match &message {
+                    Some(text) => words(subject) == words(&format!("On {}: {text}", before.branch)),
+                    None => subject.starts_with(&format!("WIP on {}:", before.branch)),
+                }
+        });
+    Ok(match (ours.next(), ours.next()) {
+        (None, _) => Made::Nothing,
+        (Some((oid, ..)), None) => Made::One(oid),
+        _ => Made::Unsure,
+    })
+}
+
+/// The file (or link) standing where a folder of `path` would be. Git reports
+/// `path` as deleted then, and looking at it fails.
+pub(crate) fn file_in_place_of_folder<'a>(repo: &Path, path: &'a Path) -> Option<&'a Path> {
+    path.ancestors()
+        .skip(1)
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .filter(|folder| {
+            std::fs::symlink_metadata(repo.join(folder)).is_ok_and(|meta| !meta.is_dir())
+        })
+        .last()
+}
+
+pub(crate) fn path_from_git(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// Every path the index or `HEAD` has, and whether each of them has it as a
+/// submodule.
+fn tracked_paths(repo: &Path) -> Result<BTreeMap<Vec<u8>, bool>, CommandError> {
+    let mut listings: Vec<&[&str]> = vec![&["ls-files", "-s", "-z"]];
+    // With no commit yet there is no tree, and Git refuses to stash.
+    if git_captured(repo, &["rev-parse", "--verify", "-q", "HEAD"])?.success {
+        listings.push(&["ls-tree", "-r", "-z", "--full-tree", "HEAD"]);
+    }
+    let unknown = || {
+        CommandError::from(
+            "Couldn't list the files Git tracks, so what Git would delete is unknown.",
+        )
+    };
+    let mut paths = BTreeMap::new();
+    for args in listings {
+        let run = git_captured(repo, args)?;
+        if !run.success || run.incomplete.is_some() {
+            return Err(unknown());
+        }
+        for entry in run
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|e| !e.is_empty())
+        {
+            let tab = entry
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .ok_or_else(unknown)?;
+            let submodule = entry.starts_with(b"160000 ");
+            paths
+                .entry(entry[tab + 1..].to_vec())
+                .and_modify(|always| *always &= submodule)
+                .or_insert(submodule);
+        }
+    }
+    Ok(paths)
+}
+
+/// The first of `places`, short enough in its middle that the advice after it is
+/// never cut off on screen, and how many more there are.
+pub(crate) fn first_of<'a>(mut places: impl ExactSizeIterator<Item = &'a str>) -> Option<String> {
+    const LONGEST: usize = 24;
+    let more = places.len().saturating_sub(1);
+    let place = places.next()?;
+    let length = place.chars().count();
+    let mut named = if length <= LONGEST {
+        place.to_string()
+    } else {
+        let head = (LONGEST - 1) / 2;
+        let start: String = place.chars().take(head).collect();
+        let end: String = place.chars().skip(length - (LONGEST - 1 - head)).collect();
+        format!("{start}\u{2026}{end}")
+    };
+    if more > 0 {
+        named.push_str(&format!(" (and {more} more)"));
+    }
+    Some(named)
+}
+
+/// Refuses where a file and a folder have changed places among what is to be
+/// overwritten: `chosen`, or the whole working tree when it is empty.
+///
+/// A stash would not keep all of what stands at such a place. Paths that only
+/// `HEAD` has count too.
+pub(crate) fn changed_places(repo: &Path, chosen: &[String]) -> Result<(), CommandError> {
+    let chosen: Vec<String> = chosen
+        .iter()
+        .map(|path| {
+            Path::new(path)
+                .components()
+                .filter_map(|part| match part {
+                    Component::Normal(name) => Some(name.to_string_lossy()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect();
+    let is_chosen = |path: &[u8]| {
+        chosen.is_empty()
+            || chosen.iter().any(|name| {
+                name.is_empty()
+                    || path
+                        .strip_prefix(name.as_bytes())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+            })
+    };
+    let mut folders = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    for (bytes, submodule) in tracked_paths(repo)? {
+        if !is_chosen(&bytes) {
+            continue;
+        }
+        let path = path_from_git(&bytes);
+        if let Some(file) = file_in_place_of_folder(repo, &path) {
+            files.insert(file.display().to_string());
+            continue;
+        }
+        let unknown = |e: std::io::Error| {
+            CommandError::from(format!(
+                "Couldn't look at {}, so what Git would delete is unknown: {e}",
+                path.display()
+            ))
+        };
+        let on_disk = repo.join(&path);
+        match std::fs::symlink_metadata(&on_disk) {
+            Ok(meta) if meta.is_dir() && !submodule => {
+                if std::fs::read_dir(&on_disk)
+                    .map_err(unknown)?
+                    .next()
+                    .is_some()
+                {
+                    folders.insert(path.display().to_string());
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(unknown(e)),
+        }
+    }
+    let named = |places: &BTreeSet<String>| first_of(places.iter().map(String::as_str));
+    if let Some(place) = named(&folders) {
+        return Err(format!(
+            "{place} is now a folder where Git has a file, and Git would delete what is in it. \
+             Move the folder's files somewhere else first, or stage and commit the change."
+        )
+        .into());
+    }
+    if let Some(place) = named(&files) {
+        return Err(format!(
+            "{place} is now a file where Git has a folder, and Git would delete it. \
+             Move that file somewhere else first, or stage and commit the change."
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Refuses where a file marked assume-unchanged differs from Git: a stash of
+/// the whole tree and a checkpoint restore would not keep that change. `first`
+/// says what to do about it.
+pub(crate) fn refuse_marked_edits(repo: &Path, first: &str) -> Result<(), CommandError> {
+    let notes = index_notes(repo).map_err(|why| {
+        CommandError::from(format!(
+            "Couldn't compare the files marked assume-unchanged: {why}"
+        ))
+    })?;
+    let files: Vec<&str> = notes
+        .hidden
+        .iter()
+        .filter(|path| notes.assumed.contains(*path))
+        .map(String::as_str)
+        .collect();
+    let are = if files.len() == 1 { "is" } else { "are" };
+    let Some(named) = first_of(files.into_iter()) else {
+        return Ok(());
+    };
+    Err(format!(
+        "{named} {are} marked assume-unchanged and changed, and Git would drop the change. \
+         {first}: git update-index --no-assume-unchanged <file>"
+    )
+    .into())
+}
+
+/// Runs a `git stash` command that writes, once. Git can have saved, applied or
+/// dropped an entry before it fails: a second try would save another one, say
+/// success over the failure, or drop another entry after the numbers moved.
+///
+/// `apply.whitespace` is off for it: set to fix or error, it changes what the
+/// `git apply` inside leaves in a file, or fails it halfway.
+pub(crate) fn stash_once(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
+    git_text_once_with_config(repo, args, &[("apply.whitespace", "nowarn")])
+}
+
+/// Says what a lock error means, after Git's own text. Only for a command that
+/// is known to have changed nothing.
+fn say_locked(error: CommandError) -> CommandError {
+    if !is_transient_git_lock_error(error.message()) {
+        return error;
+    }
+    error.wrap(|why| {
+        format!(
+            "{why}\nAnother Git command is running in this repository. Nothing was changed; \
+             try again in a moment."
+        )
+    })
+}
+
+/// [`stash_once`] for `apply`, whose lock error can come after the files were
+/// written: the stash list says nothing about that.
+fn apply_once(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
+    stash_once(repo, args).map_err(|error| {
+        if !is_transient_git_lock_error(error.message()) {
+            return error;
+        }
+        error.wrap(|why| {
+            format!("{why}\nA lock stopped Git. Look at the changed files before trying again.")
+        })
+    })
+}
+
+/// [`stash_once`] for `drop`: a lock error says nothing changed where the stash
+/// list is as it was.
+fn drop_once(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
+    let before = entries(repo)?;
+    stash_once(repo, args).map_err(|error| {
+        if entries(repo).is_ok_and(|after| after == before) {
+            say_locked(error)
+        } else {
+            error
+        }
+    })
+}
+
+/// Runs a `git stash push`, given without `git`, with the paths it chooses
+/// (none for the whole working tree) and the message it carries. Refuses first,
+/// for every caller, where [`refuse_symbolic_list`], [`changed_places`] and
+/// [`refuse_filtered_loss`] do and, for the whole working tree, where
+/// [`refuse_marked_edits`] does.
+/// Returns what Git printed and the entry it made.
+///
+/// `git stash push` can save the entry, take the changes out of the files and
+/// then fail, so a failure is read against the stash list before and after.
+pub(crate) fn push(
+    repo: &Path,
+    args: &[&str],
+    chosen: &[String],
+    message: Option<&str>,
+) -> Result<(String, Made), PushError> {
+    refuse_symbolic_list(repo).map_err(PushError::Refused)?;
+    changed_places(repo, chosen).map_err(PushError::Refused)?;
+    // A selection leaves a marked file alone.
+    if chosen.is_empty() {
+        refuse_marked_edits(repo, "Stash a selection, or clear the mark")
+            .map_err(PushError::Refused)?;
+    }
+    changed_paths(repo, chosen, args.contains(&"-u"))
+        .and_then(|paths| refuse_filtered_loss(repo, &paths, Kept::Disk))
+        .map_err(PushError::Refused)?;
+    let before = before(repo).map_err(PushError::NothingSaved)?;
+    against_the_list(repo, &before, message, stash_once(repo, args))
+}
+
+/// Whether the stash list was read and holds the entries it did `before`.
+fn list_unchanged(repo: &Path, before: &Before) -> bool {
+    entries(repo).is_ok_and(|now| {
+        now.into_iter().map(|(oid, ..)| oid).collect::<HashSet<_>>() == before.entries
+    })
+}
+
+/// For a push with no entry of its own where the list can't show that none was
+/// saved: it changed, or it couldn't be read.
+fn unsure_whether_saved(error: CommandError) -> PushError {
+    PushError::Saved(error.wrap(|why| {
+        format!(
+            "Waylode couldn't tell whether something was saved. Look at the stash list. Git \
+             said: {why}"
+        )
+    }))
+}
+
+/// What a push that answered `pushed` did, read off the stash list.
+fn against_the_list(
+    repo: &Path,
+    before: &Before,
+    message: Option<&str>,
+    pushed: Result<String, CommandError>,
+) -> Result<(String, Made), PushError> {
+    match (pushed, made_since(repo, before, message)) {
+        (Ok(printed), Ok(made)) => Ok((printed, made)),
+        // None of this push's, which is not to say none: `HEAD` can have moved
+        // under it.
+        (Err(error), Ok(Made::Nothing)) => Err(if list_unchanged(repo, before) {
+            PushError::NothingSaved(say_locked(error))
+        } else {
+            unsure_whether_saved(error)
+        }),
+        (Err(error), Ok(Made::One(oid))) => {
+            Err(PushError::Saved(saved_but_failed(repo, &oid, error)))
+        }
+        (Err(error), Ok(Made::Unsure)) => Err(PushError::Saved(error.wrap(|why| {
+            format!(
+                "Git stopped partway. Look in the Stash list before going on: more than one new \
+                 entry could be this one. Git said: {why}"
+            )
+        }))),
+        (Ok(_), Err(error)) => Err(PushError::Saved(error.wrap(|why| {
+            format!("Git ran the stash; look for its entry in the Stash list. {why}")
+        }))),
+        (Err(error), Err(_)) => Err(PushError::Saved(error.wrap(|why| {
+            format!(
+                "Git failed, and Waylode couldn't read the stash list afterwards. Look there \
+                 before changing anything. Git said: {why}"
+            )
+        }))),
+    }
+}
+
+/// Refuses a Git that has no `stash push --staged`.
+fn require_git_for_staged(git: &GitPreflight) -> Result<(), CommandError> {
+    let needs = "Stashing only what is staged needs Git 2.35 or newer";
+    match git.version.as_deref().and_then(parse_git_version) {
+        Some(found) if found >= STASH_STAGED => Ok(()),
+        Some((major, minor, patch)) => {
+            Err(format!("{needs}, and this one is {major}.{minor}.{patch}.").into())
+        }
+        None => Err(format!(
+            "{needs}, and Waylode couldn't tell which Git this is. {}",
+            git.message.as_deref().unwrap_or_default()
+        )
+        .into()),
+    }
+}
+
+/// Refuses when `refs/stash` is a symbolic ref. Git would put a stash on the
+/// ref it points at, a branch for example, and has no option against that.
+pub(crate) fn refuse_symbolic_list(repo: &Path) -> Result<(), CommandError> {
+    match symbolic_ref_target(repo, "refs/stash")? {
+        None => Ok(()),
+        Some(target) => Err(format!(
+            "The stash list of this repository is only a pointer to {target}, so Waylode leaves \
+             it alone. `git symbolic-ref --delete refs/stash` removes the pointer and leaves \
+             {target} as it is."
+        )
+        .into()),
+    }
+}
+
+/// [`refuse_symbolic_list`] where an operation in this checkout holds changes it
+/// stashed on its own: going on or aborting can put them on the stash list.
+pub(crate) fn refuse_symbolic_list_under_autostash(repo: &Path) -> Result<(), CommandError> {
+    let git_dir = resolve_git_dir(repo)?;
+    let waiting = [
+        "MERGE_AUTOSTASH",
+        "rebase-merge/autostash",
+        "rebase-apply/autostash",
+    ];
+    if waiting.iter().any(|file| git_dir.join(file).exists()) {
+        refuse_symbolic_list(repo)?;
+    }
+    Ok(())
+}
+
+/// Most changed files with a filter that are compared, and the largest of them.
+const MAX_FILTERED_FILES: usize = 200;
+const MAX_FILTERED_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Which state of a file a stash keeps.
+#[derive(Clone, Copy)]
+enum Kept {
+    Index,
+    Disk,
+}
+
+/// Every path a stash of `chosen` (all, when empty) takes something from.
+fn changed_paths(
+    repo: &Path,
+    chosen: &[String],
+    untracked: bool,
+) -> Result<Vec<Vec<u8>>, CommandError> {
+    let specs: Vec<String> = chosen
+        .iter()
+        .map(|path| format!(":(literal){path}"))
+        .collect();
+    let mut args = vec![
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=all",
+        if untracked {
+            "--untracked-files=all"
+        } else {
+            "--untracked-files=no"
+        },
+        "--",
+    ];
+    args.extend(specs.iter().map(String::as_str));
+    let run = git_captured(repo, &args)?;
+    if !run.success || run.incomplete.is_some() {
+        return Err("Couldn't list the changed files, so Waylode can't stash them safely.".into());
+    }
+    Ok(run
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|record| record.get(3..))
+        .filter(|path| !path.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// Whether the filter named `filter` could drop part of a file on the way in.
+/// Not when nothing is configured to run, and not for Git LFS and git-crypt as
+/// they set themselves up. Settings that can't be read count as yes.
+fn filter_needs_comparing(repo: &Path, filter: &str) -> bool {
+    let setting = |key: &str| {
+        config_get_exact(repo, &format!("filter.{filter}.{key}"))
+            .map(|value| value.filter(|command| !command.is_empty()))
+    };
+    let (Ok(clean), Ok(process)) = (setting("clean"), setting("process")) else {
+        return true;
+    };
+    // Git takes `process` before `clean`.
+    match (clean.as_deref(), process.as_deref()) {
+        (None, None) => false,
+        (
+            Some("git-lfs clean -- %f"),
+            None | Some("git-lfs filter-process" | "git-lfs filter-process --skip"),
+        ) if filter == "lfs" => {
+            // An extension is a further program the content goes through.
+            !git_captured(repo, &["config", "--get-regexp", r"^lfs\.extension\."])
+                .is_ok_and(|run| run.status_code == 1 && run.stdout.is_empty())
+        }
+        (Some(clean), None) => {
+            !(known_not_to_take_code(clean)
+                && plain_words(clean).is_some_and(|words| {
+                    matches!(words.as_slice(), [program, mode, ..]
+                        if program == "git-crypt" && mode == "clean")
+                }))
+        }
+        _ => true,
+    }
+}
+
+/// Whether what the stash keeps of `path`, taken back through its filter, is
+/// what the disk holds now; `None` when that couldn't be found out.
+fn comes_back(repo: &Path, path: &str, kept: Kept, on_disk: &[u8]) -> Option<bool> {
+    let out = |args: &[&str]| {
+        git_captured(repo, args)
+            .ok()
+            .filter(|run| run.success && run.incomplete.is_none())
+            .map(|run| run.stdout)
+    };
+    let at = format!("--path={path}");
+    let blob = match kept {
+        Kept::Index => format!(":0:{path}"),
+        // The object the stash would write, so it can be read back.
+        Kept::Disk => {
+            let oid = out(&["hash-object", "-w", &at, "--", path])?;
+            String::from_utf8_lossy(&oid).trim().to_string()
+        }
+    };
+    out(&["cat-file", "--filters", &at, &blob]).map(|back| back == on_disk)
+}
+
+/// Refuses where a `filter` attribute's clean step drops something from a file:
+/// Git sees no difference, the entry doesn't hold it, and writing the file
+/// again loses it.
+fn refuse_filtered_loss(repo: &Path, paths: &[Vec<u8>], kept: Kept) -> Result<(), CommandError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let asked: Vec<u8> = paths
+        .iter()
+        .flat_map(|path| path.iter().copied().chain([0]))
+        .collect();
+    let run = git_captured_with_stdin(repo, &["check-attr", "--stdin", "-z", "filter"], &asked)?;
+    if !run.success || run.incomplete.is_some() {
+        return Err(
+            "Couldn't read which files have a filter, so Waylode can't stash safely.".into(),
+        );
+    }
+    let fields: Vec<&[u8]> = run.stdout.split(|byte| *byte == 0).collect();
+    let (answers, _) = fields.as_chunks::<3>();
+    let (mut lost, mut large, mut unchecked) = (Vec::new(), Vec::new(), Vec::new());
+    let mut compare = Vec::new();
+    let mut filters: BTreeMap<&[u8], bool> = BTreeMap::new();
+    for [path, _, value] in answers {
+        if matches!(*value, b"unspecified" | b"unset") {
+            continue;
+        }
+        let needed = *filters.entry(*value).or_insert_with(|| {
+            std::str::from_utf8(value).map_or(true, |name| filter_needs_comparing(repo, name))
+        });
+        if !needed {
+            continue;
+        }
+        let file = path_from_git(path);
+        match std::fs::symlink_metadata(repo.join(&file)) {
+            // A filter is for the content of files.
+            Ok(meta) if !meta.is_file() => {}
+            Ok(meta) => compare.push((*path, file, meta.len())),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => unchecked.push(file.display().to_string()),
+        }
+    }
+    if compare.len() > MAX_FILTERED_FILES {
+        return Err(format!(
+            "More than {MAX_FILTERED_FILES} of these files have a filter, too many to compare. \
+             Stash fewer at a time."
+        )
+        .into());
+    }
+    for (path, file, length) in compare {
+        let name = file.display().to_string();
+        if length > MAX_FILTERED_BYTES {
+            large.push(name);
+            continue;
+        }
+        let same = std::str::from_utf8(path).ok().and_then(|path| {
+            let on_disk = std::fs::read(repo.join(&file)).ok()?;
+            comes_back(repo, path, kept, &on_disk)
+        });
+        match same {
+            Some(true) => {}
+            Some(false) => lost.push(name),
+            None => unchecked.push(name),
+        }
+    }
+    let named = |files: &[String]| first_of(files.iter().map(String::as_str));
+    let why = if let Some(file) = named(&lost) {
+        format!(
+            "{file} holds something its Git filter wouldn't bring back, so the stash would lose \
+             it. Copy the file elsewhere, or take that part out, first."
+        )
+    } else if let Some(file) = named(&large) {
+        format!(
+            "{file} is too large to check what its Git filter would drop, so Waylode doesn't \
+             stash it. Stash other files, or move this one aside."
+        )
+    } else if let Some(file) = named(&unchecked) {
+        format!(
+            "Waylode couldn't check what the Git filter of {file} would drop, so it doesn't \
+             stash it."
+        )
+    } else {
+        return Ok(());
+    };
+    Err(why.into())
+}
+
+/// What the index holds against `HEAD`, as far as a staged stash cares.
+struct Staged {
+    /// New files staged by name alone (`git add -N`).
+    intent_to_add: usize,
+}
+
+/// Refuses what `git stash push --staged` can't do in one piece. Git saves the
+/// entry first and only then takes the staged changes out of the index and the
+/// files, so it has to be known beforehand that the second step goes through.
+fn check_staged(repo: &Path) -> Result<Staged, CommandError> {
+    crate::engine::git_writer::GitWriter::refuse_if_parked(repo, "stash")?;
+    let unknown =
+        || CommandError::from("Couldn't read what is staged, so Waylode can't stash it safely.");
+    let run = git_captured(
+        repo,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--no-renames",
+            "--untracked-files=no",
+            "--ignore-submodules=dirty",
+        ],
+    )?;
+    if !run.success || run.incomplete.is_some() {
+        return Err(unknown());
+    }
+    let marked = index_notes(repo).map_err(|why| {
+        CommandError::from(format!(
+            "Couldn't compare the files marked as unchanged: {why}"
+        ))
+    })?;
+    let mut intent_to_add = 0;
+    let mut written = Vec::new();
+    let (mut unmerged, mut differ, mut standing) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut files, mut submodules) = (0_usize, 0_usize);
+    for record in run
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let fields: Vec<&[u8]> = record.splitn(9, |byte| *byte == b' ').collect();
+        if fields[0] == b"u" {
+            let path = record.splitn(11, |byte| *byte == b' ').nth(10);
+            unmerged.push(String::from_utf8_lossy(path.ok_or_else(unknown)?).into_owned());
+            continue;
+        }
+        let [kind, state, _, in_head, in_index, _, _, _, path] = fields.as_slice() else {
+            return Err(unknown());
+        };
+        let (&[b'1'], &[staged, unstaged]) = (*kind, *state) else {
+            return Err(unknown());
+        };
+        if staged == b'.' {
+            intent_to_add += usize::from(unstaged == b'A');
+            continue;
+        }
+        let gone = staged == b'D';
+        let submodule = *(if gone { in_head } else { in_index }) == b"160000";
+        if submodule {
+            submodules += 1;
+        } else {
+            files += 1;
+            if !gone {
+                written.push(path.to_vec());
+            }
+        }
+        let file = path_from_git(path);
+        let name = file.display().to_string();
+        let on_disk = std::fs::symlink_metadata(repo.join(&file));
+        if let Err(error) = &on_disk {
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+            if !matches!(error.kind(), NotFound | NotADirectory) {
+                return Err(format!("Couldn't look at {name}: {error}").into());
+            }
+        }
+        if gone {
+            // A file or a link where a folder of the path was is in the way too.
+            if on_disk.is_ok() || file_in_place_of_folder(repo, &file).is_some() {
+                standing.push(name);
+            }
+        } else if unstaged != b'.'
+            || (on_disk.is_err() && !submodule)
+            || marked
+                .hidden
+                .iter()
+                .any(|hidden| hidden.as_bytes() == *path)
+        {
+            differ.push(name);
+        }
+    }
+    let named = |places: &[String]| first_of(places.iter().map(String::as_str));
+    if let Some(file) = named(&unmerged) {
+        return Err(format!("{file} has an unresolved conflict. Resolve it first.").into());
+    }
+    if let Some(file) = named(&differ) {
+        return Err(format!(
+            "{file} is staged and also differs on disk, and Git can't take only the staged part \
+             out. Stage the rest of the file, or stash it in another way."
+        )
+        .into());
+    }
+    if let Some(file) = named(&standing) {
+        return Err(format!(
+            "{file} is staged as deleted or renamed, but something on disk is in its place, \
+             ignored files included. Move that somewhere else first."
+        )
+        .into());
+    }
+    if files == 0 {
+        return Err(if submodules == 0 {
+            "Nothing is staged.".into()
+        } else {
+            "Only submodules are staged, and Git doesn't stash those on their own.".into()
+        });
+    }
+    refuse_filtered_loss(repo, &written, Kept::Index)?;
+    Ok(Staged { intent_to_add })
+}
+
+/// Runs the push of the staged changes, once, and reads what it did off the
+/// stash list. A success that saved nothing is an error too.
+fn run_staged(repo: &Path, args: &[&str], message: &str, before: &Before) -> Result<(), PushError> {
+    let pushed = stash_once(repo, args);
+    match against_the_list(repo, before, Some(message), pushed) {
+        Ok((printed, Made::Nothing)) => Err(if list_unchanged(repo, before) {
+            PushError::NothingSaved(
+                format!("Git saved nothing. Git said: {}", printed.trim()).into(),
+            )
+        } else {
+            unsure_whether_saved(printed.trim().into())
+        }),
+        Ok(_) => Ok(()),
+        Err(PushError::Saved(error)) => {
+            Err(PushError::Saved(error.wrap(|why| {
+                format!("{why} Trying again can save another entry.")
+            })))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Runs `git stash push --staged -m <message>`, given without `git`. Returns
+/// what the person should know about what was left, if anything.
+pub(crate) fn push_staged(repo: &Path, args: &[&str], message: &str) -> Result<String, PushError> {
+    require_git_for_staged(&git_preflight()).map_err(PushError::Refused)?;
+    // Before the list is read: reading follows the pointer.
+    refuse_symbolic_list(repo).map_err(PushError::Refused)?;
+    let staged = check_staged(repo).map_err(PushError::Refused)?;
+    // After the checks, which can take seconds: what is read here is what the
+    // push's own entry is told apart by.
+    let before = before(repo).map_err(PushError::NothingSaved)?;
+    if before.head.is_none() {
+        return Err(PushError::Refused(
+            "Git found no commit at HEAD, so it can't stash.".into(),
+        ));
+    }
+    run_staged(repo, args, message, &before)?;
+    Ok(match staged.intent_to_add {
+        0 => String::new(),
+        1 => "1 file added with intent to add is no longer in the index. It is still on disk."
+            .to_string(),
+        n => format!(
+            "{n} files added with intent to add are no longer in the index. They are still on \
+             disk."
+        ),
+    })
+}
+
+/// What is certain after a push that saved `oid` and then failed. Which command
+/// puts the files back depends on how far Git got, so none is promised.
+fn saved_but_failed(repo: &Path, oid: &str, error: CommandError) -> CommandError {
+    let subject = git_text(repo, &["log", "-1", "--format=%s", oid])
+        .map(|text| text.trim().to_string())
+        .unwrap_or_else(|_| "stash@{0}".to_string());
+    let short = &oid[..oid.len().min(10)];
+    error.wrap(|why| {
+        format!(
+            "Git stopped partway. The stash entry \"{subject}\" ({short}) was saved and nothing \
+             in it is lost. Look at it before going on: git stash show -p --include-untracked \
+             {short}. Git said: {why}"
+        )
+    })
+}
+
 /// Records an anonymous `git stash create` commit capturing tracked working-tree
 /// and index modifications without touching the working tree, the index, or
 /// `refs/stash` (`git stash list` stays unchanged). Returns `Ok(None)` when
@@ -233,8 +1120,9 @@ pub(crate) fn stash_create_with_gate(
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    gate(&HostCommand::git(["stash", "create"]).args())?;
-    stash_create_in(&repo)
+    let create = HostCommand::git(["stash", "create"]);
+    let allowed = create.args().judged_in(&repo, gate)?;
+    allowed.run(|repo, _| stash_create_in(repo))
 }
 
 /// Applies an anonymous or stack stash commit `oid` into `worktree_path` with
@@ -244,12 +1132,14 @@ pub fn apply_oid(worktree_path: &str, oid: &str) -> Result<(), CommandError> {
     apply_oid_with_gate(worktree_path, oid, &mut |_| Ok(())).map_err(Into::into)
 }
 
-/// Gated variant of [`apply_oid`]. Every git write (`stash apply`, and any
-/// conflict rollback `reset --hard HEAD` + `clean -fd`) passes through `gate`.
+/// Gated variant of [`apply_oid`]. Every git write (`stash apply`, and the
+/// conflict rollback `reset --hard HEAD` + `clean -fd`) passes through `gate`
+/// before the first one runs, so a gate that stops answering cannot leave the
+/// worktree half changed.
 pub(crate) fn apply_oid_with_gate(
     worktree_path: &str,
     oid: &str,
-    mut gate: crate::engine::worktree::GitWriteGate<'_>,
+    gate: crate::engine::worktree::GitWriteGate<'_>,
 ) -> Result<(), StashApplyError> {
     let worktree = validate_repo(worktree_path)?;
     validate_oid(oid)?;
@@ -268,11 +1158,16 @@ pub(crate) fn apply_oid_with_gate(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let apply = HostCommand::git(["stash", "apply", "--index"]).stash_entry(oid);
-    gate(&apply.args())?;
-    match git_text(&worktree, &apply.args()) {
+    let clean = HostCommand::git(["clean", "-fd"]);
+    let allowed = apply.args().judged_in(&worktree, gate)?;
+    let way_back = [
+        GateArgv::plain_args(&["reset", "--hard", "HEAD"]).judged_in(&worktree, gate)?,
+        clean.args().judged_in(&worktree, gate)?,
+    ];
+    match allowed.run(stash_once) {
         Ok(_) => Ok(()),
         Err(apply_err) => {
-            let rollback_err = rollback_clean_worktree(&worktree, &mut gate);
+            let rollback_err = rollback_clean_worktree(&worktree, way_back);
             if let Err(rb) = rollback_err {
                 return Err(StashApplyError::RollbackFailed(format!(
                     "Applying stash {oid} failed ({}); resetting the target worktree also failed ({}).",
@@ -280,22 +1175,36 @@ pub(crate) fn apply_oid_with_gate(
                     rb.message()
                 )));
             }
-            Err(StashApplyError::Conflict(format!(
-                "Applying uncommitted changes from {oid} conflicted: {}. Target worktree was reset cleanly.",
-                apply_err.message()
-            )))
+            Err(apply_failure(oid, apply_err))
         }
     }
 }
 
+/// Why changes did not apply to a worktree that has since been reset.
+fn apply_failure(oid: &str, error: CommandError) -> StashApplyError {
+    if is_transient_git_lock_error(error.message()) {
+        return StashApplyError::Git(error.wrap(|why| {
+            format!(
+                "Another Git command is running in this repository, so the changes from {oid} \
+                 weren't applied. The target worktree was reset cleanly; try again in a moment. \
+                 Git said: {why}"
+            )
+        }));
+    }
+    StashApplyError::Conflict(format!(
+        "Applying uncommitted changes from {oid} conflicted: {}. Target worktree was reset cleanly.",
+        error.message()
+    ))
+}
+
+/// Runs the way back, which was allowed before there was anything to undo.
 fn rollback_clean_worktree(
     worktree: &Path,
-    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    way_back: [Allowed<'_>; 2],
 ) -> Result<(), CommandError> {
-    gate(&GateArgv::plain_args(&["reset", "--hard", "HEAD"]))?;
-    git_text(worktree, &["reset", "--hard", "HEAD"])?;
-    gate(&HostCommand::git(["clean", "-fd"]).args())?;
-    git_text(worktree, &["clean", "-fd"])?;
+    for command in way_back {
+        command.run(git_text)?;
+    }
     let residual = git_text(
         worktree,
         &["status", "--porcelain", "--untracked-files=normal"],
@@ -339,7 +1248,7 @@ pub fn stash_create_in(repo: &Path) -> Result<Option<String>, CommandError> {
     Ok(Some(oid.to_string()))
 }
 
-fn list_in(repo: &Path) -> Result<StashList, CommandError> {
+pub(super) fn list_in(repo: &Path) -> Result<StashList, CommandError> {
     let (raw, incomplete) = crate::engine::ref_cache::git_text_capped(
         repo,
         &["refs/stash", "logs/refs/stash"],
@@ -371,7 +1280,15 @@ pub fn show(repo_path: &str, oid: &str) -> Result<DiffPayload, CommandError> {
     // 40 MB payload a commit diff is, and it lands in the same viewer.
     let (text, incomplete) = crate::engine::git_cli::git_text_capped(
         repo.as_path(),
-        &["stash", "show", "-p", "-u", oid],
+        &[
+            "stash",
+            "show",
+            "-p",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-u",
+            oid,
+        ],
         crate::engine::budget::MAX_DIFF_BYTES,
     )?;
     Ok(DiffPayload {
@@ -402,18 +1319,19 @@ pub fn action_argv(action: StashAction, selector: &str, oid: &str) -> HostComman
 /// Applies, pops, or drops the entry at `index`, which the caller asserts
 /// currently holds `expected_oid`.
 ///
-/// `judge` sees the exact argv about to run and is called under the repository
-/// lock, after the index has been re-verified — so the gate cannot approve a
-/// line computed from a stack that has since moved.
+/// `judge` sees every argv about to run, before the first of them, and is
+/// called under the repository lock, after the index has been re-verified — so
+/// the gate cannot approve a line computed from a stack that has since moved.
+/// The verdict returned is the last one.
 pub fn run_action_with<J, V>(
     repo_path: &str,
     action: StashAction,
     index: usize,
     expected_oid: &str,
-    judge: J,
+    mut judge: J,
 ) -> Result<(V, String), CommandError>
 where
-    J: FnOnce(&GateArgv<'_>) -> Result<V, CommandError>,
+    J: FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     validate_oid(expected_oid)?;
@@ -453,18 +1371,28 @@ where
         )));
     }
 
-    let argv = action_argv(action, &entry.selector, &entry.oid);
-    let verdict = judge(&argv.line())?;
-    let output = match action {
-        StashAction::Apply => git_text(repo.as_path(), &argv.args())?,
-        StashAction::Drop => {
-            let output = git_text(repo.as_path(), &argv.args())?;
-            verify_dropped_entry(repo.as_path(), action, &entry.oid, &output)?;
-            output
+    let argv = |action| action_argv(action, &entry.selector, &entry.oid);
+    match action {
+        StashAction::Apply => {
+            let apply = argv(StashAction::Apply);
+            let verdict = judge(&apply.line())?;
+            Ok((verdict, apply_once(repo.as_path(), &apply.args())?))
         }
-        StashAction::Pop => pop_entry(repo.as_path(), index, entry)?,
-    };
-    Ok((verdict, output))
+        StashAction::Drop => {
+            let drop = argv(StashAction::Drop);
+            let verdict = judge(&drop.line())?;
+            let output = drop_once(repo.as_path(), &drop.args())?;
+            verify_dropped_entry(repo.as_path(), action, &entry.oid, &output)?;
+            Ok((verdict, output))
+        }
+        StashAction::Pop => {
+            let (apply, drop) = (argv(StashAction::Apply), argv(StashAction::Drop));
+            judge(&apply.line())?;
+            let verdict = judge(&drop.line())?;
+            let output = pop_entry(repo.as_path(), index, entry, &apply, &drop)?;
+            Ok((verdict, output))
+        }
+    }
 }
 
 /// `git stash pop`, done as the two steps it is, each bound to the confirmed
@@ -483,9 +1411,14 @@ where
 ///    one, or it is stored back and the error says the confirmed changes were
 ///    applied.
 ///
-/// The gate judges the line the user confirmed (`git stash pop <selector>`);
-/// together the two steps are exactly its effect.
-fn pop_entry(repo: &Path, index: usize, entry: &StashEntry) -> Result<String, CommandError> {
+/// The gate has judged both lines, `apply` and `drop`.
+fn pop_entry(
+    repo: &Path,
+    index: usize,
+    entry: &StashEntry,
+    apply: &HostCommand,
+    drop: &HostCommand,
+) -> Result<String, CommandError> {
     let held = git_text(repo, &["rev-parse", "--verify", "--quiet", &entry.selector])
         .map(|text| text.trim().to_string())
         .unwrap_or_default();
@@ -495,8 +1428,8 @@ fn pop_entry(repo: &Path, index: usize, entry: &StashEntry) -> Result<String, Co
              {STALE_STACK_HINT}"
         )));
     }
-    let applied = git_text(repo, &["stash", "apply", &entry.oid])?;
-    let dropped = git_text(repo, &["stash", "drop", &entry.selector]).map_err(|e| {
+    let applied = apply_once(repo, &apply.args())?;
+    let dropped = stash_once(repo, &drop.args()).map_err(|e| {
         e.wrap(|e| {
             format!(
                 "The stash entry {} was applied but could not be dropped, so it is still on the \
@@ -553,10 +1486,12 @@ fn verify_dropped_entry(
     let message = git_text(repo, &["show", "-s", "--format=%s", actual])
         .map(|text| text.trim().to_string())
         .unwrap_or_default();
+    // Not judged exactly as run: it only puts back what the judged command took
+    // by mistake, and a refusal here would lose somebody's work.
     let restore = if message.is_empty() {
-        git_text(repo, &["stash", "store", actual])
+        stash_once(repo, &["stash", "store", actual])
     } else {
-        git_text(repo, &["stash", "store", "-m", &message, actual])
+        stash_once(repo, &["stash", "store", "-m", &message, actual])
     };
     let outcome = match restore {
         Ok(_) => "that entry was restored to the stash stack".to_string(),
@@ -760,8 +1695,13 @@ mod tests {
             let repo = path.to_str().unwrap();
             let intruder = std::cell::RefCell::new(String::new());
             let error = run_action_with(repo, action, 0, &confirmed, |_: &GateArgv<'_>| {
-                stash_of(path, "intruder", "outside work");
-                *intruder.borrow_mut() = git(path, &["rev-parse", "refs/stash"]);
+                // One push, although a pop asks the gate twice. Two pushes of
+                // the same work are one entry only when both land in the same
+                // second, so a slow machine would count an extra one.
+                if intruder.borrow().is_empty() {
+                    stash_of(path, "intruder", "outside work");
+                    *intruder.borrow_mut() = git(path, &["rev-parse", "refs/stash"]);
+                }
                 Ok(())
             })
             .expect_err("the dropped entry was not the confirmed one");
@@ -998,6 +1938,48 @@ mod tests {
             assert_eq!(oids(path), vec![intruder, confirmed]);
         }
 
+        /// A pop is two commands, and both are asked about before the first.
+        #[test]
+        fn a_pop_runs_the_two_lines_that_were_judged() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            stash_of(path, "mine", "mine");
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+            let repo = path.to_str().unwrap();
+            let mut asked = 0;
+            run_action_with(repo, StashAction::Pop, 0, &oid, |_| {
+                asked += 1;
+                if asked == 2 {
+                    Err("no".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(
+                std::fs::read_to_string(path.join("a.txt")).unwrap(),
+                "base",
+                "applied although the second line was refused"
+            );
+
+            let (popped, seen) = crate::harness::same_folder::during(|| {
+                run_action_with(repo, StashAction::Pop, 0, &oid, |argv| {
+                    crate::harness::same_folder::allowed(&argv.full()[1..]);
+                    Ok(())
+                })
+            });
+            popped.unwrap();
+            seen.assert_only_what_was_allowed_ran();
+            assert_eq!(
+                seen.allowed,
+                [
+                    format!("stash apply {oid}"),
+                    "stash drop stash@{0}".to_string()
+                ]
+            );
+            assert!(oids(path).is_empty());
+        }
+
         #[test]
         fn an_unraced_drop_still_succeeds() {
             let dir = tempfile::tempdir().expect("temp repo");
@@ -1116,7 +2098,14 @@ mod tests {
                 Ok(())
             })
             .expect("clean apply into fork");
-            assert_eq!(gated_apply, vec![vec!["stash", "apply", "--index", &oid]]);
+            assert_eq!(
+                gated_apply,
+                vec![
+                    vec!["stash", "apply", "--index", &oid],
+                    vec!["reset", "--hard", "HEAD"],
+                    vec!["clean", "-fd"],
+                ]
+            );
             assert_eq!(
                 git(&fork_path, &["status", "--porcelain"]),
                 source_porcelain,
@@ -1135,6 +2124,100 @@ mod tests {
                 before_stack,
                 "source stash stack stays untouched"
             );
+        }
+
+        /// The gate is made for one repository, and these commands run in another
+        /// checkout. Each is judged for the checkout it runs in, the rollback too.
+        #[test]
+        fn a_stash_is_judged_for_the_checkout_it_runs_in() {
+            const ANCHOR: &str = "/the/repository/the/gate/was/made/for";
+            let dir = repo_with_base();
+            let path = dir.path();
+            let base_oid = git(path, &["rev-parse", "HEAD"]);
+            let same = |judged: &str, ran: &Path| {
+                assert_eq!(
+                    std::fs::canonicalize(judged).unwrap(),
+                    std::fs::canonicalize(ran).unwrap()
+                );
+            };
+
+            std::fs::write(path.join("a.txt"), "edit on a\n").unwrap();
+            let refused = stash_create_with_gate(path.to_str().unwrap(), &mut |argv| {
+                same(argv.root(ANCHOR).unwrap(), path);
+                Err("refused by the fixture".into())
+            })
+            .expect_err("a refused snapshot is not made");
+            assert_eq!(refused.message(), "refused by the fixture");
+            let oid = stash_create(path.to_str().unwrap())
+                .expect("stash create")
+                .expect("stash oid");
+            git(path, &["checkout", "--", "a.txt"]);
+
+            let parent = tempfile::tempdir().expect("lane parent");
+            let lane = parent.path().join("lane");
+            let lane_str = lane.to_str().unwrap();
+            git(
+                path,
+                &["worktree", "add", "-b", "lane", lane_str, &base_oid],
+            );
+            crate::test_support::trust_repo(&lane);
+            std::fs::write(lane.join("a.txt"), "another edit\n").unwrap();
+            git(&lane, &["add", "a.txt"]);
+            git(&lane, &["commit", "-m", "diverge"]);
+
+            let mut judged = Vec::new();
+            apply_oid_with_gate(lane_str, &oid, &mut |argv| {
+                same(argv.root(ANCHOR).unwrap(), &lane);
+                judged.push(argv[0].to_string());
+                Ok(())
+            })
+            .expect_err("the edits conflict");
+            assert_eq!(judged, ["stash", "reset", "clean"]);
+        }
+
+        /// The way back is asked for before there is anything to undo.
+        #[test]
+        fn an_apply_that_conflicts_needs_nobody_to_undo_it() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let repo = path.to_str().unwrap();
+            std::fs::write(path.join("a.txt"), "carried\n").unwrap();
+            let oid = stash_create(repo).unwrap().unwrap();
+            git(path, &["checkout", "--", "a.txt"]);
+            std::fs::write(path.join("a.txt"), "other\n").unwrap();
+            git(path, &["commit", "-q", "-am", "diverge"]);
+            let content = || std::fs::read_to_string(path.join("a.txt")).unwrap();
+
+            for refused_at in 1..=3 {
+                let mut asked = 0;
+                apply_oid_with_gate(repo, &oid, &mut |_| {
+                    asked += 1;
+                    if asked == refused_at {
+                        Err("Manvi is gone".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+                assert_eq!(asked, refused_at);
+                assert_eq!(git(path, &["status", "--porcelain"]), "");
+                assert_eq!(content(), "other\n");
+            }
+
+            // Nobody answers any more once git has written the conflict.
+            let conflict = apply_oid_with_gate(repo, &oid, &mut |_| {
+                if content() == "other\n" {
+                    Ok(())
+                } else {
+                    Err("Manvi is gone".into())
+                }
+            })
+            .unwrap_err();
+            assert!(
+                matches!(conflict, StashApplyError::Conflict(_)),
+                "{conflict:?}"
+            );
+            assert_eq!(git(path, &["status", "--porcelain"]), "");
         }
 
         #[test]
@@ -1218,3 +2301,11 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "stash_push_tests.rs"]
+mod push_tests;
+
+#[cfg(test)]
+#[path = "stash_staged_tests.rs"]
+mod staged_tests;

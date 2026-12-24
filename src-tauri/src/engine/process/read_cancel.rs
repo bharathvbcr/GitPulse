@@ -121,6 +121,8 @@ pub(crate) struct CallerScope {
     class: super::Admission,
     cancel: Option<ReadCancel>,
     reuse: bool,
+    #[cfg(test)]
+    forced: super::runner::ForcedFailures,
 }
 
 impl CallerScope {
@@ -130,6 +132,8 @@ impl CallerScope {
             class: super::current_admission(),
             cancel: current(),
             reuse: reuse_unchanged(),
+            #[cfg(test)]
+            forced: super::runner::ForcedFailures::capture(),
         }
     }
 
@@ -137,6 +141,9 @@ impl CallerScope {
     pub(crate) fn run<T>(&self, body: impl FnOnce() -> T) -> T {
         let _cancellable = enter(self.cancel.as_ref());
         let _reuse = ReuseGuard::install(self.reuse);
+        #[cfg(test)]
+        return self.forced.run(|| super::with_admission(self.class, body));
+        #[cfg(not(test))]
         super::with_admission(self.class, body)
     }
 }

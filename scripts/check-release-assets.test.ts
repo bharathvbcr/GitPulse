@@ -13,7 +13,6 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   BudgetExhausted,
   HEADLESS_BINARIES,
-  HEADLESS_CLI_BINARIES,
   PLATFORM_HEADLESS_BUNDLES,
   PLATFORM_INSTALLERS,
   PLATFORM_SUITE_ARCHIVES,
@@ -24,20 +23,19 @@ import {
   createBudget,
   credentialFreeEnv,
   declaredBinaryNames,
-  declaredExternalBinNames,
   extractWithSevenZip,
   expectedAssetNames,
   expectedGpgSignatureNames,
   expectedHeadlessBundleNames,
   expectedHeadlessCliNames,
   expectedInstallerNames,
-  expectedPublishedArtifactNames,
   expectedSignatureNames,
   expectedStagedNames,
   expectedSuiteArchiveNames,
   expectedUploadNames,
   gpgSignedInstallerNames,
   hasPeAuthenticodeSignature,
+  inspectHeadlessProvisioningContract,
   msiHasDigitalSignatureStream,
   peSecurityDirectoryIsEmpty,
   releaseArtifactNames,
@@ -445,14 +443,14 @@ describe("declared binaries", () => {
     expect(declaredBinaryNames('[dependencies]\nbin = "1"\n[[bin]]\nname = "alpha"\n')).toEqual(["alpha"]);
   });
 
-  it("finds the six executables this crate builds, so a seventh would be required automatically", () => {
+  it("finds the seven executables this crate builds, so an eighth would be required automatically", () => {
     const cargo = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
-    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"]);
+    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "waylode-rustc", "wayloded", "wl"]);
   });
 });
 
 describe("headless suite archives", () => {
-  it("pins all 15 suite binaries (including waylode-rustc) and 6 cross-platform suite archive targets", () => {
+  it("pins all 15 suite binaries and 6 cross-platform suite archive targets", () => {
     expect(SUITE_BINARIES).toEqual([
       "wl",
       "wayloded",
@@ -492,11 +490,60 @@ describe("headless suite archives", () => {
       expect(expectedAssetNames("1.2.3")).toContain(archive);
     }
   });
+
+  it("enforces alignment across DEFAULT_OCI_IMAGE, headless-release.yml, release.yml, bootstrap.sh, cloud-init.yaml, Containerfile.headless, and sidecar-pins.json", () => {
+    const result = inspectHeadlessProvisioningContract();
+    expect(result.violations).toEqual([]);
+    expect(result.ok).toBe(true);
+
+    // Simulated drift in any contract file must be caught and reported.
+    const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-headless-contract-"));
+    try {
+      const files = [
+        "src-tauri/src/runner/cloud.rs",
+        "src-tauri/src/runner/provision.rs",
+        ".github/workflows/headless-release.yml",
+        ".github/workflows/release.yml",
+        "scripts/cloud/bootstrap.sh",
+        "scripts/cloud/cloud-init.yaml",
+        "Containerfile.headless",
+        "sidecar-pins.json",
+      ];
+      for (const rel of files) {
+        const dest = path.join(dir, rel);
+        mkdirSync(path.dirname(dest), { recursive: true });
+        writeFileSync(dest, readFileSync(path.join(repoRoot, rel), "utf8"), "utf8");
+      }
+      expect(inspectHeadlessProvisioningContract(dir).ok).toBe(true);
+
+      // Reintroduce is_default_branch gating and stale Containerfile.headless default.
+      writeFileSync(
+        path.join(dir, ".github/workflows/headless-release.yml"),
+        readFileSync(path.join(dir, ".github/workflows/headless-release.yml"), "utf8").replace(
+          "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+          "type=raw,value=latest,enable={{is_default_branch}}",
+        ),
+        "utf8",
+      );
+      writeFileSync(
+        path.join(dir, "Containerfile.headless"),
+        `${readFileSync(path.join(dir, "Containerfile.headless"), "utf8")}\nARG DEVMAP_VERSION=v0.3.2\n`,
+        "utf8",
+      );
+      const drifted = inspectHeadlessProvisioningContract(dir);
+      expect(drifted.ok).toBe(false);
+      expect(drifted.violations.some((v) => v.includes("{{is_default_branch}}"))).toBe(true);
+      expect(drifted.violations.some((v) => v.includes("DEVMAP_VERSION=v0.3.2"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 /** Builders for the installer layouts the bundle check opens. */
 const VERSION = "1.2.3";
-const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl", "waylode-rustc"];
+const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "waylode-rustc", "wayloded", "wl"];
 const ARM64 = 0x0100000c;
 const X86_64 = 0x01000007;
 
@@ -1489,17 +1536,10 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
     ]);
   });
 
-  it("drives --app through the CLI with exit codes 0 (clean), 1 (sourcemap leak or missing sidecar), and 2 (bad path or invalid flag combinations)", async () => {
+  it("drives --app through the CLI with exit codes 0 (clean), 1 (sourcemap leak), and 2 (bad path or invalid flag combinations)", async () => {
     const cleanApp = makeApp();
     const ok = await execFileAsync(process.execPath, [scriptPath, "--app", cleanApp]);
     expect(ok.stdout).toContain("OK: Waylode.app holds every declared binary and no source maps");
-
-    const noSidecarApp = makeApp((appDir) => {
-      rmSync(path.join(appDir, "Contents", "MacOS", "waylode-rustc"));
-    });
-    const sidecarErr = await execFileAsync(process.execPath, [scriptPath, "--app", noSidecarApp]).catch((error) => error);
-    expect(sidecarErr.code).toBe(1);
-    expect(String(sidecarErr.stderr)).toContain("FAIL: app bundle missing: waylode-rustc");
 
     const leakyApp = makeApp((appDir) => {
       writeFileSync(path.join(appDir, "Contents", "Resources", "leak.js.map"), "{}");
@@ -1724,6 +1764,7 @@ describe("headless Linux bundle manifest and inspection", () => {
   }
 
   it("names both Linux headless bundles and excludes them from updater signing", () => {
+    expect(HEADLESS_BINARIES).toContain("waylode-rustc");
     expect(expectedHeadlessBundleNames("0.2.6")).toEqual([
       "Waylode_0.2.6_linux_aarch64_headless.tar.gz",
       "Waylode_0.2.6_linux_x86_64_headless.tar.gz",
@@ -1760,11 +1801,6 @@ describe("headless Linux bundle manifest and inspection", () => {
     const missingResult = inspectHeadlessBundle({ archivePath: missingOne, platform: "ubuntu-22.04" });
     expect(missingResult.ok).toBe(false);
     expect(missingResult.violations).toContain("missing: waylode-ptyd");
-
-    expect(HEADLESS_BINARIES).toContain("waylode-rustc");
-    expect(HEADLESS_CLI_BINARIES).toContain("waylode-rustc");
-    const tauriConf = readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8");
-    expect(declaredExternalBinNames(tauriConf)).toContain("waylode-rustc");
 
     expect(() => inspectHeadlessBundle({ archivePath: wrongArch, platform: "macos-latest" })).toThrow(/unknown headless Linux platform/);
   });

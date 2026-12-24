@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseTag } from "./check-release-version.mjs";
-import { BudgetExhausted, bundleSpecs, createBudget, declaredBinaryNames, declaredExternalBinNames, expectedUploadNames, inspectBundleContents, inspectReleaseAssets, supplementNames } from "./check-release-assets.mjs";
+import { BudgetExhausted, bundleSpecs, createBudget, declaredBinaryNames, expectedUploadNames, inspectBundleContents, inspectReleaseAssets, supplementNames } from "./check-release-assets.mjs";
 import { buildSuiteLock, readSidecarPins, readSuiteSchemas, validateSuiteLock } from "./check-suite-lock.mjs";
 import { extractNotes } from "./release-notes.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
@@ -1154,10 +1154,7 @@ export function main(argv = process.argv.slice(2)) {
     }
     let binaries;
     if (argv[0] === "finalize") {
-      binaries = [
-        ...declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8")),
-        ...declaredExternalBinNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "tauri.conf.json"), "utf8")),
-      ];
+      binaries = declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8"));
     }
     let sboms;
     if (argv[0] === "attest") {

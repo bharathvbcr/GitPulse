@@ -21,6 +21,7 @@ import {
   maybeNotifyUpdate,
   resetUpdateCheckStateForTests,
   shouldAutoCheck,
+  updateChannelMatches,
   updateCheckInFlight,
   type UpdateCheck,
 } from "./updateCheck";
@@ -493,5 +494,46 @@ describe("createRecheckGate (the hourly gate on the App update timer)", () => {
     expect(app).toContain('import("./lib/boot/postMountBoot")');
     expect(postMountBoot).toMatch(/createRecheckGate\(Date\.now\)/);
     expect(postMountBoot).toMatch(/!updateRecheckDue\(\)\) return;\s+runBackgroundUpdateCheck\(\)/);
+    expect(postMountBoot).toContain("getUpdaterChannelStatus");
+    expect(postMountBoot).toContain("waylode:open-settings");
+    expect(postMountBoot).toContain("onUpdaterStatusChanged");
+  });
+});
+
+describe("signed OSS updater routing", () => {
+  it("routes default checkForAppUpdate through cmd_updater_check without calling cmd_check_app_update", async () => {
+    const invokeSpy = vi
+      .spyOn(invokeModule, "invoke")
+      .mockResolvedValue(result({ channel: "oss-stable" }) as never);
+
+    interfaceStore.setIncludeBetaUpdates(false);
+    await checkForAppUpdate({ manual: true });
+    expect(invokeSpy).toHaveBeenCalledWith("cmd_updater_check", {
+      channel: "oss-stable",
+      manual: true,
+      confirmLabsToOssDowngrade: undefined,
+    });
+    expect(invokeSpy).not.toHaveBeenCalledWith("cmd_check_app_update", expect.anything());
+
+    interfaceStore.setIncludeBetaUpdates(true);
+    try {
+      await checkForAppUpdate({ manual: false });
+      expect(invokeSpy).toHaveBeenLastCalledWith("cmd_updater_check", {
+        channel: "oss-beta",
+        manual: false,
+        confirmLabsToOssDowngrade: undefined,
+      });
+    } finally {
+      interfaceStore.setIncludeBetaUpdates(false);
+    }
+  });
+
+  it("matches OSS backend channel names to UI stable/beta channels", () => {
+    expect(updateChannelMatches("oss-stable", "stable")).toBe(true);
+    expect(updateChannelMatches("oss-beta", "beta")).toBe(true);
+    expect(updateChannelMatches("oss-beta", "stable")).toBe(false);
+    expect(updateChannelMatches("oss-stable", "beta")).toBe(false);
+    expect(updateChannelMatches("labs-stable", "stable")).toBe(false);
+    expect(updateChannelMatches(null, "stable")).toBe(true);
   });
 });

@@ -4,8 +4,9 @@
 //! Canonical held-out JSONL caller-record store
 //! (`DevCouncil/protocols/lappi/caller-record.schema.json`).
 //!
-//! Store byte caps (`MAX_STORE_BYTES`) count only regular `.jsonl` day files,
-//! matching Go's `dirBytes` and `caller-record.schema.json`.
+//! The store byte cap (`MAX_STORE_BYTES`) counts every regular file directly in
+//! the store directory, not only the `.jsonl` day files, matching Go's
+//! `dirBytes` and `caller-record.schema.json`.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -25,6 +26,16 @@ pub const MAX_STORE_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_STORE_FILES: usize = 4096;
 pub const COLLECT_ENV: &str = "LAPPI_COLLECT";
+
+/// Why a store stopped recording, as [`Appended::Dropped`] and
+/// [`StoreStatus::stopped`] spell it.
+pub const STOPPED_STORE_OVER_CAP: &str = "store_over_cap";
+pub const STOPPED_TOO_MANY_FILES: &str = "store_too_many_files";
+pub const STOPPED_DAY_FILE_OVER_CAP: &str = "day_file_over_cap";
+/// The day file is a link, a pipe, a folder, or has a second name.
+pub const STOPPED_NOT_A_PLAIN_FILE: &str = "day_file_not_a_plain_file";
+pub const STOPPED_NOT_OUR_FILE: &str = "day_file_not_ours";
+pub const STOPPED_SHORT_WRITE: &str = "short_write";
 
 /// Whether `LAPPI_COLLECT=0` forces recording off.
 pub fn collect_forced_off() -> bool {
@@ -84,8 +95,15 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens a store at `dir`, refusing any path without a held-out segment.
+    /// Opens a store at `dir`, refusing any path without a held-out segment and
+    /// any path with a `..` in it, which could leave that segment again.
     pub fn new(dir: PathBuf) -> Result<Self, String> {
+        if dir
+            .components()
+            .any(|component| component == Component::ParentDir)
+        {
+            return Err(format!("{} has a `..` in it", dir.display()));
+        }
         let held = dir.components().any(|component| match component {
             Component::Normal(segment) => segment.to_str().is_some_and(|segment| {
                 HELD_OUT_MARKERS
@@ -189,7 +207,9 @@ impl Store {
     ) -> io::Result<Appended> {
         use std::fs::{DirBuilder, OpenOptions, Permissions};
         use std::io::Write;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{
+            DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+        };
 
         DirBuilder::new()
             .recursive(true)
@@ -199,35 +219,72 @@ impl Store {
         let store_bytes = match state.store_bytes {
             Some(bytes) => bytes,
             None => {
-                let bytes = scan_store(&self.dir)?;
+                let Some(bytes) = scan_entries(&self.dir)? else {
+                    return Ok(stop(state, STOPPED_TOO_MANY_FILES));
+                };
                 state.store_bytes = Some(bytes);
                 bytes
             }
         };
         if store_bytes.saturating_add(framed_len) > MAX_STORE_BYTES {
-            state.stopped = Some("store_over_cap");
-            return Ok(Appended::Dropped("store_over_cap"));
+            return Ok(stop(state, STOPPED_STORE_OVER_CAP));
         }
         let path = self.dir.join(format!("{day}{STORE_FILE_EXTENSION}"));
-        let mut file = OpenOptions::new()
+        // Never through a link, and never waiting on a pipe: what is appended
+        // to and given mode 0600 must be the day file itself.
+        let opened = OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
             .mode(0o600)
-            .open(&path)?;
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path);
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENXIO | libc::EISDIR)
+                ) =>
+            {
+                return Ok(stop(state, STOPPED_NOT_A_PLAIN_FILE));
+            }
+            Err(error) => return Err(error),
+        };
         let metadata = file.metadata()?;
-        if metadata.permissions().mode() & 0o777 != 0o600 {
-            file.set_permissions(Permissions::from_mode(0o600))?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Ok(stop(state, STOPPED_NOT_A_PLAIN_FILE));
         }
+        // The system lets only a file's owner set its mode, so this also tells
+        // another user's file from ours.
+        if let Err(error) = file.set_permissions(Permissions::from_mode(0o600)) {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return Ok(stop(state, STOPPED_NOT_OUR_FILE));
+            }
+            return Err(error);
+        }
+        // An earlier short write can have left half a line; ours starts on its own.
+        let unfinished = match metadata.len() {
+            0 => false,
+            len => {
+                let mut last = [0u8; 1];
+                file.read_exact_at(&mut last, len - 1)?;
+                last[0] != b'\n'
+            }
+        };
+        let framed_len = framed_len + u64::from(unfinished);
         if metadata.len().saturating_add(framed_len) > MAX_DAY_FILE_BYTES {
-            state.stopped = Some("day_file_over_cap");
-            return Ok(Appended::Dropped("day_file_over_cap"));
+            return Ok(stop(state, STOPPED_DAY_FILE_OVER_CAP));
         }
-        let mut framed = Vec::with_capacity(line.len() + 1);
+        let mut framed = Vec::with_capacity(line.len() + 2);
+        if unfinished {
+            framed.push(b'\n');
+        }
         framed.extend_from_slice(line);
         framed.push(b'\n');
         let wrote = file.write(&framed)?;
         if wrote != framed.len() {
-            state.stopped = Some("short_write");
+            state.stopped = Some(STOPPED_SHORT_WRITE);
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 format!(
@@ -256,6 +313,13 @@ impl Store {
     }
 }
 
+/// Stops the store for the rest of the process and says why.
+#[cfg(unix)]
+fn stop(state: &mut StoreState, reason: &'static str) -> Appended {
+    state.stopped = Some(reason);
+    Appended::Dropped(reason)
+}
+
 /// Validates `YYYY-MM-DD` (ASCII digits and dashes only).
 pub fn is_day(day: &str) -> bool {
     let bytes = day.as_bytes();
@@ -266,24 +330,27 @@ pub fn is_day(day: &str) -> bool {
         })
 }
 
-/// Sums regular `.jsonl` file bytes in `dir`, ignoring non-`.jsonl` files.
-/// More than [`MAX_STORE_FILES`] entries is treated as over the cap.
+/// Sums the bytes of every regular file directly in `dir`, whatever its name.
+/// Subdirectories and symlinks are not followed. More than [`MAX_STORE_FILES`]
+/// entries is treated as over the cap.
 #[cfg(unix)]
 pub fn scan_store(dir: &Path) -> io::Result<u64> {
+    Ok(scan_entries(dir)?.unwrap_or(u64::MAX))
+}
+
+/// [`scan_store`], with `None` for a folder of more than [`MAX_STORE_FILES`]
+/// entries, which is not walked to the end.
+#[cfg(unix)]
+fn scan_entries(dir: &Path) -> io::Result<Option<u64>> {
     let mut total = 0u64;
     for (seen, entry) in std::fs::read_dir(dir)?.enumerate() {
         if seen >= MAX_STORE_FILES {
-            return Ok(u64::MAX);
+            return Ok(None);
         }
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if !file_type.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "jsonl") {
+        if entry.file_type()?.is_file() {
             total = total.saturating_add(entry.metadata()?.len());
         }
     }
-    Ok(total)
+    Ok(Some(total))
 }

@@ -13,6 +13,9 @@
 use portable_pty::CommandBuilder;
 use std::path::{Path, PathBuf};
 
+/// Set on a shell child an agent starts: the integration scripts then drop the
+/// person's history from it and turn history expansion off.
+pub const AGENT_SHELL_ENV: &str = "WAYLODE_AGENT_SHELL";
 pub const SHELL_INTEGRATION_ENV: &str = "WAYLODE_SHELL_INTEGRATION";
 pub const LEGACY_SHELL_INTEGRATION_ENV: &str = "GITPULSE_SHELL_INTEGRATION";
 pub const USER_ZDOTDIR_ENV: &str = "WAYLODE_USER_ZDOTDIR";
@@ -23,6 +26,8 @@ pub const BASH_INTEGRATION_PATH_ENV: &str = "WAYLODE_BASH_INTEGRATION_PATH";
 pub const LEGACY_BASH_INTEGRATION_PATH_ENV: &str = "GITPULSE_BASH_INTEGRATION_PATH";
 
 const ZSH_ENV_SCRIPT: &str = r#"# Managed by Waylode terminal shell integration.
+__gp_prompt_key="${WAYLODE_PROMPT_KEY:-}"
+unset WAYLODE_PROMPT_KEY
 __gp_shim_dir="${ZDOTDIR:-}"
 __gp_user_zdotdir="${WAYLODE_USER_ZDOTDIR:-${GITPULSE_USER_ZDOTDIR:-}}"
 __gp_shell_integration="${WAYLODE_SHELL_INTEGRATION:-${GITPULSE_SHELL_INTEGRATION:-1}}"
@@ -110,7 +115,11 @@ if [[ -o interactive && "$__gp_shell_integration" != "0" && -z "${__GITPULSE_OSC
     fi
     local REPLY=""
     __gitpulse_urlencode_pwd
-    builtin printf '\e]7;file://%s%s\a\e]133;A\a' "${HOST:-localhost}" "$REPLY"
+    # redraw=1: zsh draws its whole prompt again when the window changes size (see crates/waylode-term/vt/src/prompt.rs).
+    builtin printf '\e]7;file://%s%s\a\e]133;A;redraw=1\a' "${HOST:-localhost}" "$REPLY"
+    if [[ -n "${__gp_prompt_key:-}" ]]; then
+      builtin printf '\e]6973;prompt;%s\a' "$__gp_prompt_key"
+    fi
   }
 
   __gitpulse_preexec() {
@@ -121,10 +130,25 @@ if [[ -o interactive && "$__gp_shell_integration" != "0" && -z "${__GITPULSE_OSC
   autoload -Uz add-zsh-hook
   add-zsh-hook precmd __gitpulse_precmd
   add-zsh-hook preexec __gitpulse_preexec
+
+  # A shell an agent starts holds none of the person's history and expands none.
+  # Before the first prompt is after the startup files and after zsh has read
+  # its history file; `fc -p` sets both aside and saves to no file.
+  if [[ "${WAYLODE_AGENT_SHELL:-}" == 1 ]]; then
+    unset WAYLODE_AGENT_SHELL
+    __gitpulse_forget_history() {
+      fc -p
+      setopt no_bang_hist
+      add-zsh-hook -d precmd __gitpulse_forget_history
+    }
+    add-zsh-hook precmd __gitpulse_forget_history
+  fi
 fi
 "#;
 
 const BASH_RC_SCRIPT: &str = r#"# Managed by GitPulse terminal shell integration.
+__gp_prompt_key="${WAYLODE_PROMPT_KEY:-}"
+unset WAYLODE_PROMPT_KEY
 if [ -f /etc/profile ]; then
   . /etc/profile
 fi
@@ -165,6 +189,15 @@ if [[ $- == *i* && "${WAYLODE_SHELL_INTEGRATION:-${GITPULSE_SHELL_INTEGRATION:-1
   __gitpulse_precmd() {
     local exit_status=$?
     __GITPULSE_IN_PROMPT=1
+    # A shell an agent starts holds none of the person's history and expands
+    # none. Before the first prompt is after the startup files and after bash
+    # has read its history file.
+    if [[ "${WAYLODE_AGENT_SHELL:-}" == 1 ]]; then
+      unset WAYLODE_AGENT_SHELL
+      history -c
+      HISTFILE=/dev/null
+      set +H
+    fi
     if [[ "${__GITPULSE_CMD_ACTIVE:-0}" == "1" ]]; then
       printf '\e]133;D;%d\a' "$exit_status"
       __GITPULSE_CMD_ACTIVE=0
@@ -174,7 +207,12 @@ if [[ $- == *i* && "${WAYLODE_SHELL_INTEGRATION:-${GITPULSE_SHELL_INTEGRATION:-1
     printf '\e]7;file://%s%s\a\e]133;A\a' "${HOSTNAME:-localhost}" "$encoded_pwd"
   }
 
+  # Last, after whatever else PROMPT_COMMAND runs: what that asks is not the
+  # prompt.
   __gitpulse_prompt_end() {
+    if [[ -n "${__gp_prompt_key:-}" ]]; then
+      printf '\e]6973;prompt;%s\a' "$__gp_prompt_key"
+    fi
     __GITPULSE_IN_PROMPT=0
   }
 
@@ -196,10 +234,17 @@ if [[ $- == *i* && "${WAYLODE_SHELL_INTEGRATION:-${GITPULSE_SHELL_INTEGRATION:-1
     return $ret
   }
 
-  if [[ -z "${PROMPT_COMMAND:-}" ]]; then
+  if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) &&
+    [[ -n "${PROMPT_COMMAND[*]+set}" && "${PROMPT_COMMAND[*]}" != *"__gitpulse_precmd"* ]] &&
+    (( ${#PROMPT_COMMAND[@]} > 1 )); then
+    # An array, each element run in turn: the end goes after the last.
+    PROMPT_COMMAND[0]="__gitpulse_precmd"$'\n'"${PROMPT_COMMAND[0]:-}"
+    PROMPT_COMMAND+=("__gitpulse_prompt_end")
+  elif [[ -z "${PROMPT_COMMAND:-}" ]]; then
     PROMPT_COMMAND="__gitpulse_precmd;__gitpulse_prompt_end"
   elif [[ "${PROMPT_COMMAND}" != *"__gitpulse_precmd"* ]]; then
-    PROMPT_COMMAND="__gitpulse_precmd;${PROMPT_COMMAND};__gitpulse_prompt_end"
+    # Newlines, not semicolons: theirs may end in `;`, `&` or a comment.
+    PROMPT_COMMAND="__gitpulse_precmd"$'\n'"${PROMPT_COMMAND}"$'\n'"__gitpulse_prompt_end"
   fi
 
   # Installed last: once it is set it fires for every simple command, and the
@@ -305,6 +350,24 @@ fn write_private_file(path: &Path, contents: &str) -> Result<(), String> {
         std::fs::write(path, contents.as_bytes())
             .map_err(|e| format!("could not write {}: {e}", path.display()))
     }
+}
+
+/// Set on a shell child an agent starts: the key the integration reports the
+/// shell's prompt with. The scripts take it out of the environment before any
+/// start-up file of the person's runs.
+pub const PROMPT_KEY_ENV: &str = "WAYLODE_PROMPT_KEY";
+
+/// Whether `shell`, started as the default shell, reports its own prompt: a
+/// `zsh` or `bash` with the integration left on.
+pub(crate) fn reports_its_prompt(shell: &str) -> bool {
+    let off = crate::env_compat::var_compat(SHELL_INTEGRATION_ENV, LEGACY_SHELL_INTEGRATION_ENV)
+        .is_some_and(|v| v.trim() == "0");
+    !cfg!(windows)
+        && !off
+        && matches!(
+            Path::new(shell).file_name().and_then(|n| n.to_str()),
+            Some("zsh" | "bash")
+        )
 }
 
 /// Applies `zsh`, `bash`, or `fish` shell integration environment wiring to an
@@ -459,6 +522,22 @@ mod tests {
         );
     }
 
+    /// The terminal holds the rows of a prompt whose shell says it draws all of them again, and what does
+    /// not fit is cut. Only zsh may say so: bash draws no more than the last line, and fish is not checked.
+    #[test]
+    fn only_zsh_says_that_it_draws_its_whole_prompt_again() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = ensure_scripts_in(tmp.path()).expect("scripts written");
+        let marks = |script: &str| {
+            let text = std::fs::read_to_string(root.join(script)).expect("script");
+            let all = text.matches(r"]133;A").count();
+            (all, text.matches(r"]133;A;redraw=1\a").count())
+        };
+        assert_eq!(marks("zsh/.zshrc"), (1, 1));
+        assert_eq!(marks("bash/gitpulse.bash"), (1, 0));
+        assert_eq!(marks("fish/fish/vendor_conf.d/gitpulse.fish"), (1, 0));
+    }
+
     #[test]
     fn skips_agent_launchers_and_honors_opt_out_env() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -598,6 +677,80 @@ mod tests {
             .filter_map(|rest| rest.split('\x07').next())
             .map(str::to_owned)
             .collect()
+    }
+
+    /// The report is joined after whatever the person's `PROMPT_COMMAND` ends
+    /// with.
+    #[cfg(unix)]
+    #[test]
+    fn a_persons_prompt_command_cannot_swallow_the_report() {
+        use crate::procguard::LockedSpawn;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = ensure_scripts_in(tmp.path()).expect("scripts written");
+        for theirs in [
+            "'history -a;'",
+            "'true &'",
+            "$'history -a\\n'",
+            "'history -a # note'",
+        ] {
+            std::fs::write(
+                tmp.path().join(".bashrc"),
+                format!("PROMPT_COMMAND={theirs}\n"),
+            )
+            .expect("rc");
+            let out = std::process::Command::new("/bin/bash")
+                .env("HOME", tmp.path())
+                .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
+                .env(PROMPT_KEY_ENV, "KEY1")
+                .args([
+                    "-c",
+                    r#"printf 'true\n' | /bin/bash --rcfile "$0" -i 2>&1"#,
+                    &root.join("bash/gitpulse.bash").to_string_lossy(),
+                ])
+                .output_locked()
+                .expect("run bash");
+            let raw = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                raw.contains("\x1b]6973;prompt;KEY1\x07"),
+                "{theirs}: {raw:?}"
+            );
+            assert!(!raw.contains("syntax error"), "{theirs}: {raw:?}");
+        }
+    }
+
+    /// A shell an agent starts has none of the person's history and expands
+    /// none, whatever the startup files set.
+    #[cfg(unix)]
+    #[test]
+    fn an_agents_bash_has_none_of_the_persons_history() {
+        use crate::procguard::LockedSpawn;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = ensure_scripts_in(tmp.path()).expect("scripts written");
+        std::fs::write(
+            tmp.path().join(".bashrc"),
+            "HISTFILE=$HOME/.bash_history\nset -H\n",
+        )
+        .expect("rc");
+        std::fs::write(tmp.path().join(".bash_history"), "echo PERSONS_LINE\n").expect("history");
+        let run = |agent: bool| {
+            let mut command = std::process::Command::new("/bin/bash");
+            command
+                .env("HOME", tmp.path())
+                .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
+                .env_remove(AGENT_SHELL_ENV)
+                .args([
+                    "-c",
+                    r#"printf 'history\n' | /bin/bash --rcfile "$0" -i 2>&1"#,
+                    &root.join("bash/gitpulse.bash").to_string_lossy(),
+                ]);
+            if agent {
+                command.env(AGENT_SHELL_ENV, "1");
+            }
+            let out = command.output_locked().expect("run bash");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(run(false).contains("PERSONS_LINE"));
+        assert!(!run(true).contains("PERSONS_LINE"));
     }
 
     /// The DEBUG trap fires for the prompt hook's own commands too. Before it

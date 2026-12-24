@@ -14,11 +14,15 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
+  import { get } from "svelte/store";
+  import { isTauri } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
+  import { askConfirm } from "../stores/modalStore";
   import type { TaskScope, TaskView } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
   import { loadTaskScopes } from "../tasks/scopes";
@@ -30,6 +34,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import {
     FolderGit2,
+    FolderInput,
     Plus,
     Trash2,
     ExternalLink,
@@ -37,6 +42,7 @@
     Unlock,
     Sparkles,
     Eraser,
+    Wrench,
     AlertTriangle,
     GitMerge,
     GitFork,
@@ -53,10 +59,29 @@
     stepReviewQueue,
   } from "../worktrees/reviewQueue";
   import {
+    LAND_QUEUE_TRAIN_EVENT,
     planWorktreeMergeQueue,
+    type LandQueueStatusSnapshot,
+    type LandQueueTrainEvent,
     type MergeQueuePlanReport,
     type WorktreeMergeBatchResult,
   } from "../workbench/attemptWorktree";
+  import { watchLandQueue, type LandQueueWatch } from "../workbench/landQueueWatch";
+  import {
+    askAndRestack,
+    describeLeftOut,
+    describeRestacks,
+    describeUndo,
+    RESTACK_MODE_EXPLAINED,
+    restacksToShow,
+    withRestacked,
+    withUnseenShown,
+    type RestackRecord,
+    type PostLandRestackStep,
+    type StackRestackPlan,
+  } from "../workbench/postLandRestack";
+  import type { PostLandRestackMode, ToolConfigView } from "../tools/externalTools";
+  import PostLandRestackSteps from "./PostLandRestackSteps.svelte";
   import { openConflictProposal } from "../ui/workConflicts";
   import { openExternal } from "../desktop/openExternal";
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
@@ -64,6 +89,9 @@
   import LazyView from "./LazyView.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
+  import { browserStorage } from "../repos/persist";
+  import { followRelocation, notFollowedNotice, repairQuestion, unsavedIn, type MovedByHand, type RepairPreview, type Relocation } from "../worktrees/relocate";
+  import { submoduleLossNote } from "../repos/submodules";
   import { trustExtended } from "../repos/trustExtension";
   import { listAllLiveRuns, type TaskRun } from "../workbench/client";
   import { liveRunIn } from "../workbench/liveRun";
@@ -99,6 +127,10 @@
   let error = $state<string | null>(null);
   let isCreating = $state(false);
   let removingPath = $state<string | null>(null);
+  /** What the armed removal deletes besides the counted files. */
+  let removeNote = $state<string | null>(null);
+  /** The row whose first click is still being answered; a second click waits for it. */
+  let checkingRemoval = $state<string | null>(null);
   let showAddForm = $state(false);
   let newPath = $state("");
   let newBranch = $state("");
@@ -165,11 +197,18 @@
    * whichever repository is in front by then.
    */
   let removeTarget: MutationTarget | null = null;
+  /** Whether that click named changed files to discard: only then may the second one force. */
+  let removeNamedCost = false;
   let mergeTarget: MutationTarget | null = null;
   let forkConfirmPath = $state<string | null>(null);
   let forkingPath = $state<string | null>(null);
   let forkTarget: MutationTarget | null = null;
   let forkTimer: ReturnType<typeof setTimeout> | null = null;
+  let isRepairing = $state(false);
+  let movingPath = $state<string | null>(null);
+  let moveDestination = $state("");
+  let isMoving = $state(false);
+  let moveTarget: MutationTarget | null = null;
   /** Rows with a lock or unlock in flight: a second click waits for the first, whose answer decides which one it is. */
   const locking = new Set<string>();
   let mergeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -178,9 +217,25 @@
   let batchSelected = $state<Set<string>>(new Set());
   let batchRemoveWorktrees = $state(true);
   let batchVerifyInScratch = $state(true);
+  /** The person's own setting, or null until it is read. Never taken from a repository. */
+  let restackSetting = $state<PostLandRestackMode | null>(null);
+  let restackSettingBusy = $state(false);
+  let restackSettingError = $state<string | null>(null);
+  let restackRecords = $state<RestackRecord[]>([]);
+  let restackRecordsError = $state<string | null>(null);
   let batchBusy = $state(false);
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
+  let trainStatus = $state<LandQueueStatusSnapshot | null>(null);
+  let landQueueWatch: LandQueueWatch | null = null;
+  /** What the setting comes to in this repository; a live event does not carry it. */
+  let restackModeHere = $state("");
+  let restackBusy = $state<string | null>(null);
+  let restackError = $state<string | null>(null);
+  let restackLeftOut = $state<string | null>(null);
+  /** Why nothing can be restacked in this repository, or null. */
+  let restackUnavailable = $state<string | null>(null);
+  const earlierRestacks = $derived(restacksToShow(restackRecords, batchResult?.restack_id ?? null));
   let batchPlan = $state<MergeQueuePlanReport | null>(null);
   let batchPlanBusy = $state(false);
   let batchPlanError = $state<string | null>(null);
@@ -225,6 +280,8 @@
       if (confirmTimer !== null) clearTimeout(confirmTimer);
       confirmTimer = null;
       removingPath = null;
+      removeNote = null;
+      checkingRemoval = null;
       removeTarget = null;
       mergeTarget = null;
       if (mergeTimer !== null) clearTimeout(mergeTimer);
@@ -236,6 +293,9 @@
       forkTimer = null;
       forkConfirmPath = null;
       forkingPath = null;
+      movingPath = null;
+      moveDestination = "";
+      moveTarget = null;
     };
   });
 
@@ -262,6 +322,11 @@
       aiSummaries = {};
       loadingSummaries = {};
       error = null;
+      isRepairing = false;
+      isMoving = false;
+      movingPath = null;
+      moveDestination = "";
+      moveTarget = null;
       isLoading = path !== null;
       isCreating = false;
       showAddForm = false;
@@ -288,6 +353,14 @@
       batchConfirm = false;
       batchBusy = false;
       batchResult = null;
+      trainStatus = null;
+      restackModeHere = "";
+      restackRecords = [];
+      restackRecordsError = null;
+      restackBusy = null;
+      restackError = null;
+      restackLeftOut = null;
+      restackUnavailable = null;
       batchPlanGuard?.cancel();
       batchPlan = null;
       batchPlanBusy = false;
@@ -311,11 +384,67 @@
       if (!guard.isLive()) return;
       worktrees = next;
       await Promise.all([loadTaskState(repo, next, guard), loadLaneRuns(next, guard)]);
+      void landQueueWatch?.refresh();
+      void loadRestacks(repo, guard);
     } catch (err: unknown) {
       if (!guard.isLive()) return;
       error = reportPanelError("worktrees", err);
     } finally {
       if (guard.isLive()) isLoading = false;
+    }
+  }
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    const watch = watchLandQueue({
+      listen: (handler) =>
+        isTauri()
+          ? listen<LandQueueTrainEvent>(LAND_QUEUE_TRAIN_EVENT, (ev) => handler(ev.payload))
+          : Promise.resolve(() => {}),
+      status: () => invoke<LandQueueStatusSnapshot>("cmd_land_queue_status", { repoPath: repo, targetBranch: null }),
+      show: (status) => {
+        trainStatus = status;
+        restackModeHere = status.post_land_restack_mode;
+      },
+    });
+    landQueueWatch = watch;
+    return () => {
+      watch.stop();
+      if (landQueueWatch === watch) landQueueWatch = null;
+    };
+  });
+
+  /** The setting, and earlier restacks that were interrupted or can be undone. */
+  async function loadRestacks(repo: string, guard: AsyncGuard) {
+    try {
+      const view = await invoke<ToolConfigView>("cmd_tool_config_get");
+      if (!guard.isLive()) return;
+      restackSetting = view.config.land_queue?.post_land_restack ?? "suggest";
+      const records = await invoke<RestackRecord[]>("cmd_post_land_restacks", { repoPath: repo });
+      if (!guard.isLive()) return;
+      restackRecords = records;
+      restackRecordsError = null;
+      const why = await invoke<string | null>("cmd_restack_unavailable", { repoPath: repo });
+      if (guard.isLive()) restackUnavailable = why;
+    } catch (err: unknown) {
+      if (guard.isLive()) restackRecordsError = reportPanelError("worktrees", err);
+    }
+  }
+
+  async function saveRestackSetting(select: HTMLSelectElement) {
+    const mode = select.value as PostLandRestackMode;
+    // Until it is saved the control shows what still applies.
+    select.value = restackSetting ?? "";
+    restackSettingBusy = true;
+    restackSettingError = null;
+    try {
+      restackSetting = await invoke<PostLandRestackMode>("cmd_set_post_land_restack", { mode });
+      await load();
+    } catch (err: unknown) {
+      restackSettingError = reportPanelError("worktrees", err);
+    } finally {
+      restackSettingBusy = false;
     }
   }
 
@@ -486,6 +615,106 @@
     await load();
   }
 
+  /** The move or repair is done: tabs, stored state, and what did not follow. */
+  async function afterRelocation(done: Relocation | undefined) {
+    if (!done) return;
+    await followRelocation(
+      done,
+      repoStore,
+      () => ({ openTabs: get(repoStore).openTabs, activeId: get(repoStore).activeTabId }),
+      browserStorage(),
+    );
+    const left = notFollowedNotice(done);
+    if (left) toastStore.warning(left);
+  }
+
+  /**
+   * Repairs the links of every worktree, or records `moved` at its new folder.
+   * The folders something is written into are named first: whose they are by now
+   * only the person can know for certain. False when it was not done.
+   */
+  async function repairLinks(target: MutationTarget, moved: MovedByHand | null, epoch: number): Promise<boolean> {
+    let preview: RepairPreview;
+    try {
+      preview = await invoke<RepairPreview>("cmd_worktree_repair_preview", { repoPath: target.path });
+    } catch (e: unknown) {
+      const message = reportPanelError("worktrees", e);
+      if (tabScope.isCurrent(epoch)) error = message;
+      return false;
+    }
+    const question = repairQuestion(moved, preview);
+    if (question !== null) {
+      const agreed = await askConfirm({ title: "Repair worktree links", message: question, confirmLabel: "Repair" });
+      if (!agreed) return false;
+    }
+    const outcome = await repoStore.repairWorktree({ moved, getsGitFile: preview.gets_git_file }, target, true);
+    if (!outcome.ok) {
+      showFailure(outcome, "Couldn't repair worktrees", epoch);
+      return false;
+    }
+    await afterRelocation(outcome.output);
+    return true;
+  }
+
+  async function repair() {
+    const target = repoStore.captureTarget();
+    if (!target || isRepairing) return;
+    const epoch = tabScope.epoch;
+    isRepairing = true;
+    error = null;
+    try {
+      if ((await repairLinks(target, null, epoch)) && tabScope.isCurrent(epoch)) await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) isRepairing = false;
+    }
+  }
+
+  function toggleMoveForm(wt: WorktreeInfo) {
+    if (movingPath === wt.path) {
+      cancelMove();
+      return;
+    }
+    moveTarget = repoStore.captureTarget();
+    movingPath = wt.path;
+    moveDestination = wt.path;
+  }
+
+  function cancelMove() {
+    movingPath = null;
+    moveDestination = "";
+    moveTarget = null;
+  }
+
+  /** Moves the folder, or records where somebody moved it to. */
+  async function submitMove(wt: WorktreeInfo) {
+    const target = moveTarget;
+    const destinationPath = moveDestination.trim();
+    if (!target || !destinationPath || isMoving) return;
+    const unsaved = unsavedIn(wt.path);
+    if (unsaved.length > 0) {
+      error = `Save or discard your edits in this worktree first: ${unsaved.join(", ")}`;
+      return;
+    }
+    const epoch = tabScope.epoch;
+    isMoving = true;
+    error = null;
+    try {
+      if (wt.is_prunable) {
+        const moved = { recorded: wt.path, now_at: destinationPath };
+        if (!(await repairLinks(target, moved, epoch))) return;
+      } else {
+        const outcome = await repoStore.moveWorktree(wt.path, destinationPath, target, true);
+        if (!outcome.ok) return showFailure(outcome, "Couldn't move the worktree", epoch);
+        await afterRelocation(outcome.output);
+      }
+      if (tabScope.isCurrent(epoch)) cancelMove();
+      if (!repoStore.targetIsActive(target)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) isMoving = false;
+    }
+  }
+
   async function create() {
     const target = repoStore.captureTarget();
     const targetPath = newPath.trim();
@@ -535,12 +764,13 @@
 
   /** Armed-confirm label; names the discard cost when changes would be lost. */
   function removeArmTitle(wt: WorktreeInfo): string {
+    if (checkingRemoval === wt.path) return "Checking its submodules…";
     if (removingPath !== wt.path) return "Remove this worktree";
     if (wt.dirty_files === null || wt.dirty_files === undefined) {
       return "Not scanned for changes — click again to try a clean remove";
     }
     return wt.dirty_files > 0
-      ? `Discard ${wt.dirty_files} changed files? Click again to remove`
+      ? `Discard ${wt.dirty_files} changed files? ${removeNote ? `${removeNote} ` : ""}Click again to remove`
       : "Click again to remove";
   }
 
@@ -550,15 +780,30 @@
     // dialog, so the flow stays keyboard-reachable and testable. The arming
     // timer is tracked so destroy (effect cleanup above) can clear it.
     if (removingPath !== wt.path) {
+      if (checkingRemoval === wt.path) return;
       const armed = repoStore.captureTarget();
       if (!armed) return;
+      const namesCost = (wt.dirty_files ?? 0) > 0;
+      let note: string | null = null;
+      removingPath = null;
+      checkingRemoval = targetPath;
+      // Only a forced removal deletes them; the host refuses the other one.
+      if (namesCost) {
+        note = await submoduleLossNote(targetPath);
+        // The repository changed, or another row was clicked since.
+        if (checkingRemoval !== targetPath) return;
+      }
+      checkingRemoval = null;
+      if (!repoStore.targetIsActive(armed)) return;
+      removeNote = note;
+      removeNamedCost = namesCost;
       removeTarget = armed;
       removingPath = wt.path;
       if (confirmTimer !== null) clearTimeout(confirmTimer);
       confirmTimer = setTimeout(() => {
         confirmTimer = null;
         if (removingPath === wt.path) removingPath = null;
-      }, 4000);
+      }, note ? 8000 : 4000);
       return;
     }
     removingPath = null;
@@ -569,7 +814,7 @@
     // --force destroys uncommitted work. An unscanned worktree (null) is
     // not a verified-clean one: never force-remove it. A scanned dirty
     // tree is force-removed only after the armed confirm named the cost.
-    const force = typeof wt.dirty_files === "number" && wt.dirty_files > 0;
+    const force = removeNamedCost && typeof wt.dirty_files === "number" && wt.dirty_files > 0;
     // The trust check can itself fail (the path is no longer a repository): said, not thrown away.
     let trusted: string | null;
     try {
@@ -956,7 +1201,10 @@
         lanes,
         removeWorktrees: batchRemoveWorktrees,
       });
-      if (tabScope.isCurrent(epoch)) batchResult = res;
+      if (tabScope.isCurrent(epoch)) {
+        batchResult = res;
+        restackError = null;
+      }
       const landedCount = res.outcomes.filter((o) => o.ok).length;
       const failedCount = res.outcomes.length - landedCount;
       for (const outcome of res.outcomes) {
@@ -981,6 +1229,115 @@
       else toastStore.error(`Land Queue failed: ${msg}`);
     } finally {
       if (tabScope.isCurrent(epoch)) batchBusy = false;
+    }
+  }
+
+  /** `showFailure`, said beside the stacked branches instead of above the list. */
+  function showRestackFailure(outcome: MutationOutcome, what: string, epoch: number) {
+    if (outcome.ok) return;
+    if (outcome.refused || !tabScope.isCurrent(epoch)) return showFailure(outcome, what, epoch);
+    restackError = `${what}: ${reportPanelError("worktrees", outcome.cause ?? outcome.error)}`;
+  }
+
+  async function runRestack(step: PostLandRestackStep) {
+    const target = repoStore.captureTarget();
+    const repo = $repoStore.currentPath;
+    if (!target || !repo || restackBusy !== null) return;
+    const epoch = tabScope.epoch;
+    restackBusy = step.branch;
+    restackError = null;
+    restackLeftOut = null;
+    const failed: { outcome?: MutationOutcome } = {};
+    try {
+      const { branch, onto, fork_point: forkPoint } = step;
+      const asked = await askAndRestack({
+        plan: () =>
+          invoke<StackRestackPlan[]>("cmd_plan_restack", { repoPath: repo, branch, onto, forkPoint, above: false }),
+        confirm: async (message, branches) => {
+          const agreed = await askConfirm({
+            title: "Restack branch",
+            message: step.note ? `${message}\n\n${withUnseenShown(`${step.branch}: ${step.note}`)}.` : message,
+            confirmLabel: branches === 1 ? "Restack" : `Restack ${branches} branches`,
+          });
+          return agreed && tabScope.isCurrent(epoch);
+        },
+        restack: async (plan, agreed) => {
+          const outcome = await repoStore.restackBranch(plan, agreed, target, true);
+          if (!outcome.ok) {
+            failed.outcome = outcome;
+            throw outcome.cause ?? new Error(outcome.error);
+          }
+          if (!outcome.output) throw new Error(`Restacking ${plan.branch} gave no answer.`);
+          return outcome.output;
+        },
+      });
+      if (asked.declined) return;
+      const told = describeRestacks([], asked.done, null);
+      if (asked.done.some((done) => done.note)) toastStore.warning(told);
+      else toastStore.success(told);
+      if (!tabScope.isCurrent(epoch)) return;
+      if (batchResult) {
+        batchResult = {
+          ...batchResult,
+          restack_steps: withRestacked(batchResult.restack_steps ?? [], step.branch),
+        };
+      }
+      restackLeftOut = describeLeftOut(asked.done.flatMap((done) => done.left_out));
+      await load();
+    } catch (err: unknown) {
+      const what = withUnseenShown(`Couldn't restack ${step.branch}`);
+      const { outcome } = failed;
+      if (outcome) showRestackFailure(outcome, what, epoch);
+      else if (tabScope.isCurrent(epoch)) restackError = `${what}: ${reportPanelError("worktrees", err)}`;
+      else toastStore.error(`${what}: ${reportPanelError("worktrees", err)}`);
+      // It can fail after branches moved. The message says so, and the rows have to.
+      if (tabScope.isCurrent(epoch)) await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) restackBusy = null;
+    }
+  }
+
+  async function undoRestack(id: string) {
+    const target = repoStore.captureTarget();
+    if (!target || restackBusy !== null) return;
+    const epoch = tabScope.epoch;
+    restackBusy = id;
+    restackError = null;
+    try {
+      const outcome = await repoStore.undoPostLandRestack(id, target, true);
+      if (!outcome.ok) return showRestackFailure(outcome, "Couldn't undo the restack", epoch);
+      const record = outcome.output;
+      const { text, look } = describeUndo(record);
+      if (look) toastStore.warning(text);
+      else toastStore.success(text);
+      if (!tabScope.isCurrent(epoch)) return;
+      restackLeftOut = look ? text : null;
+      if (record && batchResult?.restack_id === id) {
+        batchResult = {
+          ...batchResult,
+          restack_steps: record.steps,
+          restack_id: record.undone ? null : id,
+        };
+      }
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) restackBusy = null;
+    }
+  }
+
+  async function dismissRestack(id: string) {
+    const repo = $repoStore.currentPath;
+    if (!repo || restackBusy !== null) return;
+    const epoch = tabScope.epoch;
+    restackBusy = id;
+    restackError = null;
+    try {
+      await invoke("cmd_acknowledge_post_land_restack", { repoPath: repo, id });
+      if (tabScope.isCurrent(epoch)) await load();
+    } catch (err: unknown) {
+      if (tabScope.isCurrent(epoch)) restackError = reportPanelError("worktrees", err);
+    } finally {
+      if (tabScope.isCurrent(epoch)) restackBusy = null;
     }
   }
 
@@ -1055,6 +1412,15 @@
     </span>
     <div class="flex items-center gap-1">
       <button
+        onclick={repair}
+        disabled={isRepairing}
+        title={isRepairing ? "Repairing worktree links…" : "Repair worktree administrative links"}
+        aria-label="Repair worktree links"
+        class="p-0.5 rounded-full {isRepairing ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'} transition-colors"
+      >
+        <Wrench size={11} class={isRepairing ? "animate-spin" : ""} />
+      </button>
+      <button
         onclick={prune}
         title="Prune stale worktree metadata"
         aria-label="Prune stale worktree metadata"
@@ -1127,7 +1493,7 @@
         }}
       />
       {#if runHooks}
-        <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
+        <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent" data-waylode-protected="true">
           {#if hooksError}
             <p role="alert" class="text-danger">{hooksError}</p>
           {:else if hooksBusy && !hooksPreview}
@@ -1255,7 +1621,74 @@
             checked={batchRemoveWorktrees}
             onchange={(next) => (batchRemoveWorktrees = next)}
           />
+          <label class="inline-flex items-center gap-1">
+            <span>Stacked branches after a landing</span>
+            <select
+              class="gp-select text-micro"
+              data-testid="worktrees-post-land-restack-select"
+              aria-describedby="worktrees-restack-explained"
+              disabled={restackSetting === null || restackSettingBusy}
+              value={restackSetting ?? ""}
+              onchange={(e) => void saveRestackSetting(e.currentTarget)}
+            >
+              {#if restackSetting === null}<option value="">…</option>{/if}
+              <option value="off">Off</option>
+              <option value="suggest">Suggest</option>
+              <option value="auto">Automatic</option>
+            </select>
+          </label>
+          {#if restackSetting !== null}
+            <p id="worktrees-restack-explained" class="basis-full" data-testid="worktrees-restack-explained">
+              Your setting for every repository. {RESTACK_MODE_EXPLAINED[restackSetting]}
+              {#if restackModeHere && restackModeHere !== restackSetting}
+                <span class="text-warn" data-testid="worktrees-restack-lowered">
+                  Here it is lowered to “{restackModeHere}”.
+                </span>
+              {/if}
+            </p>
+          {/if}
+          {#if restackUnavailable && restackSetting !== "off"}
+            <p class="basis-full text-warn" role="status" data-testid="worktrees-restack-unavailable">
+              Nothing can be restacked here: {restackUnavailable}
+            </p>
+          {/if}
+          {#if restackSettingError}
+            <p class="basis-full text-danger" role="alert">{restackSettingError}</p>
+          {/if}
         </div>
+        {#if trainStatus && (trainStatus.active || trainStatus.slots.length > 0 || trainStatus.governor_clamp_reason)}
+          <div class="space-y-1 mt-1 rounded-md border border-edgeSoft p-1.5 text-micro" data-testid="worktrees-live-train">
+            <div class="flex flex-wrap items-center justify-between gap-1">
+              <span class="font-medium">Merge train</span>
+              <span class="flex items-center gap-1.5 font-mono text-textMuted">
+                <span data-testid="worktrees-train-transition">{trainStatus.transition}</span>
+                <span>depth {trainStatus.effective_depth}/{trainStatus.configured_depth}</span>
+              </span>
+            </div>
+            {#if trainStatus.governor_clamp_reason}
+              <p class="text-warn" role="status" data-testid="worktrees-train-governor-clamp">
+                {trainStatus.governor_clamp_reason}
+              </p>
+            {/if}
+            <div class="flex flex-wrap items-center gap-2 font-mono text-textMuted" data-testid="worktrees-train-telemetry">
+              <span>hits {trainStatus.speculative_train_hits}</span>
+              <span>inv {trainStatus.train_invalidations}</span>
+              <span>bisect {trainStatus.bisection_steps}</span>
+              <span>cache {trainStatus.tree_verify_cache_hits}</span>
+              <span>cas {trainStatus.cas_attempts}</span>
+            </div>
+            {#if trainStatus.slots.length > 0}
+              <div class="space-y-0.5" data-testid="worktrees-train-slots">
+                {#each trainStatus.slots as slot (`${slot.slot_index}-${slot.branches.join(",")}`)}
+                  <div class="flex items-center justify-between gap-1 font-mono">
+                    <span class="truncate">Slot {slot.slot_index}: {slot.branches.join(", ")}</span>
+                    <span class="shrink-0 text-textMuted">{slot.state}</span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
         {#if batchPlanBusy || batchPlanError || batchPlan}
           <div class="space-y-1 mt-1 rounded-md border border-edgeSoft p-1.5 text-micro" data-testid="worktrees-land-queue-plan">
             {#if batchPlanBusy}
@@ -1277,7 +1710,7 @@
                     ? "Conflicts predicted"
                     : batchPlan.has_conflicts === false
                       ? "Clean plan"
-                      : "FIFO fallback"}
+                      : "Not fully checked"}
                 </span>
               </div>
               {#if batchPlan.degraded_reason}
@@ -1316,6 +1749,11 @@
               <span class="text-warn" data-testid="worktrees-batch-plan-degraded">{batchResult.plan_degraded_reason}</span>
             {/if}
           </div>
+          {#if batchResult.governor_clamp_reason}
+            <div class="text-micro text-warn" role="status" data-testid="worktrees-batch-governor-clamp">
+              {batchResult.governor_clamp_reason}
+            </div>
+          {/if}
           {#each batchResult.outcomes as out (out.branch)}
             <div class="flex flex-wrap items-center justify-between gap-1 font-mono">
               <span class="flex items-center gap-1 min-w-0">
@@ -1344,14 +1782,108 @@
                 {/if}
               </span>
             </div>
+            {#if (out.speculative_train_hits ?? 0) > 0 || (out.train_invalidations ?? 0) > 0 || (out.bisection_steps ?? 0) > 0 || (out.tree_verify_cache_hits ?? 0) > 0 || (out.cas_attempts ?? 0) > 0}
+              <div class="text-micro font-mono text-textMuted" data-testid="worktrees-outcome-telemetry">
+                hits {out.speculative_train_hits ?? 0} · inv {out.train_invalidations ?? 0} · bisect {out.bisection_steps ?? 0} (d{out.bisection_depth ?? 0}) · cache {out.tree_verify_cache_hits ?? 0} · cas {out.cas_attempts ?? 0}
+              </div>
+            {/if}
+            {#if out.ok && !out.worktree_removed && out.removal_error}
+              <div class="text-micro text-textMuted" data-testid="worktrees-outcome-kept">
+                Landed; the worktree was kept: {out.removal_error}
+              </div>
+            {/if}
+            {#if out.ok && out.branch_error}
+              <div class="text-micro text-textMuted" data-testid="worktrees-outcome-branch-kept">
+                Landed; {out.branch_deleted ? "the branch was deleted" : "the branch was kept"}: {out.branch_error}
+              </div>
+            {/if}
             {#if out.plan_degraded_reason && out.plan_degraded_reason !== batchResult.plan_degraded_reason}
               <div class="text-micro text-warn">{out.plan_degraded_reason}</div>
             {/if}
           {/each}
+          {#if batchResult.restack_note || (batchResult.restack_steps?.length ?? 0) > 0}
+            <div class="mt-2 pt-1 space-y-0.5" data-testid="worktrees-restack-steps">
+              <div class="flex flex-wrap items-center justify-between gap-1 text-micro text-textMuted">
+                <span class="font-medium">Stacked branches</span>
+                {#if batchResult.restack_id}
+                  {@const id = batchResult.restack_id}
+                  <button
+                    type="button"
+                    class="gp-btn px-1.5! text-micro"
+                    data-size="sm"
+                    data-variant="ghost"
+                    disabled={restackBusy !== null}
+                    data-testid="worktrees-undo-restack-btn"
+                    onclick={() => void undoRestack(id)}
+                  >
+                    {restackBusy === id ? "Undoing…" : "Undo restack"}
+                  </button>
+                {/if}
+              </div>
+              {#if batchResult.restack_note}
+                <p class="text-micro text-warn">{batchResult.restack_note}</p>
+              {/if}
+              <PostLandRestackSteps
+                steps={batchResult.restack_steps ?? []}
+                busy={restackBusy}
+                unavailable={restackUnavailable}
+                onrestack={(step) => void runRestack(step)}
+              />
+            </div>
+          {/if}
         </div>
       {/if}
     </div>
   {/if}
+
+  {#if restackError}
+    <p class="px-2 text-micro text-danger" role="alert" data-testid="worktrees-restack-error">{restackError}</p>
+  {/if}
+  {#if restackLeftOut}
+    <p class="px-2 text-micro text-textMuted" role="status" data-testid="worktrees-restack-left-out">{restackLeftOut}</p>
+  {/if}
+  {#if restackRecordsError}
+    <p class="px-2 text-micro text-warn" role="status">Couldn't read earlier restacks: {restackRecordsError}</p>
+  {/if}
+  {#each earlierRestacks as record (record.id)}
+    <div class="mx-1 mb-1 px-2 py-1.5 rounded-md border border-edgeSoft space-y-0.5" data-testid="worktrees-earlier-restack">
+      <div class="flex flex-wrap items-center justify-between gap-1 text-micro">
+        <span class={record.interrupted ? "text-warn" : "text-textMuted"} role="status">
+          {record.interrupted
+            ? `Waylode stopped while restacking onto ${record.target_branch}. Nothing was continued.`
+            : `Last ${record.by_hand ? "" : "automatic "}restack, onto ${record.target_branch}`}
+        </span>
+        <span class="flex items-center gap-1">
+          <button
+            type="button"
+            class="gp-btn px-1.5! text-micro"
+            data-size="sm"
+            data-variant="ghost"
+            disabled={restackBusy !== null}
+            onclick={() => void undoRestack(record.id)}
+          >
+            {restackBusy === record.id ? "Undoing…" : "Undo restack"}
+          </button>
+          {#if record.interrupted}
+            <button
+              type="button"
+              class="gp-btn px-1.5! text-micro"
+              data-size="sm"
+              data-variant="ghost"
+              disabled={restackBusy !== null}
+              onclick={() => void dismissRestack(record.id)}
+            >
+              Keep as it is
+            </button>
+          {/if}
+        </span>
+      </div>
+      <PostLandRestackSteps steps={record.steps} />
+      <p class="text-micro text-textMuted">
+        The old commits are kept in <code data-testid="worktrees-restack-backup">{record.snapshot_ref}</code>.
+      </p>
+    </div>
+  {/each}
 
   {#if isLoading && worktrees.length === 0}
     <div class="px-2 py-1"><Skeleton variant="tree-row" count={2} /></div>
@@ -1458,6 +1990,16 @@
                 class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
               >
                 <RefreshCw size={10} />
+              </button>
+              <button
+                onclick={() => toggleMoveForm(wt)}
+                disabled={isMoving && movingPath === wt.path}
+                title={wt.is_prunable ? "This worktree's folder was moved: say where it is now" : "Move this worktree to another folder"}
+                aria-label={wt.is_prunable ? `Say where ${wt.name} is now` : `Move ${wt.name}`}
+                data-testid="worktree-move"
+                class="p-0.5 rounded-full {movingPath === wt.path ? 'text-accent' : 'hover:bg-surfaceHover hover:text-accent'}"
+              >
+                <FolderInput size={11} />
               </button>
               <button
                 onclick={() => void toggleLock(wt)}
@@ -1567,6 +2109,9 @@
               onclick={() => void repoStore.previewUncommitted(wt.path)}>{wt.dirty_files} changed</button>
           {/if}
          </div>
+         {#if removingPath === wt.path && removeNote}
+           <p class="text-micro text-danger" role="status" data-testid="worktree-remove-note">{removeNote}</p>
+         {/if}
 
           <!-- Portless / Localhost routes badge -->
           {#if wt.active_routes && wt.active_routes.length > 0}
@@ -1625,6 +2170,52 @@
             <div class="text-micro font-semibold text-accent pt-0.5" role="status" data-testid="worktree-fork-confirm">
               Fork {wt.branch ?? wt.name} (HEAD, uncommitted changes, and saved Claude conversation) into a new worktree? Click Fork once more to run.
             </div>
+          {/if}
+
+          {#if movingPath === wt.path}
+            <form
+              class="pt-1 space-y-1"
+              data-testid="worktree-move-form"
+              onsubmit={(e) => {
+                e.preventDefault();
+                void submitMove(wt);
+              }}
+            >
+              <p class="text-micro text-textMuted">
+                {#if wt.is_prunable}
+                  Git records {wt.branch ?? "this worktree"} at {wt.path}, but it is not there any more. Name the folder it is in now.
+                {:else}
+                  The whole folder moves, with your changes and any other repository inside it. Nothing may be running in it. Isolation settings, and the folders you trust in Claude Code or Codex, go on naming the old one.
+                {/if}
+              </p>
+              <input
+                bind:value={moveDestination}
+                placeholder="/absolute/path"
+                aria-label={wt.is_prunable ? `Folder ${wt.name} is in now` : `New folder for ${wt.name}`}
+                required
+                class="gp-field w-full font-mono text-micro"
+              />
+              <div class="flex items-center justify-end gap-1">
+                <button
+                  type="button"
+                  onclick={cancelMove}
+                  class="px-1.5 py-0.5 rounded text-micro text-textMuted hover:bg-surfaceHover"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isMoving || !moveDestination.trim()}
+                  class="px-1.5 py-0.5 rounded text-micro font-medium bg-accent/15 text-accent hover:bg-accent/25 disabled:opacity-50"
+                >
+                  {#if wt.is_prunable}
+                    {isMoving ? "Repairing…" : "Repair"}
+                  {:else}
+                    {isMoving ? "Moving…" : "Move"}
+                  {/if}
+                </button>
+              </div>
+            </form>
           {/if}
 
           {#if aiSummaries[wt.path]}

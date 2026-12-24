@@ -35,12 +35,41 @@ pub(super) fn guard(
     crate::harness::guard_command(repo_path, argv)
 }
 
-/// [`guard`] for the words a gate closure was handed.
+/// Proof that a person acted in the desktop app. Only this layer makes one, and
+/// only the app's own window reaches this layer: phones, runners, MCP and the
+/// hooks each have their own way in. It lets a command Waylode built be marked
+/// as Waylode's own ([`crate::harness::HostRoute`]), and a merge plan ignore
+/// guessed dependencies ([`crate::github::orchestrate::RequestedDependencyPolicy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppAction(());
+
+/// The route of a command run because a person clicked something.
+pub(super) fn app_route() -> crate::harness::HostRoute {
+    crate::harness::HostRoute::App(AppAction(()))
+}
+
+/// The rule a person picked in the app for which dependencies hold a pull
+/// request back.
+pub(super) fn app_dependency_policy(
+    policy: crate::github::orchestrate::PrDependencyPolicy,
+) -> crate::github::orchestrate::RequestedDependencyPolicy {
+    crate::github::orchestrate::RequestedDependencyPolicy::chosen_in_app(AppAction(()), policy)
+}
+
+/// The app's route, for a test outside this layer that stands in for a click.
+#[cfg(test)]
+pub(crate) fn test_app_route() -> crate::harness::HostRoute {
+    app_route()
+}
+
+/// [`guard`] for the words a gate closure was handed. A command Waylode built is
+/// marked as its own; plain words are judged exactly as [`guard`] judges them.
 pub(super) fn guard_argv(
     repo_path: &str,
     argv: &crate::harness::GateArgv<'_>,
 ) -> Result<crate::harness::PolicyVerdict, String> {
-    guard(repo_path, &argv.full())
+    crate::engine::process::mark_user_action(repo_path);
+    app_route().guard(repo_path, argv)
 }
 
 /// [`guard`] for a file write the user clicked: a save, a discard, a conflict
@@ -60,6 +89,7 @@ pub(super) fn guard_file(
 /// [`guard_file`] for a click that writes many files: one verdict per file, in
 /// order, with the scope resolved once. The promotion is made here, on the
 /// calling thread, before the harness resolves that scope.
+#[cfg(all(test, unix))]
 pub(super) fn guard_files(
     repo_path: &str,
     file_paths: &[&str],
@@ -82,7 +112,7 @@ pub(super) fn guard_background(
 /// A guarded action that selected no git command. The gate did not run
 /// because there was nothing to judge; `checked` stays false so that is
 /// not reported as an allow.
-pub(super) fn no_git_verdict() -> crate::harness::PolicyVerdict {
+pub(crate) fn no_git_verdict() -> crate::harness::PolicyVerdict {
     crate::harness::PolicyVerdict {
         status: crate::harness::PolicyStatus::Unchecked,
         checked: false,
@@ -226,7 +256,7 @@ pub async fn cmd_claude_key_status() -> Result<ClaudeCredentialStatus, IpcError>
             Detection::Found { account, .. } => (Some(account), None),
             Detection::Broken(why) => (None, Some(why)),
         };
-        let key_saved = crate::harness::claude_key::Keychain::system()?.present()?;
+        let key_saved = crate::harness::claude_key::Keychain::system()?.item_exists()?;
         Ok(ClaudeCredentialStatus {
             key_saved,
             account,
@@ -374,29 +404,36 @@ mod policy_command_tests {
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         let repo = dir.path().to_str().unwrap();
 
-        let created = crate::grants::create_grant(
-            repo,
-            crate::grants::CreateGrantRequest {
-                ttl_secs: 300,
-                path_globs: vec!["src/**".into()],
-                argv_prefixes: vec!["cargo check".into()],
-                reason: "verify build".into(),
-                granted_by: Some("ui-operator".into()),
-            },
-        )
-        .unwrap();
+        let create = |glob: &str, prefix: &str| {
+            crate::grants::create_grant(
+                repo,
+                crate::grants::CreateGrantRequest {
+                    ttl_secs: 300,
+                    path_globs: vec![glob.into()],
+                    argv_prefixes: vec![prefix.into()],
+                    reason: "verify build".into(),
+                    granted_by: Some("ui-operator".into()),
+                },
+            )
+        };
+        // A build writes where it likes, so a grant cannot hold it to a folder, and says so.
+        let refused = create("src/**", "cargo check").unwrap_err();
+        assert!(refused.contains("without a path glob"), "{refused}");
+        assert!(crate::grants::list_active_grants(repo).unwrap().is_empty());
+
+        let created = create("src/**", "touch").unwrap();
 
         let listed = crate::grants::list_active_grants(repo).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, created.id);
 
         // Outside `src/**` working_dir, the path-scoped grant does not match.
-        let dry_root = crate::harness::policy::evaluate_policy_dry_run(repo, "cargo check", None);
+        let dry_root = crate::harness::policy::evaluate_policy_dry_run(repo, "touch a.rs", None);
         assert!(dry_root.active_grant.is_none());
 
-        // Inside `src`, both `src/**` and `cargo check` match.
+        // Inside `src`, both `src/**` and `touch` match.
         let dry_src =
-            crate::harness::policy::evaluate_policy_dry_run(repo, "cargo check", Some("src"));
+            crate::harness::policy::evaluate_policy_dry_run(repo, "touch a.rs", Some("src"));
         assert_eq!(
             dry_src.active_grant.as_ref().map(|g| g.grant_id.as_str()),
             Some(created.id.as_str())

@@ -4,6 +4,7 @@
 //! History-rewriting commands: rebase, merge, restack, stash, cherry-pick, revert, reset.
 
 use super::*;
+use crate::engine::stash_clear::{self, StashBackups, StashesBroughtBack, StashesCleared};
 use crate::ipc_error::CommandError;
 
 /// Lists the linear commits in `onto_commit..HEAD` in oldest-first order for
@@ -91,39 +92,78 @@ pub async fn cmd_merge_branch(
     .await
 }
 
+/// What restacking `branch` onto `onto` would do, and with `above` everything
+/// stacked on it, one after the other, so that a person can be asked. Changes no
+/// branch. An error says why it is refused.
+#[tauri::command(async)]
+pub async fn cmd_plan_restack(
+    repo_path: String,
+    branch: String,
+    onto: String,
+    fork_point: Option<String>,
+    above: bool,
+) -> Result<Vec<crate::engine::stack_restack::StackRestackPlan>, IpcError> {
+    use crate::engine::stack_restack;
+    off_thread(move || {
+        let repo = validate_repo(&repo_path)?;
+        validate_ref_name(&branch)?;
+        validate_ref_name(&onto)?;
+        let cut = fork_point.as_deref();
+        if above {
+            let stack = super::commit_graph::stack_hierarchy_for_repo(&repo_path)?;
+            return stack_restack::plan_with_above(&repo, &stack, &branch, &onto, cut);
+        }
+        let upstream = GitWriter::prepare_restack(&repo, &branch, &onto, cut)?;
+        Ok(vec![stack_restack::plan(&repo, &branch, &onto, &upstream)?])
+    })
+    .await
+}
+
+/// Why nothing can be restacked here at all, or null: the Git that Waylode uses
+/// is too old. For a panel to say before anybody presses a button.
+#[tauri::command(async)]
+pub async fn cmd_restack_unavailable(repo_path: String) -> Result<Option<String>, IpcError> {
+    off_thread(move || {
+        let repo = validate_repo(&repo_path)?;
+        Ok(GitWriter::require_replay(&repo)
+            .err()
+            .map(CommandError::into_message))
+    })
+    .await
+}
+
+/// Restacks `branch` onto `onto`, with the branches below it that belong to the
+/// stack. The answer names the ones that moved and the ones left where they were.
+/// `agreed` is what the person was shown by [`cmd_plan_restack`]: when anything
+/// about it is different now, nothing moves.
 #[tauri::command(async)]
 pub async fn cmd_restack(
     repo_path: String,
     branch: String,
     onto: String,
-    fork_point: Option<String>,
-) -> Result<Guarded<String>, IpcError> {
+    agreed: crate::engine::stack_restack::AgreedRestack,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<Guarded<crate::engine::stack_restack::StackRestack>, IpcError> {
+    let workbench = workbench.inner().clone();
     off_thread(move || {
-        // Plan, judge, and execute under ONE mutation-lock span: the upstream
-        // resolved here is frozen into both the argv the gate judges and the
-        // argv GitWriter executes, so the verdict can no longer describe a
-        // line that did not run (the old plan-then-lock TOCTOU).
         let repo = validate_repo(&repo_path)?;
-        let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
-        let _lock_guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         validate_ref_name(&branch)?;
         validate_ref_name(&onto)?;
-        // A cascade supplies the parent tip it read the stack at; every other
-        // caller passes none and gets the computed fork point.
-        let upstream = GitWriter::prepare_restack(&repo, &branch, &onto, fork_point.as_deref())?;
-        let planned = [
-            "git",
-            "rebase",
-            "--onto",
-            onto.as_str(),
-            upstream.as_str(),
-            branch.as_str(),
-        ];
-        let policy = guard(&repo_path, &planned)?;
-        let output = GitWriter::execute_restack(&repo, &branch, &onto, &upstream)?;
-        Ok(Guarded { policy, output })
+        let upstream = GitWriter::prepare_restack(&repo, &branch, &onto, Some(&agreed.base))?;
+        // Planned without the lock: `apply` checks under it that every branch is
+        // still where the plan found it, and shows the gate each command it runs.
+        let plan = crate::engine::stack_restack::plan(&repo, &branch, &onto, &upstream)?;
+        plan.require_agreed(&agreed)?;
+        let fold = VerdictFold::default();
+        let checks = crate::engine::post_land_restack::Checks {
+            gate: &|argv| guard_argv(&repo_path, argv).map(|verdict| fold.record(verdict)),
+            worktree_free: &|path| super::restack::worktree_free(&workbench, &repo_path, path),
+        };
+        let output = crate::engine::stack_restack::apply(&repo_path, &repo, &plan, &checks)?;
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output,
+        })
     })
     .await
 }
@@ -137,8 +177,7 @@ pub async fn cmd_stash_save(
     off_thread(move || {
         let options = options.unwrap_or_default();
         let argv = options.argv(message.as_deref());
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let policy = guard(&repo_path, &refs)?;
+        let policy = guard_argv(&repo_path, &argv.line())?;
         let output = GitWriter::stash_save_with(&repo_path, message.as_deref(), options)?;
         Ok(Guarded { policy, output })
     })
@@ -183,6 +222,44 @@ pub async fn cmd_stash_action(
             &expected_oid,
             |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
         )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Clears the stash list the person saw as `expected_oids`, after all of it was
+/// saved under a ref.
+#[tauri::command(async)]
+pub async fn cmd_stash_clear(
+    repo_path: String,
+    expected_oids: Vec<String>,
+) -> Result<Guarded<StashesCleared>, IpcError> {
+    off_thread(move || {
+        let (policy, output) = stash_clear::clear_with(&repo_path, &expected_oids, &mut |argv| {
+            guard_argv(&repo_path, argv).map_err(CommandError::from)
+        })?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// The stash lists that were cleared, each with what is missing from the list
+/// now. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_stash_backups(repo_path: String) -> Result<StashBackups, IpcError> {
+    off_thread(move || stash_clear::backups(&repo_path)).await
+}
+
+/// Puts what is missing from the list back from the backup `reference`.
+#[tauri::command(async)]
+pub async fn cmd_stash_bring_back(
+    repo_path: String,
+    reference: String,
+) -> Result<Guarded<StashesBroughtBack>, IpcError> {
+    off_thread(move || {
+        let (policy, output) = stash_clear::bring_back_with(&repo_path, &reference, &mut |argv| {
+            guard_argv(&repo_path, argv).map_err(CommandError::from)
+        })?;
         Ok(Guarded { policy, output })
     })
     .await

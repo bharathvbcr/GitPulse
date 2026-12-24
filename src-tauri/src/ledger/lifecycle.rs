@@ -29,6 +29,10 @@ pub const ACTION: &str = "session.state";
 /// Every event a lifecycle row can name: the bridge's vocabulary
 /// (`alerts::bridge::EVENTS`), which a test holds this list to, and the
 /// frontend's `SESSION_STATE_EVENTS`, which a contract test holds it to.
+///
+/// One event of the bridge's is left out on purpose: `session_start` leaves
+/// nothing in a run's timeline. Codex reports the start only with its first
+/// turn, so an "idle" row for it could be wrong.
 pub const EVENTS: [&str; 12] = [
     "permission_prompt",
     "idle_prompt",
@@ -167,12 +171,15 @@ mod tests {
 
     #[test]
     fn the_list_is_the_bridges_vocabulary() {
-        let bridge: Vec<&str> = crate::alerts::bridge::EVENTS
+        let mut theirs: Vec<&str> = crate::alerts::bridge::EVENTS
             .iter()
             .map(|e| e.name)
             .collect();
+        // The one exception, for the reason given on `EVENTS`.
+        let known = theirs.len();
+        theirs.retain(|name| *name != "session_start");
+        assert_eq!(theirs.len(), known - 1, "the bridge has session_start");
         let mut mine = EVENTS.to_vec();
-        let mut theirs = bridge;
         mine.sort_unstable();
         theirs.sort_unstable();
         assert_eq!(mine, theirs);

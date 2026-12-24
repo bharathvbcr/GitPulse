@@ -17,6 +17,17 @@ describe("what opens the echo window of the output write queue", () => {
     expect(isTerminalReplyOnly("")).toBe(true);
   });
 
+  it("knows the replies to what a shell asks at its start, alone and in a row", () => {
+    const replies = [
+      "\x1bP>|xterm.js(6.1.0)\x1b\\", "\x1bP1+r696e646e=1b5b\x1b\\", "\x1bP0+r\x1b\\", "\x1bP1$r0m\x1b\\",
+      "\x1b[0n", "\x1b[?997;1n", "\x1b[?12;40R", "\x1b[?0u", "\x1b[8;24;80t", "\x1b[?1;2c", "\x1b[>0;276;0c", "\x1b[?2026;2$y",
+      "\x1b]11;rgb:1414/1a1a/2929\x1b\\",
+    ];
+    for (const reply of replies) expect(isTerminalReplyOnly(reply), JSON.stringify(reply)).toBe(true);
+    expect(isTerminalReplyOnly(replies.join(""))).toBe(true);
+    for (const typed of [`${replies[0]}a`, "\x1b", "\x1bP", "\x1b[3~", "\x1b[97;5u", "\x1b[200~\x1b[0n\x1b[201~", "\x1bOP"]) expect(isTerminalReplyOnly(typed), JSON.stringify(typed)).toBe(false);
+  });
+
   it("treats keys as typing", () => {
     expect(isTerminalReplyOnly("a")).toBe(false);
     expect(isTerminalReplyOnly("\r")).toBe(false);

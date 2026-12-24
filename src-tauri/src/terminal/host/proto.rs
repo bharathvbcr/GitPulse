@@ -204,13 +204,23 @@ pub enum HostFrame {
     },
 }
 
-/// Answer to [`Request::Hello`]. Frozen.
+/// Answer to [`Request::Hello`]. The first four fields are frozen; a later one
+/// is optional, left out when it says nothing, and ignored by an app that does
+/// not know it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol: u32,
     pub build: String,
     pub pid: u32,
     pub sessions: usize,
+    /// The host saves output only redacted and encrypted. A host from before it
+    /// did does not say, whatever its `build`: two builds of one version differ.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encrypts_saved_output: bool,
+    /// The shells the host starts report their first prompt with the key they
+    /// are given. A host from before they did does not say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reports_prompts: bool,
 }
 
 /// Answer to [`Request::Retire`]. Frozen.
@@ -501,6 +511,8 @@ mod tests {
                     build: "b".into(),
                     pid: 4,
                     sessions: 2,
+                    encrypts_saved_output: false,
+                    reports_prompts: false,
                 })
                 .unwrap(),
             ),
@@ -516,6 +528,46 @@ mod tests {
             crate::terminal::host::server::RETIRING,
             "This terminal host is retiring."
         );
+    }
+
+    /// Both ways across an update: an app from before the field reads a host that
+    /// sends it, and this app reads a host that does not as one that saves output
+    /// as printed.
+    #[test]
+    fn a_hello_is_read_by_and_from_builds_that_do_not_know_its_optional_field() {
+        /// As every build up to the first 0.2.0-beta.2 has it.
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Before {
+            protocol: u32,
+            build: String,
+            pid: u32,
+            sessions: usize,
+        }
+        let hello = Hello {
+            protocol: PROTOCOL,
+            build: "b".into(),
+            pid: 4,
+            sessions: 2,
+            encrypts_saved_output: true,
+            reports_prompts: true,
+        };
+        let sent = serde_json::to_string(&hello).unwrap();
+        assert!(sent.contains("\"encrypts_saved_output\":true"), "{sent}");
+        assert!(sent.contains("\"reports_prompts\":true"), "{sent}");
+        assert_eq!(
+            serde_json::from_str::<Before>(&sent).unwrap(),
+            Before {
+                protocol: PROTOCOL,
+                build: "b".into(),
+                pid: 4,
+                sessions: 2,
+            }
+        );
+        assert_eq!(serde_json::from_str::<Hello>(&sent).unwrap(), hello);
+        let older = r#"{"protocol": 6, "build": "0.2.0-beta.2", "pid": 4, "sessions": 2}"#;
+        let older: Hello = serde_json::from_str(older).unwrap();
+        assert!(!older.encrypts_saved_output);
+        assert!(!older.reports_prompts);
     }
 
     /// The transcript read is new in protocol 3, so a host and an app of

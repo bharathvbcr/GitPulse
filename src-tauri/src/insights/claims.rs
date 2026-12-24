@@ -57,6 +57,7 @@
 //! error, so a caller can refuse to treat it as a clean result. Claims are
 //! recorded and read only for a repository GitPulse trusts.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -124,6 +125,10 @@ pub struct FileClaim {
     /// (empty for whole-file claims).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claimed_symbols: Vec<String>,
+    /// Per-file symbol claims mapping normalized repo-relative file path to the
+    /// symbols claimed within that file. Absent on legacy records.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_symbols: BTreeMap<String, Vec<String>>,
 }
 
 /// What a read found: the live rows, and how many lines it could not use.
@@ -325,17 +330,20 @@ pub fn read_unified(worktree: &Path, now_ms: u64) -> Result<StoreRead, String> {
             .map(str::to_string)
             .unwrap_or_else(|| worktree.display().to_string());
         let run_id = Some(format!("lane:{}", lane.agent_id));
-        let mut claimed_symbols = Vec::new();
-        for raw_symbol in &lane.claimed_symbols {
-            let trimmed = raw_symbol.trim();
-            if !trimmed.is_empty() && !claimed_symbols.iter().any(|existing| existing == trimmed) {
-                claimed_symbols.push(trimmed.to_string());
-            }
-        }
         for raw_path in &lane.claimed_files {
             let Ok(path) = normalize_rel(raw_path) else {
                 continue;
             };
+            let per_file_syms = crate::engine::agent_bus::effective_symbols_for_file(
+                &lane.claimed_files,
+                &lane.claimed_symbols,
+                &lane.file_symbols,
+                &path,
+            );
+            let mut file_symbols = BTreeMap::new();
+            if !per_file_syms.is_empty() {
+                file_symbols.insert(path.clone(), per_file_syms.clone());
+            }
             store_read.rows.push(FileClaim {
                 source: ClaimSource::Declared,
                 session_id: lane.session_id.clone(),
@@ -344,7 +352,8 @@ pub fn read_unified(worktree: &Path, now_ms: u64) -> Result<StoreRead, String> {
                 worktree: wt.clone(),
                 ts_ms: lane.updated_at_ms,
                 cwd: lane.worktree_path.clone(),
-                claimed_symbols: claimed_symbols.clone(),
+                claimed_symbols: per_file_syms,
+                file_symbols,
             });
         }
     }
@@ -406,6 +415,7 @@ pub fn record_observed_with(
         ts_ms: now_ms,
         cwd: Some(cwd.to_string()),
         claimed_symbols: Vec::new(),
+        file_symbols: BTreeMap::new(),
     };
     append_claims_with(
         &store_path(&common),
@@ -441,6 +451,7 @@ pub fn declare(
             ts_ms: now_ms,
             cwd: None,
             claimed_symbols: Vec::new(),
+            file_symbols: BTreeMap::new(),
         });
     }
     append_claims_with(
@@ -626,6 +637,7 @@ pub(crate) fn transfer_file_claims_with_holders(
             ts_ms: now_ms,
             cwd: Some(to_wt_str.clone()),
             claimed_symbols: Vec::new(),
+            file_symbols: BTreeMap::new(),
         });
     }
 
@@ -639,6 +651,33 @@ pub(crate) fn transfer_file_claims_with_holders(
         true,
     )?;
     Ok(normalized_files.len())
+}
+
+/// Gives the live claims on files of a moved worktree its new place. The rows
+/// are appended again as of now; the old ones run out on their own. `repo_path`
+/// is a checkout of the repository that is still there.
+pub(crate) fn follow_moved_worktree(
+    repo_path: &Path,
+    moved: &crate::engine::worktree_move::Relocated,
+    now_ms: u64,
+) -> Result<(), String> {
+    if !admitted(repo_path)? {
+        return Ok(());
+    }
+    let store = store_path(&git_common(repo_path)?);
+    let live = read_store(&store, now_ms, DEFAULT_TTL_MS, DEFAULT_CAP)?;
+    let mut carried = Vec::new();
+    for mut claim in live.rows {
+        if !moved.carry(&mut claim.worktree) {
+            continue;
+        }
+        if let Some(cwd) = &mut claim.cwd {
+            moved.carry(cwd);
+        }
+        claim.ts_ms = now_ms;
+        carried.push(claim);
+    }
+    append_claims(&store, &carried, DEFAULT_CAP, DEFAULT_TTL_MS, now_ms)
 }
 
 pub fn append_claim(
@@ -1251,7 +1290,7 @@ fn trim_with_releases(
 /// Unix says "not a directory" for a store under a regular file; Windows says
 /// "not found", which would read as a store never written. A path whose
 /// nearest existing ancestor is a directory is simply missing.
-fn file_in_the_way(path: &Path) -> Option<&Path> {
+pub(crate) fn file_in_the_way(path: &Path) -> Option<&Path> {
     path.ancestors()
         .skip(1)
         .find_map(|ancestor| match fs::metadata(ancestor) {
@@ -1647,6 +1686,7 @@ mod tests {
             ts_ms: ts,
             cwd: Some("/worktree".into()),
             claimed_symbols: Vec::new(),
+            file_symbols: BTreeMap::new(),
         }
     }
 
@@ -2324,6 +2364,7 @@ mod tests {
                     ts_ms: now,
                     cwd: None,
                     claimed_symbols: Vec::new(),
+                    file_symbols: BTreeMap::new(),
                 },
                 FileClaim {
                     source: ClaimSource::Observed,
@@ -2334,6 +2375,7 @@ mod tests {
                     ts_ms: now,
                     cwd: None,
                     claimed_symbols: Vec::new(),
+                    file_symbols: BTreeMap::new(),
                 },
             ],
             cap,
@@ -2354,6 +2396,7 @@ mod tests {
                 ts_ms: now + 1 + i,
                 cwd: None,
                 claimed_symbols: Vec::new(),
+                file_symbols: BTreeMap::new(),
             });
         }
         append_entries_with(

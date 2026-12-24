@@ -356,6 +356,43 @@ fn a_git_failure_is_told_apart_from_a_gitpulse_failure() {
     );
 }
 
+/// Another tool makes a worktree at the path after the check and before the
+/// add. Git's add then fails, and what stands there is a ready worktree, but
+/// not one this hook made.
+#[test]
+fn a_failed_add_never_removes_a_worktree_somebody_else_made_there() {
+    let fixture = fixture();
+    let target = fixture.root.join(".gitpulse/worktrees/raced");
+    let gate = Recorder::answering(PolicyStatus::Allowed);
+    let finished = create(
+        &input_for_create(&fixture.root, "raced"),
+        &|r, a| {
+            if a.contains(&"add") {
+                git_in(
+                    &fixture.root,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        "theirs",
+                        target.to_str().unwrap(),
+                    ],
+                );
+                fs::write(target.join("work.txt"), "theirs").unwrap();
+            }
+            gate.judge(r, a)
+        },
+        &progress(),
+    );
+    assert_eq!(finished.exit_code, EXIT_FAILED, "{finished:?}");
+    assert!(target.join("work.txt").is_file(), "{finished:?}");
+    assert!(
+        finished.notes.iter().any(|n| n.starts_with("git failed")),
+        "{finished:?}"
+    );
+}
+
 #[test]
 fn names_that_could_escape_or_break_the_branch_are_refused() {
     let fixture = fixture();
@@ -430,7 +467,8 @@ fn approved_post_create_hooks_run_with_the_gitpulse_environment() {
     let path = created(&fixture, "hooked");
 
     assert_eq!(
-        fs::read_to_string(path.join("hooked.txt")).unwrap(),
+        fs::read_to_string(path.join("hooked.txt"))
+            .expect("the approved hook ran; if it did not, the log above names what refused it"),
         format!("{}:{}", path.to_str().unwrap(), path.to_str().unwrap())
     );
 }
@@ -768,6 +806,35 @@ fn work_in_a_removed_worktree_is_discarded_as_claude_code_confirmed_and_said() {
             "{name}: {finished:?}"
         );
     }
+}
+
+/// Creation is marked as Waylode's own; a removal is not, forced or otherwise:
+/// Manvi gets it as plain words, and its refusal keeps the worktree and the work.
+#[cfg(unix)]
+#[test]
+fn a_forced_removal_reaches_manvi_as_plain_words_and_a_refusal_keeps_the_work() {
+    use crate::harness::host_route::tests::sent::{recorder, requests, NOT_AN_AGENTS};
+    use crate::harness::sidecar::{bind_test_binary, test_serial};
+    let fixture = fixture();
+    let path = created(&fixture, "kept");
+    fs::write(path.join("new.txt"), "work\n").unwrap();
+    let serial = test_serial();
+    let harness = tempfile::tempdir().unwrap();
+    let _binary = bind_test_binary(&serial, recorder(harness.path(), NOT_AN_AGENTS));
+
+    let finished = answer(REMOVE, &input_for_remove(&path, false), &progress());
+
+    assert_ne!(finished.exit_code, EXIT_DONE, "{finished:?}");
+    assert_eq!(fs::read_to_string(path.join("new.txt")).unwrap(), "work\n");
+    head(&fixture.root, "refs/heads/worktree-kept");
+    let asked = requests(harness.path());
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let command = asked[0]["command"].as_str().unwrap();
+    assert!(
+        command.starts_with("git worktree remove --force "),
+        "{command}"
+    );
+    assert!(asked[0].get("host_argv").is_none(), "{asked:?}");
 }
 
 #[test]

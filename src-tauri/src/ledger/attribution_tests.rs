@@ -1771,6 +1771,7 @@ fn a_command_whose_target_is_not_known_never_links_and_is_named() {
         "git -c core.worktree=/x commit -m a",
         "git --config-env=core.worktree=X commit -m a",
         "time git commit -m a",
+        "=git commit -m a",
         "git -C \"/some where\" commit -m a",
         "git -C ../nowhere commit -m a",
         "cd /does/not/exist && git commit -m a",

@@ -91,6 +91,7 @@ export interface InstallOutcome {
 }
 
 export type SharedCheckoutGuardMode = "off" | "ask" | "enforce";
+export type PostLandRestackMode = "off" | "suggest" | "auto";
 
 export interface ToolConfigView {
   config: {
@@ -109,6 +110,7 @@ export interface ToolConfigView {
       speculative_train_enabled: boolean;
       speculative_train_depth: number;
       speculative_lookahead: boolean;
+      post_land_restack?: PostLandRestackMode;
     };
   };
   path: string;
@@ -277,6 +279,15 @@ export function toolStatusSummary(status: ToolStatus): string {
     return `${where}${via}${ver}`;
   }
   return status.reason ?? `${status.tool} is not installed`;
+}
+
+/**
+ * Why no ready-made download is offered, for a row that can be installed another
+ * way. A row that cannot be installed at all shows it in `install_block`.
+ */
+export function prebuiltNote(status: ToolStatus): string | null {
+  if (!status.install_ready) return null;
+  return status.ladder?.find((r) => r.rung === "prebuilt_release" && !r.available)?.block ?? null;
 }
 
 export function installButtonLabel(status: ToolStatus): string {

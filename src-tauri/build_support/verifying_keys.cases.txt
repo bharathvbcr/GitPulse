@@ -1,0 +1,40 @@
+# WAYLODE_SIDECAR_VERIFYING_KEYS, as src-tauri/build_support/verifying_keys.rs and
+# scripts/sidecar-verifying-keys.mjs must both read it: how many keys a value
+# holds, or `reject`, then `|` and the value, where \n stands for a line break
+# and \k for the word KEY, so that a secret scan finds no key block here.
+# The keys are made-up bytes; nothing was ever signed with them.
+0|
+0|  \n 
+1|2027-a=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=
+1|2027-a=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+1|2027-a=A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1
+2|2027-a=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=,2027-b=srKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrI=
+2| 2027-a = oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE= , 2027-b = b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2 
+2|2027-a=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=\n\n2027-b=b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\n
+reject|oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=
+reject|oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE
+reject|a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+reject|=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=
+reject|2027-a=
+reject|bad id=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=
+reject|bad/id=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=
+reject|xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=
+reject|2027-a=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=,
+reject|2027-a=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=,,2027-b=srKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrI=
+reject|2027-a=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=;2027-b=srKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrI=
+reject|2027-a=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE
+reject|2027-a=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaF=
+reject|2027-a=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE==
+reject|2027-a=???????????????????????????????????????????=
+reject|2027-a=WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWg==
+reject|2027-a=WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpa
+reject|2027-a=WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWg==
+reject|2027-a=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+reject|2027-a=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+reject|2027-a=0000000000000000000000000000000000000000000000000000000000000000
+reject|2027-a=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=,2027-a=srKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrI=
+reject|2027-a=oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE=,2027-b=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+reject|-----BEGIN PRIVATE \k-----\nMC4=\n-----END PRIVATE \k-----
+reject|-----BEGIN OPENSSH PRIVATE \k-----\nb3Bl\n-----END OPENSSH PRIVATE \k-----
+reject|-----BEGIN PUBLIC KEY-----\nMCow\n-----END PUBLIC KEY-----
+reject|2027-a=WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpa

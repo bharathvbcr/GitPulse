@@ -20,14 +20,12 @@ import crypto from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseVerifyingKeys, publicKeyFromRawBytes, VERIFYING_KEYS_VARIABLE } from "./sidecar-verifying-keys.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_OUT_PATH = path.join(REPO_ROOT, "waylode-dist-manifest.json");
 const DEFAULT_DEVMAP_REPO = "https://github.com/bharathvbcr/DevCouncil";
 const DEFAULT_MANVI_REPO = "https://github.com/bharathvbcr/Manvi";
-
-/** SPKI DER prefix for a raw 32-byte Ed25519 public key (RFC 8410). */
-const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 const ALLOWED_FORMATS = new Set(["tar.gz", "tar.xz", "zip", "raw"]);
 
@@ -57,72 +55,7 @@ export function parseVerifyingKey(raw) {
   if (rawBytes.length !== 32) {
     throw new Error(`Ed25519 public key must be 32 bytes (got ${rawBytes.length})`);
   }
-  return crypto.createPublicKey({
-    key: Buffer.concat([ED25519_SPKI_PREFIX, rawBytes]),
-    format: "der",
-    type: "spki",
-  });
-}
-
-/**
- * Parse one or more Ed25519 verifying keys from either:
- * - a labeled key list (`id=<base64-or-hex>,id2=<base64-or-hex>` or newline-separated,
- *   matching `WAYLODE_SIDECAR_VERIFYING_KEYS` in `src-tauri/build.rs`), OR
- * - a single SPKI PEM / 64-char hex / 32-byte base64 public key.
- * @param {string} raw
- * @returns {crypto.KeyObject[]}
- */
-export function parseVerifyingKeys(raw) {
-  const trimmed = String(raw ?? "").trim();
-  if (!trimmed) {
-    throw new Error("WAYLODE_SIDECAR_VERIFYING_KEYS / WAYLODE_RELEASE_MANIFEST_PUBLIC_KEY is empty");
-  }
-  if (trimmed.includes("PRIVATE KEY")) {
-    throw new Error("refusing private key material; only Ed25519 public verifying keys are allowed");
-  }
-  if (trimmed.includes("BEGIN PUBLIC KEY")) {
-    return [parseVerifyingKey(trimmed)];
-  }
-  // Detect labeled key list (`id=<key>`): note raw base64 may end with `=`, never `id=...`
-  // where a non-empty label precedes `=` and is not the trailing padding character.
-  const entries = [];
-  for (const rawLine of trimmed.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    for (const part of line.split(",")) {
-      const entry = part.trim();
-      if (!entry) {
-        throw new Error("WAYLODE_SIDECAR_VERIFYING_KEYS contains an empty entry");
-      }
-      entries.push(entry);
-    }
-  }
-  const hasLabel = entries.some((entry) => {
-    const eq = entry.indexOf("=");
-    return eq > 0 && eq < entry.length - 1;
-  });
-  if (!hasLabel && entries.length === 1) {
-    return [parseVerifyingKey(entries[0])];
-  }
-  const seenIds = new Set();
-  const keys = [];
-  for (const entry of entries) {
-    const eq = entry.indexOf("=");
-    if (eq <= 0 || eq === entry.length - 1) {
-      throw new Error(`verifying key entry ${JSON.stringify(entry)} must be labeled as <id>=<base64-or-hex>`);
-    }
-    const id = entry.slice(0, eq).trim();
-    const keyVal = entry.slice(eq + 1).trim();
-    if (!/^[A-Za-z0-9._-]{1,64}$/.test(id)) {
-      throw new Error(`invalid verifying key id ${JSON.stringify(id)}`);
-    }
-    if (seenIds.has(id)) {
-      throw new Error(`duplicate verifying key id ${JSON.stringify(id)}`);
-    }
-    seenIds.add(id);
-    keys.push(parseVerifyingKey(keyVal));
-  }
-  return keys;
+  return publicKeyFromRawBytes(rawBytes);
 }
 
 /**
@@ -362,11 +295,12 @@ function validateSidecarSchemas(tool, entry, vendored, label) {
  * Verify a signed upstream `waylode-sidecar-manifest.json` offline and convert
  * it into a normalized lockfile sidecar entry.
  * @param {SignedUpstreamManifest} signedManifest
- * @param {{ expectedTool: "devmap" | "manvi", publicKeyRaw: string, vendored?: VendoredSchemas }} opts
+ * @param {{ expectedTool: "devmap" | "manvi", publicKeyRaw?: string, publicKeys?: crypto.KeyObject[], vendored?: VendoredSchemas }} opts
+ *   `publicKeys` when several keys are trusted at once (a key change), else one `publicKeyRaw`
  * @returns {SidecarReleasePin}
  */
 export function verifyAndConvertSignedManifest(signedManifest, opts) {
-  const { expectedTool, publicKeyRaw, vendored = readVendoredSchemas() } = opts;
+  const { expectedTool, publicKeyRaw = "", vendored = readVendoredSchemas() } = opts;
   if (!signedManifest || typeof signedManifest !== "object") {
     throw new Error(`signed ${expectedTool} manifest must be a JSON object`);
   }
@@ -388,7 +322,7 @@ export function verifyAndConvertSignedManifest(signedManifest, opts) {
     throw new Error(`upstream ${expectedTool} manifest is missing Ed25519 signature`);
   }
 
-  const publicKeys = parseVerifyingKeys(publicKeyRaw);
+  const publicKeys = opts.publicKeys ?? [parseVerifyingKey(publicKeyRaw)];
   const sigBytes = Buffer.from(signedManifest.signature.trim(), "base64");
   if (sigBytes.length !== 64) {
     throw new Error(`upstream ${expectedTool} manifest signature must decode to 64 bytes (got ${sigBytes.length})`);
@@ -485,13 +419,14 @@ export function validateDistManifest(distManifest, vendored = readVendoredSchema
  * @param {{
  *   devmapSigned?: SignedUpstreamManifest | null,
  *   manviSigned?: SignedUpstreamManifest | null,
- *   publicKeyRaw: string,
+ *   publicKeyRaw?: string,
+ *   publicKeys?: crypto.KeyObject[],
  *   base?: DistManifest | null,
  *   vendored?: VendoredSchemas,
  * }} params
  * @returns {DistManifest}
  */
-export function buildDistManifest({ devmapSigned, manviSigned, publicKeyRaw, base, vendored = readVendoredSchemas() }) {
+export function buildDistManifest({ devmapSigned, manviSigned, publicKeyRaw, publicKeys, base, vendored = readVendoredSchemas() }) {
   /** @type {{ devmap?: SidecarReleasePin, manvi?: SidecarReleasePin }} */
   const sidecars = {};
   if (base?.sidecars?.devmap) sidecars.devmap = base.sidecars.devmap;
@@ -501,6 +436,7 @@ export function buildDistManifest({ devmapSigned, manviSigned, publicKeyRaw, bas
     sidecars.devmap = verifyAndConvertSignedManifest(devmapSigned, {
       expectedTool: "devmap",
       publicKeyRaw,
+      publicKeys,
       vendored,
     });
   }
@@ -508,6 +444,7 @@ export function buildDistManifest({ devmapSigned, manviSigned, publicKeyRaw, bas
     sidecars.manvi = verifyAndConvertSignedManifest(manviSigned, {
       expectedTool: "manvi",
       publicKeyRaw,
+      publicKeys,
       vendored,
     });
   }
@@ -523,6 +460,18 @@ export function buildDistManifest({ devmapSigned, manviSigned, publicKeyRaw, bas
   };
   validateDistManifest(dist, vendored);
   return dist;
+}
+
+/**
+ * The signed manifest's version must be the tag that was asked for.
+ * @param {"devmap" | "manvi"} tool
+ * @param {{ version?: unknown }} signedManifest
+ * @param {string} tag
+ */
+export function assertRequestedRelease(tool, signedManifest, tag) {
+  if (signedManifest?.version !== tag) {
+    throw new Error(`upstream ${tool} manifest is for ${JSON.stringify(signedManifest?.version)}, not for the requested ${tag}`);
+  }
 }
 
 /**
@@ -549,7 +498,8 @@ function parseCliArgs(argv) {
   const opts = {
     check: false,
     outPath: DEFAULT_OUT_PATH,
-    publicKey: process.env.WAYLODE_SIDECAR_VERIFYING_KEYS || process.env.WAYLODE_RELEASE_MANIFEST_PUBLIC_KEY || "",
+    publicKey: process.env.WAYLODE_RELEASE_MANIFEST_PUBLIC_KEY ?? "",
+    verifyingKeys: "",
     devmapManifestPath: "",
     manviManifestPath: "",
     devmapTag: "",
@@ -561,7 +511,8 @@ function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === "--check") opts.check = true;
     else if (arg === "--out" && argv[i + 1]) opts.outPath = path.resolve(argv[++i]);
-    else if ((arg === "--public-key" || arg === "--verifying-keys") && argv[i + 1]) opts.publicKey = argv[++i];
+    else if (arg === "--public-key" && argv[i + 1]) opts.publicKey = argv[++i];
+    else if (arg === "--verifying-keys" && argv[i + 1]) opts.verifyingKeys = argv[++i];
     else if (arg === "--devmap-manifest" && argv[i + 1]) opts.devmapManifestPath = path.resolve(argv[++i]);
     else if (arg === "--manvi-manifest" && argv[i + 1]) opts.manviManifestPath = path.resolve(argv[++i]);
     else if (arg === "--devmap-tag" && argv[i + 1]) opts.devmapTag = argv[++i];
@@ -577,8 +528,9 @@ function parseCliArgs(argv) {
           "  --manvi-manifest FILE       Path to signed Manvi waylode-sidecar-manifest.json",
           "  --devmap-tag vX.Y.Z         Fetch signed DevCouncil manifest for an exact release tag over HTTPS",
           "  --manvi-tag vX.Y.Z          Fetch signed Manvi manifest for an exact release tag over HTTPS",
-          "  --public-key KEY            Ed25519 verifying key(s) (labeled id=key list, SPKI PEM, 32-byte base64, or 64-hex); defaults to $WAYLODE_SIDECAR_VERIFYING_KEYS or $WAYLODE_RELEASE_MANIFEST_PUBLIC_KEY",
-          "  --verifying-keys LIST       Alias for --public-key accepting WAYLODE_SIDECAR_VERIFYING_KEYS format",
+          "  --public-key KEY            Ed25519 verifying key (SPKI PEM, 32-byte base64, or 64-hex); defaults to $WAYLODE_RELEASE_MANIFEST_PUBLIC_KEY",
+          `  --verifying-keys LIST       Trust every key in LIST, written as in $${VERIFYING_KEYS_VARIABLE}, and no other`,
+          `                              Without any of them, every key in $${VERIFYING_KEYS_VARIABLE} is trusted`,
           "  --out FILE                  Output lockfile path (default: waylode-dist-manifest.json)",
         ].join("\n"),
       );
@@ -588,6 +540,23 @@ function parseCliArgs(argv) {
     }
   }
   return opts;
+}
+
+/**
+ * The keys in `list`; without one, those the app itself is built with, from the
+ * variable the release uses.
+ * @param {string} [list]
+ */
+export function trustedKeys(list) {
+  let keys;
+  try {
+    keys = parseVerifyingKeys(list || process.env[VERIFYING_KEYS_VARIABLE]);
+  } catch (err) {
+    const from = list ? "--verifying-keys" : VERIFYING_KEYS_VARIABLE;
+    throw new Error(`${from} cannot be read: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (keys.length === 0) throw new Error(`no verifying key: set ${VERIFYING_KEYS_VARIABLE} or pass --public-key`);
+  return keys.map(({ bytes }) => publicKeyFromRawBytes(bytes));
 }
 
 async function main() {
@@ -611,6 +580,7 @@ async function main() {
     assertValidSemverTag(opts.devmapTag, "--devmap-tag");
     const url = `${opts.devmapRepo.replace(/\/+$/, "")}/releases/download/${opts.devmapTag}/waylode-sidecar-manifest.json`;
     devmapSigned = await fetchHttpsJson(url);
+    assertRequestedRelease("devmap", devmapSigned, opts.devmapTag);
   }
   if (opts.manviManifestPath) {
     manviSigned = JSON.parse(readFileSync(opts.manviManifestPath, "utf8"));
@@ -618,6 +588,7 @@ async function main() {
     assertValidSemverTag(opts.manviTag, "--manvi-tag");
     const url = `${opts.manviRepo.replace(/\/+$/, "")}/releases/download/${opts.manviTag}/waylode-sidecar-manifest.json`;
     manviSigned = await fetchHttpsJson(url);
+    assertRequestedRelease("manvi", manviSigned, opts.manviTag);
   }
 
   if (!devmapSigned && !manviSigned) {
@@ -635,6 +606,7 @@ async function main() {
     devmapSigned,
     manviSigned,
     publicKeyRaw: opts.publicKey,
+    publicKeys: opts.publicKey && !opts.verifyingKeys ? undefined : trustedKeys(opts.verifyingKeys),
     base,
     vendored,
   });

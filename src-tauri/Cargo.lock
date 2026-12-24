@@ -1011,6 +1011,7 @@ dependencies = [
 name = "dc-lappi"
 version = "0.2.5"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
 ]
@@ -6999,6 +7000,7 @@ dependencies = [
  "async-channel",
  "base64 0.23.1",
  "block2",
+ "chacha20poly1305",
  "dc-glob",
  "dc-lappi",
  "dc-redact",
@@ -7015,6 +7017,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gix",
  "gtk",
+ "hkdf",
  "http",
  "libc",
  "log",
@@ -7039,6 +7042,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha2 0.11.1",
  "syntect",
  "tao",
  "tauri",
@@ -7051,6 +7055,7 @@ dependencies = [
  "toml_edit",
  "tree-sitter",
  "tree-sitter-javascript",
+ "unicode-width",
  "url",
  "vt100",
  "waylode-core-lib",

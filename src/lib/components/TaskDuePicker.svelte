@@ -90,7 +90,8 @@
     open = false;
     phrase = "";
     browsed = null;
-    if (options?.restoreFocus && opener?.isConnected) window.setTimeout(() => opener.focus(), 0);
+    // Without scrolling: any scroll closes the popover, also one just opened again.
+    if (options?.restoreFocus && opener?.isConnected) window.setTimeout(() => opener.focus({ preventScroll: true }), 0);
   }
 
   function fit(estimate?: { width: number; height: number }) {

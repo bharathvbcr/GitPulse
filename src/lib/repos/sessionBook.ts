@@ -97,6 +97,19 @@ export function createSessionBook(
       if (path === null) return;
       for (const key of [...mutationEchoUntil.keys()]) if (sameRepo(key, path)) mutationEchoUntil.delete(key);
     },
+    /**
+     * Drop what is known about every session's loaded data, because the sessions
+     * themselves were replaced by empty ones under the same ids (a workspace
+     * restore). Left behind, `fullHydrated` vouched for branches the new session
+     * never read. The ordering tokens stay: they only grow, which is what keeps a
+     * read still in flight for the old session from matching the new one's.
+     */
+    forgetSnapshots(): void {
+      familyUnknown.clear();
+      hydratedAt.clear();
+      fullHydrated.clear();
+      statsDrained.clear();
+    },
     /** How many records are held, for the tests and diagnostics that watch for growth. */
     size(): number {
       return (

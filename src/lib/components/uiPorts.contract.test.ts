@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/**
+ * Source contracts for UI fixes carried onto the public line. Components run in
+ * the browser harnesses, not under vitest (node, no DOM), so each case pins the
+ * guard that closes its defect.
+ */
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const read = (name: string): string => readFileSync(join(here, name), "utf8");
+const between = (source: string, from: string, to: string): string => {
+  const start = source.indexOf(from);
+  const end = source.indexOf(to, start + from.length);
+  expect(start, from).toBeGreaterThanOrEqual(0);
+  expect(end, to).toBeGreaterThan(start);
+  return source.slice(start, end);
+};
+
+describe("Mavi approval shortcuts", () => {
+  it("answers only from the focused, uncovered pane", () => {
+    const card = read("mavi/MaviApproval.svelte");
+    const handler = between(card, "function onKeymapAction(", "$effect(");
+    expect(handler).toContain("!focused");
+    // Under the expanded dock (`inert`) or any other way out of sight: what
+    // the check covers is asserted in mavi/onScreen.test.ts.
+    expect(handler).toContain("!reachesReader(sectionEl)");
+    expect(card).toContain("bind:this={sectionEl}");
+    expect(read("mavi/MaviTimeline.svelte")).toMatch(/<MaviApproval[\s\S]*?\{focused\}[\s\S]*?\/>/);
+    expect(read("mavi/MaviPane.svelte")).toMatch(/<MaviTimeline\s+\{focused\}/);
+  });
+});
+
+describe("split broadcast input", () => {
+  it("does not copy one pane's terminal replies or binary reports into the others", () => {
+    const panel = read("TerminalPanel.svelte");
+    const fanOut = between(panel, "function handlePanePtyInput(", "let recipeBranchSeq");
+    expect(fanOut).toMatch(/binary \|\| isTerminalReplyOnly\(data\)\) return;/);
+  });
+});
+
+describe("task board card reads", () => {
+  it("lets only the newest verdict, lineage and readiness reads draw", () => {
+    const board = read("TaskBoard.svelte");
+    const reads = between(board, "async function loadVerdicts(", "function loadCardReads(");
+    expect(reads.match(/ticket === cardTicket/g)).toHaveLength(3);
+    expect(reads).not.toContain("generation === revision && !disposed");
+    expect(board).toContain("const ticket = ++cardTicket;");
+  });
+});
+
+describe("runner panel reads", () => {
+  it("does not draw a previous repository's sessions after a newer read", () => {
+    const panel = read("runners/RunnersPanel.svelte");
+    const refresh = between(panel, "async function refreshAll()", "async function handleAddRunner");
+    expect(refresh.match(/ticket !== refreshTicket\) return;/g)).toHaveLength(2);
+    expect(refresh).toContain("if (ticket === refreshTicket) loading = false;");
+  });
+});
+
+describe("open file after HEAD moves", () => {
+  it("reads the open file again when HEAD moves under an unchanged status", () => {
+    const viewer = read("FileViewer.svelte");
+    const effect = between(viewer, "const activeStatusCode = $derived(", "void loadDocument(repo, path, { force: true });");
+    expect(effect).toContain("$currentHeadTip");
+    expect(effect).toContain("${head}");
+  });
+});
+
+describe("detached windows", () => {
+  it("mounts the prompt, toast and tooltip hosts their panels rely on", () => {
+    const shell = read("PopoutShell.svelte");
+    for (const host of ["<PromptModal />", "<ToastContainer />", "<Tooltip />"]) {
+      expect(shell).toContain(host);
+    }
+  });
+});
+
+describe("Mavi rail Enter", () => {
+  it("leaves Enter on a rail control to that control", () => {
+    const rail = read("mavi/MaviRail.svelte");
+    const handler = between(rail, "function handleRailKeydown(", "async function startRename");
+    expect(handler).toContain('closest?.("button, a")');
+    expect(handler).toContain('event.key === "Enter" && !isInput && !onControl');
+  });
+});
+
+describe("Mavi review of a pending question", () => {
+  it("tracks and reviews open question cards as well as approvals", () => {
+    const pane = read("mavi/MaviPane.svelte");
+    expect(pane).toContain('.mavi-question[data-state="open"][data-request]');
+    expect(between(pane, "function reviewApproval()", "async function resume()")).toContain("PENDING_PROMPT");
+    expect(pane).toContain("querySelectorAll<HTMLElement>(PENDING_PROMPT)) observer.observe(el)");
+  });
+});
+
+describe("screen reader mode terminal keys", () => {
+  it("keeps a written Shift+Tab inside the terminal", () => {
+    const session = read("TerminalSession.svelte");
+    const hook = between(session, "created.onKey(", "created.on");
+    expect(hook).toContain("screenReaderMode !== true) return;");
+    expect(hook).toContain('if (domEvent.key === "Tab") domEvent.preventDefault();');
+  });
+});
+
+describe("workspace import list keys", () => {
+  it("keys rows as the backend de-duplicates them", () => {
+    const modal = read("settings/WorkspaceImportModal.svelte");
+    expect(modal).toContain("(`${repo.source}\\u0000${repo.path}`)");
+    expect(modal).toContain("(`${mcp.source}\\u0000${mcp.name}\\u0000${mcp.command}`)");
+  });
+});
+
+describe("terminal font family change", () => {
+  it("refits the grid to the new cell size", () => {
+    const session = read("TerminalSession.svelte");
+    expect(between(session, "function applyTheme()", "appliedTheme = next;")).toContain('refitAfterMetricsChange("font")');
+  });
+});
+
+describe("toast layer", () => {
+  it("stacks toasts above dialogs and prompts", () => {
+    expect(read("ToastContainer.svelte")).toContain("z-index: {LAYERS.TOAST};");
+  });
+});
+
+describe("op snapshot undo review", () => {
+  it("says that branches and tags created since the snapshot are deleted", () => {
+    const viewer = read("ReflogViewer.svelte");
+    const review = between(viewer, "{#if reviewingOp}", "Confirm dirty working tree overwrite");
+    expect(review).toContain('data-testid="op-undo-deletes-notice"');
+    expect(review).toContain("Branches and tags created after this snapshot are deleted");
+  });
+});

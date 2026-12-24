@@ -3,13 +3,14 @@
 
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
+import { parseWorkflowYaml } from "./check-workflows.mjs";
 import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
@@ -536,7 +537,7 @@ function boundedCallsInFinalize(): number {
   try {
     const result = runReleaseStage({
       stage: "finalize", repo: "owner/repo", tag: "v1.2.3", commit, releaseId: "42", notes: "notes", downloadDir,
-      binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"],
+      binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "waylode-rustc", "wayloded", "wl"],
       fetchAsset: ({asset, dest}) => writeFileSync(dest, stubBytes(asset.name)),
       inspect: ({files}) => ({ok: true, invalid: false, violations: [], opened: Object.keys(files), coverage: "opened 7 of 12 installers"}),
     }, run);
@@ -787,7 +788,7 @@ it("builds, verifies, and stages the headless Linux bundle on Linux legs without
   const build = buildJob("build");
   expect(build).toContain("Build and Verify Headless Linux Bundle");
   expect(build).toContain("--no-default-features");
-  expect(build).toContain("--bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd");
+  expect(build).toContain("--bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd --bin waylode-rustc");
   expect(build).toContain("--target-dir src-tauri/target-headless");
   expect(build).toContain('"--headless-bundle"');
   expect(build).toContain('endsWith("_headless.tar.gz")');
@@ -842,89 +843,85 @@ it("pins the updater public key (key id 134CAE792A6B5409)", () => {
   expect(conf.plugins.updater.pubkey).toBe("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEzNENBRTc5MkE2QjU0MDkKUldRSlZHc3FlYTVNRStGdXNYNWEvT29pTTR1cGs0ampKWHRrVzlYOFZ6QnM3UFR6bExqM3ZnL2gK");
 });
 
-it("bundles waylode-rustc as a Tauri externalBin sidecar and in headless, CLI, and suite archives", async () => {
-  const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
-  expect(conf.bundle.externalBin).toContain("binaries/waylode-rustc");
-  expect(conf.bundle.macOS.hardenedRuntime).toBe(true);
+describe("the public keys for signed helper downloads", () => {
+  const VARIABLE = "${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}";
+  type Step = { job: string; name: string; run: string; uses: string; env: string | undefined };
+  const stepsOf = (workflowText: string): Step[] => {
+    const at = (node: unknown, key: string) => (node instanceof Map ? node.get(key) : undefined);
+    const text = (node: unknown) => (node as { value?: string } | undefined)?.value;
+    const jobs = at(parseWorkflowYaml(workflowText), "jobs");
+    if (!(jobs instanceof Map)) throw new Error("no jobs");
+    return [...jobs].flatMap(([id, block]) => {
+      const steps = at(block, "steps");
+      return (Array.isArray(steps) ? steps : []).map((step) => ({
+        job: String(id),
+        name: (text(at(step, "name")) ?? "").trim(),
+        run: text(at(step, "run")) ?? "",
+        uses: (text(at(step, "uses")) ?? "").trim(),
+        env: text(at(at(step, "env"), "WAYLODE_SIDECAR_VERIFYING_KEYS")),
+      }));
+    });
+  };
 
-  const tauriWrapper = readFileSync(new URL("./tauri.mjs", import.meta.url), "utf8");
-  expect(tauriWrapper).toContain("stageWaylodeRustcSidecar");
-
-  const { parseTauriBuildTarget } = await import("./waylode-rustc-sidecar.mjs");
-  expect(parseTauriBuildTarget(["build", "--", "--locked"])).toEqual({
-    shouldStage: true,
-    explicitTarget: null,
+  it("are decided about once, before any build, by the script that lets a release without them go on", () => {
+    // Both callers of build-installers.yml, each in a job its builds wait for.
+    for (const [text, job] of [[workflow, "preflight"], [nightlyWorkflow, "tag"]] as const) {
+      expect(stepsOf(text).filter((step) => step.run.includes("sidecar-verifying-keys.mjs"))).toEqual([
+        expect.objectContaining({ job, run: "node scripts/sidecar-verifying-keys.mjs", env: VARIABLE }),
+      ]);
+    }
+    expect(needsIn(jobIn(nightlyWorkflow, "build"))).toContain("tag");
+    // Everything that compiles for the release waits for that job.
+    for (const name of ["release", "headless-cli", "headless-suite"]) expect(needs(name), name).toContain("preflight");
   });
-  expect(parseTauriBuildTarget(["build", "--target", "aarch64-apple-darwin", "--no-bundle"])).toEqual({
-    shouldStage: true,
-    explicitTarget: "aarch64-apple-darwin",
+
+  it("reach every step that compiles Waylode for a release, and the tests that check what was compiled in", () => {
+    const compiles = ({ run, uses }: Step) =>
+      uses.startsWith("tauri-apps/tauri-action@") ||
+      /\bbun tauri build\b/.test(run) ||
+      /\bcargo (?:build|rustc|install)\b[^\n]*\s(?:src-tauri|crates)\//.test(run);
+    const steps = [...stepsOf(workflow), ...stepsOf(buildWorkflow)].filter(compiles);
+    expect(steps.map((step) => step.job).sort()).toEqual(["build", "build", "headless-cli", "headless-suite", "macos-arch"]);
+    for (const step of steps) expect(step.env, `${step.job}: ${step.name}`).toBe(VARIABLE);
+
+    const tests = stepsOf(workflow).filter((step) => step.name === "Rust Unit & Integration Tests");
+    expect(tests.map((step) => step.env)).toEqual([VARIABLE]);
   });
-  expect(parseTauriBuildTarget(["bundle", "--target", "universal-apple-darwin"])).toEqual({
-    shouldStage: false,
-    explicitTarget: null,
+
+  // headless-release.yml is not among them: none of the programs in that image installs helpers.
+  it("are given to no workflow that a pull request starts, and the private key to none at all", () => {
+    const dir = new URL("../.github/workflows/", import.meta.url);
+    const texts = readdirSync(dir)
+      .filter((name) => /\.ya?ml$/.test(name))
+      .map((name) => [name, readFileSync(new URL(name, dir), "utf8")] as const);
+    const named = texts.filter(([, text]) => text.includes("WAYLODE_SIDECAR_VERIFYING_KEYS")).map(([name]) => name);
+    expect(named.sort()).toEqual(["build-installers.yml", "nightly.yml", "release.yml", "sync-release-train.yml"]);
+    for (const [name, text] of texts) {
+      if (named.includes(name)) expect(text, name).not.toMatch(/^ {2}pull_request(?:_target)?:/m);
+      expect(text, name).not.toContain("WAYLODE_RELEASE_MANIFEST_SIGNING_KEY");
+    }
   });
-  expect(parseTauriBuildTarget(["dev"])).toEqual({
-    shouldStage: false,
-    explicitTarget: null,
+
+  // The step runs in bash on Linux; on Windows `bash` can be the WSL launcher.
+  it.skipIf(process.platform === "win32")("pin an upstream release's helpers only after its signed manifest was checked", () => {
+    const [sync] = stepsOf(readFileSync(new URL("../.github/workflows/sync-release-train.yml", import.meta.url), "utf8"))
+      .filter((step) => step.run.includes("sync-sidecar-manifest.mjs"));
+    expect(sync.env).toBe(VARIABLE);
+    const block = sync.run.slice(sync.run.indexOf('if [[ "$UPSTREAM_REPO" == "DevCouncil"'), sync.run.indexOf("node scripts/gen-docs.mjs\n"));
+    const run = (repo: string, keys: string, exit = 0) =>
+      spawnSync("bash", ["-c", `set -euo pipefail\nnode() { echo "node $*"; return ${exit}; }\n${block}\necho went on`], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, UPSTREAM_REPO: repo, UPSTREAM_TAG: "v1.2.3", WAYLODE_SIDECAR_VERIFYING_KEYS: keys },
+      });
+    const without = run("DevCouncil", " ");
+    expect(without.stdout).toMatch(/^::warning::.*were not checked and are not pinned/);
+    expect(without.stdout).not.toContain("node ");
+    expect(without.stdout).toContain("went on");
+    expect(run("DevCouncil", "a=b").stdout).toContain("node scripts/sync-sidecar-manifest.mjs --devmap-tag v1.2.3\nnode scripts/sync-sidecar-manifest.mjs --check\n");
+    expect(run("Manvi", "a=b").stdout).toContain("node scripts/sync-sidecar-manifest.mjs --manvi-tag v1.2.3\nnode scripts/sync-sidecar-manifest.mjs --check\n");
+    expect(run("Jarvis", "a=b").stdout).toBe("went on\n");
+    const refused = run("Manvi", "a=b", 1);
+    expect(refused.status).toBe(1);
+    expect(refused.stdout).not.toContain("went on");
   });
-
-  const build = buildJob("build");
-  expect(build).toContain("cargo build --manifest-path crates/waylode-worktree/Cargo.toml");
-  expect(build).toContain("--bin waylode-rustc");
-
-  const macosArch = buildJob("macos-arch");
-  expect(macosArch).toContain("declaredExternalBinNames");
-
-  const macosBundle = buildJob("macos-bundle");
-  expect(macosBundle).toContain("src-tauri/binaries/waylode-rustc-universal-apple-darwin");
-
-  const headlessCli = job("headless-cli");
-  expect(headlessCli).toContain("cargo build --manifest-path crates/waylode-worktree/Cargo.toml");
-  expect(headlessCli).toContain("--bin waylode-rustc");
-  expect(headlessCli).toContain("waylode-rustc");
-
-  const headlessSuite = job("headless-suite");
-  expect(headlessSuite).toContain("cargo build --manifest-path crates/waylode-worktree/Cargo.toml");
-  expect(headlessSuite).toContain("--bin waylode-rustc");
-  expect(headlessSuite).toContain("waylode-rustc");
-});
-
-it("requires public WAYLODE_SIDECAR_VERIFYING_KEYS on official releases and never references the private signing key", () => {
-  const syncWorkflow = readFileSync(new URL("../.github/workflows/sync-release-train.yml", import.meta.url), "utf8");
-
-  // Preflight fails closed when vars.WAYLODE_SIDECAR_VERIFYING_KEYS is unset/empty.
-  const preflight = job("preflight");
-  expect(preflight).toContain("WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}");
-  expect(preflight).toContain("exit 1");
-
-  // Release build caller enables require-sidecar-verifying-keys on build-installers.yml.
-  expect(job("release")).toContain("require-sidecar-verifying-keys: true");
-  expect(buildWorkflow).toContain("require-sidecar-verifying-keys:");
-  expect(buildJob("build")).toContain("WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}");
-  expect(buildJob("macos-arch")).toContain("WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}");
-
-  // Headless release jobs also require and pass the public verifying keys.
-  for (const name of ["headless-cli", "headless-suite"]) {
-    expect(job(name), name).toContain("WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}");
-  }
-
-  // Release tests job runs the compiled verifying-keys smoke test.
-  const tests = job("tests");
-  expect(tests).toContain("WAYLODE_REQUIRE_SIDECAR_VERIFYING_KEYS: \"1\"");
-  expect(tests).toContain("compiled_production_verifying_keys_smoke_test");
-
-  // sync-release-train.yml populates and checks waylode-dist-manifest.json.
-  expect(syncWorkflow).toContain("WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}");
-  expect(syncWorkflow).toContain("node scripts/sync-sidecar-manifest.mjs");
-  expect(syncWorkflow).toContain("waylode-dist-manifest.json");
-
-  // Private signing key must never appear in any non-comment line of GitPulse release/build/sync workflows.
-  for (const [name, text] of [
-    ["release.yml", workflow],
-    ["build-installers.yml", buildWorkflow],
-    ["sync-release-train.yml", syncWorkflow],
-  ] as const) {
-    const nonComment = text.replace(/^\s*#.*$/gm, "");
-    expect(nonComment, name).not.toContain("WAYLODE_RELEASE_MANIFEST_SIGNING_KEY");
-  }
 });

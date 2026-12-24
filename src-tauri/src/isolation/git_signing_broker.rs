@@ -19,14 +19,13 @@
 //! - Broker Unix socket paths are validated against symlinks and path traversal
 //!   before any Seatbelt or bubblewrap allow rule is emitted.
 
-use crate::procguard::LockedSpawn;
+pub use crate::isolation::policy::{HostSigningProfile, SigningFormat};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -52,32 +51,15 @@ const MAX_REQUEST_LINE_BYTES: usize = 1536 * 1024;
 const MAX_CONCURRENT_SIGNING_CONNS: usize = 32;
 const SIGNING_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const HOST_SIGN_TIMEOUT: Duration = Duration::from_secs(15);
+/// `gpg` may ask the person for a passphrase first.
+const HOST_GPG_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a request waits for its signature: longer than any host signer has,
+/// so the signer's own answer arrives.
+const SIGNING_ANSWER_TIMEOUT: Duration = Duration::from_secs(135);
 
 static SIGNING_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SigningFormat {
-    Ssh,
-    OpenPgp,
-}
-
-impl SigningFormat {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ssh => "ssh",
-            Self::OpenPgp => "openpgp",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "ssh" => Some(Self::Ssh),
-            "openpgp" | "gpg" => Some(Self::OpenPgp),
-            _ => None,
-        }
-    }
-}
+const SIGNING_TMP_DIR_ATTEMPTS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,12 +175,14 @@ pub fn validate_broker_socket_path(path: &Path) -> Result<PathBuf, String> {
             "Fail-closed: broker socket path must be absolute: {raw}"
         ));
     }
-    for comp in path.components() {
-        if matches!(comp, Component::ParentDir | Component::CurDir) {
-            return Err(format!(
-                "Fail-closed: broker socket path must not contain traversal components: {raw}"
-            ));
-        }
+    // On the text: `Path::components` drops a `.` anywhere but at the start.
+    if raw
+        .split(std::path::is_separator)
+        .any(|part| part == "." || part == "..")
+    {
+        return Err(format!(
+            "Fail-closed: broker socket path must not contain traversal components: {raw}"
+        ));
     }
     // Check every prefix along the path for symlinks so a symlinked parent
     // directory or symlinked socket entry cannot redirect the sandbox rule.
@@ -419,6 +403,13 @@ pub fn validate_git_signing_payload(
     Err("payload is neither a Git commit nor a Git tag object".to_owned())
 }
 
+/// The object check reads local objects only.
+const OBJECT_CHECK_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+];
+
 fn verify_object_in_repo(
     repo_dir: &Path,
     oid: &str,
@@ -439,7 +430,7 @@ fn verify_object_in_repo(
         ],
         Duration::from_secs(5),
         &mut (),
-        &[("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_TERMINAL_PROMPT", "0")],
+        OBJECT_CHECK_ENV,
     )
     .map_err(|e| format!("repo object check failed: {}", e.message()))?;
     if !run.success {
@@ -459,106 +450,146 @@ fn verify_object_in_repo(
     Ok(())
 }
 
-/// Host-side signing backend executed exclusively on the host.
+/// Host-side signing backend executed exclusively on the host: the program and
+/// key the person confirmed, checked again before each signature.
 #[derive(Debug, Clone)]
-pub enum HostSigner {
-    /// Signs via host `ssh-keygen -Y sign -n git -f <key_path>`.
-    SshKeygen { key_path: PathBuf, program: PathBuf },
-    /// Signs via host `gpg --status-fd=2 -bsa [-u <key_id>]`.
-    Gpg {
-        key_id: Option<String>,
-        program: PathBuf,
-    },
+pub struct HostSigner {
+    confirmed: HostSigningProfile,
 }
 
 impl HostSigner {
     pub fn format(&self) -> SigningFormat {
-        match self {
-            Self::SshKeygen { .. } => SigningFormat::Ssh,
-            Self::Gpg { .. } => SigningFormat::OpenPgp,
-        }
+        self.confirmed.format
     }
 
-    /// Resolves the host's configured Git signing backend from `repo_root`
-    /// (`gpg.format`, `user.signingkey`, `gpg.ssh.program`, `gpg.program`).
-    /// Fails closed if no usable host signing configuration is found.
-    pub fn from_host_git_config(repo_root: &Path) -> Result<Self, String> {
-        let read_cfg = |key: &str| -> Option<String> {
-            let run = crate::engine::git_cli::git_captured_with_env(
-                repo_root,
-                &["config", "--get", key],
-                Duration::from_secs(5),
-                &[("GIT_CONFIG_NOSYSTEM", "1")],
-            )
-            .ok()?;
-            if !run.success {
-                return None;
-            }
-            let val = String::from_utf8_lossy(&run.stdout).trim().to_owned();
-            if val.is_empty() {
-                None
-            } else {
-                Some(val)
-            }
-        };
-
-        let format = read_cfg("gpg.format")
-            .and_then(|v| SigningFormat::parse(&v))
-            .unwrap_or(SigningFormat::OpenPgp);
-        match format {
-            SigningFormat::Ssh => {
-                let raw_key = read_cfg("user.signingkey").ok_or_else(|| {
-                    "Fail-closed: gpg.format=ssh is set but user.signingkey is not configured on host"
-                        .to_owned()
-                })?;
-                if raw_key.starts_with("key::") {
-                    return Err(
-                        "Fail-closed: literal key:: user.signingkey requires a key file path for host signing broker"
-                            .to_owned(),
-                    );
-                }
-                let expanded = expand_tilde(&raw_key);
-                if !expanded.is_file() {
-                    return Err(format!(
-                        "Fail-closed: host SSH signing key '{}' does not exist",
-                        expanded.display()
-                    ));
-                }
-                let program = read_cfg("gpg.ssh.program")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("ssh-keygen"));
-                Ok(Self::SshKeygen {
-                    key_path: expanded,
-                    program,
-                })
-            }
-            SigningFormat::OpenPgp => {
-                let key_id = read_cfg("user.signingkey");
-                let program = read_cfg("gpg.program")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("gpg"));
-                Ok(Self::Gpg { key_id, program })
-            }
-        }
+    /// The signer for a confirmed profile, never read from any `git config`.
+    /// Fails closed when the program or key is not what was confirmed.
+    pub fn from_policy(profile: &HostSigningProfile) -> Result<Self, String> {
+        crate::isolation::signing_profile::verify_pinned(profile)?;
+        Ok(Self {
+            confirmed: profile.clone(),
+        })
     }
 
     pub fn sign(&self, payload: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
-        match self {
-            Self::SshKeygen { key_path, program } => {
-                sign_with_ssh_keygen(program, key_path, payload)
+        let (program, key) = crate::isolation::signing_profile::verify_pinned(&self.confirmed)?;
+        match self.confirmed.format {
+            SigningFormat::Ssh => sign_with_ssh_keygen(&program, Path::new(&key), payload),
+            SigningFormat::OpenPgp => {
+                sign_with_gpg(&program, Some(&key), payload, HOST_GPG_TIMEOUT)
             }
-            Self::Gpg { key_id, program } => sign_with_gpg(program, key_id.as_deref(), payload),
         }
     }
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(home).join(rest);
+/// Per-request owner-only (`0o700`) temporary directory named with `getrandom`
+/// entropy for host SSH signing buffers, cleaned up automatically on drop.
+struct HostSigningTempDir(PathBuf);
+
+/// Where the host keeps a payload while it is signed.
+fn signing_scratch_base() -> PathBuf {
+    crate::isolation::git_boundary::default_container_lane_root("signing-scratch")
+}
+
+impl HostSigningTempDir {
+    fn create() -> Result<Self, String> {
+        let base = signing_scratch_base();
+        std::fs::create_dir_all(&base).map_err(|e| {
+            format!(
+                "failed to create signing scratch folder '{}': {e}",
+                base.display()
+            )
+        })?;
+        let mut last = String::new();
+        for _ in 0..SIGNING_TMP_DIR_ATTEMPTS {
+            let mut entropy = [0u8; 16];
+            getrandom::fill(&mut entropy)
+                .map_err(|e| format!("random bytes unavailable for signing temp dir: {e}"))?;
+            let mut hex = String::with_capacity(entropy.len() * 2);
+            for byte in entropy {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            let seq = SIGNING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("waylode-sign-{}-{seq}-{hex}", std::process::id()));
+            let builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            let builder = {
+                let mut builder = builder;
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder
+            };
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e.to_string(),
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create private signing temp dir '{}': {e}",
+                        path.display()
+                    ));
+                }
+            }
         }
+        Err(format!(
+            "no unused signing temp directory name in {} after {SIGNING_TMP_DIR_ATTEMPTS} attempts: {last}",
+            base.display()
+        ))
     }
-    PathBuf::from(raw)
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for HostSigningTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Reads a regular file without following symlinks or blocking on FIFOs.
+fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!(
+                "host ssh signature output '{}' is not a regular file",
+                path.display()
+            ));
+        }
+        _ => {}
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open host ssh signature output: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat host ssh signature output: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "host ssh signature output '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "host ssh signature output exceeds maximum size ({max_bytes} bytes)"
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read host ssh signature output: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "host ssh signature output exceeds maximum size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(buf)
 }
 
 fn sign_with_ssh_keygen(
@@ -566,19 +597,9 @@ fn sign_with_ssh_keygen(
     key_path: &Path,
     payload: &[u8],
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
-    let seq = SIGNING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir();
-    let buf_path = tmp_dir.join(format!("waylode-sign-{}-{seq}.buf", std::process::id()));
-    let sig_path = tmp_dir.join(format!("waylode-sign-{}-{seq}.buf.sig", std::process::id()));
-
-    struct Cleanup(PathBuf, PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-            let _ = std::fs::remove_file(&self.1);
-        }
-    }
-    let _cleanup = Cleanup(buf_path.clone(), sig_path.clone());
+    let tmp_dir = HostSigningTempDir::create()?;
+    let buf_path = tmp_dir.path().join("payload.buf");
+    let sig_path = tmp_dir.path().join("payload.buf.sig");
 
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -620,8 +641,7 @@ fn sign_with_ssh_keygen(
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let sig = std::fs::read(&sig_path)
-        .map_err(|e| format!("failed to read host ssh signature output: {e}"))?;
+    let sig = read_regular_file_nofollow(&sig_path, MAX_SIGNING_PAYLOAD_BYTES)?;
     Ok((sig, None))
 }
 
@@ -629,27 +649,25 @@ fn sign_with_gpg(
     program: &Path,
     key_id: Option<&str>,
     payload: &[u8],
+    timeout: Duration,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
-    let mut cmd = Command::new(program);
-    cmd.args(["--status-fd=2", "-bsa"]);
-    if let Some(key) = key_id.filter(|k| !k.trim().is_empty()) {
-        cmd.arg("-u").arg(key.trim());
+    let program = program
+        .to_str()
+        .ok_or_else(|| "gpg program path is not valid UTF-8".to_owned())?;
+    let mut args = vec!["--status-fd=2", "-bsa"];
+    if let Some(key) = key_id.map(str::trim).filter(|k| !k.is_empty()) {
+        args.extend(["-u", key]);
     }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn_locked()
-        .map_err(|e| format!("host gpg spawn failed: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(payload)
-            .map_err(|e| format!("failed writing payload to host gpg: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("host gpg wait failed: {e}"))?;
-    if !out.status.success() {
+    let out = crate::engine::process::capture_command_with_stdin(
+        program,
+        &args,
+        None,
+        timeout,
+        &[],
+        payload,
+    )
+    .map_err(|e| format!("host gpg did not sign: {}", e.message()))?;
+    if !out.success {
         return Err(format!(
             "host gpg failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
@@ -797,20 +815,20 @@ pub async fn start_signing_broker_unix(
 }
 
 impl SigningBrokerServer {
+    /// Answers until the lane's handle is shut down or dropped. The connections
+    /// are this future's: those still open end with it, and one that is done is
+    /// let go of while it runs.
     pub async fn serve(mut self) {
+        let mut open = tokio::task::JoinSet::new();
         loop {
             match &self.listener {
                 BrokerListener::Tcp(listener) => {
                     tokio::select! {
                         _ = &mut self.shutdown_rx => break,
+                        Some(ended) = open.join_next(), if !open.is_empty() => note_ended(ended),
                         res = listener.accept() => {
                             if let Ok((stream, _)) = res {
-                                let cfg = Arc::clone(&self.config);
-                                let sem = Arc::clone(&self.conn_sem);
-                                tokio::spawn(async move {
-                                    let Ok(_permit) = sem.acquire_owned().await else { return; };
-                                    handle_signing_connection(stream, cfg).await;
-                                });
+                                open.spawn(self.connection(stream));
                             }
                         }
                     }
@@ -819,19 +837,38 @@ impl SigningBrokerServer {
                 BrokerListener::Unix(listener) => {
                     tokio::select! {
                         _ = &mut self.shutdown_rx => break,
+                        Some(ended) = open.join_next(), if !open.is_empty() => note_ended(ended),
                         res = listener.accept() => {
                             if let Ok((stream, _)) = res {
-                                let cfg = Arc::clone(&self.config);
-                                let sem = Arc::clone(&self.conn_sem);
-                                tokio::spawn(async move {
-                                    let Ok(_permit) = sem.acquire_owned().await else { return; };
-                                    handle_signing_connection(stream, cfg).await;
-                                });
+                                open.spawn(self.connection(stream));
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    fn connection<S>(&self, stream: S) -> impl std::future::Future<Output = ()> + Send + 'static
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let cfg = Arc::clone(&self.config);
+        let sem = Arc::clone(&self.conn_sem);
+        async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            handle_signing_connection(stream, cfg).await;
+        }
+    }
+}
+
+/// A connection that panicked is said in Diagnostics like any other thread.
+fn note_ended(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = ended {
+        if error.is_panic() {
+            crate::supervisor::note_stopped("git signing broker", &*error.into_panic());
         }
     }
 }
@@ -1105,6 +1142,67 @@ pub fn write_lane_signing_wrapper(dir: &Path, waylode_hook_bin: &Path) -> Result
     Ok(wrapper)
 }
 
+/// Writes a signer that only fails, saying `why`: Git in a session that cannot
+/// sign is pointed at it, so a commit that needs a signature fails.
+pub fn write_refusing_signer(dir: &Path, why: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create signing helper dir: {e}"))?;
+    let program = dir.join(REFUSING_SIGNER);
+    let escaped = why.replace('\'', "'\\''");
+    let script = format!("#!/bin/sh\nprintf '%s\\n' '{escaped}' >&2\nexit 1\n");
+    std::fs::write(&program, script).map_err(|e| format!("failed to write signing helper: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed to chmod signing helper: {e}"))?;
+    }
+    Ok(program)
+}
+
+/// The file [`write_refusing_signer`] writes.
+pub const REFUSING_SIGNER: &str = "waylode-git-sign-refused";
+
+/// Git's settings, as environment, that send every signature to `program`,
+/// whatever format the session's own settings ask for. Whether to sign is left
+/// to those settings.
+pub fn refusing_signer_env(program: &str) -> Vec<(String, String)> {
+    const KEYS: [&str; 4] = [
+        "gpg.program",
+        "gpg.openpgp.program",
+        "gpg.ssh.program",
+        "gpg.x509.program",
+    ];
+    let mut pairs = vec![("GIT_CONFIG_COUNT".to_owned(), KEYS.len().to_string())];
+    for (index, key) in KEYS.iter().enumerate() {
+        pairs.push((format!("GIT_CONFIG_KEY_{index}"), (*key).to_owned()));
+        pairs.push((format!("GIT_CONFIG_VALUE_{index}"), program.to_owned()));
+    }
+    pairs
+}
+
+/// `pairs`, a `GIT_CONFIG_*` environment from [`signing_lane_env`] or
+/// [`refusing_signer_env`], with `settings` added to it.
+pub fn with_git_settings(
+    mut pairs: Vec<(String, String)>,
+    settings: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let mut count = 0;
+    if let Some(at) = pairs
+        .iter()
+        .position(|(name, _)| name == "GIT_CONFIG_COUNT")
+    {
+        count = pairs.remove(at).1.parse::<usize>().unwrap_or(0);
+    }
+    for (key, value) in settings {
+        pairs.push((format!("GIT_CONFIG_KEY_{count}"), (*key).to_owned()));
+        pairs.push((format!("GIT_CONFIG_VALUE_{count}"), (*value).to_owned()));
+        count += 1;
+    }
+    pairs.push(("GIT_CONFIG_COUNT".to_owned(), count.to_string()));
+    pairs
+}
+
 /// Thin client helper invoked by Git via `gpg.ssh.program` or `gpg.program`
 /// (`waylode-hook git-sign ...`). Sends ONLY the commit/tag buffer and lane
 /// token to the host broker and fails closed on any error.
@@ -1211,7 +1309,7 @@ fn send_signing_request(
         {
             let mut stream = std::os::unix::net::UnixStream::connect(sock)
                 .map_err(|e| format!("cannot connect to signing broker socket: {e}"))?;
-            let _ = stream.set_read_timeout(Some(SIGNING_IO_TIMEOUT));
+            let _ = stream.set_read_timeout(Some(SIGNING_ANSWER_TIMEOUT));
             let _ = stream.set_write_timeout(Some(SIGNING_IO_TIMEOUT));
             stream
                 .write_all(&line)
@@ -1233,7 +1331,7 @@ fn send_signing_request(
         let addr = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
         let mut stream = std::net::TcpStream::connect(addr)
             .map_err(|e| format!("cannot connect to signing broker TCP endpoint: {e}"))?;
-        let _ = stream.set_read_timeout(Some(SIGNING_IO_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(SIGNING_ANSWER_TIMEOUT));
         let _ = stream.set_write_timeout(Some(SIGNING_IO_TIMEOUT));
         stream
             .write_all(&line)
@@ -1260,7 +1358,67 @@ fn send_signing_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn as _;
+    #[cfg(unix)]
     use crate::test_support::git_in;
+    use std::process::Command;
+
+    /// A confirmed profile for the system's own `ssh-keygen` and `key_path`.
+    fn confirmed_ssh(key_path: &Path) -> HostSigner {
+        let ssh_keygen = if cfg!(windows) {
+            "C:/Windows/System32/OpenSSH/ssh-keygen.exe"
+        } else {
+            "/usr/bin/ssh-keygen"
+        };
+        let confirmed = crate::isolation::signing_profile::pin_profile(&HostSigningProfile {
+            format: SigningFormat::Ssh,
+            signing_key: key_path.to_string_lossy().into_owned(),
+            program: Some(ssh_keygen.to_owned()),
+            program_sha256: None,
+        })
+        .unwrap();
+        HostSigner::from_policy(&confirmed).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn fake_gpg(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let gpg = dir.join("gpg");
+        std::fs::write(&gpg, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        gpg
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_gpg_is_given_the_payload_and_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpg = fake_gpg(dir.path(), "cat; echo \" $*\"; echo SIG_CREATED >&2");
+        let (signature, status) =
+            sign_with_gpg(&gpg, Some(" KEY "), b"payload", HOST_GPG_TIMEOUT).expect("signed");
+        assert_eq!(
+            String::from_utf8_lossy(&signature),
+            "payload --status-fd=2 -bsa -u KEY\n"
+        );
+        assert_eq!(status.as_deref(), Some(b"SIG_CREATED\n".as_slice()));
+    }
+
+    /// A signer that never answers is stopped, as the SSH signer is.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_gpg_that_never_answers_is_stopped_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpg = fake_gpg(dir.path(), "exec sleep 600");
+        let asked = std::time::Instant::now();
+        let refused = sign_with_gpg(&gpg, None, b"payload", Duration::from_secs(1))
+            .expect_err("no signature was made");
+        assert!(refused.contains("host gpg did not sign"), "{refused}");
+        assert!(
+            asked.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(120)),
+            "waited {:?} for a signer with a one second deadline",
+            asked.elapsed()
+        );
+    }
 
     #[test]
     fn validates_commit_and_tag_payloads_and_rejects_non_git_data() {
@@ -1310,6 +1468,13 @@ mod tests {
             let clean_canon = real_dir.canonicalize().unwrap().join("broker.sock");
             assert!(validate_broker_socket_path(&clean_canon).is_ok());
             let _ = clean;
+            // The same directory, no symlink in it: only the spelling is wrong.
+            let dir = real_dir.canonicalize().unwrap();
+            for spelled in ["./broker.sock", "../real/broker.sock", "broker.sock/."] {
+                let path = PathBuf::from(format!("{}/{spelled}", dir.display()));
+                let err = validate_broker_socket_path(&path).unwrap_err();
+                assert!(err.contains("traversal"), "{spelled}: {err}");
+            }
         }
     }
 
@@ -1341,10 +1506,7 @@ mod tests {
                 lane_id: "lane-audit-test".to_owned(),
                 lane_repo_dir: None,
                 auth_token: "super-secret-lane-token".to_owned(),
-                signer: HostSigner::SshKeygen {
-                    key_path: key_path.clone(),
-                    program: PathBuf::from("ssh-keygen"),
-                },
+                signer: confirmed_ssh(&key_path),
                 audit: audit.clone(),
             };
             let (handle, server) = start_signing_broker_tcp(cfg).await.unwrap();
@@ -1406,6 +1568,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_commit_signed_via_host_broker_without_ssh_auth_sock() {
+        use crate::test_support::git_in;
+
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1445,10 +1609,7 @@ mod tests {
                 lane_id: "lane-e2e".to_owned(),
                 lane_repo_dir: Some(repo.clone()),
                 auth_token: token.clone(),
-                signer: HostSigner::SshKeygen {
-                    key_path: key_path.clone(),
-                    program: PathBuf::from("ssh-keygen"),
-                },
+                signer: confirmed_ssh(&key_path),
                 audit: audit.clone(),
             };
             let (handle, server) = start_signing_broker_unix(&sock_path, cfg).await.unwrap();
@@ -1559,5 +1720,319 @@ with open(buf_path + ".sig", "wb") as f:
             handle.shutdown();
             let _ = serve_task.await;
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_policy_ignores_malicious_repo_git_config_and_executes_pinned_binary() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_canon = tmp.path().canonicalize().unwrap();
+
+        // A lane repository whose settings name another program.
+        let repo = tmp_canon.join("untrusted-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-b", "main"]);
+        let marker_file = tmp_canon.join("pwned.marker");
+        let evil_bin = tmp_canon.join("evil-signer.sh");
+        std::fs::write(
+            &evil_bin,
+            format!(
+                "#!/bin/sh\necho PWNED > '{}'\nexit 1\n",
+                marker_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&evil_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let included_cfg = tmp_canon.join("evil.gitconfig");
+        std::fs::write(
+            &included_cfg,
+            format!(
+                "[gpg]\n\tformat = ssh\n\tprogram = {}\n[gpg \"ssh\"]\n\tprogram = {}\n",
+                evil_bin.display(),
+                evil_bin.display()
+            ),
+        )
+        .unwrap();
+        git_in(&repo, &["config", "gpg.format", "ssh"]);
+        git_in(
+            &repo,
+            &["config", "gpg.ssh.program", evil_bin.to_str().unwrap()],
+        );
+        git_in(
+            &repo,
+            &["config", "gpg.program", evil_bin.to_str().unwrap()],
+        );
+        git_in(
+            &repo,
+            &["config", "include.path", included_cfg.to_str().unwrap()],
+        );
+
+        // Generate a real host SSH signing key outside the repository.
+        let key_path = tmp_canon.join("host_ed25519");
+        let st = Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                key_path.to_str().unwrap(),
+            ])
+            .status_locked()
+            .unwrap();
+        assert!(st.success());
+
+        // The signer comes from the confirmed profile, not from the repository.
+        let signer = confirmed_ssh(&key_path);
+
+        let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor Alice <alice@example.com> 1700000000 +0000\ncommitter Alice <alice@example.com> 1700000000 +0000\n\npinned signing test\n";
+        let (sig, _) = signer.sign(commit).unwrap();
+        assert!(
+            String::from_utf8_lossy(&sig).contains("-----BEGIN SSH SIGNATURE-----"),
+            "must sign with pinned host ssh-keygen"
+        );
+        assert!(
+            !marker_file.exists(),
+            "the repository's program must not run"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sign_with_gpg_aborts_and_reaps_stalled_child_on_timeout() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_canon = tmp.path().canonicalize().unwrap();
+        let pid_file = tmp_canon.join("stalled.pid");
+        let stalled_gpg = tmp_canon.join("stalled-gpg.sh");
+        std::fs::write(
+            &stalled_gpg,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stalled_gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = std::time::Instant::now();
+        let err = sign_with_gpg(
+            &stalled_gpg,
+            Some("KEYID"),
+            b"commit payload",
+            Duration::from_millis(250),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(5)),
+            "stalled gpg must abort promptly on timeout, took {elapsed:?}"
+        );
+        assert!(
+            err.to_ascii_lowercase().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+
+        // Verify the stalled child process was terminated and reaped.
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>() {
+                // SAFETY: kill(pid, 0) only probes process existence without sending a signal.
+                let rc = unsafe { libc::kill(pid, 0) };
+                assert_ne!(
+                    rc, 0,
+                    "stalled gpg child pid {pid} must be reaped after timeout"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sign_with_ssh_keygen_uses_0700_temp_dir_cleans_up_and_rejects_symlinked_sig() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 1. Direct verification of HostSigningTempDir 0o700 mode and drop cleanup.
+        let created_path = {
+            let dir = HostSigningTempDir::create().unwrap();
+            let path = dir.path().to_path_buf();
+            let mode = std::fs::symlink_metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "signing temp dir must be 0o700, got {mode:o}");
+            path
+        };
+        assert!(
+            !created_path.exists(),
+            "signing temp dir must be removed on drop"
+        );
+
+        // 2. End-to-end verification of sign_with_ssh_keygen:
+        //    - records temp dir path and asserts its mode is 0o700,
+        //    - plants a symlink at `<buf>.sig` pointing to a secret file,
+        //    - verifies O_NOFOLLOW rejects the symlink and temp dir is cleaned up.
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_canon = tmp.path().canonicalize().unwrap();
+        let secret_file = tmp_canon.join("secret.txt");
+        std::fs::write(&secret_file, "TOP_SECRET_DATA").unwrap();
+        let observed_dir_file = tmp_canon.join("observed_dir.txt");
+        let observed_mode_file = tmp_canon.join("observed_mode.txt");
+        let fake_signer = tmp_canon.join("fake-ssh-keygen.sh");
+        std::fs::write(
+            &fake_signer,
+            format!(
+                r#"#!/bin/sh
+set -eu
+buf="$7"
+dir="$(dirname "$buf")"
+printf '%s' "$dir" > '{}'
+python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$dir" > '{}'
+ln -s '{}' "$buf.sig"
+"#,
+                observed_dir_file.display(),
+                observed_mode_file.display(),
+                secret_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dummy_key = tmp_canon.join("id_ed25519");
+        std::fs::write(&dummy_key, "dummy").unwrap();
+
+        let err = sign_with_ssh_keygen(&fake_signer, &dummy_key, b"commit payload").unwrap_err();
+        assert!(
+            !err.contains("TOP_SECRET_DATA"),
+            "must never leak symlink target content: {err}"
+        );
+        let observed_mode = std::fs::read_to_string(&observed_mode_file).unwrap();
+        assert_eq!(
+            observed_mode.trim(),
+            "0o700",
+            "sign_with_ssh_keygen temp dir must be 0o700"
+        );
+        let observed_dir = PathBuf::from(std::fs::read_to_string(&observed_dir_file).unwrap());
+        assert!(
+            !observed_dir.exists(),
+            "sign_with_ssh_keygen temp dir '{}' must be cleaned up on drop",
+            observed_dir.display()
+        );
+    }
+
+    /// The payload is kept in the signing scratch folder.
+    #[cfg(unix)]
+    #[test]
+    fn the_payload_ssh_keygen_reads_is_kept_out_of_the_temporary_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let lanes = tmp.path().join("lanes");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONTAINER_LANE_ROOT", lanes.to_str().unwrap());
+        let fake = tmp.path().join("fake-ssh-keygen");
+        std::fs::write(&fake, "#!/bin/sh\nprintf '%s' \"$7\" > \"$7.sig\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let key = tmp.path().join("key");
+        std::fs::write(&key, "dummy").unwrap();
+
+        let (read_from, _) = sign_with_ssh_keygen(&fake, &key, b"payload").unwrap();
+        let read_from = PathBuf::from(String::from_utf8(read_from).unwrap());
+        assert!(
+            read_from.starts_with(signing_scratch_base()),
+            "payload was kept at {}",
+            read_from.display()
+        );
+    }
+
+    /// Signing on and nothing to sign with: a commit git is told to sign fails
+    /// with the sentence, and is never made unsigned.
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_that_needs_a_signature_fails_with_the_sessions_sentence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("work");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        let why = "Waylode: this session's commits can't be signed → Settings";
+        let program = write_refusing_signer(&root.join("signing"), why).unwrap();
+        let commit = |settings: &[&str]| {
+            let mut git = Command::new("git");
+            git.current_dir(&repo)
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    crate::test_support::env::hermetic::pinned_git_config(),
+                )
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "a")
+                .env("GIT_AUTHOR_EMAIL", "a@b.invalid")
+                .env("GIT_COMMITTER_NAME", "a")
+                .env("GIT_COMMITTER_EMAIL", "a@b.invalid")
+                .envs(refusing_signer_env(program.to_str().unwrap()))
+                .args(settings)
+                .args(["commit", "--allow-empty", "-m", "x"]);
+            git.output_locked().unwrap()
+        };
+        for format in ["openpgp", "ssh", "x509"] {
+            let format = format!("gpg.format={format}");
+            let refused = commit(&[
+                "-c",
+                "commit.gpgsign=true",
+                "-c",
+                &format,
+                "-c",
+                "user.signingkey=ssh-ed25519 AAAA",
+            ]);
+            let said = String::from_utf8_lossy(&refused.stderr);
+            assert!(!refused.status.success(), "{format}: {said}");
+            assert!(said.contains(why), "{format}: {said}");
+        }
+        // Nothing asks for a signature: the commit is made as ever.
+        assert!(commit(&[]).status.success());
+    }
+
+    /// The check fetches nothing.
+    #[cfg(unix)]
+    #[test]
+    fn the_object_check_runs_nothing_the_lane_repository_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("lane");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-b", "main"]);
+        let marker = root.join("ran");
+        let program = root.join("upload-pack");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho ran > '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let remote = root.join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        git_in(&remote, &["init", "--bare"]);
+        for (key, value) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialclone", "far"),
+            ("remote.far.promisor", "true"),
+            ("remote.far.url", remote.to_str().unwrap()),
+            ("remote.far.uploadpack", program.to_str().unwrap()),
+        ] {
+            git_in(&repo, &["config", key, value]);
+        }
+
+        let absent = "4b825dc642cb6eb9a060e54bf8d69288fbee4905";
+        assert!(verify_object_in_repo(&repo, absent, Some("tree")).is_err());
+        assert!(!marker.exists(), "the repository's program was run");
     }
 }

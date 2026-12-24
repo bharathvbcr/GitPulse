@@ -22,12 +22,16 @@
 //!   under the same write rule, under [`MAX_CONFIG_BYTES`], parseable, with no
 //!   `include` or `includeIf` and nothing outside [`allowed`] (a remote URL must
 //!   be a shape Git speaks itself, and a branch's remote a plain name);
-//! * no `config.worktree` exists in the common directory or in any
-//!   `<common>/worktrees/<name>/`. Any such file at all is not inert, which is
-//!   simpler than reading it and fails closed;
+//! * no `config.worktree` with anything in it exists in the common directory or
+//!   in any `<common>/worktrees/<name>/`, and one that is there is a plain
+//!   private file. An empty one sets nothing: a contained session on Linux
+//!   leaves one (`isolation::git_guard`);
 //! * `<common>/hooks` is absent, or a real directory of regular files that all
 //!   end in `.sample`;
-//! * `<common>/modules` does not exist;
+//! * `<common>/objects/pack` is absent, or a real directory owned by this user
+//!   containing no symlinks and no `.promisor` pack markers (a partial clone
+//!   can initiate outbound network fetches on read-only Git commands);
+//! * `<common>/modules` is absent, or a real, private and empty directory;
 //! * the working tree has no `.gitmodules`, and its index holds no gitlink (an
 //!   embedded repository or submodule) and is in a shape this can read
 //!   ([`assess_repository`]). Git reads a nested repository's own configuration
@@ -62,6 +66,10 @@ const MAX_WORKTREE_ENTRIES: usize = 4096;
 #[cfg(unix)]
 /// How many `<common>/hooks` entries are examined.
 const MAX_HOOK_ENTRIES: usize = 512;
+#[cfg(unix)]
+/// How many `<common>/objects/pack` entries are examined for `.promisor`
+/// markers. More than this fails closed rather than answering about a sample.
+const MAX_PACK_ENTRIES: usize = 4096;
 
 /// Why a repository is not inert. Only ever shown to a person, never matched on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +176,17 @@ pub(crate) fn assess_with(
     owned_and_private(&meta, "the Git directory")?;
 
     // `config.worktree` anywhere, then the registry of linked worktrees.
-    if exists(&common.join("config.worktree"))? {
+    let empty_settings = |dir: &Path| -> Result<bool, NotInert> {
+        let path = dir.join("config.worktree");
+        if !exists(&path)? {
+            return Ok(true);
+        }
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| NotInert(format!("cannot inspect {}: {e}", path.display())))?;
+        owned_and_private(&meta, "config.worktree")?;
+        Ok(meta.is_file() && meta.len() == 0)
+    };
+    if !empty_settings(common)? {
         return no("the repository has a config.worktree file");
     }
     let registry = common.join("worktrees");
@@ -191,7 +209,7 @@ pub(crate) fn assess_with(
                     return no("a worktree registry entry is not a plain directory");
                 }
                 owned_and_private(&entry_meta, "a worktree registry entry")?;
-                if exists(&entry.path().join("config.worktree"))? {
+                if !empty_settings(&entry.path())? {
                     return no("a linked worktree has a config.worktree file");
                 }
             }
@@ -200,11 +218,23 @@ pub(crate) fn assess_with(
         Err(error) => return no(format!("cannot list worktrees: {error}")),
     }
 
-    if exists(&common.join("modules"))? {
-        return no("the repository has submodules (a modules directory)");
+    let modules = common.join("modules");
+    if exists(&modules)? {
+        let meta = fs::symlink_metadata(&modules)
+            .map_err(|e| NotInert(format!("cannot inspect modules: {e}")))?;
+        owned_and_private(&meta, "the modules directory")?;
+        let empty = meta.is_dir()
+            && fs::read_dir(&modules)
+                .map_err(|e| NotInert(format!("cannot list modules: {e}")))?
+                .next()
+                .is_none();
+        if !empty {
+            return no("the repository has submodules (a modules directory)");
+        }
     }
 
     hooks(common, &owned_and_private)?;
+    promisor_packs(common, &owned_and_private)?;
 
     // The config last: it is the one that needs reading.
     let path = common.join("config");
@@ -279,6 +309,57 @@ fn hooks(
 }
 
 #[cfg(unix)]
+fn promisor_packs(
+    common: &Path,
+    owned_and_private: &dyn Fn(&fs::Metadata, &str) -> Result<(), NotInert>,
+) -> Result<(), NotInert> {
+    promisor_packs_with_limit(common, owned_and_private, MAX_PACK_ENTRIES)
+}
+
+#[cfg(unix)]
+fn promisor_packs_with_limit(
+    common: &Path,
+    owned_and_private: &dyn Fn(&fs::Metadata, &str) -> Result<(), NotInert>,
+    max_entries: usize,
+) -> Result<(), NotInert> {
+    let objects = common.join("objects");
+    match fs::symlink_metadata(&objects) {
+        Ok(meta) if meta.is_dir() => owned_and_private(&meta, "the objects directory")?,
+        Ok(_) => return no("objects is not a plain directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return no(format!("cannot inspect objects: {error}")),
+    }
+    let pack = objects.join("pack");
+    match fs::symlink_metadata(&pack) {
+        Ok(meta) if meta.is_dir() => owned_and_private(&meta, "the objects/pack directory")?,
+        Ok(_) => return no("objects/pack is not a plain directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return no(format!("cannot inspect objects/pack: {error}")),
+    }
+    let entries =
+        fs::read_dir(&pack).map_err(|e| NotInert(format!("cannot list objects/pack: {e}")))?;
+    for (seen, entry) in entries.enumerate() {
+        if seen >= max_entries {
+            return no("the objects/pack directory has too many entries to examine");
+        }
+        let entry = entry.map_err(|e| NotInert(format!("cannot list objects/pack: {e}")))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let meta = fs::symlink_metadata(entry.path())
+            .map_err(|e| NotInert(format!("cannot inspect objects/pack/{name}: {e}")))?;
+        if meta.file_type().is_symlink() {
+            return no(format!("objects/pack/{name} is a symlink"));
+        }
+        if name.to_ascii_lowercase().ends_with(".promisor") {
+            return no(format!(
+                "objects/pack/{name} marks a promisor packfile (partial clone)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 /// One `key = value` the config sets, as this module read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Setting {
@@ -311,6 +392,13 @@ pub(crate) fn assess_config(text: &str) -> Result<(), NotInert> {
 /// Every setting in `text`, in file order, with no include followed (an
 /// `include` section is refused outright: nothing here reads another file).
 pub(crate) fn settings(text: &str) -> Result<Vec<Setting>, NotInert> {
+    settings_of(text, false)
+}
+
+#[cfg(unix)]
+/// [`settings`], with `includes` telling whether an `include` section is a setting like any
+/// other. For a caller that reads the included files itself.
+pub(crate) fn settings_of(text: &str, includes: bool) -> Result<Vec<Setting>, NotInert> {
     use gix::config::parse::{EventRef, Events};
     let events = Events::from_bytes(text.as_bytes(), None)
         .map_err(|e| NotInert(format!("config does not parse: {e}")))?;
@@ -339,7 +427,7 @@ pub(crate) fn settings(text: &str) -> Result<Vec<Setting>, NotInert> {
         };
         let name = String::from_utf8_lossy(name).to_ascii_lowercase();
         let subsection = subsection_name.map(|s| String::from_utf8_lossy(s).into_owned());
-        if matches!(name.as_str(), "include" | "includeif") {
+        if !includes && matches!(name.as_str(), "include" | "includeif") {
             return no(format!("config has an [{name}] section"));
         }
         let mut pending: Option<Pending> = None;
@@ -662,8 +750,8 @@ pub(crate) fn allowed(
         )),
         ("remote", Some(_)) => match key.as_str() {
             "url" | "pushurl" => transport(value),
-            "fetch" | "push" | "prune" | "prunetags" | "tagopt" | "mirror" | "promisor"
-            | "partialclonefilter" | "skipdefaultupdate" | "skipfetchall" => Ok(()),
+            "fetch" | "push" | "prune" | "prunetags" | "tagopt" | "mirror"
+            | "skipdefaultupdate" | "skipfetchall" => Ok(()),
             _ => fail(),
         },
         // Git reads a branch's remote as a name or, failing that, as a URL, so
@@ -993,7 +1081,7 @@ mod tests {
     #[test]
     fn a_config_worktree_anywhere_is_not_inert() {
         let repo = repo();
-        std::fs::write(repo.common.join("config.worktree"), "").unwrap();
+        std::fs::write(repo.common.join("config.worktree"), "\n").unwrap();
         assert!(assess(&repo.common)
             .unwrap_err()
             .0
@@ -1010,10 +1098,36 @@ mod tests {
             .contains("linked worktree"));
     }
 
+    /// What a contained session leaves on Linux, exactly, and nothing that only looks like it.
+    #[test]
+    fn what_a_contained_session_leaves_does_not_make_a_repository_ask() {
+        let repo = repo();
+        let linked = repo.common.join("worktrees").join("w");
+        std::fs::create_dir_all(&linked).unwrap();
+        for dir in [&repo.common, &linked] {
+            std::fs::write(dir.join("config.worktree"), "").unwrap();
+        }
+        std::fs::write(repo.common.join("commondir"), ".\n").unwrap();
+        std::fs::create_dir(repo.common.join("modules")).unwrap();
+        assess(&repo.common).expect("nothing here names a program");
+        let empty = repo.common.join("empty");
+        std::fs::write(&empty, "").unwrap();
+        for dir in [&repo.common, &linked] {
+            let file = dir.join("config.worktree");
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&empty, &file).unwrap();
+            assert!(assess(&repo.common).is_err(), "a link to an empty file");
+            std::fs::remove_file(&file).unwrap();
+            std::fs::write(&file, "").unwrap();
+        }
+        std::fs::write(repo.common.join("modules/.x"), "").unwrap();
+        assert!(assess(&repo.common).is_err());
+    }
+
     #[test]
     fn a_modules_directory_is_not_inert() {
         let repo = repo();
-        std::fs::create_dir_all(repo.common.join("modules")).unwrap();
+        std::fs::create_dir_all(repo.common.join("modules/sub")).unwrap();
         assert!(assess(&repo.common).unwrap_err().0.contains("modules"));
     }
 
@@ -1221,6 +1335,104 @@ mod tests {
     fn a_remote_named_like_a_url_is_not_inert() {
         assert!(refused("[remote \"ext::sh -c x\"]\n\tfetch = +a:b\n").contains("plain name"));
         assert!(refused("[remote \"-x\"]\n\tfetch = +a:b\n").contains("plain name"));
+    }
+
+    #[test]
+    fn promisor_remote_config_keys_are_not_inert() {
+        for (text, expected) in [
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tpromisor = true\n",
+                "remote.origin.promisor",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tPromisor = true\n",
+                "remote.origin.promisor",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tpromisor\n",
+                "remote.origin.promisor",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tpromisor = false\n",
+                "remote.origin.promisor",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tpromisor = banana\n",
+                "remote.origin.promisor",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tpartialclonefilter = blob:none\n",
+                "remote.origin.partialclonefilter",
+            ),
+            (
+                "[remote \"origin\"]\n\turl = https://example.com/a.git\n\tPartialCloneFilter = tree:0\n",
+                "remote.origin.partialclonefilter",
+            ),
+        ] {
+            let reason = refused(text);
+            assert!(
+                reason.contains(expected),
+                "{text:?} should be refused naming {expected}, was: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn promisor_pack_markers_and_unsafe_pack_dirs_are_not_inert() {
+        let repo = repo();
+        let pack = repo.common.join("objects").join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+
+        // Regular non-promisor pack files remain inert.
+        std::fs::write(pack.join("pack-test.pack"), b"").unwrap();
+        std::fs::write(pack.join("pack-test.idx"), b"").unwrap();
+        assess(&repo.common).expect("regular pack files are inert");
+
+        // A `.promisor` marker makes the repository not inert.
+        let marker = pack.join("pack-test.promisor");
+        std::fs::write(&marker, b"").unwrap();
+        let why = assess(&repo.common).unwrap_err().0;
+        assert!(why.contains("promisor"), "{why}");
+        std::fs::remove_file(&marker).unwrap();
+        assess(&repo.common).expect("removing the .promisor marker restores inertness");
+
+        // Case-insensitive `.PROMISOR` marker is also rejected.
+        let upper = pack.join("pack-test.PROMISOR");
+        std::fs::write(&upper, b"").unwrap();
+        let why = assess(&repo.common).unwrap_err().0;
+        assert!(why.contains("promisor"), "{why}");
+        std::fs::remove_file(&upper).unwrap();
+
+        // A symlink inside `objects/pack` is rejected.
+        let link = pack.join("pack-link.pack");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        let why = assess(&repo.common).unwrap_err().0;
+        assert!(why.contains("symlink"), "{why}");
+        std::fs::remove_file(&link).unwrap();
+
+        // Bounded directory iteration fails closed when the limit is exceeded.
+        let why = promisor_packs_with_limit(&repo.common, &|_, _| Ok(()), 1)
+            .unwrap_err()
+            .0;
+        assert!(why.contains("too many entries"), "{why}");
+
+        // Unreadable `objects/pack` fails closed.
+        if me() != 0 {
+            chmod(&pack, 0o000);
+            let why = assess(&repo.common).unwrap_err().0;
+            assert!(why.contains("cannot list objects/pack"), "{why}");
+            chmod(&pack, 0o755);
+        }
+
+        // Missing `objects/pack` directory is allowed as absent.
+        std::fs::remove_dir_all(&pack).unwrap();
+        assess(&repo.common).expect("missing objects/pack is inert");
+
+        // Symlinked `objects/pack` directory is rejected.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &pack).unwrap();
+        let why = assess(&repo.common).unwrap_err().0;
+        assert!(why.contains("objects/pack"), "{why}");
     }
 }
 

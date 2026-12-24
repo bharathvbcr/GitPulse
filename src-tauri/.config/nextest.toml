@@ -29,7 +29,7 @@ test-threads = 4
 # sets against the full list to prove no test fell between buckets.
 #
 # `slow-timeout` ends a hung test after 5 x 120 s instead of letting it hold
-# the job to its 120-minute limit. The slowest test measured on a runner took
+# the job to its time limit. The slowest test measured on a runner took
 # 96 s, so a test that is only slow is untouched; one past ten minutes is hung,
 # and fails, as a timeout does by default.
 [profile.ci]

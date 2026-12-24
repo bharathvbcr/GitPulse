@@ -16,10 +16,10 @@
 //! `hx/wave2` or later, whose DevCouncil pin is at or after `ec26e906`
 //! (`fix(policy): command gate judges every file rm/truncate/touch/install/ln/
 //! rsync/patch/dd/perl -i write against the file gate`). Run it with
-//! `GITPULSE_MANVI_BIN` naming that binary:
+//! `WAYLODE_MANVI_BIN` (or `GITPULSE_MANVI_BIN`) naming that binary:
 //!
 //! ```text
-//! GITPULSE_MANVI_BIN=/path/to/manvi cargo test --test hook_scope_fence -- --ignored
+//! WAYLODE_MANVI_BIN=/path/to/manvi cargo test --test hook_scope_fence -- --ignored
 //! ```
 //!
 //! # What the fence covers
@@ -90,12 +90,12 @@ fn ask(
     home: &Path,
     logs: &Path,
 ) -> Option<serde_json::Value> {
-    let manvi = std::env::var("GITPULSE_MANVI_BIN")
-        .expect("GITPULSE_MANVI_BIN names the harness under test");
+    let (_, manvi) = hermetic_env::manvi_under_test()
+        .expect("WAYLODE_MANVI_BIN or GITPULSE_MANVI_BIN names the harness under test");
     let mut child = Command::new(HOOK)
         .arg(subcommand)
         .env("HOME", home)
-        .env("GITPULSE_MANVI_BIN", manvi)
+        .env("WAYLODE_MANVI_BIN", manvi)
         .env(waylode_lib::logging::LOG_DIR_ENV, logs)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -122,7 +122,7 @@ fn denied(answer: &Option<serde_json::Value>) -> bool {
 }
 
 #[test]
-#[ignore = "requires GITPULSE_MANVI_BIN: a manvi built from Manvi hx/wave2 (DevCouncil >= ec26e906)"]
+#[ignore = "requires WAYLODE_MANVI_BIN (or GITPULSE_MANVI_BIN): a manvi built from Manvi hx/wave2 (DevCouncil >= ec26e906)"]
 fn a_task_bound_session_cannot_write_outside_its_plan_through_any_tool() {
     let home = tempfile::tempdir().expect("home");
     let logs = tempfile::tempdir().expect("logs");

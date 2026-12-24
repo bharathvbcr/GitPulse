@@ -37,6 +37,7 @@ const TS_ROOT = fileURLToPath(new URL("../src/", import.meta.url));
  * fine" — if a UI starts comparing these strings, it needs the named type.
  */
 const NO_TS_MIRROR = new Map<string, string>([
+  ["RadarGateDecision", "written into the radar report by `waylode-worktree radar` and read back by `radar-publish`; the app never receives it"],
   [
     "TranscriptRead",
     "internally tagged enum, not a unit enum; `parseSavedTranscript` in src/lib/terminal/savedTranscript.ts refuses any `state` but the five it knows, pinned by savedTranscript.test.ts and the proto round-trip test",
@@ -395,6 +396,66 @@ const NO_TS_MIRROR = new Map<string, string>([
     "PrPlanActionKind",
     "the PR orchestration plan (src-tauri/src/github/orchestrate.rs) is served to local Rust/CLI/MCP callers only; no frontend module reads a plan action",
   ],
+  [
+    "LabsEntitlementState",
+    "internally tagged enum (`state`) parsed from the entitlement broker's reply and the stored entitlement (desktop/updater.rs, desktop/labs_entitlement.rs); no command returns it, and a denial reaches the frontend as the message in UpdateCheck's error",
+  ],
+  [
+    "DowngradeReason",
+    "carried only inside DowngradePolicy, which cmd_updater_check builds in Rust from its confirm_labs_to_oss_downgrade flag; it never crosses IPC",
+  ],
+  [
+    "DowngradePolicy",
+    "an argument between Rust functions in desktop/updater.rs; the frontend sends the boolean confirm_labs_to_oss_downgrade and never this enum",
+  ],
+  [
+    "DevmapAstCheckKind",
+    "which `devmap` CLI check a research study runs (engine/research_semantic_collision); feature-gated study code with no IPC command",
+  ],
+  [
+    "SemanticCollisionError",
+    "the refusal of the research-semantic-collision study when its runtime flag is off; feature-gated study code with no IPC command",
+  ],
+  [
+    "BreakingRisk",
+    "a field of the research-semantic-collision study's own report; feature-gated study code with no IPC command",
+  ],
+  [
+    "ComplexityTier",
+    "a field of the research-task-routing study's fan-out recommendation; feature-gated study code with no IPC command",
+  ],
+  [
+    "TaskRoutingError",
+    "the refusal of the research-task-routing study when its runtime flag is off; feature-gated study code with no IPC command",
+  ],
+  [
+    "AstMatchKind",
+    "the pairwise result inside github/ast_dedup.rs; orchestrate.rs matches on it to build PrAdvisoryCluster, whose match_kind the frontend reads, and never sends this enum",
+  ],
+  [
+    "RadarCheckTarget",
+    "which GitHub endpoint the CI collision radar publishes to; it rides in the CLI's own RadarPublishOutcome and no IPC command returns it",
+  ],
+  [
+    "GitObjectKind",
+    "the kind of object the host signing broker was asked to sign (isolation/git_signing_broker.rs); it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "SigningDecision",
+    "a field of the host signing broker's in-memory audit log (isolation/git_signing_broker.rs), which no IPC command returns",
+  ],
+  [
+    "RunnerTransport",
+    "how Rust reaches a runner, stored in the runner registry file (runner/registry.rs); the RunnerView the frontend gets has no transport field",
+  ],
+  [
+    "AssetFormat",
+    "archive format of a companion-tool release asset, read from the shipped dist manifest (tool_install/release.rs); it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "StoreKind",
+    "which store an entry of a workspace migration archive holds (workspace/migrate.rs); written to and read from the archive's manifest by the `workspace` CLI, never sent over IPC",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */
@@ -499,12 +560,15 @@ function rustEnums(root = RUST_ROOT): Map<string, RustEnum> {
       const body = balanced(source, match.index ?? 0);
       const unit: string[] = [];
       const withData: string[] = [];
-      for (const variant of body.matchAll(/^\s*([A-Z]\w*)(\s*[({])?/gm)) {
+      for (const variant of body.matchAll(/^\s*((?:#\[[^\]]*\]\s*)*)([A-Z]\w*)(\s*[({])?/gm)) {
         // An internally tagged enum puts every variant's name in the tag
         // field as a plain string, so all of them are compared as unit
         // variants regardless of the data they carry alongside.
-        const carriesData = Boolean(variant[2]) && tag === undefined;
-        (carriesData ? withData : unit).push(serializedName(variant[1], rule));
+        const carriesData = Boolean(variant[3]) && tag === undefined;
+        (carriesData ? withData : unit).push(
+          // A name given on the variant itself wins over the enum's rule.
+          /\brename\s*=\s*"([^"]+)"/.exec(variant[1])?.[1] ?? serializedName(variant[2], rule),
+        );
       }
       found.set(match[2], { unit, withData, tag });
     }

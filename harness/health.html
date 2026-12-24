@@ -192,6 +192,7 @@
         db_path: "/fixture/.devcouncil/codeintel/devmap.sqlite", generation_id: 12,
         total_files: 2077, total_symbols: 28845, total_edges: 91971,
         reason: mode === "unrun" ? "no code graph has been built here" : null,
+        index_state: null, recovery_command: null,
       });
 
       mockIPC((cmd, args) => {
@@ -689,7 +690,9 @@
             await repoStore.openRepo(i % 2 === 0 ? "/fixture/Other" : "/fixture/GitPulse");
             await tick();
           }
+          // The wait is for a late answer of an earlier repository, the rest for the report.
           await wait(400);
+          await until(() => section("summary"));
           check("rapid repository switching settles on one report", () => !!section("summary"));
           check("rapid switching leaves no stale error banner", () =>
             !has(root, "Fixture health scan failed"));

@@ -17,12 +17,12 @@ use crate::ipc_error::CommandError;
 /// as "you are up to date".
 ///
 /// `async fn` + [`off_thread`]: a sync body under `(async)` still runs on an
-/// async runtime worker, and this one is a network `git ls-remote` that may
-/// take its full timeout — holding a worker every other command needs.
+/// async runtime worker, and this one is a network request that may take its
+/// full timeout — holding a worker every other command needs.
 ///
 /// `include_betas` is the user's "include beta releases" preference. Absent
 /// means stable only, so a caller that predates the preference never offers
-/// a beta. It filters the tag list locally and is never sent anywhere.
+/// a beta. It chooses which channel manifest is fetched.
 /// `manual` is true for user-initiated "Check now" / menu actions and bypasses
 /// the 24h fail-closed backoff cache so a newly published release is detected
 /// immediately.
@@ -648,6 +648,43 @@ pub async fn cmd_claim_guard_settings_save(
             shared_checkout_guard: crate::tool_config::shared_checkout_guard(),
             cross_worktree_claim_guard: crate::tool_config::cross_worktree_claim_guard(),
         })
+    })
+    .await
+}
+
+fn compiler_cache_status() -> Result<crate::build_cache::CompilerCacheStatus, CommandError> {
+    let dir = crate::build_cache::default_build_cache_dir().map_err(CommandError::from)?;
+    crate::build_cache::status_of(&dir, crate::tool_config::compiler_cache_enabled())
+        .map_err(CommandError::from)
+}
+
+/// The compiler cache switch, size and counters.
+#[tauri::command(async)]
+pub async fn cmd_compiler_cache_status() -> Result<crate::build_cache::CompilerCacheStatus, IpcError>
+{
+    off_thread(compiler_cache_status).await
+}
+
+/// Turns the compiler cache on or off for agent terminals.
+#[tauri::command(async)]
+pub async fn cmd_compiler_cache_set_enabled(
+    enabled: bool,
+) -> Result<crate::build_cache::CompilerCacheStatus, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_compiler_cache_enabled(enabled).map_err(CommandError::from)?;
+        compiler_cache_status()
+    })
+    .await
+}
+
+/// Deletes the cached dependencies. A person's click in the app only.
+#[tauri::command(async)]
+pub async fn cmd_compiler_cache_clear() -> Result<crate::build_cache::CompilerCacheStatus, IpcError>
+{
+    off_thread(|| {
+        let dir = crate::build_cache::default_build_cache_dir().map_err(CommandError::from)?;
+        crate::build_cache::clear(&dir).map_err(CommandError::from)?;
+        compiler_cache_status()
     })
     .await
 }

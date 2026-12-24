@@ -58,5 +58,13 @@
   {
     "kind": "preflight_blocked",
     "message": "Launch blocked by preflight conflict check: unscoped isolated launch while sibling lane holds src/a.rs. Declare explicit scope or pass override."
+  },
+  {
+    "kind": "graph_session_evicted",
+    "message": "graph session evicted: handle g-1 not found"
+  },
+  {
+    "kind": "restore_would_overwrite",
+    "message": "working tree has uncommitted changes; pass force=true to overwrite them"
   }
 ]

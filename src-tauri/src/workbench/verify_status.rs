@@ -1096,7 +1096,9 @@ mod tests {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
 
-        let _sidecar = crate::harness::sidecar::test_serial();
+        let sidecar = crate::harness::sidecar::test_serial();
+        // An installed `manvi` refuses the POST. What `gh` is handed is checked here.
+        let _no_harness = crate::harness::sidecar::bind_no_binary(&sidecar);
         let env_serial = crate::test_support::env::env_serial();
         let bin_dir = tempfile::TempDir::new().unwrap();
         let cfg_dir = tempfile::TempDir::new().unwrap();

@@ -13,6 +13,7 @@ use crate::isolation::policy::{
     EgressPolicy, IsolationPolicy, ResourceLimits,
 };
 use crate::isolation::reconcile::{current_boot_id, reconcile_managed_lanes, ReconcileReport};
+use crate::isolation::signing_profile;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -28,19 +29,28 @@ pub async fn cmd_isolation_probe_backends() -> Result<Vec<BackendProbe>, IpcErro
     off_thread(|| Ok(probe_all_backends())).await
 }
 
+fn audit_devcontainer_for_repo(
+    repo_path: &str,
+    strict: Option<bool>,
+    policy: &IsolationPolicy,
+) -> Result<DevcontainerAudit, CommandError> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::plain("repo_path must not be empty"));
+    }
+    let repo = validate_repo(trimmed)?;
+    let strict_mode = strict.unwrap_or(!policy.break_glass_devcontainer);
+    audit_devcontainer_in_repo(&repo, strict_mode).map_err(CommandError::plain)
+}
+
 #[tauri::command(async)]
 pub async fn cmd_isolation_audit_devcontainer(
     repo_path: String,
     strict: Option<bool>,
 ) -> Result<DevcontainerAudit, IpcError> {
     off_thread(move || {
-        let trimmed = repo_path.trim();
-        if trimmed.is_empty() {
-            return Err(CommandError::plain("repo_path must not be empty"));
-        }
         let policy = effective_isolation_policy().map_err(CommandError::plain)?;
-        let strict_mode = strict.unwrap_or(!policy.break_glass_devcontainer);
-        audit_devcontainer_in_repo(Path::new(trimmed), strict_mode).map_err(CommandError::plain)
+        audit_devcontainer_for_repo(&repo_path, strict, &policy)
     })
     .await
 }
@@ -74,6 +84,9 @@ const MAX_ENTRIES_NAMED: usize = 5;
 const MAX_ENTRY_CHARS: usize = 80;
 /// Weakenings listed in the confirmation before the rest are counted.
 const MAX_WEAKENINGS_LISTED: usize = 12;
+
+const SIGNING_ENABLED: &str = "enabled scoped_git_signing";
+const SIGNING_PROFILE_CHANGED: &str = "changed host_signing_profile";
 
 /// One policy entry as the confirmation shows it: control characters dropped
 /// (they could reshape the dialog text) and the length capped.
@@ -133,6 +146,7 @@ pub(crate) fn describe_policy_weakenings(
         allow_devcontainer,
         break_glass_devcontainer,
         scoped_git_signing,
+        host_signing_profile,
     } = next;
     let EgressPolicy {
         mode,
@@ -221,7 +235,10 @@ pub(crate) fn describe_policy_weakenings(
         reasons.push("enabled break_glass_devcontainer".to_owned());
     }
     if !current.scoped_git_signing && *scoped_git_signing {
-        reasons.push("enabled scoped_git_signing".to_owned());
+        reasons.push(SIGNING_ENABLED.to_owned());
+    }
+    if host_signing_profile.is_some() && current.host_signing_profile != *host_signing_profile {
+        reasons.push(SIGNING_PROFILE_CHANGED.to_owned());
     }
     for (name, was, now) in [
         ("memory_mib", current.limits.memory_mib, *memory_mib),
@@ -251,7 +268,33 @@ fn set_isolation_policy_in_dir(
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<EnforcedIsolationPolicy, String> {
     let current = load_policy(config_dir)?;
-    let weakenings = describe_policy_weakenings(&current, &policy);
+    let mut policy = policy;
+    let turned_on = !current.scoped_git_signing && policy.scoped_git_signing;
+    // An untouched profile is kept as it was confirmed: pinning it again on an
+    // unrelated save would adopt a program that was swapped in the meantime.
+    if turned_on || policy.host_signing_profile != current.host_signing_profile {
+        if let Some(chosen) = &policy.host_signing_profile {
+            policy.host_signing_profile = Some(signing_profile::pin_profile(chosen)?);
+        }
+    }
+    // Signing is confirmed in its own dialog.
+    let asked_about_signing = match &policy.host_signing_profile {
+        Some(profile) if turned_on || current.host_signing_profile.as_ref() != Some(profile) => {
+            let message = signing_profile::confirmation_message(profile);
+            if !confirm("Sign with your key from the sandbox?", &message) {
+                return Err(
+                    "Isolation settings were not changed: signing with this program and key was not confirmed"
+                        .to_owned(),
+                );
+            }
+            true
+        }
+        _ => false,
+    };
+    let mut weakenings = describe_policy_weakenings(&current, &policy);
+    if asked_about_signing {
+        weakenings.retain(|reason| reason != SIGNING_ENABLED && reason != SIGNING_PROFILE_CHANGED);
+    }
     if !weakenings.is_empty() {
         let mut listed: Vec<String> = weakenings
             .iter()
@@ -338,10 +381,21 @@ pub async fn cmd_isolation_set_policy(
     off_thread(move || {
         let config_dir = crate::path_layout::config_dir()
             .ok_or_else(|| CommandError::plain("unable to resolve configuration directory"))?;
+        if let Some(profile) = &policy.host_signing_profile {
+            signing_profile::refuse_temporary(profile).map_err(CommandError::plain)?;
+        }
         set_isolation_policy_in_dir(&config_dir, policy, &crate::desktop::confirm::native)
             .map_err(CommandError::plain)
     })
     .await
+}
+
+/// The person's own signing settings, to fill the form. Saving them goes
+/// through [`cmd_isolation_set_policy`], which asks.
+#[tauri::command(async)]
+pub async fn cmd_isolation_signing_settings(
+) -> Result<signing_profile::GitSigningSettings, IpcError> {
+    off_thread(|| signing_profile::read_git_signing_settings().map_err(CommandError::plain)).await
 }
 
 #[tauri::command(async)]
@@ -386,30 +440,6 @@ pub async fn cmd_isolation_egress_log(
     limit: Option<usize>,
 ) -> Result<Vec<EgressAuditEntry>, IpcError> {
     off_thread(move || Ok(egress_audit_snapshot(global_egress_audit_log(), limit))).await
-}
-
-#[tauri::command(async)]
-pub async fn cmd_isolation_resign_and_push_lane(
-    repo_path: String,
-    lane_branch: String,
-    base_commit: Option<String>,
-    remote: Option<String>,
-    remote_branch: Option<String>,
-    sign_commits: Option<bool>,
-) -> Result<crate::isolation::HostResignPushResult, IpcError> {
-    off_thread(move || {
-        let host_repo_root = crate::engine::git_cli::validate_repo(&repo_path)?;
-        let req = crate::isolation::HostResignPushRequest {
-            host_repo_root,
-            lane_branch,
-            base_commit,
-            remote,
-            remote_branch,
-            sign_commits: sign_commits.unwrap_or(true),
-        };
-        crate::isolation::resign_and_push_lane_on_host(&req).map_err(CommandError::plain)
-    })
-    .await
 }
 
 #[cfg(test)]

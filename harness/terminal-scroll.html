@@ -7,7 +7,7 @@
     <div id="host" style="position:absolute;left:0;top:0;width:1100px;height:720px"></div>
     <script type="module">
       import { createChecks, CheckFailed } from "./checks.ts";
-      import { armsFor, run } from "./scrollBench.ts";
+      import { armsFor, run, runTypingRound } from "./scrollBench.ts";
 
       const params = new URL(location.href).searchParams;
       const list = (name, fallback) => (params.get(name) ?? fallback).split(",").filter(Boolean);
@@ -19,6 +19,7 @@
         smooths: list("smooths", "0,150").map(Number),
         sens: list("sens", "1").map(Number),
         guards: list("guards", "false").map((value) => value === "true"),
+        subrows: list("subrows", "css"),
       });
       const errors = [];
       addEventListener("error", (event) => errors.push(event.message));
@@ -39,10 +40,19 @@
         };
         try {
           if (arms.some((arm) => arm.renderer === "webgl")) check("this browser can create a WebGL2 context", () => !!document.createElement("canvas").getContext("webgl2"));
-          rows = await run(document.querySelector("#host"), arms, rounds);
+          const host = document.querySelector("#host"), lines = Number(params.get("lines") ?? 2), from = Number(params.get("from") ?? 0);
+          // `typing=1` times typed letters too, and a control with no terminal, before each round.
+          if (params.get("typing") !== "1") rows = await run(host, arms, rounds, lines, from);
+          else for (let round = 0; round < rounds; round += 1) {
+            rows.push(...await runTypingRound(host, list("renderers", "webgl,dom"), from + round, lines));
+            rows.push(...await run(host, arms, 1, lines, from + round));
+          }
+          const typed = rows.filter((row) => row.kind === "typing");
+          if (typed.length) check("every typed letter was drawn, by the engine it was typed into", () => typed.every((row) => row.delayMs.length > 0 && row.state === row.renderer));
           const trials = rows.filter((row) => row.kind === "trial");
           check("every arm ran in every round", () => trials.length === arms.length * rounds);
           check("every WebGL trial drew through WebGL for the whole gesture", () => trials.filter((row) => row.renderer === "webgl").every((row) => row.state === "webgl"));
+          check("every Rust trial kept its worker and its GPU context", () => trials.filter((row) => row.renderer === "rust").every((row) => row.state === "rust"));
           // An unguarded smooth arm may lose a gesture to the race in scrollFeel.ts; that is a
           // measurement (the yanks column), not a failure of the run.
           const sound = trials.filter((row) => row.smooth === 0 || row.guard);
@@ -56,7 +66,7 @@
             const base = new Map(trials.filter((row) => row.smooth === 0).map((row) => [key(row), row.finalY]));
             return sound.filter((row) => row.smooth !== 0 && base.has(key(row))).every((row) => Math.abs(row.finalY - base.get(key(row))) <= 1);
           });
-          check("the option-cost probe ran on every renderer", () => [...new Set(arms.map((arm) => arm.renderer))].every((renderer) => rows.some((row) => row.kind === "optcost" && row.renderer === renderer && row.syncMs.length > 0)));
+          check("the option-cost probe ran on every renderer", () => [...new Set(arms.map((arm) => arm.renderer).filter((one) => one !== "rust"))].every((renderer) => rows.some((row) => row.kind === "optcost" && row.renderer === renderer && row.syncMs.length > 0)));
           check("no unhandled runtime errors", () => errors.length === 0);
           checksButton.textContent = "done";
         } catch (error) {

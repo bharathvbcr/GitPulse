@@ -112,8 +112,12 @@ const MAX_STREAM_STDERR_BYTES: usize = 64 * 1024;
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum MergeCandidate {
     /// The merge is clean; `tree` is the merged tree (it exists only in the
-    /// quarantine, which has since been deleted).
-    Clean { tree: String },
+    /// quarantine, which has since been deleted). It is empty, and left out of
+    /// the JSON, when the verdict was reached without building the whole tree.
+    Clean {
+        #[serde(skip_serializing_if = "String::is_empty")]
+        tree: String,
+    },
     /// The merge conflicts in `paths` (the first [`MAX_CONFLICT_PATHS`]);
     /// `paths_total` is how many git named.
     Conflict {
@@ -125,6 +129,10 @@ pub enum MergeCandidate {
     /// an operand that is not a commit. Never to be read as `Clean`.
     Unknown { reason: String },
 }
+
+/// Git's own words when two commits have no ancestor in common. It is part of the
+/// reason in [`MergeCandidate::Unknown`] then.
+pub(crate) const UNRELATED_HISTORIES: &str = "refusing to merge unrelated histories";
 
 /// A scratch object directory that is deleted when this value is dropped.
 #[derive(Debug)]
@@ -211,20 +219,51 @@ impl ObjectQuarantine {
         args: &[&str],
         deadline: Instant,
     ) -> Result<BoundedRun, QuarantineError> {
+        self.run_with_stdin(repo, args, None, None, deadline)
+    }
+
+    /// Runs git as if nothing were in the repository's index, as `merge-tree`
+    /// itself reads attributes: from the working tree and from nowhere else.
+    pub(crate) fn run_without_index(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        stdin: &[u8],
+        deadline: Instant,
+    ) -> Result<BoundedRun, QuarantineError> {
+        let index = self.dir.join("no-index");
+        self.run_with_stdin(repo, args, Some(&index), Some(stdin), deadline)
+    }
+
+    fn run_with_stdin(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        index: Option<&Path>,
+        stdin: Option<&[u8]>,
+        deadline: Instant,
+    ) -> Result<BoundedRun, QuarantineError> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(QuarantineError::DeadlineExceeded);
         }
         let timeout = remaining.min(DEFAULT_TIMEOUT);
-        let run =
-            git_captured_quarantined(repo, args, &self.dir, &self.alternates, None, None, timeout)
-                .map_err(|e| {
-                    if is_run_timeout(e.message()) {
-                        QuarantineError::DeadlineExceeded
-                    } else {
-                        QuarantineError::Git(e)
-                    }
-                })?;
+        let run = git_captured_quarantined(
+            repo,
+            args,
+            &self.dir,
+            &self.alternates,
+            index,
+            stdin,
+            timeout,
+        )
+        .map_err(|e| {
+            if is_run_timeout(e.message()) {
+                QuarantineError::DeadlineExceeded
+            } else {
+                QuarantineError::Git(e)
+            }
+        })?;
         run.require_complete("git").map_err(QuarantineError::Git)
     }
 
@@ -268,6 +307,74 @@ impl ObjectQuarantine {
             run.status_code,
             &String::from_utf8_lossy(&run.stderr),
         )
+    }
+
+    /// Merges two trees over a third, whose names carry no meaning, so git is told to
+    /// look for no renames.
+    pub(crate) fn merge_trees(
+        &self,
+        repo: &Path,
+        [base, ours, theirs]: [gix::ObjectId; 3],
+        deadline: Instant,
+    ) -> Result<BatchAnswer, QuarantineError> {
+        let args = [
+            // Nothing written here outlives the call.
+            "-c",
+            "core.fsync=none",
+            "-c",
+            "core.looseCompression=0",
+            "-c",
+            "merge.renames=false",
+            "merge-tree",
+            "--stdin",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+        ];
+        let stdin = format!("{base} -- {ours} {theirs}\n");
+        let run = self.run_with_stdin(repo, &args, None, Some(stdin.as_bytes()), deadline)?;
+        if !run.success {
+            return Err(classify_failure(
+                run.status_code,
+                String::from_utf8_lossy(&run.stderr).trim(),
+            ));
+        }
+        let answers = parse_merge_tree_batch(&run.stdout).unwrap_or_default();
+        let Ok([answer]) = <[BatchAnswer; 1]>::try_from(answers) else {
+            return Err(QuarantineError::Git(
+                "git merge-tree --stdin gave a malformed answer".into(),
+            ));
+        };
+        Ok(answer)
+    }
+
+    /// The entries of one tree, name to object id. Names are taken as UTF-8;
+    /// one that is not is an error.
+    pub(crate) fn list_tree(
+        &self,
+        repo: &Path,
+        tree: &str,
+        deadline: Instant,
+    ) -> Result<std::collections::HashMap<String, String>, QuarantineError> {
+        if !is_object_name(tree) {
+            return Err(QuarantineError::Git(
+                format!("{tree:?} is not a full object name").into(),
+            ));
+        }
+        let run = self.run(repo, &["ls-tree", "-z", tree], deadline)?;
+        let malformed = || QuarantineError::Git("git ls-tree gave a malformed answer".into());
+        if !run.success {
+            return Err(malformed());
+        }
+        let text = String::from_utf8(run.stdout).map_err(|_| malformed())?;
+        text.split_terminator('\0')
+            .map(|line| {
+                let (entry, name) = line.split_once('\t')?;
+                Some((name.to_string(), entry.rsplit(' ').next()?.to_string()))
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(malformed)
     }
 
     /// Opens a batch-scoped `git merge-tree --stdin --write-tree --name-only --no-messages -z`
@@ -331,6 +438,12 @@ impl MergeTreeStream {
     #[cfg(test)]
     pub(crate) fn quarantine_path(&self) -> &Path {
         self.quarantine.path()
+    }
+
+    /// Whether the stream has used up its respawns, so every further pair would
+    /// be refused by it and not by git.
+    pub(crate) fn is_spent(&self) -> bool {
+        self.live.is_none() && self.respawns >= MAX_STREAM_RESPAWNS
     }
 
     /// Number of child respawns performed after unexpected stream exits.
@@ -423,30 +536,6 @@ impl MergeTreeStream {
         }
     }
 
-    /// Resolves `head_or_ref` if it is not already a full object name, then
-    /// merges it against full OID `base` via the stream.
-    pub(crate) fn merge_candidate_or_resolve(
-        &mut self,
-        base: &str,
-        head_or_ref: &str,
-    ) -> MergeCandidate {
-        let resolved = if is_object_name(head_or_ref) {
-            head_or_ref.to_string()
-        } else {
-            match without_lazy_fetch(|| {
-                resolve_commit(&self.repo, head_or_ref, self.batch_deadline)
-            }) {
-                Ok(oid) => oid,
-                Err(e) => {
-                    return MergeCandidate::Unknown {
-                        reason: e.into_message(),
-                    };
-                }
-            }
-        };
-        self.merge_candidate(base, &resolved)
-    }
-
     fn merge_stream_step(
         &mut self,
         base: Option<&str>,
@@ -526,6 +615,8 @@ impl MergeTreeStream {
             .and_then(|status| status.code())
             .unwrap_or(-1);
         let stderr = read_bounded_stderr(live.stderr.take());
+        // Gives the slot back before the single merge below asks for one.
+        drop(live);
         let trimmed = stderr.trim();
         if status_code == 129
             || matches!(
@@ -752,10 +843,59 @@ fn read_stream_record(
     }
 }
 
+/// What git said of one merge. `paths` is every conflicted path, as git's bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BatchAnswer {
+    pub(crate) clean: bool,
+    pub(crate) tree: String,
+    pub(crate) paths: Vec<Vec<u8>>,
+}
+
+/// Parses `<status> NUL <tree> NUL (<path> NUL)* NUL`, repeated. `None` when any
+/// of it is not that.
+fn parse_merge_tree_batch(stdout: &[u8]) -> Option<Vec<BatchAnswer>> {
+    let mut fields = stdout.strip_suffix(b"\0")?.split(|byte| *byte == 0);
+    let mut answers = Vec::new();
+    while let Some(status) = fields.next() {
+        let clean = match status {
+            b"1" => true,
+            b"0" => false,
+            _ => return None,
+        };
+        let tree = String::from_utf8_lossy(fields.next()?).into_owned();
+        if !is_object_name(&tree) {
+            return None;
+        }
+        let mut paths = Vec::new();
+        loop {
+            match fields.next()? {
+                b"" => break,
+                path => paths.push(path.to_vec()),
+            }
+        }
+        if clean && !paths.is_empty() {
+            return None;
+        }
+        answers.push(BatchAnswer { clean, tree, paths });
+    }
+    Some(answers)
+}
+
+/// The conflict verdict for `paths`, given as git's bytes in git's order.
+pub(crate) fn conflict_of(paths: &[Vec<u8>]) -> MergeCandidate {
+    MergeCandidate::Conflict {
+        paths: paths
+            .iter()
+            .take(MAX_CONFLICT_PATHS)
+            .map(|path| render_path(path))
+            .collect(),
+        paths_total: paths.len(),
+    }
+}
+
 /// Parses a `--messages` conflict-group path count strictly as a bounded
 /// `usize` (`<= MAX_MESSAGE_PATH_COUNT`), rejecting negative numbers, signs,
 /// whitespace, non-digits, and counts above 1024.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_merge_tree_message_count(field: &[u8]) -> Result<usize, QuarantineError> {
     if field.is_empty() || !field.iter().all(u8::is_ascii_digit) {
         return Err(QuarantineError::Git(
@@ -920,8 +1060,14 @@ fn merge_resolved(repo: &Path, base: &str, head: &str, deadline: Instant) -> Mer
     }
 }
 
-/// The full commit name `operand` names in `repo`.
-fn resolve_commit(repo: &Path, operand: &str, deadline: Instant) -> Result<String, CommandError> {
+/// The full commit name `operand` names in `repo`. This starts a git process, so
+/// a caller that merges over a [`MergeTreeStream`] asks before it opens one: the
+/// stream holds a process slot for as long as it is open.
+pub(crate) fn resolve_commit(
+    repo: &Path,
+    operand: &str,
+    deadline: Instant,
+) -> Result<String, CommandError> {
     if operand.is_empty() || operand.starts_with('-') {
         return Err(format!("{operand:?} is not a commit name").into());
     }

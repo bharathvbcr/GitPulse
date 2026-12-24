@@ -312,9 +312,12 @@ export function scrollChildIntoHorizontalView(
   const right = left + width;
   const start = Number.isFinite(scroller.scrollLeft) ? scroller.scrollLeft : 0;
   if (view <= 0) return start;
-  // Never more than a third of the view each side, so a narrow strip still
-  // has room left for the child itself.
-  const pad = Math.min(finiteNonNegative(inset), view / 3);
+  // A child wider than the view cannot be inside it: its start is shown. By
+  // either edge it would be out at the other one, and move with every call.
+  if (width > view) return Math.min(max, left);
+  // Never more than a third of the view each side, nor more than the child
+  // leaves free: a narrow strip must still have room for the child itself.
+  const pad = Math.min(finiteNonNegative(inset), view / 3, view - width);
   if (left - pad < start) return Math.min(max, Math.max(0, left - pad));
   if (right + pad > start + view) return Math.min(max, Math.max(0, right + pad - view));
   return Math.min(max, Math.max(0, start));

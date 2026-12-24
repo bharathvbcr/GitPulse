@@ -136,6 +136,12 @@ jobs:
         with:
           node-version: 22
 
+      # The same decision as in release.yml, before the tag is pushed.
+      - name: Sidecar Verifying Keys
+        env:
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+        run: node scripts/sidecar-verifying-keys.mjs
+
       # Every version manifest, plugin manifest and Cargo.lock, in the checkout
       # only. The script verifies them all agree on the nightly version before
       # it returns.

@@ -85,9 +85,13 @@ wayloded — Waylode attribution and remote relay daemon
 USAGE:
     wayloded [OPTIONS] <REPO>...
     wayloded --relay [--once] [--config-dir <DIR>]
+    wayloded --serve-stdio [--repo <DIR>]
+    wayloded --listen [--socket <PATH>] [--repo <DIR>]
 
 Runs transcript and reflog catch-up for each repository on an interval, so the
 ledger keeps recording who changed what while the desktop app is closed.
+With --serve-stdio or --listen, runs the headless workspace JSON-RPC daemon
+(waylode-daemon/v1) for workspace queries and for listing and comparing Best-of-N races.
 With --relay, runs the outbound-only paid remote-control sidecar using its own
 single-owner lock (wayloded-relay.lock), reading workspace_registry and
 repository_trust dynamically. On the free tier or when remote_control opt-in is
@@ -101,6 +105,10 @@ OPTIONS:
     --interval <SECS>   Seconds between cycles (default 300, min 15, max 86400)
     --once              Run one cycle (or relay preflight check) and exit
     --relay             Run in outbound-only remote control relay mode (paid opt-in)
+    --serve-stdio       Run headless workspace JSON-RPC daemon over stdin/stdout
+    --listen            Run headless workspace JSON-RPC daemon over local Unix socket
+    --socket <PATH>     Socket path override for --listen (default: WAYLODE_DAEMON_SOCKET or state_dir/wayloded.sock)
+    --repo <DIR>        Default trusted repository path for --serve-stdio / --listen
     --config-dir <DIR>  Absolute config directory override for --relay mode
     --version           Print version and exit
     --help              Print this message
@@ -150,7 +158,8 @@ EXIT:
     1  stdout could not receive a complete report, or the daemon lock could
        not be taken
     2  the arguments could not be understood
-    3  another wayloded already runs for this profile
+    3  another wayloded, or the gitpulsed it replaces, already runs for this
+       profile (a service that restarts on failure should leave this one out)
     4  --relay refused: free tier or remote_control opt-in is disabled
 ";
 
@@ -167,11 +176,19 @@ struct RelayCliConfig {
     config_dir: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, PartialEq)]
+struct RpcCliConfig {
+    serve_stdio: bool,
+    socket: Option<std::path::PathBuf>,
+    repo: Option<std::path::PathBuf>,
+}
+
 /// What parsing the command line produced.
 #[derive(Debug, PartialEq)]
 enum Parsed {
     Run(Config),
     Relay(RelayCliConfig),
+    Rpc(RpcCliConfig),
     Help,
     Version,
     /// Refused, with the reason. Never a silently-corrected value: an interval
@@ -186,6 +203,10 @@ fn parse(argv: &[String]) -> Parsed {
     let mut interval_set = false;
     let mut once = false;
     let mut relay = false;
+    let mut serve_stdio = false;
+    let mut listen = false;
+    let mut socket: Option<std::path::PathBuf> = None;
+    let mut rpc_repo: Option<std::path::PathBuf> = None;
     let mut config_dir: Option<std::path::PathBuf> = None;
     let mut i = 0;
 
@@ -195,6 +216,29 @@ fn parse(argv: &[String]) -> Parsed {
             "--version" | "-V" => return Parsed::Version,
             "--once" => once = true,
             "--relay" => relay = true,
+            "--serve-stdio" => serve_stdio = true,
+            "--listen" => listen = true,
+            "--socket" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--socket needs a socket path".into());
+                };
+                if raw.trim().is_empty() {
+                    return Parsed::Error("--socket requires a non-empty path".into());
+                }
+                socket = Some(std::path::PathBuf::from(raw));
+                i += 1;
+            }
+            "--repo" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--repo needs an absolute directory path".into());
+                };
+                let path = std::path::PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Parsed::Error(format!("--repo {raw:?} must be an absolute path"));
+                }
+                rpc_repo = Some(path);
+                i += 1;
+            }
             "--config-dir" => {
                 let Some(raw) = argv.get(i + 1) else {
                     return Parsed::Error("--config-dir needs an absolute directory path".into());
@@ -239,6 +283,44 @@ fn parse(argv: &[String]) -> Parsed {
             path => repos.push(path.to_string()),
         }
         i += 1;
+    }
+
+    if serve_stdio && listen {
+        return Parsed::Error("--serve-stdio and --listen cannot be combined".into());
+    }
+
+    if serve_stdio || listen {
+        if relay {
+            return Parsed::Error(
+                "--relay cannot be combined with --serve-stdio or --listen".into(),
+            );
+        }
+        if !repos.is_empty() {
+            return Parsed::Error(
+                "pass default repository via --repo <DIR> in --serve-stdio/--listen mode".into(),
+            );
+        }
+        if interval_set || once || config_dir.is_some() {
+            return Parsed::Error(
+                "--interval, --once, and --config-dir are not valid with --serve-stdio or --listen"
+                    .into(),
+            );
+        }
+        if serve_stdio && socket.is_some() {
+            return Parsed::Error("--socket is only valid with --listen".into());
+        }
+        return Parsed::Rpc(RpcCliConfig {
+            serve_stdio,
+            socket,
+            repo: rpc_repo,
+        });
+    }
+
+    if socket.is_some() {
+        return Parsed::Error("--socket is only valid with --listen".into());
+    }
+    if rpc_repo.is_some() {
+        return Parsed::Error("--repo is only valid with --serve-stdio or --listen".into());
     }
 
     if relay {
@@ -473,7 +555,6 @@ fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
 }
 
 fn main() {
-    waylode_lib::cred_broker::declare_broker_reader();
     // Agent and scheduled work: shed before the app the user is looking at is
     // deferred, on every thread this process starts. First, so no thread has
     // already been given the app's default.
@@ -481,6 +562,8 @@ fn main() {
     // And from the per-user spawn budget every Waylode process shares, before
     // any spawn builds the gate.
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    // A flag as well, asked when a credential is first read.
+    waylode_lib::cred_broker::declare_broker_reader();
     // The daemon runs unattended for hours, which is precisely when nobody is
     // watching stderr. Without this it had no durable record and no panic
     // hook at all: a crash mid-catch-up left the ledger hole it exists to
@@ -529,37 +612,101 @@ fn main() {
             let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once);
             waylode_lib::procguard::exit(code);
         }
+        Parsed::Rpc(rpc_cfg) => {
+            let default_repo = match rpc_cfg.repo {
+                Some(ref p) => match validate_repo(&p.to_string_lossy()) {
+                    Ok(canon) => Some(canon),
+                    Err(err) => {
+                        log::error!(target: "wayloded", "invalid --repo: {}", err.into_message());
+                        waylode_lib::procguard::exit(1);
+                    }
+                },
+                None => None,
+            };
+            let daemon_config = waylode_lib::daemon::DaemonConfig::new(default_repo);
+            waylode_lib::hooks::pre_push::settle_hooks_folders_in_background();
+            if rpc_cfg.serve_stdio {
+                if let Err(err) = waylode_lib::daemon::serve_stdio(daemon_config) {
+                    log::error!(target: "wayloded", "RPC stdio server failed: {err}");
+                    waylode_lib::procguard::exit(1);
+                }
+            } else {
+                #[cfg(unix)]
+                {
+                    let socket_path =
+                        match waylode_lib::daemon::resolve_socket_path(rpc_cfg.socket.as_deref()) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                log::error!(target: "wayloded", "{err}");
+                                waylode_lib::procguard::exit(1);
+                            }
+                        };
+                    if let Err(err) =
+                        waylode_lib::daemon::serve_unix_socket(&socket_path, daemon_config)
+                    {
+                        log::error!(target: "wayloded", "RPC socket server failed: {err}");
+                        waylode_lib::procguard::exit(1);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    log::error!(
+                        target: "wayloded",
+                        "--listen over Unix domain sockets is not supported on this platform; use --serve-stdio"
+                    );
+                    waylode_lib::procguard::exit(1);
+                }
+            }
+        }
         Parsed::Run(config) => {
             // One daemon per profile. Held for the process's life; the kernel
             // drops it when we end, however we end. Refused loudly: two
             // writers on one ledger duplicate transcript rows, and an old
             // daemon left over from before an upgrade writes with the old
             // build's cursors.
-            let _daemon = match waylode_lib::daemon_lock::default_dir() {
-                None => {
-                    log::error!(target: "wayloded", "application config directory unavailable; cannot take the daemon lock");
+            // The one from before the rename takes a lock of its own, and records
+            // into the same ledgers.
+            match waylode_lib::daemon_lock::legacy_owner() {
+                Ok(None) => {}
+                Ok(Some(owner)) => {
+                    let pid = owner.pid.map_or("unknown".into(), |pid| pid.to_string());
+                    log::error!(
+                        target: "wayloded",
+                        "gitpulsed, this daemon under its old name, still runs for this profile (pid {pid}, version {}) and records the same history. Quit it, then start wayloded again",
+                        owner.version.as_deref().unwrap_or("unknown"),
+                    );
+                    waylode_lib::procguard::exit(3);
+                }
+                Err(reason) => {
+                    log::error!(target: "wayloded", "whether the old gitpulsed still runs could not be checked, so nothing runs: {reason}");
                     waylode_lib::procguard::exit(1);
                 }
-                Some(dir) => {
-                    match waylode_lib::daemon_lock::acquire(&dir, env!("CARGO_PKG_VERSION")) {
-                        waylode_lib::daemon_lock::Acquire::Held(lock) => lock,
-                        waylode_lib::daemon_lock::Acquire::Occupied(owner) => {
-                            log::error!(
-                                target: "wayloded",
-                                "another wayloded already runs for this profile (pid {}, version {}); not starting a second",
-                                owner.pid.map_or("unknown".into(), |pid| pid.to_string()),
-                                owner.version.as_deref().unwrap_or("unknown"),
-                            );
-                            waylode_lib::procguard::exit(3);
-                        }
-                        waylode_lib::daemon_lock::Acquire::Unavailable(reason) => {
-                            log::error!(target: "wayloded", "the daemon lock could not be taken, so nothing runs: {reason}");
-                            waylode_lib::procguard::exit(1);
-                        }
-                    }
+            }
+            let _daemon = match waylode_lib::daemon_lock::acquire_in(
+                &waylode_lib::daemon_lock::default_dirs(),
+                waylode_lib::daemon_lock::LOCK_FILE,
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                waylode_lib::daemon_lock::Acquire::Held(lock) => lock,
+                waylode_lib::daemon_lock::Acquire::Occupied(owner) => {
+                    log::error!(
+                        target: "wayloded",
+                        "another wayloded already runs for this profile (pid {}, version {}); not starting a second",
+                        owner.pid.map_or("unknown".into(), |pid| pid.to_string()),
+                        owner.version.as_deref().unwrap_or("unknown"),
+                    );
+                    waylode_lib::procguard::exit(3);
+                }
+                waylode_lib::daemon_lock::Acquire::Unavailable(reason) => {
+                    log::error!(target: "wayloded", "the daemon lock could not be taken, so nothing runs: {reason}");
+                    waylode_lib::procguard::exit(1);
                 }
             };
             waylode_lib::ledger::enable_write_batching();
+            // Not for one cycle: the process would end in the middle of it.
+            if !config.once {
+                waylode_lib::hooks::pre_push::settle_hooks_folders_in_background();
+            }
             let mut cycle = 0u64;
             loop {
                 cycle += 1;

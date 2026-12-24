@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { AgreedRestack, RestackRecord, StackRestack } from "../workbench/postLandRestack";
 import type { RebaseRangeCommit, RebaseStep } from "../rebase/planner";
 import type { CommitSignatureCheck } from "../pulse/types";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
@@ -11,7 +12,7 @@ import { featureStore } from "../features/featureStore";
 import { formatErrorRaw } from "../ui/formatError";
 import { describeError, mirrorUserFacingError } from "../ui/copy/describeFailure";
 import { diagnostics } from "../diagnostics/diagnostics";
-import { harnessStore } from "./harnessStore";
+import { harnessStore, type Guarded } from "./harnessStore";
 import { toastStore } from "./toastStore";
 import {
   type BranchInfo,
@@ -48,6 +49,8 @@ import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
 import { type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
 import type { MergeMode } from "../branches/mergeSelection";
+import type { StashBackups, StashesBroughtBack, StashesCleared } from "../repos/stashBackup";
+import type { MovedByHand, Relocation } from "../worktrees/relocate";
 import {
   parseGitPreflight,
   type GitIdentity,
@@ -58,6 +61,7 @@ import {
   AUTO_FETCH_TICK_MS,
   createAutoFetchScheduler,
   loadAutoFetchPrefs,
+  movedAutoFetchPrefs,
   parseAutoFetchOutcome,
   saveAutoFetchPrefs,
   withAutoFetchSetting,
@@ -143,6 +147,7 @@ import {
   REPOSITORY_CHANGED,
   WORKTREE_ONLY,
 } from "../repos/mutationRunner";
+import type { DiscardFile, DiscardPlan, Discarded } from "../files/discardPreview";
 import { RestoreNeedsConfirmation } from "../repos/storeTypes";
 import type {
   CheckoutOutcome,
@@ -778,6 +783,29 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
 
   let autoFetchPrefs: AutoFetchPrefs = loadAutoFetchPrefs();
 
+  function keepAutoFetchPrefs(prefs: AutoFetchPrefs): void {
+    autoFetchPrefs = prefs;
+    try {
+      saveAutoFetchPrefs(autoFetchPrefs);
+    } catch (error) {
+      diagnostics.warn(
+        "autoFetch",
+        `couldn't save auto-fetch settings: ${formatErrorRaw(error)}`,
+      );
+    }
+  }
+
+  /** Hands on what a move or a repair answered, once auto-fetch follows it. */
+  function followedByAutoFetch(answer: unknown): unknown {
+    const done = (answer as Guarded<Relocation> | null)?.output;
+    const prefs = (done?.moved ?? []).reduce(
+      (kept, { from, to }) => movedAutoFetchPrefs(kept, from, to),
+      autoFetchPrefs,
+    );
+    if (prefs !== autoFetchPrefs) keepAutoFetchPrefs(prefs);
+    return answer;
+  }
+
   async function autoFetchRepo(path: string): Promise<AutoFetchOutcome> {
     const result = await invokeFn<unknown>("cmd_auto_fetch", { repoPath: path });
     recordPolicyVerdict(result, path);
@@ -895,19 +923,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { session, ...WORKTREE_ONLY },
       );
     },
-    stageSelectivePatch: async (filePatch: FilePatch, isStaging: boolean = true) => {
+    stageSelectivePatch: async (filePatch: FilePatch, isStaging: boolean, indexId: string) => {
       if (isStaging) {
         return runMutating(
           "stage-patch",
           filePatch.new_path,
-          (path) => invokeFn("cmd_stage_selective_patch", { repoPath: path, filePatch }),
+          (path) => invokeFn("cmd_stage_selective_patch", { repoPath: path, filePatch, indexId }),
           WORKTREE_ONLY,
         );
       } else {
         return runMutating(
           "unstage-patch",
           filePatch.new_path,
-          (path) => invokeFn("cmd_unstage_selective_patch", { repoPath: path, filePatch }),
+          (path) => invokeFn("cmd_unstage_selective_patch", { repoPath: path, filePatch, indexId }),
           WORKTREE_ONLY,
         );
       }
@@ -920,6 +948,27 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         filePath,
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
         { target, ...WORKTREE_ONLY },
+      ),
+    /** What discarding the target checkout's unstaged changes would take. */
+    previewDiscard: async (newOnly: boolean, target: MutationTarget): Promise<DiscardPlan> => {
+      const session = resolveTarget(target);
+      if (!session) throw new Error(REPOSITORY_CHANGED);
+      return invokeFn<DiscardPlan>("cmd_preview_discard", { repoPath: session.path, newOnly });
+    },
+    /**
+     * Discards exactly the files of a preview, into one stash entry. The whole
+     * repository is read again afterwards, for the stash list.
+     */
+    discardChangesBatch: async (shown: DiscardFile[], target?: MutationTarget | null) =>
+      runMutating<Discarded>(
+        "discard",
+        shown.length === 1 ? shown[0].path : `${shown.length} files`,
+        (path) =>
+          invokeFn("cmd_discard_changes_batch", {
+            repoPath: path,
+            files: shown.map(({ path, token }) => ({ path, token })),
+          }),
+        { target },
       ),
     restoreFileFromCommit: async (
       commitId: string,
@@ -1071,6 +1120,24 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           expectedOid: entry.oid,
         }),
       ),
+    /** Clears the list exactly as `entries` showed it, after a backup. */
+    stashClear: async (entries: readonly StashEntry[], target?: MutationTarget | null) =>
+      runMutating<StashesCleared>(
+        "stash-clear",
+        "all stashes",
+        (path) =>
+          invokeFn("cmd_stash_clear", { repoPath: path, expectedOids: entries.map((entry) => entry.oid) }),
+        { target },
+      ),
+    stashBringBack: async (reference: string) =>
+      runMutating<StashesBroughtBack>("stash-bring-back", reference, (path) =>
+        invokeFn("cmd_stash_bring_back", { repoPath: path, reference }),
+      ),
+    stashBackups: async (): Promise<StashBackups> => {
+      const session = activeSession();
+      if (!session) throw new Error("No repository is open.");
+      return invokeFn<StashBackups>("cmd_stash_backups", { repoPath: session.path });
+    },
     stashShow: async (oid: string): Promise<DiffPayload> => {
       const session = activeSession();
       if (!session) throw new Error("No repository is open.");
@@ -1226,32 +1293,36 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         });
       }
     },
-    createFile: async (filePath: string, target?: MutationTarget | null) =>
+    // `repoPath` on create, move and delete names a checkout shown without
+    // being the tab in front (the explorer over another worktree); it wins
+    // over `target`.
+    createFile: async (filePath: string, target?: MutationTarget | null, repoPath?: string | null) =>
       runMutating(
         "create",
         filePath,
         (path) => invokeFn("cmd_create_file", { repoPath: path, filePath }),
         {
           target,
+          repoPath,
           expected: (err) => {
             const refusal = readFileWriteError(err);
             return refusal?.code === "already_exists" && refusal.path === filePath;
           },
         },
       ),
-    movePath: async (from: string, to: string, target?: MutationTarget | null) =>
+    movePath: async (from: string, to: string, target?: MutationTarget | null, repoPath?: string | null) =>
       runMutating(
         "move",
         `${from} → ${to}`,
         (path) => invokeFn("cmd_move_path", { repoPath: path, from, to }),
-        { target },
+        { target, repoPath },
       ),
-    deletePath: async (filePath: string, target?: MutationTarget | null) =>
+    deletePath: async (filePath: string, target?: MutationTarget | null, repoPath?: string | null) =>
       runMutating<DeleteOutcome>(
         "delete",
         filePath,
         (path) => invokeFn("cmd_delete_path", { repoPath: path, path: filePath }),
-        { target },
+        { target, repoPath },
       ),
     pruneWorktrees: async (target?: MutationTarget | null) =>
       runMutating(
@@ -1308,6 +1379,35 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           }),
         { target, expected: handled ? () => true : undefined },
       ),
+    restackBranch: async (
+      request: { branch: string; onto: string },
+      agreed: AgreedRestack,
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating<StackRestack>(
+        "restack",
+        `${request.branch} onto ${request.onto}`,
+        (path) =>
+          invokeFn("cmd_restack", {
+            repoPath: path,
+            branch: request.branch,
+            onto: request.onto,
+            agreed,
+          }),
+        { target, expected: handled ? () => true : undefined },
+      ),
+    undoPostLandRestack: async (
+      id: string,
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating<RestackRecord>(
+        "restack-undo",
+        `restack ${id}`,
+        (path) => invokeFn("cmd_undo_post_land_restack", { repoPath: path, id }),
+        { target, expected: handled ? () => true : undefined },
+      ),
     removeWorktree: async (
       targetPath: string,
       force: boolean,
@@ -1341,6 +1441,44 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         "worktree-unlock",
         targetPath,
         (path) => invokeFn("cmd_unlock_worktree", { repoPath: path, targetPath }),
+        { target, expected: handled ? () => true : undefined },
+      ),
+    moveWorktree: async (
+      sourcePath: string,
+      destinationPath: string,
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating<Relocation>(
+        "worktree-move",
+        `${sourcePath} → ${destinationPath}`,
+        async (path) =>
+          followedByAutoFetch(
+            await invokeFn("cmd_move_worktree", { repoPath: path, sourcePath, destinationPath }),
+          ),
+        {
+          target,
+          expected: handled ? () => true : undefined,
+          // The tab this was asked in may be the worktree that is gone from there.
+          skipRefresh: target?.path === sourcePath,
+        },
+      ),
+    repairWorktree: async (
+      request: { moved: MovedByHand | null; getsGitFile: string[] },
+      target?: MutationTarget | null,
+      handled: boolean = false,
+    ) =>
+      runMutating<Relocation>(
+        "worktree-repair",
+        request.moved ? request.moved.now_at : "worktree links",
+        async (path) =>
+          followedByAutoFetch(
+            await invokeFn("cmd_repair_worktree", {
+              repoPath: path,
+              moved: request.moved,
+              getsGitFile: request.getsGitFile,
+            }),
+          ),
         { target, expected: handled ? () => true : undefined },
       ),
     worktreeMergeTeardown: async (
@@ -1571,17 +1709,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     gitPreflight: async (): Promise<GitPreflight> =>
       parseGitPreflight(await invokeFn<unknown>("cmd_git_preflight", {})),
     autoFetchSetting: (path: string): AutoFetchSetting | null => autoFetchPrefs[path] ?? null,
-    setAutoFetch: (path: string, setting: AutoFetchSetting) => {
-      autoFetchPrefs = withAutoFetchSetting(autoFetchPrefs, path, setting);
-      try {
-        saveAutoFetchPrefs(autoFetchPrefs);
-      } catch (error) {
-        diagnostics.warn(
-          "autoFetch",
-          `couldn't save auto-fetch settings: ${formatErrorRaw(error)}`,
-        );
-      }
-    },
+    setAutoFetch: (path: string, setting: AutoFetchSetting) =>
+      keepAutoFetchPrefs(withAutoFetchSetting(autoFetchPrefs, path, setting)),
     startAutoFetch: (): (() => void) => {
       const scheduler = createAutoFetchScheduler({
         prefs: () => autoFetchPrefs,

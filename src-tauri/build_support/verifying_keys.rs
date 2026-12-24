@@ -3,22 +3,24 @@
 
 //! Build-time parser and Rust code generator for `WAYLODE_SIDECAR_VERIFYING_KEYS`.
 //!
-//! Kept dependency-free (`std` only) so `src-tauri/build.rs` adds zero crates to
-//! `[build-dependencies]` and both `build.rs` and unit tests in `release.rs`
-//! exercise the exact same strict validation logic.
+//! `std` only, so `build.rs` needs no crate for it and this file's tests also run
+//! on their own: `rustc --edition 2021 --test build_support/verifying_keys.rs`.
 //!
-//! Format of `WAYLODE_SIDECAR_VERIFYING_KEYS`:
-//!   - Optional: when unset or whitespace-only, generates an empty slice `&[]`
-//!     so local and fork builds remain unpinned and fail closed on remote
-//!     signed-manifest fetches.
-//!   - Non-empty: one or more labeled `<id>=<key>` entries separated by commas
-//!     and/or newlines, where `<id>` is `[A-Za-z0-9._-]{1,64}` and `<key>` is
-//!     either a 64-character hex string or a strict RFC 4648 base64 string
-//!     encoding an exact 32-byte raw Ed25519 public verifying key.
-//!   - Never accepts private key material (PEM blocks or 64-byte keypairs).
+//! The variable is empty (a build that cannot check signed helper downloads) or
+//! holds `<id>=<key>` entries separated by commas or newlines. An id is
+//! `[A-Za-z0-9._-]{1,64}`; a key is a raw 32-byte Ed25519 public key as 64 hex
+//! digits or as base64. `scripts/sidecar-verifying-keys.mjs` reads the same
+//! format, and `verifying_keys.cases.txt` holds both readers to it.
+//!
+//! No error repeats what was in the variable: it ends up in a public build log,
+//! and a private key pasted by mistake must not be printed there again.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+
+/// What to do about a private key in the variable, worded as in the script.
+const LEAKED: &str = "STOP: GitHub shows variables in public logs, so treat that private key as \
+     leaked. Delete the variable and make a new key pair";
 
 /// Maximum allowed length of a key identifier label.
 const MAX_KEY_ID_LEN: usize = 64;
@@ -30,27 +32,21 @@ pub struct ParsedVerifyingKey {
     pub bytes: [u8; 32],
 }
 
-/// Parses `WAYLODE_SIDECAR_VERIFYING_KEYS` into a list of validated 32-byte
-/// Ed25519 public verifying keys.
-///
-/// Empty or whitespace-only input returns `Ok(Vec::new())`. Any non-empty input
-/// with malformed syntax, invalid encoding, wrong byte length, private key
-/// material, all-zero key bytes, or duplicate IDs/keys fails closed with `Err`.
+/// Parses `WAYLODE_SIDECAR_VERIFYING_KEYS`. Empty or whitespace-only input is no
+/// key; anything else must be entirely well formed.
 pub fn parse_verifying_keys(raw: &str) -> Result<Vec<ParsedVerifyingKey>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-
     if trimmed.contains("PRIVATE KEY") {
-        return Err(
-            "refusing private key material in WAYLODE_SIDECAR_VERIFYING_KEYS; only 32-byte Ed25519 public verifying keys are allowed"
-                .to_string(),
-        );
+        return Err(format!(
+            "it holds a private key; only public keys belong here. {LEAKED}"
+        ));
     }
     if trimmed.contains("BEGIN PUBLIC KEY") {
         return Err(
-            "WAYLODE_SIDECAR_VERIFYING_KEYS expects labeled raw 32-byte base64 or 64-char hex keys (`id=<key>`), not SPKI PEM"
+            "it holds a PEM block; write each key as `<id>=<32 raw bytes in base64 or hex>`"
                 .to_string(),
         );
     }
@@ -58,115 +54,66 @@ pub fn parse_verifying_keys(raw: &str) -> Result<Vec<ParsedVerifyingKey>, String
     let mut parsed = Vec::new();
     let mut seen_ids = BTreeSet::new();
     let mut seen_keys = BTreeSet::new();
-
-    for (line_idx, raw_line) in trimmed.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
+    let entries = trimmed
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .flat_map(|line| line.split(','));
+    for (index, raw_entry) in entries.enumerate() {
+        let fail = |what: &str| format!("entry {}: {what}", index + 1);
+        let (id, key) = raw_entry
+            .split_once('=')
+            .ok_or_else(|| fail("must be written as `<id>=<base64-or-hex>`"))?;
+        let (id, key) = (id.trim(), key.trim());
+        if id.is_empty()
+            || id.len() > MAX_KEY_ID_LEN
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(fail("the id must be 1 to 64 of A-Z a-z 0-9 . _ -"));
         }
-        for raw_entry in line.split(',') {
-            let entry = raw_entry.trim();
-            if entry.is_empty() {
-                return Err(format!(
-                    "WAYLODE_SIDECAR_VERIFYING_KEYS has an empty entry on line {}",
-                    line_idx + 1
-                ));
-            }
-            let (raw_id, raw_key) = entry.split_once('=').ok_or_else(|| {
-                format!(
-                    "WAYLODE_SIDECAR_VERIFYING_KEYS entry {entry:?} must be labeled as `<id>=<base64-or-hex>`"
-                )
-            })?;
-            let id = raw_id.trim();
-            validate_key_id(id)?;
-            if !seen_ids.insert(id.to_string()) {
-                return Err(format!(
-                    "WAYLODE_SIDECAR_VERIFYING_KEYS contains duplicate key id {id:?}"
-                ));
-            }
-
-            let key_str = raw_key.trim();
-            let bytes = decode_ed25519_public_key_bytes(id, key_str)?;
-            if bytes == [0u8; 32] {
-                return Err(format!(
-                    "WAYLODE_SIDECAR_VERIFYING_KEYS key {id:?} must not be all-zero bytes"
-                ));
-            }
-            if !seen_keys.insert(bytes) {
-                return Err(format!(
-                    "WAYLODE_SIDECAR_VERIFYING_KEYS key {id:?} duplicates key material already registered under another id"
-                ));
-            }
-
-            parsed.push(ParsedVerifyingKey {
-                id: id.to_string(),
-                bytes,
-            });
+        let bytes = decode_public_key(key).map_err(|what| fail(&what))?;
+        if bytes == [0u8; 32] {
+            return Err(fail("the key is all zeros"));
         }
+        if !seen_ids.insert(id.to_string()) {
+            return Err(fail("the id is already used"));
+        }
+        if !seen_keys.insert(bytes) {
+            return Err(fail("the key is already listed under another id"));
+        }
+        parsed.push(ParsedVerifyingKey {
+            id: id.to_string(),
+            bytes,
+        });
     }
-
     Ok(parsed)
 }
 
-fn validate_key_id(id: &str) -> Result<(), String> {
-    if id.is_empty() {
-        return Err("WAYLODE_SIDECAR_VERIFYING_KEYS key id must not be empty".to_string());
-    }
-    if id.len() > MAX_KEY_ID_LEN {
-        return Err(format!(
-            "WAYLODE_SIDECAR_VERIFYING_KEYS key id {id:?} exceeds {MAX_KEY_ID_LEN} bytes"
-        ));
-    }
-    if !id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+fn decode_public_key(raw: &str) -> Result<[u8; 32], String> {
+    let decoded = if raw.len().is_multiple_of(64)
+        && !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return Err(format!(
-            "WAYLODE_SIDECAR_VERIFYING_KEYS key id {id:?} contains invalid characters (allowed: [A-Za-z0-9._-])"
-        ));
+        decode_hex(raw)
+    } else {
+        decode_base64_strict(raw)
     }
-    Ok(())
-}
-
-fn decode_ed25519_public_key_bytes(id: &str, raw: &str) -> Result<[u8; 32], String> {
-    if raw.is_empty() {
-        return Err(format!(
-            "WAYLODE_SIDECAR_VERIFYING_KEYS key {id:?} has an empty key value"
-        ));
-    }
-    if raw.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err(format!(
-            "WAYLODE_SIDECAR_VERIFYING_KEYS key {id:?} must not contain whitespace"
-        ));
-    }
-
-    // 64 ASCII hex chars -> 32 raw bytes.
-    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return decode_hex_32(id, raw);
-    }
-
-    // Reject 128-char hex (64-byte keypair) with an explicit security error.
-    if raw.len() == 128 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!(
-            "WAYLODE_SIDECAR_VERIFYING_KEYS key {id:?} is 64 hex-encoded bytes (looks like a private keypair; expected 32-byte public key)"
-        ));
-    }
-
-    let decoded = decode_base64_strict(raw).map_err(|reason| {
-        format!("WAYLODE_SIDECAR_VERIFYING_KEYS key {id:?} is not valid 64-char hex or base64: {reason}")
-    })?;
+    .ok_or("the key is neither 64 hex digits nor base64 of 32 bytes")?;
     if decoded.len() == 64 {
         return Err(format!(
-            "WAYLODE_SIDECAR_VERIFYING_KEYS key {id:?} decoded to 64 bytes (looks like a private keypair; expected 32-byte public key)"
+            "64 bytes look like a private key pair; a public key has 32. {LEAKED}"
         ));
     }
-    let arr: [u8; 32] = decoded.try_into().map_err(|v: Vec<u8>| {
-        format!(
-            "WAYLODE_SIDECAR_VERIFYING_KEYS key {id:?} must decode to exactly 32 bytes, got {}",
-            v.len()
-        )
-    })?;
-    Ok(arr)
+    if decoded.len() == 48 {
+        return Err(format!(
+            "48 bytes look like a private key file; a public key has 32. {LEAKED}"
+        ));
+    }
+    let length = decoded.len();
+    decoded
+        .try_into()
+        .map_err(|_| format!("a public key has 32 bytes, this one has {length}"))
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -178,24 +125,11 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_hex_32(id: &str, hex: &str) -> Result<[u8; 32], String> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
-        return Err(format!(
-            "WAYLODE_SIDECAR_VERIFYING_KEYS key {id:?} hex must be 64 characters"
-        ));
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = hex_nibble(bytes[2 * i]).ok_or_else(|| {
-            format!("WAYLODE_SIDECAR_VERIFYING_KEYS key {id:?} contains non-hex character")
-        })?;
-        let lo = hex_nibble(bytes[2 * i + 1]).ok_or_else(|| {
-            format!("WAYLODE_SIDECAR_VERIFYING_KEYS key {id:?} contains non-hex character")
-        })?;
-        out[i] = (hi << 4) | lo;
-    }
-    Ok(out)
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| Some((hex_nibble(pair[0])? << 4) | hex_nibble(*pair.get(1)?)?))
+        .collect()
 }
 
 fn b64_val(b: u8) -> Option<u8> {
@@ -209,50 +143,30 @@ fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Strict canonical RFC 4648 standard base64 decoder (requires `=` padding when
-/// length is a multiple of 4, rejects non-canonical trailing padding bits,
-/// whitespace, and invalid characters).
-fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
+/// Canonical, padded RFC 4648 base64; `None` for anything else, including
+/// non-zero bits behind the last byte.
+fn decode_base64_strict(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return Err(format!(
-            "base64 length must be a positive multiple of 4 (got {})",
-            bytes.len()
-        ));
+        return None;
     }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let chunks = bytes.len() / 4;
-    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = idx + 1 == chunks;
-        let c0 = b64_val(chunk[0]).ok_or_else(|| "invalid base64 character".to_string())?;
-        let c1 = b64_val(chunk[1]).ok_or_else(|| "invalid base64 character".to_string())?;
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
-                return Err("malformed base64 padding".to_string());
-            }
-            if (c1 & 0x0f) != 0 {
-                return Err("non-canonical trailing base64 bits".to_string());
-            }
-            out.push((c0 << 2) | (c1 >> 4));
-        } else if chunk[3] == b'=' {
-            if !is_last {
-                return Err("malformed base64 padding".to_string());
-            }
-            let c2 = b64_val(chunk[2]).ok_or_else(|| "invalid base64 character".to_string())?;
-            if (c2 & 0x03) != 0 {
-                return Err("non-canonical trailing base64 bits".to_string());
-            }
-            out.push((c0 << 2) | (c1 >> 4));
-            out.push((c1 << 4) | (c2 >> 2));
-        } else {
-            let c2 = b64_val(chunk[2]).ok_or_else(|| "invalid base64 character".to_string())?;
-            let c3 = b64_val(chunk[3]).ok_or_else(|| "invalid base64 character".to_string())?;
-            out.push((c0 << 2) | (c1 >> 4));
-            out.push((c1 << 4) | (c2 >> 2));
-            out.push((c2 << 6) | c3);
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2 {
+        return None;
+    }
+    let digits = &bytes[..bytes.len() - padding];
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for digit in digits {
+        buffer = (buffer << 6) | u32::from(b64_val(*digit)?);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
         }
     }
-    Ok(out)
+    (buffer == 0).then_some(out)
 }
 
 /// Renders the Rust source file included by `src/tool_install/release.rs` that
@@ -261,18 +175,9 @@ pub fn render_verifying_keys_rs(keys: &[ParsedVerifyingKey]) -> String {
     let mut out = String::new();
     out.push_str("// @generated by src-tauri/build.rs from WAYLODE_SIDECAR_VERIFYING_KEYS.\n");
     out.push_str("// Do not edit by hand.\n\n");
-    out.push_str(
-        "/// Compiled-in production Ed25519 verifying keys (active and optional rotation\n",
-    );
-    out.push_str("/// keys) for `waylode-sidecar-manifest.json`, injected at build time from\n");
-    out.push_str("/// `WAYLODE_SIDECAR_VERIFYING_KEYS`.\n");
-    out.push_str("///\n");
-    out.push_str(
-        "/// Empty on local/fork builds where `WAYLODE_SIDECAR_VERIFYING_KEYS` is unset;\n",
-    );
-    out.push_str(
-        "/// remote signed-manifest resolution fails closed without network requests when empty.\n",
-    );
+    out.push_str("/// Public keys that may sign `waylode-sidecar-manifest.json`: the only trust\n");
+    out.push_str("/// root for it. Empty when the build was given none; such a build fetches no\n");
+    out.push_str("/// signed manifest at all.\n");
     if keys.is_empty() {
         out.push_str(
             "pub const PRODUCTION_SIDECAR_VERIFYING_KEYS: &[SidecarVerifyingKey] = &[];\n",
@@ -300,4 +205,81 @@ pub fn render_verifying_keys_rs(keys: &[ParsedVerifyingKey]) -> String {
     }
     out.push_str("];\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_the_shared_cases_say() {
+        let mut seen = (0, 0);
+        for line in include_str!("verifying_keys.cases.txt").lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (verdict, input) = line.split_once('|').expect("verdict|input");
+            let result = parse_verifying_keys(&input.replace("\\n", "\n").replace("\\k", "KEY"));
+            if let Ok(count) = verdict.parse::<usize>() {
+                seen.0 += 1;
+                assert_eq!(result.expect(line).len(), count, "{line}");
+            } else {
+                seen.1 += 1;
+                assert_eq!(verdict, "reject", "{line}");
+                assert!(result.is_err(), "{line}");
+            }
+        }
+        assert!(seen.0 >= 5 && seen.1 >= 15, "{seen:?}");
+    }
+
+    #[test]
+    fn hex_and_base64_name_the_same_bytes() {
+        let bytes: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let base64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        for key in [hex, base64] {
+            let parsed = parse_verifying_keys(&format!("a={key}")).unwrap();
+            assert_eq!(parsed[0].bytes, bytes);
+        }
+    }
+
+    #[test]
+    fn an_error_never_repeats_the_value() {
+        // Made up, in parts so that a secret scan does not take it for a key.
+        let secret = concat!("q83vEjRW", "eJCrze8S", "NFZ4kKvN", "7xI0VniQ", "q83vEjRW", "eJA=");
+        let seed = secret.trim_end_matches('=');
+        for raw in [
+            secret.to_string(),
+            seed.to_string(),
+            format!("{secret},{secret}"),
+            format!("a={secret}{secret}"),
+            format!("bad id={secret}"),
+            format!("a={secret},a={secret}"),
+            format!("-----BEGIN PRIVATE KEY-----\n{secret}\n-----END PRIVATE KEY-----"),
+        ] {
+            let error = parse_verifying_keys(&raw).unwrap_err();
+            assert!(!error.contains(&seed[..8]), "{error}");
+        }
+    }
+
+    #[test]
+    fn renders_every_key_and_an_empty_table() {
+        let none = render_verifying_keys_rs(&[]);
+        assert!(none.contains(
+            "pub const PRODUCTION_SIDECAR_VERIFYING_KEYS: &[SidecarVerifyingKey] = &[];"
+        ));
+        let two = render_verifying_keys_rs(&[
+            ParsedVerifyingKey {
+                id: "old".into(),
+                bytes: [0xa1; 32],
+            },
+            ParsedVerifyingKey {
+                id: "new".into(),
+                bytes: [0xb2; 32],
+            },
+        ]);
+        assert!(two.contains("id: \"old\"") && two.contains("id: \"new\""));
+        assert_eq!(two.matches("0xa1,").count(), 32);
+        assert_eq!(two.matches("0xb2,").count(), 32);
+    }
 }

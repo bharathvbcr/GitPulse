@@ -226,6 +226,9 @@ pub(crate) fn measure_diff_stat_inprocess(dir: &Path) -> Result<GixShortstat, Co
     if index.is_sparse() || index.link().is_some() {
         return Ok(GixShortstat::Fallback("split_or_sparse_index"));
     }
+    if super::gix_status::tracks_database(&index) {
+        return Ok(GixShortstat::Fallback("database_file"));
+    }
 
     let Ok(platform) = repo.status(gix::progress::Discard) else {
         return Ok(GixShortstat::Fallback("status_platform"));
@@ -727,26 +730,7 @@ mod tests {
     use crate::engine::git_cli::git_text;
     use crate::engine::process::spawn_labels_during;
     use crate::engine::worktree::{measure_diff_stat, parse_shortstat};
-    use crate::procguard::LockedSpawn;
-
-    fn git_in(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output_locked()
-            .expect("git command");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    use crate::test_support::git_in;
 
     fn init_trusted_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");

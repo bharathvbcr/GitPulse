@@ -17,6 +17,7 @@
     getExternalToolsStatus,
     installButtonLabel,
     installExternalTool,
+    prebuiltNote,
     setExternalToolDisabled,
     toolStatusSummary,
     type ExternalTool,
@@ -148,6 +149,10 @@
             {#if !row.install_ready && row.install_block}
               <div class="text-warn text-micro mt-0.5">
                 {row.install_block}
+              </div>
+            {:else if !compact && prebuiltNote(row)}
+              <div class="text-textMuted text-micro mt-0.5">
+                Ready-made download: {prebuiltNote(row)}
               </div>
             {/if}
           </div>

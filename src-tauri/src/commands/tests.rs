@@ -209,6 +209,53 @@ fn restore_readme_confirmed(root: &str, commit: &str) -> Result<(), crate::ipc_e
     Ok(())
 }
 
+fn confirm_discard(root: &str) -> Vec<crate::engine::discard::ShownFile> {
+    tauri::async_runtime::block_on(cmd_preview_discard(root.to_string(), false))
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|file| crate::engine::discard::ShownFile {
+            path: file.path,
+            token: file.token,
+        })
+        .collect()
+}
+
+#[test]
+fn batch_discard_runs_through_the_gate_and_is_never_shed_under_memory_pressure() {
+    use crate::sysload::{GovernorInput, Level};
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    std::fs::write(dir.path().join("README.md"), "# edited\n").unwrap();
+    let _pressed = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
+    let guarded = tauri::async_runtime::block_on(cmd_discard_changes_batch(
+        root.clone(),
+        confirm_discard(&root),
+    ))
+    .unwrap();
+    assert_eq!(guarded.output.discarded, 2);
+    assert_eq!(guarded.output.new_files, 1);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# t\n"
+    );
+    assert!(!dir.path().join("fresh.txt").exists());
+}
+
+#[test]
+fn discarding_a_folder_stashes_its_files_instead_of_cleaning_them() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    std::fs::create_dir(dir.path().join("new dir")).unwrap();
+    std::fs::write(dir.path().join("new dir/a.txt"), "a\n").unwrap();
+    tauri::async_runtime::block_on(cmd_discard_changes(root.clone(), "new dir".to_string()))
+        .unwrap();
+    assert!(!dir.path().join("new dir").exists());
+    assert!(dir.path().join("fresh.txt").exists());
+    let stashes = crate::engine::stash::list(&root).unwrap();
+    assert_eq!(stashes.entries.len(), 1);
+}
+
 #[test]
 fn restore_file_from_commit_is_never_shed_under_memory_pressure() {
     use crate::sysload::{GovernorInput, Level};
@@ -991,12 +1038,9 @@ fn many_task_scopes_authenticate_the_repository_once() {
     for id in ["T1", "T2", "T3"] {
         crate::tasks::plant_task::plant(&store, id, "in_progress", "{}");
     }
-    let listings = || {
-        crate::engine::process::spawn_log::spawns_in(&repo)
-            .iter()
-            .filter(|argv| argv.iter().any(|arg| arg == "worktree"))
-            .count()
-    };
+    // By either route: the listing is read in-process and starts no child.
+    use crate::engine::worktree::read_log;
+    let listings = || read_log::reads_of(read_log::Kind::Listing, &repo);
     let ids: Vec<String> = ["T1", "T2", "T3", "T2", "MISSING"]
         .iter()
         .map(|id| id.to_string())
@@ -1010,7 +1054,7 @@ fn many_task_scopes_authenticate_the_repository_once() {
 
     let before = listings();
     assert!(super::task_scopes(path, &[]).expect("empty").is_empty());
-    assert_eq!(listings(), before, "nothing asked, nothing spawned");
+    assert_eq!(listings(), before, "nothing asked, nothing read");
 
     let too_many: Vec<String> = (0..=crate::tasks::MAX_SCOPE_IDS)
         .map(|n| format!("T{n}"))
@@ -2188,6 +2232,155 @@ fn a_deep_branch_does_not_spend_the_commits_a_shallow_branch_needed() {
     assert!(got.walk_incomplete);
 }
 
+/// The same loops as in the tree's own tests, with everything older than the window:
+/// the search for a parent must not end at a branch that sits on the one it is for.
+#[test]
+fn a_record_that_points_upwards_is_passed_over_beyond_the_window() {
+    let parents: Vec<Vec<usize>> = (0..40)
+        .map(|at| if at == 0 { vec![] } else { vec![at] })
+        .collect();
+    let dates: Vec<i64> = (0..40).map(|at| 1_700_000_000 + at).collect();
+    let check = |refs: &[(&str, usize)], (backup, on): (&str, &str), want: &[(&str, &str)]| {
+        let refs: Vec<(String, usize)> = refs.iter().map(|(r, at)| (r.to_string(), *at)).collect();
+        let (_dir, repo) = dag_repo(&parents, &dates, &refs);
+        crate::engine::GitWriter::set_stack_parent(&repo, backup, on, None).unwrap();
+        let path = repo.to_str().unwrap();
+        let got = stack_hierarchy(path, 3, StackWalkBudget::PRODUCTION).unwrap();
+        for (branch, parent) in want {
+            assert_eq!(
+                parent_of(&got, branch).as_deref(),
+                Some(*parent),
+                "{branch}"
+            );
+        }
+        assert_eq!(got.unresolved_branches, 0);
+        assert!(!got.walk_incomplete);
+    };
+    check(
+        &[
+            ("main", 1),
+            ("a", 10),
+            ("bak", 20),
+            ("feat", 30),
+            ("child", 40),
+        ],
+        ("bak", "feat"),
+        &[
+            ("a", "main"),
+            ("feat", "a"),
+            ("bak", "feat"),
+            ("child", "feat"),
+        ],
+    );
+    // This one takes a second round: only once `x3` is on `x2` is `x1` out for `x2`.
+    check(
+        &[("main", 1), ("x1", 10), ("x2", 20), ("x3", 40)],
+        ("x1", "x3"),
+        &[("x3", "x2"), ("x2", "main"), ("x1", "x3")],
+    );
+}
+
+/// Everything is beyond the window, and `main` has moved on, so it is not below. Not
+/// knowing better, the first tree puts `feat/parent` on the backup beside it, and with
+/// that on `feat`. The search for what `feat` sits on then went past both, down to the
+/// first commit, and `feat` counted as settled on nothing: not mentioned when
+/// `feat/parent` landed, and not as unresolved either.
+#[test]
+fn a_branch_is_not_settled_on_nothing_for_lack_of_history() {
+    // 1 to 20 are common. Each stack is two commits on top, and `main` ten others.
+    let mut parents: Vec<Vec<usize>> = (0..20)
+        .map(|at| if at == 0 { vec![] } else { vec![at] })
+        .collect();
+    let mut refs = Vec::new();
+    for stack in ["a", "b"] {
+        parents.push(vec![20]);
+        let parent = parents.len();
+        parents.push(vec![parent]);
+        refs.push((format!("{stack}/parent"), parent));
+        refs.push((format!("{stack}-bak"), parent));
+        refs.push((format!("{stack}/top"), parent + 1));
+    }
+    for at in 0..10 {
+        parents.push(vec![if at == 0 { 10 } else { parents.len() }]);
+    }
+    refs.push(("main".to_string(), parents.len()));
+    let dates: Vec<i64> = (0..parents.len() as i64)
+        .map(|at| 1_700_000_000 + at)
+        .collect();
+    let (_dir, repo) = dag_repo(&parents, &dates, &refs);
+    for stack in ["a", "b"] {
+        let (backup, top) = (format!("{stack}-bak"), format!("{stack}/top"));
+        crate::engine::GitWriter::set_stack_parent(&repo, &backup, &top, None).unwrap();
+    }
+    let path = repo.to_str().unwrap();
+    let whole = stack_hierarchy(path, 1_000, StackWalkBudget::PRODUCTION).unwrap();
+    let got = stack_hierarchy(path, 3, StackWalkBudget::PRODUCTION).unwrap();
+    assert_eq!(tree_of(&got), tree_of(&whole));
+    for stack in ["a", "b"] {
+        let parent = |name: &str| parent_of(&got, &format!("{stack}{name}"));
+        assert_eq!(parent("/top"), Some(format!("{stack}/parent")));
+        assert_eq!(parent("-bak"), Some(format!("{stack}/top")));
+        assert_eq!(parent("/parent"), None, "`main` is not in its history");
+    }
+    assert_eq!(got.unresolved_branches, 0);
+
+    // The histories that are kept have a limit. The pass has 24 commits; two times 22
+    // are more than 30. What does not fit is counted, not settled.
+    let budget = StackWalkBudget {
+        max_commits: 30,
+        ..StackWalkBudget::PRODUCTION
+    };
+    let got = stack_hierarchy(path, 3, budget).unwrap();
+    assert_eq!(parent_of(&got, "a/top"), Some("a/parent".to_string()));
+    assert_eq!(parent_of(&got, "b/top"), None);
+    assert_eq!(got.unresolved_branches, 1);
+    assert!(got.walk_incomplete);
+}
+
+/// Many branches beyond the window, each with a backup recorded on it that the search
+/// has to go past. All of them are placed, in one round and one walk.
+#[test]
+fn many_backups_beyond_the_window_take_one_walk() {
+    let _held = crate::engine::ref_cache::retention();
+    const STACKS: usize = 200;
+    // Commit 1 is `main`. Then for each stack: `a`, its backup, and `feat` on top.
+    let mut parents = vec![vec![]];
+    let mut refs = vec![("main".to_string(), 1)];
+    let mut on_record = String::new();
+    for stack in 0..STACKS {
+        let first = parents.len() + 1;
+        parents.extend([vec![1], vec![first], vec![first + 1]]);
+        refs.push((format!("a{stack}"), first));
+        refs.push((format!("bak{stack}"), first + 1));
+        refs.push((format!("feat{stack}"), first + 2));
+        let entry = format!(r#""bak{stack}":{{"parent":"feat{stack}"}}"#);
+        on_record.push_str(if stack == 0 { "" } else { "," });
+        on_record.push_str(&entry);
+    }
+    let dates: Vec<i64> = (0..parents.len() as i64)
+        .map(|at| 1_700_000_000 + at)
+        .collect();
+    let (_dir, repo) = dag_repo(&parents, &dates, &refs);
+    let folder = repo.join(".git/gitpulse");
+    std::fs::create_dir_all(&folder).unwrap();
+    let stacks = format!(r#"{{"version":1,"branches":{{{on_record}}}}}"#);
+    std::fs::write(folder.join("stacks.json"), stacks).unwrap();
+
+    let before = crate::engine::process::spawn_log::spawns_in(&repo).len();
+    let path = repo.to_str().unwrap();
+    let got =
+        crate::engine::ref_cache::eager(|| stack_hierarchy(path, 3, StackWalkBudget::PRODUCTION))
+            .unwrap();
+    assert_eq!(first_parent_walks(&spawns_since(&repo, before)), 1);
+    assert_eq!(got.unresolved_branches, 0);
+    for stack in 0..STACKS {
+        let parent = |name: &str| parent_of(&got, &format!("{name}{stack}"));
+        assert_eq!(parent("feat"), Some(format!("a{stack}")));
+        assert_eq!(parent("bak"), Some(format!("feat{stack}")));
+        assert_eq!(parent("a"), Some("main".to_string()));
+    }
+}
+
 /// The kept answer of the pass must follow every way the branch set can
 /// change between ticks: a branch force-moved to an OLDER commit, a deleted
 /// branch, a new branch on an existing tip, and a pack-refs that rewrites the
@@ -2367,4 +2560,62 @@ fn the_app_ui_commands_still_post_as_a_person_at_hop_zero() {
     ))
     .expect("the inbox command accepts the person's name");
     assert_eq!(posted.message.hop, Some(0));
+}
+
+/// The desktop commands are the one way to a plan that ignores guessed
+/// dependencies. A call that names no policy gets the strict one, and a plan
+/// made with the other one is executed only by a call that names it too: with
+/// nothing to merge, that call gets as far as "the plan is empty".
+#[test]
+fn a_person_in_the_app_may_ignore_guessed_dependencies() {
+    use crate::github::orchestrate::{PrDependencyPolicy, PrRefusalCode};
+
+    let dir = repo_with_tracked_and_untracked();
+    let repo = dir.path().to_str().unwrap().to_string();
+    let plan = |policy: Option<PrDependencyPolicy>| {
+        tauri::async_runtime::block_on(cmd_github_pr_plan_dry_run(
+            repo.clone(),
+            Some("main".into()),
+            None,
+            None,
+            None,
+            policy,
+        ))
+        .expect("plan")
+    };
+    let strict = plan(None);
+    assert_eq!(strict.dependency_policy, PrDependencyPolicy::Strict);
+    assert_eq!(
+        plan(Some(PrDependencyPolicy::Strict)).plan_hash,
+        strict.plan_hash
+    );
+    let ignoring = plan(Some(PrDependencyPolicy::StackedOnly));
+    assert_eq!(ignoring.dependency_policy, PrDependencyPolicy::StackedOnly);
+    assert_ne!(ignoring.plan_hash, strict.plan_hash);
+
+    let refusal = |policy: Option<PrDependencyPolicy>| {
+        tauri::async_runtime::block_on(cmd_github_pr_execute_plan(
+            repo.clone(),
+            ignoring.plan_hash.clone(),
+            format!("approved {}", ignoring.plan_hash),
+            None,
+            Some("main".into()),
+            None,
+            None,
+            None,
+            policy,
+            None,
+            Some(0),
+            None,
+        ))
+        .expect("execute")
+        .refusal
+        .expect("nothing to merge, so always refused")
+        .code
+    };
+    assert_eq!(refusal(None), PrRefusalCode::PlanHashMismatch);
+    assert_eq!(
+        refusal(Some(PrDependencyPolicy::StackedOnly)),
+        PrRefusalCode::EmptyPlan
+    );
 }

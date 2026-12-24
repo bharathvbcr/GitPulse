@@ -20,11 +20,12 @@ import { fileURLToPath } from "node:url";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MAX_LCOV_BYTES = 512 * 1024 * 1024;
 const INTEGER = /^\d+$/;
+const NEGATIVE_INTEGER = /^-[1-9]\d*$/;
 
 /** @typedef {{ found: number, hit: number }} CoverageMetric */
 /** @typedef {{ startLine: number, sourceFile: string | null, dataLines: Map<number, { line: number, count: number }>, branches: Array<{ taken: number }>, lineFound: number | null, lineHit: number | null, branchFound: number | null, branchHit: number | null, functionFound: number | null, functionHit: number | null }} RawRecord */
 /** @typedef {{ sourceFile: string, lines: CoverageMetric, branches: CoverageMetric | null }} CoverageRecord */
-/** @typedef {{ records: CoverageRecord[], totals: { lines: CoverageMetric, branches: CoverageMetric | null }, branchRecords: number }} ParsedLcov */
+/** @typedef {{ records: CoverageRecord[], totals: { lines: CoverageMetric, branches: CoverageMetric | null }, branchRecords: number, notes: string[] }} ParsedLcov */
 /** @typedef {{ root: string, frontendPath: string | null, rustPath: string | null, frontendLines: number, frontendBranches: number, rustLines: number, rustBranches: number | null, help: boolean, json: boolean }} CliOptions */
 /** @typedef {{ ok: true, invalid: false, parsed: ParsedLcov } | { ok: false, invalid: true, error: string }} CheckedReport */
 
@@ -105,13 +106,27 @@ function parseDa(value, location) {
   };
 }
 
-/** @param {string} value @param {string} location @returns {{ taken: number }} */
-function parseBrda(value, location) {
+/**
+ * A negative taken count is read as 0, which is not covered, and noted.
+ *
+ * The V8 converter behind Vitest works out the missing `else` of an `if` by
+ * subtraction and can end below zero: `BRDA:385,45,1,-4` in a report of this
+ * repository. The producer does not count such a branch in BRH either, so
+ * reading it as 0 cannot lift a figure. Any other malformed text is rejected.
+ *
+ * @param {string} value @param {string} location @param {string[]} notes
+ * @returns {{ taken: number }}
+ */
+function parseBrda(value, location, notes) {
   const fields = value.split(",");
   if (fields.length !== 4 || fields[0] === "" || fields[1] === "" || fields[2] === "") {
     throw new Error(`${location}: BRDA must contain line, block, branch, and taken fields`);
   }
   if (fields[0] !== "-") parseNonNegativeInteger(fields[0], "BRDA line", location);
+  if (NEGATIVE_INTEGER.test(fields[3])) {
+    notes.push(`${location}: BRDA taken count ${fields[3]} is negative and read as 0, not covered`);
+    return { taken: 0 };
+  }
   // Same saturation case as DA counts: a taken count is an execution count.
   const taken = fields[3] === "-" ? 0 : parseExecutionCount(fields[3], "BRDA taken", location);
   return { taken };
@@ -207,7 +222,7 @@ function finishRecord(record, reportName, sourceFiles) {
  *
  * @param {string} source
  * @param {string} [reportName]
- * @returns {{ records: Array<{ sourceFile: string, lines: { found: number, hit: number }, branches: { found: number, hit: number } | null }>, totals: { lines: { found: number, hit: number }, branches: { found: number, hit: number } | null }, branchRecords: number }}
+ * @returns {{ records: Array<{ sourceFile: string, lines: { found: number, hit: number }, branches: { found: number, hit: number } | null }>, totals: { lines: { found: number, hit: number }, branches: { found: number, hit: number } | null }, branchRecords: number, notes: string[] }}
  */
 export function parseLcov(source, reportName = "<lcov>") {
   if (typeof source !== "string" || source.length === 0) {
@@ -218,6 +233,8 @@ export function parseLcov(source, reportName = "<lcov>") {
   /** @type {CoverageRecord[]} */
   const records = [];
   const sourceFiles = new Set();
+  /** @type {string[]} */
+  const notes = [];
   const lines = source.split("\n");
 
   const complete = () => {
@@ -271,7 +288,7 @@ export function parseLcov(source, reportName = "<lcov>") {
         record.lineHit = parseNonNegativeInteger(value, "LH", location);
         break;
       case "BRDA":
-        record.branches.push(parseBrda(value, location));
+        record.branches.push(parseBrda(value, `${location} (${record.sourceFile ?? "no SF yet"})`, notes));
         break;
       case "BRF":
         if (record.branchFound !== null) throw new Error(`${location}: duplicate BRF field`);
@@ -324,7 +341,7 @@ export function parseLcov(source, reportName = "<lcov>") {
       { found: 0, hit: 0 },
     );
   }
-  return { records, totals, branchRecords };
+  return { records, totals, branchRecords, notes };
 }
 
 /** @param {CoverageMetric} metric */
@@ -513,6 +530,9 @@ export function main(argv = process.argv.slice(2)) {
       console.error(`FAIL: ${report.label} invalid: ${checked.error}`);
       continue;
     }
+    if (!config.json) {
+      for (const note of checked.parsed.notes) console.log(`NOTE: ${report.label} ${note}`);
+    }
     const evaluation = evaluateCoverage(checked.parsed, report.thresholds);
     /** @type {Array<"lines" | "branches">} */
     const metricNames = ["lines", "branches"];
@@ -560,6 +580,7 @@ export function main(argv = process.argv.slice(2)) {
       path: report.path,
       ok: evaluation.failures.length === 0,
       metrics,
+      notes: checked.parsed.notes,
       failures: evaluation.failures,
     });
     for (const failure of evaluation.failures) {

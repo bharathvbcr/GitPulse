@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -65,7 +65,7 @@ describe("FileTreePanel source contracts", () => {
     const store = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "stores", "repoStore.ts"), "utf8");
     expect(store).toContain('"cmd_create_file"');
     expect(store).not.toContain("cmd_write_file_content");
-    expect(source).toContain("repoStore.createFile(path, target)");
+    expect(source).toContain("repoStore.createFile(path, scope.target, scope.repoPath)");
     expect(source).not.toContain("cmd_create_file");
     expect(source).not.toContain("cmd_write_file_content");
     expect(source).toContain("validate: (value) => newPathProblem(");
@@ -80,6 +80,16 @@ describe("FileTreePanel source contracts", () => {
     expect(discard).toContain("reportFailure(");
     expect(functionBody(source, "stageFile")).toContain("return await repoStore.stageFile(path);");
     expect(functionBody(source, "unstageFile")).toContain("return await repoStore.unstageFile(path);");
+  });
+
+  it("offers the batch discard only for the open checkout's changes, through the one flow", () => {
+    const batch = functionBody(source, "discardBatch");
+    expect(batch).toContain("runBatchDiscard({");
+    expect(batch).toContain("const shownPath = effectiveRepoPath;");
+    // A dock or a browsed folder shows no statuses, so no discard button either.
+    for (const count of ["discardableCount", "untrackedCount"]) {
+      expect(source).toMatch(new RegExp(`let ${count} = \\$derived\\(\\s*effectiveStatuses\\.filter`));
+    }
   });
 
   /**
@@ -220,7 +230,7 @@ describe("FileTreePanel source contracts", () => {
     const listIdx = openFolder.indexOf("await listFolderFiles(folderPath)");
     const guardIdx = openFolder.indexOf("if (!guard.isLive() || $currentRepoPath !== originRepo) return;");
     const setIdx = openFolder.indexOf("setExplorerBrowseFolder(");
-    const chooseIdx = openFolder.indexOf("chooseFile(fileName)");
+    const chooseIdx = openFolder.indexOf("chooseFile(fileName, line, column)");
     expect(listIdx).toBeGreaterThan(-1);
     expect(guardIdx).toBeGreaterThan(listIdx);
     expect(setIdx).toBeGreaterThan(guardIdx);
@@ -254,5 +264,149 @@ describe("FileTreePanel source contracts", () => {
     const pin = functionBody(source, "pinFile");
     expect(pin).toContain("if (isBrowseFolder && !supportsBrowseFolder)");
     expect(pin).toContain("requestPin(effectiveRepoPath, path)");
+  });
+
+  /**
+   * A panel over another worktree (`repoPath` override: the dock's tree, a
+   * terminal file pane) lists that worktree, so its create, rename and delete
+   * must run there. The same relative path in the repository in front is a
+   * different file, and an untracked one deleted by mistake is gone for good.
+   */
+  it("runs create, move and delete in the repository the panel shows, not the one in front", () => {
+    const scope = functionBody(source, "mutationScope");
+    expect(scope).toContain("if (isOverrideRepo) return repoPath ? { repo: repoPath, target: null, repoPath } : null;");
+    expect(scope.indexOf("isOverrideRepo")).toBeLessThan(scope.indexOf("$repoStore.currentPath"));
+
+    for (const name of ["createNewFile", "createNewFolder", "movePath", "deletePath"]) {
+      const body = functionBody(source, name);
+      expect(body, name).toContain("const scope = mutationScope();");
+      expect(body, name).not.toContain("$repoStore.currentPath");
+      expect(body, name).not.toContain("repoStore.captureTarget()");
+    }
+    const create = functionBody(source, "promptAndCreate");
+    expect(create).toContain("repoStore.createFile(path, scope.target, scope.repoPath)");
+    expect(create).not.toContain("$repoStore.currentPath");
+    expect(functionBody(source, "movePath")).toContain("repoStore.movePath(row.path, to, scope.target, scope.repoPath)");
+    expect(functionBody(source, "deletePath")).toContain("repoStore.deletePath(row.path, scope.target, scope.repoPath)");
+  });
+
+  it("words the delete confirmation from the shown worktree's own status and deletes nothing when it cannot be read", () => {
+    const del = functionBody(source, "deletePath");
+    expect(del).toContain("scope.repoPath === null ? untracked : await untrackedIn(repo)");
+    expect(del).toContain("files, lostForGood)");
+    const refused = del.indexOf("if (!lostForGood)");
+    expect(refused).toBeGreaterThan(-1);
+    expect(refused).toBeLessThan(del.indexOf("await askConfirm("));
+    expect(del.indexOf("await askConfirm(")).toBeLessThan(del.indexOf("repoStore.deletePath("));
+    expect(functionBody(source, "untrackedIn")).toContain('invoke<FileStatus[]>("cmd_get_status", { repoPath: repo })');
+  });
+
+  it("reports ignored files left by a delete on the worktree it ran in, not on the front repository", () => {
+    const del = functionBody(source, "deletePath");
+    const left = del.slice(del.indexOf("if (outcome?.left_behind)"));
+    expect(left).toContain("if (scope.repoPath === null) repoStore.setError(leftBehind);");
+    expect(left).toContain("else toastStore.warning(leftBehind);");
+    expect(del.match(/repoStore\.setError\(/g)).toHaveLength(1);
+  });
+
+  it("does not select a created or renamed path in the front repository's store for a worktree shown by override", () => {
+    const guard = functionBody(source, "chooseMutated");
+    expect(guard).toContain('if (overrideRepoPath !== null && typeof onSelectFile !== "function") return;');
+    expect(guard.indexOf("return;")).toBeLessThan(guard.indexOf("chooseFile(path)"));
+    expect(functionBody(source, "createNewFile")).toContain("chooseMutated(created, scope.repoPath);");
+    expect(functionBody(source, "movePath")).toContain('if (row.kind === "file") chooseMutated(to, scope.repoPath);');
+  });
+
+  it("offers no index action or discard on a worktree shown by override", () => {
+    for (const name of ["stageFile", "unstageFile", "discardFile"]) {
+      const body = functionBody(source, name);
+      const guard = body.indexOf("if (isOverrideRepo) return;");
+      expect(guard, name).toBeGreaterThan(-1);
+      expect(guard, name).toBeLessThan(body.indexOf("repoStore."));
+    }
+  });
+
+  it("opens nothing from another worktree's row in the repository in front", () => {
+    // The store's selection, the diff tab and blame read the repository in
+    // front, where the same relative path is a different file.
+    for (const name of ["chooseFile", "openHtmlInMode", "openSvgInMode"]) {
+      const body = functionBody(source, name);
+      const guard = body.indexOf("if (unopenable())");
+      expect(guard, name).toBeGreaterThan(-1);
+      expect(guard, name).toBeLessThan(body.indexOf("repoStore.selectFilePath(path)"));
+    }
+    expect(source).toContain('const unopenable = () => isOverrideRepo && typeof onSelectFile !== "function";');
+    const block = source.slice(source.indexOf("{#if !isOverrideRepo}"), source.indexOf("Rename or move…"));
+    expect(block).toContain("View in diff tab");
+    expect(block).toContain("View Git blame");
+    expect(source).toContain("if (!isOverrideRepo) repoStore.setActiveTab('code', 'explorer');");
+    expect(source.match(/setActiveTab\('(history', 'diff|code', 'blame)'\)/g)).toHaveLength(2);
+  });
+
+  it("reloads another worktree's listing after a delete that failed", () => {
+    const del = functionBody(source, "deletePath");
+    const failed = del.slice(del.indexOf(`if (!reportFailure(deleted`), del.indexOf("const outcome"));
+    expect(failed).toContain("if (scope.repoPath !== null && stillShowing(scope)) await loadFiles(repo, true);");
+  });
+
+  it("closes the row menu when the panel starts showing another checkout", () => {
+    expect(source).toMatch(/effectiveRepoPath;\n\s*untrack\(\(\) => closeContextMenu\(\)\);/);
+  });
+
+  /**
+   * `src/a.rs:40` typed in a docked explorer opened the file at its top. The
+   * tree put the line in the shared reveal slot with no viewer named, and a
+   * pane's viewer collects only requests made for itself, so the line stayed
+   * behind for the Code page to pick up. The line now goes with the file to
+   * whoever opens it.
+   */
+  it("hands a typed line to the host that opens the file, and to the shared slot only for the Code page", () => {
+    const choose = functionBody(source, "chooseFile");
+    expect(choose).toContain("onSelectFile(path, line, column);");
+    // Two Code-page routes, each with its own (unscoped) request; the host route has none.
+    expect(choose.match(/requestReveal\(path, line, column\);\n\s+repoStore\.selectFilePath\(path\);/g)).toHaveLength(2);
+    expect(choose.match(/requestReveal\(/g)).toHaveLength(2);
+    // No caller leaves a request in the slot before choosing: the line is an argument.
+    expect(source).not.toMatch(/requestReveal\([^;]*;\s*(\}\s*)?(clearNames\(\);\s*)?chooseFile\(/);
+    expect(functionBody(source, "openFolderBrowse")).toContain("if (fileName) chooseFile(fileName, line, column);");
+    expect(functionBody(source, "submitExternalPath")).toContain("chooseFile(target.relativeToGitRoot, intent.line, intent.column);");
+    const submitName = functionBody(source, "submitNameSearch");
+    // The line is read before the field it comes from is cleared.
+    expect(submitName).toMatch(/const \{ line, column \} = pathIntent;\n\s+clearNames\(\);\n\s+chooseFile\(exactFile, line, column\);/);
+    expect(submitName).toContain("chooseFile(immediateMatches[0], pathIntent?.line ?? null, pathIntent?.column ?? null);");
+
+    const rail = readFileSync(new URL("./ExplorerRail.svelte", import.meta.url), "utf8");
+    expect(rail).toContain("onSelectFile?: (path: string, line?: number | null, column?: number | null) => void;");
+    // The hosts this was written for; the test below finds every other one.
+    const pane = readFileSync(new URL("../TerminalFilePane.svelte", import.meta.url), "utf8");
+    expect(pane).toContain("onSelectFile={(p, line, col) => chooseFile(p, line ?? null, col ?? null)}");
+    const sidebar = readFileSync(new URL("../SidebarExplorerPane.svelte", import.meta.url), "utf8");
+    expect(sidebar).toContain("onSelectFile={(path, line, col) => void handleOpenFile(path, line ?? null, col ?? null)}");
+    const codePage = readFileSync(new URL("../FileViewer.svelte", import.meta.url), "utf8");
+    expect(codePage).toContain(
+      "revealRequest={$treeRevealRequest}\n      onSelectFile={(path, line, col) => openLinkedFile(path, line ?? null, col ?? null)}",
+    );
+  });
+
+  /** One host kept `(p) => open(p, null, null)` when the others learned about the line, and nothing said so. */
+  it("every component that shows the tree hands on the line it is given", () => {
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    const hosts: string[] = [];
+    for (const name of readdirSync(root, { recursive: true, encoding: "utf8" })) {
+      if (!name.endsWith(".svelte")) continue;
+      const text = readFileSync(join(root, name), "utf8");
+      for (const tag of text.matchAll(/<(?:ExplorerRail|FileTreePanel)\n([\s\S]*?)\n\s*\/?>/g)) {
+        const file = name.replaceAll("\\", "/");
+        hosts.push(file);
+        const handler = /^\s*(?:onSelectFile=\{(.*)\}|\{(onSelectFile)\})$/m.exec(tag[1]);
+        // The rail passes its own handler through as it is.
+        if (handler?.[2]) continue;
+        expect(handler?.[1], file).toMatch(/^\((\w+), line, col\) => (?:void )?\w+\(\1, line \?\? null, col \?\? null\)$/);
+      }
+      expect(text.match(/<(?:ExplorerRail|FileTreePanel)\b(?!\n)/g), `${name}: written on one line, which this test does not read`).toBeNull();
+    }
+    expect(hosts.map((file) => file.split("/").at(-1)).sort()).toEqual(
+      ["ExplorerRail.svelte", "FileViewer.svelte", "SidebarExplorerPane.svelte", "TerminalFilePane.svelte", "TerminalPanel.svelte"],
+    );
   });
 });

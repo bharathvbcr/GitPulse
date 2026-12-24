@@ -87,3 +87,22 @@ describe("extensionSlotRegistry", () => {
     expect(get(extensionSlotRegistry.settingsSections).map((s) => s.id)).toEqual(["ext-first"]);
   });
 });
+
+describe("extensionSlotRegistry refusals", () => {
+  beforeEach(() => extensionSlotRegistry.clear());
+
+  it("ignores a registration with no id, an unknown slot or no label, and its disposer changes nothing", () => {
+    extensionSlotRegistry.registerSettingsSection({ id: "kept", label: "Kept", summary: "", load: async () => ({}) as never });
+    const disposers = [
+      extensionSlotRegistry.register({ id: "", slot: "statusbar.left" } as never),
+      extensionSlotRegistry.register({ id: "x", slot: "nowhere" } as never),
+      extensionSlotRegistry.registerSettingsSection({ id: "kept", label: "" } as never),
+      extensionSlotRegistry.registerSettingsSection({ id: "", label: "No id" } as never),
+    ];
+    expect(get(extensionSlotRegistry.slots)).toEqual([]);
+    for (const dispose of disposers) dispose();
+    expect(get(extensionSlotRegistry.settingsSections).map((s) => s.id)).toEqual(["kept"]);
+    extensionSlotRegistry.unregister("kept");
+    expect(get(extensionSlotRegistry.settingsSections)).toEqual([]);
+  });
+});

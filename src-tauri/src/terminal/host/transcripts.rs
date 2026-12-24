@@ -45,6 +45,21 @@
 //! that run's files or as [`TranscriptRead::Reused`], never from another
 //! session's.
 //!
+//! **Redacted before it is saved.** What a program prints can hold a password or
+//! a token, and a saved copy outlives the terminal it was typed in. Output goes
+//! through the session's [`StreamRedactor`] on its way to the file, so a file
+//! holds what a masking read would show. An unfinished line is held in memory
+//! until it ends or the cursor moves (at most 16 KiB a session); a read of a
+//! running session includes it, and a host that is killed loses it. What this can
+//! miss is in `transcripts/stream_redact.rs`. Transcripts an older host
+//! left are not rewritten: they can still hold what it printed.
+//!
+//! **Encrypted at rest.** What a host writes is sealed (`transcripts/seal.rs`)
+//! under a key of the user's own, after redaction. There is no plain fallback:
+//! with no key a session's recording fails and a read says why, while the session
+//! itself runs on. Segments an older host wrote in the clear are read as they
+//! are. The segment bounds above are on the encrypted file.
+//!
 //! **How it ended is on disk too.** What a host knows only in memory is gone
 //! when it is, and a log that simply stops reads like a log that is complete.
 //! So closing a session appends [`ENDED`] to its newest segment, and a write
@@ -53,15 +68,22 @@
 //! the marker nor a note says its end may be missing (the host that wrote it
 //! died, or was killed, mid-session) instead of answering as if it were whole.
 
+mod seal;
+mod stream_redact;
+
+use self::seal::{KeyRing, KeySource, Refused, SealedWriter};
+use self::stream_redact::StreamRedactor;
 use crate::terminal::ring::Tap;
 use crate::terminal::{TranscriptRead, TranscriptTail, MAX_TRANSCRIPT_TAIL_BYTES};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
@@ -74,6 +96,12 @@ const ENDED: &[u8] = b"\r\n[gitpulse: transcript ends]\r\n";
 /// whose recording left no note: the host that wrote it did not get to close it.
 const UNCLOSED: &str =
     "the host that wrote this did not close it, so the end of the output may be missing";
+/// What a read says of a segment that stops inside a frame when no writer was in
+/// the middle of one: of a session's older segment, and of its newest.
+const CUT_SHORT_OLDER: &str =
+    "the older part of the saved output was cut short or changed, so some of it is missing from the middle";
+const CUT_SHORT: &str =
+    "the saved output was cut short or changed, so the end of it may be missing";
 /// Most bytes of a failure note, written or read.
 const NOTE_MAX: usize = 2048;
 /// Most bytes of a run id the host keeps beside a transcript, and compares. An
@@ -90,8 +118,13 @@ const GAP_TAIL: &[u8] = b" bytes of output were not recorded]";
 /// What each queued operation is counted as in addition to its bytes, so a
 /// flood of tiny chunks cannot grow the queue past its bound.
 const OP_COST: usize = 64;
+/// Most output the writer joins into one write.
+const WRITE_MAX: usize = 32 * 1024;
 /// How long a read waits for the writer to catch up with what it was given.
 const SETTLE_DEADLINE: Duration = Duration::from_secs(2);
+/// How long a read waits for the operation the writer is on, to take the file,
+/// what is held back and the count of both from one moment.
+const STEP_DEADLINE: Duration = Duration::from_millis(500);
 /// How long an idle writer holding unsynced output waits before syncing it.
 const SYNC_EVERY: Duration = Duration::from_secs(5);
 /// Most entries one directory scan looks at.
@@ -99,11 +132,15 @@ const MAX_SCANNED: usize = 16 * 1024;
 /// How often a read starts over when a rotation lands between its two opens.
 const READ_ATTEMPTS: usize = 3;
 const MIN_SEGMENT_BYTES: u64 = 256;
+/// Largest segment a read takes into memory. A host's own are far smaller.
+const MAX_SEGMENT_FILE: u64 = 64 * 1024 * 1024;
+/// How long a read waits for a host that just started to load its key.
+const KEY_DEADLINE: Duration = Duration::from_secs(2);
 
 /// How much a host keeps.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Limits {
-    /// Most bytes in one segment; a session keeps at most two.
+    /// Most bytes in one segment's file; a session keeps at most two.
     pub segment_bytes: u64,
     /// Most bytes in the directory, running sessions aside.
     pub total_bytes: u64,
@@ -137,7 +174,8 @@ enum Op {
     /// its id is replaced, unless it was another run's: that one is kept
     /// under a name of its own.
     Open(String, Option<String>),
-    Data(String, Vec<u8>),
+    /// Output, and how wide the terminal was as it was printed.
+    Data(String, Vec<u8>, u16),
     Gap(String, u64),
     /// The session ended: sync and release its file.
     Close(String),
@@ -149,7 +187,7 @@ impl Op {
     fn session(&self) -> &str {
         match self {
             Op::Open(session, _)
-            | Op::Data(session, _)
+            | Op::Data(session, ..)
             | Op::Gap(session, _)
             | Op::Close(session)
             | Op::Discard(session) => session,
@@ -157,9 +195,13 @@ impl Op {
     }
 }
 
+/// Why a session's recording ended, when writing it panicked.
+const WRITER_PANICKED: &str =
+    "the transcript writer stopped unexpectedly, so later output is not here";
+
 /// The operations the writer took in one go. However it ends, they all count
 /// as finished, so a read waiting on them is released; if the writer panicked
-/// part-way, the sessions whose operations it did not apply are marked failed,
+/// outside one operation, the sessions whose operations it did not apply are marked failed,
 /// not left looking whole.
 struct Batch<'a> {
     inner: &'a Inner,
@@ -180,9 +222,21 @@ impl<'a> Batch<'a> {
         }
     }
 
+    /// The next operation, with the output that directly follows it from the
+    /// same session joined on. A terminal is read a kilobyte at a time; a frame
+    /// and a write for each would be what a flood waits for.
     fn next(&mut self) -> Option<Op> {
-        let op = self.ops.pop_front()?;
+        let mut op = self.ops.pop_front()?;
         self.current = Some(op.session().to_owned());
+        if let Op::Data(session, output, columns) = &mut op {
+            while let Some(Op::Data(next, more, at)) = self.ops.front() {
+                if next != session || at != columns || output.len() + more.len() > WRITE_MAX {
+                    break;
+                }
+                output.extend_from_slice(more);
+                self.ops.pop_front();
+            }
+        }
         Some(op)
     }
 }
@@ -193,11 +247,7 @@ impl Drop for Batch<'_> {
             let mut lost: Vec<String> = self.current.take().into_iter().collect();
             lost.extend(self.ops.iter().map(|op| op.session().to_owned()));
             for session in lost {
-                self.inner.fail(
-                    &session,
-                    "the transcript writer stopped unexpectedly, so later output is not here"
-                        .to_owned(),
-                );
+                self.inner.fail(&session, WRITER_PANICKED.to_owned());
             }
         }
         let mut queue = lock(&self.inner.queue);
@@ -239,14 +289,14 @@ struct Queue {
 
 /// One session's open log, owned by the writer.
 struct Log {
-    file: File,
-    len: u64,
+    file: SealedWriter,
     dirty: bool,
 }
 
 struct Inner {
     dir: PathBuf,
     limits: Limits,
+    keys: KeyRing,
     queue: Mutex<Queue>,
     /// The writer waits here for operations.
     work: Condvar,
@@ -257,8 +307,14 @@ struct Inner {
     /// Why a session's recording stopped, for the sessions it has. The same
     /// reason is written to the session's `.log.err` for a later host.
     failures: Mutex<HashMap<String, String>>,
-    /// Monotonic content bytes written per session stem during this host's life.
+    /// Bytes of output per session stem during this host's life, as the session
+    /// printed them, those a gap marker stands for included: what is saved can be
+    /// more or less, and this is what readers line up with the live stream.
     written: Mutex<HashMap<String, u64>>,
+    /// Each recording session's redactor, with what it holds back.
+    redactors: Mutex<HashMap<String, StreamRedactor>>,
+    /// Held by the writer while it changes a session's file, redactor or count.
+    step: Mutex<()>,
     /// A session whose next data write panics, for the test of what that costs.
     #[cfg(test)]
     panic_on: Mutex<Option<String>>,
@@ -283,11 +339,17 @@ pub(super) struct Transcripts {
 struct SessionTap {
     inner: Arc<Inner>,
     session: String,
+    columns: AtomicU16,
 }
 
 impl Tap for SessionTap {
     fn chunk(&self, data: &[u8]) {
-        self.inner.push_data(&self.session, data);
+        let columns = self.columns.load(Ordering::Acquire);
+        self.inner.push_data(&self.session, data, columns);
+    }
+
+    fn columns(&self, columns: u16) {
+        self.columns.store(columns, Ordering::Release);
     }
 }
 
@@ -299,8 +361,18 @@ impl Drop for SessionTap {
 
 impl Transcripts {
     /// The store in `dir`, created private and refused if it is a link, with
-    /// what the limits no longer allow already deleted.
+    /// what the limits no longer allow already deleted. Its key is the one of
+    /// the host whose directory `dir` is in.
     pub(super) fn open(dir: PathBuf, limits: Limits) -> Result<Self, String> {
+        let host = dir
+            .parent()
+            .ok_or_else(|| format!("{} has no parent", dir.display()))?
+            .to_owned();
+        let keys: KeySource = Arc::new(move |within| seal::host_keys(&host, within));
+        Self::open_with_keys(dir, limits, KeyRing::new(keys))
+    }
+
+    fn open_with_keys(dir: PathBuf, limits: Limits, keys: KeyRing) -> Result<Self, String> {
         crate::local_socket::private_dir(&dir)?;
         let limits = Limits {
             segment_bytes: limits.segment_bytes.max(MIN_SEGMENT_BYTES),
@@ -309,12 +381,15 @@ impl Transcripts {
         let inner = Arc::new(Inner {
             dir,
             limits,
+            keys,
             queue: Mutex::default(),
             work: Condvar::new(),
             settled: Condvar::new(),
             files: Mutex::default(),
             failures: Mutex::default(),
             written: Mutex::default(),
+            redactors: Mutex::default(),
+            step: Mutex::default(),
             #[cfg(test)]
             panic_on: Mutex::default(),
             #[cfg(test)]
@@ -361,6 +436,7 @@ impl Transcripts {
         Ok(Arc::new(SessionTap {
             inner: self.inner.clone(),
             session: session.to_owned(),
+            columns: AtomicU16::new(0),
         }))
     }
 
@@ -492,7 +568,7 @@ impl Inner {
 
     // -- the reader's side: never waits on the disk -------------------------
 
-    fn push_data(&self, session: &str, data: &[u8]) {
+    fn push_data(&self, session: &str, data: &[u8], columns: u16) {
         if data.is_empty() {
             return;
         }
@@ -509,7 +585,7 @@ impl Inner {
             return;
         }
         queue.mark_gap(session, OP_COST);
-        queue.push(Op::Data(session.to_owned(), owned), cost);
+        queue.push(Op::Data(session.to_owned(), owned, columns), cost);
         drop(queue);
         self.work.notify_one();
     }
@@ -553,6 +629,10 @@ impl Inner {
     /// The writer's body: runs until shut down and drained. Safe to run again
     /// after a panic, since everything it keeps is in `self`.
     fn run(&self) {
+        // Here, not when the store opens: a keychain can be slow, and neither
+        // the host's start nor a session's output waits for this thread. A
+        // failure is kept for the sessions it will cost.
+        let _ = self.keys.load();
         loop {
             // Read before the queue is taken: the queue's lock is the
             // reader's, and nothing here may hold it while waiting on a file.
@@ -588,14 +668,27 @@ impl Inner {
             let mut batch = Batch::take(self, &mut queue);
             drop(queue);
             while let Some(op) = batch.next() {
-                self.apply(op);
+                self.apply_alone(op);
             }
+        }
+    }
+
+    /// Applies `op`. A panic in it ends its own session's recording, with the
+    /// reason, and no other's: what a program prints decides what happens here,
+    /// and the operations behind it are other sessions'.
+    fn apply_alone(&self, op: Op) {
+        let session = op.session().to_owned();
+        let applied = std::panic::catch_unwind(AssertUnwindSafe(|| self.apply(op)));
+        if applied.is_err() {
+            // What it holds may be half-changed.
+            lock(&self.redactors).remove(&session);
+            self.fail(&session, WRITER_PANICKED.to_owned());
         }
     }
 
     fn apply(&self, op: Op) {
         #[cfg(test)]
-        if let Op::Data(session, _) = &op {
+        if let Op::Data(session, ..) = &op {
             if lock(&self.panic_on).as_deref() == Some(session.as_str()) {
                 panic!("a test made the transcript writer panic on {session}");
             }
@@ -604,9 +697,11 @@ impl Inner {
         if let Op::Gap(..) = &op {
             drop(lock(&self.gap_hold));
         }
+        let _step = lock(&self.step);
         match op {
             Op::Open(session, run_id) => {
                 lock(&self.failures).remove(&session);
+                lock(&self.redactors).insert(session.clone(), StreamRedactor::default());
                 let kept = self.retire_previous(&session, run_id.as_deref());
                 lock(&self.written).insert(session.clone(), 0);
                 let log = self.create(&session);
@@ -624,7 +719,19 @@ impl Inner {
                     self.enforce();
                 }
             }
-            Op::Data(session, bytes) => self.append(&session, &bytes),
+            Op::Data(session, bytes, columns) => {
+                if self.failed(&session) {
+                    return;
+                }
+                let safe = {
+                    let mut redactors = lock(&self.redactors);
+                    let redactor = redactors.entry(session.clone()).or_default();
+                    redactor.resize(columns);
+                    redactor.push(&bytes)
+                };
+                self.append(&session, &safe);
+                self.count_written(&session, bytes.len() as u64);
+            }
             Op::Gap(session, dropped) => {
                 // Released only after the append: a read between the two
                 // names the bytes twice, never zero times.
@@ -633,9 +740,18 @@ impl Inner {
                     session: &session,
                     dropped,
                 };
-                self.append(&session, gap_marker(dropped).as_bytes());
+                let held = lock(&self.redactors)
+                    .get_mut(&session)
+                    .map(StreamRedactor::gap);
+                self.append(&session, &held.unwrap_or_default());
+                let marker = gap_marker(dropped);
+                self.append(&session, marker.as_bytes());
+                // Printed, though not saved: a reader that saw them all counts
+                // them, and would take a count without them for an old one.
+                self.count_written(&session, dropped);
             }
             Op::Close(session) => {
+                self.write_held(&session);
                 let log = lock(&self.files).remove(&session);
                 if let Some(mut log) = log {
                     // A recording that failed already says why, in its note;
@@ -645,13 +761,14 @@ impl Inner {
                             self.fail(&session, error);
                         }
                     }
-                    if let Err(error) = log.file.sync_data() {
+                    if let Err(error) = log.file.sync() {
                         log::warn!(target: "terminal_host", "a transcript could not be synced as its session ended: {error}");
                     }
                 }
                 self.enforce();
             }
             Op::Discard(session) => {
+                lock(&self.redactors).remove(&session);
                 if !lock(&self.files).contains_key(&session) {
                     self.remove_files(&session);
                     lock(&self.failures).remove(&session);
@@ -719,14 +836,12 @@ impl Inner {
     /// under the segment size like any other bytes: when it would not fit the
     /// segment rotates first.
     fn write_ended(&self, session: &str, log: &mut Log) -> Result<(), String> {
-        let room = self.limits.segment_bytes.saturating_sub(log.len);
-        if room < ENDED.len() as u64 {
+        if log.file.room(self.limits.segment_bytes) < ENDED.len() {
             self.rotate(session, log)?;
         }
         log.file
-            .write_all(ENDED)
+            .append(ENDED)
             .map_err(|e| format!("{}: {e}", self.path(session).display()))?;
-        log.len += ENDED.len() as u64;
         log.dirty = true;
         Ok(())
     }
@@ -874,14 +989,15 @@ impl Inner {
     }
 
     fn create(&self, session: &str) -> Result<Log, String> {
-        let path = self.path(session);
-        let file = Self::create_file(&path)?;
-        let len = file.metadata().map_err(|e| e.to_string())?.len();
-        Ok(Log {
-            file,
-            len,
-            dirty: false,
-        })
+        self.start_segment(&self.path(session))
+    }
+
+    /// A new, empty segment at `path`. Without a key there is no file.
+    fn start_segment(&self, path: &Path) -> Result<Log, String> {
+        let keys = self.keys.load()?;
+        let file = SealedWriter::start(Self::create_file(path)?, &keys)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Log { file, dirty: true })
     }
 
     fn remove_files(&self, session: &str) {
@@ -897,12 +1013,28 @@ impl Inner {
         }
     }
 
+    fn count_written(&self, session: &str, bytes: u64) {
+        if !self.failed(session) {
+            let mut written = lock(&self.written);
+            let count = written.entry(session.to_owned()).or_insert(0);
+            *count = count.saturating_add(bytes);
+        }
+    }
+
+    /// Saves what the session's redactor still holds: its output is over.
+    fn write_held(&self, session: &str) {
+        let redactor = lock(&self.redactors).remove(session);
+        if let Some(redactor) = redactor {
+            self.append(session, &redactor.finish());
+        }
+    }
+
+    /// Appends redacted output, or the host's own markers.
     fn append(&self, session: &str, mut bytes: &[u8]) {
-        if self.failed(session) {
+        if bytes.is_empty() || self.failed(session) {
             return;
         }
         let mut rotated = false;
-        let mut appended = 0u64;
         {
             let mut files = lock(&self.files);
             if !files.contains_key(session) {
@@ -921,45 +1053,28 @@ impl Inner {
                 return;
             };
             while !bytes.is_empty() {
-                let room = self.limits.segment_bytes.saturating_sub(log.len);
+                let room = log.file.room(self.limits.segment_bytes);
                 if room == 0 {
                     match self.rotate(session, log) {
                         Ok(()) => rotated = true,
                         Err(error) => {
                             drop(files);
-                            if appended > 0 {
-                                let mut w = lock(&self.written);
-                                let entry = w.entry(session.to_owned()).or_insert(0);
-                                *entry = entry.saturating_add(appended);
-                            }
                             self.fail(session, error);
                             return;
                         }
                     }
                     continue;
                 }
-                let take = usize::try_from(room).map_or(bytes.len(), |r| r.min(bytes.len()));
-                if let Err(error) = log.file.write_all(&bytes[..take]) {
+                let take = room.min(bytes.len());
+                if let Err(error) = log.file.append(&bytes[..take]) {
                     let path = self.path(session);
                     drop(files);
-                    if appended > 0 {
-                        let mut w = lock(&self.written);
-                        let entry = w.entry(session.to_owned()).or_insert(0);
-                        *entry = entry.saturating_add(appended);
-                    }
                     self.fail(session, format!("{}: {error}", path.display()));
                     return;
                 }
-                log.len += take as u64;
                 log.dirty = true;
-                appended = appended.saturating_add(take as u64);
                 bytes = &bytes[take..];
             }
-        }
-        if appended > 0 {
-            let mut w = lock(&self.written);
-            let entry = w.entry(session.to_owned()).or_insert(0);
-            *entry = entry.saturating_add(appended);
         }
         if rotated {
             self.enforce();
@@ -969,25 +1084,20 @@ impl Inner {
     /// The current segment becomes the previous one, replacing it, and a new
     /// current one starts with [`CONTINUED`].
     fn rotate(&self, session: &str, log: &mut Log) -> Result<(), String> {
-        if let Err(error) = log.file.sync_data() {
+        if let Err(error) = log.file.sync() {
             log::warn!(target: "terminal_host", "a transcript segment could not be synced as it was closed: {error}");
         }
         let (current, previous) = (self.path(session), self.previous(session));
         std::fs::rename(&current, &previous).map_err(|e| format!("{}: {e}", current.display()))?;
-        let mut file = Self::create_file(&current)?;
-        file.write_all(CONTINUED)
-            .map_err(|e| format!("{}: {e}", current.display()))?;
-        *log = Log {
-            file,
-            len: CONTINUED.len() as u64,
-            dirty: true,
-        };
-        Ok(())
+        *log = self.start_segment(&current)?;
+        log.file
+            .append(CONTINUED)
+            .map_err(|e| format!("{}: {e}", current.display()))
     }
 
     fn sync_dirty(&self) {
         for log in lock(&self.files).values_mut().filter(|log| log.dirty) {
-            match log.file.sync_data() {
+            match log.file.sync() {
                 Ok(()) => log.dirty = false,
                 Err(error) => {
                     log::warn!(target: "terminal_host", "a transcript could not be synced: {error}")
@@ -997,9 +1107,14 @@ impl Inner {
     }
 
     fn close_all(&self) {
+        let _step = lock(&self.step);
+        let held: Vec<String> = lock(&self.redactors).keys().cloned().collect();
+        for session in held {
+            self.write_held(&session);
+        }
         let logs: Vec<Log> = lock(&self.files).drain().map(|(_, log)| log).collect();
         for log in logs {
-            if let Err(error) = log.file.sync_data() {
+            if let Err(error) = log.file.sync() {
                 log::warn!(target: "terminal_host", "a transcript could not be synced as the host stopped: {error}");
             }
         }
@@ -1225,8 +1340,35 @@ impl Inner {
         } else {
             max
         };
-        let raw = match self.read_tail(session, want) {
-            Ok(Some(raw)) => raw,
+        // From one moment between two of the writer's operations: the file, what
+        // the redactor holds back, and the count of both. A writer that is stuck
+        // on the disk does not hold up the read; what it holds is then left out
+        // of the text and of the count. Nor does the read hold up the writer:
+        // it only copies here, and finds the key and decrypts afterwards.
+        let (files, held, written, settled_files) = {
+            let step = self.step_within(STEP_DEADLINE);
+            let redactors = lock(&self.redactors);
+            // After a failure what is held no longer follows what is saved.
+            let redactor = redactors.get(session).filter(|_| failure.is_none());
+            let written = lock(&self.written).get(session).copied();
+            let (held, written) = match (&step, redactor) {
+                (Some(_), Some(redactor)) => (Some(redactor.clone()), written),
+                (None, Some(redactor)) => (
+                    None,
+                    written.map(|n| n.saturating_sub(redactor.held_len() as u64)),
+                ),
+                (_, None) => (None, written),
+            };
+            drop(redactors);
+            let files = self.read_files(session, &mut || {});
+            (files, held, written, step.is_some())
+        };
+        let saved = files.and_then(|files| self.tail_of(files, want));
+        let raw = match saved {
+            Ok(Some(raw)) => {
+                let held = held.map(StreamRedactor::finish).unwrap_or_default();
+                raw.with_held(&held, want)
+            }
             Ok(None) => {
                 return match failure {
                     Some(error) => TranscriptRead::Unreadable {
@@ -1268,13 +1410,19 @@ impl Inner {
         // A finished session whose newest segment was never closed and left no
         // note: its host died or was killed. Whether anything is missing is
         // unknown, which is not the same as nothing missing.
-        let recording_error =
-            failure.or_else(|| (!live && !raw.ended).then(|| UNCLOSED.to_owned()));
-        let total_bytes = lock(&self.written)
-            .get(session)
-            .copied()
-            .unwrap_or(raw.retained)
-            .max(raw.retained);
+        // A segment the host was done with stops at its last whole frame, unless
+        // something cut or changed it since. So does a running one, looked at
+        // between two of the writer's operations.
+        let cut_short = if raw.older_cut_short {
+            Some(CUT_SHORT_OLDER)
+        } else {
+            let done = raw.ended || (live && settled_files);
+            (raw.newer_cut_short && done).then_some(CUT_SHORT)
+        };
+        let recording_error = failure
+            .or_else(|| cut_short.map(str::to_owned))
+            .or_else(|| (!live && !raw.ended).then(|| UNCLOSED.to_owned()));
+        let total_bytes = written.unwrap_or(raw.retained);
         TranscriptRead::Found(TranscriptTail {
             data_b64: BASE64.encode(&bytes),
             bytes: bytes.len(),
@@ -1293,32 +1441,41 @@ impl Inner {
         })
     }
 
-    /// The newest `max` bytes across both segments, with each continuation
-    /// line and the end marker taken out; `None` when there is neither segment.
-    fn read_tail(&self, session: &str, max: usize) -> Result<Option<RawTail>, String> {
-        self.read_tail_between(session, max, &mut || {})
+    /// The writer's `step`, unless it is held for longer than `within`.
+    fn step_within(&self, within: Duration) -> Option<MutexGuard<'_, ()>> {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            match self.step.try_lock() {
+                Ok(step) => return Some(step),
+                Err(std::sync::TryLockError::Poisoned(step)) => return Some(step.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
     }
 
-    /// [`Self::read_tail`], calling `between` after the older segment is open
-    /// and before the newer one is: where a rotation can slip in.
-    fn read_tail_between(
+    /// Both segments' files, the older one first. `between` is called after that
+    /// one is read and before the newer one is: where a rotation can slip in.
+    fn read_files(
         &self,
         session: &str,
-        max: usize,
         between: &mut dyn FnMut(),
-    ) -> Result<Option<RawTail>, String> {
+    ) -> Result<Vec<SavedFile>, String> {
         let (previous_path, current_path) = (self.previous(session), self.path(session));
         for _ in 0..READ_ATTEMPTS {
-            let previous = Segment::open(&previous_path)?;
+            let previous = SavedFile::read(&previous_path)?;
             between();
-            let current = Segment::open(&current_path)?;
+            let current = SavedFile::read(&current_path)?;
             // A rotation between the two opens leaves the older name on what
             // was the newest segment, and a read of the pair would skip it.
-            if Segment::is_current(&previous, &previous_path)?
-                && Segment::is_current(&current, &current_path)?
+            if SavedFile::is_current(&previous, &previous_path)?
+                && SavedFile::is_current(&current, &current_path)?
             {
-                let segments: Vec<Segment> = previous.into_iter().chain(current).collect();
-                return Self::tail_of(&segments, max);
+                return Ok(previous.into_iter().chain(current).collect());
             }
         }
         Err(format!(
@@ -1327,35 +1484,63 @@ impl Inner {
         ))
     }
 
-    fn tail_of(segments: &[Segment], max: usize) -> Result<Option<RawTail>, String> {
-        let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
-            return Ok(None);
-        };
-        let rotated = first.continued;
-        let retained: u64 = segments.iter().map(|s| s.effective).sum();
-        let take = retained.min(max as u64);
-        let start = retained - take;
-        let mut bytes = Vec::with_capacity(take as usize);
-        let mut at = 0u64;
-        for segment in segments {
-            let (from, to) = (at.max(start), (at + segment.effective).min(retained));
-            if from < to {
-                let mut part = vec![0u8; (to - from) as usize];
-                segment
-                    .file
-                    .read_exact_at(&mut part, segment.skip + (from - at))
-                    .map_err(|e| format!("{}: {e}", segment.path.display()))?;
-                bytes.extend_from_slice(&part);
-            }
-            at += segment.effective;
+    /// What `file` holds. Asks for a key only when it is sealed, and for one the
+    /// host did not have before only when those it has do not open it.
+    fn open_segment(&self, file: SavedFile) -> Result<Segment, String> {
+        if !file.bytes.starts_with(seal::MAGIC) {
+            return Ok(Segment::new(file.bytes, true));
         }
-        Ok(Some(RawTail {
+        let opened = self.keys.get(KEY_DEADLINE).and_then(|keys| {
+            let mut opened = seal::open_segment(&file.bytes, &keys);
+            if matches!(opened, Err(Refused::UnknownKey(_))) {
+                if let Some(newer) = self.keys.newer(&keys, KEY_DEADLINE) {
+                    opened = seal::open_segment(&file.bytes, &newer);
+                }
+            }
+            opened.map_err(Refused::why)
+        });
+        match opened {
+            Ok(opened) => Ok(Segment::new(opened.output, opened.whole)),
+            Err(why) => Err(format!(
+                "{} is encrypted and could not be opened: {why}",
+                file.path.display()
+            )),
+        }
+    }
+
+    /// The newest `max` bytes across the segments in `files`, with each
+    /// continuation line and the end marker taken out; `None` when there is none.
+    fn tail_of(&self, files: Vec<SavedFile>, max: usize) -> Result<Option<RawTail>, String> {
+        let mut segments = Vec::with_capacity(files.len());
+        for file in files {
+            segments.push(self.open_segment(file)?);
+        }
+        Ok(Self::join(&segments, max))
+    }
+
+    fn join(segments: &[Segment], max: usize) -> Option<RawTail> {
+        let (last, older) = segments.split_last()?;
+        let first = segments.first()?;
+        let rotated = first.continued;
+        let retained: usize = segments.iter().map(|s| s.output().len()).sum();
+        let mut skip = retained.saturating_sub(max);
+        let clipped = skip > 0;
+        let mut bytes = Vec::with_capacity(retained - skip);
+        for segment in segments {
+            let output = segment.output();
+            let from = skip.min(output.len());
+            skip -= from;
+            bytes.extend_from_slice(&output[from..]);
+        }
+        Some(RawTail {
             bytes,
-            retained,
+            retained: retained as u64,
             rotated,
-            clipped: start > 0,
+            clipped,
             ended: last.ended,
-        }))
+            older_cut_short: older.iter().any(|segment| !segment.whole),
+            newer_cut_short: !last.whole,
+        })
     }
 }
 
@@ -1368,26 +1553,49 @@ struct RawTail {
     clipped: bool,
     /// The newest segment ends with [`ENDED`]: its session was closed.
     ended: bool,
+    /// The older segment, or the newest, stops inside a frame.
+    older_cut_short: bool,
+    newer_cut_short: bool,
 }
 
-/// One segment opened to be read.
-struct Segment {
-    file: File,
+impl RawTail {
+    /// With the output still `held` back from the file after it, and no more
+    /// than `max` bytes in all.
+    fn with_held(mut self, held: &[u8], max: usize) -> Self {
+        self.retained += held.len() as u64;
+        self.bytes.extend_from_slice(held);
+        let over = self.bytes.len().saturating_sub(max);
+        if over > 0 {
+            self.bytes.drain(..over);
+            self.clipped = true;
+        }
+        self
+    }
+}
+
+/// One segment's file, read whole.
+struct SavedFile {
     path: PathBuf,
+    bytes: Vec<u8>,
     /// Which file this is, to tell it from whatever the name points to later.
     device: u64,
     inode: u64,
-    /// Bytes of continuation line at its head, which the read leaves out.
-    skip: u64,
-    /// Bytes it contributes to the output.
-    effective: u64,
+}
+
+/// What a segment holds.
+struct Segment {
+    /// Its text, decrypted if the file was sealed.
+    text: Vec<u8>,
+    /// All of the file was used: it does not stop inside a frame.
+    whole: bool,
+    /// It begins with [`CONTINUED`], which the read leaves out.
     continued: bool,
     /// It ends with [`ENDED`], which the read leaves out.
     ended: bool,
 }
 
-impl Segment {
-    fn open(path: &Path) -> Result<Option<Self>, String> {
+impl SavedFile {
+    fn read(path: &Path) -> Result<Option<Self>, String> {
         // `O_NONBLOCK` keeps a named pipe planted here from holding the open
         // for ever; it does nothing to a regular file, and the check below
         // refuses anything that is not one.
@@ -1415,29 +1623,22 @@ impl Segment {
         if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
             return Err(format!("{} is not a file this host wrote", path.display()));
         }
-        let len = meta.len();
-        let mut head = vec![0u8; CONTINUED.len().min(len as usize)];
-        file.read_exact_at(&mut head, 0)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let continued = head == CONTINUED;
-        let skip = if continued { CONTINUED.len() as u64 } else { 0 };
-        let mut ended = false;
-        if len - skip >= ENDED.len() as u64 {
-            let mut last = vec![0u8; ENDED.len()];
-            file.read_exact_at(&mut last, len - ENDED.len() as u64)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            ended = last == ENDED;
+        if meta.len() > MAX_SEGMENT_FILE {
+            return Err(format!(
+                "{} is larger than any segment a host writes",
+                path.display()
+            ));
         }
-        let marker = if ended { ENDED.len() as u64 } else { 0 };
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        // Bounded again: a running session's segment can grow meanwhile.
+        file.take(MAX_SEGMENT_FILE)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Some(Self {
-            file,
             path: path.to_owned(),
+            bytes,
             device: meta.dev(),
             inode: meta.ino(),
-            skip,
-            effective: len - skip - marker,
-            continued,
-            ended,
         }))
     }
 
@@ -1446,13 +1647,32 @@ impl Segment {
     /// still a whole, consistent snapshot, so that counts.
     fn is_current(opened: &Option<Self>, path: &Path) -> Result<bool, String> {
         match (std::fs::symlink_metadata(path), opened) {
-            (Ok(meta), Some(segment)) => {
-                Ok(meta.dev() == segment.device && meta.ino() == segment.inode)
-            }
+            (Ok(meta), Some(file)) => Ok(meta.dev() == file.device && meta.ino() == file.inode),
             (Ok(_), None) => Ok(false),
             (Err(error), _) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
             (Err(error), _) => Err(format!("{}: {error}", path.display())),
         }
+    }
+}
+
+impl Segment {
+    fn new(text: Vec<u8>, whole: bool) -> Self {
+        let continued = text.starts_with(CONTINUED);
+        let body = if continued { CONTINUED.len() } else { 0 };
+        let ended = text[body..].ends_with(ENDED);
+        Self {
+            text,
+            whole,
+            continued,
+            ended,
+        }
+    }
+
+    /// The session's output in it, without the host's own first and last lines.
+    fn output(&self) -> &[u8] {
+        let from = if self.continued { CONTINUED.len() } else { 0 };
+        let to = self.text.len() - if self.ended { ENDED.len() } else { 0 };
+        &self.text[from..to]
     }
 }
 
@@ -1581,40 +1801,42 @@ fn key_marker(lower: &str, tag: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// `text` with a private key's body masked when the text starts inside it: the
-/// first thing in it is the key's closing line, with no opening one before.
-/// The redaction masks a block from its opening line, which this window may
-/// not hold; without this its body would pass as plain text. A body longer
-/// than the lookback, closing line and all outside the window, is not seen.
-fn mask_leading_key_body(text: &str) -> std::borrow::Cow<'_, str> {
+/// Whether `text` starts inside a private key: the first marker of one in it is
+/// a last line's. A body longer than the text is not seen.
+fn starts_inside_key(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let Some((end_start, end_to)) = key_marker(&lower, "-----end") else {
-        return std::borrow::Cow::Borrowed(text);
-    };
-    if key_marker(&lower, "-----begin").is_some_and(|(begin, _)| begin < end_start) {
-        return std::borrow::Cow::Borrowed(text);
+    let first = |tag| key_marker(&lower, tag).map(|(start, _)| start);
+    match (first("-----end"), first("-----begin")) {
+        (Some(end), Some(begin)) => end < begin,
+        (end, _) => end.is_some(),
     }
-    std::borrow::Cow::Owned(format!("<private key redacted>{}", &text[end_to..]))
 }
 
-/// `bytes` with secrets masked by the ledger's redaction, clipped to its
-/// newest `max` bytes on a character boundary. The flag says it was clipped.
-/// `bytes` should reach back past the `max` it is clipped to (see
-/// [`REDACT_LOOKBACK`]), so what the redaction needs to recognise a secret is
-/// there when the secret is.
+/// `bytes` with secrets masked as they are before output is saved (an older host
+/// saved it without), clipped to its newest `max` bytes on a character boundary.
+/// The flag says it was clipped. `bytes` should reach back past the `max` it is
+/// clipped to (see [`REDACT_LOOKBACK`]), so what the redaction needs to
+/// recognise a secret is there when the secret is.
 fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
-    let lossy = String::from_utf8_lossy(bytes);
-    let text = crate::ledger::redact::text(&mask_leading_key_body(&lossy));
-    if text.len() <= max {
-        return (text.into_bytes(), false);
-    }
-    let mut cut = text.len() - max;
-    while !text.is_char_boundary(cut) {
+    let mut redactor = if starts_inside_key(&String::from_utf8_lossy(bytes)) {
+        StreamRedactor::inside_key()
+    } else {
+        StreamRedactor::default()
+    };
+    let mut text = redactor.push(bytes);
+    text.extend(redactor.finish());
+    let Some(mut cut) = text.len().checked_sub(max).filter(|cut| *cut > 0) else {
+        return (text, false);
+    };
+    while text.get(cut).is_some_and(|b| b & 0xc0 == 0x80) {
         cut += 1;
     }
-    (text.as_bytes()[cut..].to_vec(), true)
+    (text.split_off(cut), true)
 }
 
 #[cfg(test)]
 #[path = "transcripts_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod write_cost_tests;
