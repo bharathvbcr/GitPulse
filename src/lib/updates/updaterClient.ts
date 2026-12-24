@@ -1,4 +1,7 @@
-import { invoke } from "@tauri-apps/api/core";
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { invoke } from "../ipc/invoke";
 import type { UpdateCheck } from "./updateCheck";
 
 export type ReleaseChannel = "oss-stable" | "oss-beta" | "labs-stable" | "labs-beta";

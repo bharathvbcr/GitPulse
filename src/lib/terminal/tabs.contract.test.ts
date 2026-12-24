@@ -99,6 +99,15 @@ describe("session notification defaults", () => {
       rustDefaults[key] = value.trim() === "true" ? true : value.trim() === "false" ? false
         : value.trim() === "None" ? null : value.trim();
     }
+    // A `#[serde(flatten)]` field is not a wire key: it carries the keys this
+    // build does not know, spread into the same object. Its default (empty)
+    // adds nothing to the payload, so it has no TypeScript counterpart.
+    const struct = toolConfig.slice(toolConfig.indexOf("pub struct SessionAlertSettings"));
+    const fields = struct.slice(0, struct.indexOf("\n}"));
+    for (const [, key] of fields.matchAll(/#\[serde\([^\]]*\bflatten\b[^\]]*\)\]\s*pub (\w+):/g)) {
+      expect(rustDefaults, `flattened field ${key}`).toHaveProperty(key);
+      delete rustDefaults[key];
+    }
     expect(rustDefaults).toEqual({ ...DEFAULT_SESSION_ALERT_SETTINGS });
   });
 });
