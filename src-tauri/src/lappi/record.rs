@@ -955,7 +955,9 @@ impl PendingIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dc_lappi::record::{is_day, scan_store};
+    use dc_lappi::record::is_day;
+    #[cfg(unix)]
+    use dc_lappi::record::scan_store;
 
     #[cfg(unix)]
     #[test]

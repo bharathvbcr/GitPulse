@@ -16,10 +16,10 @@ use super::client::{
     SOCKET_ENV, SOCKET_RELATIVE_TO_HOME,
 };
 #[cfg(unix)]
-use super::record::{self, Appended};
+use super::record::Appended;
 use super::record::{
-    Store, ADMISSION_NOT_ADMITTED, MAX_DAY_FILE_BYTES, MAX_RECORD_BYTES, MAX_STORE_BYTES, RECORD,
-    RECORD_VERSION, STORE_RELATIVE_TO_HOME,
+    self, Store, ADMISSION_NOT_ADMITTED, MAX_DAY_FILE_BYTES, MAX_RECORD_BYTES, MAX_STORE_BYTES,
+    RECORD, RECORD_VERSION, STORE_RELATIVE_TO_HOME,
 };
 
 const WIRE_SCHEMA_JSON: &str = include_str!("../../../contracts/lappi.wire.schema.json");
