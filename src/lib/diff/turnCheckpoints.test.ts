@@ -7,7 +7,9 @@ const { invoke } = vi.hoisted(() => ({
   invoke: vi.fn().mockResolvedValue({}),
 }));
 
-vi.mock("../ipc/invoke", () => ({ invoke }));
+vi.mock("../ipc/invoke", async (original) => ({ ...(await original<typeof import("../ipc/invoke")>()), invoke }));
+
+import { IpcError } from "../ipc/invoke";
 
 import {
   diffTurnCheckpoint,
@@ -34,6 +36,7 @@ function baseOmissions(overrides: Partial<Omissions> = {}): Omissions {
     secret_flagged: 0,
     unreadable_or_special: 0,
     too_large: 0,
+    database_files: 0,
     nested_repos: 0,
     tool_state: 0,
     wholesale: null,
@@ -116,23 +119,15 @@ describe("turnCheckpoints IPC wrappers", () => {
     ]);
   });
 
-  it("detects dirty working tree restore refusals accurately", () => {
-    expect(
-      isDirtyWorkingTreeRestoreError(
-        "working tree has uncommitted changes; pass force=true to overwrite them",
-      ),
-    ).toBe(true);
-    expect(
-      isDirtyWorkingTreeRestoreError(
-        new Error("working tree became dirty before restore; pass force=true to overwrite"),
-      ),
-    ).toBe(true);
-    expect(
-      isDirtyWorkingTreeRestoreError({
-        message: "working tree has uncommitted changes; pass force=true to overwrite them",
-      }),
-    ).toBe(true);
-    expect(isDirtyWorkingTreeRestoreError("checkpoint ref not found")).toBe(false);
+  it("detects dirty working tree restore refusals by kind, never by their text", () => {
+    const message = "working tree has uncommitted changes; pass force=true to overwrite them";
+    expect(isDirtyWorkingTreeRestoreError({ kind: "restore_would_overwrite", message })).toBe(true);
+    expect(isDirtyWorkingTreeRestoreError(new IpcError("restore_would_overwrite", message))).toBe(true);
+    // The same words without the kind (a quoted branch name, a hook's stderr)
+    // must not offer to overwrite the working tree.
+    expect(isDirtyWorkingTreeRestoreError({ kind: "unclassified", message })).toBe(false);
+    expect(isDirtyWorkingTreeRestoreError(message)).toBe(false);
+    expect(isDirtyWorkingTreeRestoreError(new Error(message))).toBe(false);
     expect(isDirtyWorkingTreeRestoreError(null)).toBe(false);
   });
 });
@@ -160,12 +155,14 @@ describe("turnCheckpoints helpers", () => {
       untracked_found: 4,
       untracked_admitted: 1,
       unreadable_or_special: 2,
+      database_files: 1,
       nested_repos: 1,
     });
-    expect(totalOmittedFiles(perFileOmissions)).toBe(6);
+    expect(totalOmittedFiles(perFileOmissions)).toBe(7);
     expect(formatOmissionSummary(perFileOmissions)).toEqual([
       "3 untracked files skipped by cap",
       "2 unreadable or special files skipped",
+      "1 database file not included",
       "1 nested repository skipped",
     ]);
   });

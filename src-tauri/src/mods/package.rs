@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::schema::{is_safe_relative_path, validate_manifest_json, ModManifest};
+use super::schema::{
+    is_safe_relative_path, validate_manifest_json, ModManifest, MAX_MOD_MANIFEST_BYTES,
+};
 use crate::engine::git_writer::{CloneOptions, GitWriter};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024;
@@ -178,6 +181,57 @@ impl Drop for StageDir {
     }
 }
 
+/// Reads a regular UTF-8 file without following symlinks and without allocating
+/// more than `max_bytes + 1` bytes. Rejects symlinks, FIFOs, device nodes, and
+/// directories before calling `open`, so special files cannot block the thread.
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+    missing_error: Option<&str>,
+) -> Result<String, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(missing_error
+                .map(str::to_string)
+                .unwrap_or_else(|| e.to_string()));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        return Err("Symlinks are disallowed inside installed mods".into());
+    }
+    if !file_type.is_file() {
+        return Err(format!(
+            "Mod manifest must be a regular file: '{}'",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "Manifest exceeds {max_bytes} byte maximum ({} bytes)",
+            meta.len()
+        ));
+    }
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open_opts.open(path).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max_bytes {
+        return Err(format!("Manifest exceeds {max_bytes} byte maximum"));
+    }
+    String::from_utf8(buf).map_err(|e| format!("Mod manifest is not valid UTF-8: {e}"))
+}
+
 pub fn install_mod_from_source(source: &str, mods_root: &Path) -> Result<ModManifest, String> {
     fs::create_dir_all(mods_root).map_err(|e| e.to_string())?;
     let staging = StageDir::create_in(mods_root)?;
@@ -218,7 +272,7 @@ pub fn install_mod_from_source(source: &str, mods_root: &Path) -> Result<ModMani
             let mut total = 0usize;
             copy_dir_no_symlinks(src_path, stage_path, 0, &mut total)?;
         } else if trimmed.ends_with(".json") {
-            let raw = fs::read_to_string(src_path).map_err(|e| e.to_string())?;
+            let raw = read_bounded_regular_file(src_path, MAX_MOD_MANIFEST_BYTES, None)?;
             fs::write(stage_path.join("manifest.json"), raw).map_err(|e| e.to_string())?;
         } else if trimmed.ends_with(".wmod") || trimmed.ends_with(".zip") {
             extract_stored_zip(src_path, stage_path)?;
@@ -230,12 +284,16 @@ pub fn install_mod_from_source(source: &str, mods_root: &Path) -> Result<ModMani
         }
     }
 
+    check_tree_budget(&content_root)?;
+
     let manifest_path = content_root.join("manifest.json");
-    let raw = fs::read_to_string(&manifest_path)
-        .map_err(|_| "Mod package must contain a root manifest.json".to_string())?;
+    let raw = read_bounded_regular_file(
+        &manifest_path,
+        MAX_MOD_MANIFEST_BYTES,
+        Some("Mod package must contain a root manifest.json"),
+    )?;
     let manifest = validate_manifest_json(&raw).map_err(|errs| errs.join("; "))?;
 
-    check_tree_budget(&content_root)?;
     publish_dir(&content_root, &mods_root.join(&manifest.id))?;
     Ok(manifest)
 }
@@ -500,5 +558,74 @@ mod tests {
         fs::write(ok.join(".git/pack"), vec![0u8; 3 * 1024 * 1024]).unwrap();
         fs::write(ok.join("manifest.json"), "{}").unwrap();
         check_tree_budget(&ok).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_manifest_json_is_rejected_before_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mods_root = tmp.path().join("mods");
+        let target_manifest = tmp.path().join("outside.json");
+        let manifest = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "symlink-mod",
+            "name": "Symlink Mod",
+            "version": "1.0.0",
+            "tier": 1
+        });
+        fs::write(&target_manifest, manifest.to_string()).unwrap();
+
+        // Directory with a symlinked manifest.json.
+        let dir = tmp.path().join("symlink-dir");
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&target_manifest, dir.join("manifest.json")).unwrap();
+        let err = install_mod_from_source(dir.to_str().unwrap(), &mods_root).unwrap_err();
+        assert!(err.contains("Symlinks"), "{err}");
+
+        // Direct bounded reader check on both live and dangling symlinks.
+        let err =
+            read_bounded_regular_file(&dir.join("manifest.json"), MAX_MOD_MANIFEST_BYTES, None)
+                .unwrap_err();
+        assert!(err.contains("Symlinks"), "{err}");
+
+        let dangling = tmp.path().join("dangling.json");
+        std::os::unix::fs::symlink(tmp.path().join("does-not-exist.json"), &dangling).unwrap();
+        let err = read_bounded_regular_file(&dangling, MAX_MOD_MANIFEST_BYTES, None).unwrap_err();
+        assert!(err.contains("Symlinks"), "{err}");
+
+        // Local .json source that is a symlink to a valid manifest.
+        let linked_json = tmp.path().join("linked.json");
+        std::os::unix::fs::symlink(&target_manifest, &linked_json).unwrap();
+        let err = install_mod_from_source(linked_json.to_str().unwrap(), &mods_root).unwrap_err();
+        assert!(err.contains("Symlinks"), "{err}");
+    }
+
+    #[test]
+    fn oversized_manifest_json_in_directory_is_rejected_by_bounded_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mods_root = tmp.path().join("mods");
+        let dir = tmp.path().join("oversized-dir");
+        fs::create_dir_all(&dir).unwrap();
+        // Exceeds MAX_MOD_MANIFEST_BYTES (256 KiB) while staying under the 2 MiB tree budget.
+        // Not UTF-8, so only a check made before the content is decoded names the size.
+        let oversized = vec![0xff; MAX_MOD_MANIFEST_BYTES + 1];
+        fs::write(dir.join("manifest.json"), &oversized).unwrap();
+
+        let err = install_mod_from_source(dir.to_str().unwrap(), &mods_root).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(err.contains(&MAX_MOD_MANIFEST_BYTES.to_string()), "{err}");
+    }
+
+    #[test]
+    fn oversized_local_json_source_is_rejected_before_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mods_root = tmp.path().join("mods");
+        let big_json = tmp.path().join("huge.waylode-mod.json");
+        let oversized = vec![0xff; MAX_MOD_MANIFEST_BYTES + 1];
+        fs::write(&big_json, &oversized).unwrap();
+
+        let err = install_mod_from_source(big_json.to_str().unwrap(), &mods_root).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(err.contains(&MAX_MOD_MANIFEST_BYTES.to_string()), "{err}");
     }
 }

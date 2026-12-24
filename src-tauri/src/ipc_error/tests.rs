@@ -153,7 +153,9 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::ReadCancelled
             | IpcErrorKind::SecretScanBlocked
             | IpcErrorKind::EditorNotFound
-            | IpcErrorKind::PreflightBlocked => {}
+            | IpcErrorKind::PreflightBlocked
+            | IpcErrorKind::GraphSessionEvicted
+            | IpcErrorKind::RestoreWouldOverwrite => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();

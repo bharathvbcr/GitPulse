@@ -9,7 +9,7 @@ import { toastStore } from "../stores/toastStore";
 import { askText, askConfirm } from "../stores/modalStore";
 import { actionConsequence, actionLabel, isDestructive, type OperationAction } from "../repos/operation";
 import { checkForAppUpdate, describeUpdateCheck } from "../updates/updateCheck";
-import { getUpdaterChannelStatus } from "../updates/updaterClient";
+import { canUpdateInPlace, getUpdaterChannelStatus } from "../updates/updaterClient";
 import { copyText } from "./clipboard";
 import { openExternal } from "./openExternal";
 import { revealRepository } from "./openInShell";
@@ -188,7 +188,7 @@ export async function checkUpdatesFromMenu(): Promise<void> {
   }
   if (result.updateAvailable) {
     const channelStatus = await Promise.resolve(getUpdaterChannelStatus()).catch(() => null);
-    if (channelStatus?.self_swap_supported) {
+    if (canUpdateInPlace(channelStatus)) {
       toastStore.action(status.message, "Open Updates", () => {
         const target = typeof window !== "undefined" ? window : globalThis;
         target.dispatchEvent?.(

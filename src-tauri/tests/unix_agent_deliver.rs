@@ -52,6 +52,10 @@ fn init_repo(trust: bool) -> tempfile::TempDir {
 
 fn call_mcp_tool(name: &str, arguments: Value) -> Value {
     let mut child = Command::new(MCP_BIN)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            common::env::hermetic::root().join("logs"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -101,6 +105,7 @@ fn call_mcp_tool(name: &str, arguments: Value) -> Value {
 
 #[test]
 fn unix_mcp_process_delivers_live_agent_deliver_over_private_socket_and_falls_back_to_mailbox() {
+    common::unmetered_spawns();
     let repo_dir = init_repo(true);
     let repo = repo_dir.path().to_str().unwrap();
 
@@ -203,6 +208,7 @@ fn unix_mcp_process_delivers_live_agent_deliver_over_private_socket_and_falls_ba
 
 #[test]
 fn serve_agent_deliver_rejects_untrusted_repository_on_unix() {
+    common::unmetered_spawns();
     let untrusted = init_repo(false);
     let repo = untrusted.path().to_str().unwrap().to_string();
 

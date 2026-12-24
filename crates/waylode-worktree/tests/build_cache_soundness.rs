@@ -10,6 +10,11 @@
 
 #![cfg(unix)]
 
+/// The test home, set up before `main`: this crate links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

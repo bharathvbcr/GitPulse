@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -14,9 +15,21 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 
 test("committed GitPulse docs match vendored stack manifest and preserve DevCouncil replace note", () => {
   const manifest = loadStackManifest(REPO_ROOT);
-  assert.equal(manifest.schemas.workbench_schema, 20);
-  assert.equal(manifest.schemas.min_reader_schema_version, 30);
-  assert.equal(manifest.schemas.host_contract_version, 4);
+  const vendored = (/** @type {string} */ file, /** @type {string} */ name) => {
+    const text = readFileSync(path.join(REPO_ROOT, "src-tauri/vendored", file), "utf8");
+    const value = text.match(new RegExp(`^pub const ${name}: \\w+ = (\\d+);`, "m"));
+    assert.ok(value, `${file} no longer declares ${name}`);
+    return Number(value[1]);
+  };
+  assert.equal(manifest.schemas.workbench_schema, vendored("dc-store/src/workbench/mod.rs", "WORKBENCH_SCHEMA"));
+  assert.equal(
+    manifest.schemas.min_reader_schema_version,
+    vendored("devmap-store/src/schema.rs", "MIN_READER_SCHEMA_VERSION"),
+  );
+  assert.equal(
+    manifest.schemas.host_contract_version,
+    vendored("devmap-query/src/contract.rs", "HOST_CONTRACT_VERSION"),
+  );
 
   const res = renderStackDocsForRoot({ root: REPO_ROOT, repoName: "GitPulse" });
   assert.deepEqual(res.missingMarkers, []);

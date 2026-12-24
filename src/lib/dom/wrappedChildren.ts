@@ -70,18 +70,34 @@ export function wrappedChildren(node: HTMLElement, params: WrappedChildrenParams
     if (destroyed) return;
     node.style.maxWidth = "";
     const children = node.children as unknown as ArrayLike<HTMLElement>;
-    const box = node.getBoundingClientRect();
-    const firstOverflows =
-      children.length > 0 && children[0].getBoundingClientRect().right > box.right + 1;
-    const next = countHidden(children, firstOverflows);
-    if (next >= children.length && next > 0) {
-      node.style.maxWidth = "0px";
-    } else if (next > 0) {
+    const hiddenNow = () => {
+      const box = node.getBoundingClientRect();
+      const firstOverflows =
+        children.length > 0 && children[0].getBoundingClientRect().right > box.right + 1;
+      return { box, hidden: countHidden(children, firstOverflows) };
+    };
+    let { box, hidden: next } = hiddenNow();
+    // The trim is itself a layout input: a flex item clamped by max-width can
+    // be flexed narrower than the width it measured untrimmed (the "+N" chip
+    // that the count brings in takes its room, and WebKit then gives the
+    // strip less than the trim), so a chip counted as fitting no longer does.
+    // Re-count against the trimmed strip until the count holds; it only
+    // grows, so at most one pass per child.
+    for (let pass = 0; pass <= children.length; pass++) {
+      if (next >= children.length && next > 0) {
+        node.style.maxWidth = "0px";
+        break;
+      }
+      if (next === 0) break;
       const lastOnLine = children[children.length - next - 1];
       const extent = lastOnLine.getBoundingClientRect().right - box.left;
       // One pixel of slack so sub-pixel rounding never wraps the last chip
       // that fits; the next chip needs a whole gap more than that.
       node.style.maxWidth = `${Math.ceil(extent) + 1}px`;
+      const settled = hiddenNow();
+      if (settled.hidden <= next) break;
+      box = settled.box;
+      next = settled.hidden;
     }
     if (next === last) return;
     last = next;

@@ -55,6 +55,7 @@
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
+  const loadBrowserSection = () => import("./settings/BrowserSettingsSection.svelte");
   const loadProfilesSection = () => import("./settings/ProfilesSettingsSection.svelte");
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
@@ -77,15 +78,16 @@
   import {
     OSS_RELEASE_CHANNELS,
     applyStagedUpdate,
+    canUpdateInPlace,
     getUpdaterChannelStatus,
     getUpdaterReadiness,
     onUpdaterStatusChanged,
     rollbackLastUpdateSwap,
     setUpdaterChannel,
     stageVerifiedUpdate,
+    updaterChannelStatus,
     updaterStatusEvent,
     type OssReleaseChannel,
-    type UpdaterChannelStatus,
     type UpdateReadiness,
   } from "../updates/updaterClient";
   import { openExternal } from "../desktop/openExternal";
@@ -171,6 +173,7 @@
   import AgentLimitSetting from "./AgentLimitSetting.svelte";
   import { DEFAULT_LIVE_RUNS, MAX_LIVE_RUNS } from "../workbench/vocabulary";
   import { DEFAULT_TERMINAL_SESSIONS, MAX_TERMINAL_SESSIONS } from "../terminal/sessionLimit";
+  import LicencesSetting from "./LicencesSetting.svelte";
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
@@ -748,7 +751,7 @@
       ? new Date($interfaceStore.lastUpdateCheckAt).toLocaleString()
       : "Never",
   );
-  let updaterChannelInfo = $state<UpdaterChannelStatus | null>(null);
+  let updaterChannelInfo = $derived($updaterChannelStatus);
   let updaterReadiness = $state<UpdateReadiness | null>(null);
   let updaterActionBusy = $state(false);
   let updaterActionMessage = $state<string | null>(null);
@@ -762,10 +765,11 @@
           ? "oss-beta"
           : "oss-stable",
   );
-  let selfSwapUnsupported = $derived(updaterChannelInfo?.self_swap_supported === false);
+  /** False until Rust says otherwise: without an answer there is no apply button. */
+  let inPlaceUpdates = $derived(canUpdateInPlace(updaterChannelInfo));
   let applyStagedDisabled = $derived(
     updaterActionBusy ||
-      selfSwapUnsupported ||
+      !inPlaceUpdates ||
       !updaterChannelInfo?.staged_version ||
       updaterReadiness?.ready_to_restart === false,
   );
@@ -858,8 +862,8 @@
   async function refreshUpdaterChannelInfo() {
     try {
       const info = await getUpdaterChannelStatus();
-      updaterChannelInfo = info;
-      if (info.staged_version) {
+      updaterChannelStatus.set(info);
+      if (canUpdateInPlace(info) && info.staged_version) {
         try {
           updaterReadiness = await getUpdaterReadiness();
         } catch {
@@ -877,10 +881,11 @@
     updaterActionError = null;
     updaterActionMessage = null;
     try {
-      updaterChannelInfo = await setUpdaterChannel(channel);
+      const info = await setUpdaterChannel(channel);
+      updaterChannelStatus.set(info);
       updaterReadiness = null;
       interfaceStore.setIncludeBetaUpdates(channel === "oss-beta");
-      updaterActionMessage = `Switched release channel to ${updaterChannelInfo.channel}.`;
+      updaterActionMessage = `Switched release channel to ${info.channel}.`;
     } catch (error) {
       updaterActionError = formatError(error);
     } finally {
@@ -889,7 +894,7 @@
   }
 
   async function runStageVerifiedUpdate() {
-    if (updaterActionBusy || selfSwapUnsupported) return;
+    if (updaterActionBusy || !inPlaceUpdates) return;
     updaterActionBusy = true;
     updaterActionError = null;
     updaterActionMessage = null;
@@ -937,7 +942,7 @@
   }
 
   async function runRollbackLastSwap() {
-    if (updaterActionBusy || selfSwapUnsupported) return;
+    if (updaterActionBusy || !inPlaceUpdates) return;
     updaterActionBusy = true;
     updaterActionError = null;
     updaterActionMessage = null;
@@ -1770,6 +1775,11 @@
                       <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "input" }} />
                     {/if}
                   </div>
+                  <div data-setting="terminal-browser" hidden={!shown("terminal-browser")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadBrowserSection} name="Browser settings" />
+                    {/if}
+                  </div>
                 </div>
               {:else if entry.id === "profiles"}
                 <div class="flex flex-col gap-4">
@@ -2540,9 +2550,9 @@
                     data-updater-panel="oss"
                   >
                     <div class="flex flex-wrap items-center justify-between gap-2">
-                      <h4 class="text-meta font-semibold text-textPrimary">Signed in-app updater</h4>
+                      <h4 class="text-meta font-semibold text-textPrimary">{inPlaceUpdates ? "Signed in-app updater" : "Release channel"}</h4>
                       <span class="font-mono text-textMuted" data-updater-channel-status>
-                        {activeOssChannel}{#if updaterChannelInfo?.staged_version}{" · "}staged v{updaterChannelInfo.staged_version}{/if}
+                        {activeOssChannel}{#if inPlaceUpdates && updaterChannelInfo?.staged_version}{" · "}staged v{updaterChannelInfo.staged_version}{/if}
                       </span>
                     </div>
 
@@ -2575,12 +2585,16 @@
                       role="status"
                       data-updater-readiness
                     >
-                      {#if selfSwapUnsupported}
-                        <div class="flex items-center gap-2 text-warn font-medium">
-                          <span class="w-2 h-2 rounded-full bg-warn shrink-0" aria-hidden="true"></span>
-                          <span>In-app apply unavailable for {updaterChannelInfo?.install_kind ?? "this install"}</span>
-                        </div>
-                        <span class="text-textMuted">Use the manual upgrade guidance and SHA-256 verification below.</span>
+                      {#if !inPlaceUpdates}
+                        <span class="text-textMuted">New versions are installed from their release page.</span>
+                        <button
+                          type="button"
+                          onclick={() => openExternalUrl(updateUrl || RELEASES_URL)}
+                          class="underline underline-offset-2 text-textPrimary hover:text-accent"
+                          data-updater-action="release-page"
+                        >
+                          Open release page
+                        </button>
                       {:else if updaterReadiness && !updaterReadiness.ready_to_restart}
                         <div class="flex items-center gap-2 text-warn font-medium">
                           <span class="w-2 h-2 rounded-full bg-warn shrink-0" aria-hidden="true"></span>
@@ -2602,10 +2616,11 @@
                       {/if}
                     </div>
 
+                    {#if inPlaceUpdates}
                     <div class="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        disabled={updaterActionBusy || !displayedUpdate?.updateAvailable || selfSwapUnsupported}
+                        disabled={updaterActionBusy || !displayedUpdate?.updateAvailable}
                         onclick={runStageVerifiedUpdate}
                         class="gp-btn"
                         data-size="sm"
@@ -2635,7 +2650,7 @@
                       </button>
                       <button
                         type="button"
-                        disabled={updaterActionBusy || selfSwapUnsupported}
+                        disabled={updaterActionBusy}
                         onclick={runRollbackLastSwap}
                         class="gp-btn"
                         data-size="sm"
@@ -2644,8 +2659,9 @@
                         Rollback last swap
                       </button>
                     </div>
+                    {/if}
 
-                    {#if $updaterStatusEvent && $updaterStatusEvent.phase !== "idle"}
+                    {#if inPlaceUpdates && $updaterStatusEvent && $updaterStatusEvent.phase !== "idle"}
                       <div class="text-textMuted" role="status" data-updater-phase={$updaterStatusEvent.phase}>
                         Phase: <span class="font-mono text-textPrimary">{$updaterStatusEvent.phase}</span>
                         {#if $updaterStatusEvent.message}
@@ -2715,6 +2731,9 @@
                       {/if}
                     </div>
                   {/if}
+                </section>
+                <section class="gp-card p-4" hidden={!any(["licences"])}>
+                  <div data-setting="licences" hidden={!shown("licences")}><LicencesSetting /></div>
                 </section>
               {/if}
               <ExtensionSlot slot="settings:section-content" props={{ sectionId: entry.id, searchQuery: query }} />

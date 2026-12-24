@@ -15,7 +15,7 @@ export const OSS_RELEASE_CHANNELS: readonly OssReleaseChannel[] = [
 export type ReleaseChannel = OssReleaseChannel | "labs-stable" | "labs-beta";
 export type ReleaseTrack = "oss" | "labs";
 export type InstallKind =
-  | "macos_app_bundle"
+  | "mac_os_app_bundle"
   | "windows_nsis"
   | "windows_msi"
   | "linux_app_image"
@@ -59,7 +59,7 @@ export interface UpdaterChannelStatus {
   ptyd_preserves_terminals: boolean;
   install_kind: InstallKind;
   self_swap_supported: boolean;
-  staged_version?: string | null;
+  staged_version?: string;
 }
 
 export interface StagedUpdate {
@@ -85,6 +85,14 @@ export interface UpdateReadiness {
   ptyd_note: string;
 }
 
+/** Mirrors `WindowsInstallerMetadata` in src-tauri/src/desktop/updater.rs. */
+export interface WindowsInstallerMetadata {
+  installer_type: string;
+  elevation_required: boolean;
+  authenticode_expected_subject: string;
+  silent_args: string[];
+}
+
 export interface ApplySwapOutcome {
   applied: boolean;
   rolled_back: boolean;
@@ -95,6 +103,7 @@ export interface ApplySwapOutcome {
   install_target: string;
   backup_path: string;
   gatekeeper_preserved: boolean;
+  windows_metadata?: WindowsInstallerMetadata;
   ptyd_preserves_terminals: boolean;
 }
 
@@ -138,6 +147,19 @@ export function setUpdaterCapabilities(
 export function resetUpdaterStateForTests(): void {
   updaterCapabilities.set({ ...DEFAULT_UPDATER_CAPABILITIES });
   updaterStatusEvent.set(null);
+  updaterChannelStatus.set(null);
+}
+
+/** The last channel status read from Rust; null until one was. */
+export const updaterChannelStatus = writable<UpdaterChannelStatus | null>(null);
+
+/**
+ * Whether this install may be updated in place. Only the headless Linux suite
+ * may; every other one, and one not read yet, gets its release page. Rust
+ * refuses the rest as well.
+ */
+export function canUpdateInPlace(status: UpdaterChannelStatus | null | undefined): boolean {
+  return status?.self_swap_supported === true && status.install_kind === "linux_headless_suite";
 }
 
 export function getUpdaterChannelStatus(): Promise<UpdaterChannelStatus> {
@@ -178,8 +200,9 @@ export function getUpdaterReadiness(): Promise<UpdateReadiness> {
 }
 
 /**
- * Applies the privately staged update using Rust-computed workload gating and
- * `std::env::current_exe()` without accepting target paths or workload overrides.
+ * Applies the privately staged update to the headless Linux suite, using
+ * Rust-computed workload gating. Takes no target path or workload override, and
+ * Rust refuses every other install.
  */
 export function applyStagedUpdate(): Promise<ApplySwapOutcome> {
   return invoke<ApplySwapOutcome>("cmd_updater_apply");

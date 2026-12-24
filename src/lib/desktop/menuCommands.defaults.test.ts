@@ -175,7 +175,7 @@ describe("Check for Updates from the menu", () => {
     expect(success).toHaveBeenCalledTimes(1);
   });
 
-  it("opens Settings Updates directly when self_swap_supported is true", async () => {
+  it("opens Settings Updates directly for the headless Linux suite, the one install updated in place", async () => {
     const action = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
     const dispatchSpy = vi.fn();
     vi.stubGlobal("window", { dispatchEvent: dispatchSpy });
@@ -185,9 +185,8 @@ describe("Check for Updates from the menu", () => {
       track: "oss",
       config_path: "/tmp/channel.json",
       ptyd_preserves_terminals: true,
-      install_kind: "macos_app_bundle",
+      install_kind: "linux_headless_suite",
       self_swap_supported: true,
-      staged_version: null,
     });
     checkMock.mockResolvedValue(result());
 
@@ -211,7 +210,14 @@ describe("Check for Updates from the menu", () => {
     }
   });
 
-  it("falls back to View release when self_swap_supported is false", async () => {
+  it.each([
+    ["mac_os_app_bundle", false],
+    ["mac_os_app_bundle", true],
+    ["windows_nsis", false],
+    ["linux_app_image", false],
+    ["package_managed_deb", false],
+    ["package_managed_rpm", false],
+  ])("leads to the release page for %s (self_swap_supported %s)", async (install_kind, self_swap_supported) => {
     const action = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
     invokeMock.mockResolvedValueOnce({
       current_version: "1.0.0",
@@ -219,9 +225,8 @@ describe("Check for Updates from the menu", () => {
       track: "oss",
       config_path: "/tmp/channel.json",
       ptyd_preserves_terminals: true,
-      install_kind: "package_managed_deb",
-      self_swap_supported: false,
-      staged_version: null,
+      install_kind,
+      self_swap_supported,
     });
     checkMock.mockResolvedValue(result());
 
@@ -230,5 +235,38 @@ describe("Check for Updates from the menu", () => {
     expect(action).toHaveBeenCalledTimes(1);
     const [, label] = action.mock.calls[0]!;
     expect(label).toBe("View release");
+  });
+});
+
+describe("Check for Updates when a follow-up fails", () => {
+  const found = {
+    currentVersion: "1.0.0",
+    latestVersion: "1.1.0",
+    updateAvailable: true,
+    releaseUrl: "https://example.test/releases",
+    checked: true,
+    error: null,
+    channel: "stable",
+    arch: "aarch64",
+    installMethod: "macos_app",
+    recommendedAsset: "",
+    checksumsUrl: "",
+  };
+
+  it("reports a Releases page that will not open", async () => {
+    const error = vi.spyOn(toastStore, "error").mockImplementation(() => "" as never);
+    checkMock.mockResolvedValue({ ...found, checked: false, updateAvailable: false, error: "offline" });
+    openMock.mockRejectedValueOnce(new Error("no browser"));
+    await checkUpdatesFromMenu();
+    error.mock.calls[0]![1]!.onClick();
+    await vi.waitFor(() => expect(error).toHaveBeenLastCalledWith("no browser"));
+  });
+
+  it("still offers the release when the channel status cannot be read", async () => {
+    const action = vi.spyOn(toastStore, "action").mockImplementation(() => "" as never);
+    invokeMock.mockRejectedValue(new Error("no status"));
+    checkMock.mockResolvedValue(found);
+    await checkUpdatesFromMenu();
+    expect(action.mock.calls.map((call) => call[1])).toEqual(["View release"]);
   });
 });

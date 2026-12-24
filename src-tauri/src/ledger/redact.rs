@@ -17,6 +17,7 @@
 use regex::{Captures, Regex, RegexSet, RegexSetBuilder, Replacer};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
@@ -302,11 +303,7 @@ fn redact_contextual_with<'a>(stage: &ContextualStage, value: Cow<'a, str>) -> C
     let out = replaced(&chain[EMBEDDED_COOKIE], out, redacted_embedded_assignment);
     let out = replaced(&chain[COOKIE], out, redacted_assignment);
     let out = replaced(&chain[URL_PASSWORD], out, |caps: &Captures<'_>| {
-        // `host:8443/@scope/pkg` is a port and a path, not a password.
-        let looks_like_port = caps[2]
-            .split_once('/')
-            .is_some_and(|(head, _)| !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()));
-        if looks_like_port {
+        if looks_like_port(&caps[2]) {
             caps[0].to_string()
         } else {
             format!("{}<redacted>@", &caps[1])
@@ -325,6 +322,13 @@ fn redact_contextual_with<'a>(stage: &ContextualStage, value: Cow<'a, str>) -> C
     let out = replaced(&chain[NAMED_SECRET], out, redacted_assignment);
     let out = replaced(&chain[SHELL_SECRET_FLAG], out, redacted_assignment);
     replaced(&chain[SHELL_USERINFO_FLAG], out, redacted_assignment)
+}
+
+/// `host:8443/@scope/pkg` is a port and a path, not a password.
+fn looks_like_port(password: &str) -> bool {
+    password
+        .split_once('/')
+        .is_some_and(|(head, _)| !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A token used as the whole URL userinfo (`https://<token>@host`). Runs after
@@ -361,18 +365,8 @@ fn redact_vendor_tokens(value: Cow<'_, str>) -> Cow<'_, str> {
         out: None,
         copied: 0,
     };
-    let mut start = 0;
-    for (index, ch) in text.char_indices() {
-        if !(ch.is_whitespace() || matches!(ch, '"' | '\'' | ',')) {
-            continue;
-        }
-        if start < index {
-            rewritten.segment(text, start, index);
-        }
-        start = index + ch.len_utf8();
-    }
-    if start < text.len() {
-        rewritten.segment(text, start, text.len());
+    for word in vendor_words(text) {
+        rewritten.segment(text, word.start, word.end);
     }
     match rewritten.out {
         None => value,
@@ -380,6 +374,58 @@ fn redact_vendor_tokens(value: Cow<'_, str>) -> Cow<'_, str> {
             out.push_str(&text[rewritten.copied..]);
             Cow::Owned(out)
         }
+    }
+}
+
+/// The parts of `text` between whitespace, quotes and commas.
+fn vendor_words(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut start = 0;
+    text.char_indices()
+        .filter(|(_, ch)| ch.is_whitespace() || matches!(ch, '"' | '\'' | ','))
+        .map(|(index, ch)| (index, index + ch.len_utf8()))
+        .chain(std::iter::once((text.len(), text.len())))
+        .map(move |(end, next)| std::mem::replace(&mut start, next)..end)
+        .map(|word| before_key_marker(text, word))
+        .filter(|word| !word.is_empty())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Leaves [`before_key_marker`] out, which the reference redactor does not
+    /// have, for the tests that compare the two.
+    static AS_THE_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `word`, without the start of a private key's marker after a masked value.
+///
+/// A log line is redacted again with its line breaks written out, and then
+/// `key=<redacted>\n<private key redacted>` has `<redacted>\n<private` for one
+/// word, which dc-redact takes for a value nothing has masked yet. What is left
+/// out here is exactly the break and `<private`, and only between those two
+/// markers: anything else after a written-out break may be the rest of the
+/// secret, and stays in the word.
+fn before_key_marker(text: &str, word: Range<usize>) -> Range<usize> {
+    #[cfg(test)]
+    if AS_THE_REFERENCE.get() {
+        return word;
+    }
+    let Some(head) = text[word.clone()].strip_suffix("<private") else {
+        return word;
+    };
+    if !text[word.end..].starts_with(" key redacted>") {
+        return word;
+    }
+    let mut masked = head;
+    while let Some(before) = ["\\n", "\\r", "\\t"]
+        .iter()
+        .find_map(|written| masked.strip_suffix(written))
+    {
+        masked = before;
+    }
+    if masked.len() < head.len() && masked.ends_with(REDACTED) {
+        word.start..word.start + masked.len()
+    } else {
+        word
     }
 }
 
@@ -428,9 +474,10 @@ fn normalized_cli_flag(value: &str) -> Option<String> {
 /// Mirrored by `SECRET_FIELD_NAMES` in `src/lib/diagnostics/diagnostics.ts`,
 /// and bound to it by `scripts/diagnostics-contract.test.ts` so the two cannot
 /// drift apart unnoticed.
-pub(crate) const SECRET_FIELD_NAMES: [&str; 19] = [
+pub(crate) const SECRET_FIELD_NAMES: [&str; 21] = [
     "password",
     "passwd",
+    "passphrase",
     "api_key",
     "apikey",
     "access_token",
@@ -442,6 +489,7 @@ pub(crate) const SECRET_FIELD_NAMES: [&str; 19] = [
     "oauth_token",
     "oauth2_bearer",
     "aws_secret_access_key",
+    "secret_access_key",
     "aws_session_token",
     "aws_access_key_id",
     "authorization",
@@ -457,13 +505,15 @@ pub(crate) const SECRET_FIELD_NAMES: [&str; 19] = [
 /// half of that race. Deliberately excludes the bare word `key`, which would
 /// swallow `public_key`, `cache_key` and `primary_key` and gut the diagnostic
 /// value of the report to redact nothing that is actually secret.
-pub(crate) const SECRET_FIELD_SUFFIXES: [&str; 8] = [
+pub(crate) const SECRET_FIELD_SUFFIXES: [&str; 10] = [
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "api_key",
     "apikey",
+    "secret_access_key",
     "credential",
     "credentials",
 ];
@@ -734,6 +784,51 @@ fn json_array_end(value: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// For every byte of `value`, where the innermost array open there, read from
+/// outside a string, is closed: what [`json_array_end`] finds by scanning on
+/// from each `[`, worked out for all of them in one pass from the end. Used
+/// once a scan has run to the end of the text for nothing, because text with
+/// many brackets and no closing ones (colour codes) repeats that scan for each.
+struct ArrayEnds {
+    /// Just after the closing bracket, or [`ArrayEnds::OPEN`]; one entry more
+    /// than there are bytes.
+    outside: Vec<usize>,
+}
+
+impl ArrayEnds {
+    const OPEN: usize = usize::MAX;
+
+    fn new(value: &str) -> Self {
+        let bytes = value.as_bytes();
+        let mut outside = vec![Self::OPEN; bytes.len() + 1];
+        // The same answer read from inside a string, and just after a
+        // backslash in one: only the next byte's is ever needed.
+        let (mut inside, mut escaped) = (Self::OPEN, Self::OPEN);
+        for (at, byte) in bytes.iter().enumerate().rev() {
+            let next = outside[at + 1];
+            let now_inside = match byte {
+                b'\\' => escaped,
+                b'"' => next,
+                _ => inside,
+            };
+            outside[at] = match byte {
+                b'"' => inside,
+                b'[' if next == Self::OPEN => Self::OPEN,
+                b'[' => outside[next],
+                b']' => at + 1,
+                _ => next,
+            };
+            escaped = inside;
+            inside = now_inside;
+        }
+        Self { outside }
+    }
+
+    fn end(&self, start: usize) -> Option<usize> {
+        Some(self.outside[start + 1]).filter(|end| *end != Self::OPEN)
+    }
+}
+
 fn redact_embedded_cli_arrays_at_depth(value: &str, depth: usize) -> Cow<'_, str> {
     // No bracket, no array: the scan below would copy the value unchanged.
     if !value.contains('[') {
@@ -741,9 +836,15 @@ fn redact_embedded_cli_arrays_at_depth(value: &str, depth: usize) -> Cow<'_, str
     }
     let mut out = String::with_capacity(value.len());
     let mut cursor = 0usize;
+    let mut ends: Option<ArrayEnds> = None;
     while let Some(relative_start) = value[cursor..].find('[') {
         let start = cursor + relative_start;
-        let Some(end) = json_array_end(value, start) else {
+        let found = match &ends {
+            Some(ends) => ends.end(start),
+            None => json_array_end(value, start),
+        };
+        let Some(end) = found else {
+            ends.get_or_insert_with(|| ArrayEnds::new(value));
             // A malformed earlier bracket must not blind the scanner to a
             // later complete argv. Copy it and resume at the next byte.
             out.push_str(&value[cursor..=start]);
@@ -788,6 +889,587 @@ fn redact_value_at_depth(value: &str, depth: usize) -> String {
 /// the disk.
 pub fn text(value: &str) -> String {
     redact_value_at_depth(value, 0)
+}
+
+/// Where a secret is in a text, for a caller that must keep the bytes around it
+/// (and, in terminal output, inside it) exactly as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SecretSpan {
+    /// The bytes to take out.
+    pub secret: Range<usize>,
+    /// Those and what made them a secret: the name before a value, its quotes.
+    pub whole: Range<usize>,
+}
+
+/// A value that opened with a bracket after a credential's name, part-way
+/// through: `"credentials": {"user": ...`.
+///
+/// It is read for its brackets alone, outside its strings, and is a secret from
+/// the first to the one that closes it, whatever is in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Nested {
+    depth: usize,
+    /// The string it is in: the quote, and how many backslashes are before it.
+    quote: Option<(u8, usize)>,
+    /// How many are before the quotes of its strings: more than none when the
+    /// whole is itself in a string.
+    level: Option<usize>,
+}
+
+impl Nested {
+    /// Before its opening bracket.
+    fn new() -> Self {
+        Self {
+            depth: 0,
+            quote: None,
+            level: None,
+        }
+    }
+
+    /// A string does not go on past the end of its line.
+    pub(crate) fn next_line(&mut self) {
+        self.quote = None;
+    }
+
+    /// Reads on through `text`: where the value ends in it, or `None`.
+    pub(crate) fn end_in(&mut self, text: &str) -> Option<usize> {
+        let mut slashes = 0;
+        for (at, byte) in text.bytes().enumerate() {
+            let before = std::mem::take(&mut slashes);
+            match (byte, self.quote) {
+                (b'\\', _) => slashes = before + 1,
+                (_, Some((quote, level))) if byte == quote => {
+                    // Fewer than its own strings have: what it is in has ended.
+                    if before < level {
+                        return Some(at);
+                    }
+                    // One written into the string has an odd number of
+                    // backslashes more, each as long as this level writes them.
+                    if (before - level) / (level + 1) % 2 == 0 {
+                        self.quote = None;
+                    }
+                }
+                (_, Some(_)) => {}
+                (b'"' | b'\'', None) => {
+                    if self.level.is_some_and(|level| before < level) {
+                        return Some(at);
+                    }
+                    self.level = self.level.or(Some(before));
+                    self.quote = Some((byte, before));
+                }
+                (b'{' | b'[', None) => self.depth += 1,
+                (b'}' | b']', None) => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        return Some(at + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// What would be a secret of the text that came next, if a text went on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GoesOn {
+    /// Nothing that is known.
+    Nothing,
+    /// To the end of the word, or the next one after a name.
+    Word,
+    /// To the closing quote, with as many backslashes before it.
+    Quote(u8, usize),
+    /// To the end of the line.
+    Line,
+    /// To the closing bracket.
+    Nested(Nested),
+}
+
+/// What a taken-out secret is replaced with.
+pub(crate) const REDACTED: &str = "<redacted>";
+
+/// How dc-redact's token prefixes begin. Only to rule words out: what is a
+/// token is dc-redact's to say, and a test fails when it knows a prefix that
+/// this does not.
+const TOKEN_LEADS: [&str; 51] = [
+    "key-",
+    "1//",
+    "A3T",
+    "ABIA",
+    "ABSK",
+    "ACCA",
+    "AIza",
+    "AKIA",
+    "AQ.",
+    "ASIA",
+    "ATATT3",
+    "GOCSPX-",
+    "GR1348941",
+    "SG.",
+    "_gitlab_session",
+    "api_org_",
+    "dapi",
+    "doo_v1_",
+    "dop_v1_",
+    "dor_v1_",
+    "dp.st.",
+    "gho_",
+    "ghp_",
+    "ghr_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "glagent-",
+    "glcbt-",
+    "gldt-",
+    "glffct-",
+    "glft-",
+    "glimt-",
+    "gloas-",
+    "glpat-",
+    "glptt-",
+    "glrt",
+    "glsoat-",
+    "glwt-",
+    "gsk_",
+    "hf_",
+    "hooks.slack.com",
+    "hv",
+    "lin_",
+    "npm_",
+    "ntn_",
+    "pscale_tkn_",
+    "pypi-",
+    "r8_",
+    "incoming+",
+    "ya29.",
+];
+
+/// What a token looks like to dc-redact, loosened: its own prefix, a web
+/// token's or a bot's shape, a value given to a name in the same word, a URL's
+/// password, or text it decodes first.
+fn token_like() -> String {
+    let leads: Vec<String> = TOKEN_LEADS.iter().map(|lead| regex::escape(lead)).collect();
+    [
+        &leads.join("|"),
+        r"\bSK[0-9a-fA-F]{6}|(?:sk|rk|xai|xapp|xox[a-z]|shp[a-z]{2}|whsec)[-_.]",
+        r"e[yw][A-Za-z0-9_=-]*\.|[MNO][A-Za-z0-9_-]{23,27}\.[A-Za-z0-9_-]{6}\.|[0-9]{8}:[A-Za-z0-9_-]{30}",
+        r"(?i:passw|passphrase|secret|token|cred|auth|cookie|key)[^\s]*[:=]",
+        r"://[^\s]*@",
+        r"%[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}",
+        // The two letters outside ASCII that a pattern takes for `k` and `s`.
+        r"\xE2\x84\xAA|\xC5\xBF",
+    ]
+    .join("|")
+}
+
+/// [`token_like`], and the names and flags the contextual stage goes by.
+fn secret_like() -> String {
+    let names = r"(?i:passw|passphrase|secret|token|cred|auth|cookie|key|-----)";
+    let userinfo = r#"(?i:-u[\s"']|--userpass|--user\b|--proxy-user)"#;
+    format!("{names}|{userinfo}|{}", token_like())
+}
+
+fn loose(pattern: &str) -> regex::bytes::Regex {
+    regex::bytes::RegexBuilder::new(pattern)
+        .unicode(false)
+        .build()
+        .expect("static credential regex must compile")
+}
+
+/// Whether [`text`] could change `value` or any line of it. A `false` is
+/// certain and takes one pass, which is what lets a whole terminal's output be
+/// looked at; a `true` says nothing.
+pub(crate) fn may_hold_secret(value: &[u8]) -> bool {
+    static MAY_HOLD: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    MAY_HOLD
+        .get_or_init(|| loose(&secret_like()))
+        .is_match(value)
+}
+
+/// Whether dc-redact could find something in `word`: asking it costs
+/// microseconds a word, which a terminal has too many of.
+fn may_be_token(word: &str) -> bool {
+    static MAY_BE: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    MAY_BE
+        .get_or_init(|| loose(&token_like()))
+        .is_match(word.as_bytes())
+}
+
+/// Every secret [`text`] would remove from `value`, as ascending spans that do
+/// not overlap.
+///
+/// Found by the same patterns and the same token rules, on the text as it is;
+/// then again on what is left once those are out, until nothing more is found,
+/// because one secret can hide another.
+///
+/// Two kinds go further than `text`, whose rules want a value's end: one in
+/// brackets goes to the bracket that closes it, and one in quotes that are not
+/// closed goes to the end.
+pub(crate) fn secret_spans(value: &str) -> Vec<SecretSpan> {
+    const PASSES: usize = 4;
+    let mut spans = merged(open_values(value).0);
+    let (mut masked, mut pieces) = with_spans_masked(value, &spans);
+    for _ in 0..PASSES {
+        let found = token_spans(&masked, contextual_spans(&masked));
+        if found.iter().all(|span| span.secret.is_empty()) {
+            // `text` reads JSON by its structure, down into strings that hold
+            // more of it. The patterns do not, so there it has the last word.
+            if !(masked.contains(['{', '[']) && masked.contains('"')) {
+                return spans;
+            }
+            break;
+        }
+        spans.extend(found.into_iter().map(|span| SecretSpan {
+            secret: original_range(&pieces, &span.secret),
+            whole: original_range(&pieces, &span.whole),
+        }));
+        spans = merged(spans);
+        (masked, pieces) = with_spans_masked(value, &spans);
+    }
+    // Whatever it would still change is taken out as one span.
+    if let Some(changed) = changed_range(&masked, &text(&masked)) {
+        let changed = original_range(&pieces, &changed);
+        spans.push(SecretSpan {
+            secret: changed.clone(),
+            whole: changed,
+        });
+        spans = merged(spans);
+    }
+    spans
+}
+
+/// The values in brackets after a credential's name, and the last one in quotes
+/// when nothing closes them; and which of them is still open at the end.
+fn open_values(value: &str) -> (Vec<SecretSpan>, Option<GoesOn>) {
+    static OPENING: OnceLock<Regex> = OnceLock::new();
+    let opening = OPENING.get_or_init(|| {
+        let names = credential_name_alternation();
+        let names = format!("{names}|authorization|(?:set[_. -]?)?cookie");
+        let flags = r"--[a-z0-9-]*(?:password|passwd|secret|token|key|bearer)";
+        Regex::new(&format!(
+            r#"(?i)(?:(?:{names})\\*["']?\s*[:=]\s*|{flags}(?:\s+|=))(?:([\[{{])|(\\*)(["']))"#
+        ))
+        .expect("static credential regex must compile")
+    });
+    let mut spans = Vec::new();
+    let mut from = 0;
+    // Whether the next single quote, and the next double one, closes a string.
+    let (mut closes, mut counted) = ([false; 2], 0);
+    while let Some(found) = opening.captures_at(value, from) {
+        let whole = found.get(0).map_or(0..0, |whole| whole.range());
+        if let Some(bracket) = found.get(1) {
+            let mut nested = Nested::new();
+            let end = nested.end_in(&value[bracket.start()..]);
+            let to = end.map_or(value.len(), |end| bracket.start() + end);
+            spans.push(SecretSpan {
+                secret: bracket.start()..to,
+                whole: whole.start..to,
+            });
+            if end.is_none() {
+                return (spans, Some(GoesOn::Nested(nested)));
+            }
+            from = to;
+            continue;
+        }
+        let level = found.get(2).map_or(0, |slashes| slashes.len());
+        let quote = found
+            .get(3)
+            .map_or(b'"', |quote| quote.as_str().as_bytes()[0]);
+        // In `echo "token=" >> file` it closes the string the name is in.
+        for byte in &value.as_bytes()[counted..whole.end - 1] {
+            closes[0] ^= *byte == b'\'';
+            closes[1] ^= *byte == b'"';
+        }
+        counted = whole.end - 1;
+        if closes[usize::from(quote == b'"')] {
+            from = whole.end;
+            continue;
+        }
+        match quote_end(&value[whole.end..], quote, level) {
+            Some(end) => from = whole.end + end,
+            None => {
+                spans.push(SecretSpan {
+                    secret: whole.end..value.len(),
+                    whole: whole.start..value.len(),
+                });
+                return (spans, Some(GoesOn::Quote(quote, level)));
+            }
+        }
+    }
+    (spans, None)
+}
+
+/// Where in `text`, which starts inside a string, the string's closing quote is.
+pub(crate) fn quote_end(text: &str, quote: u8, level: usize) -> Option<usize> {
+    let mut string = Nested {
+        depth: 1,
+        quote: Some((quote, level)),
+        level: Some(level),
+    };
+    let mut from = 0;
+    for (at, _) in text.match_indices(char::from(quote)) {
+        if string.end_in(&text[from..=at]).is_some() || string.quote.is_none() {
+            return Some(at - level.min(at));
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// The value in brackets that `value` ends inside of, and where its bracket is.
+/// There is none without a bracket.
+pub(crate) fn open_nested(value: &str) -> Option<(Nested, usize)> {
+    if !value.contains(['{', '[']) || !may_hold_secret(value.as_bytes()) {
+        return None;
+    }
+    match open_values(value) {
+        (spans, Some(GoesOn::Nested(nested))) => Some((nested, spans.last()?.secret.start)),
+        _ => None,
+    }
+}
+
+/// What of a secret would go on, if `value` did.
+pub(crate) fn goes_on(value: &str) -> GoesOn {
+    static HEADER: OnceLock<Regex> = OnceLock::new();
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    if !may_hold_secret(value.as_bytes()) {
+        return GoesOn::Nothing;
+    }
+    if let Some(open) = open_values(value).1 {
+        return open;
+    }
+    let header = HEADER.get_or_init(|| {
+        Regex::new(r#"(?i)(?:authorization|cookie)["']?\s*[:=][^"'\r\n]*$"#)
+            .expect("static credential regex must compile")
+    });
+    if header.is_match(value) {
+        return GoesOn::Line;
+    }
+    let name = NAME.get_or_init(|| {
+        let names = credential_name_alternation();
+        let flags = r"--[a-z0-9-]*(?:password|passwd|secret|token|key|bearer|user)|\s-u";
+        Regex::new(&format!(
+            r#"(?i)(?:(?:{names})\\*["']?\s*[:=]|(?:{flags})(?:\s|=))\s*$"#
+        ))
+        .expect("static credential regex must compile")
+    });
+    let last = vendor_words(value)
+        .last()
+        .filter(|word| word.end == value.len());
+    let word = last.is_some_and(|word| {
+        may_be_token(&value[word.clone()])
+            || secret_spans(value)
+                .last()
+                .is_some_and(|span| span.secret.end == value.len())
+    });
+    if word || name.is_match(value) {
+        GoesOn::Word
+    } else {
+        GoesOn::Nothing
+    }
+}
+
+/// The last word of `value` after the prefix that says it is a token, when it is
+/// too short to be a whole one.
+pub(crate) fn unfinished_token(value: &str) -> Option<Range<usize>> {
+    let word = vendor_words(value)
+        .last()
+        .filter(|word| word.end == value.len())?;
+    let text = &value[word.clone()];
+    let lead = TOKEN_LEADS
+        .iter()
+        .filter_map(|lead| Some(text.find(lead)? + lead.len()))
+        .min()?;
+    (lead < text.len()).then_some(word.start + lead..word.end)
+}
+
+fn contextual_spans(value: &str) -> Vec<SecretSpan> {
+    let mut spans = Vec::new();
+    let chain = CONTEXTUAL.chain();
+    for index in &CONTEXTUAL.gate().matches(value) {
+        let regex = &chain[index];
+        let group = match index {
+            PRIVATE_KEY => 0,
+            QUOTED_AUTHORIZATION
+            | DOUBLE_QUOTED_AUTHORIZATION
+            | EMBEDDED_AUTHORIZATION
+            | AUTHORIZATION => 3,
+            _ => 2,
+        };
+        for captures in regex.captures_iter(value) {
+            let (Some(whole), Some(secret)) = (captures.get(0), captures.get(group)) else {
+                continue;
+            };
+            if (index == URL_PASSWORD && looks_like_port(secret.as_str()))
+                || already_redacted_value(secret.as_str())
+            {
+                continue;
+            }
+            spans.push(SecretSpan {
+                secret: unquoted(value, secret.range()),
+                whole: whole.range(),
+            });
+        }
+    }
+    if value.contains("\"-") {
+        argument_spans(value, &mut spans);
+    }
+    spans
+}
+
+/// `["--token", "x"]`, which [`text`] reads as an argument list.
+fn argument_spans(value: &str, spans: &mut Vec<SecretSpan>) {
+    static ARGUMENTS: OnceLock<Regex> = OnceLock::new();
+    let arguments = ARGUMENTS.get_or_init(|| {
+        Regex::new(r#""(-[^"\\]*)"\s*,\s*"((?:\\.|[^"\\])*)""#)
+            .expect("static credential regex must compile")
+    });
+    for captures in arguments.captures_iter(value) {
+        let (Some(whole), Some(argument)) = (captures.get(0), captures.get(2)) else {
+            continue;
+        };
+        let secret = if is_separate_secret_flag(&captures[1]) {
+            argument.range()
+        } else if is_userinfo_flag(&captures[1]) {
+            match argument.as_str().find(':') {
+                Some(colon) => argument.start() + colon + 1..argument.end(),
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        if &value[secret.clone()] != REDACTED {
+            spans.push(SecretSpan {
+                secret,
+                whole: whole.range(),
+            });
+        }
+    }
+}
+
+/// Adds the secrets recognised by their own shape.
+fn token_spans(value: &str, mut spans: Vec<SecretSpan>) -> Vec<SecretSpan> {
+    for word in vendor_words(value) {
+        let segment = &value[word.clone()];
+        if !may_be_token(segment) || !dc_redact::contains_secret(segment) {
+            continue;
+        }
+        if let Some(changed) = changed_range(segment, &dc_redact::redact_secrets(segment)) {
+            spans.push(SecretSpan {
+                secret: word.start + changed.start..word.start + changed.end,
+                whole: word,
+            });
+        }
+    }
+    for captures in url_token_userinfo().captures_iter(value) {
+        if let (Some(whole), Some(secret)) = (captures.get(0), captures.get(2)) {
+            if secret.as_str().bytes().any(|b| b.is_ascii_digit()) {
+                spans.push(SecretSpan {
+                    secret: secret.range(),
+                    whole: whole.range(),
+                });
+            }
+        }
+    }
+    spans
+}
+
+/// `span` of `value` without the quotes around it.
+fn unquoted(value: &str, span: Range<usize>) -> Range<usize> {
+    match value[span.clone()].as_bytes() {
+        [first @ (b'"' | b'\''), .., last] if first == last => span.start + 1..span.end - 1,
+        _ => span,
+    }
+}
+
+/// `spans` in order, with those that touch joined.
+pub(crate) fn merged(mut spans: Vec<SecretSpan>) -> Vec<SecretSpan> {
+    spans.retain(|span| !span.secret.is_empty());
+    spans.sort_by_key(|span| (span.secret.start, span.secret.end));
+    let mut out: Vec<SecretSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match out.last_mut() {
+            Some(last) if span.secret.start <= last.secret.end => {
+                last.secret.end = last.secret.end.max(span.secret.end);
+                last.whole.start = last.whole.start.min(span.whole.start);
+                last.whole.end = last.whole.end.max(span.whole.end);
+            }
+            _ => out.push(span),
+        }
+    }
+    out
+}
+
+/// `value` with each span replaced by [`REDACTED`], and where each piece kept
+/// is: its start in the result, its start in `value`, and its length.
+///
+/// A value in brackets is replaced by a string, which leaves the JSON around it
+/// JSON: `text` reads the rest by its structure.
+fn with_spans_masked(value: &str, spans: &[SecretSpan]) -> (String, Vec<(usize, usize, usize)>) {
+    let mut out = String::with_capacity(value.len());
+    let mut pieces = Vec::with_capacity(spans.len() + 1);
+    let mut at = 0;
+    for span in spans {
+        pieces.push((out.len(), at, span.secret.start - at));
+        out.push_str(&value[at..span.secret.start]);
+        let secret = value[span.secret.clone()].as_bytes();
+        if matches!(secret, [b'{', .., b'}'] | [b'[', .., b']'])
+            && value[span.whole.clone()].contains('"')
+        {
+            out.push('"');
+            out.push_str(REDACTED);
+            out.push('"');
+        } else {
+            out.push_str(REDACTED);
+        }
+        at = span.secret.end;
+    }
+    pieces.push((out.len(), at, value.len() - at));
+    out.push_str(&value[at..]);
+    (out, pieces)
+}
+
+fn original_range(pieces: &[(usize, usize, usize)], range: &Range<usize>) -> Range<usize> {
+    original_offset(pieces, range.start, false)..original_offset(pieces, range.end, true)
+}
+
+/// Where `offset` of a masked text is in the original: inside a mask, the
+/// secret's start, or its end when `up`.
+fn original_offset(pieces: &[(usize, usize, usize)], offset: usize, up: bool) -> usize {
+    let next = pieces.partition_point(|(start, _, _)| *start <= offset);
+    let (start, original, len) = pieces[next.saturating_sub(1)];
+    let within = offset - start;
+    if within <= len {
+        original + within
+    } else if up {
+        pieces.get(next).map_or(original + len, |piece| piece.1)
+    } else {
+        original + len
+    }
+}
+
+/// The least part of `before` that has to change to give `after`, on character
+/// boundaries: `None` when they are equal.
+fn changed_range(before: &str, after: &str) -> Option<Range<usize>> {
+    if before == after {
+        return None;
+    }
+    let head: usize = before
+        .chars()
+        .zip(after.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let tail: usize = before[head..]
+        .chars()
+        .rev()
+        .zip(after[head..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    Some(head..before.len() - tail)
 }
 
 /// Whether `text` carries anything the secret gate would stop.
@@ -1879,15 +2561,32 @@ mod equivalence_tests {
     const KEY2: &str = "ghp_ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210B";
     const PAT: &str = "q7Zp4Lw9Xv2Rk8Tn5Jm3Hs6Bd1Fg0Ca";
 
-    fn assert_same(input: &str) {
-        let expected = reference_text(input);
+    /// `f` without [`before_key_marker`], the one step meant to differ from the
+    /// reference.
+    fn as_the_reference<T>(f: impl FnOnce() -> T) -> T {
+        AS_THE_REFERENCE.set(true);
+        let out = f();
+        AS_THE_REFERENCE.set(false);
+        out
+    }
+
+    /// Byte for byte the reference without that step; and with it too, but where
+    /// a masked key follows a masked value and a written-out line break, however
+    /// many layers of JSON have escaped the break.
+    pub(super) fn assert_same(input: &str) {
+        let expected = (reference_text(input), reference_carries_secret(input));
+        let without = as_the_reference(|| (text(input), carries_secret(input)));
+        assert_eq!(without, expected, "diverged on {input:?}");
         let actual = text(input);
-        assert_eq!(actual, expected, "text diverged on {input:?}");
-        assert_eq!(
-            carries_secret(input),
-            reference_carries_secret(input),
-            "carries_secret diverged on {input:?}"
-        );
+        if actual != expected.0 {
+            static MARKERS: OnceLock<Regex> = OnceLock::new();
+            let markers = MARKERS.get_or_init(|| {
+                Regex::new(r"<redacted>(?:\\+[nrt])+<private key redacted>").unwrap()
+            });
+            assert!(markers.is_match(&actual), "{input:?} gave {actual:?}");
+        } else {
+            assert_eq!(carries_secret(input), expected.1, "{input:?}");
+        }
     }
 
     fn nested(payload: &str, layers: usize) -> String {
@@ -2319,14 +3018,7 @@ mod equivalence_tests {
 
         #[test]
         fn generated_text_matches_the_reference(input in candidate()) {
-            let expected = reference_text(&input);
-            prop_assert_eq!(text(&input), expected, "text diverged on {:?}", input);
-            prop_assert_eq!(
-                carries_secret(&input),
-                reference_carries_secret(&input),
-                "carries_secret diverged on {:?}",
-                input
-            );
+            assert_same(&input);
         }
 
         /// The identity the vendor-token skip rests on, on the exact inputs it
@@ -2415,7 +3107,7 @@ mod gate_tests {
         ]
     }
 
-    fn adversarial_text() -> impl Strategy<Value = String> {
+    pub(super) fn adversarial_text() -> impl Strategy<Value = String> {
         proptest::collection::vec(any_piece(), 0..24).prop_map(|parts| parts.concat())
     }
 
@@ -2448,7 +3140,7 @@ mod gate_tests {
         #[test]
         fn the_gate_matches_exactly_when_some_chain_pattern_does(input in adversarial_text()) {
             assert_gate_agrees(&input);
-            prop_assert_eq!(text(&input), super::reference::text(&input));
+            super::equivalence_tests::assert_same(&input);
         }
     }
 
@@ -2809,5 +3501,182 @@ mod deferred_gate_tests {
     #[test]
     fn the_threshold_is_a_small_bounded_count() {
         assert!((1..=1024).contains(&UNGATED_CALLS));
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn masked(value: &str) -> String {
+        with_spans_masked(value, &secret_spans(value)).0
+    }
+
+    /// A line `text` changes and the first pass would skip is a secret saved.
+    fn check(value: &str) {
+        let changed = text(value) != value;
+        assert!(!changed || may_hold_secret(value.as_bytes()), "{value:?}");
+        for word in vendor_words(value) {
+            let word = &value[word];
+            assert!(
+                may_be_token(word) || !dc_redact::contains_secret(word),
+                "{word:?}"
+            );
+        }
+        // An argument's trailing backslash goes with an authorization header.
+        // `text` also puts a mask where a value is empty, and can then take that
+        // mask for the value of something before it.
+        let out = masked(value);
+        let empty = contextual_spans(&out)
+            .iter()
+            .any(|span| span.secret.is_empty());
+        if !value.contains('\\') && !empty {
+            assert_eq!(text(&out), out, "{value:?}");
+        }
+    }
+
+    /// As a log line is: redacted, its line breaks written out, and redacted
+    /// again when it is read back.
+    #[test]
+    fn a_masked_value_before_a_masked_key_is_left_as_it_is_the_second_time() {
+        let key = "-----BEGIN PRIVATE KEY-----\nopaque-key-body\n-----END PRIVATE KEY-----";
+        for line_break in ["\n", "\r\n"] {
+            let first = text(&format!(
+                "https://a.test/r?api_key=opaque-query-secret{line_break}{key}{line_break}next"
+            ));
+            let line = first.replace('\r', "\\r").replace('\n', "\\n");
+            assert!(
+                line.contains("api_key=<redacted>\\") && line.contains("n<private key redacted>\\"),
+                "{line}"
+            );
+            assert_eq!(text(&line), line);
+            assert_eq!(masked(&line), line);
+        }
+    }
+
+    /// What follows a mask and a written-out break may be the rest of the
+    /// secret: a token wrapped there, or one with a break encoded in it.
+    #[test]
+    fn the_rest_of_a_secret_after_a_mask_and_a_written_out_break_is_not_shown() {
+        const REST: &str = "Xq9vB2mL7pZ4Rt6Kw8Nd3";
+        for line in [
+            format!("api_key=<redacted>\\n{REST}"),
+            format!("api_key=<redacted>\\r\\n{REST} next"),
+            format!("api_key=<redacted>\\n{REST}<private key redacted>"),
+            format!("api_key=<redacted>\\n<private{REST} key redacted>"),
+            format!("api_key=<redacted>{REST}\\n<private key redacted>"),
+            format!("api_key={REST}\\n<private key redacted>"),
+            format!("https://a.test/r?api_key={REST}%0A{REST}"),
+        ] {
+            for out in [text(&line), masked(&line)] {
+                assert!(!out.contains(&REST[8..]), "{line} gave {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_prefix_dc_redact_knows_is_let_through() {
+        let source = include_str!("../../vendored/dc-redact/src/lib.rs");
+        let table = source
+            .split_once("const SECRET_PATTERNS")
+            .and_then(|(_, rest)| rest.split_once("\n];"))
+            .expect("dc-redact's table")
+            .0;
+        let prefixes: Vec<&str> = table
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("prefix: \"")?.strip_suffix("\","))
+            .collect();
+        assert!(prefixes.len() > 80, "{}", prefixes.len());
+        for prefix in prefixes {
+            if prefix.starts_with("-----") {
+                assert!(may_hold_secret(prefix.as_bytes()), "{prefix}");
+                continue;
+            }
+            for body in ["0123456789abcdef0123456789abcdef", "ABCDEF0123456789ABCDEF"] {
+                let token = format!("{prefix}{body}");
+                assert!(may_be_token(&token), "{token}");
+            }
+        }
+    }
+
+    /// Text of every kind that is about secrets, or looks like it is: this
+    /// repository's own sources, dc-redact's fixtures among them.
+    #[test]
+    fn the_quick_look_never_rules_out_a_line_that_text_would_change() {
+        for source in [
+            include_str!("redact.rs"),
+            include_str!("../../vendored/dc-redact/src/lib.rs"),
+            include_str!("../../vendored/dc-redact/src/contextual.rs"),
+            include_str!("../terminal/orchestrate.rs"),
+        ] {
+            for line in source.lines() {
+                check(line);
+                if line.contains('\u{a6}') {
+                    check(&line.replace('\u{a6}', ""));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_span_is_the_value_alone() {
+        for (value, expected) in [
+            ("password=hunter2 rest", "password=<redacted> rest"),
+            (
+                "{\"api_key\": \"abcdef\", \"n\": 1}",
+                "{\"api_key\": \"<redacted>\", \"n\": 1}",
+            ),
+            (
+                "[\"x\", \"--token\", \"abc\", \"y\"]",
+                "[\"x\", \"--token\", \"<redacted>\", \"y\"]",
+            ),
+            (
+                "Authorization: Bearer abc.def",
+                "Authorization: Bearer <redacted>",
+            ),
+            (
+                "https://me:pw@host/ and https://host:80/@a",
+                "https://me:<redacted>@host/ and https://host:80/@a",
+            ),
+            ("nothing here", "nothing here"),
+        ] {
+            assert_eq!(masked(value), expected);
+        }
+        let nested = r#"{"body":"{\"token\":\"abcdef\"}","n":1}"#;
+        assert!(!masked(nested).contains("abcdef"), "{}", masked(nested));
+    }
+
+    #[test]
+    fn a_text_of_open_brackets_takes_time_in_proportion_to_its_length() {
+        let time = |cells: usize| {
+            let value = "\u{1b}[38;5;120mab\u{1b}[0m cd ".repeat(cells);
+            (0..5)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    assert_eq!(redact_embedded_cli_arrays_at_depth(&value, 0), value);
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (short, long) = (time(1000), time(16_000));
+        // Sixteen times the text: 256 times as long when each bracket rescans.
+        assert!(long < short * 64, "{short:?} for 1000, {long:?} for 16000");
+    }
+
+    proptest! {
+        #[test]
+        fn the_ends_of_arrays_are_those_a_scan_finds(value in r#"[\[\]"\\a]{0,40}"#) {
+            let ends = ArrayEnds::new(&value);
+            for (at, _) in value.match_indices('[') {
+                prop_assert_eq!(ends.end(at), json_array_end(&value, at), "{:?} at {}", value, at);
+            }
+        }
+
+        #[test]
+        fn nothing_text_would_remove_is_left_by_the_spans(value in super::gate_tests::adversarial_text()) {
+            check(&value);
+        }
     }
 }

@@ -44,6 +44,38 @@ pub(crate) fn check(repo: &Path, file_path: &str) -> Result<Option<RestoreLoss>,
     look(repo, file_path).map_err(|e| e.wrap(|why| format!("Nothing was restored: {why}")))
 }
 
+/// Refuses unless `commit` (or its first parent) holds a file at `file_path`.
+/// `git restore` takes a tracked file its source does not have for one to
+/// delete, and reports success.
+pub(crate) fn require_source(
+    repo: &Path,
+    commit: &str,
+    parent: bool,
+    file_path: &str,
+) -> Result<(), CommandError> {
+    let source = format!("{commit}{}", if parent { "^" } else { "" });
+    // The plumbing command matches the path as it stands, never as a pattern.
+    let listed = git_text(repo, &["ls-tree", "-z", &source, "--", file_path])?;
+    let is_file = |entry: &str| {
+        entry.split_once('\t').is_some_and(|(facts, path)| {
+            path == file_path && facts.split(' ').nth(1) == Some("blob")
+        })
+    };
+    if listed.split('\0').any(is_file) {
+        return Ok(());
+    }
+    let short = &commit[..commit.len().min(8)];
+    Err(if parent {
+        format!(
+            "Nothing was changed: {file_path} did not exist before commit {short}, so there is \
+             no earlier version"
+        )
+    } else {
+        format!("Nothing was changed: commit {short} has no file {file_path}")
+    }
+    .into())
+}
+
 fn look(repo: &Path, file_path: &str) -> Result<Option<RestoreLoss>, CommandError> {
     let names: Vec<&OsStr> = Path::new(file_path)
         .components()

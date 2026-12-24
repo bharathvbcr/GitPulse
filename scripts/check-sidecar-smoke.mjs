@@ -14,7 +14,8 @@
  *    store schema (`CURRENT_SCHEMA_VERSION`) and workbench schema
  *    (`WORKBENCH_SCHEMA`).
  * 3. Pinned `Manvi` shared-contract drift against Waylode's vendored
- *    `packages/shared-contracts/{serve.ops.schema.json,manifest.json,schema-versions/v1.json}`.
+ *    `packages/shared-contracts/{serve.ops.schema.json,schema-versions/v1.json}`, and against
+ *    its `manifest.json`: every file Manvi's lists must be the same one here.
  *
  * Exit: 0 all requested checks passed · 1 compatibility failure · 2 usage error.
  */
@@ -23,6 +24,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { computeManifestDigest } from "../packages/shared-contracts/index.mjs";
 import { readCliSchema, readVendoredSchema } from "./check-vendor-schema.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
@@ -40,10 +42,10 @@ const WORKBENCH_MOD_RS = path.join(
 function usage() {
   return formatUsage({
     name: "check-sidecar-smoke",
-    summary: "Verify pinned Manvi go.mod has no replace directives, Manvi shared contracts match byte-for-byte, and devmap/DevCouncil schemas match vendored store and workbench schemas.",
+    summary: "Verify pinned Manvi go.mod has no replace directives, Manvi shared contracts are the ones here, and devmap/DevCouncil schemas match vendored store and workbench schemas.",
     flags: [
       { flag: "--manvi-go-mod <path>", description: "Path to pinned Manvi manvi/go.mod to scan for replace directives" },
-      { flag: "--manvi-root <path>", description: "Path to pinned Manvi checkout root to verify shared-contracts byte-for-byte parity" },
+      { flag: "--manvi-root <path>", description: "Path to pinned Manvi checkout root to verify its shared contracts against the ones here" },
       { flag: "--devmap-bin <bin>", description: "Path or name of devmap binary to probe (default: devmap)" },
       { flag: "--allow-missing-devmap", description: "Skip the live devmap CLI probe when devmap is not installed" },
       { flag: "--schema-manifest <path>", description: "Path to DevCouncil protocols/schema-versions/v1.json at DEVMAP_REV" },
@@ -206,9 +208,45 @@ export const MANVI_CONTRACT_FILES = [
   "packages/shared-contracts/schema-versions/v1.json",
 ];
 
+const CONTRACT_MANIFEST = "packages/shared-contracts/manifest.json";
+
+/**
+ * Where Manvi's contract manifest contradicts the one here. A contract that only
+ * this side lists is no contradiction: Manvi has no copy that could differ, and
+ * a new contract gets here before the pin can move to a Manvi that has it.
+ *
+ * @param {string} manviText
+ * @param {string} localText
+ * @returns {string[]}
+ */
+export function manifestContradictions(manviText, localText) {
+  /** @type {any} */
+  let manvi;
+  /** @type {any} */
+  let local;
+  try {
+    manvi = JSON.parse(manviText);
+    local = JSON.parse(localText);
+  } catch (err) {
+    return [`not JSON: ${err instanceof Error ? err.message : String(err)}`];
+  }
+  const named = Object.entries(manvi?.files ?? {});
+  if (named.length === 0) return ["Manvi's lists no files"];
+  const problems = [];
+  if (manvi.package !== local?.package) problems.push(`package ${local?.package} != Manvi ${manvi.package}`);
+  if (manvi.digest !== computeManifestDigest(manvi)) problems.push("Manvi's digest is not that of the files it lists");
+  for (const [file, sha] of named) {
+    const here = local?.files?.[file];
+    if (here === undefined) problems.push(`${file} is missing here`);
+    else if (here !== sha) problems.push(`${file} local sha256=${here} != Manvi sha256=${sha}`);
+  }
+  return problems;
+}
+
 /**
  * Verifies that pinned `Manvi` shared-contract files match this repository's
- * vendored `packages/shared-contracts/` copies byte-for-byte.
+ * vendored `packages/shared-contracts/` copies: byte-for-byte, and the manifest
+ * by {@link manifestContradictions}.
  *
  * @param {string} manviRoot
  * @param {string} [localRepo]
@@ -235,8 +273,13 @@ export function checkManviContracts(manviRoot, localRepo = REPO) {
     const localBytes = readFileSync(localPath);
     const manviSha = createHash("sha256").update(manviBytes).digest("hex");
     const localSha = createHash("sha256").update(localBytes).digest("hex");
-    const ok = Buffer.compare(manviBytes, localBytes) === 0;
-    if (!ok) {
+    const identical = Buffer.compare(manviBytes, localBytes) === 0;
+    const contradictions =
+      rel === CONTRACT_MANIFEST ? manifestContradictions(manviBytes.toString("utf8"), localBytes.toString("utf8")) : [];
+    const ok = rel === CONTRACT_MANIFEST ? contradictions.length === 0 : identical;
+    if (rel === CONTRACT_MANIFEST && !ok) {
+      errors.push(`Manvi shared contract drift in ${rel}: ${contradictions.join("; ")}`);
+    } else if (!ok) {
       errors.push(
         `Manvi shared contract drift in ${rel}: local sha256=${localSha} != Manvi sha256=${manviSha}`,
       );

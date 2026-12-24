@@ -135,15 +135,12 @@ fn a_checkout_that_cannot_follow_puts_the_ref_back() {
     let repo = dir.path();
     let before = git(repo, &["rev-parse", "refs/heads/main"]);
     let lock = repo.join(".git/index.lock");
-    let refused = merge(repo, lane.path(), "main", false, &mut |argv: &GateArgv<
-        '_,
-    >| {
-        if argv.first() == Some(&"read-tree") {
-            std::fs::write(&lock, "").unwrap();
-        }
+    let in_the_way = lock.clone();
+    let _injected = crate::engine::merge_tree::following::inject(move |_| {
+        std::fs::write(&in_the_way, "").unwrap();
         Ok(())
-    })
-    .unwrap_err();
+    });
+    let refused = merge(repo, lane.path(), "main", false, &mut allow_all).unwrap_err();
     std::fs::remove_file(&lock).ok();
     let message = refused.message().to_string();
     assert!(message.contains("nothing was merged"), "{message}");
@@ -257,6 +254,48 @@ fn a_clean_sibling_checkout_of_the_target_follows_the_ref() {
     assert_eq!(staged(&sibling), "");
     assert!(sibling.join("y.txt").exists(), "the sibling did not follow");
     assert_eq!(symbolic_head(&sibling), "refs/heads/integ");
+}
+
+/// The commands that move a checkout after the ref are judged for that checkout,
+/// whichever one it is, and the rest for the repository.
+#[test]
+fn a_checkout_is_brought_along_under_its_own_name() {
+    let judged = |repo: &Path, lane: &Path, target: &str| {
+        let mut asked: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let result = merge(repo, lane, target, false, &mut |argv: &GateArgv<'_>| {
+            let root = argv.root(repo.to_str().unwrap()).unwrap();
+            asked.push((argv[0].to_string(), Path::new(root).canonicalize().unwrap()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(result.checkout_advanced, "{result:?}");
+        asked
+    };
+    let expect = |asked: Vec<(String, std::path::PathBuf)>, repo: &Path, checkout: &Path| {
+        let (repo, checkout) = (
+            repo.canonicalize().unwrap(),
+            checkout.canonicalize().unwrap(),
+        );
+        for moves in ["update-index", "read-tree"] {
+            assert!(asked.iter().any(|(verb, _)| verb == moves), "{asked:?}");
+        }
+        for (verb, root) in &asked {
+            let follows = matches!(verb.as_str(), "update-index" | "read-tree");
+            assert_eq!(
+                root,
+                if follows { &checkout } else { &repo },
+                "{verb}: {asked:?}"
+            );
+        }
+    };
+    let (dir, lane) = lane_fixture();
+    expect(
+        judged(dir.path(), lane.path(), "main"),
+        dir.path(),
+        dir.path(),
+    );
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    expect(judged(dir.path(), &lane, "integ"), dir.path(), &sibling);
 }
 
 #[test]
@@ -477,6 +516,51 @@ fn a_hook_that_refuses_the_panels_squash_keeps_the_lane() {
     );
     assert!(lane.path().exists() && branch_exists(repo, "feature-x"));
     assert_eq!(git(repo, &["diff", "--cached", "--name-only"]), "README.md");
+}
+
+/// Making the pooled checkout clears its own stale record. The record of a
+/// worktree whose directory is away (an unmounted disk) is not its to clear.
+#[test]
+fn making_the_pooled_checkout_keeps_the_record_of_a_worktree_that_is_away() {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path();
+    let holder = tempfile::tempdir().unwrap();
+    let other = holder.path().join("other");
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+        ],
+    );
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let verify = |repo: &Path| {
+        let mut pooled = None;
+        crate::engine::merge_tree::verify_in_scratch(
+            repo,
+            &head,
+            &mut |scratch, _| {
+                pooled = Some(scratch.to_path_buf());
+                Ok(())
+            },
+            &mut allow_all,
+        )
+        .unwrap();
+        pooled.unwrap()
+    };
+    std::fs::rename(&other, holder.path().join("away")).unwrap();
+    let pooled = verify(repo);
+    let listed = || git(repo, &["worktree", "list", "--porcelain"]);
+    assert!(listed().contains("refs/heads/other"), "{}", listed());
+    // Its own directory gone, its own record stale: made again, in the pool.
+    std::fs::remove_dir_all(&pooled).unwrap();
+    assert_eq!(verify(repo), pooled);
+    assert!(listed().contains("refs/heads/other"), "{}", listed());
 }
 
 #[test]
@@ -799,7 +883,9 @@ fn a_busy_pool_falls_back_loudly_and_the_report_names_the_reason() {
     assert!(ScratchFallback::PoolBusy.note().contains("pool busy"));
     assert!(report.verified, "the verifier ran and passed");
     assert!(
-        !seen.unwrap().starts_with(&pool_root),
+        !seen
+            .unwrap()
+            .starts_with(crate::test_support::plain_git_path(&pool_root)),
         "a busy pool must not be used"
     );
     lock_file.unlock().unwrap();
@@ -883,7 +969,9 @@ fn bounded_scratch_pool_allows_two_concurrent_verifiers_and_falls_back_on_low_di
         "concurrent pooled verifiers must use distinct scratch worktrees"
     );
     assert!(
-        paths.iter().all(|p| p.starts_with(&pool_root)),
+        paths
+            .iter()
+            .all(|p| p.starts_with(crate::test_support::plain_git_path(&pool_root))),
         "both scratch paths must live under pool root: {paths:?}"
     );
 
@@ -929,6 +1017,44 @@ fn join_alternate_object_dirs_appends_without_overwriting() {
             .expect("join_alternate_object_dirs with None must succeed");
     let solo_parts: Vec<PathBuf> = std::env::split_paths(&solo).collect();
     assert_eq!(solo_parts, vec![PathBuf::from("/tmp/quarantine-only")]);
+}
+
+/// A single quarantine directory is one alternate, never a list: one whose
+/// path holds the list separator cannot be handed to git, so the check is
+/// refused rather than run against alternates split out of that path.
+#[cfg(unix)]
+#[test]
+fn scratch_refuses_a_single_alternate_dir_holding_the_list_separator() {
+    use crate::engine::merge_tree::{
+        verify_in_scratch_with_pool_capacity_and_alternates, IntegrateFailure,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path();
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let mut verified = false;
+    let result = verify_in_scratch_with_pool_capacity_and_alternates(
+        repo,
+        &head,
+        Some(&mut |_: &Path, _: &str| {
+            verified = true;
+            Ok(())
+        }),
+        &mut allow_all,
+        crate::sysload::free_bytes,
+        2,
+        Some(Path::new("/nonexistent/quarantine:objects")),
+    );
+    assert!(
+        matches!(result, Err(IntegrateFailure::Refused { .. })),
+        "a separator-bearing quarantine dir must be refused, got {:?}",
+        result.as_ref().map(|r| r.verified)
+    );
+    assert!(
+        !verified,
+        "the verifier must not run against split alternates"
+    );
 }
 
 #[test]
@@ -1115,4 +1241,269 @@ fn scratch_pooled_and_detached_checkouts_resolve_quarantined_commit_without_migr
         .is_err(),
         "quarantined commit must remain absent from main ODB after drop"
     );
+}
+
+/// Resetting the pooled checkout discards what is in it, so each of the three
+/// commands is judged for that checkout and never for the repository.
+#[test]
+fn the_pooled_checkout_is_reset_under_its_own_name() {
+    let (dir, _lane) = lane_fixture();
+    let repo = dir.path();
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let mut asked: Vec<(String, String)> = Vec::new();
+    for _ in 0..2 {
+        crate::engine::merge_tree::verify_in_scratch(
+            repo,
+            &head,
+            &mut |_, _| Ok(()),
+            &mut |argv: &GateArgv<'_>| {
+                let root = argv.root(repo.to_str().unwrap()).unwrap();
+                asked.push((argv.join(" "), root.replace('\\', "/")));
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    let pool = "/gitpulse/verify-scratch/worktree";
+    let [add, clean, read_tree, update_ref] = asked.as_slice() else {
+        panic!("{asked:?}");
+    };
+    assert!(add.0.starts_with("worktree add --detach "), "{add:?}");
+    assert!(!add.1.ends_with(pool), "{add:?}");
+    for (reset, starts) in [
+        (clean, "clean -fdx"),
+        (read_tree, "read-tree --reset -u"),
+        (update_ref, "update-ref --no-deref HEAD"),
+    ] {
+        assert!(reset.0.starts_with(starts), "{reset:?}");
+        assert!(reset.1.ends_with(pool), "{reset:?}");
+    }
+}
+
+/// The code a merge is checked with runs in the scratch folder and can put a
+/// link to somebody's checkout there. Nothing follows it.
+#[cfg(unix)]
+#[test]
+fn a_link_left_by_the_checked_code_is_not_followed() {
+    use crate::engine::merge_tree::verify_in_scratch_with_free_space;
+    use crate::sysload::{Reading, LOW_DISK_FLOOR};
+    let (dir, lane) = lane_fixture();
+    let repo = dir.path();
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let unsaved = lane.path().join("unsaved.txt");
+    std::fs::write(&unsaved, "unsaved\n").unwrap();
+    let lane_head = git(lane.path(), &["rev-parse", "HEAD"]);
+    let link = |scratch: &Path| {
+        std::fs::rename(scratch, scratch.with_extension("aside")).unwrap();
+        std::os::unix::fs::symlink(lane.path(), scratch).unwrap();
+    };
+    let intact = || {
+        assert_eq!(std::fs::read_to_string(&unsaved).unwrap(), "unsaved\n");
+        assert_eq!(git(lane.path(), &["rev-parse", "HEAD"]), lane_head);
+    };
+
+    // The folder made for one check, removed by force afterwards.
+    let mut scratch_was = PathBuf::new();
+    let refused = verify_in_scratch_with_free_space(
+        repo,
+        &head,
+        Some(&mut |scratch: &Path, _: &str| {
+            scratch_was = scratch.to_path_buf();
+            link(scratch);
+            Ok(())
+        }),
+        &mut allow_all,
+        |_| Reading::Value(LOW_DISK_FLOOR - 1),
+    );
+    assert!(
+        refused.is_err(),
+        "a scratch folder that is left is reported"
+    );
+    intact();
+    std::fs::remove_file(&scratch_was).unwrap();
+    std::fs::remove_dir_all(scratch_was.with_extension("aside")).unwrap();
+
+    // The pooled one, cleaned and reset before the next check.
+    let plenty = |_: &Path| Reading::Value(u64::MAX);
+    verify_in_scratch_with_free_space(
+        repo,
+        &head,
+        Some(&mut |scratch: &Path, _: &str| {
+            link(scratch);
+            Ok(())
+        }),
+        &mut allow_all,
+        plenty,
+    )
+    .unwrap();
+    verify_in_scratch_with_free_space(
+        repo,
+        &head,
+        Some(&mut |scratch: &Path, _: &str| {
+            assert_ne!(
+                scratch.canonicalize().unwrap(),
+                lane.path().canonicalize().unwrap()
+            );
+            Ok(())
+        }),
+        &mut allow_all,
+        plenty,
+    )
+    .unwrap();
+    intact();
+}
+
+/// Every command of a landing is asked about before the branch moves, the way
+/// back included, so no answer can come between the branch and its checkout.
+#[test]
+fn a_landing_refused_at_any_question_changes_nothing() {
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    let repo = dir.path();
+    let tip = || git(repo, &["rev-parse", "refs/heads/integ"]);
+    let before = tip();
+    let mut refused_at = 0;
+    loop {
+        let mut asked = 0;
+        let answer = merge(repo, &lane, "integ", false, &mut |_| {
+            asked += 1;
+            if asked == refused_at + 1 {
+                Err("Manvi is gone".into())
+            } else {
+                Ok(())
+            }
+        });
+        let error = match answer {
+            Err(error) => format!("{error:?}"),
+            Ok(_) => break,
+        };
+        assert!(error.contains("Manvi is gone"), "{error}");
+        assert!(!error.contains("integ changed while"), "{error}");
+        assert_eq!(tip(), before, "refused at {refused_at}");
+        assert_eq!(git(&sibling, &["status", "--porcelain"]), "");
+        assert!(lane.exists() && branch_exists(repo, "feature-y"));
+        refused_at += 1;
+    }
+    // The branch and back, then the checkout there and back, two lines each.
+    assert!(refused_at >= 6, "{refused_at}");
+    assert_ne!(tip(), before);
+    assert_eq!(git(&sibling, &["status", "--porcelain"]), "");
+}
+
+/// Somebody switches a checkout while Manvi is asked: away from the target,
+/// where the landing would be staged on another branch, or to it, where the
+/// checkout would stay behind.
+#[test]
+fn a_landing_stops_when_other_checkouts_have_the_target_after_the_question() {
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    let repo = dir.path();
+    let tip = || git(repo, &["rev-parse", "refs/heads/integ"]);
+    let before = tip();
+    let away: (&Path, &[&str]) = (&sibling, &["switch", "-q", "-c", "elsewhere"]);
+    let to: (&Path, &[&str]) = (repo, &["switch", "-q", "integ"]);
+    for (checkout, switch) in [away, to] {
+        let mut switched = false;
+        let error = merge(repo, &lane, "integ", false, &mut |argv| {
+            if !switched && argv.contains(&"refs/heads/integ") {
+                git(checkout, switch);
+                switched = true;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(switched);
+        assert!(
+            format!("{error:?}").contains("integ changed while"),
+            "{error:?}"
+        );
+        assert_eq!(tip(), before);
+        assert_eq!(git(checkout, &["status", "--porcelain"]), "");
+        assert!(!checkout.join("y.txt").exists());
+        assert!(lane.exists() && branch_exists(repo, "feature-y"));
+    }
+    assert!(
+        merge(repo, &lane, "integ", false, &mut allow_all)
+            .unwrap()
+            .worktree_removed
+    );
+    assert!(repo.join("y.txt").exists());
+}
+
+/// The gate stops answering as soon as the branch has moved. The landing is
+/// whole all the same, only the lane stays, and the retry takes it away.
+#[test]
+fn a_gate_that_goes_away_after_the_branch_moved_leaves_no_half_landing() {
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    let repo = dir.path();
+    let before = git(repo, &["rev-parse", "refs/heads/integ"]);
+    let landed = merge(repo, &lane, "integ", false, &mut |_| {
+        if git(repo, &["rev-parse", "refs/heads/integ"]) == before {
+            Ok(())
+        } else {
+            Err("Manvi is gone".into())
+        }
+    })
+    .unwrap();
+    assert!(!landed.worktree_removed, "{landed:?}");
+    assert_ne!(git(repo, &["rev-parse", "refs/heads/integ"]), before);
+    assert_eq!(git(&sibling, &["status", "--porcelain"]), "");
+    assert!(sibling.join("y.txt").exists());
+    assert!(lane.exists() && branch_exists(repo, "feature-y"));
+
+    let retried = merge(repo, &lane, "integ", false, &mut allow_all).unwrap();
+    assert!(retried.worktree_removed, "{retried:?}");
+    assert!(!lane.exists() && !branch_exists(repo, "feature-y"));
+}
+
+/// The app died between the branch and its checkout. The next commit there
+/// would take the landing back, so the retry says so and keeps the lane.
+#[test]
+fn a_retry_keeps_the_lane_while_the_checkout_is_behind() {
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    let repo = dir.path();
+    git(
+        repo,
+        &["update-ref", "refs/heads/integ", "refs/heads/feature-y"],
+    );
+
+    let refused = merge(repo, &lane, "integ", false, &mut allow_all).unwrap_err();
+    let MergeTeardownError::Held { path, message, .. } = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(path.unwrap().ends_with("integ"), "{message}");
+    assert!(message.contains("y.txt"), "{message}");
+    assert!(lane.exists() && branch_exists(repo, "feature-y"));
+
+    // As the message says. What else is staged there is left alone.
+    std::fs::write(sibling.join("mine.txt"), "mine\n").unwrap();
+    git(&sibling, &["add", "mine.txt"]);
+    let command = "--literal-pathspecs restore --staged --worktree -- y.txt";
+    assert!(message.contains(&format!(" {command}`")), "{message}");
+    git(&sibling, &command.split(' ').collect::<Vec<_>>());
+    assert_eq!(git(&sibling, &["status", "--porcelain"]), "A  mine.txt");
+    git(&sibling, &["rm", "-q", "-f", "mine.txt"]);
+    let retried = merge(repo, &lane, "integ", false, &mut allow_all).unwrap();
+    assert!(retried.worktree_removed, "{retried:?}");
+}
+
+/// What a person staged is not mistaken for a checkout that stayed behind.
+#[test]
+fn staged_work_is_not_a_checkout_left_behind() {
+    use crate::engine::left_behind::checkout_left_behind;
+    let (dir, _sibling_dir, sibling, _lane_dir, lane) = sibling_fixture();
+    let repo = dir.path();
+    merge(repo, &lane, "integ", false, &mut allow_all).unwrap();
+    let behind = || {
+        let tip = git(repo, &["rev-parse", "refs/heads/integ"]);
+        checkout_left_behind(repo, "integ", &tip).unwrap()
+    };
+    assert!(behind().is_none());
+    std::fs::write(sibling.join("y.txt"), "mine\n").unwrap();
+    git(&sibling, &["add", "y.txt"]);
+    assert!(behind().is_none(), "an edit of its own");
+    git(&sibling, &["commit", "-q", "-m", "mine"]);
+    git(&sibling, &["reset", "-q", "--soft", "HEAD~1"]);
+    assert!(behind().is_none(), "a commit taken back to edit it");
+    git(&sibling, &["rm", "-q", "-f", "y.txt"]);
+    let behind = behind().expect("as it was before the landing");
+    assert!(behind.message.contains("y.txt"), "{}", behind.message);
 }

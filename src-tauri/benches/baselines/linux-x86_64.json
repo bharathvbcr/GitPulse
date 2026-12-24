@@ -2613,58 +2613,28 @@
         }
       }
     },
-    "worktree_cache_budget": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
+    "work_snapshot_50_worktrees": {
+      "commit": "5e8b3bbae62d643c00e4ce07754cb1baada940d1",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 1.05,
+      "load1": 1.88,
       "rows": {
-        "baseline_uncapped_100_branches": {
+        "legacy double scan (dirty + collision_risk, 50 wt)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 798820284,
+          "min_ns": 67415263,
           "counters": {
-            "branches": 100
+            "overlaps": 1,
+            "status_scans": 100
           }
         },
-        "baseline_uncapped_10_branches": {
+        "single_pass build_work_snapshot (50 wt)": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 63432391,
+          "min_ns": 48229494,
           "counters": {
-            "branches": 10
-          }
-        },
-        "baseline_uncapped_50_branches": {
-          "n": 3,
-          "time_gated": true,
-          "min_ns": 361302449,
-          "counters": {
-            "branches": 50
-          }
-        },
-        "budgeted_lru_100_branches": {
-          "n": 3,
-          "time_gated": true,
-          "min_ns": 5256748159,
-          "counters": {
-            "branches": 100
-          }
-        },
-        "budgeted_lru_10_branches": {
-          "n": 3,
-          "time_gated": true,
-          "min_ns": 214946547,
-          "counters": {
-            "branches": 10
-          }
-        },
-        "budgeted_lru_50_branches": {
-          "n": 3,
-          "time_gated": true,
-          "min_ns": 1760755272,
-          "counters": {
-            "branches": 50
+            "overlaps": 1,
+            "status_scans": 50
           }
         }
       }

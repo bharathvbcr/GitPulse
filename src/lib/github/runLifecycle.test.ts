@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { isSettled, isVerdict } from "../delivery/phase";
-import { runPhase, runStateLabel, runTimelineRow } from "./runLifecycle";
+import { runPhase, runStateLabel, runTimelineRow, runTimelineRows } from "./runLifecycle";
 import { outcomeFor } from "./runOutcomeFixtures";
 import { RUN_OUTCOMES, type WorkflowRunInfo } from "./types";
 
@@ -245,5 +245,15 @@ describe("as a timeline row", () => {
     for (const key of ["startedAt", "endedAt", "commitSha", "branch", "trigger", "url"] as const) {
       expect(row[key], key).toBe("");
     }
+  });
+});
+
+describe("runTimelineRows", () => {
+  it("keeps gh's order, one row per run", () => {
+    const base = { name: "ci", title: "t", head_branch: "main", url: "", created_at: "2026-01-01T00:00:00Z", status: "completed", conclusion: "success", outcome: "success" };
+    const runs = [{ ...base, id: 2 }, { ...base, id: 1 }] as unknown as WorkflowRunInfo[];
+    expect(runTimelineRows(runs)).toEqual(runs.map(runTimelineRow));
+    expect(runTimelineRows(runs)).toHaveLength(2);
+    expect(runTimelineRows([])).toEqual([]);
   });
 });

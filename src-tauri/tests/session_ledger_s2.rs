@@ -302,26 +302,26 @@ fn s2_03_gone_cwd_clean_exit_bounds_and_corrupt_row() {
         ledger.record_spawn(spawn_spec(&tid, "claude", None, &repo, &repo, None));
         ledger.record_exit(&tid, ExitFacts::reaped(false, Some(0), None));
     }
-    let persisted_lines = fs::read_to_string(&ledger_path)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .count();
+    let db_path = ledger_path.with_extension("sqlite");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let persisted_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_ledger_rows", [], |r| r.get(0))
+        .unwrap();
     assert!(
-        persisted_lines <= MAX_LEDGER_ROWS,
-        "expected <= {MAX_LEDGER_ROWS} lines, got {persisted_lines}"
+        (persisted_rows as usize) <= MAX_LEDGER_ROWS,
+        "expected <= {MAX_LEDGER_ROWS} rows, got {persisted_rows}"
     );
+    drop(conn);
     drop(ledger);
 
-    // Corrupt line in JSONL surfaces as Unreadable ("unreadable") and can be dismissed.
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .open(&ledger_path)
-        .unwrap();
+    // Corrupt line in a legacy JSONL file imports as Unreadable ("unreadable") and can be dismissed.
+    let corrupt_dir = TempDir::new().unwrap();
+    let corrupt_jsonl = corrupt_dir.path().join("terminal-sessions.v1.jsonl");
+    let mut file = fs::File::create(&corrupt_jsonl).unwrap();
     writeln!(file, "{{not-valid-json").unwrap();
     drop(file);
 
-    let reopened = SessionLedger::open(&ledger_path);
+    let reopened = SessionLedger::open(&corrupt_jsonl);
     let view_with_corrupt = reopened.view();
     assert_eq!(view_with_corrupt.unreadable_count, 1);
     let corrupt = view_with_corrupt
@@ -465,4 +465,31 @@ fn s2_07_refuses_raw_flags_checks_locators_and_blocks_hook_argv() {
             Err(Reason::ForbiddenArgvField)
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn open_foreign_owned_dir_does_not_leak_uid_in_error() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let my_uid = fs::metadata(tmp.path()).unwrap().uid();
+    let root_uid = fs::metadata("/").unwrap().uid();
+    if my_uid == root_uid {
+        return;
+    }
+
+    let ledger = SessionLedger::open(Path::new("/waylode-foreign-owner-test.sqlite"));
+    let view = ledger.view();
+    let corrupt = view
+        .offers
+        .iter()
+        .find(|o| o.row_id == "corrupt-ledger-file")
+        .expect("opening ledger in foreign-owned directory must record a load error");
+    let detail = corrupt.last_error.as_deref().unwrap_or("");
+    assert!(!detail.is_empty(), "expected non-empty load_error detail");
+    assert!(
+        !detail.contains("uid"),
+        "ledger open error must not expose numeric uid"
+    );
 }

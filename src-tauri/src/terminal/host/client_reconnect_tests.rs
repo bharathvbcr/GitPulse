@@ -141,3 +141,81 @@ fn temporary_outage_past_old_2s_window_reconnects_and_revouches() {
     );
     stop.store(true, Ordering::Release);
 }
+
+/// The defect: a tracked takeover the host turned down left the session marked
+/// as shown, so every later attach was refused with "already shown in a tab"
+/// and a live session could not be opened again.
+#[test]
+fn a_tracked_takeover_the_host_refuses_leaves_the_session_attachable() {
+    let dir = tempfile::Builder::new()
+        .prefix("wt")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let listener =
+        UnixListener::bind(dir.path().join(super::super::socket_name(PROTOCOL))).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        while let Ok(Some((header, _))) = read_frame(&mut stream) {
+            let env: Envelope = decode(&header).unwrap();
+            let (ok, error) = match env.request {
+                Request::Hello { .. } => (
+                    Some(serde_json::json!({
+                        "protocol": PROTOCOL,
+                        "build": crate::updates::CURRENT_VERSION,
+                        "pid": std::process::id(),
+                        "sessions": 1
+                    })),
+                    None,
+                ),
+                Request::List => (
+                    Some(serde_json::json!([{
+                        "id": "term-tracked",
+                        "shell": "sh",
+                        "cwd": "/",
+                        "repo": "/",
+                        "launcher": null,
+                        "run_id": "run-tracked",
+                        "detached": true,
+                        "ending": false,
+                        "parent_session_id": null,
+                        "title": null,
+                        "quiet_ms": null,
+                        "protected": false
+                    }])),
+                    None,
+                ),
+                Request::Receipts => (Some(serde_json::json!([])), None),
+                Request::AttachTracked { .. } => (Some(serde_json::Value::Null), None),
+                Request::Attach { .. } => (None, Some("the host was asked".to_owned())),
+                _ => (Some(serde_json::Value::Null), None),
+            };
+            let reply = HostFrame::Reply {
+                id: env.id,
+                ok,
+                error,
+            };
+            if write_frame(&mut stream, &reply, &[]).is_err() {
+                break;
+            }
+        }
+    });
+    let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+    let sessions = crate::terminal::TerminalSessions::with_host(HostConfig {
+        dir: dir.path().to_path_buf(),
+        binary: Some("/nonexistent/waylode-ptyd".into()),
+        idle_exit: None,
+        log_dir: None,
+    });
+    sessions.bind_app(app.handle());
+    sessions.connect_host().unwrap();
+    let sink = || OutputSink::from_fn(|_, _| Ok(()));
+    assert!(sessions
+        .host
+        .attach_tracked("run-tracked", 24, 80, sink())
+        .is_none());
+    let error = sessions
+        .host
+        .attach("term-tracked", 24, 80, sink())
+        .unwrap_err();
+    assert_eq!(error, "the host was asked");
+}

@@ -67,6 +67,11 @@ pub mod cli;
 pub mod diskio;
 pub mod lean_kernel;
 
+/// The folders a repository keeps DevMap and DevCouncil state in, SQLite stores
+/// included. A scan of the repository must not enter them, whatever its ignore
+/// files say. Kept here because every scanner depends on this crate.
+pub const STATE_DIR_NAMES: &[&str] = &[".devmap", ".devcouncil"];
+
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::Read;

@@ -1623,6 +1623,43 @@
     "required": [],
     "type": "object"
   },
+  "waylode_best_of_n_compare": {
+    "additionalProperties": false,
+    "properties": {
+      "race_id": {
+        "description": "Best-of-N race identifier (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "race_id"
+    ],
+    "type": "object"
+  },
+  "waylode_best_of_n_list": {
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_browser_open": {
     "additionalProperties": false,
     "properties": {
@@ -1633,7 +1670,7 @@
         "type": "string"
       },
       "url": {
-        "description": "A local dev server URL: http or https to localhost, 127.0.0.0/8 or [::1] (at most 2048 bytes, UTF-8)",
+        "description": "The http or https address to open; only localhost, 127.0.0.0/8 or [::1] when the person limited browser sessions to local addresses (at most 2048 bytes, UTF-8)",
         "maxLength": 2048,
         "minLength": 1,
         "type": "string"
@@ -1676,7 +1713,7 @@
     "additionalProperties": false,
     "properties": {
       "include_blast": {
-        "description": "When true, compute a bounded DevMap symbol blast summary and index freshness status for this worktree (default false; omitted or false runs zero DevMap queries)",
+        "description": "When true, also include the legacy `blast` projection derived from the single bounded hunk-seeded DevMap `impact` probe (default false; `impact` and `impact.freshness` always run once without extra DevMap queries)",
         "type": "boolean"
       },
       "repo_path": {
@@ -1715,7 +1752,7 @@
         "type": "boolean"
       },
       "op_snapshot_ref": {
-        "description": "Op snapshot ref (refs/gitpulse/ops/<seq>) or numeric seq to atomically undo via CAS (at most 256 bytes, UTF-8)",
+        "description": "Always refused: undoing a whole operation is left to a person, in the Waylode app under HEAD moves (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -1951,7 +1988,7 @@
         "type": "string"
       },
       "symptom": {
-        "description": "Symbol that is misbehaving \u2014 a qualified node id, or a bare name (at most 4096 characters)",
+        "description": "Symbol that is misbehaving — a qualified node id, or a bare name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"

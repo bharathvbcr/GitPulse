@@ -24,10 +24,12 @@ USAGE:
 
 SUBCOMMANDS:
     pack      Pack a portable offline workspace archive keyed by portable repository ID
-    unpack    Verify and unpack a portable workspace archive into a checkout
-    export    Bundle workbench, ledger, terminal sessions, stack lease, devmap, and trust records
+    unpack    Verify and unpack a portable workspace archive into a checkout (never trusts it)
+    export    Bundle workbench, ledger, terminal sessions, stack lease, and devmap (no approvals)
     import    Verify archive checksums and SQLite integrity, then stage and install offline
-    rebind    Rewrite host paths, recompute fnv1a64 keys, and re-stamp trust & stack leases
+    rebind    Rewrite host paths, recompute fnv1a64 keys, and re-stamp stack leases
+
+Approvals are never moved: after any of these, approve the repository again in Waylode.
 
 OPTIONS:
     --repo <path>        Repository root (defaults to current working directory / git checkout)
@@ -361,11 +363,18 @@ fn resolve_pack_repo(repo: Option<&str>) -> Result<PathBuf, String> {
     }
 }
 
+/// The profile's state folder: the one that holds the task board and the
+/// terminal history, which on Linux is not the settings folder.
 fn resolve_profile_dir(explicit: Option<&str>) -> Result<PathBuf, String> {
     match explicit {
         Some(path) => Ok(PathBuf::from(path)),
-        None => crate::tool_config::default_config_dir()
-            .ok_or_else(|| "cannot resolve Waylode profile directory".to_owned()),
+        None => {
+            // An earlier build's board that still waits for the app is an
+            // error here, not an archive without a board.
+            crate::workbench::intake::default_profile_path().map_err(|error| error.message)?;
+            crate::path_layout::state_dir()
+                .ok_or_else(|| "cannot resolve Waylode profile directory".to_owned())
+        }
     }
 }
 
@@ -381,16 +390,6 @@ fn resolve_repo_root(repo: Option<&str>) -> Result<PathBuf, String> {
     }
 }
 
-fn resolve_config_dir(override_dir: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(raw) = override_dir {
-        Ok(PathBuf::from(raw))
-    } else {
-        crate::tool_config::default_config_dir().ok_or_else(|| {
-            "cannot resolve Waylode profile directory; pass `--config-dir <dir>`".to_string()
-        })
-    }
-}
-
 fn emit_error(json: bool, err: &str) -> i32 {
     if json {
         let payload = serde_json::json!({ "ok": false, "error": err });
@@ -400,6 +399,10 @@ fn emit_error(json: bool, err: &str) -> i32 {
     }
     1
 }
+
+/// Said after an unpack, an import and a rebind alike.
+const APPROVE_AGAIN: &str =
+    "Approvals are not moved. If this repository has not been approved at this path on this computer, approve it in Waylode.";
 
 pub fn run(cmd: WorkspaceCommand) -> i32 {
     match cmd {
@@ -483,6 +486,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                             report.restored_entries.len(),
                             report.rebound_terminal_rows
                         );
+                        let _ = writeln!(stdout, "{APPROVE_AGAIN}");
                     }
                     0
                 }
@@ -502,7 +506,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };
-            let config_dir = match resolve_config_dir(config_dir.as_deref()) {
+            let config_dir = match resolve_profile_dir(config_dir.as_deref()) {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };
@@ -539,7 +543,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };
-            let config_dir = match resolve_config_dir(config_dir.as_deref()) {
+            let config_dir = match resolve_profile_dir(config_dir.as_deref()) {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };
@@ -557,7 +561,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                         let mut out = std::io::stdout().lock();
                         let _ = writeln!(
                             out,
-                            "Imported {} entries from {} into {}",
+                            "Imported {} entries from {} into {}\n{APPROVE_AGAIN}",
                             report.entries_imported, report.archive_path, report.repo_root
                         );
                     }
@@ -572,15 +576,16 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
             config_dir,
             json,
         } => {
-            let config_dir = match resolve_config_dir(config_dir.as_deref()) {
+            let config_dir = match resolve_profile_dir(config_dir.as_deref()) {
                 Ok(p) => p,
                 Err(e) => return emit_error(json, &e),
             };
-            match rebind_workspace(&RebindOptions {
+            let options = RebindOptions {
                 old_root: PathBuf::from(old_root),
                 new_root: PathBuf::from(new_root),
                 config_dir,
-            }) {
+            };
+            match rebind_workspace(&options) {
                 Ok(report) => {
                     if json {
                         let rendered = serde_json::to_string_pretty(&report)
@@ -590,7 +595,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                         let mut out = std::io::stdout().lock();
                         let _ = writeln!(
                             out,
-                            "Rebound workspace {} -> {} (workbench: {}, ledger events: {}, terminal rows: {}, devmap: {}, stack_lease: {}, trust grants: {})",
+                            "Rebound workspace {} -> {} (workbench: {}, ledger events: {}, terminal rows: {}, devmap: {}, stack_lease: {})\n{APPROVE_AGAIN}",
                             report.old_root,
                             report.new_root,
                             report.workbench_rows_updated,
@@ -598,9 +603,6 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                             report.terminal_rows_updated,
                             report.devmap_stores_rebound,
                             report.stack_lease_rebound,
-                            report.trust_repo_grants_restamped
-                                + report.trust_legacy_grants_restamped
-                                + report.trust_folder_grants_restamped
                         );
                     }
                     0

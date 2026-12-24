@@ -1187,6 +1187,33 @@ pub struct DeclaredClaimConflict {
     pub worktree: String,
     pub session_id: Option<String>,
     pub claimed_symbols: Vec<String>,
+    /// Optional per-file symbol map. When non-empty, only symbols mapped to
+    /// the target file qualify for disjoint-symbol exemption.
+    pub file_symbols: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl DeclaredClaimConflict {
+    fn effective_symbols_for_target(&self, target: &str) -> Vec<String> {
+        if !self.file_symbols.is_empty() {
+            let norm_target = crate::insights::claims::normalize_rel(target)
+                .unwrap_or_else(|_| target.trim().replace('\\', "/"));
+            let mut out = Vec::new();
+            for (k, syms) in &self.file_symbols {
+                let norm_k = crate::insights::claims::normalize_rel(k)
+                    .unwrap_or_else(|_| k.trim().replace('\\', "/"));
+                if norm_k == norm_target {
+                    for s in syms {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && !out.iter().any(|e| e == trimmed) {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        self.claimed_symbols.clone()
+    }
 }
 
 /// A sibling worktree holding committed-but-unmerged edits to the target path.
@@ -1394,19 +1421,20 @@ fn committed_divergence_decision(facts: &CollisionFacts, claims: &ClaimNotices) 
 
 fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> HookOutput {
     let target = or_unknown(&facts.target);
-    let mut escalating: Vec<(&DeclaredClaimConflict, Vec<String>)> = Vec::new();
-    let mut disjoint: Vec<&DeclaredClaimConflict> = Vec::new();
+    let mut escalating: Vec<(&DeclaredClaimConflict, Vec<String>, Vec<String>)> = Vec::new();
+    let mut disjoint: Vec<(&DeclaredClaimConflict, Vec<String>)> = Vec::new();
 
     for claim in &claims.declared_claims {
-        if !claim.claimed_symbols.is_empty() && !claims.incoming_symbols.is_empty() {
-            let shared = symbols_overlap(&claim.claimed_symbols, &claims.incoming_symbols);
+        let claim_syms = claim.effective_symbols_for_target(&facts.target);
+        if !claim_syms.is_empty() && !claims.incoming_symbols.is_empty() {
+            let shared = symbols_overlap(&claim_syms, &claims.incoming_symbols);
             if shared.is_empty() {
-                disjoint.push(claim);
+                disjoint.push((claim, claim_syms));
             } else {
-                escalating.push((claim, shared));
+                escalating.push((claim, claim_syms, shared));
             }
         } else {
-            escalating.push((claim, Vec::new()));
+            escalating.push((claim, claim_syms, Vec::new()));
         }
     }
 
@@ -1433,12 +1461,12 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
              but this edit targets disjoint symbol(s) ({}).\n",
             claims.incoming_symbols.join(", ")
         );
-        for claim in &disjoint {
+        for (claim, claim_syms) in &disjoint {
             details.push_str(&format!(
                 "  - {} [worktree {}] [claimed symbols: {}]\n",
                 claim.run_id,
                 claim.worktree,
-                claim.claimed_symbols.join(", ")
+                claim_syms.join(", ")
             ));
         }
         if !gaps.is_empty() {
@@ -1448,7 +1476,7 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
             "GitPulse: {target} is claimed in another worktree for disjoint symbols ({}); proceeding without Ask.",
             disjoint
                 .iter()
-                .flat_map(|c| c.claimed_symbols.iter().map(String::as_str))
+                .flat_map(|(_, syms)| syms.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -1468,7 +1496,7 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
         escalating.len(),
         if escalating.len() == 1 { "" } else { "s" }
     );
-    for (claim, shared) in &escalating {
+    for (claim, claim_syms, shared) in &escalating {
         reason.push_str(&format!("  - claimed by run {}", claim.run_id));
         if !claim.worktree.is_empty() {
             reason.push_str(&format!(" [worktree {}]", claim.worktree));
@@ -1478,11 +1506,8 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
         }
         if !shared.is_empty() {
             reason.push_str(&format!(" [overlapping symbols: {}]", shared.join(", ")));
-        } else if !claim.claimed_symbols.is_empty() {
-            reason.push_str(&format!(
-                " [claimed symbols: {}]",
-                claim.claimed_symbols.join(", ")
-            ));
+        } else if !claim_syms.is_empty() {
+            reason.push_str(&format!(" [claimed symbols: {}]", claim_syms.join(", ")));
         }
         reason.push('\n');
     }
@@ -1588,7 +1613,7 @@ fn format_cross_worktree_holder(holder: &CrossWorktreeClaimHolder) -> String {
 /// Safety invariant: NEVER returns `post_bypass_deny` on `owner_unknown`, a
 /// degraded/unreadable claim store, a dead session, or an expired (`>= 5 min`)
 /// claim — always fails open to `Ask` or notice.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn shared_checkout_guard_decision(
     facts: &CollisionFacts,
     claims: &ClaimNotices,
@@ -2340,11 +2365,28 @@ fn claim_notices(
                 if seen_declared.insert(run.to_string()) {
                     lines.push(format!("claimed by run {run}"));
                     if !same_path(&claim.worktree, root) {
+                        let effective_syms = if !claim.file_symbols.is_empty() {
+                            claim
+                                .file_symbols
+                                .iter()
+                                .filter(|(k, _)| {
+                                    claims::normalize_rel(k)
+                                        .map(|nk| nk == wanted)
+                                        .unwrap_or_else(|_| {
+                                            k.as_str() == wanted || k.as_str() == target
+                                        })
+                                })
+                                .flat_map(|(_, syms)| syms.iter().cloned())
+                                .collect()
+                        } else {
+                            claim.claimed_symbols.clone()
+                        };
                         declared_claims.push(DeclaredClaimConflict {
                             run_id: run.to_string(),
                             worktree: claim.worktree.clone(),
                             session_id: claim.session_id.clone(),
-                            claimed_symbols: claim.claimed_symbols.clone(),
+                            claimed_symbols: effective_syms,
+                            file_symbols: claim.file_symbols.clone(),
                         });
                     }
                 }
@@ -2665,7 +2707,7 @@ fn collision_guard_evaluated(
         let root_arg = root_arg.clone();
         move || scan_collisions(&root_arg, &target, &deadline, !classified_here)
     });
-    let Some(risk) = scanned else {
+    let Some((risk, from_app)) = scanned else {
         return (
             with_note(merge_outputs(
                 scoped,
@@ -2710,17 +2752,27 @@ fn collision_guard_evaluated(
     // Bounded committed-divergence check: catches sibling worktrees that
     // already committed edits to `target` (which `git status` no longer sees).
     if facts.ok && facts.others.is_empty() {
-        let committed_budget = budget
-            .saturating_sub(started.elapsed())
-            .min(Duration::from_millis(1_500));
-        let committed =
+        let committed_against = |listed: Option<&[crate::engine::worktree::WorktreeInfo]>| {
             crate::insights::merge_conflicts::committed_divergence_for_path_with_worktrees(
                 &root_arg,
                 &here,
                 &target,
-                committed_budget,
-                (!risk.worktrees.is_empty()).then_some(risk.worktrees.as_slice()),
-            );
+                budget
+                    .saturating_sub(started.elapsed())
+                    .min(Duration::from_millis(1_500)),
+                listed,
+            )
+        };
+        let mut committed =
+            committed_against((!risk.worktrees.is_empty()).then_some(risk.worktrees.as_slice()));
+        // The app's listing may be a few seconds old. As with its scan, only a clean answer is
+        // taken from memory: a finding is made again on the worktrees as they are now.
+        if from_app
+            && !risk.worktrees.is_empty()
+            && !(committed.ok && committed.diverged.is_empty())
+        {
+            committed = committed_against(None);
+        }
         if !committed.ok && !committed.incomplete_reason.is_empty() {
             if facts.partial.is_empty() {
                 facts.partial = committed.incomplete_reason;
@@ -3322,10 +3374,13 @@ pub(crate) fn judge_command(lane: harness::Lane, cwd: &str, command: &str) -> Sc
                     },
                 };
             }
-            harness::check_command_in_scope(lane, &root.to_string_lossy(), command)
+            harness::check_command_in_scope_from(lane, &root.to_string_lossy(), cwd, command)
         }
+        // Outside a repository the line can still name one.
         None => ScopedVerdict {
-            verdict: harness::policy::check_command_on(lane, cwd, command, None, &[]),
+            verdict: harness::branch_protection::gate_shell_command(cwd, command).unwrap_or_else(
+                || harness::policy::check_command_on(lane, cwd, command, None, &[]),
+            ),
             bound: false,
             unscoped: None,
         },
@@ -3510,7 +3565,29 @@ pub fn serve_collision(repo: &str, path: &str) -> Result<Value, String> {
         shared.files.retain(|f| f == path);
         true
     });
-    serde_json::to_value(answer).map_err(|error| error.to_string())
+    let mut worktrees = std::mem::take(&mut answer.risk.worktrees);
+    let bytes = serde_json::to_vec(&worktrees).map_or(usize::MAX, |listing| listing.len());
+    if bytes > MAX_REPLY_LISTING_BYTES {
+        worktrees.clear();
+    }
+    serde_json::to_value(CollisionReply { answer, worktrees }).map_err(|error| error.to_string())
+}
+
+/// The largest worktree listing a collision reply carries, about 150 worktrees. A longer one
+/// is left out, and the hook lists for itself, rather than pushing the reply past the size of
+/// a mailbox frame, which would cost it the whole scan.
+const MAX_REPLY_LISTING_BYTES: usize = 56 * 1024;
+
+/// The app's answer to a hook's collision scan, with the worktree listing the scan read. The
+/// hook compares committed work over the same listing; without it every edit listed the
+/// worktrees again.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CollisionReply {
+    #[serde(flatten)]
+    answer: insights::MemoizedCollision,
+    /// Empty when it was too long to send, or from an app that does not send one.
+    #[serde(default)]
+    worktrees: Vec<crate::engine::worktree::WorktreeInfo>,
 }
 
 /// The app's half of the MCP's `gitpulse_insights`: the git facets of `repo`
@@ -3810,7 +3887,8 @@ fn usable(
 /// memory, when it answers in time; otherwise this process reads every worktree
 /// itself, as it always did. Either way the result is a full scan with its
 /// partial-coverage fields filled in — never an empty list standing in for one
-/// that could not run — and the one that was not the app's says why.
+/// that could not run — and the one that was not the app's says why. The flag
+/// is true for the app's.
 ///
 /// `classify` is false when the caller places the edit in its symbols itself
 /// ([`classify_incoming_edit`]): the symbol verdict of the edits already dirty
@@ -3821,16 +3899,17 @@ fn scan_collisions(
     target: &str,
     deadline: &insights::ScanDeadline,
     classify: bool,
-) -> CollisionRisk {
+) -> (CollisionRisk, bool) {
     match scanned_by_app(root, target) {
-        Ok(risk) => risk,
+        Ok(risk) => (risk, true),
         Err(why) => {
             log::debug!(target: "hooks", "collision guard: scanning here, the app did not: {why}");
-            if classify {
+            let risk = if classify {
                 insights::collision_for_path(root, target, Some(deadline))
             } else {
                 insights::scan_holders_of_path(root, target, Some(deadline))
-            }
+            };
+            (risk, false)
         }
     }
 }
@@ -3921,7 +4000,10 @@ fn scanned_by_app_in(
             .collisions(&request, deadline)
     })
     .ok_or("the app missed its deadline")??;
-    let answer: insights::MemoizedCollision = serde_json::from_value(answer)
+    let CollisionReply {
+        mut answer,
+        worktrees,
+    } = serde_json::from_value(answer)
         .map_err(|error| format!("the answer is malformed: {error}"))?;
     if answer.age_ms > COLLISION_MAX_AGE_MS {
         return Err(format!(
@@ -3942,6 +4024,7 @@ fn scanned_by_app_in(
         answer.risk.unscanned_worktrees,
         answer.risk.failed_worktrees,
     );
+    answer.risk.worktrees = worktrees;
     Ok(answer.risk)
 }
 
@@ -3956,14 +4039,15 @@ fn scanned_by_app(_root: &str, _target: &str) -> Result<CollisionRisk, String> {
 type CommandJob = Box<dyn FnOnce() -> ScopedVerdict + Send>;
 
 // ref_guard:begin
-/// Bash git ref-mutation guard (`refs/gitpulse/*`, DWIM decoy prefixes, and
+/// Bash git ref-mutation guard (`refs/gitpulse/*`, `refs/waylode/retired/*`, DWIM decoy prefixes, and
 /// `> 1024`-byte ref targets), aligned with `git-ai` spec §6.
 ///
 /// Pure string inspection: never runs `git` or writes any ref.
 mod ref_guard {
     const MAX_REF_NAME_BYTES: usize = 1024;
-    const RESERVED_REF: &str = "refs/gitpulse";
-    const RESERVED_REF_PREFIX: &str = "refs/gitpulse/";
+    /// What only Waylode writes: its undo log, and the saved work of lanes that lost a race,
+    /// which nothing else holds.
+    const RESERVED_REFS: &[&str] = &["refs/gitpulse", "refs/waylode/retired"];
     const DWIM_DECOY_PREFIXES: &[&str] = &[
         "refs/refs/",
         "refs/tags/refs/",
@@ -4009,10 +4093,14 @@ mod ref_guard {
             return None;
         }
         let full = expand_ref(trimmed, default_prefix, always_prepend);
-        if full == RESERVED_REF || full.starts_with(RESERVED_REF_PREFIX) {
+        let reserved = RESERVED_REFS.iter().find(|name| {
+            full.strip_prefix(**name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        if let Some(name) = reserved {
             return Some(format!(
                 "GitPulse blocked git ref mutation targeting reserved namespace `{full}`: \
-                 `refs/gitpulse/*` is managed exclusively by GitPulse."
+                 `{name}/*` is managed exclusively by GitPulse."
             ));
         }
         if !is_delete {
@@ -9095,6 +9183,7 @@ mod tests {
                 worktree: "/wt-a".into(),
                 session_id: Some("sess-a".into()),
                 claimed_symbols: Vec::new(),
+                file_symbols: std::collections::BTreeMap::new(),
             }],
             ..ClaimNotices::default()
         };
@@ -9116,6 +9205,7 @@ mod tests {
                 worktree: "/wt-a".into(),
                 session_id: Some("sess-a".into()),
                 claimed_symbols: vec!["parse_header".into()],
+                file_symbols: std::collections::BTreeMap::new(),
             }],
             incoming_symbols: vec!["parse_header".into()],
             ..ClaimNotices::default()
@@ -9138,6 +9228,7 @@ mod tests {
                 worktree: "/wt-a".into(),
                 session_id: Some("sess-a".into()),
                 claimed_symbols: vec!["parse_header".into()],
+                file_symbols: std::collections::BTreeMap::new(),
             }],
             incoming_symbols: vec!["render_footer".into()],
             ..ClaimNotices::default()
@@ -9153,6 +9244,51 @@ mod tests {
             disjoint_out
         );
         assert!(said(&disjoint_out).contains("disjoint"));
+
+        // 3b. File-scoped `file_symbols`: disjoint symbols on file A downgrade to notice,
+        // while an unscoped target file B still escalates to Ask.
+        let mut scoped_map = std::collections::BTreeMap::new();
+        scoped_map.insert("src/a.rs".to_string(), vec!["parse_header".to_string()]);
+        let scoped_claims = ClaimNotices {
+            lines: vec!["claimed by run lane:worker-a".into()],
+            declared_claims: vec![DeclaredClaimConflict {
+                run_id: "lane:worker-a".into(),
+                worktree: "/wt-a".into(),
+                session_id: Some("sess-a".into()),
+                claimed_symbols: vec!["parse_header".into()],
+                file_symbols: scoped_map,
+            }],
+            incoming_symbols: vec!["render_footer".into()],
+            ..ClaimNotices::default()
+        };
+        let facts_a = CollisionFacts {
+            target: "src/a.rs".into(),
+            ..clean.clone()
+        };
+        let out_a = collision_decision_with_claims(&facts_a, &scoped_claims);
+        assert!(
+            out_a
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision)
+                .is_none(),
+            "file-scoped disjoint symbol on src/a.rs must downgrade to notice: {:?}",
+            out_a
+        );
+        let facts_b = CollisionFacts {
+            target: "src/b.rs".into(),
+            ..clean.clone()
+        };
+        let out_b = collision_decision_with_claims(&facts_b, &scoped_claims);
+        assert_eq!(
+            out_b
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Ask),
+            "unscoped src/b.rs must still escalate to Ask even when src/a.rs has disjoint symbols: {:?}",
+            out_b
+        );
 
         // 4. Cursor and Antigravity host rendering for Ask.
         let cursor_json: Value = serde_json::from_str(
@@ -9573,6 +9709,38 @@ mod tests {
             "operand.unverifiable hint must name judged readers: {op_ctx}"
         );
         assert!(!op_ctx.contains(".."), "{op_ctx}");
+    }
+
+    #[test]
+    fn a_protected_branch_is_found_from_a_subfolder_and_from_outside() {
+        let base = tempfile::tempdir().unwrap();
+        for name in ["one", "two"] {
+            let repo = base.path().join(name);
+            std::fs::create_dir_all(repo.join("sub")).unwrap();
+            crate::test_support::git_in(&repo, &["init", "-q"]);
+            std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+            std::fs::write(
+                repo.join(".waylode/ci.toml"),
+                format!("[land_queue]\nprotected_branches = [\"{name}\"]\n"),
+            )
+            .unwrap();
+        }
+        for (from, line) in [
+            ("one/sub", "cd ../../two && git branch -D two"),
+            ("one/sub", "cd .. && git branch -D one"),
+            ("one/sub", "git branch -D one"),
+            ("", "cd two && git branch -D two"),
+            ("", "git -C one branch -D one"),
+        ] {
+            let cwd = base.path().join(from);
+            let judged = judge_command(harness::Lane::Shared, &cwd.to_string_lossy(), line);
+            assert_eq!(judged.verdict.rule, "branch.protected", "{from}: {line}");
+            assert!(
+                judged.verdict.reason.contains("it is protected by"),
+                "{from}: {line}: {}",
+                judged.verdict.reason
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -10239,12 +10407,14 @@ done
     /// Where each directory's spawn log and in-process status log stood, to
     /// count only what follows.
     #[cfg(unix)]
-    fn spawn_marks(dirs: &[std::path::PathBuf]) -> Vec<(usize, usize)> {
+    fn spawn_marks(dirs: &[std::path::PathBuf]) -> Vec<(usize, usize, usize)> {
+        use crate::engine::worktree::read_log;
         dirs.iter()
             .map(|dir| {
                 (
                     crate::engine::process::spawn_log::spawns_in(dir).len(),
                     crate::engine::worktree::status_reads::in_dir(dir).len(),
+                    read_log::in_process(read_log::Kind::Listing, dir).len(),
                 )
             })
             .collect()
@@ -10254,6 +10424,8 @@ done
     #[cfg(unix)]
     #[derive(Debug)]
     struct SpawnCost {
+        /// Worktree-list reads by either route: a `git worktree` child, or a
+        /// read made in-process, which leaves nothing in the spawn log.
         worktree_list: usize,
         /// Status reads by either backend: a `git status` child, or an
         /// unfiltered read made in-process by `gix` (no child, so the spawn
@@ -10271,31 +10443,39 @@ done
         }
     }
 
-    /// Git children started, and in-process status reads made, in `dirs`
-    /// since `marks`.
+    /// Git children started, and in-process status and worktree-list reads
+    /// made, in `dirs` since `marks`.
     #[cfg(unix)]
-    fn spawn_cost(dirs: &[std::path::PathBuf], marks: &[(usize, usize)]) -> SpawnCost {
+    fn spawn_cost(dirs: &[std::path::PathBuf], marks: &[(usize, usize, usize)]) -> SpawnCost {
+        use crate::engine::worktree::read_log;
         use crate::engine::worktree::status_reads::{self, StatusBackend};
         let argvs: Vec<Vec<String>> = dirs
             .iter()
             .zip(marks)
-            .flat_map(|(dir, (mark, _))| {
+            .flat_map(|(dir, (mark, _, _))| {
                 crate::engine::process::spawn_log::spawns_in(dir)[*mark..].to_vec()
             })
             .collect();
+        let listed_in_process: usize = dirs
+            .iter()
+            .zip(marks)
+            .map(|(dir, (_, _, mark))| {
+                read_log::in_process(read_log::Kind::Listing, dir).len() - mark
+            })
+            .sum();
         let in_process = dirs
             .iter()
             .zip(marks)
-            .flat_map(|(dir, (_, mark))| status_reads::in_dir(dir)[*mark..].to_vec())
+            .flat_map(|(dir, (_, mark, _))| status_reads::in_dir(dir)[*mark..].to_vec())
             .filter(|(backend, _)| *backend == StatusBackend::Gix)
             .count();
         let has = |argv: &[String], word: &str| argv.iter().any(|arg| arg == word);
-        let worktree_list = argvs.iter().filter(|a| has(a, "worktree")).count();
+        let worktree_children = argvs.iter().filter(|a| has(a, "worktree")).count();
         let status_children = argvs.iter().filter(|a| has(a, "status")).count();
         SpawnCost {
-            worktree_list,
+            worktree_list: worktree_children + listed_in_process,
             status: status_children + in_process,
-            other: argvs.len() - worktree_list - status_children,
+            other: argvs.len() - worktree_children - status_children,
         }
     }
 
@@ -11056,6 +11236,47 @@ done
             "a memoized positive blocked an edit: {:?}",
             after.render()
         );
+    }
+
+    /// Work another worktree committed is reported over the listing the app sends, and a
+    /// finding is made on the worktrees as they are now: once the session has taken that
+    /// commit, the listing the app still remembers does not hold the edit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn committed_work_is_found_through_the_app_and_never_on_a_remembered_head() {
+        let farm = farm(false);
+        let sibling = &farm.sibling_dirs[0];
+        std::fs::write(sibling.join("seed.txt"), "theirs").unwrap();
+        crate::test_support::git_in(sibling, &["commit", "-qam", "theirs"]);
+        let head = crate::engine::git_cli::git_text(sibling, &["rev-parse", "HEAD"]).unwrap();
+        let _app = app_for(&farm.repo, true);
+        let edit = || guard_here(&edit_call(&farm.repo, &format!("{}/seed.txt", farm.repo)));
+        let before = edit();
+        assert!(!before.is_silent(), "the committed work went unreported");
+        crate::test_support::git_in(
+            std::path::Path::new(&farm.repo),
+            &["merge", "-q", "--ff-only", head.trim()],
+        );
+        let after = edit();
+        assert!(after.is_silent(), "{:?}", after.render());
+    }
+
+    /// A listing too long for the reply is left out, and an app may not send one: the hook
+    /// then lists for itself and finds the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_collision_reply_is_read_with_or_without_its_listing() {
+        let farm = farm(false);
+        let mut reply = serve_collision(&farm.repo, "seed.txt").unwrap();
+        assert_eq!(
+            reply["worktrees"].as_array().map(Vec::len),
+            Some(SIBLINGS + 1),
+            "{reply}"
+        );
+        assert!(reply["risk"].get("worktrees").is_none(), "{reply}");
+        reply.as_object_mut().unwrap().remove("worktrees");
+        let read: CollisionReply = serde_json::from_value(reply).unwrap();
+        assert!(read.worktrees.is_empty());
     }
 
     /// An app that is there but will not answer scans — it predates them, is
@@ -16973,6 +17194,9 @@ done
         let blocked_commands = [
             format!("git update-ref refs/gitpulse/ops/1 {oid}"),
             "git update-ref -d refs/gitpulse/green/main".to_string(),
+            "git update-ref -d refs/waylode/retired/race/lane/1".to_string(),
+            format!("git update-ref refs/waylode/retired/race/lane/1 {oid}"),
+            "git push origin :refs/waylode/retired/race/lane/1".to_string(),
             format!("git update-ref refs/heads/refs/heads/main {oid}"),
             format!("git update-ref refs/tags/refs/foo {oid}"),
             format!("git update-ref refs/remotes/refs/foo {oid}"),
@@ -17027,6 +17251,8 @@ done
             ),
             format!("git update-ref refs/heads/feat/ok {oid}"),
             "git branch feat/ok".to_string(),
+            // The way back to the work of a lane that lost a race.
+            "git branch restored/lane refs/waylode/retired/race/lane/1".to_string(),
             "git branch -a".to_string(),
             "git branch -D refs/heads/main".to_string(),
             "git tag v1.0.0".to_string(),
@@ -17411,7 +17637,8 @@ done
 
         let facts = collision_facts(&risk, repo.path(), "cross.rs", &no_sessions);
 
-        // 1. Off -> advisory only.
+        // 1. Off -> the guard adds nothing. The lane declared this file, and a
+        //    declared claim asks in every mode (Settings says so).
         let (off_w, off_e) = claim_guard_decision(
             &facts,
             &notices,
@@ -17424,8 +17651,34 @@ done
                 .hook_specific_output
                 .as_ref()
                 .and_then(|s| s.permission_decision),
-            None
+            Some(PermissionDecision::Ask)
         );
+        assert!(
+            !said(&off_w).contains("is actively claimed in another worktree"),
+            "{}",
+            said(&off_w)
+        );
+
+        //    A live claim nobody declared is the guard's alone: Off says nothing.
+        let mut undeclared = claim_notices(repo.path(), &risk, "cross.rs", "session-b");
+        undeclared.declared_claims.clear();
+        assert!(undeclared.cross_worktree_holder.is_some());
+        for (mode, asks) in [
+            (SharedCheckoutGuardMode::Off, None),
+            (SharedCheckoutGuardMode::Ask, Some(PermissionDecision::Ask)),
+        ] {
+            let (output, enforced) =
+                claim_guard_decision(&facts, &undeclared, SharedCheckoutGuardMode::Ask, mode);
+            assert!(enforced.is_none());
+            assert_eq!(
+                output
+                    .hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision),
+                asks,
+                "{mode:?}"
+            );
+        }
 
         // 2. Ask -> PermissionDecision::Ask naming lane, branch, and age (waived by bypassPermissions).
         let (ask_w, ask_e) = claim_guard_decision(

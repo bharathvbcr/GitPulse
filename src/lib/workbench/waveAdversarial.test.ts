@@ -231,8 +231,8 @@ describe("record decoding across versions", () => {
   });
 
   // An unknown member phase decodes to null; a labelled card whose record cannot be read may be a running wave, so
-  // the look is incomplete and `beginWave` refuses rather than starting a second wave beside it.
-  it("a running wave with a phase this build does not know is not reported as no wave with a complete look", async () => {
+  // it is named and `beginWave` refuses rather than starting a second wave beside it.
+  it("a running wave with a phase this build does not know is named, not reported as no wave", async () => {
     const stored = line({ ...base, members: [{ ...member, phase: "from_the_future" }] });
     const api: WaveTaskApi = {
       getTask: async () => ({ id: "a", revision: 1, labels: [waveLabel("w")], logs: stored }) as never,
@@ -241,7 +241,9 @@ describe("record decoding across versions", () => {
     };
     expect(WAVE_LABEL_PREFIX.length).toBeGreaterThan(0);
     const found = await findActiveWave(api);
-    expect(found.record !== null || found.complete === false).toBe(true);
+    // It is named as a wave this build cannot read, which keeps a new one from starting.
+    expect(found.record).toBeNull();
+    expect(found.unreadable.map((entry) => entry.label)).toEqual([waveLabel("w")]);
   });
 
   it("round-trips through the encoder", () => {

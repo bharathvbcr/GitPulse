@@ -209,6 +209,9 @@ fn copy_planned(
                     byte_copied = byte_copied.saturating_add(copied.bytes_cloned);
                 }
                 report.included.push(relative.clone());
+                report
+                    .placed
+                    .push((relative.clone(), crate::engine::worktree_undo::now_ns()));
             }
             Err(error) => report.failures.push(format!(
                 "{REPORT_NAME}: {relative}: {}",

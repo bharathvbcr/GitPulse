@@ -527,6 +527,7 @@ where
     // The judge, the verdict it returns (`PolicyVerdict.target` crosses IPC)
     // and the ledger row see the display form: scheme, host and path, never a
     // password or token. Only the argv that runs carries the credentialed URL.
+    // So it is not judged exactly as run, and the credentials are all that differs.
     let judged = executed.redacted();
     let judged_argv = judged.argv();
     let verdict = judge(&judged_argv.line())?;

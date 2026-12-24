@@ -204,15 +204,26 @@ fn a_split_index_is_found_in_the_file_and_beside_it() {
     assert_eq!(repo.report(&[]).index.split_index, Some(false));
 }
 
+/// A directory that does not exist, as Git writes an absolute one: with its drive on
+/// Windows, where a path that only starts with `/` is taken from the current drive.
+fn work_dir() -> &'static str {
+    if cfg!(windows) {
+        "C:/work"
+    } else {
+        "/work"
+    }
+}
+
 #[test]
 fn sibling_worktrees_are_read_without_a_process() {
     use super::index_file_tests::index_with;
     let main = Repo::new();
     let wts = main.git().join("worktrees");
+    let work = work_dir();
     for (name, split) in [("a", false), ("b", true)] {
         let private = wts.join(name);
         fs::create_dir_all(&private).unwrap();
-        fs::write(private.join("gitdir"), format!("/work/{name}/.git\n")).unwrap();
+        fs::write(private.join("gitdir"), format!("{work}/{name}/.git\n")).unwrap();
         let exts: Vec<(&[u8; 4], Vec<u8>)> = if split {
             vec![(b"link", vec![0; 24])]
         } else {
@@ -227,20 +238,23 @@ fn sibling_worktrees_are_read_without_a_process() {
     fs::create_dir_all(wts.join("d")).unwrap();
     // This worktree is `a`: it is not its own sibling.
     let report = inspect_with(
-        Path::new("/work/a"),
+        Path::new(&format!("{work}/a")),
         &wts.join("a"),
         &main.git(),
         None,
         Ok(&[]),
     );
     let family = &report.family;
-    assert_eq!(family.split_index_in, ["/work/b"], "{family:?}");
+    assert_eq!(family.split_index_in, [format!("{work}/b")], "{family:?}");
     assert_eq!(family.unverified_indexes.len(), 1, "{family:?}");
     assert!(family.with_worktree_config.is_empty(), "a is this worktree");
-    assert!(family.split_index_blocker().unwrap().contains("/work/b"));
+    assert!(family
+        .split_index_blocker()
+        .unwrap()
+        .contains(&format!("{work}/b")));
     // From the main worktree, `a`'s config.worktree is listed for plan time.
     let from_main = main.report(&[]);
-    assert_eq!(from_main.family.with_worktree_config, ["/work/a"]);
+    assert_eq!(from_main.family.with_worktree_config, [format!("{work}/a")]);
     assert_eq!(from_main.family.worktrees, 4);
     assert_eq!(from_main.index.state, IndexReadState::Missing);
 }
@@ -256,9 +270,37 @@ fn a_linked_worktree_also_examines_the_main_worktrees_index() {
     .unwrap();
     let private = main.git().join("worktrees/w");
     fs::create_dir_all(&private).unwrap();
-    fs::write(private.join("gitdir"), "/work/w/.git\n").unwrap();
-    let report = inspect_with(Path::new("/work/w"), &private, &main.git(), None, Ok(&[]));
+    let work = work_dir();
+    fs::write(private.join("gitdir"), format!("{work}/w/.git\n")).unwrap();
+    let report = inspect_with(
+        Path::new(&format!("{work}/w")),
+        &private,
+        &main.git(),
+        None,
+        Ok(&[]),
+    );
     assert_eq!(report.family.split_index_in.len(), 1, "{:?}", report.family);
+}
+
+/// `git worktree add --relative-paths` records the checkout relative to the
+/// worktree's private directory.
+#[test]
+fn a_sibling_recorded_by_a_relative_path_is_named_by_its_checkout() {
+    use super::index_file_tests::index_with;
+    let main = Repo::new();
+    let private = main.git().join("worktrees/w");
+    let checkout = main.git().join("rel-checkout");
+    fs::create_dir_all(&private).unwrap();
+    fs::create_dir_all(&checkout).unwrap();
+    fs::write(private.join("gitdir"), "../../rel-checkout/.git\n").unwrap();
+    fs::write(
+        private.join("index"),
+        index_with(2, 3, &[(b"link", vec![0; 24])], &[1; 20]),
+    )
+    .unwrap();
+    let family = main.report(&[]).family;
+    let named = crate::engine::process::canonicalize_plain(&checkout).unwrap();
+    assert_eq!(family.split_index_in, [named.to_str().unwrap()]);
 }
 
 #[test]

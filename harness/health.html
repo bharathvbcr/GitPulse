@@ -689,7 +689,9 @@
             await repoStore.openRepo(i % 2 === 0 ? "/fixture/Other" : "/fixture/GitPulse");
             await tick();
           }
+          // The wait is for a late answer of an earlier repository, the rest for the report.
           await wait(400);
+          await until(() => section("summary"));
           check("rapid repository switching settles on one report", () => !!section("summary"));
           check("rapid switching leaves no stale error banner", () =>
             !has(root, "Fixture health scan failed"));
