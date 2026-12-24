@@ -9,6 +9,13 @@ export interface CoveragePipelineStep {
   family: string;
   command: string;
   kind: CoveragePipelineKind;
+  /**
+   * A generate step whose non-zero exit does not end an `all` pipeline. Set
+   * only for the C/C++ `ctest` step: one failing test is a failed step, but
+   * the instrumented binaries still ran and wrote their counters, so gcovr
+   * can and should still produce the report.
+   */
+  continueOnFailure?: boolean;
 }
 
 export interface MissingCoveragePipeline {
@@ -33,9 +40,13 @@ function stringCommands(value: unknown): string[] {
  * The scanner says so in `command_mode`, and that wins. This used to be
  * inferred from the family name alone and listed only Rust and Go, so the
  * C/C++ plan — configure, build, test, gcovr, each needing the one before —
- * ran as four alternatives and stopped after `cmake -S` succeeded, having
- * produced no report. The name is now only the fallback for a payload that
- * carries no usable mode (a report cached before the field existed).
+ * was treated as four alternative runners. All four still ran, in order, but
+ * a failed configure or build did not stop the chain (ctest and gcovr went on
+ * against a broken or stale build directory), each of the three intermediate
+ * steps that exited 0 was rescanned and relabelled "found no native coverage
+ * report", and the copied report joined the steps with "or". The name is now
+ * only the fallback for a payload that carries no usable mode (a report
+ * cached before the field existed).
  */
 export function coverageCommandsAreCumulative(
   family: CoverageFamilyStatus | string | null | undefined,
@@ -134,6 +145,14 @@ export interface CoverageFamilyView {
 }
 
 /**
+ * The test step of the C/C++ chain (`ctest --test-dir …`). A failed configure
+ * or build leaves nothing to measure; a failed test does not.
+ */
+function isNativeTestStep(command: string): boolean {
+  return /^ctest(\s|$)/.test(command.trim());
+}
+
+/**
  * The single decision point: for each family the scanner reported, what may
  * be run and what must be said.
  *
@@ -175,7 +194,16 @@ export function coverageFamilyViews(
         mode: coverageCommandsAreCumulative(family) ? "all" : "first_success",
         steps: [
           ...setup.map((command) => ({ family: name, command, kind: "setup" as const })),
-          ...generate.map((command) => ({ family: name, command, kind: "generate" as const })),
+          ...generate.map((command) => ({
+            family: name,
+            command,
+            kind: "generate" as const,
+            // A failing test must not cost the project its coverage report:
+            // the tests that ran still wrote counters for gcovr to read.
+            ...(stepsDependOnEachOther && isNativeTestStep(command)
+              ? { continueOnFailure: true }
+              : {}),
+          })),
         ],
       };
     }

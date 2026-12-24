@@ -221,9 +221,12 @@ pub struct CoverageFamilyStatus {
     /// command must run in order (one per Rust workspace or Go module, or the
     /// C/C++ configure, build, test, gcovr sequence), `"first_success"` when
     /// they are alternative runners. The frontend used to infer this from the
-    /// family name and had `native` wrong, so a four-step build stopped after
-    /// `cmake -S`. Defaulted on read so a report serialized before the field
-    /// existed still deserializes.
+    /// family name and had `native` wrong: the four steps still ran in order,
+    /// but as alternatives, so a failed configure or build did not stop the
+    /// chain, each intermediate step that exited 0 was relabelled as having
+    /// produced no report, and the copied report joined them with "or".
+    /// Defaulted on read so a report serialized before the field existed
+    /// still deserializes.
     #[serde(default = "default_coverage_command_mode")]
     pub command_mode: String,
 }
@@ -6194,9 +6197,10 @@ src/main.go:4.1,4.8 1 0
     }
 
     /// The frontend runs `suggested_commands` in the mode published here, so
-    /// a sequential pipeline published as alternatives stops after its first
-    /// step. `native` is the regression: configure, build, test and gcovr
-    /// depend on each other.
+    /// a sequential pipeline published as alternatives keeps going past a
+    /// failed step and reports each successful intermediate step as having
+    /// produced no report. `native` is the regression: configure, build, test
+    /// and gcovr depend on each other.
     #[test]
     fn command_mode_is_all_for_sequential_families_and_first_success_otherwise() {
         for family in ["rust", "go", "native"] {
