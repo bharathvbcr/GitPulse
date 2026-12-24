@@ -228,6 +228,39 @@ describe("MaviNewThread attachments", () => {
   });
 });
 
+describe("MaviNewThread Codex and ACP agents", () => {
+  it("compiles cleanly and starts as Claude Code by default", () => {
+    const { warnings } = compile(newThreadSource, { generate: "client", filename: "MaviNewThread.svelte" });
+    expect(warnings).toEqual([]);
+    const html = render(MaviNewThread, { props: { onStarted: vi.fn() } }).body;
+    expect(html).toContain("Claude Code");
+    expect(html).toContain('data-testid="mavi-start-mode-pill"');
+  });
+
+  it("offers Codex and the ACP launchers from Settings, and names the backend when starting", () => {
+    expect(newThreadSource).toContain('onclick={() => switchAgent("codex")}');
+    expect(newThreadSource).toContain('(await listCustomLaunchers()).filter((profile) => profile.mode === "acp")');
+    expect(newThreadSource).toContain('switchAgent("acp", profile.id);');
+    expect(newThreadSource).toContain("backend: agent,");
+    expect(newThreadSource).toContain("...(selectedAcpLauncher ? { launcherId: selectedAcpLauncher.id } : {}),");
+  });
+
+  it("holds Codex and ACP to what the host accepts: local, text only, and no Mavi mode for ACP", () => {
+    expect(newThreadSource).toContain('let supportsSsh = $derived(agent === "claude");');
+    expect(newThreadSource).toContain('let supportsAttachments = $derived(agent === "claude" || agent === "agy");');
+    expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex");');
+    expect(newThreadSource).toContain('if (nextAgent !== "claude") where = "local";');
+    expect(newThreadSource).toContain("disabled={!supportsSsh}");
+    expect(newThreadSource).toContain("disabled={!supportsAttachments}");
+    expect(newThreadSource).toContain("(supportsAttachments || attachments.length === 0) &&");
+    expect(newThreadSource).toContain("(agent !== \"acp\" || !!selectedAcpLauncher) &&");
+    expect(newThreadSource).toContain("{#if hasModes}");
+    expect(newThreadSource).toContain('const startMode: MaviModeId = hasModes ? mode : "ask";');
+    expect(newThreadSource).toContain('{#if mode === "bypass" && hasModes}');
+    expect(newThreadSource).toContain('model: agent === "acp" ? undefined : model.trim() || undefined,');
+  });
+});
+
 describe("MaviTimeline attachments", () => {
   const threadWithAttachments = (): ThreadState => ({
     ...emptyThread(),

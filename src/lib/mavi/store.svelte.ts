@@ -37,6 +37,7 @@ import {
 import { maviSummary } from "./summaryFacade.svelte";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -192,6 +193,10 @@ function newKey(): string {
 
 export interface NewThreadOptions {
   target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
+  /** The agent runtime; Claude Code when absent. Codex and ACP run locally only. */
+  backend?: MaviBackend;
+  /** The custom launcher an `acp` thread runs. */
+  launcherId?: string;
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
@@ -627,6 +632,10 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    const backend = options.backend && options.backend !== "claude" ? options.backend : undefined;
+    const launcherId = backend === "acp" ? options.launcherId : undefined;
+    if (backend) request.backend = backend;
+    if (launcherId) request.launcherId = launcherId;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -638,6 +647,8 @@ class MaviStore {
       sessionId: summary.id,
       title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
+      ...(backend ? { backend } : {}),
+      ...(launcherId ? { launcherId } : {}),
       mode: options.mode,
       model: options.model ?? null,
       conversationId: null,
@@ -676,15 +687,20 @@ class MaviStore {
       record.target.kind === "local"
         ? { repoPath: record.target.root, mode: record.mode as MaviModeId }
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
-    if (record.conversationId) base.resume = record.conversationId;
+    // An ACP agent has no conversation to continue: it always starts anew.
+    if (record.conversationId && record.backend !== "acp") base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.backend) base.backend = record.backend;
+    if (record.launcherId) base.launcherId = record.launcherId;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];
     const summary = await maviClient.start(base);
     record.sessionId = summary.id;
     this.summaries[summary.id] = summary;
-    if (record.conversationId) {
+    // Only Claude Code's transcript is replayed; a Codex thread continues its
+    // conversation, but what it said before is only what this page kept.
+    if (record.conversationId && !record.backend) {
       // The host seeds the conversation's earlier turns from Claude Code's
       // transcript into the new session, so the timeline is rebuilt from that
       // replay instead of keeping this run's partial copy beside it.

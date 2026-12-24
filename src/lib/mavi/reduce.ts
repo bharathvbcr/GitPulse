@@ -18,6 +18,8 @@
  * - `result.total_cost_usd` is cumulative; a turn's cost is the difference.
  * - Unknown line types are skipped, never an error.
  */
+import { splitUnifiedPatch } from "../diff/unifiedPatch";
+import { parsePatch } from "./changes";
 import { MAVI_MODES } from "./client";
 import type {
   AssistantItem,
@@ -98,6 +100,12 @@ interface Stream {
   messageId: string | null;
   /** Delta block index → item id, for the current message. */
   blocks: Map<number, string>;
+  /**
+   * The open item of a stream that sends deltas alone: a Codex or ACP thread
+   * sends no `message_start` or `content_block_start`, and its deltas carry
+   * no block index.
+   */
+  bare: string | null;
 }
 
 const scratch = new WeakMap<ThreadState, Scratch>();
@@ -106,7 +114,7 @@ function streamOf(s: Scratch, parent: string | null): Stream {
   const key = parent ?? "";
   let stream = s.streams.get(key);
   if (!stream) {
-    stream = { messageId: null, blocks: new Map() };
+    stream = { messageId: null, blocks: new Map(), bare: null };
     s.streams.set(key, stream);
   }
   return stream;
@@ -251,6 +259,32 @@ function unfinished<K extends "assistant" | "thinking">(
   return found;
 }
 
+/** Ends a stream's bare item: nothing later names it, so it is final here. */
+function closeBare(state: ThreadState, stream: Stream): void {
+  if (!stream.bare) return;
+  const item = find(state, "assistant", stream.bare) ?? find(state, "thinking", stream.bare);
+  if (item) {
+    item.streaming = false;
+    item.final = true;
+  }
+  stream.bare = null;
+}
+
+/** A text or thinking delta with no block index (see `Stream.bare`). */
+function onBareDelta(state: ThreadState, stream: Stream, kind: "assistant" | "thinking", text: string): void {
+  const open = stream.bare ? find(state, kind, stream.bare) : undefined;
+  if (open && open.streaming && !open.final) {
+    open.text += text;
+    return;
+  }
+  closeBare(state, stream);
+  const messageId = `m${uid(state)}`;
+  const id = `${messageId}:b`;
+  push(state, { kind, id, turn: state.turn, messageId, text, streaming: true, final: false });
+  stream.messageId = messageId;
+  stream.bare = id;
+}
+
 function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
   const event = obj(line.event);
   if (!event) return;
@@ -285,8 +319,13 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
       break;
     }
     case "content_block_delta": {
-      const id = stream.blocks.get(num(event.index) ?? -1);
       const delta = obj(event.delta);
+      if (delta && num(event.index) === null && !parent) {
+        if (delta.type === "text_delta") onBareDelta(state, stream, "assistant", str(delta.text) ?? "");
+        else if (delta.type === "thinking_delta") onBareDelta(state, stream, "thinking", str(delta.thinking) ?? "");
+        break;
+      }
+      const id = stream.blocks.get(num(event.index) ?? -1);
       if (!id || !delta) break;
       if (delta.type === "text_delta") {
         const item = find(state, "assistant", id);
@@ -312,11 +351,13 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
   }
 }
 
-function onAssistant(state: ThreadState, line: Json): void {
+function onAssistant(state: ThreadState, line: Json, s: Scratch): void {
   const message = obj(line.message);
   if (!message) return;
-  const messageId = str(message.id) ?? `m${uid(state)}`;
   const parent = str(line.parent_tool_use_id);
+  // A message without an id finishes the bare item its deltas opened, if any.
+  const stream = str(message.id) === null ? streamOf(s, parent) : null;
+  const messageId = str(message.id) ?? (stream?.bare ? stream.messageId : null) ?? `m${uid(state)}`;
   for (const raw of arr(message.content)) {
     const block = obj(raw);
     if (!block) continue;
@@ -329,6 +370,7 @@ function onAssistant(state: ThreadState, line: Json): void {
         open.text = text;
         open.streaming = false;
         open.final = true;
+        if (stream?.bare === open.id) stream.bare = null;
       } else if (text.trim()) {
         push(state, { kind: "assistant", id: `${messageId}:t${uid(state)}`, turn: state.turn, messageId, text, streaming: false, final: true });
       }
@@ -345,6 +387,8 @@ function onAssistant(state: ThreadState, line: Json): void {
     } else if (block.type === "tool_use") {
       const id = str(block.id);
       if (!id) continue;
+      // Prose after this tool call is a new item, not more of the one before.
+      if (stream) closeBare(state, stream);
       const input = obj(block.input) ?? {};
       const tool = toolById(state, id) ?? newTool(state, id, str(block.name) ?? "tool", input, parent);
       tool.name = str(block.name) ?? tool.name;
@@ -437,6 +481,7 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
       item.streaming = false;
     }
   }
+  for (const stream of s.streams.values()) closeBare(state, stream);
   const end: TurnEndItem = {
     kind: "turn_end",
     id: `end:${state.turn}:${uid(state)}`,
@@ -529,6 +574,16 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
   return out;
 }
 
+/** The files a git diff names, a rename under both its names. */
+function diffPaths(diff: string): string[] {
+  return splitUnifiedPatch(diff).flatMap((file) => (file.oldPath ? [file.path, file.oldPath] : [file.path]));
+}
+
+/** Whether a tool's path is one of a diff's: Codex may report the tool's as absolute, a diff's never is. */
+function namesFile(paths: string[], path: string): boolean {
+  return paths.some((p) => p === path || (path.startsWith("/") && path.endsWith(`/${p}`)));
+}
+
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
@@ -583,6 +638,36 @@ function onMavi(state: ThreadState, line: Json): void {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
       }
       break;
+    case "mavi_codex_diff": {
+      // Codex reports a file change as an `Edit` call with no result of its
+      // own; this line is what says the change was made. A diff of the whole
+      // turn comes without `files`, so the diff itself says which it covers.
+      const files = arr(line.files).filter((f): f is string => typeof f === "string" && f.length > 0);
+      const diff = str(line.diff) ?? "";
+      const covered = files.length > 0 ? files : diffPaths(diff);
+      let tool: ToolItem | undefined;
+      for (let i = state.items.length - 1; i >= 0; i--) {
+        const item = state.items[i]!;
+        if (item.turn < state.turn) break;
+        if (item.kind !== "tool" || item.name !== "Edit" || item.status !== "running") continue;
+        // A change still waiting for an answer, or refused, was not made.
+        if (item.approval && item.approval.state !== "allowed") continue;
+        const path = str(item.input.file_path);
+        if (path !== null && namesFile(covered, path)) {
+          tool = item;
+          break;
+        }
+      }
+      if (!tool) break;
+      tool.status = "ok";
+      // A diff of several files is not one call's patch; the Changes view
+      // reads those from the worktree.
+      if (!tool.patch && files.length <= 1 && diff.split("\ndiff --git ").length === 1) {
+        const parsed = parsePatch(diff);
+        if (parsed.hunks.length > 0) tool.patch = parsed.hunks;
+      }
+      break;
+    }
     case "mavi_turn_files":
       state.turnFiles[num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase] = {
         available: line.available === true,
@@ -697,7 +782,7 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "stream_event":
       return onStreamEvent(state, json, s);
     case "assistant":
-      return onAssistant(state, json);
+      return onAssistant(state, json, s);
     case "user":
       return onUser(state, json);
     case "control_request":
