@@ -93,6 +93,7 @@
   import { askConfirm, askText } from "../../stores/modalStore";
   import { invoke } from "../../ipc/invoke";
   import { reportFailure } from "../../stores/mutationOutcome";
+  import { toastStore } from "../../stores/toastStore";
   import type { MutationTarget } from "../../repos/storeTypes";
   import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
   import { isHtmlFile, requestHtmlViewMode, type HtmlViewMode } from "../../files/htmlPreview";
@@ -1297,7 +1298,11 @@
     }
     await loadFiles(repo, true);
     if (outcome?.left_behind) {
-      repoStore.setError(`${row.path} still holds ignored files, which Waylode does not delete.`);
+      const leftBehind = `${row.path} still holds ignored files, which Waylode does not delete.`;
+      // The store's error belongs to the repository in front. A worktree
+      // shown by override says it here instead of filing it on that one.
+      if (scope.repoPath === null) repoStore.setError(leftBehind);
+      else toastStore.warning(leftBehind);
     }
   }
 

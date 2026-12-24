@@ -291,6 +291,14 @@ describe("FileTreePanel source contracts", () => {
     expect(functionBody(source, "untrackedIn")).toContain('invoke<FileStatus[]>("cmd_get_status", { repoPath: repo })');
   });
 
+  it("reports ignored files left by a delete on the worktree it ran in, not on the front repository", () => {
+    const del = functionBody(source, "deletePath");
+    const left = del.slice(del.indexOf("if (outcome?.left_behind)"));
+    expect(left).toContain("if (scope.repoPath === null) repoStore.setError(leftBehind);");
+    expect(left).toContain("else toastStore.warning(leftBehind);");
+    expect(del.match(/repoStore\.setError\(/g)).toHaveLength(1);
+  });
+
   it("does not select a created or renamed path in the front repository's store for a worktree shown by override", () => {
     const guard = functionBody(source, "chooseMutated");
     expect(guard).toContain('if (overrideRepoPath !== null && typeof onSelectFile !== "function") return;');
