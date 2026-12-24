@@ -6,6 +6,7 @@ import {
   buildRestoredStrip,
   buildTabStrip,
   composeWorkspaceWithStrip,
+  leafKeepsTab,
   mergeRestoredTabs,
   parsePersistedTabStrip,
   restoreStep,
@@ -118,12 +119,34 @@ describe("planReloadRestore", () => {
     expect(p.dropped).toHaveLength(6);
   });
 
-  it("drops entries with no backend id or a non-terminal launcher", () => {
+  it("drops entries with no backend id or a non-terminal launcher, and keeps file tabs", () => {
     const s = strip([{ id: "tab-1", session: "a" }]);
     (s.leaves as Record<string, unknown>)["tab-2"] = { launcher: "browser", slotIndex: 1, backendSessionId: "b" };
     (s.leaves as Record<string, unknown>)["tab-3"] = { launcher: "shell", slotIndex: 2 };
-    const p = plan({ ...s, order: ["tab-1", "tab-2", "tab-3"] }, [fact("a"), fact("b")]);
-    expect(p.tabs.map((t) => t.sessionId)).toEqual(["a"]);
+    (s.leaves as Record<string, unknown>)["tab-4"] = { launcher: "file", slotIndex: 3, filePath: "README.md" };
+    (s.leaves as Record<string, unknown>)["tab-5"] = { launcher: "unknown", slotIndex: 4, backendSessionId: "u" };
+    const order = ["tab-1", "tab-2", "tab-3", "tab-4", "tab-5"];
+    const p = plan({ ...s, order }, [fact("a"), fact("b"), fact("u")]);
+    // A tab with no session has nothing to take over later, so it is never deferred.
+    expect(p.tabs.map((t) => [t.oldId, t.launcher, t.sessionId, t.eager])).toEqual([
+      ["tab-1", "shell", "a", true],
+      ["tab-4", "file", null, true],
+    ]);
+    expect(p.dropped).toEqual(["tab-2", "tab-3", "tab-5"]);
+  });
+
+  it("counts file tabs against the bound too", () => {
+    const s = strip([{ id: "tab-1", session: "a" }]);
+    (s.leaves as Record<string, unknown>)["tab-0"] = { launcher: "file", slotIndex: 0, filePath: "a.ts" };
+    const p = planReloadRestore({
+      strip: { ...s, order: ["tab-0", "tab-1"] },
+      available: [fact("a")],
+      belongsHere,
+      splitLeafIds: new Set(),
+      maxTabs: 1,
+    });
+    expect(p.tabs.map((t) => t.oldId)).toEqual(["tab-0"]);
+    expect(p.dropped).toEqual(["tab-1"]);
   });
 });
 
@@ -142,6 +165,83 @@ describe("buildRestoredStrip", () => {
     const built = buildRestoredStrip(plan(null, []));
     expect(built.state.tabs).toEqual([]);
     expect(built.state.activeId).toBeNull();
+  });
+
+  it("keeps a worktree-hosted tab's checkout across two reloads in a row", () => {
+    const wt = "/work/wt-feature";
+    const initial = createTab("claude");
+    initial.checkout = wt;
+    const available = [fact("s-wt", { repoPath: wt, launcher: "claude" })];
+
+    const saved1 = buildTabStrip([initial], initial.id, () => "s-wt", () => false)!;
+    expect(saved1.leaves[initial.id].checkout).toBe(wt);
+    const built1 = buildRestoredStrip(plan(saved1, available));
+    expect(built1.state.tabs).toHaveLength(1);
+    expect(built1.state.tabs[0].checkout).toBe(wt);
+
+    // The restored tab is what the second reload saves: without its checkout the
+    // session, which runs in the worktree, would no longer be this dock's.
+    const saved2 = buildTabStrip(built1.state.tabs, built1.state.activeId, (t) => t.attachSessionId, () => false)!;
+    expect(saved2.leaves[built1.state.tabs[0].id].checkout).toBe(wt);
+    const built2 = buildRestoredStrip(plan(saved2, available));
+    expect(built2.state.tabs).toHaveLength(1);
+    expect(built2.state.tabs[0].attachSessionId).toBe("s-wt");
+    expect(built2.state.tabs[0].checkout).toBe(wt);
+  });
+
+  it("reopens file and snippet tabs where they were, never deferred", () => {
+    const shell = createTab("shell");
+    const file = createTab("file");
+    file.filePath = "src/main.ts";
+    file.checkout = "/work/wt-a";
+    file.revealLine = 42;
+    file.revealColumn = 7;
+    const snippet = createTab("file");
+    snippet.snippet = { title: "git status", content: "On branch main\n" };
+
+    const saved = buildTabStrip(
+      [shell, file, snippet],
+      file.id,
+      (t) => (t.id === shell.id ? "s-shell" : null),
+      () => false,
+    )!;
+    expect(saved.order).toEqual([shell.id, file.id, snippet.id]);
+    expect(saved.activeId).toBe(file.id);
+
+    const built = buildRestoredStrip(plan(saved, [fact("s-shell")]));
+    expect(built.state.tabs.map((t) => t.launcher)).toEqual(["shell", "file", "file"]);
+    expect(built.state.activeId).toBe(built.idMap.get(file.id));
+    expect(built.state.tabs[1]).toMatchObject({ filePath: "src/main.ts", checkout: "/work/wt-a", revealLine: 42, revealColumn: 7 });
+    expect(built.state.tabs[2]).toMatchObject({ snippet: { title: "git status", content: "On branch main\n" } });
+    // The file tab is focused, so the shell behind it waits; the others have no session to wait for.
+    expect([...built.deferred]).toEqual([built.idMap.get(shell.id)]);
+  });
+
+  it("restores file tabs alone when every session has ended", () => {
+    const shell = createTab("shell");
+    const file = createTab("file");
+    file.filePath = "README.md";
+    const saved = buildTabStrip([shell, file], shell.id, (t) => (t.id === shell.id ? "gone" : null), () => false)!;
+    const p = plan(saved, []);
+    expect(p.dropped).toEqual([shell.id]);
+    const built = buildRestoredStrip(p);
+    expect(built.state.tabs.map((t) => t.launcher)).toEqual(["file"]);
+    expect(built.state.activeId).toBe(built.idMap.get(file.id));
+    expect(built.idMap.has(shell.id)).toBe(false);
+  });
+});
+
+describe("leafKeepsTab (tab numbers start over with each page)", () => {
+  const agent = { launcher: "claude", slotIndex: 0, backendSessionId: "s-old", checkout: "/work/wt-a" } as const;
+  it("refuses a fresh tab that only carries a dead session's number", () => {
+    expect(leafKeepsTab(agent, undefined)).toBe(false);
+    expect(leafKeepsTab(agent, null)).toBe(false);
+    expect(leafKeepsTab(agent, "s-new")).toBe(false);
+  });
+  it("keeps the tab holding the same session, and a leaf that saved none", () => {
+    expect(leafKeepsTab(agent, "s-old")).toBe(true);
+    expect(leafKeepsTab({ launcher: "shell", slotIndex: 0 }, "s-new")).toBe(true);
+    expect(leafKeepsTab(undefined, "s-new")).toBe(true);
   });
 });
 
@@ -204,13 +304,30 @@ describe("strip persistence", () => {
     return createTab(launcher);
   }
 
-  it("saves terminal tabs with a live backend id, in order, and skips ended, id-less and browser tabs", () => {
-    const [a, b, c, d, e] = [tab("shell"), tab("claude"), tab("shell"), tab("browser"), tab("shell")];
+  it("saves terminal tabs with a live backend id beside file and snippet tabs, in order, and skips ended, id-less and browser tabs", () => {
+    const [a, b, c, d, e, f, g, h] = [
+      tab("shell"),
+      tab("claude"),
+      tab("shell"),
+      tab("browser"),
+      tab("shell"),
+      tab("file"),
+      tab("file"),
+      tab("file"),
+    ];
+    d.url = "http://localhost:3000";
+    f.filePath = "src/app.ts";
+    g.snippet = { title: "Output", content: "ok" };
+    // A folder pane's record does not say it is one, so it could only come back as something else.
+    h.folderMode = true;
     const ids: Record<string, string> = { [a.id]: "sa", [b.id]: "sb", [c.id]: "sc", [d.id]: "sd" };
-    const saved = buildTabStrip([a, b, c, d, e], b.id, (t) => ids[t.id], (t) => t.id === c.id);
-    expect(saved?.order).toEqual([a.id, b.id]);
+    const saved = buildTabStrip([a, b, c, d, e, f, g, h], b.id, (t) => ids[t.id], (t) => t.id === c.id);
+    expect(saved?.order).toEqual([a.id, b.id, f.id, g.id]);
     expect(saved?.activeId).toBe(b.id);
     expect(saved?.leaves[b.id].backendSessionId).toBe("sb");
+    expect(saved?.leaves[f.id]).not.toHaveProperty("backendSessionId");
+    expect(saved?.leaves[f.id]).toMatchObject({ launcher: "file", filePath: "src/app.ts" });
+    expect(saved?.leaves[g.id]).toMatchObject({ launcher: "file", snippet: { title: "Output", content: "ok" } });
   });
 
   it("saves nothing, not an empty strip, when no tab has a session", () => {
@@ -256,9 +373,13 @@ describe("strip persistence", () => {
     expect(parsed.activeId).toBeNull();
   });
 
-  it("only holds the dock open for a strip that names a session", () => {
+  it("only holds the dock open for a strip that names a session or a file tab", () => {
     expect(stripWorthWaitingFor(null)).toBe(false);
     expect(stripWorthWaitingFor(strip([{ id: "tab-1", session: "a" }]))).toBe(true);
+    const only = (meta: PersistedTabStrip["leaves"][string]): PersistedTabStrip => ({ activeId: "tab-1", order: ["tab-1"], leaves: { "tab-1": meta } });
+    expect(stripWorthWaitingFor(only({ launcher: "file", slotIndex: 0, filePath: "README.md" }))).toBe(true);
+    expect(stripWorthWaitingFor(only({ launcher: "browser", slotIndex: 0, url: "http://localhost:3000" }))).toBe(false);
+    expect(stripWorthWaitingFor(only({ launcher: "shell", slotIndex: 0 }))).toBe(false);
   });
 });
 

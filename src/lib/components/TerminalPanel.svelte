@@ -145,11 +145,12 @@
     nextSplitChildGrids,
     SplitSeqBook,
   } from "../terminal/splitChildGrid";
-  import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
+  import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, peekAdoptedSession, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
     buildTabStrip,
     composeWorkspaceWithStrip,
+    leafKeepsTab,
     leafMetaForTab,
     mergeRestoredTabs,
     restoreStep,
@@ -1253,8 +1254,8 @@
           splitLeafIds: new Set(split ? split.groups.flatMap((group) => leafPaneIds(group.tree)) : []),
           maxTabs: MAX_STRIP_TABS,
         });
-        if (plan.tabs.length > 0) {
-          const built = buildRestoredStrip(plan);
+        const built = plan.tabs.length > 0 ? buildRestoredStrip(plan) : null;
+        if (built && built.state.tabs.length > 0) {
           let next = built.state;
           for (const entry of plan.tabs) {
             const id = built.idMap.get(entry.oldId);
@@ -1269,7 +1270,13 @@
           }
           // Tabs opened while the host was being listed (a request's, the fallback
           // shell) stay, after these; a request's tab keeps focus, the saved tab has it otherwise.
-          tabState = mergeRestoredTabs(next, tabState, fallbackShellId, MAX_STRIP_TABS);
+          // File tabs alone (every session ended) still get the fresh shell a dock
+          // with nothing to restore gets, behind them: a dock comes back with a terminal.
+          const freshShell =
+            tabState.tabs.length === 0 && !requestWillOpenFirstTab() && next.tabs.every((tab) => tab.launcher === "file")
+              ? initialState()
+              : null;
+          tabState = mergeRestoredTabs(next, freshShell ?? tabState, freshShell?.activeId ?? fallbackShellId, MAX_STRIP_TABS);
           restoredIdMap = built.idMap;
           deferredTabs = built.deferred;
           restored = true;
@@ -1379,7 +1386,14 @@
         // tab-N ids are fresh, so identity would pair a leaf with whatever
         // tab happens to carry the same number.
         if (restoredIdMap) for (const [oldId, newId] of restoredIdMap) paneIdMap.set(oldId, newId);
-        else for (const id of ids) paneIdMap.set(id, id);
+        else {
+          // Nothing was restored, yet the ids still start over: a leaf that saved a
+          // session keeps its number only if that tab holds that very session.
+          for (const tab of tabState.tabs) {
+            const backendId = backendSessionIdByTabId[tab.id] || tab.attachSessionId;
+            if (leafKeepsTab(parsed.leaves[tab.id], backendId)) paneIdMap.set(tab.id, tab.id);
+          }
+        }
         let nextState = tabState;
         const usedCurrentTabs = new Set<string>();
         const allPersistedLeaves = parsed.groups.flatMap((group) => leafPaneIds(group.tree));
@@ -1439,13 +1453,22 @@
             continue;
           }
           if (meta.backendSessionId) {
-            const reclaimed = reclaimAdoptedSession(meta.backendSessionId);
-            if (reclaimed && repoPath && sameRepo(reclaimed.repoPath, repoPath, pathOpts)) {
+            // Looked at before it is claimed: claiming drops the record that keeps
+            // the session listed, so a session that is not this dock's must not be.
+            const candidate = peekAdoptedSession(meta.backendSessionId);
+            const ownedHere =
+              candidate !== null &&
+              Boolean(repoPath) &&
+              (sameRepo(candidate.repoPath, repoPath as string, pathOpts) ||
+                (meta.checkout !== undefined && sameRepo(candidate.repoPath, meta.checkout, pathOpts)));
+            const reclaimed = ownedHere ? reclaimAdoptedSession(meta.backendSessionId) : null;
+            if (reclaimed) {
               const attached = openAttachedChildTab(nextState, {
                 sessionId: reclaimed.sessionId,
                 parentSessionId: meta.parentSessionId,
                 launcher: reclaimed.launcher,
                 title: meta.parentSessionId ? (reclaimed.title ?? null) : null,
+                checkout: meta.checkout,
                 focus: false,
               });
               if (attached.id) {
@@ -1460,9 +1483,9 @@
               }
             }
           }
-          // After a restore a session leaf whose session is gone has no tab; pairing
-          // it with any other tab of its launcher would split the wrong session.
-          if (restoredIdMap && meta.backendSessionId) continue;
+          // A session leaf whose session is gone (or is not this dock's) has no tab;
+          // pairing it with any other tab of its launcher would split the wrong session.
+          if (meta.backendSessionId) continue;
           const fallbackExisting = nextState.tabs.find(
             (tab) => !usedCurrentTabs.has(tab.id) && tab.launcher === meta.launcher,
           );
