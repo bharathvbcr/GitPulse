@@ -83,7 +83,8 @@
   import Skeleton from "./Skeleton.svelte";
 
   /** Null while no repository is open; the panel renders nothing for it. */
-  let { repoPath }: { repoPath: string | null } = $props();
+  let { repoPath, active = true }: { repoPath: string | null; active?: boolean } = $props();
+  const surface = createSurfaceActivity(() => active && $interfaceStore.globalSurface === "repository");
 
   let status = $state<FirebaseStatus | null>(null);
   let statusError = $state<string | null>(null);
@@ -489,11 +490,9 @@
     livePoll?.sync(authorised && anyInFlight(rolloutRows));
   });
 
-  const surface = createSurfaceActivity(() => $interfaceStore.globalSurface === "repository");
-
   $effect(() => {
     if (liveState.kind !== "live") return;
-    return surface.createAdaptiveTimer(() => (timelineNow = Date.now()), 1_000, { immediate: true });
+    return surface.createAdaptiveTimer(() => { timelineNow = Date.now(); }, 1_000, { immediate: true });
   });
 
   /**

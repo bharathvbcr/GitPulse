@@ -400,7 +400,7 @@
     if (active && visible && !acting && !editing && worker && task) untrack(() => { void history(); });
   });
   $effect(() => {
-    if (!active || !proposal || !liveEnhancement(proposal)) return;
+    if (!proposal || !liveEnhancement(proposal)) return;
     const id = proposal.id;
     return surface.createAdaptiveTimer(() => { void poll(id); }, 1000);
   });
@@ -408,7 +408,7 @@
   // is still followed, through the history read, so the picker's states and
   // the one-live-attempt guard stay true while it runs.
   $effect(() => {
-    if (!active || !visible || !latestActive || !liveEnhancement(latestActive) || latestActive.id === proposal?.id) return;
+    if (!visible || !latestActive || !liveEnhancement(latestActive) || latestActive.id === proposal?.id) return;
     const id = latestActive.id;
     return surface.createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);
   });

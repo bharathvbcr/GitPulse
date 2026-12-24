@@ -53,11 +53,10 @@ pub const CALM_ACTIVE_CADENCE_MS: u64 = 6_000;
 /// observed promptly before `procscan` sees their child PIDs.
 pub const LAUNCH_BURST_WAKE_WINDOW: Duration = Duration::from_secs(10);
 
-/// How often a sampler asleep at a relaxed cadence looks at the build-lease
-/// directory. Nothing signals a lease another program takes, so without this
-/// one is noticed only at the next tick, up to [`HIBERNATED_CADENCE_MS`] later.
-/// Two `stat` calls, made with the wake mutex released.
-const LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Fallback interval between lightweight `stat(2)` mtime checks on the build
+/// lease directory while sleeping in a relaxed cadence, used only when OS
+/// filesystem watcher setup fails.
+const LEASE_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Maximum number of recent host-load pulses kept in the sampler's bounded
 /// in-memory ring buffer for on-demand Health / popover reads.
@@ -170,6 +169,146 @@ fn lease_dir_mtime(_dir: &Path) -> (Option<std::time::SystemTime>, Option<std::t
     (None, None)
 }
 
+/// Event-driven filesystem watcher for `<dir>/leases` and `<dir>/leases/queue`.
+///
+/// Replaces 1 Hz `stat(2)` polling during relaxed/hibernated sleep so the
+/// sampler sleeps for its full cadence while still waking within milliseconds
+/// when an external `waylode-hook` acquires or queues a build lease.
+#[cfg(unix)]
+struct LeaseWatcher {
+    watcher: notify::RecommendedWatcher,
+    parent_dir: PathBuf,
+    lease_root: PathBuf,
+    watching_lease_root: bool,
+    dirty: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+impl LeaseWatcher {
+    fn new(dir: &Path) -> Option<Self> {
+        use notify::{Event, EventKind, RecursiveMode, Watcher};
+
+        let lease_root = super::lease::lease_dir(dir);
+        let canonical_lease_root = std::fs::canonicalize(dir)
+            .ok()
+            .map(|canonical| canonical.join(super::lease::DIR_NAME));
+        let filter_root = lease_root.clone();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let callback_dirty = dirty.clone();
+
+        let mut watcher =
+            notify::recommended_watcher(move |res: notify::Result<Event>| match res {
+                Ok(event) => {
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        return;
+                    }
+                    let touches_lease = event.paths.iter().any(|path| {
+                        path.starts_with(&filter_root)
+                            || canonical_lease_root
+                                .as_ref()
+                                .is_some_and(|canonical| path.starts_with(canonical))
+                    });
+                    if touches_lease {
+                        callback_dirty.store(true, Ordering::Release);
+                        notify_wake();
+                    }
+                }
+                Err(error) => {
+                    log::debug!(target: "host_load", "lease watcher error: {error}");
+                    callback_dirty.store(true, Ordering::Release);
+                    notify_wake();
+                }
+            })
+            .ok()?;
+
+        let watching_lease_root = if lease_root.exists() {
+            if watcher.watch(&lease_root, RecursiveMode::Recursive).is_ok() {
+                true
+            } else {
+                watcher.watch(dir, RecursiveMode::NonRecursive).ok()?;
+                false
+            }
+        } else {
+            watcher.watch(dir, RecursiveMode::NonRecursive).ok()?;
+            false
+        };
+
+        Some(Self {
+            watcher,
+            parent_dir: dir.to_path_buf(),
+            lease_root,
+            watching_lease_root,
+            dirty,
+        })
+    }
+
+    fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    /// Transitions between watching the parent directory (while `lease_root`
+    /// does not yet exist) and watching `lease_root` recursively once created.
+    fn sync_watch_target(&mut self) {
+        use notify::{RecursiveMode, Watcher};
+
+        if !self.watching_lease_root && self.lease_root.exists() {
+            if self
+                .watcher
+                .watch(&self.lease_root, RecursiveMode::Recursive)
+                .is_ok()
+            {
+                let _ = self.watcher.unwatch(&self.parent_dir);
+                self.watching_lease_root = true;
+            }
+        } else if self.watching_lease_root && !self.lease_root.exists() {
+            let _ = self.watcher.unwatch(&self.lease_root);
+            if self
+                .watcher
+                .watch(&self.parent_dir, RecursiveMode::NonRecursive)
+                .is_ok()
+            {
+                self.watching_lease_root = false;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct LeaseWatcher;
+
+#[cfg(not(unix))]
+impl LeaseWatcher {
+    fn new(_dir: &Path) -> Option<Self> {
+        Some(Self)
+    }
+
+    fn take_dirty(&self) -> bool {
+        false
+    }
+
+    fn sync_watch_target(&mut self) {}
+}
+
+type UnhibernateHook = Arc<dyn Fn() + Send + Sync>;
+
+fn unhibernate_hook_slot() -> &'static Mutex<Option<UnhibernateHook>> {
+    static HOOK: OnceLock<Mutex<Option<UnhibernateHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers a callback invoked when [`set_app_hibernated`] transitions from
+/// `true` to `false`, allowing the desktop host to emit a catch-up pulse.
+pub fn set_unhibernate_hook(hook: Option<UnhibernateHook>) {
+    *unhibernate_hook_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = hook;
+}
+
+/// Returns whether the main WebView is currently marked hibernated.
+pub fn is_app_hibernated() -> bool {
+    APP_HIBERNATED.load(Ordering::Acquire)
+}
+
 /// Updates whether the main WebView is hibernated. When hibernated and idle,
 /// the sampler releases its `NSProcessInfo` App Nap activity token and relaxes
 /// its cadence to [`HIBERNATED_CADENCE_MS`]; returning `false` wakes it
@@ -178,6 +317,15 @@ pub fn set_app_hibernated(hibernated: bool) {
     let prev = APP_HIBERNATED.swap(hibernated, Ordering::SeqCst);
     if prev != hibernated {
         notify_wake();
+        if prev && !hibernated {
+            let hook = unhibernate_hook_slot()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
 }
 
@@ -985,6 +1133,10 @@ pub struct SamplerOptions {
     /// governor escalation tests run deterministically on Linux (`Platform::Advise`).
     #[cfg(test)]
     pub platform_override: Option<Platform>,
+    /// Test seam to simulate OS lease-watcher setup failure and exercise the
+    /// `lease_dir_mtime` fallback polling path.
+    #[cfg(test)]
+    pub force_lease_poll_fallback: bool,
     /// Whether each tick also feeds the WebContent footprint ring. Only
     /// [`start_app`] turns it on: the ring is process-wide, so a sampler a
     /// test starts must not write to it.
@@ -1025,6 +1177,8 @@ impl SamplerOptions {
             sensor_factory: None,
             #[cfg(test)]
             platform_override: None,
+            #[cfg(test)]
+            force_lease_poll_fallback: false,
             watch_webcontent: false,
             relief: None,
         }
@@ -1077,6 +1231,8 @@ struct Shared {
     /// of the process to ask (`governor::report`).
     governor: Arc<Mutex<Governor>>,
     stop: AtomicBool,
+    #[cfg(test)]
+    nap_wait_iterations: AtomicU64,
 }
 
 /// A running sampler. Dropping it does not stop the thread; [`StopHandle::stop`]
@@ -1110,6 +1266,11 @@ impl StopHandle {
             .clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn nap_wait_iterations(&self) -> u64 {
+        self.shared.nap_wait_iterations.load(Ordering::Acquire)
+    }
+
     /// Recent bounded pulse history collected by this sampler.
     pub fn history(&self) -> Vec<HostLoadPulse> {
         self.shared
@@ -1117,7 +1278,7 @@ impl StopHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .cloned()
+            .copied()
             .collect()
     }
 }
@@ -1174,6 +1335,8 @@ pub fn start(options: SamplerOptions) -> Result<StopHandle, String> {
         previous_boot: Mutex::new(None),
         governor: Arc::new(Mutex::new(Governor::default())),
         stop: AtomicBool::new(false),
+        #[cfg(test)]
+        nap_wait_iterations: AtomicU64::new(0),
     });
     let worker = shared.clone();
     // Restarted after a panic: the body rebuilds its sensor, scanner and
@@ -1491,7 +1654,19 @@ fn run(shared: &Shared, options: &SamplerOptions) {
     let mut drops_seen: u64 = 0;
     let mut last_drop: Option<Instant> = None;
     let mut last_webcontent: Option<Instant> = None;
-    let mut last_lease_mtime = lease_dir_mtime(&shared.dir);
+    #[cfg(test)]
+    let mut lease_watcher = if options.force_lease_poll_fallback {
+        None
+    } else {
+        LeaseWatcher::new(&shared.dir)
+    };
+    #[cfg(not(test))]
+    let mut lease_watcher = LeaseWatcher::new(&shared.dir);
+    let mut last_lease_mtime = if lease_watcher.is_none() {
+        lease_dir_mtime(&shared.dir)
+    } else {
+        (None, None)
+    };
     let mut lease_burst_until: Option<Instant> = None;
     let mut last_history_reader_seq: Option<u64> = None;
     *shared
@@ -1505,10 +1680,17 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let current_lease_mtime = lease_dir_mtime(&shared.dir);
-        if current_lease_mtime != last_lease_mtime {
-            last_lease_mtime = current_lease_mtime;
-            lease_burst_until = Some(Instant::now() + options.launch_burst_window);
+        if let Some(watcher) = lease_watcher.as_mut() {
+            watcher.sync_watch_target();
+            if watcher.take_dirty() {
+                lease_burst_until = Some(Instant::now() + options.launch_burst_window);
+            }
+        } else {
+            let current_lease_mtime = lease_dir_mtime(&shared.dir);
+            if current_lease_mtime != last_lease_mtime {
+                last_lease_mtime = current_lease_mtime;
+                lease_burst_until = Some(Instant::now() + options.launch_burst_window);
+            }
         }
         let tick_launch_burst = (options.launch_burst)()
             || lease_burst_until.is_some_and(|until| Instant::now() < until);
@@ -1818,40 +2000,56 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             was_hibernated_idle = true;
             let sleep_cadence = post_mode.cadence(cadence, calm_active_cadence, hibernated_cadence);
             let deadline = Instant::now() + sleep_cadence;
-            loop {
-                // Read before the wake mutex is taken, so no file system call
-                // ever holds up a signal.
-                let current_lease_mtime = lease_dir_mtime(&shared.dir);
-                if current_lease_mtime != last_lease_mtime {
-                    last_lease_mtime = current_lease_mtime;
-                    lease_burst_until = Some(Instant::now() + options.launch_burst_window);
+            let lease_poll = cadence.min(LEASE_MTIME_POLL_INTERVAL);
+            let (lock, cvar) = wake_signal();
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !shared.stop.load(Ordering::Acquire)
+                && *guard == wake_gen
+                && !(options.launch_burst)()
+                && (post_mode == SleepMode::VisibleIdle || (options.hibernated)())
+                && !(options.awake_active)()
+            {
+                let now = Instant::now();
+                if now >= deadline {
                     break;
                 }
-                let next_check = deadline.min(Instant::now() + LEASE_CHECK_INTERVAL);
-                let (lock, cvar) = wake_signal();
-                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                // Every reason to wake is asked again under the mutex: a signal
-                // sent during the lease check has already moved `wake_gen` on.
-                let sleep_on = loop {
-                    let asleep = !shared.stop.load(Ordering::Acquire)
-                        && *guard == wake_gen
-                        && !(options.launch_burst)()
-                        && (post_mode == SleepMode::VisibleIdle || (options.hibernated)())
-                        && !(options.awake_active)();
-                    let now = Instant::now();
-                    if !asleep || now >= deadline {
-                        break false;
+                let wait_for = if let Some(watcher) = lease_watcher.as_ref() {
+                    if watcher.take_dirty() {
+                        lease_burst_until = Some(Instant::now() + options.launch_burst_window);
+                        break;
                     }
-                    if now >= next_check {
-                        break true;
+                    deadline - now
+                } else {
+                    // Release the global wake_signal mutex before filesystem
+                    // metadata syscalls in the fallback polling path.
+                    drop(guard);
+                    let current_lease_mtime = lease_dir_mtime(&shared.dir);
+                    guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    if current_lease_mtime != last_lease_mtime {
+                        last_lease_mtime = current_lease_mtime;
+                        lease_burst_until = Some(Instant::now() + options.launch_burst_window);
+                        break;
                     }
-                    let (next_guard, _) = cvar
-                        .wait_timeout(guard, next_check - now)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    guard = next_guard;
+                    if shared.stop.load(Ordering::Acquire) || *guard != wake_gen {
+                        break;
+                    }
+                    let now_after_stat = Instant::now();
+                    if now_after_stat >= deadline {
+                        break;
+                    }
+                    (deadline - now_after_stat).min(lease_poll)
                 };
-                if !sleep_on {
-                    break;
+                #[cfg(test)]
+                shared.nap_wait_iterations.fetch_add(1, Ordering::AcqRel);
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, wait_for)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
+                if let Some(watcher) = lease_watcher.as_ref() {
+                    if watcher.take_dirty() {
+                        lease_burst_until = Some(Instant::now() + options.launch_burst_window);
+                        break;
+                    }
                 }
             }
             origin = Instant::now();
@@ -4038,6 +4236,145 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn hibernated_idle_sleeps_without_1hz_polling_and_wakes_within_100ms_on_lease_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease_root = super::super::lease::lease_dir(dir.path());
+        let lease_queue = lease_root.join(super::super::lease::QUEUE_DIR);
+        std::fs::create_dir_all(&lease_queue).unwrap();
+
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(80);
+        options.calm_active_cadence = Duration::from_millis(4_000);
+        options.hibernated_cadence = Duration::from_millis(HIBERNATED_CADENCE_MS);
+        options.hibernated = Box::new(|| true);
+        options.awake_active = Box::new(|| false);
+        options.active_work = Box::new(|_| false);
+        options.launch_burst = Box::new(|| false);
+        options.launch_burst_window = Duration::from_millis(400);
+        options.thresholds = Box::new(|| {
+            use super::super::thresholds::{InputMode, Thresholds};
+            let mut t = Thresholds::default();
+            t.swap.mode = InputMode::Off;
+            t.compressor_segments.mode = InputMode::Off;
+            t.load.mode = InputMode::Off;
+            t.thermal.mode = InputMode::Off;
+            t.battery.mode = InputMode::Off;
+            t.disk.mode = InputMode::Off;
+            t.disk_guard.fill.mode = InputMode::Off;
+            t.disk_guard.coverage.mode = InputMode::Off;
+            t
+        });
+        options.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+
+        let sampler = start(options).unwrap();
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(10), || {
+                sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|sn| sn.cadence_ms == HIBERNATED_CADENCE_MS as u32)
+                    && sampler.nap_wait_iterations() >= 1
+            }),
+            "hibernated sampler must enter HibernatedIdle sleep"
+        );
+
+        let waits_before = sampler.nap_wait_iterations();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            sampler.nap_wait_iterations(),
+            waits_before,
+            "event-driven lease watcher must not wake the hibernated sleep loop at cadence/1Hz intervals"
+        );
+
+        let wake_start = Instant::now();
+        std::fs::write(lease_queue.join("2-88888.json"), "{}").unwrap();
+        let woke = crate::test_support::wait_until(
+            crate::test_support::coverage_relaxed(Duration::from_millis(100)),
+            || {
+                sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|sn| sn.cadence_ms == 80)
+            },
+        );
+        assert!(
+            woke,
+            "creating a lease ticket in lease_root/queue must wake the hibernated sampler within 100ms (elapsed: {:?})",
+            wake_start.elapsed()
+        );
+
+        sampler.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lease_poll_fallback_wakes_hibernated_sampler_when_watcher_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(80);
+        options.calm_active_cadence = Duration::from_millis(4_000);
+        options.hibernated_cadence = Duration::from_millis(HIBERNATED_CADENCE_MS);
+        options.hibernated = Box::new(|| true);
+        options.awake_active = Box::new(|| false);
+        options.active_work = Box::new(|_| false);
+        options.launch_burst = Box::new(|| false);
+        options.launch_burst_window = Duration::from_millis(400);
+        options.force_lease_poll_fallback = true;
+        options.thresholds = Box::new(|| {
+            use super::super::thresholds::{InputMode, Thresholds};
+            let mut t = Thresholds::default();
+            t.swap.mode = InputMode::Off;
+            t.compressor_segments.mode = InputMode::Off;
+            t.load.mode = InputMode::Off;
+            t.thermal.mode = InputMode::Off;
+            t.battery.mode = InputMode::Off;
+            t.disk.mode = InputMode::Off;
+            t.disk_guard.fill.mode = InputMode::Off;
+            t.disk_guard.coverage.mode = InputMode::Off;
+            t
+        });
+        options.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+
+        let sampler = start(options).unwrap();
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(10), || {
+                sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|sn| sn.cadence_ms == HIBERNATED_CADENCE_MS as u32)
+            }),
+            "fallback sampler must reach HibernatedIdle"
+        );
+
+        let lease_root = super::super::lease::lease_dir(dir.path());
+        std::fs::create_dir_all(&lease_root).unwrap();
+        std::fs::write(lease_root.join("slot-1.json"), "{}").unwrap();
+
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(3), || {
+                sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|sn| sn.cadence_ms == 80)
+            }),
+            "fallback lease_dir_mtime polling must wake hibernated sampler on lease activity"
+        );
+
+        sampler.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn hibernated_idle_does_not_tick_for_a_lease_check() {
         let dir = tempfile::tempdir().unwrap();
         let ticks = Arc::new(AtomicU64::new(0));
@@ -4098,8 +4435,6 @@ mod tests {
         let signals_before = signals();
         std::thread::sleep(Duration::from_millis(500));
         let before = ticks.load(Ordering::SeqCst);
-        // Longer than LEASE_CHECK_INTERVAL, so a check has run: it finds
-        // nothing, and finding nothing costs two `stat` calls, not a tick.
         std::thread::sleep(Duration::from_millis(2_300));
         let own_ticks = ticks.load(Ordering::SeqCst) - before;
         let signalled = signals() - signals_before;
