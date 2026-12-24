@@ -12,9 +12,8 @@
 
 use super::error::{Code, RunnerRefusal};
 use super::registry::Tools;
-use super::ssh::{self, SshEnv};
+use super::ssh::SshEnv;
 use super::transport;
-use std::sync::Arc;
 
 /// Which remote session transport a runner uses, derived from its recorded [`Tools`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +64,7 @@ pub fn select_transport(tools: &Tools) -> Result<SessionTransport<'_>, RunnerRef
 
 #[cfg(unix)]
 mod unix_client {
+    use super::super::ssh;
     use super::*;
     use crate::terminal::host::proto::{
         self, Envelope, Hello, HostFrame, Request, SpawnReply, PROTOCOL,
@@ -76,10 +76,9 @@ mod unix_client {
     use serde::de::DeserializeOwned;
     use std::collections::HashMap;
     use std::io::{BufReader, Read, Write};
-    use std::process::{Child, ChildStdin};
+    use std::process::ChildStdin;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{mpsc, Mutex, PoisonError};
-    use std::thread;
+    use std::sync::{mpsc, Arc, Mutex, PoisonError};
     use std::time::Duration;
 
     const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -114,21 +113,27 @@ mod unix_client {
         views: Mutex<HashMap<String, ViewBinding>>,
         stderr_buf: Mutex<Vec<u8>>,
         alive: AtomicBool,
-        child: Mutex<Option<Child>>,
+        child: Mutex<Option<ssh::StreamChild>>,
     }
 
-    impl Drop for Inner {
-        fn drop(&mut self) {
+    impl Inner {
+        /// Closes the stream, then stops and reaps the process that carried it.
+        fn close(&self) {
             self.alive.store(false, Ordering::SeqCst);
             if let Ok(mut w) = self.writer.lock() {
                 let _ = w.take();
             }
             if let Ok(mut guard) = self.child.lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if let Some((mut child, registration)) = guard.take() {
+                    let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
                 }
             }
+        }
+    }
+
+    impl Drop for Inner {
+        fn drop(&mut self) {
+            self.close();
         }
     }
 
@@ -176,7 +181,7 @@ mod unix_client {
         }
 
         fn from_child(
-            mut child: Child,
+            (mut child, registration): ssh::StreamChild,
             alias: &str,
             waylode_ptyd: &str,
         ) -> Result<Self, RunnerRefusal> {
@@ -203,14 +208,15 @@ mod unix_client {
                 views: Mutex::new(HashMap::new()),
                 stderr_buf: Mutex::new(Vec::new()),
                 alive: AtomicBool::new(true),
-                child: Mutex::new(Some(child)),
+                child: Mutex::new(Some((child, registration))),
             });
 
             if let Some(mut stderr_pipe) = stderr {
                 let inner_err = Arc::clone(&inner);
-                let _ = thread::Builder::new()
-                    .name(format!("ptyd-stderr-{alias}"))
-                    .spawn(move || {
+                let _ = crate::supervisor::spawn_one_of_many(
+                    format!("ptyd-stderr-{alias}"),
+                    "remote terminal host messages",
+                    move || {
                         let mut buf = [0u8; 4096];
                         loop {
                             match stderr_pipe.read(&mut buf) {
@@ -228,7 +234,8 @@ mod unix_client {
                                 }
                             }
                         }
-                    });
+                    },
+                );
             }
 
             Self::start_reader(Arc::clone(&inner), stdout);
@@ -269,7 +276,7 @@ mod unix_client {
 
         fn start_reader<R: Read + Send + 'static>(inner: Arc<Inner>, reader: R) {
             let name = format!("ptyd-reader-{}", inner.alias);
-            let _ = thread::Builder::new().name(name).spawn(move || {
+            let _ = crate::supervisor::spawn_one_of_many(name, "remote terminal host", move || {
                 let mut reader = BufReader::new(reader);
                 loop {
                     match proto::read_frame(&mut reader) {
@@ -363,16 +370,7 @@ mod unix_client {
 
         /// Explicitly closes the stream and stops the SSH bridge process.
         pub fn close(&self) {
-            self.inner.alive.store(false, Ordering::SeqCst);
-            if let Ok(mut w) = self.inner.writer.lock() {
-                let _ = w.take();
-            }
-            if let Ok(mut guard) = self.inner.child.lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
+            self.inner.close();
         }
 
         /// Underlying pointer identity for `TabTransport` equality checks.
@@ -470,8 +468,8 @@ mod unix_client {
         fn classify_disconnect(&self) -> RunnerRefusal {
             // Give stderr a brief moment if the child just exited.
             if let Ok(mut guard) = self.inner.child.lock() {
-                if let Some(child) = guard.as_mut() {
-                    let _ = child.try_wait();
+                if let Some((child, registration)) = guard.as_mut() {
+                    let _ = registration.poll(|| child.try_wait());
                 }
             }
             let tail = stderr_snapshot(&self.inner);

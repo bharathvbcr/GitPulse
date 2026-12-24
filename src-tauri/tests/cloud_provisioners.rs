@@ -126,6 +126,7 @@ fn write_fake_oci_binary(dir: &Path, name: &str, host_key: &str) -> PathBuf {
 
 #[test]
 fn registration_port_defaults_to_22_and_validates_bounds() {
+    common::unmetered_spawns();
     let mut reg = Registration {
         alias: "oci-1".into(),
         user: "waylode".into(),
@@ -149,6 +150,7 @@ fn registration_port_defaults_to_22_and_validates_bounds() {
 #[cfg(unix)]
 #[test]
 fn cloud_init_provisioner_writes_self_contained_user_data_and_cleans_up() {
+    common::unmetered_spawns();
     let (_dir, state, id_file) = setup_state_dir();
     let cfg = CloudConfig {
         version: 1,
@@ -204,6 +206,7 @@ fn cloud_init_provisioner_writes_self_contained_user_data_and_cleans_up() {
 #[cfg(unix)]
 #[test]
 fn oci_provisioner_runs_podman_exec_locally_and_oci_remote_over_pinned_ssh() {
+    common::unmetered_spawns();
     let _serial = common::env::env_serial();
     let (dir, state, id_file) = setup_state_dir();
     let rt_dir = dir.path().join("bin");

@@ -695,6 +695,8 @@ process.stdin.on("data", (c) => {
 
 describe("v1.json full format vector and --source-only mode", () => {
   function writeFullTree(root: string, prefix: string, overrides: Record<string, string | number> = {}) {
+    // Fixed on purpose: this tree and `baseManifest` are both invented here and
+    // compared only with each other, never with the vendored crates.
     const vals = {
       current_schema_version: 45,
       min_reader_schema_version: 30,

@@ -51,30 +51,43 @@ fn farm(count: usize, contended: bool) -> Farm {
     }
 }
 
-fn marks(farm: &Farm) -> Vec<(usize, usize)> {
-    use crate::engine::worktree::status_reads;
+fn marks(farm: &Farm) -> Vec<(usize, usize, usize)> {
+    use crate::engine::worktree::{read_log, status_reads};
     farm.dirs
         .iter()
-        .map(|dir| (spawns_in(dir).len(), status_reads::in_dir(dir).len()))
+        .map(|dir| {
+            (
+                spawns_in(dir).len(),
+                status_reads::in_dir(dir).len(),
+                read_log::in_process(read_log::Kind::Listing, dir).len(),
+            )
+        })
         .collect()
 }
 
 /// `(worktree list, status)` reads started in the farm since `marks` —
-/// counting both git CLI spawns and in-process `gix` status reads without
+/// counting both git CLI spawns and in-process `gix` reads without
 /// double-counting CLI fallbacks.
-fn spawned(farm: &Farm, marks: &[(usize, usize)]) -> (usize, usize) {
+fn spawned(farm: &Farm, marks: &[(usize, usize, usize)]) -> (usize, usize) {
+    use crate::engine::worktree::read_log;
     use crate::engine::worktree::status_reads::{self, StatusBackend};
     let argvs: Vec<Vec<String>> = farm
         .dirs
         .iter()
         .zip(marks)
-        .flat_map(|(dir, (spawn_mark, _))| spawns_in(dir)[*spawn_mark..].to_vec())
+        .flat_map(|(dir, (spawn_mark, _, _))| spawns_in(dir)[*spawn_mark..].to_vec())
         .collect();
+    let gix_listings: usize = farm
+        .dirs
+        .iter()
+        .zip(marks)
+        .map(|(dir, (_, _, mark))| read_log::in_process(read_log::Kind::Listing, dir).len() - mark)
+        .sum();
     let gix_statuses: usize = farm
         .dirs
         .iter()
         .zip(marks)
-        .map(|(dir, (_, read_mark))| {
+        .map(|(dir, (_, read_mark, _))| {
             status_reads::in_dir(dir)[*read_mark..]
                 .iter()
                 .filter(|(backend, _)| *backend == StatusBackend::Gix)
@@ -83,7 +96,7 @@ fn spawned(farm: &Farm, marks: &[(usize, usize)]) -> (usize, usize) {
         .sum();
     let has = |argv: &[String], word: &str| argv.iter().any(|arg| arg == word);
     (
-        argvs.iter().filter(|a| has(a, "worktree")).count(),
+        argvs.iter().filter(|a| has(a, "worktree")).count() + gix_listings,
         argvs.iter().filter(|a| has(a, "status")).count() + gix_statuses,
     )
 }
@@ -597,25 +610,31 @@ fn a_repository_asked_for_through_a_link_is_read_at_its_canonical_path() {
 #[test]
 fn the_apps_reads_for_an_mcp_process_run_in_the_reactive_class() {
     use crate::engine::process::spawn_log::classed_spawns_in;
+    use crate::engine::worktree::read_log;
     use crate::engine::worktree::status_reads::{self, StatusBackend};
     let farm = farm(2, false);
     let answer = serve(&farm.repo).expect("the app reads");
     assert!(answer.worktrees.is_some());
-    let worktree_classes: Vec<_> = farm
+    // The listing is read in-process, where it is shed under load by its class
+    // exactly as a child would be; a fallback child would carry one too.
+    let listing_children = farm
         .dirs
         .iter()
         .flat_map(|dir| classed_spawns_in(dir))
         .filter(|(argv, _)| argv.iter().any(|arg| arg == "worktree"))
+        .map(|(_, class)| class);
+    let listings: Vec<_> = farm
+        .dirs
+        .iter()
+        .flat_map(|dir| read_log::in_process(read_log::Kind::Listing, dir))
+        .chain(listing_children)
         .collect();
-    assert!(
-        !worktree_classes.is_empty(),
-        "no worktree listing was recorded"
-    );
-    for (argv, class) in worktree_classes {
+    assert!(!listings.is_empty(), "no worktree listing was recorded");
+    for class in listings {
         assert_eq!(
             class,
             crate::engine::process::Admission::Reactive,
-            "{argv:?} ran in wrong admission class"
+            "a worktree listing ran in wrong admission class"
         );
     }
     let status_spawns: Vec<_> = farm
@@ -974,7 +993,7 @@ fn partial_app_facets_reuse_healthy_facets_and_scan_only_missing() {
     let linked_reads: usize = farm.dirs[1..]
         .iter()
         .zip(&mark[1..])
-        .map(|(dir, (sp, sr))| {
+        .map(|(dir, (sp, sr, _))| {
             spawns_in(dir).len() - sp + crate::engine::worktree::status_reads::in_dir(dir).len()
                 - sr
         })

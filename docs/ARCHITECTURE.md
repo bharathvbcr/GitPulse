@@ -31,13 +31,13 @@ flowchart TB
     subgraph IPC["Tauri 2 IPC Seam (snake_case ↔ camelCase)"]
         direction TB
         Invoke["<code>invoke('cmd_*', args)</code>"]
-        ContractCheck["480 Handlers Enforced by <code>check:ipc</code>"]
+        ContractCheck["537 Handlers Enforced by <code>check:ipc</code>"]
         Invoke -.-> ContractCheck
     end
 
     subgraph Backend["Rust Backend (Tauri 2 / Rayon)"]
         direction TB
-        CmdRegistry["Command Registry (480 Handlers)<br/><code>src-tauri/src/commands/</code>"]
+        CmdRegistry["Command Registry (537 Handlers)<br/><code>src-tauri/src/commands/</code>"]
         
         subgraph Subsystems["Core Subsystems & In-Process Modules"]
             GitEngine["Git Engine & Sandbox<br/><code>src-tauri/src/engine/</code>"]
@@ -205,7 +205,7 @@ On the backend, a DevMap live refresh never holds its IPC command on the `devmap
 ```mermaid
 classDiagram
     class CommandRegistry {
-        480 Registered Handlers
+        537 Registered Handlers
         +Checked by scripts/check-ipc-contract.mjs
     }
     class GitEngine {
@@ -348,7 +348,7 @@ for contracts, regression evidence and platform verification limits.
 - **`markdown/`** + **`syntax/`**: MarkDev's parse model, rendering through MarkDev's `markdev-html` fragment API with reads confined to the repository (`FileAccess::Vault`), and tree-sitter highlight spans for the six MarkDev languages. Uses `pulldown-cmark` 0.13.5 (`RUSTSEC-2026-0414`) to prevent exponential event duplication on unclosed/malformed wikilinks (`[[a|]]`) under `ENABLE_WIKILINKS`. The frontend inserts rendered HTML only through `MarkdownContent.svelte`, which namespaces ids and judges every link (`src/lib/files/markdownLinks.ts`).
 - **`docs/`**: Repo markdown vault from `git ls-files`, search / broken links / backlinks / doc graph, and link-preserving rename (`git mv` + staged rewrites).
 - **`workspace_registry`**: Registers open tabs into DevMap's workspace for cross-repo `::` search.
-- **`harness/`**: Sidecar client managing policy gates and local model communication via NDJSON stdio.
+- **`harness/`**: Sidecar client managing policy gates and local model communication via NDJSON stdio. Before the sidecar is asked, `branch_protection.rs` refuses to delete, rename or move a branch that `.waylode/ci.toml` `[land_queue]` protects or that is locked-in; in a linked worktree the main checkout's file counts as well as the worktree's own. In a bare repository, a submodule or a repository with a separate git directory, only the worktree's own file counts.
 - **`hooks/`**: Agent hook bridge, signal guard, and notification intake (`waylode-hook`, legacy alias `gitpulse-hook`). The signal guard models Linux process inspection tools (`procps pkill`/`pgrep`, `psmisc killall`, `sysvinit pidof`) natively on Linux, matching names on `comm` or `argv[0]` basename, reading UIDs from `/proc/<pid>/status` with `kill(2)` permission rules, and escalating unmodelled options to confirmation prompts. The notification client records timed drop records in `<socket>.drops` upon reply deadline expiration, rotated to `.prev` at 32 KiB, tightened to `0600` best-effort, and expired after 7 days using `.prev`'s `ctime`. Hooked `permission_prompt` notifications (and `agy` screen prompt detection via `note_prompt_notice`) raise `agent_prompt`, waking `waylode_terminal_wait` with `matched_reason: "needs_input"`.
 - **`agent_mailbox`**: The per-session filesystem mailbox behind **Send to agent** (`<config dir>/agent-mailbox/<claude session uuid>/`): atomic temp+rename publish, one-use claim by atomic rename, bounded size/count/waiters, TTL cleanup, owner and mode and `O_NOFOLLOW` checks. The `waylode-hook deliver` subcommand (a second `Stop` entry with `asyncRewake`) waits on it for a Waylode-launched session and wakes the idle agent with one claimed message; `workbench/send_to_agent.rs` decides the route (mailbox, resume, managed follow-up through Manvi's `work.runs.managed.continue`, or unavailable) and sends only on a confirm of the route that was previewed. See [SECURITY.md](SECURITY.md).
 - **`procguard/`**: Child process supervision and Darwin QoS scheduling. On macOS, background-class processes enter Darwin's background band (`PRIO_DARWIN_PROCESS`) in the child process *before* `exec` via a `pre_exec` hook (`procguard::spawn_background`, `ft-b597add5`), ensuring all subsequent forks and execs permanently inherit background scheduling. Spawns fail explicitly with tagged errnos if the band cannot be entered.
@@ -483,8 +483,8 @@ Waylode enforces compile-time and pre-commit contract safety across the Rust/Typ
 
 | Contract Tool | Command | Description |
 | --- | --- | --- |
-| **IPC Checker** | `bun run check:ipc` | Verifies all 487 Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
-| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 3595 data fields, over 502 structs, in 186 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
+| **IPC Checker** | `bun run check:ipc` | Verifies all 537 Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
+| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 3975 data fields, over 555 structs, in 210 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
 | **Release Version Gate** | `bun run check:release` | Validates that `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, and every discovered plugin manifest agree. Plugin manifests are found under `plugins/<name>/` rather than hardcoded, because one package ships a manifest per agent client and the newest one is the likeliest to be missed. |
 | **MCP Install Doctor** | `bun run mcp:doctor` | Handshakes the `waylode-mcp` (or legacy `gitpulse-mcp`) on PATH — the binary the plugin manifests spawn — and asserts both its version and its manifest's store schema match this tree, then asks what source both binaries were built from against the digest `mcp:install` (a source-checkout command) recorded. Version is the release identity and cannot see a fix that landed between releases; the digest can. Missing schema identity is unresponsive, never a pass, and an unrecorded install is *unverifiable*, never an OK. Reports *absent*, *unresponsive*, *stale*, and *unverifiable* as distinct failures. |
 
@@ -920,7 +920,10 @@ releases attempts whose owner can no longer report, through the store's
 `process_birth::{probe, running_since}`, which separate "no such process" from
 "could not check": a recorded agent process must be gone by its creation
 identity, and an attempt with no recorded process needs the launching Waylode
-gone (or this process, after it already wrote `unresolved`). A run whose PTY
+gone (or this process, after it already wrote `unresolved`) and no terminal host of
+an earlier version listing it. Where such a host cannot be asked, only
+`runs.release` with `acknowledge_uncertain`, which the renderer sends once the
+person confirmed, releases it. A run whose PTY
 this process still holds is never touched. The sweep runs at startup and once
 before a `checkout_busy`/`capacity_reached` refusal is returned, and the run
 history's **Release checkout** asks for one run and shows the host's reason when

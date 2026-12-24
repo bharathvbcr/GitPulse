@@ -15,11 +15,14 @@ import {
   renderFleetMarkdown,
   runPlainGitLanding,
   selectCompetitorTool,
+  worktrunkBin,
 } from "./bench-fleet-competitor.mjs";
 
 const scriptPath = fileURLToPath(new URL("./bench-fleet-competitor.mjs", import.meta.url));
 
-describe("bench-fleet-competitor", () => {
+// Each fleet is 10 real worktrees, a git process apiece: over 6 s on a Windows
+// runner, past the 5 s default.
+describe("bench-fleet-competitor", { timeout: 60_000 }, () => {
   it("discovers free local OSS tools with zero paid accounts and marks jj non-plain-Git", () => {
     const tools = discoverFleetOssTools();
     expect(tools.some((t) => t.id === "git" && t.version !== null)).toBe(true);
@@ -58,7 +61,15 @@ describe("bench-fleet-competitor", () => {
     expect(autoPicked.fallback).toBe(false);
   });
 
-  it("executes a selected plain-Git OSS worktree manager (wt) in both --adapter and standalone modes", () => {
+  it("never takes Windows Terminal, which is what `wt` is on Windows, for worktrunk", () => {
+    expect(worktrunkBin("win32")).toBe("git-wt");
+    expect(worktrunkBin("darwin")).toBe("wt");
+    expect(worktrunkBin("linux")).toBe("wt");
+    expect(discoverFleetOssTools().find((t) => t.id === "wt")?.bin).toBe(worktrunkBin());
+  });
+
+  // The stand-in is a bash script found through its shebang, which Windows cannot spawn.
+  it.skipIf(process.platform === "win32")("executes a selected plain-Git OSS worktree manager (wt) in both --adapter and standalone modes", () => {
     const tmpBin = mkdtempSync(path.join(os.tmpdir(), "fleet-wt-shim-"));
     const outDir = mkdtempSync(path.join(os.tmpdir(), "fleet-wt-out-"));
     const fixture = buildFleetFixture(10);

@@ -92,7 +92,7 @@
 
       <form class="p-4 space-y-3" onsubmit={submit}>
         {#if options.message}
-          <p class="text-textMuted leading-relaxed whitespace-pre-wrap wrap-break-word">{options.message}</p>
+          <p class="max-h-80 overflow-y-auto text-textMuted leading-relaxed whitespace-pre-wrap wrap-break-word">{options.message}</p>
         {/if}
 
         {#if !isConfirm}

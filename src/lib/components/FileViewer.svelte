@@ -44,6 +44,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { currentHeadTip } from "../stores/headTip";
   import {
     PanelLeftClose,
     PanelLeftOpen,
@@ -808,12 +809,14 @@
     const repo = activeRoot;
     const path = tabState.active;
     const code = activeStatusCode;
-    const key = `${repo ?? ""}\u0000${path ?? ""}\u0000${code}`;
+    // A checkout or pull can replace a file whose status stays clean.
+    const head = isBrowseFolder ? "" : $currentHeadTip;
+    const key = `${repo ?? ""}\u0000${path ?? ""}\u0000${code}\u0000${head}`;
     if (key === prevLoadKey) return;
     prevLoadKey = key;
     if (!repo || !path) return;
-    // Forced: the open file is read again on every activation and status
-    // change, kept on screen meanwhile. Held above, so the store keeps it.
+    // Forced: the open file is read again on every activation, status change
+    // and HEAD move, kept on screen meanwhile. Held above, so the store keeps it.
     void loadDocument(repo, path, { force: true });
   });
 

@@ -37,6 +37,7 @@ fn realistic(tag: &str, i: usize, ts: u64) -> FileClaim {
             "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/b1106w9-claims".into(),
         ),
         claimed_symbols: Vec::new(),
+        file_symbols: std::collections::BTreeMap::new(),
     }
 }
 

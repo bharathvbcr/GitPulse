@@ -381,6 +381,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "terminal gpu webgl hardware acceleration renderer rendering draw cpu performance glitch shell console",
   },
   {
+    id: "terminal-rust-engine",
+    section: "appearance",
+    label: "Rust terminal engine",
+    keywords: "terminal rust engine xterm renderer worker thread smooth scrolling fast memory performance shell console",
+  },
+  {
     id: "terminal-smooth-wheel",
     section: "appearance",
     label: "Smooth mouse-wheel scrolling",
@@ -803,6 +809,13 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
   },
   {
+    id: "terminal-browser",
+    section: "terminal",
+    label: "Browser: only open local addresses",
+    keywords: "browser session pane web website internet url localhost loopback local only limit restrict block allow any site enterprise team policy security",
+    requires: "macos",
+  },
+  {
     id: "profiles-presets",
     section: "profiles",
     label: "Workspace presets",
@@ -819,6 +832,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     section: "updates",
     label: "Check now",
     keywords: "update manual check release version now",
+  },
+  {
+    id: "licences",
+    section: "updates",
+    label: "Open-source licences",
+    keywords: "about notice notices credits third-party licence licenses license mit apache tern xterm tauri copyright",
   },
 ];
 
@@ -878,6 +897,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalAgentComposer",
     "terminalSmoothWheel",
     "terminalGpu",
+    "terminalRustEngine",
     "terminalScreenReader",
   ],
   graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
@@ -909,7 +929,7 @@ export function isSectionModified(
         !prefs.statusBarWidgets.manvi
       );
     case "terminal":
-      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu;
+      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu || !prefs.terminalRustEngine;
     case "appearance":
       return (
         prefs.accent !== "blue" ||

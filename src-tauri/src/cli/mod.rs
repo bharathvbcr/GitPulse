@@ -3,10 +3,12 @@
 
 //! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `update`).
 
+pub mod best_of_n;
 pub mod daemon;
 pub mod doctor;
 pub mod open;
 pub mod pr;
+pub mod provenance;
 pub mod status;
 pub mod update;
 pub mod workspace;
@@ -33,10 +35,15 @@ pub enum CliCommand {
     },
     Daemon {
         serve_stdio: bool,
+        listen: bool,
+        socket: Option<String>,
         repo: Option<String>,
     },
+    BestOfN(best_of_n::BestOfNCommand),
     Workspace(workspace::WorkspaceCommand),
     Pr(pr::PrCommand),
+    Provenance(provenance::ProvenanceCommand),
+    Landed(provenance::LandedCommand),
     Update(update::UpdateCommand),
     Help(&'static str),
 }
@@ -77,13 +84,16 @@ OPTIONS:
 ";
 
 const DAEMON_USAGE: &str = "\
-waylode daemon — Run Waylode as a headless workspace daemon over stdio NDJSON
+waylode daemon — Run Waylode as a headless workspace daemon over stdio or Unix socket
 
 USAGE:
     waylode daemon --serve-stdio [--repo <path>]
+    waylode daemon --listen [--socket <path>] [--repo <path>]
 
 OPTIONS:
     --serve-stdio    Serve waylode-daemon/v1 NDJSON JSON-RPC over stdin/stdout
+    --listen         Serve waylode-daemon/v1 NDJSON JSON-RPC over a local Unix socket
+    --socket <path>  Socket path override for --listen
     --repo <path>    Default repository path (must be trusted)
     -h, --help       Print this help message
 ";
@@ -108,8 +118,11 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
             },
         })),
         "daemon" => Some(parse_daemon(rest)),
+        "best-of-n" => Some(best_of_n::parse(rest).map(CliCommand::BestOfN)),
         "workspace" => Some(workspace::parse(rest).map(CliCommand::Workspace)),
         "pr" => Some(pr::parse(rest).map(CliCommand::Pr)),
+        "provenance" => Some(provenance::parse_provenance(rest).map(CliCommand::Provenance)),
+        "landed" => Some(provenance::parse_landed(rest).map(CliCommand::Landed)),
         "update" => Some(update::parse(rest).map(CliCommand::Update)),
         _ => None,
     }
@@ -190,6 +203,8 @@ fn parse_open(args: &[OsString]) -> Result<CliCommand, String> {
 
 fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
     let mut serve_stdio = false;
+    let mut listen = false;
+    let mut socket: Option<String> = None;
     let mut repo: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
@@ -199,6 +214,25 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
         match arg {
             "-h" | "--help" => return Ok(CliCommand::Help(DAEMON_USAGE)),
             "--serve-stdio" => serve_stdio = true,
+            "--listen" => listen = true,
+            "--socket" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--socket` requires a path argument".to_string())?;
+                if val.is_empty() {
+                    return Err("`--socket` requires a non-empty path".to_string());
+                }
+                socket = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--socket=") => {
+                let val = &arg["--socket=".len()..];
+                if val.is_empty() {
+                    return Err("`--socket=` requires a non-empty path".to_string());
+                }
+                socket = Some(val.to_string());
+            }
             "--repo" => {
                 let val = args
                     .get(i + 1)
@@ -221,13 +255,24 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
         }
         i += 1;
     }
-    if !serve_stdio {
+    if serve_stdio && listen {
+        return Err("`--serve-stdio` and `--listen` cannot be combined".to_string());
+    }
+    if !serve_stdio && !listen {
         return Err(
-            "`waylode daemon` requires `--serve-stdio` (run `waylode daemon --help` for usage)"
+            "`waylode daemon` requires `--serve-stdio` or `--listen` (run `waylode daemon --help` for usage)"
                 .to_string(),
         );
     }
-    Ok(CliCommand::Daemon { serve_stdio, repo })
+    if serve_stdio && socket.is_some() {
+        return Err("`--socket` is only valid with `--listen`".to_string());
+    }
+    Ok(CliCommand::Daemon {
+        serve_stdio,
+        listen,
+        socket,
+        repo,
+    })
 }
 
 /// Executes a parsed CLI command and returns the process exit code.
@@ -242,9 +287,17 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Doctor { fix, json } => doctor::run(fix, json),
         CliCommand::Open { path } => open::run(&path),
         CliCommand::Worktree { args } => worktree::run(&args),
-        CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
+        CliCommand::Daemon {
+            serve_stdio,
+            listen,
+            socket,
+            repo,
+        } => daemon::run(serve_stdio, listen, socket.as_deref(), repo.as_deref()),
+        CliCommand::BestOfN(sub) => best_of_n::run(sub),
         CliCommand::Workspace(sub) => workspace::run(sub),
         CliCommand::Pr(sub) => pr::run(sub),
+        CliCommand::Provenance(sub) => provenance::run_provenance(sub),
+        CliCommand::Landed(sub) => provenance::run_landed(sub),
         CliCommand::Update(sub) => update::run(sub),
     }
 }
@@ -338,6 +391,8 @@ mod tests {
             parse_args(&os(&["daemon", "--serve-stdio"])),
             Some(Ok(CliCommand::Daemon {
                 serve_stdio: true,
+                listen: false,
+                socket: None,
                 repo: None,
             }))
         );
@@ -345,6 +400,8 @@ mod tests {
             parse_args(&os(&["daemon", "--serve-stdio", "--repo", "/srv/app"])),
             Some(Ok(CliCommand::Daemon {
                 serve_stdio: true,
+                listen: false,
+                socket: None,
                 repo: Some("/srv/app".into()),
             }))
         );
@@ -352,7 +409,18 @@ mod tests {
             parse_args(&os(&["daemon", "--serve-stdio", "--repo=/srv/app2"])),
             Some(Ok(CliCommand::Daemon {
                 serve_stdio: true,
+                listen: false,
+                socket: None,
                 repo: Some("/srv/app2".into()),
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&["daemon", "--listen", "--socket", "/tmp/wl.sock"])),
+            Some(Ok(CliCommand::Daemon {
+                serve_stdio: false,
+                listen: true,
+                socket: Some("/tmp/wl.sock".into()),
+                repo: None,
             }))
         );
         assert!(matches!(

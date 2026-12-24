@@ -444,13 +444,21 @@ pub(crate) fn validate_model_choice(provider: &str, choice: &ModelChoice) -> Res
 /// names replaces the default's; one it leaves out keeps it. Validated as a
 /// whole, so an override cannot combine with a default into something the
 /// CLI would not take. `None` when neither chooses anything.
+///
+/// A field this build does not know is refused in the override, which someone
+/// asked for now and would otherwise see silently ignored. In the stored
+/// default it is a newer build's key, which is kept on disk and not applied.
 pub(crate) fn launch_model_choice(
     provider: &str,
     default: Option<&ModelChoice>,
     launch: Option<&ModelChoice>,
 ) -> Result<Option<ModelChoice>, String> {
     let mut choice = default.cloned().unwrap_or_default();
+    choice.extra.clear();
     if let Some(launch) = launch {
+        if let Some(field) = launch.extra.keys().next() {
+            return Err(format!("{field:?} is not a model setting."));
+        }
         let launch = launch.clone();
         choice.model = launch.model.or(choice.model);
         choice.effort = launch.effort.or(choice.effort);
@@ -686,10 +694,11 @@ pub(crate) fn launch_collision_plan(
     Ok(Some(plan))
 }
 
-/// Environment variable carrying the materialized `<git-common-dir>/waylode-hooks`
-/// shim directory from collision-gate setup into `terminal::spawn_at_with_isolation`,
-/// which attaches it session-scoped via `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`
-/// after `normalize_task_environment` and merged with any isolation `GIT_CONFIG_*` entries.
+/// Environment variable carrying the materialized runtime shim directory
+/// (`<state-dir>/waylode-hooks/<repo-hash>`) from collision-gate setup into
+/// `terminal::spawn_at_with_isolation`, which attaches it session-scoped via
+/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` after
+/// `normalize_task_environment` and merged with any isolation `GIT_CONFIG_*` entries.
 pub(crate) const COLLISION_HOOKS_PATH_ENV: &str = "WAYLODE_COLLISION_HOOKS_PATH";
 
 /// Merges key-value overrides into an optional process environment map.
@@ -708,13 +717,16 @@ pub(crate) fn merge_env_overrides(
     Some(merged)
 }
 
-/// Applies non-CLI collision-guard wiring for `provider` in `repo_root`
-/// (materializing the untracked `<git-common-dir>/waylode-hooks` shim directory
+/// Applies non-CLI collision-guard wiring for `provider` in `trusted_repo`
+/// (materializing the shim directory under `path_layout::state_dir()`
 /// when required by the provider's transport) and returns the environment
 /// overrides to attach to the launch.
+///
+/// Requires a [`crate::repository_trust::TrustedRepoRoot`] proof token so
+/// untrusted repositories cannot trigger hook shim materialization.
 pub(crate) fn apply_provider_collision_gate(
     provider: &str,
-    repo_root: &Path,
+    trusted_repo: &crate::repository_trust::TrustedRepoRoot,
     hook_binary: Option<&Path>,
 ) -> Vec<(String, String)> {
     let opts = LaunchOptions {
@@ -725,7 +737,7 @@ pub(crate) fn apply_provider_collision_gate(
         return Vec::new();
     };
     if plan.install_pre_push_gate {
-        match crate::hooks::pre_push::materialize_hooks_shim_dir(repo_root, hook_binary) {
+        match crate::hooks::pre_push::materialize_hooks_shim_dir(trusted_repo, hook_binary) {
             Ok(shim_dir) => {
                 plan.env_overrides.push((
                     COLLISION_HOOKS_PATH_ENV.to_owned(),
@@ -736,7 +748,7 @@ pub(crate) fn apply_provider_collision_gate(
                 log::warn!(
                     target: "workbench",
                     "could not materialize local pre-push collision shim for {provider} in {}: {err}",
-                    repo_root.display()
+                    trusted_repo.path().display()
                 );
             }
         }
@@ -957,6 +969,7 @@ pub(crate) fn apply_isolation_posture(
                 policy,
                 home_dir.as_deref(),
             )?;
+            crate::repository_trust::contained::begin(repo_root)?;
 
             let mut updated = args.unwrap_or_default();
             let claude_entries = strategy.claude_settings_entries();
@@ -3990,6 +4003,17 @@ mod launch_choice_tests {
         assert_eq!(effective.fallback, Some(vec!["sonnet".into()]));
         // Neither side choosing anything is no choice, recorded as null.
         assert_eq!(launch_model_choice("claude", None, None).unwrap(), None);
+        // An unknown field is a newer build's key in the default, and a
+        // request this build cannot honour in the override.
+        let unknown: ModelChoice =
+            serde_json::from_value(serde_json::json!({"thinking": "on"})).unwrap();
+        assert_eq!(
+            launch_model_choice("claude", Some(&unknown), None).unwrap(),
+            None
+        );
+        assert!(launch_model_choice("claude", None, Some(&unknown))
+            .unwrap_err()
+            .contains("thinking"));
         assert_eq!(
             launch_model_choice("codex", None, Some(&choice(Some("gpt-5"), None)))
                 .unwrap()
@@ -4235,15 +4259,24 @@ mod hook_launch_tests {
             );
         }
 
-        // Applying the gate for Codex materializes the untracked shim directory
-        // under `<git-common-dir>/waylode-hooks` and returns `WAYLODE_COLLISION_HOOKS_PATH`.
+        // Applying the gate for Codex materializes the shim directory under
+        // `path_layout::state_dir()` (leaving `<git-common-dir>/waylode-hooks`
+        // uncreated) and returns `WAYLODE_COLLISION_HOOKS_PATH`.
+        let _serial = crate::test_support::env::env_serial();
         let repo = crate::test_support::git_repo();
-        let env = super::apply_provider_collision_gate("codex", repo.path(), Some(Path::new(HOOK)));
+        let trusted = crate::repository_trust::TrustedRepoRoot::require(repo.path()).unwrap();
+        let env = super::apply_provider_collision_gate("codex", &trusted, Some(Path::new(HOOK)));
         assert!(env.iter().any(|(k, _)| k == "WAYLODE_HOOK_PATH"));
         assert!(env
             .iter()
             .any(|(k, v)| k == "WAYLODE_COLLISION_GUARD_MODE" && v == "pre-push"));
         let expected_shim_dir = crate::hooks::pre_push::shim_hooks_dir(repo.path()).unwrap();
+        assert!(
+            !crate::hooks::pre_push::legacy_shim_hooks_dir(repo.path())
+                .unwrap()
+                .exists(),
+            "session collision gate must not create <git-common-dir>/waylode-hooks"
+        );
         assert!(
             env.iter().any(|(k, v)| k == super::COLLISION_HOOKS_PATH_ENV
                 && v == expected_shim_dir.to_string_lossy().as_ref()),

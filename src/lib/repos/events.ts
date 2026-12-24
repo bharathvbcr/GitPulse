@@ -46,3 +46,12 @@ export interface RepoChangedPayload {
 export interface RepoGonePayload {
   path: string;
 }
+
+/**
+ * Emitted once per repository and launch when a repository's own Git hooks
+ * cannot run because of a Waylode folder. `GitHooksLost` in `commands/repo.rs`.
+ */
+export interface GitHooksLostPayload {
+  path: string;
+  problem: string;
+}

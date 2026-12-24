@@ -14,8 +14,9 @@
 //! - `list_folder_files` refuses filesystem roots, refuses control/NUL characters, never
 //!   recurses through symlinks, skips `.git` directories, and bounds both file count
 //!   (`MAX_FOLDER_FILES`) and recursion depth (`MAX_FOLDER_DEPTH`).
-//! - Only canonical directories explicitly opened through `list_folder_files` are added
-//!   to the bounded in-memory [`BrowseFolderRegistry`]. `get_folder_file_blob` and
+//! - A folder enters the bounded in-memory [`BrowseFolderRegistry`] only when the person
+//!   answers an OS dialog for it: listing never admits by itself, because the webview
+//!   chooses the path it asks to list. `get_folder_file_blob` and
 //!   `markdown::render` fail closed for any folder not in that registry and reuse
 //!   `sandbox_join`, `sandbox_join_canonical`, `sandbox_join_entry`, `read_working_tree_file`,
 //!   and `build_file_blob` from `git_cli`/`git_reader`.
@@ -63,7 +64,7 @@ pub struct FolderFileListing {
     pub truncated: bool,
 }
 
-/// Bounded in-memory LRU of canonical folder roots explicitly opened for read-only
+/// Bounded in-memory LRU of canonical folder roots the person allowed for read-only
 /// browsing in File Explorer. `get_folder_file_blob` and `markdown::render` require
 /// membership here so the webview cannot read arbitrary unbrowsed paths on disk.
 struct BrowseFolderRegistry {
@@ -87,8 +88,17 @@ impl BrowseFolderRegistry {
         }
     }
 
+    /// Whether an allowed root is `canonical` or contains it. A listing already
+    /// covers a root's subfolders; it skips `.git`, so a path through one is not
+    /// covered.
     fn contains(&self, canonical: &Path) -> bool {
-        self.roots.iter().any(|p| p == canonical)
+        self.roots.iter().any(|root| {
+            canonical.strip_prefix(root).is_ok_and(|rest| {
+                !rest
+                    .components()
+                    .any(|part| is_git_metadata_component(part.as_os_str()))
+            })
+        })
     }
 }
 
@@ -104,17 +114,45 @@ fn register_folder(canonical: &Path) {
     guard.register(canonical.to_path_buf());
 }
 
-/// Verifies `folder_path` resolves to an existing non-root directory that was
-/// explicitly opened via [`list_folder_files`].
+fn is_registered(canonical: &Path) -> bool {
+    registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(canonical)
+}
+
+/// The canonical folder, admitted: already allowed this session, or allowed now
+/// through `confirm`. A refusal admits nothing.
+fn admit_folder(
+    folder_path: &str,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<PathBuf, CommandError> {
+    let canonical = validate_browsable_folder(folder_path)?;
+    if is_registered(&canonical) {
+        return Ok(canonical);
+    }
+    // Escaped, so a name with line breaks or direction marks cannot redraw the
+    // question.
+    let shown = crate::tool_config::format_launcher_arg_for_prompt(&canonical.to_string_lossy());
+    let message = format!(
+        "Let Waylode read files in this folder until it quits?\n\n{shown}\n\n\
+         This includes every subfolder. Waylode will not change anything in it."
+    );
+    if !confirm("Open folder for browsing?", &message) {
+        return Err(format!("Folder was not opened: {}", canonical.display()).into());
+    }
+    if validate_browsable_folder(folder_path)? != canonical {
+        return Err("The folder changed while access was being confirmed. Try again.".into());
+    }
+    register_folder(&canonical);
+    Ok(canonical)
+}
+
+/// Verifies `folder_path` resolves to an existing non-root directory the person
+/// allowed through [`list_folder_files`].
 pub(crate) fn require_registered_folder(folder_path: &str) -> Result<PathBuf, CommandError> {
     let canonical = validate_browsable_folder(folder_path)?;
-    let admitted = {
-        let guard = registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.contains(&canonical)
-    };
-    if !admitted {
+    if !is_registered(&canonical) {
         return Err(format!("Folder is not open for browsing: {}", canonical.display()).into());
     }
     Ok(canonical)
@@ -407,9 +445,14 @@ pub fn resolve_path_target(
 
 /// Lists regular files inside `folder_path` up to [`MAX_FOLDER_FILES`] and
 /// [`MAX_FOLDER_DEPTH`], skipping `.git` directories and never following symlinks
-/// during traversal. Registers the canonical folder root in the session registry so
-/// subsequent [`get_folder_file_blob`] and Markdown preview calls are admitted.
-pub fn list_folder_files(folder_path: &str) -> Result<FolderFileListing, CommandError> {
+/// during traversal. A folder not yet allowed this session is asked about through
+/// `confirm` ([`crate::desktop::confirm::native`] in production) before anything in
+/// it is read; [`get_folder_file_blob`] and Markdown previews are admitted after that.
+pub fn list_folder_files(
+    folder_path: &str,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<FolderFileListing, CommandError> {
+    admit_folder(folder_path, confirm)?;
     list_folder_files_with_limits(folder_path, MAX_FOLDER_FILES, MAX_FOLDER_DEPTH)
 }
 
@@ -418,9 +461,9 @@ fn list_folder_files_with_limits(
     max_files: usize,
     max_depth: usize,
 ) -> Result<FolderFileListing, CommandError> {
-    let canonical = validate_browsable_folder(folder_path)?;
+    let canonical = require_registered_folder(folder_path)?;
 
-    // Verify the root itself is readable before walking or registering.
+    // Verify the root itself is readable before walking.
     let root_entries = std::fs::read_dir(&canonical)
         .map_err(|e| format!("Cannot list folder '{}': {e}", canonical.display()))?;
 
@@ -462,7 +505,6 @@ fn list_folder_files_with_limits(
     }
 
     files.sort();
-    register_folder(&canonical);
 
     Ok(FolderFileListing {
         folder_path: canonical.to_string_lossy().into_owned(),
@@ -721,7 +763,8 @@ mod tests {
         let root = "/";
         #[cfg(windows)]
         let root = "C:\\";
-        let err = list_folder_files(root).expect_err("root must be refused");
+        let err = list_folder_files(root, &|_, _| panic!("a root must not be asked about"))
+            .expect_err("root must be refused");
         assert!(
             err.contains("filesystem root"),
             "unexpected error: {}",
@@ -739,7 +782,7 @@ mod tests {
         fs::write(dir.path().join("sub/a.txt"), "a\n").unwrap();
         fs::write(dir.path().join("sub/nested/b.txt"), "b\n").unwrap();
 
-        let listing = list_folder_files(dir.path().to_str().unwrap()).expect("list");
+        let listing = list_folder_files(dir.path().to_str().unwrap(), &|_, _| true).expect("list");
         assert!(!listing.truncated);
         assert_eq!(
             listing.files,
@@ -773,7 +816,7 @@ mod tests {
             err.message()
         );
 
-        let _ = list_folder_files(path_str).expect("register via list");
+        let _ = list_folder_files(path_str, &|_, _| true).expect("register via list");
         let blob = get_folder_file_blob(path_str, "SHORTS.md", false).expect("read");
         assert_eq!(blob.path, "SHORTS.md");
         assert!(!blob.is_binary);
@@ -782,6 +825,40 @@ mod tests {
 
         let with_digest = get_folder_file_blob(path_str, "SHORTS.md", true).expect("read digest");
         assert!(with_digest.disk_base.is_some());
+    }
+
+    /// Listing used to admit whatever folder it was asked for, so the check on
+    /// reads was satisfied by the caller it was meant to limit.
+    #[test]
+    fn listing_a_folder_does_not_admit_it_without_an_answer() {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("picked");
+        let sibling = parent.path().join("picked2");
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        fs::create_dir_all(folder.join(".git")).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(folder.join("secret.md"), "top secret\n").unwrap();
+        let folder_str = folder.to_str().unwrap();
+
+        assert!(list_folder_files(folder_str, &|_, _| false).is_err());
+        assert!(require_registered_folder(folder_str).is_err());
+        assert!(get_folder_file_blob(folder_str, "secret.md", false).is_err());
+
+        let asked = std::cell::RefCell::new(String::new());
+        list_folder_files(folder_str, &|_, body| {
+            *asked.borrow_mut() = body.to_owned();
+            true
+        })
+        .expect("allowed");
+        assert!(asked.borrow().contains("picked"), "{}", asked.borrow());
+        assert!(get_folder_file_blob(folder_str, "secret.md", false).is_ok());
+
+        // Not asked again for it or a subfolder; a sibling and `.git` stay out.
+        let never = |_: &str, _: &str| -> bool { panic!("already allowed") };
+        list_folder_files(folder_str, &never).expect("still allowed");
+        list_folder_files(folder.join("nested").to_str().unwrap(), &never).expect("subfolder");
+        assert!(require_registered_folder(sibling.to_str().unwrap()).is_err());
+        assert!(require_registered_folder(folder.join(".git").to_str().unwrap()).is_err());
     }
 
     #[cfg(unix)]
@@ -803,7 +880,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside_dir, dir.path().join("dir-leak")).unwrap();
 
         let root_str = dir.path().to_str().unwrap();
-        let listing = list_folder_files(root_str).expect("list");
+        let listing = list_folder_files(root_str, &|_, _| true).expect("list");
         // Neither the escaping file link nor anything inside the escaping dir link is listed.
         assert_eq!(listing.files, vec!["ok.md"]);
 

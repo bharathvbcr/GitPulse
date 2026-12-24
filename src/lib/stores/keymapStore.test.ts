@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { get } from "svelte/store";
 import {
   DEFAULT_KEYS,
   KEYMAP_ACTION_EVENT,
+  chordForAction,
   chordToKeyTokens,
   detectKeybindingConflicts,
   dispatchKeymapSurfaceAction,
@@ -13,11 +15,13 @@ import {
   isEscapeHatchEvent,
   keymapStore,
   migrateLegacyKeymapOverrides,
+  sanitizeUserKeysConfig,
   normalizeChord,
   serializeKeymapStateToFile,
   stepMaviThreadKey,
   type KeyEventLike,
 } from "./keymapStore";
+import { validateScopedRebind } from "../keyboard/keymapEditing";
 
 function ev(overrides: Partial<KeyEventLike> = {}): KeyEventLike {
   return {
@@ -47,11 +51,14 @@ describe("keymapStore (Primary, decoupled)", () => {
       action: "agent.prev",
     });
     expect(
-      keymapStore.resolve(ev({ key: "U", metaKey: true, shiftKey: true }), "global", true),
+      keymapStore.resolve(ev({ key: "J", metaKey: true, shiftKey: true }), "global", true),
     ).toEqual({
       kind: "action",
       action: "agent.next_urgent",
     });
+    // ⌘⇧U is Push, in the native menu only: no webview action may answer it too.
+    expect(keymapStore.resolve(ev({ key: "U", metaKey: true, shiftKey: true }), "global", true)).toBeNull();
+    expect(keymapStore.resolve(ev({ key: "U", ctrlKey: true, shiftKey: true }), "global", false)).toBeNull();
     expect(keymapStore.resolve(ev({ key: "Enter", metaKey: true }), "global", true)).toEqual({
       kind: "action",
       action: "mavi.approve",
@@ -353,6 +360,35 @@ describe("keymapStore (Primary, decoupled)", () => {
     keymapStore.setPersistenceHandler(null);
   });
 
+  it("moves a stored old Next urgent agent default off Push's chord, and nothing else", () => {
+    const stored = (global: Record<string, string>) => ({ ...DEFAULT_KEYS, global });
+    const old = { "CmdOrCtrl+Shift+U": "agent.next_urgent", "Alt+P": "palette.open" };
+    expect(sanitizeUserKeysConfig(stored(old)).global).toEqual({
+      "CmdOrCtrl+Shift+J": "agent.next_urgent",
+      "Alt+P": "palette.open",
+    });
+    // A keybindings.json snapshot takes the same path.
+    keymapStore.applySnapshot({ config_dir: "", ui: {}, keys: stored(old), errors: [], migrated: false, revision: 9 });
+    expect(keymapStore.resolve(ev({ key: "U", metaKey: true, shiftKey: true }), "global", true)).toBeNull();
+    expect(keymapStore.resolve(ev({ key: "J", metaKey: true, shiftKey: true }), "global", true)).toEqual({
+      kind: "action",
+      action: "agent.next_urgent",
+    });
+    // A chosen chord stays, and a chord someone else holds is not taken.
+    expect(sanitizeUserKeysConfig(stored({ "Alt+U": "agent.next_urgent" })).global).toEqual({ "Alt+U": "agent.next_urgent" });
+    expect(
+      sanitizeUserKeysConfig(stored({ "CmdOrCtrl+Shift+U": "agent.next_urgent", "CmdOrCtrl+Shift+J": "palette.open" })).global,
+    ).toEqual({ "CmdOrCtrl+Shift+J": "palette.open" });
+  });
+
+  it("refuses to rebind any action onto Push's chord", () => {
+    for (const os of ["macos", "linux"] as const) {
+      const verdict = validateScopedRebind("global", "agent.next_urgent", "CmdOrCtrl+Shift+U", {}, os);
+      expect(verdict.ok, os).toBe(false);
+      expect(validateScopedRebind("global", "agent.next_urgent", "CmdOrCtrl+Alt+U", {}, os).ok, os).toBe(true);
+    }
+  });
+
   it("serializes to canonical keybindings.json and migrates legacy localStorage overrides", () => {
     const serialized = serializeKeymapStateToFile(keymapStore.getState());
     expect(serialized.version).toBe(DEFAULT_KEYS.version);
@@ -367,5 +403,40 @@ describe("keymapStore (Primary, decoupled)", () => {
     expect(migrated.migratedCount).toBe(2);
     expect(migrated.keys.global["⌘J"]).toBe("palette.open");
     expect(migrated.keys.global["Ctrl+Shift+9"]).toBe("view.code");
+  });
+});
+
+describe("action chords", () => {
+  const read = () => get(keymapStore);
+
+  it("resets one rebound action to its catalog chord and leaves others alone", () => {
+    const original = chordForAction(read(), "global", "agent.next_urgent", "macos");
+    expect(original).not.toBeNull();
+    keymapStore.rebindAction("global", "agent.next_urgent", "CmdOrCtrl+Alt+9");
+    const other = Object.values(read().keys.global).find((action) => action !== "agent.next_urgent")!;
+    keymapStore.rebindAction("global", other, "CmdOrCtrl+Alt+8");
+    expect(chordForAction(read(), "global", "agent.next_urgent", "macos")).toBe("CmdOrCtrl+Alt+9");
+    keymapStore.resetActionToDefault("no.such.action");
+    expect(chordForAction(read(), "global", "agent.next_urgent", "macos")).toBe("CmdOrCtrl+Alt+9");
+    keymapStore.resetActionToDefault("agent.next_urgent");
+    expect(chordForAction(read(), "global", "agent.next_urgent", "macos")).toBe(original);
+    expect(chordForAction(read(), "global", other, "macos")).toBe("CmdOrCtrl+Alt+8");
+    keymapStore.resetActionToDefault(other);
+  });
+
+  it("answers null for an action no scope binds", () => {
+    expect(chordForAction(read(), "diff", "no.such.action", "linux")).toBeNull();
+  });
+
+  it("adds new catalog defaults to a stored keymap without overriding the user's chord", async () => {
+    const stored = JSON.stringify({ preset: "default", keys: { global: { "CmdOrCtrl+Alt+9": "agent.next_urgent" }, diff: {} } });
+    vi.stubGlobal("localStorage", { getItem: (key: string) => (key === "waylode.keymap.v1" ? stored : null), setItem: () => {}, removeItem: () => {} });
+    vi.resetModules();
+    const fresh = await import("./keymapStore");
+    const keys = get(fresh.keymapStore).keys.global;
+    expect(keys["CmdOrCtrl+Alt+9"]).toBe("agent.next_urgent");
+    expect(Object.values(keys).filter((action) => action === "agent.next_urgent")).toHaveLength(1);
+    expect(Object.keys(keys).length).toBeGreaterThan(1);
+    vi.unstubAllGlobals();
   });
 });

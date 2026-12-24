@@ -14,6 +14,7 @@ import {
   DEFAULT_THRESHOLDS,
   thresholdsAreDefault,
   ensureHostLoadSettings,
+  fetchHostLoadHistory,
   hostLoadSettings,
   DEFAULT_HOST_LOAD_SETTINGS,
   updateHostLoadSettings,
@@ -33,6 +34,7 @@ import {
   publishHostLoadPulseForTests,
   refreshHostLoad,
   resetHostLoadForTests,
+  retainHostLoadHistory,
   resourceProfile,
   saveHostLoadSettings,
   startHostLoad,
@@ -583,19 +585,64 @@ describe("hostLoadStore", () => {
     });
   });
 
+  it("skips hostLoadHistory cloning when no consumer is retained and fetches on demand via cmd_host_load_history", async () => {
+    let listener: ((event: { payload: HostLoadPulse }) => void) | undefined;
+    vi.mocked(listen).mockImplementationOnce(async (_event, cb) => {
+      listener = cb as typeof listener;
+      return () => {};
+    });
+    const baseStatus = status({ pressure: "normal" });
+    vi.mocked(invoke).mockResolvedValueOnce(baseStatus);
+
+    startHostLoad();
+    await vi.waitFor(() => expect(get(hostLoadPulse)).not.toBeNull());
+
+    // With no history consumer open, incoming pulses update hostLoadPulse without touching hostLoadHistory.
+    const basePulse = pulseOf(baseStatus);
+    listener?.({ payload: { ...basePulse, cpu_pct: 41 } });
+    listener?.({ payload: { ...basePulse, cpu_pct: 42 } });
+    expect(get(hostLoadPulse)?.cpu_pct).toBe(42);
+    expect(get(hostLoadHistory)).toHaveLength(0);
+
+    // Retaining history fetches the Rust ring buffer on demand and streams updates while retained.
+    vi.mocked(invoke).mockResolvedValueOnce([
+      { ...basePulse, cpu_pct: 10 },
+      { ...basePulse, cpu_pct: 20 },
+    ]);
+    const release = retainHostLoadHistory();
+    await vi.waitFor(() => expect(get(hostLoadHistory)).toHaveLength(2));
+    expect(invoke).toHaveBeenCalledWith("cmd_host_load_history");
+    expect(get(hostLoadHistory).map((p) => p.cpu_pct)).toEqual([10, 20]);
+
+    listener?.({ payload: { ...basePulse, cpu_pct: 30 } });
+    expect(get(hostLoadHistory).map((p) => p.cpu_pct)).toEqual([10, 20, 30]);
+
+    // Once released, pulses stop mutating hostLoadHistory again.
+    release();
+    listener?.({ payload: { ...basePulse, cpu_pct: 40 } });
+    expect(get(hostLoadHistory).map((p) => p.cpu_pct)).toEqual([10, 20, 30]);
+
+    // Explicit fetchHostLoadHistory replaces history with the bounded Rust ring.
+    vi.mocked(invoke).mockResolvedValueOnce([{ ...basePulse, cpu_pct: 55 }]);
+    await fetchHostLoadHistory();
+    expect(get(hostLoadHistory).map((p) => p.cpu_pct)).toEqual([55]);
+  });
+
   it("caps hostLoadHistory at MAX_HOST_LOAD_HISTORY and resets cleanly", async () => {
     let listener: ((event: { payload: HostLoadPulse }) => void) | undefined;
     vi.mocked(listen).mockImplementationOnce(async (_event, cb) => {
       listener = cb as typeof listener;
       return () => {};
     });
-    vi.mocked(invoke).mockResolvedValueOnce(status({ pressure: "normal" }));
+    vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+      cmd === "cmd_host_load_history" ? ([] as never) : (status({ pressure: "normal" }) as never),
+    );
 
+    const release = retainHostLoadHistory();
     startHostLoad();
     await vi.waitFor(() => expect(get(hostLoadHistory)).toHaveLength(1));
 
     // A refresh after history has started does not duplicate the existing ring.
-    vi.mocked(invoke).mockResolvedValueOnce(status({ pressure: "normal" }));
     await refreshHostLoad();
     expect(get(hostLoadHistory)).toHaveLength(1);
 
@@ -611,6 +658,7 @@ describe("hostLoadStore", () => {
     publishHostLoadPulseForTests({ ...basePulse, cpu_pct: 99 });
     expect(get(hostLoadHistory).at(-1)?.cpu_pct).toBe(99);
 
+    release();
     resetHostLoadForTests();
     expect(get(hostLoadHistory)).toHaveLength(0);
   });
@@ -718,8 +766,11 @@ describe("hostLoadStore", () => {
       hostMetricsOf({ ...liveStatus.snapshot!, enabled: false }).cpu_pct,
     ).toBeNull();
 
-    // Seed live seq=100 into history.
-    vi.mocked(invoke).mockResolvedValueOnce(liveStatus);
+    // Seed live seq=100 into history while a history consumer is retained.
+    vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+      cmd === "cmd_host_load_history" ? ([] as never) : (liveStatus as never),
+    );
+    const releaseHistory = retainHostLoadHistory();
     startHostLoad();
     await vi.waitFor(() => expect(get(hostLoadHistory)).toHaveLength(1));
 
@@ -791,6 +842,7 @@ describe("hostLoadStore", () => {
       cpu_pct: null,
     });
     expect(get(hostPressure)).toBe("unavailable");
+    releaseHistory();
   });
 
   it("carries the memory profile on a save, defaults it to automatic, and rereads the status after", async () => {
@@ -946,6 +998,7 @@ describe("hostLoadStore", () => {
         },
       };
 
+      const release = retainHostLoadHistory();
       startHostLoad();
       expect(bridgeListen).toHaveBeenCalledWith(HOST_LOAD_PULSE_EVENT, expect.any(Function));
       expect(listen).not.toHaveBeenCalled();
@@ -967,6 +1020,7 @@ describe("hostLoadStore", () => {
       expect(get(hostPressure)).toBe("warn");
       expect(get(hostLoadPulse)?.pressure).toBe("warn");
       expect(get(hostLoadHistory)).toHaveLength(1);
+      release();
     });
 
     it("falls back to Tauri listen when __WAYLODE_GPUI_BRIDGE__ is absent", () => {

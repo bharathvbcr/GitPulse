@@ -33,13 +33,14 @@ use crate::engine::worktree::{
 use crate::ipc_error::CommandError;
 use devmap_query::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod restack_hold;
 pub mod split_groups;
 
 pub const MAX_ACTIVE_LANES: usize = 128;
@@ -122,6 +123,11 @@ pub struct AgentLaneClaim {
     pub sparse_cone: Vec<String>,
     pub claimed_files: Vec<String>,
     pub claimed_symbols: Vec<String>,
+    /// Per-file symbol claims mapping normalized repo-relative path to the
+    /// symbols claimed within that specific file. Absent on legacy records,
+    /// which fall back to `claimed_symbols` only for single-file claims.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_symbols: BTreeMap<String, Vec<String>>,
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
@@ -816,6 +822,51 @@ pub struct RadarScanError {
     pub error: String,
 }
 
+/// Per-layer conflict breakdown inside a [`RadarGateVerdict`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RadarLayerCounts {
+    pub claim: usize,
+    pub semantic: usize,
+    pub odb: usize,
+}
+
+impl RadarLayerCounts {
+    pub fn total(&self) -> usize {
+        self.claim + self.semantic + self.odb
+    }
+}
+
+/// Final gate decision recorded by `waylode-worktree radar` for a configured
+/// `--fail-on` layer policy and `--fail-on-incomplete` flag.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RadarGateDecision {
+    Pass,
+    Fail,
+    Incomplete,
+}
+
+/// Precomputed policy verdict embedded in [`ParallelAgentRadarReport`] so
+/// repo-free publishers (`waylode-worktree radar-publish`) publish the exact
+/// conclusion decided by `waylode-worktree radar` without duplicating `--fail-on`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RadarGateVerdict {
+    pub fail_on: Vec<String>,
+    #[serde(default)]
+    pub fail_on_incomplete: bool,
+    #[serde(default)]
+    pub failed_layers: Vec<String>,
+    pub blocking_conflicts: usize,
+    pub advisory_conflicts: usize,
+    #[serde(default)]
+    pub blocking_by_layer: RadarLayerCounts,
+    #[serde(default)]
+    pub advisory_by_layer: RadarLayerCounts,
+    #[serde(default)]
+    pub incomplete: bool,
+    pub decision: RadarGateDecision,
+}
+
 /// Unified 3-layer parallel agent radar report.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ParallelAgentRadarReport {
@@ -834,6 +885,10 @@ pub struct ParallelAgentRadarReport {
     /// worktree whose directory is missing is unscanned without an entry here.
     #[serde(default)]
     pub scan_errors: Vec<RadarScanError>,
+    /// Optional precomputed gate verdict produced by `waylode-worktree radar`.
+    /// Absent on legacy reports, which fall back to all-layer failure in publishers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_verdict: Option<RadarGateVerdict>,
 }
 
 pub use crate::engine::scope_inference::PreflightScopeSource;
@@ -851,6 +906,10 @@ pub struct LaunchPreflightRequest {
     pub candidate_files: Vec<String>,
     #[serde(default)]
     pub candidate_symbols: Vec<String>,
+    /// Optional per-file symbol map for candidate launch scope. Files omitted
+    /// from this map are treated as unscoped (whole-file) claims.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub candidate_file_symbols: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub scope_source: PreflightScopeSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1314,7 +1373,18 @@ fn acquire_bus_file_lock(
     let lock_path = lanes_dir.join(BUS_LOCK_FILE);
     let file = match open_lock_file(&lock_path, create_dir) {
         Ok(f) => f,
-        Err(e) if !create_dir && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if !create_dir && e.kind() == std::io::ErrorKind::NotFound => {
+            // Windows says "not found" below a regular file, too, where Unix says "not a
+            // directory": that state cannot be read, which is not state never written.
+            if let Some(blocker) = crate::insights::claims::file_in_the_way(&lock_path) {
+                return Err(CommandError::from(format!(
+                    "cannot open coordination lock {}: {} is not a directory",
+                    lock_path.display(),
+                    blocker.display()
+                )));
+            }
+            return Ok(None);
+        }
         Err(e) => {
             return Err(CommandError::from(format!(
                 "cannot open coordination lock {}: {e}",
@@ -1460,7 +1530,7 @@ fn write_ephemeral_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Fsynced `0600` atomic write-and-rename for durable coordination state (`handoffs.json`, `receipts.json`).
-fn write_durable_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_durable_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_0600_inner(path, bytes, true)
 }
 
@@ -1982,6 +2052,33 @@ pub fn register_or_update_lane_with_conflicts(
     )
 }
 
+/// [`register_or_update_lane_with_conflicts`] with explicit per-file symbol claims.
+#[allow(clippy::too_many_arguments)]
+pub fn register_or_update_lane_with_file_symbols(
+    repo_path: &str,
+    agent_id: &str,
+    branch: &str,
+    worktree_path: Option<&str>,
+    sparse_cone: &[String],
+    claimed_files: &[String],
+    claimed_symbols: &[String],
+    file_symbols: &BTreeMap<String, Vec<String>>,
+) -> Result<(AgentLaneClaim, Vec<ClaimConflict>), CommandError> {
+    register_or_update_lane_with_owner_and_file_symbols(
+        repo_path,
+        agent_id,
+        branch,
+        worktree_path,
+        sparse_cone,
+        claimed_files,
+        claimed_symbols,
+        file_symbols,
+        None,
+        None,
+        None,
+    )
+}
+
 /// [`register_or_update_lane_with_conflicts`] with explicit owner process/session binding.
 /// Any `None` owner fields fall back to `peers.json` when a matching peer record exists.
 #[allow(clippy::too_many_arguments)]
@@ -1997,6 +2094,35 @@ pub fn register_or_update_lane_with_owner(
     owner_proc_start_ns: Option<u64>,
     session_id: Option<&str>,
 ) -> Result<(AgentLaneClaim, Vec<ClaimConflict>), CommandError> {
+    register_or_update_lane_with_owner_and_file_symbols(
+        repo_path,
+        agent_id,
+        branch,
+        worktree_path,
+        sparse_cone,
+        claimed_files,
+        claimed_symbols,
+        &BTreeMap::new(),
+        owner_pid,
+        owner_proc_start_ns,
+        session_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_or_update_lane_with_owner_and_file_symbols(
+    repo_path: &str,
+    agent_id: &str,
+    branch: &str,
+    worktree_path: Option<&str>,
+    sparse_cone: &[String],
+    claimed_files: &[String],
+    claimed_symbols: &[String],
+    file_symbols: &BTreeMap<String, Vec<String>>,
+    owner_pid: Option<u32>,
+    owner_proc_start_ns: Option<u64>,
+    session_id: Option<&str>,
+) -> Result<(AgentLaneClaim, Vec<ClaimConflict>), CommandError> {
     let agent = sanitize_token("agent_id", agent_id, 128)?;
     require_agent_sender(&agent)?;
     let branch_clean = sanitize_token("branch", branch, 256)?;
@@ -2008,9 +2134,38 @@ pub fn register_or_update_lane_with_owner(
         .filter(|p| p.is_dir())
         .unwrap_or(repo);
     let cone_clean = sanitize_claim_paths_in_root(sparse_cone, "sparse_cone", Some(&claim_root))?;
-    let files_clean =
-        sanitize_claim_paths_in_root(claimed_files, "claimed_files", Some(&claim_root))?;
-    let symbols_clean = sanitize_claim_symbols(claimed_symbols, "claimed_symbols")?;
+    let mut files_set: BTreeSet<String> =
+        sanitize_claim_paths_in_root(claimed_files, "claimed_files", Some(&claim_root))?
+            .into_iter()
+            .collect();
+    let mut symbols_set: BTreeSet<String> =
+        sanitize_claim_symbols(claimed_symbols, "claimed_symbols")?
+            .into_iter()
+            .collect();
+    let mut file_symbols_clean: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (raw_file, raw_syms) in file_symbols {
+        let mut clean_paths = sanitize_claim_paths_in_root(
+            std::slice::from_ref(raw_file),
+            "file_symbols",
+            Some(&claim_root),
+        )?;
+        let Some(clean_path) = clean_paths.pop() else {
+            continue;
+        };
+        files_set.insert(clean_path.clone());
+        let clean_syms = sanitize_claim_symbols(raw_syms, "file_symbols")?;
+        if !clean_syms.is_empty() {
+            symbols_set.extend(clean_syms.iter().cloned());
+            let entry = file_symbols_clean.entry(clean_path).or_default();
+            let merged: BTreeSet<String> = entry.drain(..).chain(clean_syms).collect();
+            *entry = merged.into_iter().collect();
+        }
+    }
+    let files_clean: Vec<String> = files_set.into_iter().collect();
+    let symbols_clean: Vec<String> = symbols_set.into_iter().collect();
+    if file_symbols_clean.is_empty() && files_clean.len() == 1 && !symbols_clean.is_empty() {
+        file_symbols_clean.insert(files_clean[0].clone(), symbols_clean.clone());
+    }
     let explicit_sid = session_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2024,6 +2179,7 @@ pub fn register_or_update_lane_with_owner(
             }
         });
     with_bus_lock(&lanes_dir, true, || {
+        restack_hold::refuse_held(&lanes_dir, Some(&branch_clean), worktree_path)?;
         let claims_path = lanes_dir.join(CLAIMS_FILE);
         let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
         let peers_state: PeersState =
@@ -2050,6 +2206,7 @@ pub fn register_or_update_lane_with_owner(
             sparse_cone: cone_clean,
             claimed_files: files_clean,
             claimed_symbols: symbols_clean,
+            file_symbols: file_symbols_clean,
             updated_at_ms: now,
             expires_at_ms: Some(now.saturating_add(LANE_CLAIM_TTL_MS)),
             owner_pid: bound_pid,
@@ -2570,6 +2727,7 @@ fn transfer_lanes_claims_locked(
         .or_else(|| to_record.and_then(|r| r.branch.clone()))
         .or_else(|| head_branch_from_metadata(Path::new(&to_wt)))
         .unwrap_or_else(|| "main".to_string());
+    restack_hold::refuse_held(lanes_dir, Some(&to_branch), Some(&to_wt))?;
 
     let to_lane = if let Some(idx) = to_idx {
         let lane = &mut state.lanes[idx];
@@ -2617,6 +2775,7 @@ fn transfer_lanes_claims_locked(
             sparse_cone: Vec::new(),
             claimed_files: files_clean.to_vec(),
             claimed_symbols: symbols_clean.to_vec(),
+            file_symbols: BTreeMap::new(),
             updated_at_ms: now,
             expires_at_ms: Some(now.saturating_add(LANE_CLAIM_TTL_MS)),
             owner_pid: to_pid,
@@ -2669,6 +2828,9 @@ fn parse_porcelain_z_dirty_matches(porcelain_z: &str, files: &[String]) -> Vec<S
     dirty.into_iter().collect()
 }
 
+/// The entries of `files` with uncommitted changes in `worktree_path`, or one
+/// line saying that they could not be checked: a status that failed is not
+/// "nothing changed".
 fn check_dirty_files_in_worktree(worktree_path: &str, files: &[String]) -> Vec<String> {
     let wt = Path::new(worktree_path.trim());
     if !wt.is_dir() || files.is_empty() {
@@ -2679,7 +2841,13 @@ fn check_dirty_files_in_worktree(worktree_path: &str, files: &[String]) -> Vec<S
         Ok(crate::engine::gix_status::GixStatus::Fallback(_)) | Err(_) => {
             match crate::engine::git_cli::git_text_shared(wt, crate::engine::git_cli::STATUS_ARGV) {
                 Ok(s) => s,
-                Err(_) => return Vec::new(),
+                Err(error) => {
+                    return vec![format!(
+                        "Uncommitted changes in {} could not be checked: {}",
+                        wt.display(),
+                        error.message()
+                    )]
+                }
             }
         }
     };
@@ -5308,6 +5476,15 @@ pub(crate) fn list_reconciled_peers_from_observation(
     .map(|listing| listing.peers)
 }
 
+/// The start of a scanned process as a caller's own is read (`birth_ns`), so that the two can be
+/// compared exactly. The scan counts in microseconds and Windows in tenths of one: the finer
+/// reading is taken only when it is of the start the scan saw, never that of a reused pid.
+fn scanned_start_ns(pid: u32, start_us: u64, birth_ns: impl Fn(u32) -> Option<u64>) -> u64 {
+    birth_ns(pid)
+        .filter(|ns| ns / 1_000 == start_us)
+        .unwrap_or_else(|| start_us.saturating_mul(1_000))
+}
+
 /// The parent of `pid` and the parent's start time in microseconds, from the process table.
 fn procscan_parent_of(pid: u32) -> Option<(u32, u64)> {
     let pid = i32::try_from(pid).ok()?;
@@ -5666,7 +5843,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
         if let Some(pid) = peer.pid {
             let same_live_proc = live_by_pid.get(&pid).is_some_and(|(sess, _)| {
                 match (peer.proc_start_ns, sess.start_us) {
-                    (Some(stored_ns), Some(live_us)) => stored_ns == live_us.saturating_mul(1000),
+                    (Some(stored_ns), Some(live_us)) => stored_ns / 1_000 == live_us,
                     (Some(_), None) => is_alive,
                     (None, _) => true,
                 }
@@ -5792,7 +5969,13 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 },
                 auto_wake: false,
                 pid: Some(sess.pid),
-                proc_start_ns: sess.start_us.map(|us| us.saturating_mul(1000)),
+                proc_start_ns: sess.start_us.map(|us| {
+                    scanned_start_ns(
+                        sess.pid,
+                        us,
+                        crate::workbench::process_birth::started_unix_nanos,
+                    )
+                }),
                 proc_identity: None,
                 transcript_path: None,
                 updated_at_ms: now_epoch_ms(),
@@ -7088,6 +7271,85 @@ pub fn list_inbox_threads_filtered(
     })
 }
 
+fn normalize_claim_path_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    s.trim_matches('/').to_string()
+}
+
+/// Resolves the symbols scoped to `normalized_file` for a lane/request.
+///
+/// When `file_symbols` is non-empty, only symbols explicitly bound to
+/// `normalized_file` apply — other files remain unscoped (whole-file).
+/// For legacy records with empty `file_symbols`, flat `claimed_symbols`
+/// apply only when the claim names that single file exclusively so symbols
+/// never bleed across multiple files.
+pub(crate) fn effective_symbols_for_file(
+    claimed_files: &[String],
+    flat_symbols: &[String],
+    file_symbols: &BTreeMap<String, Vec<String>>,
+    normalized_file: &str,
+) -> Vec<String> {
+    if normalized_file.is_empty() {
+        return Vec::new();
+    }
+    if !file_symbols.is_empty() {
+        let mut syms = BTreeSet::new();
+        for (path_key, values) in file_symbols {
+            if normalize_claim_path_key(path_key) == normalized_file {
+                for sym in values {
+                    let trimmed = sym.trim();
+                    if !trimmed.is_empty() {
+                        syms.insert(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        return syms.into_iter().collect();
+    }
+    if claimed_files.len() == 1 && normalize_claim_path_key(&claimed_files[0]) == normalized_file {
+        let mut syms = BTreeSet::new();
+        for sym in flat_symbols {
+            let trimmed = sym.trim();
+            if !trimmed.is_empty() {
+                syms.insert(trimmed.to_string());
+            }
+        }
+        return syms.into_iter().collect();
+    }
+    Vec::new()
+}
+
+fn shared_symbols_between(a: &[String], b: &[String]) -> Vec<String> {
+    let set_b: BTreeSet<&str> = b
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut hits = BTreeSet::new();
+    for sym in a {
+        let trimmed = sym.trim();
+        if !trimmed.is_empty() && set_b.contains(trimmed) {
+            hits.insert(trimmed.to_string());
+        }
+    }
+    hits.into_iter().collect()
+}
+
+fn is_disjoint_file_symbol_claim(
+    norm_a: &str,
+    norm_b: &str,
+    syms_a: &[String],
+    syms_b: &[String],
+) -> bool {
+    norm_a == norm_b
+        && !syms_a.is_empty()
+        && !syms_b.is_empty()
+        && shared_symbols_between(syms_a, syms_b).is_empty()
+}
+
 fn paths_overlap(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
@@ -7104,21 +7366,40 @@ fn compute_claim_conflicts(lanes: &[AgentLaneClaim]) -> Vec<ClaimConflict> {
                 continue;
             }
             let mut file_hits = BTreeSet::new();
+            let mut sym_hits = BTreeSet::new();
             for fa in &la.claimed_files {
+                let norm_a = normalize_claim_path_key(fa);
                 for fb in &lb.claimed_files {
-                    if paths_overlap(fa, fb) {
+                    let norm_b = normalize_claim_path_key(fb);
+                    if paths_overlap(&norm_a, &norm_b) {
+                        let syms_a = effective_symbols_for_file(
+                            &la.claimed_files,
+                            &la.claimed_symbols,
+                            &la.file_symbols,
+                            &norm_a,
+                        );
+                        let syms_b = effective_symbols_for_file(
+                            &lb.claimed_files,
+                            &lb.claimed_symbols,
+                            &lb.file_symbols,
+                            &norm_b,
+                        );
+                        if is_disjoint_file_symbol_claim(&norm_a, &norm_b, &syms_a, &syms_b) {
+                            continue;
+                        }
+                        if norm_a == norm_b {
+                            for s in shared_symbols_between(&syms_a, &syms_b) {
+                                sym_hits.insert(s);
+                            }
+                        }
                         let narrower = if fa.len() >= fb.len() { fa } else { fb };
                         file_hits.insert(narrower.clone());
                     }
                 }
             }
-            let sym_b: BTreeSet<&str> = lb.claimed_symbols.iter().map(String::as_str).collect();
-            let sym_hits: Vec<String> = la
-                .claimed_symbols
-                .iter()
-                .filter(|s| sym_b.contains(s.as_str()))
-                .cloned()
-                .collect();
+            for s in shared_symbols_between(&la.claimed_symbols, &lb.claimed_symbols) {
+                sym_hits.insert(s);
+            }
 
             if !file_hits.is_empty() || !sym_hits.is_empty() {
                 out.push(ClaimConflict {
@@ -7127,7 +7408,7 @@ fn compute_claim_conflicts(lanes: &[AgentLaneClaim]) -> Vec<ClaimConflict> {
                     agent_b: lb.agent_id.clone(),
                     branch_b: lb.branch.clone(),
                     overlapping_files: file_hits.into_iter().collect(),
-                    overlapping_symbols: sym_hits,
+                    overlapping_symbols: sym_hits.into_iter().collect(),
                 });
             }
         }
@@ -7310,6 +7591,8 @@ fn merge_file_claims_into_radar_holders(
         session_id: Option<String>,
         paths: BTreeSet<String>,
         symbols: BTreeSet<String>,
+        file_symbols: BTreeMap<String, BTreeSet<String>>,
+        unscoped_paths: BTreeSet<String>,
         ts_ms: u64,
     }
 
@@ -7332,14 +7615,53 @@ fn merge_file_claims_into_radar_holders(
                 session_id: fc.session_id.clone(),
                 paths: BTreeSet::new(),
                 symbols: BTreeSet::new(),
+                file_symbols: BTreeMap::new(),
+                unscoped_paths: BTreeSet::new(),
                 ts_ms: fc.ts_ms,
             });
-        entry.paths.insert(fc.path);
-        for raw_symbol in fc.claimed_symbols {
-            let trimmed = raw_symbol.trim();
-            if !trimmed.is_empty() {
-                entry.symbols.insert(trimmed.to_string());
+        let norm_path = normalize_claim_path_key(&fc.path);
+        entry.paths.insert(fc.path.clone());
+        let mut row_syms_for_path: Vec<String> = Vec::new();
+        if !fc.file_symbols.is_empty() {
+            for (k, syms) in &fc.file_symbols {
+                let norm_k = normalize_claim_path_key(k);
+                let mut clean_syms = Vec::new();
+                for raw_symbol in syms {
+                    let trimmed = raw_symbol.trim();
+                    if !trimmed.is_empty() {
+                        entry.symbols.insert(trimmed.to_string());
+                        clean_syms.push(trimmed.to_string());
+                    }
+                }
+                if !clean_syms.is_empty() {
+                    if norm_k == norm_path {
+                        row_syms_for_path.extend(clean_syms.iter().cloned());
+                    }
+                    entry
+                        .file_symbols
+                        .entry(norm_k)
+                        .or_default()
+                        .extend(clean_syms);
+                }
             }
+        } else {
+            for raw_symbol in &fc.claimed_symbols {
+                let trimmed = raw_symbol.trim();
+                if !trimmed.is_empty() {
+                    entry.symbols.insert(trimmed.to_string());
+                    row_syms_for_path.push(trimmed.to_string());
+                }
+            }
+            if !row_syms_for_path.is_empty() {
+                entry
+                    .file_symbols
+                    .entry(norm_path.clone())
+                    .or_default()
+                    .extend(row_syms_for_path.iter().cloned());
+            }
+        }
+        if row_syms_for_path.is_empty() {
+            entry.unscoped_paths.insert(norm_path);
         }
         entry.ts_ms = entry.ts_ms.max(fc.ts_ms);
     }
@@ -7352,8 +7674,18 @@ fn merge_file_claims_into_radar_holders(
             session_id,
             paths,
             symbols,
+            mut file_symbols,
+            unscoped_paths,
             ts_ms,
         } = group;
+        for unscoped in &unscoped_paths {
+            file_symbols.remove(unscoped);
+        }
+        let file_symbols_map: BTreeMap<String, Vec<String>> = file_symbols
+            .into_iter()
+            .filter(|(_, syms)| !syms.is_empty())
+            .map(|(k, syms)| (k, syms.into_iter().collect()))
+            .collect();
         let lane_agent_from_run = holder_id.strip_prefix("run:lane:").map(str::to_string);
         if let Some(existing) = holders.iter_mut().find(|lane| {
             lane.agent_id == holder_id
@@ -7362,6 +7694,17 @@ fn merge_file_claims_into_radar_holders(
                     .is_some_and(|a| lane.agent_id == a)
                 || (session_id.is_some() && lane.session_id == session_id)
         }) {
+            // Preserve any legacy single-file symbol binding on `existing` before
+            // adding additional paths from `file-claims.jsonl`.
+            if existing.file_symbols.is_empty()
+                && existing.claimed_files.len() == 1
+                && !existing.claimed_symbols.is_empty()
+            {
+                let key = normalize_claim_path_key(&existing.claimed_files[0]);
+                existing
+                    .file_symbols
+                    .insert(key, existing.claimed_symbols.clone());
+            }
             let mut merged: BTreeSet<String> = existing.claimed_files.iter().cloned().collect();
             merged.extend(paths);
             existing.claimed_files = merged.into_iter().collect();
@@ -7370,6 +7713,14 @@ fn merge_file_claims_into_radar_holders(
                     existing.claimed_symbols.iter().cloned().collect();
                 merged_symbols.extend(symbols);
                 existing.claimed_symbols = merged_symbols.into_iter().collect();
+            }
+            for (k, syms) in file_symbols_map {
+                let entry = existing.file_symbols.entry(k).or_default();
+                let merged_entry: BTreeSet<String> = entry.drain(..).chain(syms).collect();
+                *entry = merged_entry.into_iter().collect();
+            }
+            for unscoped in &unscoped_paths {
+                existing.file_symbols.remove(unscoped);
             }
             continue;
         }
@@ -7380,6 +7731,7 @@ fn merge_file_claims_into_radar_holders(
             sparse_cone: Vec::new(),
             claimed_files: paths.into_iter().collect(),
             claimed_symbols: symbols.into_iter().collect(),
+            file_symbols: file_symbols_map,
             updated_at_ms: ts_ms,
             expires_at_ms: None,
             owner_pid: None,
@@ -7465,206 +7817,6 @@ fn radar_odb_conflicts(
     (conflicts, mc.truncated, errors)
 }
 
-/// Resolves user-supplied peer Git refs (such as fetched `refs/waylode/pr/<n>/head`
-/// refs in CI) into read-only synthetic `WorktreeInfo` lanes for ODB merge-tree
-/// comparison against local worktrees.
-fn resolve_peer_ref_lanes(
-    anchor_path: &Path,
-    peer_refs: &[String],
-    scan_errors: &mut Vec<RadarScanError>,
-) -> Vec<WorktreeInfo> {
-    let mut seen = HashSet::new();
-    let mut lanes = Vec::new();
-    for raw in peer_refs {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
-            continue;
-        }
-        let valid = !trimmed.starts_with('-')
-            && !trimmed.contains('\0')
-            && !trimmed.chars().any(|c| c.is_control())
-            && (crate::engine::git_writer::is_full_oid(trimmed)
-                || crate::engine::git_writer::validate_ref_name(trimmed).is_ok());
-        if !valid {
-            scan_errors.push(RadarScanError {
-                worktree: trimmed.to_string(),
-                error: format!("invalid peer ref name: {trimmed:?}"),
-            });
-            continue;
-        }
-        let spec = format!("{trimmed}^{{commit}}");
-        match crate::engine::git_cli::git_text(anchor_path, &["rev-parse", "--verify", &spec]) {
-            Ok(out) => {
-                let oid = out.trim();
-                if crate::engine::git_writer::is_full_oid(oid) {
-                    lanes.push(WorktreeInfo {
-                        path: format!("peer-ref:{trimmed}"),
-                        name: trimmed.to_string(),
-                        head: oid.to_string(),
-                        branch: Some(trimmed.to_string()),
-                        is_bare: false,
-                        is_detached: false,
-                        is_main: false,
-                        is_locked: false,
-                        is_prunable: false,
-                        dirty_files: None,
-                        diff_stat: None,
-                        main_divergence: None,
-                        active_routes: Vec::new(),
-                        scan_note: None,
-                        status_read: crate::engine::worktree::StatusRead::NotRead,
-                    });
-                } else {
-                    scan_errors.push(RadarScanError {
-                        worktree: trimmed.to_string(),
-                        error: format!("peer ref {trimmed:?} did not resolve to a commit OID"),
-                    });
-                }
-            }
-            Err(err) => {
-                scan_errors.push(RadarScanError {
-                    worktree: trimmed.to_string(),
-                    error: format!(
-                        "failed to resolve peer ref {trimmed:?}: {}",
-                        err.into_message()
-                    ),
-                });
-            }
-        }
-    }
-    lanes
-}
-
-/// Runs Layer 3 ODB merge conflict checks across local worktrees and optional
-/// supplied peer Git refs via quarantined `git merge-tree --write-tree`.
-///
-/// Local worktrees are compared pairwise via `radar_odb_conflicts`. When
-/// `peer_lanes` is non-empty, each local worktree is also compared against each
-/// peer lane (even when only one local checkout exists, such as a CI runner),
-/// without comparing peer lanes against each other.
-fn radar_odb_conflicts_with_peer_refs(
-    anchor_path: &Path,
-    non_bare: &[&WorktreeInfo],
-    peer_lanes: &[WorktreeInfo],
-    active_paths: &HashSet<String>,
-    max_pairs: usize,
-    odb_budget: Duration,
-) -> (Vec<OdbPairConflict>, bool, Vec<RadarScanError>) {
-    let started = Instant::now();
-    let deadline = started.checked_add(odb_budget).unwrap_or(started);
-
-    let (mut conflicts, mut truncated, mut errors) =
-        radar_odb_conflicts(anchor_path, non_bare, active_paths, max_pairs, odb_budget);
-
-    if peer_lanes.is_empty() || non_bare.is_empty() {
-        return (conflicts, truncated, errors);
-    }
-
-    let remaining_budget = deadline.saturating_duration_since(Instant::now());
-    if remaining_budget.is_zero() {
-        errors.push(RadarScanError {
-            worktree: anchor_path.to_string_lossy().into_owned(),
-            error: "ODB peer-ref merge layer skipped: 25s radar budget exhausted".to_string(),
-        });
-        return (conflicts, true, errors);
-    }
-
-    if let Err(reason) = crate::engine::object_quarantine::refuse_partial_clone(anchor_path) {
-        errors.push(RadarScanError {
-            worktree: anchor_path.to_string_lossy().into_owned(),
-            error: format!(
-                "ODB peer-ref merge layer skipped: {}",
-                reason.into_message()
-            ),
-        });
-        return (conflicts, truncated, errors);
-    }
-
-    // Prioritize the main/anchor worktree first so CI single-checkout and primary
-    // worktree pairs always consume budget before secondary worktrees.
-    let mut ordered_local: Vec<&WorktreeInfo> = non_bare.to_vec();
-    ordered_local.sort_by_key(|w| (!w.is_main, w.path.as_str()));
-
-    let mut stream: Option<Result<crate::engine::object_quarantine::MergeTreeStream, String>> =
-        None;
-    let mut pairs_checked = 0usize;
-    let pair_budget_cap = Duration::from_secs(5);
-
-    'outer: for local in ordered_local {
-        if !crate::engine::git_writer::is_full_oid(&local.head) {
-            continue;
-        }
-        for peer in peer_lanes {
-            if !crate::engine::git_writer::is_full_oid(&peer.head) || local.head == peer.head {
-                continue;
-            }
-            if pairs_checked >= max_pairs {
-                truncated = true;
-                break 'outer;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                truncated = true;
-                errors.push(RadarScanError {
-                    worktree: anchor_path.to_string_lossy().into_owned(),
-                    error: "ODB peer-ref merge layer truncated: 25s radar budget exhausted"
-                        .to_string(),
-                });
-                break 'outer;
-            }
-            pairs_checked += 1;
-            let stream_res = stream.get_or_insert_with(|| {
-                crate::engine::object_quarantine::ObjectQuarantine::open_stream(
-                    anchor_path,
-                    deadline,
-                )
-                .map_err(|err| err.to_string())
-            });
-            let verdict = match stream_res {
-                Ok(active_stream) => {
-                    let pair_deadline = now
-                        .checked_add(pair_budget_cap)
-                        .unwrap_or(deadline)
-                        .min(deadline);
-                    active_stream.merge_candidate_until(&local.head, &peer.head, pair_deadline)
-                }
-                Err(reason) => MergeCandidate::Unknown {
-                    reason: reason.clone(),
-                },
-            };
-            match verdict {
-                MergeCandidate::Clean { .. } => {}
-                MergeCandidate::Conflict { paths, paths_total } => {
-                    conflicts.push(OdbPairConflict {
-                        worktree_a: local.path.clone(),
-                        branch_a: local.branch.clone(),
-                        worktree_b: peer.path.clone(),
-                        branch_b: peer.branch.clone(),
-                        state: "conflict".to_string(),
-                        paths,
-                        paths_total,
-                        reason: None,
-                    });
-                }
-                MergeCandidate::Unknown { reason } => {
-                    conflicts.push(OdbPairConflict {
-                        worktree_a: local.path.clone(),
-                        branch_a: local.branch.clone(),
-                        worktree_b: peer.path.clone(),
-                        branch_b: peer.branch.clone(),
-                        state: "unknown".to_string(),
-                        paths: Vec::new(),
-                        paths_total: 0,
-                        reason: Some(reason),
-                    });
-                }
-            }
-        }
-    }
-
-    (conflicts, truncated, errors)
-}
-
 struct RadarScanInternal {
     report: ParallelAgentRadarReport,
     anchor_path: PathBuf,
@@ -7675,10 +7827,7 @@ struct RadarScanInternal {
     deadline: Instant,
 }
 
-fn scan_parallel_agent_radar_internal(
-    repo_path: &str,
-    peer_refs: &[String],
-) -> Result<RadarScanInternal, CommandError> {
+fn scan_parallel_agent_radar_internal(repo_path: &str) -> Result<RadarScanInternal, CommandError> {
     let radar_started = Instant::now();
     let radar_deadline = radar_started + RADAR_TOTAL_BUDGET;
     let overlay_deadline = radar_started + RADAR_OVERLAY_BUDGET;
@@ -7745,12 +7894,10 @@ fn scan_parallel_agent_radar_internal(
             active_paths.insert(wt.clone());
         }
     }
-    let peer_lanes = resolve_peer_ref_lanes(&anchor_path, peer_refs, &mut scan_errors);
     let odb_budget = RADAR_ODB_BUDGET.min(radar_deadline.saturating_duration_since(Instant::now()));
-    let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts_with_peer_refs(
+    let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts(
         &anchor_path,
         &non_bare,
-        &peer_lanes,
         &active_paths,
         crate::tool_config::fleet_limits().max_odb_radar_pairs,
         odb_budget,
@@ -7769,6 +7916,7 @@ fn scan_parallel_agent_radar_internal(
         odb_merge_conflicts,
         truncated,
         scan_errors,
+        gate_verdict: None,
     };
 
     Ok(RadarScanInternal {
@@ -8468,17 +8616,7 @@ pub mod watchdog {
 pub fn scan_parallel_agent_radar(
     repo_path: &str,
 ) -> Result<ParallelAgentRadarReport, CommandError> {
-    scan_parallel_agent_radar_with_peer_refs(repo_path, &[])
-}
-
-/// Runs the 3-layer parallel agent collision radar across all worktrees,
-/// registered lanes, and additional read-only peer Git refs (for example,
-/// fetched peer pull request head refs on a single-checkout CI runner).
-pub fn scan_parallel_agent_radar_with_peer_refs(
-    repo_path: &str,
-    peer_refs: &[String],
-) -> Result<ParallelAgentRadarReport, CommandError> {
-    Ok(scan_parallel_agent_radar_internal(repo_path, peer_refs)?.report)
+    Ok(scan_parallel_agent_radar_internal(repo_path)?.report)
 }
 
 fn normalize_preflight_rel_path(raw: &str) -> Option<String> {
@@ -8497,28 +8635,60 @@ fn canonical_path_key(path: &str) -> String {
         .unwrap_or_else(|| crate::engine::process::plain_path_text(path))
 }
 
-fn same_worktree_path(a: &str, b: &str) -> bool {
+pub(crate) fn same_worktree_path(a: &str, b: &str) -> bool {
     a == b || canonical_path_key(a) == canonical_path_key(b)
 }
 
-/// Reads uncommitted paths from `wt_path` using `git status --porcelain=v1 -z`.
-/// Returns `(tracked_dirty, untracked)` relative paths, bounded to 256 entries.
-fn read_worktree_dirty_paths(wt_path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
-    let out = crate::engine::git_cli::git_captured(
-        wt_path,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
-    )
-    .and_then(|r| r.require_complete("preflight dirty status"))
-    .map_err(|e| e.into_message())?;
-    if out.status_code != 0 {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
+/// Reads uncommitted paths from `wt_path`, preferring in-process `gix_status`
+/// and falling back to `git status --porcelain=v1 -z` on unsupported worktrees,
+/// when an untracked path lies below a directory, or when git may read other
+/// config than gix does.
+fn read_worktree_dirty_paths(wt_path: &Path) -> Result<DirtyPaths, String> {
+    // The in-process status lists every untracked file, where git's `normal`
+    // mode collapses a directory holding no tracked file into one `dir/`
+    // entry. The two agree only while every untracked path is top-level, so
+    // once one is nested git is asked, and the bounded list holds its answer.
+    let in_process = if gix_may_ignore_other_files_than_git(wt_path) {
+        Ok(crate::engine::gix_status::GixStatus::Fallback(
+            "divergent_config",
+        ))
+    } else {
+        crate::engine::gix_status::porcelain_v1_z(wt_path, None)
+    };
+    let stdout: Vec<u8> = match in_process {
+        Ok(crate::engine::gix_status::GixStatus::Porcelain(s))
+            if !s
+                .split('\0')
+                .any(|entry| entry.strip_prefix("?? ").is_some_and(|p| p.contains('/'))) =>
+        {
+            s.into_bytes()
+        }
+        Ok(crate::engine::gix_status::GixStatus::Porcelain(_))
+        | Ok(crate::engine::gix_status::GixStatus::Fallback(_))
+        | Err(_) => {
+            let out = crate::engine::git_cli::git_captured(
+                wt_path,
+                &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            )
+            .and_then(|r| r.require_complete("preflight dirty status"))
+            .map_err(|e| e.into_message())?;
+            if out.status_code != 0 {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            out.stdout
+        }
+    };
     let mut tracked = BTreeSet::new();
     let mut untracked = BTreeSet::new();
-    let mut iter = out.stdout.split(|&b| b == 0).peekable();
+    let mut truncated = false;
+    let mut iter = stdout.split(|&b| b == 0).peekable();
     while let Some(entry) = iter.next() {
         if entry.len() < 4 {
             continue;
+        }
+        if tracked.len() + untracked.len() >= MAX_PREFLIGHT_DIRTY_PATHS {
+            truncated = true;
+            break;
         }
         let x = entry[0];
         let y = entry[1];
@@ -8540,14 +8710,46 @@ fn read_worktree_dirty_paths(wt_path: &Path) -> Result<(Vec<String>, Vec<String>
                 }
             }
         }
-        if tracked.len() + untracked.len() >= 256 {
-            break;
-        }
     }
-    Ok((
-        tracked.into_iter().collect(),
-        untracked.into_iter().collect(),
-    ))
+    Ok(DirtyPaths {
+        tracked: tracked.into_iter().collect(),
+        untracked: untracked.into_iter().collect(),
+        truncated,
+    })
+}
+
+/// Most uncommitted paths one worktree contributes to a launch preflight.
+const MAX_PREFLIGHT_DIRTY_PATHS: usize = 256;
+
+/// Uncommitted paths of one worktree, relative to it.
+struct DirtyPaths {
+    tracked: Vec<String>,
+    untracked: Vec<String>,
+    /// More paths exist than are listed, so a path that is not listed may still
+    /// be dirty.
+    truncated: bool,
+}
+
+/// Whether gix could take `core.excludesFile` or another setting from config a
+/// git child would not, and so leave out a file git lists. Git children do not
+/// see this process's `GIT_CONFIG_*`, and the pooled gix repository is not
+/// reopened when a file its config includes changes.
+fn gix_may_ignore_other_files_than_git(wt_path: &Path) -> bool {
+    if std::env::var_os("GIT_CONFIG_GLOBAL").is_some()
+        || crate::engine::land_queue::process_git_env_diverges_from_git_children()
+    {
+        return true;
+    }
+    let Ok(Some(repo)) = crate::engine::gix_pool::open_repo(wt_path, "gix status") else {
+        return true;
+    };
+    let config = repo.config_snapshot();
+    ["include", "includeIf"].iter().any(|name| {
+        config
+            .plumbing()
+            .sections_by_name(name)
+            .is_some_and(|mut sections| sections.next().is_some())
+    })
 }
 
 fn holder_matches_exclusion(holder: &AgentLaneClaim, req: &LaunchPreflightRequest) -> bool {
@@ -8591,28 +8793,42 @@ pub fn evaluate_launch_preflight(
         overlays,
         csr_opt,
         deadline,
-    } = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
+    } = scan_parallel_agent_radar_internal(&req.repo_path)?;
 
     let non_bare: Vec<&WorktreeInfo> = worktrees.iter().filter(|w| !w.is_bare).collect();
-    let candidate_files: Vec<String> = {
-        let mut set = BTreeSet::new();
-        for f in &req.candidate_files {
-            if let Some(norm) = normalize_preflight_rel_path(f) {
-                set.insert(norm);
-            }
+    let mut candidate_file_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut candidate_files_set: BTreeSet<String> = BTreeSet::new();
+    for f in &req.candidate_files {
+        if let Some(norm) = normalize_preflight_rel_path(f) {
+            candidate_files_set.insert(norm);
         }
-        set.into_iter().collect()
-    };
-    let candidate_symbols: Vec<String> = {
-        let mut set = BTreeSet::new();
-        for s in &req.candidate_symbols {
+    }
+    let mut candidate_symbols_set: BTreeSet<String> = BTreeSet::new();
+    for s in &req.candidate_symbols {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            candidate_symbols_set.insert(trimmed.to_string());
+        }
+    }
+    for (raw_file, raw_syms) in &req.candidate_file_symbols {
+        let Some(norm) = normalize_preflight_rel_path(raw_file) else {
+            continue;
+        };
+        candidate_files_set.insert(norm.clone());
+        let mut syms = BTreeSet::new();
+        for s in raw_syms {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
-                set.insert(trimmed.to_string());
+                syms.insert(trimmed.to_string());
+                candidate_symbols_set.insert(trimmed.to_string());
             }
         }
-        set.into_iter().collect()
-    };
+        if !syms.is_empty() {
+            candidate_file_symbols.insert(norm, syms.into_iter().collect());
+        }
+    }
+    let candidate_files: Vec<String> = candidate_files_set.into_iter().collect();
+    let candidate_symbols: Vec<String> = candidate_symbols_set.into_iter().collect();
     let checkout_ref = req
         .checkout_path
         .as_deref()
@@ -8647,10 +8863,31 @@ pub fn evaluate_launch_preflight(
                 continue;
             }
             let mut file_hits = BTreeSet::new();
+            let mut sym_hits = BTreeSet::new();
             for cf in &candidate_files {
                 for hf in &holder.claimed_files {
                     if let Some(hnorm) = normalize_preflight_rel_path(hf) {
                         if paths_overlap(cf, &hnorm) {
+                            let cand_syms = effective_symbols_for_file(
+                                &candidate_files,
+                                &candidate_symbols,
+                                &candidate_file_symbols,
+                                cf,
+                            );
+                            let holder_syms = effective_symbols_for_file(
+                                &holder.claimed_files,
+                                &holder.claimed_symbols,
+                                &holder.file_symbols,
+                                &hnorm,
+                            );
+                            if is_disjoint_file_symbol_claim(cf, &hnorm, &cand_syms, &holder_syms) {
+                                continue;
+                            }
+                            if cf == &hnorm {
+                                for s in shared_symbols_between(&cand_syms, &holder_syms) {
+                                    sym_hits.insert(s);
+                                }
+                            }
                             let narrower = if cf.len() >= hnorm.len() {
                                 cf.clone()
                             } else {
@@ -8661,19 +8898,15 @@ pub fn evaluate_launch_preflight(
                     }
                 }
             }
-            let sym_set: BTreeSet<&str> =
-                holder.claimed_symbols.iter().map(String::as_str).collect();
-            let sym_hits: Vec<String> = candidate_symbols
-                .iter()
-                .filter(|s| sym_set.contains(s.as_str()))
-                .cloned()
-                .collect();
+            for s in shared_symbols_between(&candidate_symbols, &holder.claimed_symbols) {
+                sym_hits.insert(s);
+            }
             if !file_hits.is_empty() || !sym_hits.is_empty() {
                 claim_hits.push(PreflightClaimHit {
                     holder: holder.agent_id.clone(),
                     branch: holder.branch.clone(),
                     overlapping_files: file_hits.into_iter().collect(),
-                    overlapping_symbols: sym_hits,
+                    overlapping_symbols: sym_hits.into_iter().collect(),
                 });
             }
         }
@@ -8736,7 +8969,19 @@ pub fn evaluate_launch_preflight(
             continue;
         }
         match read_worktree_dirty_paths(Path::new(&wt.path)) {
-            Ok((tracked, untracked)) => {
+            Ok(DirtyPaths {
+                tracked,
+                untracked,
+                truncated,
+            }) => {
+                if truncated {
+                    report.scan_errors.push(RadarScanError {
+                        worktree: wt.path.clone(),
+                        error: format!(
+                            "only the first {MAX_PREFLIGHT_DIRTY_PATHS} uncommitted paths were compared"
+                        ),
+                    });
+                }
                 if unscoped_isolated {
                     if !tracked.is_empty() {
                         if let Some(ref b) = wt.branch {
@@ -13647,6 +13892,27 @@ mod tests {
         assert_eq!(p.liveness_reason.as_deref(), Some("last active 3d 5h ago"));
     }
 
+    /// Windows gives a start in tenths of a microsecond, which the scan rounds down.
+    #[test]
+    fn a_scanned_process_has_the_start_its_own_caller_reads() {
+        let (us, exact) = (1_766_448_000_123_456, 1_766_448_000_123_456_700);
+        assert_eq!(scanned_start_ns(7, us, |_| Some(exact)), exact);
+        let whole = us * 1_000;
+        assert_eq!(scanned_start_ns(7, us, |_| Some(whole)), whole);
+        // The process is gone, or its number belongs to another one by now.
+        assert_eq!(scanned_start_ns(7, us, |_| None), whole);
+        assert_eq!(scanned_start_ns(7, us, |_| Some(exact + 1_000)), whole);
+
+        let me = std::process::id();
+        let mine = crate::workbench::process_birth::started_unix_nanos(me).unwrap();
+        let scanned = scanned_start_ns(
+            me,
+            mine / 1_000,
+            crate::workbench::process_birth::started_unix_nanos,
+        );
+        assert_eq!(scanned, mine);
+    }
+
     fn reconciled(id: &str, provider: &str, liveness: &str, role: Option<&str>) -> ReconciledPeer {
         let mut v = peer_json(id, provider, None, None, 1);
         if let Some(r) = role {
@@ -14970,6 +15236,7 @@ mod tests {
             target_branch: Some("feat/b".to_string()),
             candidate_files: vec!["src/lib.rs".to_string()],
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Explicit,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -14993,6 +15260,7 @@ mod tests {
             target_branch: Some("feat/b".to_string()),
             candidate_files: vec!["other.rs".to_string()],
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Inferred,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -15011,6 +15279,7 @@ mod tests {
             target_branch: Some("feat/unscoped".to_string()),
             candidate_files: Vec::new(),
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Empty,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -15044,6 +15313,7 @@ mod tests {
             target_branch: None,
             candidate_files: vec!["other.rs".to_string()],
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Explicit,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -15115,6 +15385,7 @@ mod tests {
             target_branch: Some("feat/clean".to_string()),
             candidate_files: Vec::new(),
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Empty,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -15136,6 +15407,7 @@ mod tests {
             target_branch: Some("feat/next".to_string()),
             candidate_files: Vec::new(),
             candidate_symbols: Vec::new(),
+            candidate_file_symbols: BTreeMap::new(),
             scope_source: PreflightScopeSource::Empty,
             exclude_agent_id: None,
             exclude_run_id: None,
@@ -15431,6 +15703,240 @@ mod tests {
         }
     }
 
+    /// The in-process read must give `git status --porcelain=v1
+    /// --untracked-files=normal`'s answer: a wholly untracked directory is one
+    /// entry (so 300 files in it cannot crowd the bounded list), a staged
+    /// rename lists both paths, and a deletion is tracked.
+    #[test]
+    fn read_worktree_dirty_paths_matches_git_status_untracked_normal() {
+        use crate::test_support::git_in;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.name", "Test User"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("old.txt"), "rename me\n").unwrap();
+        fs::write(repo.join("gone.txt"), "delete me\n").unwrap();
+        git_in(&repo, &["add", "old.txt", "gone.txt"]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+
+        git_in(&repo, &["mv", "old.txt", "new.txt"]);
+        fs::remove_file(repo.join("gone.txt")).unwrap();
+        fs::create_dir_all(repo.join("newdir")).unwrap();
+        for i in 0..300 {
+            fs::write(repo.join("newdir").join(format!("f{i:03}.txt")), "x\n").unwrap();
+        }
+        fs::write(repo.join("zz_top.txt"), "untracked\n").unwrap();
+
+        let DirtyPaths {
+            tracked, untracked, ..
+        } = read_worktree_dirty_paths(&repo).expect("read_worktree_dirty_paths");
+        assert_eq!(
+            tracked,
+            vec![
+                "gone.txt".to_string(),
+                "new.txt".to_string(),
+                "old.txt".to_string()
+            ]
+        );
+        assert_eq!(
+            untracked,
+            vec!["newdir".to_string(), "zz_top.txt".to_string()],
+            "untracked paths must match git status --untracked-files=normal"
+        );
+    }
+
+    fn repo_with_untracked(dir: &Path, name: &str) -> PathBuf {
+        use crate::test_support::git_in;
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        fs::write(repo.join(name), "x\n").unwrap();
+        repo
+    }
+
+    /// A worktree whose status cannot be read is reported as unchecked.
+    #[test]
+    fn a_failed_status_is_not_a_clean_claim_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_untracked(dir.path(), "a.txt");
+        let path = repo.to_str().unwrap();
+        let files = ["a.txt".to_string()];
+        assert_eq!(check_dirty_files_in_worktree(path, &files), ["a.txt"]);
+        fs::write(repo.join(".git/index"), "not an index").unwrap();
+        let warning = check_dirty_files_in_worktree(path, &files);
+        assert_eq!(warning.len(), 1, "{warning:?}");
+        assert!(warning[0].contains("could not be checked"), "{warning:?}");
+    }
+
+    /// Git reports an edit outside the cone of a sparse worktree once the file is
+    /// on disk, and so must every check that reads the status in process.
+    #[test]
+    fn an_edit_outside_a_sparse_cone_is_dirty() {
+        use crate::test_support::env::{bind_env, env_serial};
+        use crate::test_support::git_in;
+        let serial = env_serial();
+        let _env = bind_env(&serial).remove("GIT_CONFIG_GLOBAL");
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        for sub in ["a", "b"] {
+            fs::create_dir_all(repo.join(sub)).unwrap();
+            fs::write(repo.join(sub).join("f"), "one\n").unwrap();
+        }
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+        let sparse = dir.path().join("sparse");
+        let sparse_arg = sparse.to_str().unwrap();
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--no-checkout",
+                "-b",
+                "s",
+                sparse_arg,
+            ],
+        );
+        git_in(&sparse, &["sparse-checkout", "set", "--cone", "a"]);
+        git_in(&sparse, &["checkout", "-q", "s"]);
+        assert!(!sparse.join("b").exists(), "b must be outside the cone");
+        fs::create_dir_all(sparse.join("b")).unwrap();
+        fs::write(sparse.join("b/f"), "two\n").unwrap();
+
+        assert_eq!(read_worktree_dirty_paths(&sparse).unwrap().tracked, ["b/f"]);
+        assert_eq!(
+            check_dirty_files_in_worktree(sparse_arg, &["b/f".to_string()]),
+            ["b/f"]
+        );
+    }
+
+    /// Git children do not see `GIT_CONFIG_GLOBAL`, so a file only its
+    /// `core.excludesFile` ignores is still untracked.
+    #[test]
+    fn dirty_paths_list_a_file_only_git_config_global_ignores() {
+        use crate::test_support::env::{bind_env, env_serial, hermetic};
+        let serial = env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let excludes = dir.path().join("excludes");
+        fs::write(&excludes, "hidden.txt\n").unwrap();
+        let global = dir.path().join("gitconfig");
+        let pinned = fs::read_to_string(hermetic::pinned_git_config()).unwrap();
+        let path = excludes.to_string_lossy().replace('\\', "/");
+        fs::write(
+            &global,
+            format!("{pinned}\n[core]\n\texcludesFile = \"{path}\"\n"),
+        )
+        .unwrap();
+        let repo = repo_with_untracked(dir.path(), "hidden.txt");
+        let _env = bind_env(&serial).set("GIT_CONFIG_GLOBAL", &global);
+        let dirty = read_worktree_dirty_paths(&repo).unwrap();
+        assert_eq!(dirty.untracked, ["hidden.txt"]);
+    }
+
+    /// A file the repository's config includes is read again for each check.
+    #[test]
+    fn dirty_paths_follow_an_included_config_file_that_changed() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let _env = bind_env(&serial).remove("GIT_CONFIG_GLOBAL");
+        let dir = tempfile::tempdir().unwrap();
+        let excludes = dir.path().join("excludes");
+        fs::write(&excludes, "hidden.txt\n").unwrap();
+        let included = dir.path().join("included");
+        let path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        fs::write(
+            &included,
+            format!("[core]\n\texcludesFile = \"{}\"\n", path(&excludes)),
+        )
+        .unwrap();
+        let repo = repo_with_untracked(dir.path(), "hidden.txt");
+        crate::test_support::git_in(&repo, &["config", "include.path", &path(&included)]);
+        assert!(read_worktree_dirty_paths(&repo)
+            .unwrap()
+            .untracked
+            .is_empty());
+        fs::write(&included, "").unwrap();
+        assert_eq!(
+            read_worktree_dirty_paths(&repo).unwrap().untracked,
+            ["hidden.txt"]
+        );
+    }
+
+    /// A worktree with more uncommitted paths than are compared makes the
+    /// preflight answer incomplete, not free of overlap.
+    #[test]
+    fn dirty_paths_beyond_the_limit_leave_the_preflight_undecided() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_untracked(dir.path(), "zz_last.txt");
+        assert!(!read_worktree_dirty_paths(&repo).unwrap().truncated);
+        for i in 0..MAX_PREFLIGHT_DIRTY_PATHS - 1 {
+            fs::write(repo.join(format!("f{i:03}.txt")), "x\n").unwrap();
+        }
+        assert!(
+            !read_worktree_dirty_paths(&repo).unwrap().truncated,
+            "exactly the limit is complete"
+        );
+        fs::write(repo.join("f999.txt"), "x\n").unwrap();
+        let dirty = read_worktree_dirty_paths(&repo).unwrap();
+        assert!(dirty.truncated);
+        assert!(!dirty.untracked.contains(&"zz_last.txt".to_string()));
+
+        let verdict = evaluate_launch_preflight(&LaunchPreflightRequest {
+            repo_path: repo.to_string_lossy().into_owned(),
+            checkout_path: Some(repo.to_string_lossy().into_owned()),
+            candidate_files: vec!["zz_last.txt".to_string()],
+            scope_source: PreflightScopeSource::Explicit,
+            ..LaunchPreflightRequest::default()
+        })
+        .unwrap();
+        assert!(
+            verdict
+                .scan_errors
+                .iter()
+                .any(|e| e.error.contains("uncommitted paths were compared")),
+            "{verdict:?}"
+        );
+        assert!(!verdict.ok, "{verdict:?}");
+    }
+
+    #[test]
+    fn read_worktree_dirty_paths_uses_gix_status_without_spawning_git() {
+        use crate::test_support::git_in;
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial).remove("GIT_CONFIG_GLOBAL");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.name", "Test User"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("tracked.txt"), "initial\n").unwrap();
+        git_in(&repo, &["add", "tracked.txt"]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+
+        // Make one tracked modification and one untracked file.
+        fs::write(repo.join("tracked.txt"), "modified\n").unwrap();
+        fs::write(repo.join("new_file.txt"), "untracked\n").unwrap();
+
+        let spawns_before = crate::engine::process::spawn_log::spawns_in(&repo).len();
+        let DirtyPaths {
+            tracked, untracked, ..
+        } = read_worktree_dirty_paths(&repo).expect("read_worktree_dirty_paths");
+        let spawns_after = crate::engine::process::spawn_log::spawns_in(&repo).len();
+
+        assert_eq!(tracked, vec!["tracked.txt".to_string()]);
+        assert_eq!(untracked, vec!["new_file.txt".to_string()]);
+        assert_eq!(
+            spawns_after, spawns_before,
+            "read_worktree_dirty_paths must use in-process gix_status without spawning git"
+        );
+    }
+
     #[test]
     fn merge_file_claims_into_radar_holders_preserves_claimed_symbols() {
         let dir = tempfile::tempdir().unwrap();
@@ -15487,6 +15993,7 @@ mod tests {
             sparse_cone: Vec::new(),
             claimed_files: vec!["existing.rs".to_string()],
             claimed_symbols: vec!["core::init".to_string()],
+            file_symbols: BTreeMap::new(),
             updated_at_ms: now,
             expires_at_ms: None,
             owner_pid: None,

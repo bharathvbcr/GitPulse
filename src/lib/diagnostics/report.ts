@@ -37,6 +37,8 @@ export type PanelSource =
   | "rebase"
   | "remotes"
   | "submodules"
+  | "config"
+  | "exclude"
   | "conflict"
   | "suspects"
   | "fleet";

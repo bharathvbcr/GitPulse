@@ -28,7 +28,7 @@
 //! all behind the repository trust gate (`repository_trust::require`) and
 //! `harness::guard_command` (for git mutations). Four tools act on the running
 //! app over its single-instance mailbox: `waylode_browser_open` opens a
-//! Browser session on a loopback URL in a trusted repository's dock, and
+//! Browser session on a web page in a trusted repository's dock, and
 //! `waylode_terminal_spawn`, `waylode_terminal_open_file`, and
 //! `waylode_terminal_send` drive Option A parent->child terminal sessions and
 //! split file panes authenticated by `GITPULSE_SESSION_TOKEN`. Destructive tools (`waylode_delete_task`,
@@ -93,6 +93,7 @@ pub mod validate;
 #[cfg(all(test, unix))]
 mod worktree_seed_tests;
 
+use crate::harness::{HostCommand, HostRoute, McpTool};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -356,6 +357,8 @@ struct PruneOutcome {
     status: &'static str,
     reason: Option<String>,
     branch_deleted: Option<bool>,
+    /// Where the commit of a branch is kept that git itself would not have deleted.
+    backup_ref: Option<String>,
     reaped: Vec<i32>,
     /// Processes the reaper leaves running (agent sessions, interactive
     /// shells, supervisor-owned launches), still working in the worktree.
@@ -369,6 +372,7 @@ impl PruneOutcome {
             status,
             reason,
             branch_deleted: None,
+            backup_ref: None,
             reaped: Vec::new(),
             spared: Vec::new(),
             cleanup_error: None,
@@ -377,13 +381,52 @@ impl PruneOutcome {
 }
 
 /// What one `waylode_worktree_prune` call reads once for every worktree it
-/// judges: the repository's anchor, its default branch, and its locked-in
-/// branches (or why they could not be read).
+/// judges: the repository's anchor and its default branch.
 #[derive(Clone, Copy)]
 struct PruneContext<'a> {
     anchor: &'a std::path::Path,
     default_base: &'a str,
-    locked: Result<&'a std::collections::HashSet<String>, &'a str>,
+}
+
+/// Deletes the branch of a pruned worktree. When its commit is not in the default
+/// branch's history, only our own check says that it is integrated, so the commit is
+/// kept under a ref first, whose name goes to `backup_ref`. No ref, no deletion.
+/// `Ok` can carry a note about a commit made meanwhile.
+fn delete_pruned_branch(
+    repo_path: &str,
+    ctx: PruneContext<'_>,
+    route: HostRoute,
+    branch: &str,
+    backup_ref: &mut Option<String>,
+) -> Result<Option<String>, CommandError> {
+    let tip = crate::engine::git_cli::git_text(
+        ctx.anchor,
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+    )?;
+    let tip = tip.trim();
+    let in_history = crate::engine::git_cli::git_captured(
+        ctx.anchor,
+        &["merge-base", "--is-ancestor", tip, ctx.default_base],
+    )
+    .is_ok_and(|run| run.status_code == 0);
+    if !in_history {
+        let kept_at = crate::engine::worktree::create_branch_backup_ref(
+            ctx.anchor,
+            branch,
+            tip,
+            &mut |argv| {
+                route
+                    .guard(repo_path, argv)
+                    .map(drop)
+                    .map_err(CommandError::plain)
+            },
+        )
+        .map_err(|e| e.wrap(|e| format!("its commit could not be kept under a ref: {e}")))?;
+        *backup_ref = Some(kept_at);
+    }
+    crate::harness::guard_command(repo_path, &["git", "branch", "-D", branch])
+        .map_err(|e| CommandError::plain(format!("refused by the command gate: {e}")))?;
+    crate::engine::GitWriter::delete_landed_branch(repo_path, branch, true, tip)
 }
 
 fn prune_one(
@@ -397,7 +440,6 @@ fn prune_one(
     let PruneContext {
         anchor,
         default_base,
-        locked,
     } = ctx;
     let skipped = |reason: String| PruneOutcome::new("skipped", Some(reason));
     // First, and whatever `force` says: an agent working in the lane (a lane
@@ -408,19 +450,13 @@ fn prune_one(
     {
         return skipped(reason);
     }
-    // A locked-in branch (`gitpulse.lockedBranch`, `archive/`) keeps its
-    // worktree, `force` or not; when that list cannot be read, every branch does.
-    if let Some(branch) = wt.branch.as_deref() {
-        match locked {
-            Err(e) => return skipped(format!("could not read the locked-in branches: {e}")),
-            Ok(set) if set.contains(&format!("refs/heads/{branch}")) => {
-                return skipped(format!(
-                    "branch {branch} is locked-in ({} or archive/), so it is never pruned",
-                    crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
-                ))
-            }
-            Ok(_) => {}
-        }
+    // A branch that may not be deleted (locked-in, protected by
+    // `.waylode/ci.toml`, or its protection unreadable) keeps its worktree,
+    // `force` or not.
+    if let Some(reason) = wt.branch.as_deref().and_then(|branch| {
+        crate::harness::branch_protection::lane_hold(std::path::Path::new(repo_path), branch)
+    }) {
+        return skipped(reason);
     }
     if !force {
         // A check that could not run is a skip with its error, never a pass.
@@ -453,8 +489,8 @@ fn prune_one(
         }
     }
     let remove_argv = crate::engine::worktree::remove_worktree_argv(&wt.path, force);
-    let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
-    if let Err(e) = crate::harness::guard_command(repo_path, &remove_refs) {
+    let route = HostRoute::tool(McpTool::WorktreePrune, force);
+    if let Err(e) = route.guard(repo_path, &remove_argv.line()) {
         return PruneOutcome::new("failed", Some(format!("refused by the command gate: {e}")));
     }
     let mut reaped = Vec::new();
@@ -503,19 +539,15 @@ fn prune_one(
     out.reaped = reaped;
     out.cleanup_error = removal.cleanup_error;
     if let Some(br) = wt.branch.as_deref() {
-        let deleted = crate::harness::guard_command(repo_path, &["git", "branch", "-D", br])
-            .map_err(|e| format!("refused by the command gate: {e}"))
-            .and_then(|_| {
-                crate::engine::git_cli::git_text(anchor, &["branch", "-D", br])
-                    .map(drop)
-                    .map_err(|e| e.message().to_string())
-            });
-        match deleted {
-            Ok(()) => out.branch_deleted = Some(true),
+        match delete_pruned_branch(repo_path, ctx, route, br, &mut out.backup_ref) {
+            Ok(later) => {
+                out.branch_deleted = Some(true);
+                out.reason = later;
+            }
             Err(reason) => {
                 out.status = "removed_branch_kept";
                 out.branch_deleted = Some(false);
-                out.reason = Some(format!("branch {br} was kept: {reason}"));
+                out.reason = Some(format!("branch {br} was kept: {}", reason.message()));
             }
         }
     }
@@ -704,7 +736,7 @@ tool_args! {
         repo_path: String = repo_spec(),
         worktree_path: Option<String> = path_spec("Worktree to describe; defaults to repo_path"),
         include_blast: Option<bool> = Spec::flag(
-            "When true, compute a bounded DevMap symbol blast summary and index freshness status for this worktree (default false; omitted or false runs zero DevMap queries)",
+            "When true, also include the legacy `blast` projection derived from the single bounded hunk-seeded DevMap `impact` probe (default false; `impact` and `impact.freshness` always run once without extra DevMap queries)",
         ),
     }
 }
@@ -1088,7 +1120,7 @@ tool_args! {
     struct BrowserOpenArgs {
         repo_path: String = repo_spec(),
         url: String = Spec::bytes(
-            "A local dev server URL: http or https to localhost, 127.0.0.0/8 or [::1]",
+            "The http or https address to open; only localhost, 127.0.0.0/8 or [::1] when the person limited browser sessions to local addresses",
             1,
             crate::browser::MAX_URL_CHARS,
         ),
@@ -2524,7 +2556,7 @@ tool_args! {
             "Overwrite uncommitted changes in the worktree (default false)",
         ),
         op_snapshot_ref: Option<String> = Spec::bytes(
-            "Op snapshot ref (refs/gitpulse/ops/<seq>) or numeric seq to atomically undo via CAS",
+            "Always refused: undoing a whole operation is left to a person, in the Waylode app under HEAD moves",
             1,
             256,
         ),
@@ -2977,6 +3009,19 @@ tool_args! {
     }
 }
 
+tool_args! {
+    struct BestOfNListArgs {
+        repo_path: String = repo_spec(),
+    }
+}
+
+tool_args! {
+    struct BestOfNRaceArgs {
+        repo_path: String = repo_spec(),
+        race_id: String = Spec::bytes("Best-of-N race identifier", 1, 128),
+    }
+}
+
 fn awake_sudoers_output_schema() -> Value {
     let mut props = serde_json::Map::new();
     for (k, v) in [
@@ -3277,10 +3322,10 @@ fn ok_error_output(extra: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": names })
 }
 
-/// Opt-in bounded DevMap blast summary returned inside `waylode_change_context`
-/// when `include_blast: true`.
-fn change_context_blast_output() -> Value {
-    let freshness = json!({
+/// DevMap index freshness schema shared by `impact.freshness` and the legacy
+/// `blast.freshness` projection inside `waylode_change_context`.
+fn change_context_blast_freshness_output() -> Value {
+    json!({
         "type": "object",
         "properties": {
             "available": { "type": "boolean" },
@@ -3300,10 +3345,15 @@ fn change_context_blast_output() -> Value {
             "pending_count",
             "generation_id"
         ]
-    });
+    })
+}
+
+/// Legacy bounded DevMap blast projection returned inside
+/// `waylode_change_context` when `include_blast: true`.
+fn change_context_blast_output() -> Value {
     json!({
         "type": "object",
-        "description": "Opt-in bounded DevMap blast summary (`complete`, `unattributed`, impacted symbols, affected tests, and index `freshness`). Present only when `include_blast: true` and the store is available.",
+        "description": "Legacy bounded DevMap blast projection (`complete`, `unattributed`, impacted symbols, affected tests, and index `freshness`) derived from `impact` without extra DevMap queries. Present only when `include_blast: true` and the store is available.",
         "properties": {
             "change": { "type": "string" },
             "complete": { "type": "boolean" },
@@ -3315,7 +3365,7 @@ fn change_context_blast_output() -> Value {
             "unattributed": { "type": "array" },
             "affected_tests": { "type": "array" },
             "walk_incomplete": { "type": "string" },
-            "freshness": freshness
+            "freshness": change_context_blast_freshness_output()
         },
         "required": [
             "change",
@@ -3624,7 +3674,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_merge_conflicts",
             "Merge conflicts between worktrees",
-            "Would the checkouts' committed work merge? For each pair of worktrees whose HEAD commits differ (detached ones included), an inverted index over `git diff-tree` relative to a verified common base filters provably path-disjoint pairs (counted in `disjoint_skipped`), and `git merge-tree --write-tree` computes the merge for every overlapping or unfilterable pair, which survives a commit where `waylode_collision_risk` (uncommitted files only) does not. Each pair's `verdict.state` is `clean`, `conflict` with `paths` (the first 200 of `paths_total`; a path is UTF-8 text as it is, a byte that is not UTF-8 is a three-digit octal escape such as `\\377`, and a backslash is doubled, so two different paths are never the same string), or `unknown` with a `reason` (a git failure, unrelated histories, a deadline, a git older than 2.38, a partial clone): an unknown pair is never clean. At most 1024 candidate pairs are merged: above that `ok` is false, `truncated` is true, `pairs_total` is how many distinct-HEAD pairs there were, `disjoint_skipped` is how many were proven path-disjoint, and `pairs_checked` is how many were merged, so the counts are a floor. `ok` is true only when every checked pair was `clean` or `conflict`: any `unknown` pair makes it false, with `error` naming how many (and `deferred` with `retry_after_ms` when each was the spawn gate deferring under load). Worktrees on the very same commit need no merge and are counted in `same_head_pairs`. Read-only: the merge writes its trees and blobs to a scratch object directory that is deleted afterwards (the repository reads through it as an alternate), so no ref, index, working-tree file or repository object is written.",
+            "Would the checkouts' committed work merge? For each pair of worktrees whose HEAD commits differ (detached ones included), an inverted index over `git diff-tree` relative to a verified common base filters provably path-disjoint pairs (counted in `disjoint_skipped`), and every other pair gets the verdict `git merge-tree` gives: files both sides changed are merged by git once however many pairs share them, and a pair that takes more than that is merged whole. The answer survives a commit where `waylode_collision_risk` (uncommitted files only) does not. `items` lists the pairs that do not merge cleanly, and `clean` only counts the ones that do: a pair that is not listed merges cleanly, shares no changed path, or is on the same commit, provided `truncated` is false and the list was not cut to fit the reply. Each listed pair's `verdict.state` is `conflict` with `paths` (the first 200 of `paths_total`; a path is UTF-8 text as it is, a byte that is not UTF-8 is a three-digit octal escape such as `\\377`, and a backslash is doubled, so two different paths are never the same string), or `unknown` with a `reason` (a git failure, unrelated histories, a deadline, a git older than 2.38, a partial clone): an unknown pair is never clean. At most 8128 candidate pairs, every pair of 128 checkouts, are answered: above that `ok` is false, `truncated` is true, `pairs_total` is how many distinct-HEAD pairs there were, `disjoint_skipped` is how many were proven path-disjoint, and `pairs_checked` is how many were looked at, so the counts are a floor. `not_tried` is how many of the `unknown` pairs the time ran out for before a merge began; what was worked out is kept in memory, so asking again goes on from there. Fetched pull requests are included, newest first, except those the default branch already contains. `ok` is true only when every checked pair was `clean` or `conflict`: any `unknown` pair makes it false, with `error` naming how many (and `deferred` with `retry_after_ms` when each was the spawn gate deferring under load). Worktrees on the very same commit need no merge and are counted in `same_head_pairs`. Read-only: the merge writes its trees and blobs to a scratch object directory that is deleted afterwards (the repository reads through it as an alternate), so no ref, index, working-tree file or repository object is written.",
             RepoArgs::properties(),
             &RepoArgs::required(),
             ok_error_output(
@@ -3632,6 +3682,7 @@ fn build_tools() -> Vec<Value> {
                     "worktrees": { "type": "integer" },
                     "pairs_total": { "type": "integer" },
                     "pairs_checked": { "type": "integer" },
+                    "not_tried": { "type": "integer" },
                     "disjoint_skipped": { "type": "integer" },
                     "same_head_pairs": { "type": "integer" },
                     "clean": { "type": "integer" },
@@ -3652,9 +3703,8 @@ fn build_tools() -> Vec<Value> {
                                     "properties": {
                                         "state": {
                                             "type": "string",
-                                            "enum": ["clean", "conflict", "unknown"]
+                                            "enum": ["conflict", "unknown"]
                                         },
-                                        "tree": { "type": "string" },
                                         "paths": {
                                             "type": "array",
                                             "items": { "type": "string" },
@@ -3673,7 +3723,7 @@ fn build_tools() -> Vec<Value> {
                     "retry_after_ms": retry_after_property()
                 }),
                 &[
-                    "worktrees", "pairs_total", "pairs_checked", "disjoint_skipped",
+                    "worktrees", "pairs_total", "pairs_checked", "not_tried", "disjoint_skipped",
                     "same_head_pairs", "clean", "conflict", "unknown", "truncated", "items",
                 ],
             ),
@@ -3681,7 +3731,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_change_context",
             "Change context",
-            "In-flight context for one worktree: branch, dirty files, parked merge/rebase, bound task, collisions that involve it, and an optional bounded DevMap blast summary when `include_blast: true`.",
+            "In-flight context for one worktree: branch, dirty files, parked merge/rebase, bound task, collisions that involve it, a bounded hunk-seeded DevMap `impact` summary with index freshness, and an optional legacy `blast` projection when `include_blast: true`.",
             ChangeContextArgs::properties(),
             &ChangeContextArgs::required(),
             json!({
@@ -3706,7 +3756,7 @@ fn build_tools() -> Vec<Value> {
                     },
                     "impact": {
                         "type": ["object", "null"],
-                        "description": "Bounded DevMap blast impact summary for this worktree's dirty or branch changes, or null when `impact_ok` is false.",
+                        "description": "Bounded hunk-seeded DevMap blast impact summary and index freshness for this worktree's dirty or branch changes, or null when `impact_ok` is false.",
                         "properties": {
                             "change": { "type": "string" },
                             "complete": { "type": "boolean" },
@@ -3721,7 +3771,8 @@ fn build_tools() -> Vec<Value> {
                             "unattributed": { "type": "array" },
                             "walk_incomplete": { "type": "string" },
                             "indexed_head": { "type": "string" },
-                            "stacked_overlay": { "type": "boolean" }
+                            "stacked_overlay": { "type": "boolean" },
+                            "freshness": change_context_blast_freshness_output()
                         }
                     },
                     "impact_ok": { "type": "boolean" },
@@ -4134,6 +4185,7 @@ fn build_tools() -> Vec<Value> {
                                 "status": { "type": "string", "enum": ["removed", "would_remove", "removed_branch_kept", "skipped", "failed"] },
                                 "reason": { "type": ["string", "null"] },
                                 "branch_deleted": { "type": ["boolean", "null"] },
+                                "backup_ref": { "type": ["string", "null"], "description": "The ref that keeps the commit of a deleted branch whose commit is not in the default branch's history" },
                                 "reaped_pids": { "type": "array", "items": { "type": "integer" } },
                                 "spared_pids": { "type": "array", "items": { "type": "integer" }, "description": "Processes the reaper leaves running (agent sessions, interactive shells, supervisor-owned launches) that still work in the worktree; any of them keeps the worktree and its branch" },
                                 "cleanup_error": { "type": ["string", "null"] }
@@ -4265,8 +4317,8 @@ fn build_tools() -> Vec<Value> {
         ),
         mutating_tool(
             "waylode_browser_open",
-            "Open a browser session on a local dev server",
-            "Ask the running GitPulse (macOS) to open a Browser session on a loopback URL (localhost, 127.0.0.0/8, [::1]) in this repository's terminal dock, for the person to see the page; a session already on that URL is brought forward instead of opened again. GitPulse and the repository come to the front. Opens only: it cannot read, drive or close the page. Refused when GitPulse is not running, the repository is not trusted, or the URL is not loopback",
+            "Open a browser session on a web page",
+            "Ask the running GitPulse (macOS) to open a Browser session on an http or https address (a local dev server or a website) in this repository's terminal dock, for the person to see the page; a session already on that URL is brought forward instead of opened again. GitPulse and the repository come to the front. Opens only: it cannot read, drive or close the page. Refused when GitPulse is not running, the repository is not trusted, or the person limited browser sessions to local addresses and the URL is not one",
             BrowserOpenArgs::properties(),
             &BrowserOpenArgs::required(),
             json!({
@@ -4311,7 +4363,12 @@ fn build_tools() -> Vec<Value> {
                     "refused": { "type": "boolean" },
                     "code": { "type": "string" },
                     "reason": { "type": "string" },
-                    "preflight": { "type": "object" }
+                    "preflight": {
+                        "type": "object",
+                        "properties": {
+                            "claim_hits": { "type": "array", "items": { "type": "object" } }
+                        }
+                    }
                 },
                 "required": ["ok"]
             }),
@@ -5125,7 +5182,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_claim_transfer",
             "Atomically transfer file and symbol claims between peers",
-            "Move file and symbol claims from from_peer to to_peer across lanes/claims.json and file-claims.jsonl in a single atomic transition, returning dirty_files_warning when transferred paths hold uncommitted edits",
+            "Move file and symbol claims from from_peer to to_peer across lanes/claims.json and file-claims.jsonl in a single atomic transition, returning dirty_files_warning when transferred paths hold uncommitted edits, or with one line saying that they could not be checked",
             ClaimTransferArgs::properties(),
             &ClaimTransferArgs::required(),
             json!({
@@ -5576,10 +5633,10 @@ fn build_tools() -> Vec<Value> {
                 "required": ["ok", "repo_path", "default_branch", "total_branches", "truncated", "nodes"]
             }),
         ),
-        mutating_tool(
+        tool(
             "waylode_stack_restack",
-            "Restack a stacked branch onto its updated parent",
-            "Policy-gated branch restack under the repository mutation lock: computes the fork point (or uses explicit fork_point), checks harness::guard_command, and replays the branch onto `onto` via GitWriter::execute_restack",
+            "Propose restacking a stacked branch onto its updated parent",
+            "Proposal only: changes nothing. Computes the fork point (or uses explicit fork_point) and answers with the branches a restack onto `onto` would move, with everything stacked above `branch`, the ones it would leave where they are, and why. `warnings` names commits that would not be copied and signatures that would be lost: show them to the person. To run it, the person pastes `proposal` into \"Restack onto…\" in Waylode's Stack view; an agent cannot. An error is the reason the restack would be refused, such as a merge commit, a locked branch, a branch that is already pushed, or a Git older than 2.53",
             StackRestackArgs::properties(),
             &StackRestackArgs::required(),
             json!({
@@ -5590,16 +5647,40 @@ fn build_tools() -> Vec<Value> {
                     "branch": { "type": "string" },
                     "onto": { "type": "string" },
                     "upstream": { "type": "string" },
+                    "changed": { "type": "boolean" },
+                    "proposal": { "type": ["string", "null"] },
+                    "would_move": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "branch": { "type": "string" },
+                                "old_tip": { "type": "string" }
+                            },
+                            "required": ["branch", "old_tip"]
+                        }
+                    },
+                    "left_out": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "branch": { "type": "string" },
+                                "why": { "type": "string" }
+                            },
+                            "required": ["branch", "why"]
+                        }
+                    },
+                    "warnings": { "type": "array", "items": { "type": "string" } },
                     "output": { "type": "string" }
                 },
-                "required": ["ok", "repo_path", "branch", "onto", "upstream", "output"]
+                "required": ["ok", "repo_path", "branch", "onto", "upstream", "changed", "proposal", "would_move", "left_out", "warnings", "output"]
             }),
-            false,
         ),
         destructive_tool(
             "waylode_checkpoint_restore",
-            "Restore a turn checkpoint or undo a Git op snapshot",
-            "Restore a worktree's tracked tree and index to a refs/gitpulse/turns/... turn checkpoint (recording a pre-restore op snapshot first), list recent refs/gitpulse/ops/* op snapshots (list_op_snapshots: true), or atomically undo an op snapshot via CAS (op_snapshot_ref). Refuses dirty worktrees unless force: true",
+            "Restore a turn checkpoint or list Git op snapshots",
+            "Restore a worktree's tracked tree and index to a refs/gitpulse/turns/... turn checkpoint (recording a pre-restore op snapshot first), or list recent refs/gitpulse/ops/* op snapshots (list_op_snapshots: true). Undoing a whole operation from one moves every branch, so Waylode refuses it here, with or without force: a person does it in the Waylode app, under HEAD moves. Refuses dirty worktrees unless force: true",
             CheckpointRestoreArgs::properties(),
             &CheckpointRestoreArgs::required(),
             json!({
@@ -5607,7 +5688,7 @@ fn build_tools() -> Vec<Value> {
                 "properties": {
                     "ok": { "type": "boolean" },
                     "repo_path": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["turn_checkpoint_restore", "op_snapshot_list", "op_snapshot_undo"] },
+                    "mode": { "type": "string", "enum": ["turn_checkpoint_restore", "op_snapshot_list"] },
                     "restore": { "type": ["object", "null"] },
                     "op_snapshots": { "type": ["array", "null"] },
                     "op_undo": { "type": ["object", "null"] }
@@ -6106,6 +6187,34 @@ fn build_tools() -> Vec<Value> {
                 "required": ["ok", "repo_path", "plan_hash", "approval_receipt", "executed_count", "skipped_count", "actions"]
             }),
         ),
+        tool(
+            "waylode_best_of_n_list",
+            "List Best-of-N races",
+            "List Best-of-N candidate races for a trusted repository via the running headless Waylode daemon (`wayloded --listen`). Returns a clear error when the daemon is unavailable.",
+            BestOfNListArgs::properties(),
+            &BestOfNListArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "races": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["races"]
+            }),
+        ),
+        tool(
+            "waylode_best_of_n_compare",
+            "Compare Best-of-N candidates",
+            "Compare candidates in a Best-of-N race via the headless Waylode daemon, including ephemeral quarantined dirty-worktree churn metrics, verification status, and optional double-gated patch-fusion readiness.",
+            BestOfNRaceArgs::properties(),
+            &BestOfNRaceArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "comparison": { "type": "object" }
+                },
+                "required": ["comparison"]
+            }),
+        ),
     ];
     tools.extend(devmap_parity::tool_definitions());
     tools
@@ -6130,7 +6239,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (103 canonical tools by default: 90 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (105 canonical tools by default: 92 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -6532,9 +6641,36 @@ fn resolve_orchestrate_context_by(
     }
 }
 
+/// What a terminal orchestration tool answers where there is none.
+const TERMINALS_UNSUPPORTED: &str =
+    "Terminal orchestration over the desktop mailbox is available on macOS only for now";
+
+#[cfg(test)]
+thread_local! {
+    /// Answers this thread's calls as a system without terminal orchestration
+    /// does, so that a Mac tests those answers too.
+    static TERMINALS_MISSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Refuses where terminal orchestration does not exist. Asked once the
+/// repository is trusted and before anything else a call can be refused for:
+/// nobody there can act on a conflict or a missing session.
+fn require_terminals() -> Result<(), String> {
+    #[cfg(test)]
+    if TERMINALS_MISSING.with(std::cell::Cell::get) {
+        return Err(TERMINALS_UNSUPPORTED.to_string());
+    }
+    if cfg!(target_os = "macos") {
+        Ok(())
+    } else {
+        Err(TERMINALS_UNSUPPORTED.to_string())
+    }
+}
+
 fn ask_app_to_orchestrate(
     call: crate::terminal::orchestrate::OrchestrateCall,
 ) -> Result<Value, String> {
+    require_terminals()?;
     #[cfg(target_os = "macos")]
     {
         static NEXT_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -6585,10 +6721,7 @@ fn ask_app_to_orchestrate(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = call;
-        Err(
-            "Terminal orchestration over the desktop mailbox is available on macOS only for now"
-                .to_string(),
-        )
+        Err(TERMINALS_UNSUPPORTED.to_string())
     }
 }
 
@@ -6609,6 +6742,14 @@ pub fn canonical_tool_name(name: &str) -> std::borrow::Cow<'_, str> {
         Some(rest) if !rest.is_empty() => std::borrow::Cow::Owned(format!("{TOOL_PREFIX}{rest}")),
         _ => std::borrow::Cow::Borrowed(name),
     }
+}
+
+/// The refusal for a name that would start, verify, decide or record a
+/// Best-of-N race. No such tool is listed; a caller that names one is told whose
+/// step it is instead of "unknown tool". `name` is canonical.
+pub fn person_only_refusal(name: &str) -> Option<String> {
+    name.strip_prefix("waylode_best_of_n_")
+        .and_then(crate::engine::best_of_n::person_only_race_refusal)
 }
 
 /// The tools whose `status` argument names a board column. An agent written
@@ -6641,6 +6782,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
     // later would let an aliased call past it.
     let canonical = canonical_tool_name(requested);
     let name = canonical.as_ref();
+    if let Some(refusal) = person_only_refusal(name) {
+        return Err(refusal);
+    }
     if let Some(refusal) = crate::tool_config::mcp_tool_refusal(name) {
         return Err(refusal);
     }
@@ -6959,8 +7103,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 a.base.as_deref(),
                 false,
             );
-            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            crate::harness::guard_command(&a.repo_path, &argv_refs)?;
+            let route = HostRoute::tool(McpTool::WorktreeCreate, false);
+            route.guard(&a.repo_path, &argv.line())?;
             // The command is judged before anything exists, so a refusal
             // leaves no worktree, branch or cache behind.
             #[cfg(unix)]
@@ -6984,7 +7128,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             }
 
             let mut gate = |args: &crate::harness::GateArgv<'_>| -> Result<(), CommandError> {
-                crate::harness::guard_argv(&a.repo_path, args)
+                route
+                    .guard(&a.repo_path, args)
                     .map(|_| ())
                     .map_err(CommandError::plain)
             };
@@ -7188,8 +7333,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     a.base.as_deref(),
                     false,
                 );
-                let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                crate::harness::guard_command(&a.repo_path, &argv_refs)?;
+                HostRoute::tool(McpTool::WorktreeSwitch, false)
+                    .guard(&a.repo_path, &argv.line())?;
                 crate::engine::worktree::ensure_gitpulse_lane_excluded(std::path::Path::new(
                     &a.repo_path,
                 ))
@@ -7353,8 +7498,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .unwrap_or_else(|| "main".to_string());
             let worktrees = crate::engine::worktree::list_worktrees(&a.repo_path)
                 .map_err(CommandError::into_message)?;
-            let locked = crate::engine::deadbranch::locked_in_refs(&anchor, &[])
-                .map_err(CommandError::into_message);
             let mut pruned = Vec::new();
             let mut all_reaped = Vec::new();
             let mut outcomes = Vec::new();
@@ -7376,7 +7519,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     PruneContext {
                         anchor: &anchor,
                         default_base: &default_base,
-                        locked: locked.as_ref().map_err(String::as_str),
                     },
                     &wt,
                     force,
@@ -7399,6 +7541,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "status": outcome.status,
                     "reason": outcome.reason,
                     "branch_deleted": outcome.branch_deleted,
+                    "backup_ref": outcome.backup_ref,
                     "reaped_pids": outcome.reaped,
                     "spared_pids": outcome.spared,
                     "cleanup_error": outcome.cleanup_error
@@ -7416,7 +7559,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: WorktreeMergeArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
-            let res = crate::engine::worktree::merge_worktree_pipeline(
+            let res = crate::engine::worktree::merge_worktree_pipeline_on(
+                HostRoute::tool(McpTool::WorktreeMerge, false),
                 &a.repo_path,
                 &a.source_branch,
                 a.target_branch.as_deref(),
@@ -7445,8 +7589,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .map_err(CommandError::into_message)?;
             }
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let session = a2a::require_claims_owner(&a.repo_path, &a.agent_id)?;
             let (claim, claim_conflicts) =
-                crate::engine::agent_bus::register_or_update_lane_with_conflicts(
+                crate::engine::agent_bus::register_or_update_lane_with_owner(
                     &a.repo_path,
                     &a.agent_id,
                     &a.branch,
@@ -7454,6 +7599,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     a.sparse_cone.as_deref().unwrap_or(&[]),
                     a.claimed_files.as_deref().unwrap_or(&[]),
                     a.claimed_symbols.as_deref().unwrap_or(&[]),
+                    None,
+                    None,
+                    session.as_deref(),
                 )
                 .map_err(CommandError::into_message)?;
             #[cfg(feature = "research-watchdog")]
@@ -7469,6 +7617,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_claims_owner(&a.repo_path, &a.agent_id)?;
             let released = crate::engine::agent_bus::release_lane(&a.repo_path, &a.agent_id)
                 .map_err(CommandError::into_message)?;
             Ok(json!({
@@ -7482,6 +7631,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("note");
             let message = crate::engine::agent_bus::post_thread_message(
                 &a.repo_path,
@@ -7513,7 +7663,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
                 .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
             let repo = root.to_string_lossy().into_owned();
-            let url = crate::browser::policy::check_loopback(a.url.trim())?.to_string();
+            let url =
+                crate::browser::policy::check_url(a.url.trim(), crate::browser::policy::reach())?
+                    .to_string();
             let profile = crate::browser::profile_dir()
                 .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
             crate::browser::ask_app_to_browse(&profile, &repo, &url)?;
@@ -7541,6 +7693,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             };
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            let trusted =
+                crate::repository_trust::TrustedRepoRoot::require(std::path::Path::new(&repo_path))
+                    .map_err(CommandError::into_message)?;
+            require_terminals()?;
             let mut extra_text = Vec::new();
             if let Some(ref p) = a.prompt {
                 extra_text.push(p.clone());
@@ -7561,6 +7717,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     target_branch: a.worktree_branch.clone(),
                     candidate_files: a.claimed_files.clone().unwrap_or_default(),
                     candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                    candidate_file_symbols: std::collections::BTreeMap::new(),
                     scope_source: crate::preflight_policy::PreflightScopeSource::default(),
                     exclude_agent_id: None,
                     exclude_session_id: caller_session_id.clone(),
@@ -7580,7 +7737,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .or_else(|| a.title.clone())
                     .unwrap_or_else(|| repo_path.clone()),
             };
-            if let Err(refusal) = coordinator.enforce_launch_gate(gate_req) {
+            if let Err(refusal) = coordinator.enforce_launch_gate(&trusted, gate_req) {
                 return Ok(json!({
                     "ok": false,
                     "refused": true,
@@ -7760,13 +7917,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
             if a.allow_repo_session.unwrap_or(false) {
-                if !cfg!(target_os = "macos") {
-                    return Err(
-                        "Terminal orchestration over the desktop mailbox is available on macOS only for now"
-                            .to_string(),
-                    );
-                }
+                require_terminals()?;
                 let op = if a.force_busy.unwrap_or(false) {
+                    a2a::refuse_forced_close(&repo_path, Some(a.child_session_id.trim()))?;
                     "teardown:terminal:force"
                 } else {
                     "teardown:terminal"
@@ -7828,6 +7981,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("ask");
             let effective_body =
                 if let Some(title) = a.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -7918,6 +8072,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let message = crate::engine::agent_bus::withdraw_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
@@ -7937,6 +8092,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let message = crate::engine::agent_bus::answer_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
@@ -7975,10 +8131,13 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             }))
         }
         "waylode_kickoff_agent" => {
-            let a: KickoffAgentArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
+            let mut a: KickoffAgentArgs = parse(name, arguments)?;
+            let trusted = crate::repository_trust::TrustedRepoRoot::require(std::path::Path::new(
+                &a.repo_path,
+            ))
+            .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             // Refuse before the lane claim, worktree creation, and task update below:
             // a kickoff that is refused at the post must not leave them behind.
             crate::engine::agent_bus::require_agent_sender(&a.from_agent)
@@ -7993,6 +8152,30 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 slug.truncate(64);
             }
             let thread_key = format!("handoff-{slug}");
+            let names_none = |list: &Option<Vec<String>>| list.as_ref().is_none_or(Vec::is_empty);
+            if names_none(&a.claimed_files) && names_none(&a.claimed_symbols) {
+                let (files, symbols) = a2a::claims_held_by(&a.repo_path, &a.to_agent)?;
+                a.claimed_files = Some(files);
+                a.claimed_symbols = Some(symbols);
+            }
+            let repeated = a2a::is_repeated_kickoff(
+                &a.repo_path,
+                &thread_key,
+                &a.from_agent,
+                &a.to_agent,
+                &branch,
+                (
+                    a.claimed_files.as_deref().unwrap_or(&[]),
+                    a.claimed_symbols.as_deref().unwrap_or(&[]),
+                ),
+            )?;
+            if !repeated {
+                a2a::refuse_replacing_claims(&a.repo_path, &a.to_agent)?;
+            }
+            // No session of the target runs with the claims it holds, so they are for this
+            // launch, unless another kickoff already launched it with them.
+            let own_claims = (repeated || !a2a::claims_are_launched(&a.repo_path, &a.to_agent)?)
+                .then(|| a.to_agent.clone());
             let instructions = a
                 .instructions
                 .as_deref()
@@ -8025,10 +8208,13 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     target_branch: Some(branch.clone()),
                     candidate_files: a.claimed_files.clone().unwrap_or_default(),
                     candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                    candidate_file_symbols: std::collections::BTreeMap::new(),
                     scope_source: crate::preflight_policy::PreflightScopeSource::default(),
-                    exclude_agent_id: Some(a.to_agent.clone()),
+                    exclude_agent_id: own_claims.clone(),
                     exclude_session_id: None,
-                    exclude_run_id: None,
+                    // A transferred claim is also recorded under the target's name as a
+                    // run, `run:<to_agent>`.
+                    exclude_run_id: own_claims,
                     isolate_worktree: a.isolate_worktree.unwrap_or(true),
                 },
                 task_id: Some(a.task_id.clone()),
@@ -8040,7 +8226,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 caller: "mcp.waylode_kickoff_agent".to_string(),
                 target_label: format!("{}:{}", a.task_id, branch),
             };
-            if let Err(refusal) = coordinator.enforce_launch_gate(gate_req) {
+            if let Err(refusal) = coordinator.enforce_launch_gate(&trusted, gate_req) {
                 return Ok(json!({
                     "ok": false,
                     "refused": true,
@@ -8100,8 +8286,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     let argv = crate::engine::worktree::add_worktree_argv(
                         target_str, new_br, start_pt, false,
                     );
-                    let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-                    crate::harness::guard_command(&a.repo_path, &argv_refs)?;
+                    HostRoute::tool(McpTool::KickoffAgent, false)
+                        .guard(&a.repo_path, &argv.line())?;
                     crate::engine::worktree::ensure_gitpulse_lane_excluded(repo_dir)
                         .map_err(CommandError::into_message)?;
                     let created_path = crate::engine::worktree::add_worktree(
@@ -8692,7 +8878,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
-            let output = crate::github::run_pr_action(&a.repo_path, &argv)
+            let output = crate::github::run_pr_action(&a.repo_path, &argv, None)
                 .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
@@ -8718,12 +8904,14 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 number: a.number,
                 verdict,
                 body: a.body.unwrap_or_default(),
+                commit_id: None,
+                comments: Vec::new(),
             };
             let argv = crate::github::pr_action_argv(&remote, &action, None)
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
-            let output = crate::github::run_pr_action(&a.repo_path, &argv)
+            let output = crate::github::run_pr_action(&a.repo_path, &argv, None)
                 .map_err(CommandError::into_message)?;
             crate::lappi::pr_triage::record_pr_triage_outcome(&a.repo_path, &action);
             Ok(json!({
@@ -8769,7 +8957,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
-            let output = crate::github::run_pr_action(&a.repo_path, &argv)
+            let output = crate::github::run_pr_action(&a.repo_path, &argv, None)
                 .map_err(CommandError::into_message)?;
             crate::lappi::pr_triage::record_pr_triage_outcome(&a.repo_path, &action);
             Ok(json!({
@@ -8902,8 +9090,66 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             serde_json::to_value(res)
                 .map_err(|e| format!("Failed to serialize PR execute result: {e}"))
         }
+        "waylode_best_of_n_list" => {
+            let a: BestOfNListArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            call_best_of_n_daemon(
+                "best_of_n.list",
+                json!({ "repo_path": a.repo_path }),
+                "races",
+            )
+        }
+        "waylode_best_of_n_compare" => {
+            let a: BestOfNRaceArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            call_best_of_n_daemon(
+                "best_of_n.compare",
+                json!({ "repo_path": a.repo_path, "race_id": a.race_id }),
+                "comparison",
+            )
+        }
         _ => Err(format!("Unknown tool: {requested}")),
     }
+}
+
+/// Asks the daemon and puts its reply under `key`, the one property the tool's
+/// `outputSchema` declares.
+fn call_best_of_n_daemon(method: &str, params: Value, key: &str) -> Result<Value, String> {
+    let reply = best_of_n_rpc(method, params)?;
+    Ok(json!({ key: reply }))
+}
+
+// A test's own daemon, answered in-process on the calling thread so no socket,
+// shared coordinator or agent CLI is involved.
+#[cfg(test)]
+thread_local! {
+    static BEST_OF_N_IN_PROCESS: std::cell::RefCell<Option<crate::daemon::DaemonConfig>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn best_of_n_rpc(method: &str, params: Value) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(config) = BEST_OF_N_IN_PROCESS.with(|slot| slot.borrow().clone()) {
+        let request = crate::daemon::protocol::RpcRequest {
+            protocol: Some(crate::daemon::protocol::PROTOCOL_VERSION.to_string()),
+            id: Value::from(1),
+            method: method.to_string(),
+            params,
+            timeout_ms: None,
+        };
+        let response =
+            crate::daemon::handlers::dispatch_request(request, &config, std::time::Instant::now())
+                .response;
+        return match response.error {
+            Some(err) => Err(format!("{} ({}): {}", err.kind, err.code, err.message)),
+            None => response
+                .result
+                .ok_or_else(|| "daemon returned neither result nor error".to_string()),
+        };
+    }
+    crate::daemon::call_daemon_rpc(method, params, None)
 }
 
 /// What a read or a write of a task that must already exist says when this
@@ -9258,6 +9504,33 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         );
     }
 
+    if force_busy && !dry_run {
+        let target = a
+            .terminal_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if mode == "idle_repo_sessions" {
+            a2a::refuse_forced_close(&a.repo_path, None)?;
+        } else if target.is_some() {
+            a2a::refuse_forced_close(&a.repo_path, target)?;
+        }
+    }
+    if !dry_run {
+        if let Some(pid) = a
+            .peer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if a.release_lane.unwrap_or(true) {
+                a2a::require_claims_owner(&a.repo_path, pid)?;
+            } else {
+                a2a::require_caller_is(&a.repo_path, pid)?;
+            }
+        }
+    }
+
     let repo_root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| a.repo_path.clone());
@@ -9382,6 +9655,7 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
 }
 
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
+    let route = HostRoute::tool(McpTool::WorktreeMergeBatch, false);
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     let repo =
@@ -9518,6 +9792,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
         req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
+        req.route = route;
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -9562,20 +9837,43 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     let mut backup_ref: Option<String> = None;
                     let mut note: Option<String> = None;
 
-                    if remove_worktrees {
+                    let kept = remove_worktrees
+                        .then(|| {
+                            crate::harness::branch_protection::lane_hold(
+                                std::path::Path::new(&a.repo_path),
+                                branch,
+                            )
+                        })
+                        .flatten();
+                    if kept.is_some() {
+                        note = kept;
+                    } else if remove_worktrees {
                         let mut safe_to_delete_branch = true;
+                        if let Err(moved) = crate::engine::GitWriter::landed_branch_unmoved(
+                            &repo,
+                            branch,
+                            &landed.source_oid,
+                        ) {
+                            note = Some(moved.into_message());
+                            safe_to_delete_branch = false;
+                        }
                         if let Some(wt_path) = lane
                             .worktree_path
                             .as_deref()
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| safe_to_delete_branch && !s.is_empty())
                         {
-                            if let Some(hold) = crate::engine::worktree::agent_hold(
-                                &a.repo_path,
-                                wt_path,
-                                Some(branch),
-                                true,
-                            ) {
+                            if let Some(hold) = crate::engine::worktree::not_the_lane_of(
+                                wt_path, branch,
+                            )
+                            .or_else(|| {
+                                crate::engine::worktree::agent_hold(
+                                    &a.repo_path,
+                                    wt_path,
+                                    Some(branch),
+                                    true,
+                                )
+                            }) {
                                 note = Some(hold);
                                 safe_to_delete_branch = false;
                             } else {
@@ -9592,13 +9890,19 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                                     let rm_argv = crate::engine::worktree::remove_worktree_argv(
                                         wt_path, false,
                                     );
-                                    let rm_refs: Vec<&str> =
-                                        rm_argv.iter().map(String::as_str).collect();
-                                    match crate::harness::guard_command(&a.repo_path, &rm_refs) {
-                                        Ok(_) => match crate::engine::worktree::remove_worktree(
+                                    match route.guard(&a.repo_path, &rm_argv.line()) {
+                                        // An agent's session is asked about above. This
+                                        // is anything else: a server, a shell, a build.
+                                        Ok(_) => match crate::engine::worktree::remove_worktree_after_check(
                                             &a.repo_path,
                                             wt_path,
-                                            false,
+                                            &mut |at| {
+                                                let at = std::path::Path::new(at);
+                                                match crate::engine::worktree::live_process_refusal(at) {
+                                                    Some(why) => Err(format!("The worktree was kept: {why}").into()),
+                                                    None => Ok(()),
+                                                }
+                                            },
                                         ) {
                                             Ok(_) => worktree_removed = true,
                                             Err(err) => {
@@ -9616,45 +9920,45 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         }
 
                         if safe_to_delete_branch {
-                            match crate::engine::worktree::check_branch_locked_in(&repo, branch) {
-                                Ok(Some(reason)) => {
-                                    note = Some(format!("branch kept: {reason}"));
+                            match crate::engine::worktree::create_branch_backup_ref(
+                                &repo,
+                                branch,
+                                &landed.source_oid,
+                                &mut |argv| {
+                                    route
+                                        .guard(&a.repo_path, argv)
+                                        .map(drop)
+                                        .map_err(CommandError::plain)
+                                },
+                            ) {
+                                Ok(ref_name) => {
+                                    backup_ref = Some(ref_name);
+                                    let deleted = crate::harness::guard_command(
+                                        &a.repo_path,
+                                        &["git", "branch", "-D", branch],
+                                    )
+                                    .and_then(|_| {
+                                        crate::engine::GitWriter::delete_landed_branch(
+                                            &a.repo_path,
+                                            branch,
+                                            true,
+                                            &landed.source_oid,
+                                        )
+                                        .map_err(CommandError::into_message)
+                                    });
+                                    match deleted {
+                                        Ok(later) => {
+                                            branch_deleted = true;
+                                            note = later;
+                                        }
+                                        Err(err) => note = Some(format!("branch kept: {err}")),
+                                    }
                                 }
                                 Err(err) => {
                                     note = Some(format!(
-                                        "branch kept: could not read locked branches: {}",
+                                        "branch kept: backup ref failed: {}",
                                         err.into_message()
                                     ));
-                                }
-                                Ok(None) => {
-                                    match crate::engine::worktree::create_branch_backup_ref(
-                                        &repo,
-                                        branch,
-                                        &landed.source_oid,
-                                    ) {
-                                        Ok(ref_name) => {
-                                            backup_ref = Some(ref_name);
-                                            if crate::harness::guard_command(
-                                                &a.repo_path,
-                                                &["git", "branch", "-D", branch],
-                                            )
-                                            .is_ok()
-                                                && crate::engine::git_cli::git_text(
-                                                    &repo,
-                                                    &["branch", "-D", branch],
-                                                )
-                                                .is_ok()
-                                            {
-                                                branch_deleted = true;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            note = Some(format!(
-                                                "branch kept: backup ref failed: {}",
-                                                err.into_message()
-                                            ));
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -9790,6 +10094,7 @@ fn handle_merge_queue_plan(a: MergeQueuePlanArgs) -> Result<Value, String> {
 }
 
 fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
+    let route = HostRoute::tool(McpTool::LandProposals, false);
     use crate::engine::land_proposals as lp;
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -9916,9 +10221,13 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                     .ok_or("action 'drop' requires ref_name or both branch and source_oid")?;
                 lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)?
             };
-            crate::harness::guard_command(&a.repo_path, &["git", "update-ref", "-d", &exact_ref])?;
-            let dropped =
-                lp::drop_proposal_by_ref(&repo, &exact_ref).map_err(CommandError::into_message)?;
+            let dropped = lp::drop_proposal_with_gate(&repo, &exact_ref, &mut |argv| {
+                route
+                    .guard(&a.repo_path, argv)
+                    .map(drop)
+                    .map_err(CommandError::plain)
+            })
+            .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
                 "action": "drop",
@@ -9965,7 +10274,12 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
             };
 
             let target_ref = format!("refs/heads/{target_branch}");
-            crate::harness::guard_command(&a.repo_path, &["git", "update-ref", &target_ref])?;
+            route.guard(
+                &a.repo_path,
+                &HostCommand::git(["update-ref"])
+                    .reference(&target_ref)
+                    .line(),
+            )?;
 
             let pkg = lp::read_proposal_by_ref(&repo, &exact_ref)
                 .map_err(CommandError::into_message)?
@@ -10093,6 +10407,7 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 commit_message: a.commit_message,
                 session: None,
                 resolver_session: None,
+                route,
                 cancel: None,
             }) {
                 Ok(outcome) => Ok(json!({
@@ -10134,17 +10449,21 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
     }
 }
 
-fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
-    // Owner decision (2026-11-30): a stack read answers for an inert
-    // repository. Everything below is a Git read (`list_branches`, the commit
-    // history, the config list: each admits `require_git_safe`) or the bounded
-    // plain read of `<common>/gitpulse/stacks.json`, which refuses a symlink or
-    // non-regular file and creates nothing. `waylode_stack_restack` writes and
-    // stays on `validate_repo`.
-    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
-        .map_err(CommandError::into_message)?;
-    let branches = crate::engine::GitReader::list_branches(&a.repo_path)
-        .map_err(CommandError::into_message)?;
+/// How many commits a stack is read from here.
+const STACK_COMMITS: usize = 500;
+
+/// The branch stack as this server reads it.
+struct StackRead {
+    nodes: Vec<crate::stack::StackedBranchNode>,
+    default_branch: String,
+    total_branches: usize,
+    /// There may be more commits than were read, and stacks further down.
+    cut_short: bool,
+}
+
+fn stack_for(repo_path: &str, repo: &std::path::Path) -> Result<StackRead, String> {
+    let branches =
+        crate::engine::GitReader::list_branches(repo_path).map_err(CommandError::into_message)?;
     let locals: Vec<_> = branches.iter().filter(|b| !b.is_remote).collect();
     let default_branch = locals
         .iter()
@@ -10157,26 +10476,52 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     for b in &locals {
         branch_tips.insert(b.name.clone(), b.tip_commit_id.clone());
     }
-    let raw_commits =
-        crate::engine::GitReader::read_commit_history(&a.repo_path, 500, None).unwrap_or_default();
+    // A repository without a branch has no history to read. Any other failure is one:
+    // "no commits" would read as "nothing is stacked".
+    let raw_commits = if locals.is_empty() {
+        Vec::new()
+    } else {
+        crate::engine::GitReader::read_commit_history(repo_path, STACK_COMMITS, None)
+            .map_err(CommandError::into_message)?
+    };
+    let cut_short = raw_commits.len() >= STACK_COMMITS;
     let mut commit_parents = std::collections::HashMap::new();
     for c in raw_commits {
         commit_parents.insert(c.id, c.parent_ids);
     }
 
-    let mut persisted_meta = crate::engine::git_reader::config_snapshot(&repo)
+    let mut persisted_meta = crate::engine::git_reader::config_snapshot(repo)
         .map(|cfg| crate::stack::parse_stack_metadata_from_config(&cfg))
-        .unwrap_or_default();
-    if let Ok(json_meta) = crate::engine::GitWriter::read_stack_metadata(&repo) {
-        persisted_meta.extend(json_meta);
-    }
+        .map_err(CommandError::into_message)?;
+    persisted_meta.extend(
+        crate::engine::GitWriter::read_stack_metadata(repo).map_err(CommandError::into_message)?,
+    );
 
-    let mut nodes = crate::stack::StackTreeEngine::build_stack_hierarchy_with_metadata(
+    let nodes = crate::stack::StackTreeEngine::build_stack_hierarchy_with_metadata(
         &branch_tips,
         &commit_parents,
         &default_branch,
         &persisted_meta,
     );
+    Ok(StackRead {
+        nodes,
+        default_branch,
+        total_branches: locals.len(),
+        cut_short,
+    })
+}
+
+fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
+    // Owner decision (2026-11-30): a stack read answers for an inert
+    // repository. Everything below is a Git read (`list_branches`, the commit
+    // history, the config list: each admits `require_git_safe`) or the bounded
+    // plain read of `<common>/gitpulse/stacks.json`, which refuses a symlink or
+    // non-regular file and creates nothing. `waylode_stack_restack` reads
+    // too, but was not part of that decision and still needs the approval.
+    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    let stack = stack_for(&a.repo_path, &repo)?;
+    let mut nodes = stack.nodes;
 
     if let Some(filter_branch) = a.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -10206,17 +10551,20 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
         nodes.retain(|n| keep.contains(&n.branch_name));
     }
 
-    let total_branches = locals.len();
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
-        "default_branch": default_branch,
-        "total_branches": total_branches,
+        "default_branch": stack.default_branch,
+        "total_branches": stack.total_branches,
         "truncated": false,
         "nodes": nodes,
     }))
 }
 
+/// Answers with what a restack would do, and with the line the person pastes to do
+/// it. An agent does not rewrite branches here, and when it is refused it gets the
+/// reason without the commands a person could use instead. It is read-only, and
+/// needs the repository approved as it did when it wrote.
 fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -10224,46 +10572,85 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
         crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
     crate::engine::git_writer::validate_ref_name(&a.branch).map_err(CommandError::into_message)?;
     crate::engine::git_writer::validate_ref_name(&a.onto).map_err(CommandError::into_message)?;
-
-    let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
-    let _guard = repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let upstream = crate::engine::GitWriter::prepare_restack(
+    let read = stack_for(&a.repo_path, &repo)?;
+    let breadcrumb =
+        crate::stack::StackTreeEngine::get_ancestry_breadcrumbs(&read.nodes, &a.branch);
+    let stack = crate::stack::StackHierarchyPayload {
+        nodes: read.nodes,
+        default_branch: read.default_branch,
+        breadcrumb,
+        unresolved_branches: 0,
+        walk_incomplete: read.cut_short,
+    };
+    // What the person's dialog plans too, with everything stacked above.
+    let plans = crate::engine::stack_restack::plan_with_above(
         &repo,
+        &stack,
         &a.branch,
         &a.onto,
         a.fork_point.as_deref(),
     )
-    .map_err(CommandError::into_message)?;
-    let planned = [
-        "git",
-        "rebase",
-        "--onto",
-        a.onto.as_str(),
-        upstream.as_str(),
-        a.branch.as_str(),
-    ];
-    crate::harness::guard_command(&a.repo_path, &planned)?;
-    let output = crate::engine::GitWriter::execute_restack(&repo, &a.branch, &a.onto, &upstream)
-        .map_err(CommandError::into_message)?;
-
+    .map_err(|refused| crate::engine::restack_facts::reason_only(&refused.into_message()))?;
+    let mut warnings: Vec<String> = plans
+        .iter()
+        .filter(|plan| plan.only_moves_along())
+        .map(|plan| {
+            format!(
+                "'{}' has nothing of its own and would become the same as '{}'. If it is a \
+                 backup, it no longer keeps the old version afterwards.",
+                plan.branch, plan.onto
+            )
+        })
+        .collect();
+    for warning in plans.iter().flat_map(|plan| &plan.warnings) {
+        if !warnings.contains(warning) {
+            warnings.push(warning.clone());
+        }
+    }
+    let would_move: Vec<_> = plans.iter().flat_map(|plan| &plan.moves).collect();
+    let left_out: Vec<_> = plans.iter().flat_map(|plan| &plan.left_out).collect();
+    let base = &plans[0].base;
+    let proposal =
+        (!would_move.is_empty()).then(|| format!("{} onto {} after {base}", a.branch, a.onto));
+    let output = match &proposal {
+        None => format!("Nothing to do: '{}' is already on '{}'.", a.branch, a.onto),
+        Some(line) => {
+            let names: Vec<&str> = would_move.iter().map(|step| step.branch.as_str()).collect();
+            format!(
+                "Nothing was changed. This would move {}. To do it, the person opens the Stack \
+                 view in Waylode, presses \"Restack onto…\" and pastes this line: {line}. \
+                 Waylode then shows the plan again and asks before it moves anything. The \
+                 Restack button on a branch there does not take over this proposal.",
+                names.join(", ")
+            )
+        }
+    };
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
         "branch": a.branch,
         "onto": a.onto,
-        "upstream": upstream,
+        "upstream": base,
+        "changed": false,
+        "proposal": proposal,
+        "would_move": would_move,
+        "left_out": left_out,
+        "warnings": warnings,
         "output": output,
     }))
 }
 
 fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> {
+    let list = a.list_op_snapshots.unwrap_or(false);
+    let undo = a.op_snapshot_ref.as_deref().unwrap_or_default().trim();
+    if !list && !undo.is_empty() {
+        // Forced or not, and before anything is read.
+        return Err(crate::harness::host_route::UNDO_IN_APP.to_string());
+    }
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
 
-    if a.list_op_snapshots.unwrap_or(false) {
+    if list {
         let list = crate::engine::GitWriter::list_op_snapshots(&a.repo_path, 25)
             .map_err(CommandError::into_message)?;
         return Ok(json!({
@@ -10276,39 +10663,8 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         }));
     }
 
-    if let Some(op_ref) = a
-        .op_snapshot_ref
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let seq_str = op_ref.strip_prefix("refs/gitpulse/ops/").unwrap_or(op_ref);
-        let seq: u64 = seq_str
-            .parse()
-            .map_err(|_| format!("invalid op_snapshot_ref {op_ref:?}: expected refs/gitpulse/ops/<seq> or numeric seq"))?;
-        let mut plan = crate::engine::GitWriter::prepare_op_undo(&a.repo_path, seq)
-            .map_err(CommandError::into_message)?;
-        plan.confirm_dirty = a.force.unwrap_or(false);
-        let repo_for_gate = a.repo_path.clone();
-        let outcome = crate::engine::GitWriter::undo_op_snapshot_with_gate(
-            &a.repo_path,
-            &plan,
-            &mut |argv| {
-                crate::harness::guard_argv(&repo_for_gate, argv)
-                    .map(|_| ())
-                    .map_err(CommandError::plain)
-            },
-        )
-        .map_err(CommandError::into_message)?;
-        return Ok(json!({
-            "ok": true,
-            "repo_path": a.repo_path,
-            "mode": "op_snapshot_undo",
-            "restore": Value::Null,
-            "op_snapshots": Value::Null,
-            "op_undo": outcome,
-        }));
-    }
+    let force = a.force.unwrap_or(false);
+    let route = HostRoute::tool(McpTool::CheckpointRestore, force);
 
     let Some(raw_cp) = a
         .checkpoint_ref
@@ -10316,9 +10672,7 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Err(
-            "pass one of checkpoint_ref, op_snapshot_ref, or list_op_snapshots: true".to_string(),
-        );
+        return Err("pass checkpoint_ref or list_op_snapshots: true".to_string());
     };
     let wt_path = a.worktree_path.as_deref().unwrap_or(&a.repo_path);
     let full_ref = if raw_cp.starts_with("refs/gitpulse/turns/") {
@@ -10335,13 +10689,26 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         format!("refs/gitpulse/turns/{}/{}", listed.key, entry.id)
     };
 
-    crate::harness::guard_command(wt_path, &["git", "read-tree", "--reset", "-u", &full_ref])?;
+    // Every check first: what is judged is a restore that could happen, of this
+    // repository's own checkpoint, over no unsaved work unless it was forced.
+    crate::engine::turn_checkpoint::check_restore(
+        std::path::Path::new(&a.repo_path),
+        std::path::Path::new(wt_path),
+        &full_ref,
+        force,
+    )
+    .map_err(CommandError::into_message)?;
+    route.guard(
+        wt_path,
+        &crate::engine::turn_checkpoint::restore_command(&full_ref).line(),
+    )?;
     let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint(
         std::path::Path::new(&a.repo_path),
         std::path::Path::new(wt_path),
         &full_ref,
-        a.force.unwrap_or(false),
-    )?;
+        force,
+    )
+    .map_err(CommandError::into_message)?;
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
@@ -10350,6 +10717,20 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
         "op_snapshots": Value::Null,
         "op_undo": Value::Null,
     }))
+}
+
+/// The text of a failed commit. A secret-scan refusal leaves the index as it was
+/// staged, so it also says how to get out: a retry without the file meets the same
+/// refusal. Only fixed text is added, never anything from the scanned content.
+fn commit_refusal_message(error: CommandError) -> String {
+    let blocked = error.kind() == crate::ipc_error::IpcErrorKind::SecretScanBlocked;
+    let mut message = error.into_message();
+    if blocked {
+        message.push_str(
+            "\nEverything staged for this commit is still staged. Any path named above must be unstaged before retrying, for example with `git restore --staged -- <path>`; leaving it out of `paths` is not enough.",
+        );
+    }
+    message
 }
 
 fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
@@ -10405,7 +10786,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             false,
             session_ctx.as_ref(),
         )
-        .map_err(CommandError::into_message)?
+        .map_err(commit_refusal_message)?
     } else {
         if stage_all {
             crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
@@ -10413,8 +10794,10 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
                 .map_err(CommandError::into_message)?;
         } else if let Some(ref paths) = a.paths {
             if !paths.is_empty() {
-                crate::harness::guard_command(wt_str, &["git", "add", "--"])?;
-                let outcomes = crate::engine::GitWriter::stage_files_attributed(wt_str, paths);
+                let outcomes =
+                    crate::engine::GitWriter::stage_files_attributed_with(wt_str, paths, |argv| {
+                        crate::harness::guard_command(wt_str, argv).map_err(CommandError::from)
+                    });
                 for (path, outcome) in paths.iter().zip(outcomes) {
                     if let Err(err) = outcome {
                         return Err(format!("failed to stage {path:?}: {}", err.into_message()));
@@ -10435,7 +10818,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             false,
             session_ctx.as_ref(),
         )
-        .map_err(CommandError::into_message)?
+        .map_err(commit_refusal_message)?
     };
 
     let commit_sha = crate::engine::git_cli::git_text(&family.worktree, &["rev-parse", "HEAD"])
@@ -10819,6 +11202,8 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::harness::host_route::tests::sent::{recorder, HOST_ACTION};
     use crate::procguard::LockedSpawn;
 
     /// Pruning asks who uses the worktree: a process standing elsewhere whose
@@ -11522,7 +11907,6 @@ mod tests {
                             | "waylode_session_teardown"
                             | "waylode_worktree_overlay_sync"
                             | "waylode_land_proposals"
-                            | "waylode_stack_restack"
                             | "waylode_checkpoint_restore"
                             | "waylode_inbox_post"
                             | "waylode_inbox_withdraw"
@@ -11933,6 +12317,48 @@ mod tests {
             assert!(id.is_some(), "row {n} was not recorded");
         }
         (dir, repo)
+    }
+
+    /// The person's dialog takes a full commit only, so a proposal has one whatever the
+    /// agent gave. And a stack that cannot be read is an error, not an empty stack.
+    #[test]
+    fn a_restack_proposal_is_complete_and_a_failed_read_is_no_empty_stack() {
+        let dir = crate::test_support::git_repo();
+        let git = |args: &[&str]| crate::engine::git_cli::git_text(dir.path(), args).unwrap();
+        git(&["config", "user.name", "T"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["checkout", "-q", "-B", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = git(&["rev-parse", "main"]).trim().to_string();
+        for branch in ["feat/a", "main"] {
+            git(&["checkout", "-q", "-B", branch, &base]);
+            std::fs::write(dir.path().join(branch.replace('/', "-")), branch).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", branch]);
+        }
+        crate::test_support::trust_repo(dir.path());
+        let repo_path = dir.path().to_str().unwrap();
+        let ask = |fork_point: &str| {
+            let args = json!({
+                "repo_path": repo_path,
+                "branch": "feat/a",
+                "onto": "main",
+                "fork_point": fork_point,
+            });
+            handle_stack_restack(parse("waylode_stack_restack", &args).unwrap())
+        };
+        let proposed = ask(&base[..10]).unwrap();
+        assert_eq!(
+            proposed["proposal"],
+            json!(format!("feat/a onto main after {base}"))
+        );
+
+        let gitpulse = dir.path().join(".git/gitpulse");
+        std::fs::create_dir_all(&gitpulse).unwrap();
+        std::fs::write(gitpulse.join("stacks.json"), "not json").unwrap();
+        ask(&base).unwrap_err();
+        let args = json!({ "repo_path": repo_path });
+        handle_stack_info(parse("waylode_stack_info", &args).unwrap()).unwrap_err();
     }
 
     /// A resource `uri` is echoed in the document and in every error about it,
@@ -12367,10 +12793,6 @@ mod tests {
         ("waylode_delete_task", "one deletion receipt, no list"),
         ("waylode_browser_open", "one request receipt, no list"),
         (
-            "waylode_terminal_spawn",
-            "one child session spawn receipt, no list",
-        ),
-        (
             "waylode_terminal_exec",
             "one shell command execution outcome, no list",
         ),
@@ -12420,12 +12842,9 @@ mod tests {
             "waylode_host_load",
             "one host load / governor / relief status object, no list",
         ),
-        (
-            "waylode_stack_restack",
-            "one branch restack receipt, no list",
-        ),
         ("waylode_provenance", "one provenance record, no list"),
         ("waylode_landed", "one landing record, no list"),
+        ("waylode_pr_review", "one review receipt, no list"),
         ("devmap_status", "one status envelope, no list"),
         ("devmap_preview", "one preview verdict, no list"),
     ];
@@ -12443,6 +12862,10 @@ mod tests {
             "waylode_terminal_adopt_pool",
             "terminal orchestration is macOS only for now, so off macOS there is no adopted_session_ids list",
         ),
+        (
+            "waylode_terminal_spawn",
+            "terminal orchestration is macOS only for now, so off macOS no launch is held and there is no claim_hits list",
+        ),
     ];
 
     /// Tools whose every answer is the desktop app's, reached over its mailbox,
@@ -12452,7 +12875,7 @@ mod tests {
     /// validate. On macOS they are validated like any other; off it the test
     /// calls each with arguments that parse and a trusted repository, and checks
     /// it refuses for want of the platform and for nothing else.
-    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 11] {
+    pub(super) fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 11] {
         [
             (
                 "waylode_browser_open",
@@ -12501,6 +12924,10 @@ mod tests {
     /// tool that simply has none.
     const EMPTY_ON_FIXTURES: &[(&str, &str)] = &[
         (
+            "waylode_stack_restack",
+            "nothing is stacked on the fixture branch; the list is bounded by the stack below one branch",
+        ),
+        (
             "waylode_task_view",
             "no evidence or gap rows on the fixture board; the row cut is held by the ledger cap tests",
         ),
@@ -12521,12 +12948,24 @@ mod tests {
             "no fixture repository holds a conflict resolution proposal; bounds are held by land_proposals engine tests",
         ),
         (
+            "waylode_stack_restack",
+            "asked without the branch it needs, so it refuses before any plan; what a proposal lists is held by the stack_restack tests",
+        ),
+        (
             "waylode_checkpoint_restore",
             "no fixture repository holds an op snapshot unless recorded; op snapshot bounds are held by git_writer tests",
         ),
         (
             "waylode_import_tasks",
             "no briefs to import, so no imported list",
+        ),
+        (
+            "waylode_merge_queue_plan",
+            "no fixture repository has both a DevMap store and the branches to plan, so the plan is degraded and empty",
+        ),
+        (
+            "waylode_pr_execute_plan",
+            "asked without the plan it needs, so it refuses before any merge or close; what an approved plan runs is held by the orchestrate tests",
         ),
         (
             "waylode_list_tasks",
@@ -12583,6 +13022,159 @@ mod tests {
             .any(|(exempt, _)| *exempt == name)
     }
 
+    /// Answers this thread's Best-of-N tool calls from the real daemon handlers
+    /// until dropped.
+    struct InProcessBestOfN;
+
+    impl InProcessBestOfN {
+        fn install() -> Self {
+            let config = crate::daemon::DaemonConfig::new(None);
+            BEST_OF_N_IN_PROCESS.with(|slot| *slot.borrow_mut() = Some(config));
+            Self
+        }
+    }
+
+    impl Drop for InProcessBestOfN {
+        fn drop(&mut self) {
+            BEST_OF_N_IN_PROCESS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// A trusted repository on `main` whose verification is `cargo --version`.
+    fn best_of_n_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical fixture");
+        let repo = root.to_string_lossy().into_owned();
+        let git = |args: &[&str]| crate::test_support::git_stdout(&root, args);
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Race Probe"]);
+        git(&["config", "user.email", "probe@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::create_dir_all(root.join(".waylode")).expect("mkdir .waylode");
+        std::fs::write(
+            root.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .expect("write ci.toml");
+        std::fs::write(root.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").expect("write lib");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        crate::test_support::trust_repo(&root);
+        (dir, repo)
+    }
+
+    /// A race as the app records one: two lanes, no agent.
+    fn recorded_race(repo: &str) -> crate::engine::best_of_n::BestOfNRace {
+        let lane = |provider: &str| crate::engine::best_of_n::BestOfNCandidateSpec {
+            label: provider.to_string(),
+            provider: provider.to_string(),
+            model: None,
+        };
+        crate::engine::best_of_n::BestOfNCoordinator::new()
+            .create_race(
+                repo,
+                "Recorded race",
+                "Change lib.rs",
+                &[lane("claude"), lane("codex")],
+                None,
+            )
+            .expect("record a race")
+    }
+
+    #[test]
+    fn what_a_person_decides_about_a_race_is_not_listed_and_is_refused() {
+        use crate::engine::process::spawn_labels_during;
+
+        let _daemon = InProcessBestOfN::install();
+        let (_dir, repo) = best_of_n_repo();
+        let root = std::path::PathBuf::from(&repo);
+        // Every start provisions its lanes before it launches an agent, and that
+        // runs Git on this thread: the recorder below would see it.
+        let (race, provisioning) = spawn_labels_during(|| recorded_race(&repo));
+        assert!(!provisioning.is_empty(), "the recorder saw no process");
+        let record = crate::engine::best_of_n::resolve_race_path(&repo, &race.id).expect("path");
+        let state = || {
+            (
+                std::fs::read(&record).expect("race record"),
+                std::fs::read_dir(record.parent().expect("store"))
+                    .expect("store")
+                    .count(),
+                crate::test_support::git_stdout(&root, &["show-ref"]),
+                crate::test_support::git_stdout(&root, &["worktree", "list", "--porcelain"]),
+            )
+        };
+        let before = state();
+        let listed: Vec<String> = tools()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect();
+
+        for action in crate::engine::best_of_n::PERSON_ONLY_RACE_ACTIONS {
+            let tool = format!("waylode_best_of_n_{action}");
+            assert!(!listed.contains(&tool), "{tool} is listed");
+            for consent in [None, Some(false), Some(true)] {
+                let mut full = json!({
+                    "repo_path": repo,
+                    "race_id": race.id,
+                    "candidate_id": race.candidates[0].id,
+                    "title": "t",
+                    "prompt": "p",
+                    "status": "failed",
+                    "candidates": [
+                        { "id": "a", "provider": "claude" },
+                        { "id": "b", "provider": "codex" }
+                    ]
+                });
+                if let Some(consent) = consent {
+                    full["user_consented_multi_agent"] = json!(consent);
+                    full["acknowledged"] = json!(consent);
+                }
+                // The same answer whatever is sent, so nothing of it was read.
+                for arguments in [
+                    full,
+                    json!({}),
+                    json!({ "repo_path": "/no/such/repository" }),
+                ] {
+                    for name in [
+                        tool.clone(),
+                        tool.replacen(TOOL_PREFIX, TOOL_ALIAS_PREFIX, 1),
+                    ] {
+                        let (answer, started) =
+                            spawn_labels_during(|| handle_tool_call(&name, &arguments));
+                        let refused = answer.expect_err(&name);
+                        assert_eq!(started, Vec::<String>::new(), "{name} started a process");
+                        assert_eq!(
+                            Some(&refused),
+                            person_only_refusal(&tool).as_ref(),
+                            "{name}"
+                        );
+                        assert!(refused.contains("a person starts and decides races"));
+                        assert!(!refused.starts_with("Unknown tool"), "{refused}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            state(),
+            before,
+            "a refused call changed the race or repository"
+        );
+
+        let races = handle_tool_call("waylode_best_of_n_list", &json!({ "repo_path": repo }))
+            .expect("list");
+        assert_eq!(races["races"].as_array().map(Vec::len), Some(1));
+        assert_eq!(races["races"][0]["id"], json!(race.id));
+        let compared = handle_tool_call(
+            "waylode_best_of_n_compare",
+            &json!({ "repo_path": repo, "race_id": race.id }),
+        )
+        .expect("compare");
+        assert_eq!(compared["comparison"]["race_id"], json!(race.id));
+        assert_eq!(state(), before, "a read changed the race or repository");
+        assert!(person_only_refusal("waylode_best_of_n_list").is_none());
+        assert!(person_only_refusal("waylode_best_of_n_compare").is_none());
+    }
+
     /// A tool's result is checked by the client against its `outputSchema`,
     /// and a mismatch fails the whole call. `waylode_change_context` declared
     /// `collisions` an array while it has always returned the collision facet
@@ -12612,6 +13204,8 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         };
+        // The Best-of-N tools ask a daemon; this thread's is in-process.
+        let _daemon = InProcessBestOfN::install();
         // `task_fixture` leaves this one untrusted: the trust refusal is a
         // failure path of its own.
         let (_untrusted_dir, _profile, untrusted) = task_fixture();
@@ -13035,13 +13629,15 @@ mod tests {
                 }
                 other => panic!("the app received {other:?}"),
             }
-            let remote = handle_tool_call(
+            let file_url = handle_tool_call(
                 "waylode_browser_open",
-                &json!({ "repo_path": wt_repo, "url": "https://example.com/" }),
+                &json!({ "repo_path": wt_repo, "url": "file:///etc/passwd" }),
             );
             assert!(
-                remote.as_ref().is_err_and(|e| e.contains("loopback")),
-                "a remote URL is refused: {remote:?}"
+                file_url
+                    .as_ref()
+                    .is_err_and(|e| e.contains("only http and https")),
+                "a file is refused: {file_url:?}"
             );
 
             // Attach an in-process terminal orchestrator to the same hermetic
@@ -13062,22 +13658,30 @@ mod tests {
                     crate::terminal::orchestrate::execute(&term_state, &*term_ui, call)
                 }));
             }
-            let spawned_child = call_writer(
-                "waylode_terminal_spawn",
-                json!({
-                    "repo_path": wt_repo,
-                    "launcher": "shell",
-                    "title": "mcp-schema-child",
-                    "split": true,
-                    "caller_session_id": parent_id,
-                    "caller_token": parent_token,
-                }),
-                &mut validated,
-            )
-            .expect("waylode_terminal_spawn succeeds");
+            let mut spawn = json!({
+                "repo_path": wt_repo,
+                "launcher": "shell",
+                "title": "mcp-schema-child",
+                "split": true,
+                "caller_session_id": parent_id,
+                "caller_token": parent_token,
+            });
+            // The lanes claimed above hold an unscoped launch in the same
+            // checkout. That refusal is an answer too and has to fit the schema.
+            let held = call_writer("waylode_terminal_spawn", spawn.clone(), &mut validated)
+                .expect("a held launch is answered");
+            assert_eq!(held["refused"], true, "{held}");
+            assert_eq!(held["code"], "preflight_conflict", "{held}");
+            assert!(
+                held["reason"].as_str().is_some_and(|r| !r.is_empty()),
+                "{held}"
+            );
+            spawn["force"] = json!(true);
+            let spawned_child = call_writer("waylode_terminal_spawn", spawn, &mut validated)
+                .expect("waylode_terminal_spawn succeeds");
             let child_id = spawned_child["child_session_id"]
                 .as_str()
-                .expect("child_session_id")
+                .unwrap_or_else(|| panic!("no child was started: {spawned_child}"))
                 .to_string();
 
             call_writer(
@@ -13165,6 +13769,7 @@ mod tests {
                     "repo_path": wt_repo,
                     "launcher": "shell",
                     "title": "mcp-schema-pool-child",
+                    "force": true,
                     "split": false,
                     "outlive_parent": true,
                     "pool_id": "mcp-schema-pool",
@@ -13599,6 +14204,142 @@ mod tests {
             &mut validated,
         );
 
+        // The two Best-of-N reads, on a race recorded the way the app does.
+        {
+            let (_race_dir, race_repo) = best_of_n_repo();
+            let race = recorded_race(&race_repo);
+            call_writer(
+                "waylode_best_of_n_compare",
+                json!({ "repo_path": race_repo, "race_id": race.id }),
+                &mut validated,
+            )
+            .expect("waylode_best_of_n_compare succeeds");
+            call_writer(
+                "waylode_best_of_n_list",
+                json!({ "repo_path": race_repo }),
+                &mut validated,
+            )
+            .expect("waylode_best_of_n_list succeeds");
+        }
+
+        // The pull request tools ask `gh`, so they get one that answers for a
+        // repository with one pull request and nobody's sign-in.
+        {
+            let gh = tempfile::tempdir().expect("tempdir");
+            let pull_request = json!({
+                "number": 7, "title": "T", "body": "B", "state": "OPEN", "isDraft": false,
+                "url": "https://github.com/acme/r/pull/7", "author": { "login": "ada" },
+                "headRefName": "feat/schema-stack", "baseRefName": "main",
+                "headRefOid": "b".repeat(40), "additions": 3, "deletions": 1, "changedFiles": 2,
+                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": null,
+                "statusCheckRollup": [
+                    { "name": "test", "conclusion": "SUCCESS", "status": "COMPLETED" }
+                ],
+            });
+            let view = gh.path().join("view.json");
+            let list = gh.path().join("list.json");
+            std::fs::write(&view, pull_request.to_string()).expect("view answer");
+            std::fs::write(&list, json!([pull_request]).to_string()).expect("list answer");
+            let quoted = crate::test_support::sh_quote;
+            let bin = gh.path().join("bin");
+            crate::test_support::write_path_stub(
+                &bin,
+                "gh",
+                &format!(
+                    "#!/bin/sh\n\
+                     case \"$1 $2\" in\n\
+                     --version*) echo 'gh version 2.102.0';;\n\
+                     'pr view') cat {};;\n\
+                     'pr list') cat {};;\n\
+                     *) echo https://github.com/acme/r/pull/7;;\n\
+                     esac\n",
+                    quoted(&view),
+                    quoted(&list)
+                ),
+                &format!(
+                    "@echo off\r\n\
+                     if \"%~1\"==\"--version\" (echo gh version 2.102.0& exit /b 0)\r\n\
+                     if \"%~2\"==\"view\" (type \"{}\"& exit /b 0)\r\n\
+                     if \"%~2\"==\"list\" (type \"{}\"& exit /b 0)\r\n\
+                     echo https://github.com/acme/r/pull/7\r\n",
+                    view.display(),
+                    list.display()
+                ),
+            );
+            // An installed `manvi` refuses an agent's `gh pr create` and `gh pr
+            // merge`. What is checked here is the shape of their results.
+            let serial = crate::harness::sidecar::test_serial();
+            let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("PATH", crate::test_support::prepend_path_dir(&bin));
+            git(&[
+                "-C",
+                &wt_repo,
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/r.git",
+            ]);
+            // The pull request as a sync would have fetched it.
+            git(&[
+                "-C",
+                &wt_repo,
+                "update-ref",
+                "refs/waylode/pr/7/head",
+                "feat/schema-stack",
+            ]);
+            for (name, arguments) in [
+                ("waylode_pr_list", json!({ "repo_path": wt_repo })),
+                (
+                    "waylode_pr_view",
+                    json!({ "repo_path": wt_repo, "number": 7 }),
+                ),
+                (
+                    "waylode_pr_checks",
+                    json!({ "repo_path": wt_repo, "number": 7 }),
+                ),
+                (
+                    "waylode_pr_create",
+                    json!({
+                        "repo_path": wt_repo,
+                        "title": "T",
+                        "base": "release",
+                        "override_preflight": true,
+                        "override_reason": "schema fixture",
+                    }),
+                ),
+                (
+                    "waylode_pr_review",
+                    json!({
+                        "repo_path": wt_repo,
+                        "number": 7,
+                        "verdict": "comment",
+                        "body": "B",
+                    }),
+                ),
+                (
+                    "waylode_pr_merge",
+                    json!({
+                        "repo_path": wt_repo,
+                        "number": 7,
+                        "head_oid": "b".repeat(40),
+                        "override_preflight": true,
+                        "override_reason": "schema fixture",
+                    }),
+                ),
+                (
+                    "waylode_pr_sync",
+                    json!({ "repo_path": wt_repo, "offline": true }),
+                ),
+                ("waylode_pr_list_refs", json!({ "repo_path": wt_repo })),
+                ("waylode_pr_cluster", json!({ "repo_path": wt_repo })),
+                ("waylode_pr_execute_plan", json!({ "repo_path": wt_repo })),
+            ] {
+                call_writer(name, arguments, &mut validated);
+            }
+            git(&["-C", &wt_repo, "remote", "remove", "origin"]);
+        }
+
         // And the readers that depend on those tasks or agent lanes existing.
         for name in ["waylode_list_tasks", "waylode_get_task"] {
             let tool = tools()
@@ -13713,8 +14454,10 @@ mod tests {
                     && (!in_list(PROBED_ON_MACOS_ONLY) || has_array);
                 (probed.contains(name) == listed || !reason_holds).then(|| {
                     format!(
-                        "{name} (probed={}, listed={listed}, schema declares an array={has_array})",
-                        probed.contains(name)
+                        "{name} (probed={}, listed={listed}, schema declares an array={has_array}, validated={}, last error: {:?})",
+                        probed.contains(name),
+                        validated.contains(name),
+                        errors.get(name).and_then(|all| all.last())
                     )
                 })
             })
@@ -16322,6 +17065,30 @@ mod tests {
                 "waylode_worktree_commit",
                 json!({ "repo_path": repo, "message": "probe" }),
             ),
+            (
+                "waylode_set_task_symbols",
+                json!({ "repo_path": repo, "task_id": "gp-x", "planned_symbols": ["a::b"] }),
+            ),
+            (
+                "waylode_pr_create",
+                json!({ "repo_path": repo, "title": "probe", "base": "main" }),
+            ),
+            (
+                "waylode_pr_review",
+                json!({ "repo_path": repo, "number": 1, "verdict": "comment", "body": "probe" }),
+            ),
+            (
+                "waylode_pr_merge",
+                json!({ "repo_path": repo, "number": 1, "head_oid": "a".repeat(40) }),
+            ),
+            (
+                "waylode_pr_sync",
+                json!({ "repo_path": repo, "offline": true }),
+            ),
+            (
+                "waylode_pr_execute_plan",
+                json!({ "repo_path": repo, "plan_hash": "probe", "approval_receipt": "probe" }),
+            ),
         ];
         // Every tool that is not read-only must be probed here on the inert
         // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
@@ -16954,24 +17721,38 @@ mod tests {
     fn no_handler_reads_raw_arguments() {
         let mod_rs = include_str!("mod.rs");
         let parity = include_str!("devmap_parity.rs");
+        // The handlers that follow the dispatcher belong to what is scanned.
+        let scanned = between(mod_rs, "fn handle_tool_call(", "\nfn missing_meta(");
+        for handler in ["fn turn_checkpoints(", "fn handle_worktree_commit("] {
+            assert!(scanned.contains(handler), "{handler}");
+        }
         for (what, body) in [
             (
                 "handle_tool_call",
-                between(mod_rs, "fn handle_tool_call(", "\nfn meta_object("),
+                between(mod_rs, "fn handle_tool_call(", "\nfn missing_meta("),
             ),
             (
                 "devmap_parity::handle",
                 between(parity, "pub fn handle(", "#[cfg(test)]"),
             ),
         ] {
-            for needle in ["arguments[", ".as_i64()", ".as_u64()", " as u32"] {
-                assert_eq!(
-                    body.matches(needle).count(),
-                    0,
-                    "{what} still reads the raw arguments with `{needle}`"
-                );
-            }
+            assert_eq!(raw_reads(body), [""; 0], "{what} reads the raw arguments");
         }
+        // Both slices hold the dispatch itself, not a fragment before it.
+        assert!(between(mod_rs, "fn handle_tool_call(", "\n}\n").contains("Unknown tool"));
+        // And a handler that did read them would be caught.
+        assert_eq!(
+            raw_reads(r#"let limit = arguments["limit"].as_u64().unwrap_or(5) as u32;"#),
+            ["arguments[", ".as_u64()", " as u32"]
+        );
+    }
+
+    /// The ways a handler could read an argument around its typed struct.
+    fn raw_reads(body: &str) -> Vec<&'static str> {
+        ["arguments[", ".as_i64()", ".as_u64()", " as u32"]
+            .into_iter()
+            .filter(|needle| body.contains(needle))
+            .collect()
     }
 
     // -- bounded strings --
@@ -16986,6 +17767,7 @@ mod tests {
         tool: String,
         path: Vec<Seg>,
         name: String,
+        min: u64,
         max: u64,
         description: String,
         in_array: bool,
@@ -17000,6 +17782,7 @@ mod tests {
                         tool: tool.to_string(),
                         path: path.clone(),
                         name: name.clone(),
+                        min: prop["minLength"].as_u64().unwrap_or(0),
                         max: prop["maxLength"].as_u64().expect("maxLength"),
                         description: prop["description"].as_str().unwrap_or_default().into(),
                         in_array: false,
@@ -17011,6 +17794,7 @@ mod tests {
                                 tool: tool.to_string(),
                                 path: path.clone(),
                                 name: name.clone(),
+                                min: prop["items"]["minLength"].as_u64().unwrap_or(0),
                                 max: prop["items"]["maxLength"].as_u64().expect("maxLength"),
                                 description: prop["description"]
                                     .as_str()
@@ -17069,9 +17853,16 @@ mod tests {
         }
     }
 
-    fn set_at(root: &mut Value, path: &[Seg], value: Value) {
+    /// Sets `path`, filling in what `schema` requires of an object it has to
+    /// create on the way.
+    fn set_at(root: &mut Value, schema: &Value, path: &[Seg], value: Value) {
         let mut at = root;
+        let mut schema = schema;
         for seg in path {
+            schema = match seg {
+                Seg::Key(key) => &schema["properties"][key.as_str()],
+                Seg::First => &schema["items"],
+            };
             at = match seg {
                 Seg::Key(key) => &mut at[key.as_str()],
                 Seg::First => {
@@ -17080,7 +17871,7 @@ mod tests {
                     }
                     let items = at.as_array_mut().expect("an array");
                     if items.is_empty() {
-                        items.push(Value::Null);
+                        items.push(sample(schema));
                     }
                     &mut items[0]
                 }
@@ -17131,21 +17922,22 @@ mod tests {
                 let attempt = |text: String| {
                     let mut arguments = sample(&schema);
                     arguments["repo_path"] = json!("/no/such/repo");
-                    set_at(&mut arguments, &field.path, json!(text));
+                    set_at(&mut arguments, &schema, &field.path, json!(text));
                     handle_tool_call(&field.tool, &arguments)
                 };
                 let max = field.max as usize;
-                let (euro_fit, euro_over) = if unit == "bytes" {
-                    (max / 3, max / 3 + 1)
+                // As many 3-byte characters as fit, topped up with ASCII to the
+                // limit where the field also has a minimum length.
+                let euro_fit = if unit == "bytes" {
+                    let euros = (max / 3).min((max - field.min as usize) / 2);
+                    "\u{20ac}".repeat(euros) + &"a".repeat(max - 3 * euros)
                 } else {
-                    (max, max + 1)
+                    "\u{20ac}".repeat(max)
                 };
+                let euro_over = format!("{euro_fit}\u{20ac}");
                 for (what, text) in [
                     ("ASCII at the limit", "a".repeat(max)),
-                    (
-                        "3-byte characters at the limit",
-                        "\u{20ac}".repeat(euro_fit),
-                    ),
+                    ("3-byte characters at the limit", euro_fit),
                 ] {
                     let result = attempt(text);
                     assert!(
@@ -17157,10 +17949,7 @@ mod tests {
                 }
                 for (what, text) in [
                     ("ASCII over the limit", "a".repeat(max + 1)),
-                    (
-                        "3-byte characters over the limit",
-                        "\u{20ac}".repeat(euro_over),
-                    ),
+                    ("3-byte characters over the limit", euro_over),
                 ] {
                     let result = attempt(text);
                     assert!(
@@ -17595,6 +18384,8 @@ mod tests {
             ("waylode_pr_cluster", PrClusterArgs),
             ("waylode_pr_plan_dry_run", PrPlanDryRunArgs),
             ("waylode_pr_execute_plan", PrExecutePlanArgs),
+            ("waylode_best_of_n_list", BestOfNListArgs),
+            ("waylode_best_of_n_compare", BestOfNRaceArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -18810,6 +19601,20 @@ mod tests {
         );
     }
 
+    /// `answer`, asked for again while it says that an agent could not be ruled
+    /// out: one that is just starting anywhere on this machine cannot be placed
+    /// yet, and keeps every worktree until it can be.
+    fn once_placed<T: std::fmt::Debug>(mut answer: T, again: impl Fn() -> T) -> T {
+        for _ in 0..20 {
+            if !format!("{answer:?}").contains("could not rule out a live agent session") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            answer = again();
+        }
+        answer
+    }
+
     fn create_lane(repo: &str, branch: &str) -> String {
         let (err, created) = tool_json(
             "waylode_worktree_create",
@@ -18828,7 +19633,8 @@ mod tests {
             .current_dir(&wt)
             .spawn_locked()
             .expect("spawn sleep");
-        let (err, out) = tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
+        let prune = || tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
+        let (err, out) = once_placed(prune(), prune);
         let still_running = child.try_wait().expect("try_wait").is_none();
         let _ = child.kill();
         let _ = child.wait();
@@ -18923,15 +19729,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prune_with_reap_keeps_a_worktree_whose_process_the_reaper_spared() {
+        use crate::harness::host_route::tests::sent::{recorder, HOST_ACTION};
+        let serial = crate::harness::sidecar::test_serial();
+        let harness = tempfile::tempdir().unwrap();
+        // One that allows everything: this is about the process, not the policy.
+        let _binary = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder(harness.path(), HOST_ACTION),
+        );
         for force in [false, true] {
             let (_sandbox, repo) = honesty_repo();
             let wt = create_lane(&repo, "feat/spared");
             let child = spared_shell_in(&wt);
             let pid = i64::from(child.id());
-            let (err, out) = tool_json(
-                "waylode_worktree_prune",
-                json!({ "repo_path": repo, "reap_processes": true, "force": force }),
-            );
+            let prune = || {
+                tool_json(
+                    "waylode_worktree_prune",
+                    json!({ "repo_path": repo, "reap_processes": true, "force": force }),
+                )
+            };
+            let (err, out) = once_placed(prune(), prune);
             let alive = stop(child);
             assert!(!err, "force={force}: {out}");
             assert!(
@@ -18955,6 +19772,50 @@ mod tests {
                 "force={force}: the answer must name the spared pid {pid}: {out}"
             );
         }
+    }
+
+    /// A forced prune is not Waylode's own command. Manvi refuses it from an
+    /// agent, the worktree and its branch stay, and the answer says who may.
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_prune_manvi_refuses_removes_nothing_and_says_who_may() {
+        use crate::harness::host_route::tests::sent::{
+            recorder_unless, requests, HOST_ACTION, NOT_AN_AGENTS,
+        };
+        let (_sandbox, repo) = honesty_repo();
+        let wt = create_lane(&repo, "feat/forced");
+        std::fs::write(std::path::Path::new(&wt).join("unsaved.txt"), "work\n").unwrap();
+        let serial = crate::harness::sidecar::test_serial();
+        let harness = tempfile::tempdir().unwrap();
+        let _binary = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder_unless(
+                harness.path(),
+                HOST_ACTION,
+                "worktree remove",
+                NOT_AN_AGENTS,
+            ),
+        );
+        let prune = || {
+            tool_json(
+                "waylode_worktree_prune",
+                json!({ "repo_path": repo, "force": true }),
+            )
+        };
+        let (_, out) = once_placed(prune(), prune);
+        assert!(out.to_string().contains("in the Waylode app"), "{out}");
+        assert!(
+            std::path::Path::new(&wt).join("unsaved.txt").is_file(),
+            "{out}"
+        );
+        assert!(branch_exists(&repo, "feat/forced"), "{out}");
+        let asked = requests(harness.path());
+        let forced = |r: &Value| r["command"].as_str().is_some_and(|c| c.contains("--force"));
+        assert!(asked.iter().any(forced), "{asked:?}");
+        assert!(
+            asked.iter().all(|r| r.get("host_argv").is_none()),
+            "{asked:?}"
+        );
     }
 
     /// A dry run answers what a real run would: a spared process keeps the
@@ -19108,8 +19969,135 @@ mod tests {
         );
     }
 
+    /// Its change is in main and its commit is not, so git's own `branch -d` would
+    /// refuse. A branch whose commit is in main needs no ref.
+    #[test]
+    fn a_pruned_branch_whose_commit_is_not_in_the_history_leaves_a_ref() {
+        let (_sandbox, repo) = honesty_repo();
+        let plain = create_lane(&repo, "feat/plain");
+        let lane = create_lane(&repo, "feat/copied");
+        std::fs::write(std::path::Path::new(&lane).join("copied.txt"), "x\n").unwrap();
+        git_ok(&["-C", &lane, "add", "copied.txt"]);
+        git_ok(&["-C", &lane, "commit", "-q", "-m", "copied"]);
+        let read = |args: &[&str]| {
+            let text = crate::engine::git_cli::git_text(std::path::Path::new(&repo), args);
+            text.expect("git").trim().to_string()
+        };
+        let tip = read(&["rev-parse", "feat/copied"]);
+        std::fs::write(std::path::Path::new(&repo).join("copied.txt"), "x\n").unwrap();
+        git_ok(&["-C", &repo, "add", "copied.txt"]);
+        git_ok(&["-C", &repo, "commit", "-q", "-m", "the same on main"]);
+
+        let prune = || tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
+        let (err, out) = once_placed(prune(), prune);
+
+        assert!(!err, "{out}");
+        let copied = outcome_for(&out, &lane);
+        assert_eq!(copied["branch_deleted"], true, "{out}");
+        let kept_at = copied["backup_ref"].as_str().expect("the ref's name");
+        assert_eq!(read(&["rev-parse", "--verify", kept_at]), tip, "{out}");
+        assert!(!branch_exists(&repo, "feat/copied"));
+        let plain = outcome_for(&out, &plain);
+        assert_eq!(plain["branch_deleted"], true, "{out}");
+        assert_eq!(plain["backup_ref"], Value::Null, "{out}");
+    }
+
+    #[test]
+    fn a_batch_removes_only_the_worktree_of_the_branch_that_landed() {
+        let (_sandbox, repo) = honesty_repo();
+        git_ok(&["-C", &repo, "branch", "scratch/target"]);
+        let landed = create_lane(&repo, "feat/landed");
+        std::fs::write(std::path::Path::new(&landed).join("landed.txt"), "x").unwrap();
+        git_ok(&["-C", &landed, "add", "landed.txt"]);
+        git_ok(&["-C", &landed, "commit", "-q", "-m", "landed"]);
+        let other = create_lane(&repo, "feat/other");
+        let detached = create_lane(&repo, "feat/detached");
+        git_ok(&["-C", &detached, "checkout", "-q", "--detach"]);
+        // The lane's own worktree last: only that call may remove anything.
+        for (path, removed) in [(&other, false), (&detached, false), (&landed, true)] {
+            let land = || {
+                tool_json(
+                    "waylode_worktree_merge_batch",
+                    json!({
+                        "repo_path": repo,
+                        "target_branch": "scratch/target",
+                        "remove_worktrees": true,
+                        "lanes": [{
+                            "branch": "feat/landed",
+                            "worktree_path": path,
+                            "verify_in_scratch": false,
+                        }],
+                    }),
+                )
+            };
+            let (err, out) = once_placed(land(), land);
+            assert!(!err, "{out}");
+            let outcome = &out["outcomes"][0];
+            assert_eq!(outcome["worktree_removed"], removed, "{path}: {out}");
+            assert_eq!(outcome["branch_deleted"], removed, "{path}: {out}");
+            assert_eq!(std::path::Path::new(path).is_dir(), !removed, "{out}");
+        }
+    }
+
+    /// Only agents and their claims were asked about, so a server or a shell in the
+    /// worktree lost its folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_keeps_a_landed_worktree_that_a_process_works_in() {
+        let (_sandbox, repo) = honesty_repo();
+        git_ok(&["-C", &repo, "branch", "scratch/target"]);
+        let lane = create_lane(&repo, "feat/landed");
+        std::fs::write(std::path::Path::new(&lane).join("landed.txt"), "x").unwrap();
+        git_ok(&["-C", &lane, "add", "landed.txt"]);
+        git_ok(&["-C", &lane, "commit", "-q", "-m", "landed"]);
+        let child = std::process::Command::new("cat")
+            .current_dir(&lane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn_locked()
+            .unwrap();
+        let pid = child.id();
+        let land = || {
+            let (err, out) = tool_json(
+                "waylode_worktree_merge_batch",
+                json!({
+                    "repo_path": repo,
+                    "target_branch": "scratch/target",
+                    "remove_worktrees": true,
+                    "lanes": [{
+                        "branch": "feat/landed",
+                        "worktree_path": lane,
+                        "verify_in_scratch": false,
+                    }],
+                }),
+            );
+            assert!(!err, "{out}");
+            out["outcomes"][0].clone()
+        };
+        let landed = land();
+        assert_eq!(landed["status"], "landed", "{landed}");
+        let kept = once_placed(landed, land);
+        assert!(stop(child), "it was not touched: {kept}");
+        assert_eq!(kept["worktree_removed"], false, "{kept}");
+        assert_eq!(kept["branch_deleted"], false, "{kept}");
+        assert!(kept.to_string().contains(&pid.to_string()), "{kept}");
+        assert!(std::path::Path::new(&lane).is_dir(), "{kept}");
+        let removed = once_placed(land(), land);
+        assert_eq!(removed["worktree_removed"], true, "{removed}");
+    }
+
     #[test]
     fn prune_never_removes_a_locked_in_branch_even_with_force() {
+        // A harness that allows everything, so what keeps the locked-in branch
+        // is Waylode's own check on any machine.
+        #[cfg(unix)]
+        let _harness = {
+            let serial = crate::harness::sidecar::test_serial();
+            let dir = tempfile::tempdir().expect("harness");
+            let path = recorder(dir.path(), HOST_ACTION);
+            let binding = crate::harness::sidecar::bind_test_binary(&serial, path);
+            (binding, dir, serial)
+        };
         let (_sandbox, repo) = honesty_repo();
         let kept = create_lane(&repo, "labs/geek");
         let other = create_lane(&repo, "feat/other");
@@ -19122,13 +20110,15 @@ mod tests {
             "gitpulse.lockedBranch",
             "labs",
         ]);
+        let (err, out) = tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
+        assert!(!err, "{out}");
+        assert_eq!(outcome_for(&out, &other)["status"], "removed", "{out}");
         let (err, out) = tool_json(
             "waylode_worktree_prune",
             json!({ "repo_path": repo, "force": true }),
         );
         assert!(!err, "{out}");
-        let find = |path: &str| outcome_for(&out, path);
-        let kept_outcome = find(&kept);
+        let kept_outcome = outcome_for(&out, &kept);
         assert_eq!(kept_outcome["status"], "skipped", "{out}");
         assert!(
             kept_outcome["reason"]
@@ -19145,7 +20135,95 @@ mod tests {
             "--quiet",
             "refs/heads/labs/geek",
         ]);
-        assert_eq!(find(&other)["status"], "removed", "{out}");
+    }
+
+    /// The branch delete was judged after the worktree was gone, so a branch
+    /// that may not go left half a lane behind.
+    #[test]
+    fn prune_keeps_a_lane_whole_when_its_branch_may_not_be_deleted() {
+        let protected = "[land_queue]\nprotected_branches = [\"release/*\"]\n";
+        // (`.waylode/ci.toml`, the lane's branch, what the reason names when kept)
+        for (ci_toml, branch, kept) in [
+            (
+                Some("[land_queue]\nnonsense = 1\n"),
+                "feat/lane",
+                Some("line 2"),
+            ),
+            (Some(protected), "release/9", Some("protected_branches")),
+            (Some(protected), "feat/lane", None),
+            (None, "feat/lane", None),
+        ] {
+            let (_sandbox, repo) = honesty_repo();
+            let lane = create_lane(&repo, branch);
+            if let Some(text) = ci_toml {
+                let folder = std::path::Path::new(&repo).join(".waylode");
+                std::fs::create_dir_all(&folder).expect("mkdir");
+                std::fs::write(folder.join("ci.toml"), text).expect("write");
+            }
+            // Without `force`, which Manvi refuses to agent tools: the lane is
+            // clean and on main's commit, so only its branch can hold it.
+            let prune = || tool_json("waylode_worktree_prune", json!({ "repo_path": repo }));
+            let (err, out) = once_placed(prune(), prune);
+            assert!(!err, "{out}");
+            let outcome = outcome_for(&out, &lane);
+            let there = std::path::Path::new(&lane).is_dir();
+            assert_eq!(there, branch_exists(&repo, branch), "half a lane: {out}");
+            assert_eq!(there, kept.is_some(), "{ci_toml:?}: {out}");
+            match kept {
+                Some(names) => {
+                    assert_eq!(outcome["status"], "skipped", "{out}");
+                    assert!(
+                        outcome["reason"]
+                            .as_str()
+                            .is_some_and(|r| r.contains(names)),
+                        "{out}"
+                    );
+                }
+                None => assert_eq!(outcome["status"], "removed", "{out}"),
+            }
+        }
+    }
+
+    /// Forcing over MCP is refused, says who may do it, and leaves the unsaved
+    /// work, the worktree and the branch where they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_prune_over_mcp_is_refused_and_removes_nothing() {
+        let serial = crate::harness::sidecar::test_serial();
+        let dir = tempfile::tempdir().expect("harness");
+        let (_sandbox, repo) = honesty_repo();
+        let lane = {
+            let path = recorder(dir.path(), HOST_ACTION);
+            let _binding = crate::harness::sidecar::bind_test_binary(&serial, path);
+            create_lane(&repo, "feat/other")
+        };
+        std::fs::write(std::path::Path::new(&lane).join("unsaved"), "x").expect("write");
+        let path = recorder(
+            dir.path(),
+            r#"{"action":"deny","rule":"command.git_read_argument","severity":"hard","reason":"removes a worktree","target":"","task_id":"","demoted":""}"#,
+        );
+        let _binding = crate::harness::sidecar::bind_test_binary(&serial, path);
+        let (_, out) = tool_json(
+            "waylode_worktree_prune",
+            json!({ "repo_path": repo, "branch": "feat/other", "force": true }),
+        );
+        assert!(
+            out.to_string()
+                .contains(crate::harness::host_route::FORCE_IN_APP),
+            "{out}"
+        );
+        assert!(
+            std::path::Path::new(&lane).join("unsaved").is_file(),
+            "{out}"
+        );
+        git_ok(&[
+            "-C",
+            &repo,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/heads/feat/other",
+        ]);
     }
 
     #[test]
@@ -20582,6 +21660,59 @@ mod deferral_retry_tests {
     }
 
     #[test]
+    fn waylode_change_context_default_returns_impact_freshness_and_consistent_blast_projection() {
+        let (dir, _head) = crate::codeintel::blast::tests::multi_symbol_indexed_fixture();
+        let root = dir.path().to_str().unwrap();
+
+        let edited = "pub fn alpha() -> i32 {\n    2\n}\n\npub fn beta() -> i32 {\n    10\n}\n";
+        std::fs::write(dir.path().join("src/multi.rs"), edited).unwrap();
+
+        let default_res = handle_tool_call("waylode_change_context", &json!({ "repo_path": root }))
+            .expect("default waylode_change_context");
+        assert_eq!(default_res["impact_ok"], json!(true), "{default_res}");
+        assert_eq!(
+            default_res["impact"]["seed_count"],
+            json!(1),
+            "{default_res}"
+        );
+        let freshness = &default_res["impact"]["freshness"];
+        assert_eq!(freshness["available"], json!(true), "{default_res}");
+        assert!(freshness.get("is_fresh").is_some(), "{default_res}");
+        assert!(freshness.get("source_freshness").is_some(), "{default_res}");
+        assert!(
+            freshness.get("analyzer_freshness").is_some(),
+            "{default_res}"
+        );
+        assert!(freshness.get("pending_count").is_some(), "{default_res}");
+        assert_eq!(freshness["generation_id"], json!(1), "{default_res}");
+        assert!(default_res.get("blast").is_none(), "{default_res}");
+
+        let with_blast = handle_tool_call(
+            "waylode_change_context",
+            &json!({ "repo_path": root, "include_blast": true }),
+        )
+        .expect("include_blast waylode_change_context");
+        assert_eq!(with_blast["impact_ok"], json!(true), "{with_blast}");
+        assert_eq!(with_blast["blast_ok"], json!(true), "{with_blast}");
+        assert_eq!(
+            with_blast["blast"]["seeds_count"], with_blast["impact"]["seed_count"],
+            "{with_blast}"
+        );
+        assert_eq!(
+            with_blast["blast"]["impacted_count"], with_blast["impact"]["impacted_symbols_total"],
+            "{with_blast}"
+        );
+        assert_eq!(
+            with_blast["blast"]["unattributed_count"], with_blast["impact"]["unattributed_count"],
+            "{with_blast}"
+        );
+        assert_eq!(
+            with_blast["blast"]["freshness"], with_blast["impact"]["freshness"],
+            "{with_blast}"
+        );
+    }
+
+    #[test]
     fn mcp_worktree_merge_batch_defaults_verify_in_scratch_true_and_honors_false_opt_out() {
         let dir = tempfile::tempdir().expect("temp repo");
         let repo = dir.path();
@@ -20677,22 +21808,82 @@ mod deferral_retry_tests {
         );
     }
 
-    #[test]
-    fn kickoff_agent_and_terminal_spawn_enforce_preflight_conflict_gate() {
-        let repo = crate::test_support::git_repo();
-        let repo_path = repo.path().to_str().unwrap();
+    fn without_terminals<T>(body: impl FnOnce() -> T) -> T {
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                TERMINALS_MISSING.with(|missing| missing.set(false));
+            }
+        }
+        TERMINALS_MISSING.with(|missing| missing.set(true));
+        let _back = Back;
+        body()
+    }
 
-        // Register an active lane claiming src/main.rs.
+    /// A claim on the same files would hold a launch. Where no launch can
+    /// happen, that is what every terminal tool says, and says first.
+    #[test]
+    fn a_system_without_terminals_says_so_before_any_conflict() {
+        let repo = crate::test_support::git_repo();
+        let path = repo.path().to_str().unwrap();
+        claim_for_another_agent(path, "src/main.rs");
+        let mut asked = 0;
+        for (name, mut arguments) in super::tests::answered_on_macos_only(path) {
+            if !name.starts_with("waylode_terminal_") {
+                continue;
+            }
+            if name == "waylode_terminal_spawn" {
+                arguments["claimed_files"] = json!(["src/main.rs"]);
+            }
+            let answer = without_terminals(|| handle_tool_call(name, &arguments));
+            assert_eq!(
+                answer,
+                Err(TERMINALS_UNSUPPORTED.to_string()),
+                "{name} answered something else first"
+            );
+            asked += 1;
+        }
+        assert_eq!(asked, 9);
+        let whole_repo = json!({
+            "repo_path": path, "child_session_id": "term-1-1", "allow_repo_session": true,
+        });
+        assert_eq!(
+            without_terminals(|| handle_tool_call("waylode_terminal_close", &whole_repo)),
+            Err(TERMINALS_UNSUPPORTED.to_string())
+        );
+    }
+
+    fn claim_for_another_agent(repo_path: &str, file: &str) {
         crate::engine::agent_bus::register_or_update_lane(
             repo_path,
             "agent-other",
             "feat/other",
             None,
             &[],
-            &["src/main.rs".to_string()],
+            &[file.to_string()],
             &[],
         )
         .unwrap();
+    }
+
+    /// What the preflight answers for a launch it holds. Off macOS there is no
+    /// launch to hold: that is checked instead, and there is no answer to read.
+    fn held_spawn(arguments: &Value) -> Option<Value> {
+        let answer = handle_tool_call("waylode_terminal_spawn", arguments);
+        if cfg!(target_os = "macos") {
+            return Some(answer.expect("a held launch is answered"));
+        }
+        assert_eq!(answer, Err(TERMINALS_UNSUPPORTED.to_string()));
+        None
+    }
+
+    #[test]
+    fn kickoff_agent_and_terminal_spawn_enforce_preflight_conflict_gate() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+
+        // Register an active lane claiming src/main.rs.
+        claim_for_another_agent(repo_path, "src/main.rs");
 
         // 1. waylode_kickoff_agent refuses before creating any worktree when force is false.
         let kickoff_refused = handle_tool_call(
@@ -20723,24 +21914,21 @@ mod deferral_retry_tests {
         );
 
         // 2. waylode_terminal_spawn refuses before orchestrate dispatch when force is false.
-        let spawn_refused = handle_tool_call(
-            "waylode_terminal_spawn",
-            &json!({
-                "repo_path": repo_path,
-                "claimed_files": ["src/main.rs"],
-            }),
-        )
-        .expect("terminal_spawn preflight refusal returns structured JSON");
-        assert_eq!(spawn_refused["ok"], false, "{spawn_refused}");
-        assert_eq!(spawn_refused["refused"], true, "{spawn_refused}");
-        assert_eq!(
-            spawn_refused["code"], "preflight_conflict",
-            "{spawn_refused}"
-        );
-        assert_eq!(
-            spawn_refused["preflight"]["blocked"], true,
-            "{spawn_refused}"
-        );
+        if let Some(spawn_refused) = held_spawn(&json!({
+            "repo_path": repo_path,
+            "claimed_files": ["src/main.rs"],
+        })) {
+            assert_eq!(spawn_refused["ok"], false, "{spawn_refused}");
+            assert_eq!(spawn_refused["refused"], true, "{spawn_refused}");
+            assert_eq!(
+                spawn_refused["code"], "preflight_conflict",
+                "{spawn_refused}"
+            );
+            assert_eq!(
+                spawn_refused["preflight"]["blocked"], true,
+                "{spawn_refused}"
+            );
+        }
 
         // 3. waylode_kickoff_agent with force: true bypasses preflight and creates the worktree.
         let kickoff_forced = handle_tool_call(
@@ -20760,6 +21948,128 @@ mod deferral_retry_tests {
             kickoff_forced.get("refused").is_none(),
             "forced kickoff must not be refused: {kickoff_forced}"
         );
+    }
+
+    /// Kicks `to_agent` off on src/main.rs after that file's claim was moved
+    /// from `claude:lead` to `claimant` by the real transfer.
+    fn kickoff_after_transfer(to_agent: &str, claimant: &str) -> Value {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        crate::engine::agent_bus::register_or_update_lane(
+            repo_path,
+            "claude:lead",
+            "feat/lead",
+            None,
+            &[],
+            &["src/main.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+        let moved = handle_tool_call(
+            "waylode_claim_transfer",
+            &json!({
+                "repo_path": repo_path,
+                "from_peer": "claude:lead",
+                "to_peer": claimant,
+                "files": ["src/main.rs"],
+            }),
+        )
+        .expect("the claim transfer succeeds");
+        assert_eq!(moved["file_claims_updated"], 1, "{moved}");
+        handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo_path,
+                "from_agent": "claude:lead",
+                "to_agent": to_agent,
+                "task_id": "task-1",
+                "branch": "feat/new",
+                "claimed_files": ["src/main.rs"],
+            }),
+        )
+        .expect("the kickoff answers")
+    }
+
+    /// The claim moved to the target is for this launch, not against it, with or
+    /// without a session id in the target's name.
+    #[test]
+    fn a_claim_transferred_to_the_kickoff_target_does_not_hold_its_launch() {
+        for target in [
+            "claude:other",
+            "claude:3f2b8c1e-5a4d-4c6b-9e7f-0a1b2c3d4e5f",
+        ] {
+            let answer = kickoff_after_transfer(target, target);
+            assert!(answer.get("refused").is_none(), "{target}: {answer}");
+        }
+    }
+
+    /// A kickoff that names no files keeps the claims handed to its target, and is still held
+    /// by another agent's claim on a file its instructions name.
+    #[test]
+    fn a_kickoff_that_keeps_claims_is_held_by_a_file_its_instructions_name() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        for file in ["src/mine.rs", "src/shared.rs"] {
+            std::fs::write(repo.path().join(file), "").unwrap();
+            crate::test_support::git_in(repo.path(), &["add", file]);
+        }
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "seed"]);
+        for (agent, file) in [
+            ("claude:other", "src/mine.rs"),
+            ("claude:sibling", "src/shared.rs"),
+        ] {
+            crate::engine::agent_bus::register_or_update_lane(
+                repo_path,
+                agent,
+                "main",
+                None,
+                &[],
+                &[file.to_string()],
+                &[],
+            )
+            .unwrap();
+        }
+        let kickoff = |instructions: &str| {
+            handle_tool_call(
+                "waylode_kickoff_agent",
+                &json!({
+                    "repo_path": repo_path,
+                    "from_agent": "claude:lead",
+                    "to_agent": "claude:other",
+                    "task_id": "task-1",
+                    "branch": "feat/new",
+                    "instructions": instructions,
+                    "isolate_worktree": false,
+                }),
+            )
+            .expect("the kickoff answers")
+        };
+        let held = kickoff("Update `src/shared.rs` to handle timeouts");
+        assert_eq!(held["code"], "preflight_conflict", "{held}");
+        let launched = kickoff("Finish what you were given");
+        assert_eq!(launched["ok"], true, "{launched}");
+        assert_eq!(
+            launched["claim"]["claimed_files"],
+            json!(["src/mine.rs"]),
+            "{launched}"
+        );
+    }
+
+    /// Another agent's claim still holds the launch, however alike the names.
+    #[test]
+    fn a_claim_transferred_to_another_agent_still_holds_the_launch() {
+        for claimant in [
+            "codex:worker",
+            "claude:other-2",
+            "claude:othe",
+            "codex:other",
+            "lane:claude:other",
+        ] {
+            let answer = kickoff_after_transfer("claude:other", claimant);
+            assert_eq!(answer["refused"], true, "{claimant}: {answer}");
+            assert_eq!(answer["code"], "preflight_conflict", "{claimant}: {answer}");
+        }
     }
 
     #[test]
@@ -20783,18 +22093,15 @@ mod deferral_retry_tests {
         .unwrap();
 
         // 1. waylode_terminal_spawn without claimed_files infers `src/shared.rs` from prompt.
-        let inferred_spawn = handle_tool_call(
-            "waylode_terminal_spawn",
-            &json!({
-                "repo_path": repo_path,
-                "prompt": "Update `src/shared.rs` to handle timeouts",
-                "isolate_worktree": true,
-            }),
-        )
-        .expect("inferred spawn preflight refusal");
-        assert_eq!(inferred_spawn["code"], "preflight_conflict");
-        assert_eq!(inferred_spawn["preflight"]["blocked"], true);
-        assert_eq!(inferred_spawn["preflight"]["scope_source"], "inferred");
+        if let Some(inferred_spawn) = held_spawn(&json!({
+            "repo_path": repo_path,
+            "prompt": "Update `src/shared.rs` to handle timeouts",
+            "isolate_worktree": true,
+        })) {
+            assert_eq!(inferred_spawn["code"], "preflight_conflict");
+            assert_eq!(inferred_spawn["preflight"]["blocked"], true);
+            assert_eq!(inferred_spawn["preflight"]["scope_source"], "inferred");
+        }
 
         // 2. waylode_kickoff_agent without claimed_files or file mentions hits strict unscoped block.
         let unscoped_kickoff = handle_tool_call(
@@ -20864,7 +22171,8 @@ mod deferral_retry_tests {
 
     /// Single mode reads an unapproved inert repository; batch discovery walks
     /// every local PR ref and still demands a person's approval. Once the
-    /// repository names a program, both modes refuse it.
+    /// repository names a program, both modes refuse it. Only Unix can tell that a
+    /// repository is inert (`repository_trust::inert`), so elsewhere single mode asks too.
     #[test]
     fn waylode_pr_triage_batch_discovery_requires_approval() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -20875,9 +22183,17 @@ mod deferral_retry_tests {
         let single = json!({ "repo_path": repo_path, "paths": ["src/main.rs"] });
         let batch = json!({ "repo_path": repo_path, "batch": true });
 
-        let read = handle_tool_call("waylode_pr_triage", &single)
-            .expect("single mode reads an inert repository");
-        assert_eq!(read["mode"], "single", "{read}");
+        let read = handle_tool_call("waylode_pr_triage", &single);
+        if cfg!(unix) {
+            let read = read.expect("single mode reads an inert repository");
+            assert_eq!(read["mode"], "single", "{read}");
+        } else {
+            let refused = read.expect_err("no repository is inert on this platform");
+            assert!(
+                refused.contains("REPOSITORY_TRUST_REQUIRED"),
+                "single: {refused}"
+            );
+        }
         let refused = handle_tool_call("waylode_pr_triage", &batch)
             .expect_err("batch discovery refuses an unapproved repository");
         assert!(
@@ -20965,6 +22281,250 @@ mod deferral_retry_tests {
         assert_eq!(
             declared,
             vec!["auth::verify", "session::refresh", "worker::keep"]
+        );
+    }
+
+    /// The policy allows adding a file that holds a credential, so the scan of the
+    /// staged content is what stops the commit, whichever judged chunk staged it.
+    ///
+    /// The refused files stay staged, so the test unstages the one with the credential
+    /// before it retries. That is current behaviour, not a goal.
+    #[cfg(unix)]
+    #[test]
+    fn worktree_commit_refuses_a_secret_staged_by_a_later_chunk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::harness::sidecar::test_serial();
+        let gate_dir = tempfile::tempdir().expect("gate tempdir");
+        let log_path = gate_dir.path().join("requests.log");
+        let script_path = gate_dir.path().join("fake-manvi");
+        let script = format!(
+            r#"#!/bin/sh
+reply() {{
+  id=$(printf '%s' "$1" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
+  printf '{{"id":"%s","ok":true,"result":%s}}\n' "$id" "$2"
+}}
+IFS= read -r line || exit 1
+reply "$line" '{{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  reply "$line" '{{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}}'
+done
+"#,
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("write fake manvi");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake manvi");
+        let _binding = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            script_path.to_string_lossy().into_owned(),
+        );
+
+        let repo = crate::test_support::git_repo();
+        let git = |args: &[&str]| crate::engine::git_cli::git_text(repo.path(), args).expect("git");
+        std::fs::write(repo.path().join("seed.txt"), "seed\n").unwrap();
+        git(&["add", "seed.txt"]);
+        git(&["commit", "-q", "-m", "seed"]);
+        let head_before = git(&["rev-parse", "HEAD"]);
+
+        let secret = format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5");
+        let clean: Vec<String> = (0..199).map(|i| format!("f{i:03}.txt")).collect();
+        for name in &clean {
+            std::fs::write(repo.path().join(name), "plain\n").unwrap();
+        }
+        std::fs::write(
+            repo.path().join("zz-config.txt"),
+            format!("token = {secret}\n"),
+        )
+        .unwrap();
+        let mut paths = clean.clone();
+        paths.push("zz-config.txt".into());
+        let commit = |paths: &[String]| {
+            handle_tool_call(
+                "waylode_worktree_commit",
+                &json!({
+                    "repo_path": repo.path().to_str().unwrap(),
+                    "paths": paths,
+                    "message": "many files",
+                }),
+            )
+        };
+
+        let err = commit(&paths).expect_err("the staged credential must stop the commit");
+        let log = std::fs::read_to_string(&log_path)
+            .unwrap_or_else(|e| panic!("no command was judged ({e}): {err}"));
+        let adds: Vec<&str> = log.lines().filter(|l| l.contains(":(literal)")).collect();
+        assert!(adds.len() > 1, "one judged chunk: {}", adds.len());
+        assert!(!adds[0].contains("zz-config.txt"), "in the first chunk");
+        assert!(adds[1..].iter().any(|l| l.contains("zz-config.txt")));
+        assert!(err.contains("zz-config.txt"), "{err}");
+        assert!(!err.contains(&secret), "the refusal repeats the secret");
+        assert_eq!(git(&["rev-parse", "HEAD"]), head_before);
+
+        assert!(
+            err.contains("still staged") && err.contains("git restore --staged -- <path>"),
+            "the refusal must say how to get out: {err}"
+        );
+
+        // Leaving the file out is not enough while it is staged.
+        let again = commit(&clean).expect_err("the credential is still staged");
+        assert!(again.contains("zz-config.txt"), "{again}");
+        assert!(!again.contains(&secret), "the refusal repeats the secret");
+        assert_eq!(git(&["rev-parse", "HEAD"]), head_before);
+
+        git(&["restore", "--staged", "--", "zz-config.txt"]);
+        let ok = commit(&clean).expect("without that file it commits");
+        assert_eq!(ok["ok"], true, "{ok}");
+        let committed = git(&["show", "--name-only", "--format=", "HEAD"]);
+        assert_eq!(committed.lines().count(), clean.len());
+        assert!(!committed.contains("zz-config.txt"), "{committed}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_commit_passes_explicit_paths_through_harness_command_gate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::harness::sidecar::test_serial();
+        let gate_dir = tempfile::tempdir().expect("gate tempdir");
+        let log_path = gate_dir.path().join("requests.log");
+        let script_path = gate_dir.path().join("fake-manvi");
+        let script = format!(
+            r#"#!/bin/sh
+reply() {{
+  id=$(printf '%s' "$1" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
+  printf '{{"id":"%s","ok":true,"result":%s}}\n' "$id" "$2"
+}}
+IFS= read -r line || exit 1
+reply "$line" '{{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *restricted.txt*)
+      reply "$line" '{{"action":"deny","rule":"path.restricted","severity":"hard","reason":"restricted.txt is blocked by policy","target":"","task_id":"","demoted":"","degraded":[]}}'
+      ;;
+    *)
+      reply "$line" '{{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}}'
+      ;;
+  esac
+done
+"#,
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("write fake manvi");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake manvi");
+        let _binding = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            script_path.to_string_lossy().into_owned(),
+        );
+
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        std::fs::write(repo.path().join("seed.txt"), "seed\n").unwrap();
+        crate::engine::git_cli::git_text(repo.path(), &["add", "seed.txt"]).expect("add seed");
+        crate::engine::git_cli::git_text(repo.path(), &["commit", "-m", "initial seed"])
+            .expect("commit seed");
+        std::fs::write(repo.path().join("restricted.txt"), "blocked\n").unwrap();
+        std::fs::write(repo.path().join("allowed.txt"), "permitted\n").unwrap();
+
+        let head_before = crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+            .expect("rev-parse HEAD before")
+            .trim()
+            .to_string();
+
+        // 1. Single restricted path must be denied before staging or committing.
+        let err = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["restricted.txt"],
+                "message": "commit restricted marker",
+            }),
+        )
+        .expect_err("policy gate must deny staging restricted.txt");
+        assert!(
+            err.contains("restricted.txt is blocked by policy"),
+            "expected policy denial reason, got: {err}"
+        );
+
+        let log = std::fs::read_to_string(&log_path).expect("read sidecar request log");
+        assert!(
+            log.lines().any(|line| {
+                line.contains("policy.check.command") && line.contains("restricted.txt")
+            }),
+            "expected policy.check.command containing restricted.txt in log:\n{log}"
+        );
+
+        let staged_after_single =
+            crate::engine::git_cli::git_text(repo.path(), &["diff", "--cached", "--name-only"])
+                .expect("diff cached");
+        assert!(
+            staged_after_single.trim().is_empty(),
+            "nothing should be staged after denial: {staged_after_single:?}"
+        );
+        let head_after_single =
+            crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+                .expect("rev-parse HEAD after single")
+                .trim()
+                .to_string();
+        assert_eq!(head_after_single, head_before, "HEAD must not advance");
+
+        // 2. Mixed batch must fail closed without staging or committing allowed.txt.
+        let mixed_err = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["allowed.txt", "restricted.txt"],
+                "message": "commit mixed batch",
+            }),
+        )
+        .expect_err("mixed batch containing restricted.txt must fail closed");
+        assert!(
+            mixed_err.contains("restricted.txt is blocked by policy"),
+            "expected policy denial reason for mixed batch, got: {mixed_err}"
+        );
+
+        let staged_after_mixed =
+            crate::engine::git_cli::git_text(repo.path(), &["diff", "--cached", "--name-only"])
+                .expect("diff cached after mixed");
+        assert!(
+            staged_after_mixed.trim().is_empty(),
+            "mixed batch denial must not stage allowed.txt: {staged_after_mixed:?}"
+        );
+        let head_after_mixed =
+            crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+                .expect("rev-parse HEAD after mixed")
+                .trim()
+                .to_string();
+        assert_eq!(head_after_mixed, head_before, "HEAD must not advance");
+
+        // 3. Allowed path alone still stages and commits cleanly.
+        let ok = handle_tool_call(
+            "waylode_worktree_commit",
+            &json!({
+                "repo_path": repo_path,
+                "paths": ["allowed.txt"],
+                "message": "commit allowed marker",
+            }),
+        )
+        .expect("allowed path should commit");
+        assert_eq!(ok["ok"], true, "{ok}");
+        let committed_files = crate::engine::git_cli::git_text(
+            repo.path(),
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+        )
+        .expect("diff-tree HEAD");
+        assert!(
+            committed_files.lines().any(|l| l.trim() == "allowed.txt"),
+            "expected allowed.txt in HEAD: {committed_files:?}"
+        );
+        assert!(
+            !committed_files
+                .lines()
+                .any(|l| l.trim() == "restricted.txt"),
+            "restricted.txt must not be in HEAD: {committed_files:?}"
         );
     }
 }

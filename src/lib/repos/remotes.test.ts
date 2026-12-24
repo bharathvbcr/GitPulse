@@ -6,11 +6,15 @@ import {
   describeRemotes,
   hasSplitUrls,
   isDestructiveRemoteChange,
+  nextPruneTagsStep,
+  parsePruneTagsPreview,
   parseRemoteList,
+  pruneTagsConsequence,
   remoteChangeConsequence,
   remoteHost,
   validateRemoteName,
   validateRemoteUrl,
+  type PruneTagsPreview,
   type RemoteChange,
   type RemoteInfo,
 } from "./remotes";
@@ -216,5 +220,58 @@ describe("parseRemoteList", () => {
     const parsed = parseRemoteList({ remotes: [remote()], truncated: true });
     expect(parsed.failed).toBe(false);
     expect(parsed.truncated).toBe(true);
+  });
+});
+
+describe("pruning tags", () => {
+  const preview = (tags: string[], extra: Partial<PruneTagsPreview> = {}): PruneTagsPreview => ({
+    remote: "origin",
+    tags,
+    total: tags.length,
+    token: `token-${tags.join("-")}`,
+    ...extra,
+  });
+
+  it("shows the tags first and fetches only after they were confirmed", async () => {
+    const list = preview(["v1", "mine"]);
+    const read = async () => list;
+    expect(await nextPruneTagsStep("origin", null, read)).toEqual({ kind: "confirm", preview: list });
+    expect(await nextPruneTagsStep("origin", list, read)).toEqual({ kind: "fetch", confirmed: list.token });
+  });
+
+  it("does not take one remote's confirmation for another", async () => {
+    const other = preview(["upstream-only"], { remote: "upstream" });
+    expect(await nextPruneTagsStep("upstream", preview(["v1"]), async () => other)).toEqual({
+      kind: "confirm",
+      preview: other,
+    });
+  });
+
+  it("asks nothing when no tag would be deleted, and stops when the comparison failed", async () => {
+    expect(await nextPruneTagsStep("origin", null, async () => preview([], { token: "none" }))).toEqual({
+      kind: "fetch",
+      confirmed: "none",
+    });
+    await expect(
+      nextPruneTagsStep("origin", null, async () => {
+        throw new Error("offline");
+      }),
+    ).rejects.toThrow("offline");
+  });
+
+  it("names the tags, and counts the ones it does not name", () => {
+    expect(pruneTagsConsequence(preview(["v1"]))).toContain("Deletes 1 local tag that 'origin' does not have: v1.");
+    const many = pruneTagsConsequence(preview(Array.from({ length: 200 }, (_, i) => `t${i}`), { total: 230 }));
+    expect(many).toContain("Deletes 230 local tags");
+    expect(many).toContain("t9 and 220 more");
+    expect(many).not.toContain("t10,");
+  });
+
+  it("never reads a broken answer as nothing to delete", () => {
+    const good = preview(["v1"]);
+    expect(parsePruneTagsPreview(good)).toEqual(good);
+    for (const bad of [null, [], {}, { ...good, token: "" }, { ...good, total: 0 }, { ...good, tags: [] }, { ...good, tags: [1] }]) {
+      expect(() => parsePruneTagsPreview(bad), JSON.stringify(bad)).toThrow("not readable");
+    }
   });
 });

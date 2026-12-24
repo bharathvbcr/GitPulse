@@ -428,9 +428,17 @@ fn a_secret_like_or_ignored_file_is_refused_and_leaves_no_ref() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn force_ignored_shares_an_ignored_file_but_never_a_secret_like_one() {
+    use crate::harness::host_route::tests::sent::{
+        recorder, recorder_unless, HOST_ACTION, NOT_AN_AGENTS,
+    };
+    use crate::harness::sidecar::{bind_test_binary, test_serial};
     let fx = fixture();
+    let serial = test_serial();
+    let (allowing, refusing) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let binary = bind_test_binary(&serial, recorder(allowing.path(), HOST_ACTION));
     std::fs::write(fx.dir.path().join(".gitignore"), "build/\n.env\n").unwrap();
     git_in(fx.dir.path(), &["add", ".gitignore"]);
     git_in(fx.dir.path(), &["commit", "-q", "-m", "ignore"]);
@@ -456,6 +464,26 @@ fn force_ignored_shares_an_ignored_file_but_never_a_secret_like_one() {
         git(&fx, &["show", &format!("{work_oid}:build/out.txt")]),
         "x"
     );
+    drop(binary);
+
+    // Forced, so not Waylode's own command: Manvi refuses it from an agent, and
+    // nothing is kept.
+    let _binary = bind_test_binary(
+        &serial,
+        recorder_unless(
+            refusing.path(),
+            HOST_ACTION,
+            "git update-ref",
+            NOT_AN_AGENTS,
+        ),
+    );
+    let err = handoff(
+        &fx,
+        json!({"include_uncommitted": true, "files": ["build/out.txt"], "force_ignored": true, "handoff_id": "ho-force-3"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("in the Waylode app"), "{err}");
+    assert!(!ref_exists(&fx, "ho-force-3"), "no ref is kept");
 }
 
 #[test]
@@ -886,4 +914,120 @@ fn a_caller_bound_to_one_session_cannot_offer_or_move_a_handoff_as_another_peer(
     let _ancestor = TestAncestor::bind(worker_process.pid());
     act(&fx, "accept", "ho-spoof-1", WORKER, json!({})).expect("the owner accepts");
     assert_eq!(record(&fx, "ho-spoof-1")["status"], "accepted");
+}
+
+#[cfg(unix)]
+mod judged {
+    //! The command that keeps a handoff's uncommitted work, as it is judged.
+
+    use super::*;
+    use crate::harness::host_route::{
+        app_route_for_tests,
+        tests::sent::{recorder, requests, HOST_ACTION, NOT_AN_AGENTS as REFUSED},
+    };
+    use crate::harness::sidecar::{bind_test_binary, test_serial};
+    use crate::harness::HostRoute;
+    use crate::mcp::handoff_tools::{record_offer, OfferParams};
+
+    fn offer(fx: &Fixture, id: &str, route: HostRoute) -> OfferParams {
+        OfferParams {
+            repo_path: fx.repo.clone(),
+            origin: MessageOrigin::Person,
+            from_peer: "claude:lead".into(),
+            to_peer: "handoff-worker".into(),
+            title: "Finish the parser".into(),
+            summary: None,
+            acceptance: vec!["parser tests pass".into()],
+            files: Vec::new(),
+            symbols: Vec::new(),
+            steps: Vec::new(),
+            notes: None,
+            verification_commands: Vec::new(),
+            include_uncommitted: true,
+            force_ignored: false,
+            task_id: None,
+            branch: None,
+            worktree_path: None,
+            base_commit: None,
+            handoff_id: Some(id.into()),
+            transfer_claims: false,
+            route,
+        }
+    }
+
+    /// The words sent for `id`, or `None` when the request carried none.
+    fn sent_for(harness: &std::path::Path, id: &str) -> Option<Vec<String>> {
+        let reference = format!("refs/waylode/handoffs/{id}");
+        let mine: Vec<Value> = requests(harness)
+            .into_iter()
+            .filter(|r| {
+                r["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains(&reference))
+            })
+            .collect();
+        assert_eq!(mine.len(), 1, "judged once: {mine:?}");
+        mine[0].get("host_argv").map(|words| {
+            let words = words.as_array().unwrap();
+            words.iter().map(|w| w.as_str().unwrap().into()).collect()
+        })
+    }
+
+    #[test]
+    fn both_callers_mark_the_command_that_git_runs() {
+        let serial = test_serial();
+        let fx = fixture();
+        let harness = tempfile::tempdir().unwrap();
+        let _binary = bind_test_binary(&serial, recorder(harness.path(), HOST_ACTION));
+        std::fs::write(fx.dir.path().join("tracked.txt"), "one\ntwo\n").unwrap();
+
+        let made = |id: &str| {
+            let reference = format!("refs/waylode/handoffs/{id}");
+            let commit = git(&fx, &["rev-parse", &reference]);
+            let absent = "0".repeat(commit.len());
+            ["git", "update-ref", &reference, &commit, &absent].map(String::from)
+        };
+        handoff(
+            &fx,
+            json!({"include_uncommitted": true, "handoff_id": "ho-tool"}),
+        )
+        .expect("the tool");
+        assert_eq!(
+            sent_for(harness.path(), "ho-tool").unwrap(),
+            made("ho-tool")
+        );
+
+        assert!(record_offer(&offer(&fx, "ho-app", app_route_for_tests())).is_ok());
+        let words = sent_for(harness.path(), "ho-app");
+        if cfg!(feature = "gui") {
+            assert_eq!(words.unwrap(), made("ho-app"));
+        }
+
+        assert!(record_offer(&offer(&fx, "ho-plain", HostRoute::Unmarked)).is_ok());
+        assert_eq!(sent_for(harness.path(), "ho-plain"), None);
+        handoff(
+            &fx,
+            json!({"include_uncommitted": true, "force_ignored": true, "handoff_id": "ho-forced"}),
+        )
+        .expect("this harness allows everything");
+        assert_eq!(sent_for(harness.path(), "ho-forced"), None);
+    }
+
+    #[test]
+    fn a_refusal_keeps_no_reference_and_offers_nothing() {
+        let serial = test_serial();
+        let fx = fixture();
+        let harness = tempfile::tempdir().unwrap();
+        let _binary = bind_test_binary(&serial, recorder(harness.path(), REFUSED));
+        std::fs::write(fx.dir.path().join("tracked.txt"), "one\ntwo\n").unwrap();
+        let before = git(&fx, &["status", "--porcelain"]);
+        let refused = handoff(
+            &fx,
+            json!({"include_uncommitted": true, "handoff_id": "ho-no"}),
+        );
+        assert!(refused.unwrap_err().contains("Blocked"));
+        assert!(record_offer(&offer(&fx, "ho-no-2", app_route_for_tests())).is_err());
+        assert_eq!(git(&fx, &["for-each-ref", "refs/waylode/handoffs/"]), "");
+        assert_eq!(git(&fx, &["status", "--porcelain"]), before);
+    }
 }

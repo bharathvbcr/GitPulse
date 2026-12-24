@@ -35,19 +35,19 @@
 //!
 //! # Where it runs
 //!
-//! The skip is owned by `target_os = "macos"`: only there is the root watch
-//! recursive ([`super::filter::ROOT_WATCH_MODE`]). On Linux and Windows
-//! [`PollSkip::begin`] answers [`Outcome::Unavailable`] every time and the poll
-//! reads as it always did. The module itself compiles everywhere; its unit
-//! tests that arm a watch need a root identity (an inode), so they run on
-//! `unix`, the cases that need none run everywhere, and the one case about a
-//! platform with no identity runs where `unix` is off.
+//! Where one kernel-recursive stream covers the worktree: macOS, and Windows for the
+//! worktrees that go through [`super::multiplexer`], as every tab does. On Linux a tab's
+//! inotify watch also reports each file opened, so a read ends its own keep. A watch
+//! registered without recursion ([`super::filter::ROOT_WATCH_MODE`] on Linux and
+//! Windows) answers [`Outcome::Unavailable`] every time, and the poll reads as it
+//! always did. The module itself compiles everywhere; its unit tests that arm a watch
+//! need a root identity, so they run on Unix and Windows, the cases that need none run
+//! everywhere, and the one case about a platform with no identity runs on neither.
 //!
 //! # Unknown is never clean
 //!
 //! [`PollSkip::begin`] says nothing (the caller reads, as it always did)
-//! unless the root watch is recursive (macOS only; Linux and Windows are
-//! non-recursive, see [`super::filter::ROOT_WATCH_MODE`]), the watch has not
+//! unless the root watch is recursive (see above), the watch has not
 //! ended, the worktree root is still the directory that was registered (a moved
 //! root sends no event; its inode is the only witness) and the watch is not
 //! convicted. A kept read older than [`KEPT_STATUS_MAX_AGE`] is not served,
@@ -402,7 +402,7 @@ impl PollSkip {
         self.trust.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(all(test, any(unix, windows)))]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_timings(&self, max_age: Duration, grace: Duration) {
         self.max_age_ms
             .store(max_age.as_millis() as u64, Ordering::Release);

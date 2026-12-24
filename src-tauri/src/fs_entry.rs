@@ -26,6 +26,90 @@ pub(crate) fn strip_suffix_ascii_ci<'a>(text: &'a str, suffix: &str) -> Option<&
     text.get(..cut)
 }
 
+/// Why a file named like a database is not opened.
+pub(crate) const DATABASE_NOT_OPENED: &str =
+    "database file: not opened, because that could drop the locks of a program using it";
+
+/// Whether `name`, a path or a file name, is that of an SQLite database or of
+/// one of its `-wal`, `-shm` and `-journal` files.
+///
+/// On Unix, closing any descriptor on a file drops every `fcntl` lock this
+/// process holds on it, the locks of a live SQLite connection included; another
+/// process may then write over a transaction in progress. So a repository file
+/// is judged by its name BEFORE it is opened: looking at its header would
+/// already be the open and close this prevents.
+pub(crate) fn names_database(name: &[u8]) -> bool {
+    fn strip<'a>(name: &'a [u8], suffix: &str) -> Option<&'a [u8]> {
+        let cut = name.len().checked_sub(suffix.len())?;
+        name[cut..]
+            .eq_ignore_ascii_case(suffix.as_bytes())
+            .then_some(&name[..cut])
+    }
+    let stem = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|suffix| strip(name, suffix))
+        .unwrap_or(name);
+    [".sqlite", ".sqlite3", ".db"]
+        .iter()
+        .any(|extension| strip(stem, extension).is_some())
+}
+
+/// [`names_database`] for a path.
+pub(crate) fn is_database_path(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| names_database(name.as_encoded_bytes()))
+}
+
+/// Refuses a path [`is_database_path`] names. Called by whatever opens a file
+/// of a repository for its content.
+pub(crate) fn refuse_database(path: &Path) -> io::Result<()> {
+    if is_database_path(path) {
+        return Err(io::Error::other(DATABASE_NOT_OPENED));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod database_name_tests {
+    use super::{is_database_path, names_database};
+    use std::path::Path;
+
+    #[test]
+    fn a_database_and_its_side_files_are_known_by_name() {
+        for name in [
+            "state.sqlite",
+            "state.sqlite-wal",
+            "ledger.sqlite-shm",
+            "a/b/devmap.SQLite",
+            "x.sqlite3",
+            "x.db",
+            "x.db-journal",
+            "X.DB-WAL",
+            ".sqlite",
+        ] {
+            assert!(names_database(name.as_bytes()), "{name}");
+        }
+        for name in [
+            "",
+            "db",
+            "sqlite",
+            "sqlite.rs",
+            "schema.sql",
+            "db.ts",
+            "notes-wal",
+            "daily-journal",
+            "state.sqlite.md",
+            "state.sqlite-backup",
+            "na\u{ef}ve",
+        ] {
+            assert!(!names_database(name.as_bytes()), "{name}");
+        }
+        // The file's own name counts, not a directory's.
+        assert!(!is_database_path(Path::new("fixtures.db/readme.md")));
+        assert!(is_database_path(Path::new("/r/.devcouncil/state.sqlite")));
+    }
+}
+
 #[cfg(test)]
 mod suffix_tests {
     use super::strip_suffix_ascii_ci;
@@ -622,6 +706,219 @@ pub(crate) fn pin_parents_recording(
     pin_dir_chain_recording(parent, create, created)
 }
 
+/// Where `dest` is inside `folder`, with nothing on the way that leads elsewhere.
+///
+/// Every name below `folder` is a real directory or absent, and `dest` itself is a regular
+/// file or absent. `folder` may be reached through links: it is the caller's own choice.
+/// Nothing is written, so a caller with several files can check them all first.
+pub(crate) fn check_inside(folder: &Path, dest: &Path) -> Result<std::path::PathBuf, String> {
+    use std::path::Component;
+    let outside = || format!("{} is not inside {}", dest.display(), folder.display());
+    let inner = dest.strip_prefix(folder).map_err(|_| outside())?;
+    let names: Vec<&std::ffi::OsStr> = inner
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => Ok(name),
+            _ => Err(outside()),
+        })
+        .collect::<Result<_, _>>()?;
+    let (leaf, parents) = names.split_last().ok_or_else(outside)?;
+    if names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("repository-trust-v1"))
+    {
+        return Err(format!("{} is in the trust store", dest.display()));
+    }
+    let mut path = match folder.canonicalize() {
+        Ok(folder) => folder,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(dest.to_path_buf()),
+        Err(error) => return Err(format!("cannot resolve {}: {error}", folder.display())),
+    };
+    let look = |path: &Path, wants_dir: bool| match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{} is a symbolic link; nothing is written through it",
+            path.display()
+        )),
+        Ok(meta) if meta.is_dir() != wants_dir || !(meta.is_dir() || meta.is_file()) => {
+            Err(format!("{} is not what belongs there", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
+    };
+    for parent in parents {
+        path.push(parent);
+        look(&path, true)?;
+    }
+    path.push(leaf);
+    look(&path, false)?;
+    Ok(path)
+}
+
+/// Makes the directory `dir` inside `folder`, following no link on the way.
+pub(crate) fn make_dir_inside(folder: &Path, dir: &Path) -> Result<(), String> {
+    let inside = check_inside(folder, &dir.join("entry"))?;
+    #[cfg(unix)]
+    let made = pin_parent(&inside, true).map(drop);
+    #[cfg(windows)]
+    let made = pin_parents(&inside, true).map(drop);
+    made.map_err(|error| format!("cannot create {}: {error}", dir.display()))
+}
+
+/// Writes `source` to `dest` inside `folder` through a temporary file and a rename, with
+/// `mode` on Unix (0600 when `None`). The rules are [`check_inside`]'s, and they are kept
+/// while writing: the parent is held open, so a directory swapped for a link in between
+/// does not redirect the write.
+pub(crate) fn install_inside(
+    folder: &Path,
+    dest: &Path,
+    source: &mut dyn io::Read,
+    mode: Option<u32>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(folder)
+        .map_err(|error| format!("cannot create {}: {error}", folder.display()))?;
+    write_inside(folder, dest, source, mode, true)
+}
+
+/// [`install_inside`] for a file that must not exist yet. One that does, or that appears in
+/// the meantime, is left as it is, and that is not an error.
+pub(crate) fn create_inside(
+    folder: &Path,
+    dest: &Path,
+    source: &mut dyn io::Read,
+    mode: Option<u32>,
+) -> Result<(), String> {
+    write_inside(folder, dest, source, mode, false)
+}
+
+fn write_inside(
+    folder: &Path,
+    dest: &Path,
+    source: &mut dyn io::Read,
+    mode: Option<u32>,
+    replace: bool,
+) -> Result<(), String> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = check_inside(folder, dest)?;
+    let leaf = path.file_name().ok_or("a file needs a name")?;
+    let temporary = format!(
+        ".waylode-install-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    match install_at(&path, leaf, &temporary, source, mode, replace) {
+        Err(error) if !replace && error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        done => done.map_err(|error| format!("cannot write {}: {error}", dest.display())),
+    }
+}
+
+#[cfg(unix)]
+fn install_at(
+    path: &Path,
+    leaf: &std::ffi::OsStr,
+    temporary: &str,
+    source: &mut dyn io::Read,
+    mode: Option<u32>,
+    replace: bool,
+) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let parent = pin_parent(path, true)?;
+    let leaf = CString::new(leaf.as_bytes())?;
+    let temporary = CString::new(temporary)?;
+    // SAFETY: live directory descriptor and a NUL-terminated single name.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            temporary.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful openat returned a newly owned descriptor.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let written = (|| {
+        io::copy(source, &mut file)?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode.unwrap_or(0o600)))?;
+        file.sync_all()?;
+        if !replace {
+            return rename_noreplace_at(&parent, &temporary, &parent, &leaf);
+        }
+        // SAFETY: live directory descriptor and NUL-terminated single names. A rename
+        // replaces the name itself and follows no link there.
+        if unsafe {
+            libc::renameat(
+                parent.as_raw_fd(),
+                temporary.as_ptr(),
+                parent.as_raw_fd(),
+                leaf.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        // SAFETY: as above; removes only the name this call made.
+        unsafe { libc::unlinkat(parent.as_raw_fd(), temporary.as_ptr(), 0) };
+    } else {
+        let _ = parent.sync_all();
+    }
+    written
+}
+
+#[cfg(not(unix))]
+fn install_at(
+    path: &Path,
+    _leaf: &std::ffi::OsStr,
+    temporary: &str,
+    source: &mut dyn io::Read,
+    mode: Option<u32>,
+    replace: bool,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    let _pins = pin_parents(path, true)?;
+    let temporary = path.with_file_name(temporary);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let written = (|| {
+        io::copy(source, &mut file)?;
+        file.sync_all()?;
+        drop(file);
+        if !replace && std::fs::symlink_metadata(path).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        // Windows refuses to replace a read-only file, as an earlier sealed base is.
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut permissions = meta.permissions();
+            if permissions.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                std::fs::set_permissions(path, permissions)?;
+            }
+        }
+        std::fs::rename(&temporary, path)?;
+        if mode.is_some_and(|mode| mode & 0o200 == 0) {
+            let mut permissions = std::fs::metadata(path)?.permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path, permissions)?;
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
 /// Pin `dir` and every ancestor. Windows has no `O_NOFOLLOW` walk, so the
 /// guarantee comes from the handles themselves: [`pin_directory`] omits
 /// `FILE_SHARE_DELETE`, so while these are held no component of the path can
@@ -828,8 +1125,17 @@ pub(crate) enum BoundedRead {
 /// the caller, and the descriptor's own metadata decides "regular file" — not
 /// a path check that a rename could invalidate before the open.
 pub(crate) fn read_bounded_nofollow(path: &Path, cap: usize) -> Result<Vec<u8>, BoundedRead> {
+    read_opened(open_regular_nofollow(path)?, cap)
+}
+
+/// [`read_bounded_nofollow`] for a file that may be reached through a symlink:
+/// what the link leads to must still be a regular file within the cap.
+pub(crate) fn read_bounded_regular(path: &Path, cap: usize) -> Result<Vec<u8>, BoundedRead> {
+    read_opened(open_regular(path, true)?, cap)
+}
+
+fn read_opened((file, len): (std::fs::File, u64), cap: usize) -> Result<Vec<u8>, BoundedRead> {
     use std::io::Read;
-    let (file, len) = open_regular_nofollow(path)?;
     if len > cap as u64 {
         return Err(BoundedRead::TooLarge);
     }
@@ -849,12 +1155,17 @@ pub(crate) fn read_bounded_nofollow(path: &Path, cap: usize) -> Result<Vec<u8>, 
 /// [`read_bounded_nofollow`]. For a caller that reads a prefix of the file and
 /// must not pay for the rest.
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<(std::fs::File, u64), BoundedRead> {
+    open_regular(path, false)
+}
+
+fn open_regular(path: &Path, follow: bool) -> Result<(std::fs::File, u64), BoundedRead> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let link = if follow { 0 } else { libc::O_NOFOLLOW };
+        options.custom_flags(link | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -863,7 +1174,8 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<(std::fs::File, u64),
         // BACKUP_SEMANTICS lets a directory be opened at all (without it the
         // open fails with access denied, which would hide "not a regular
         // file" behind an I/O error). Both are classified from the handle.
-        options.custom_flags(0x0020_0000 | 0x0200_0000);
+        let link = if follow { 0 } else { 0x0020_0000 };
+        options.custom_flags(link | 0x0200_0000);
     }
     let file = options.open(path).map_err(|err| {
         // Opening a socket fails (ENXIO, or EOPNOTSUPP on macOS) before there
@@ -896,8 +1208,10 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<(std::fs::File, u64),
 /// path would redirect the read outside the tree. Here the parent chain is
 /// pinned with a no-follow descriptor walk ([`pin_parent`]) and the leaf is
 /// opened with `openat(O_NOFOLLOW)` relative to it. The handle can still be any
-/// kind of file; the caller rechecks it with `fstat`.
+/// kind of file; the caller rechecks it with `fstat`. A database is refused by
+/// name ([`refuse_database`]).
 pub(crate) fn open_nofollow_pinned(path: &Path) -> io::Result<std::fs::File> {
+    refuse_database(path)?;
     #[cfg(unix)]
     {
         use std::ffi::CString;

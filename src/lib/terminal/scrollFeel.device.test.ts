@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   GESTURE_GAP_MS,
   SMOOTH_SCROLL_MS,
+  SUBROW_SETTLE_MS,
   WHEEL_LOG_LIMIT,
   createGestureClassifier,
   createScrollFeel,
@@ -12,6 +13,7 @@ import {
   glideDuration,
   isWheelNotch,
   scrollFeelOptions,
+  subRowOffsetPx,
   type ScrollGuardTerminal,
   type WheelSample,
 } from "./scrollFeel";
@@ -187,6 +189,401 @@ describe("the glide follows the device, and the guard follows the glide", () => 
     const r = rig();
     r.send({ deltaY: -0.1, deltaMode: 0, wheelDeltaY: -0.3 }, 0);
     expect(r.moved).toEqual([]);
+  });
+
+  it("caches reduced-motion instead of calling matchMedia on every wheel event", () => {
+    let matchMediaCalls = 0;
+    const listeners = new Set<() => void>();
+    const list = {
+      matches: false,
+      media: "(prefers-reduced-motion: reduce)",
+      addEventListener: (_type: string, fn: () => void) => listeners.add(fn),
+      removeEventListener: (_type: string, fn: () => void) => listeners.delete(fn),
+    };
+    vi.stubGlobal("matchMedia", () => {
+      matchMediaCalls += 1;
+      return list;
+    });
+    const wheelListeners: Array<(event: WheelEvent) => void> = [];
+    const element = {
+      addEventListener: (_t: string, fn: (event: WheelEvent) => void) => wheelListeners.push(fn),
+      removeEventListener: () => {},
+    } as unknown as HTMLElement;
+    const options = { smoothScrollDuration: SMOOTH_SCROLL_MS };
+    const buffer = { viewportY: 50, baseY: 50, type: "normal" as const };
+    const feel = createScrollFeel({
+      element,
+      options,
+      modes: { mouseTrackingMode: "none" },
+      buffer: { active: buffer },
+      scrollLines: (n) => { buffer.viewportY += n; },
+    });
+    expect(matchMediaCalls).toBe(1);
+    for (let i = 0; i < 60; i += 1) {
+      wheelListeners.forEach((fn) => fn({ timeStamp: i * 8, deltaY: -12.5, deltaMode: 0, wheelDeltaY: 37.5 } as unknown as WheelEvent));
+    }
+    expect(matchMediaCalls).toBe(1);
+    feel.detach();
+  });
+});
+
+describe("sub-row pixel scrolling", () => {
+  it("computes continuous sub-pixel offsets across row boundaries and returns 0 at exact rows", () => {
+    expect(subRowOffsetPx(0, 15)).toBe(0);
+    expect(subRowOffsetPx(15, 15)).toBe(0);
+    expect(subRowOffsetPx(4, 15)).toBe(-4);
+    expect(subRowOffsetPx(7, 15)).toBe(-7);
+    // Crossing half-row (7.5): xterm advances row 0 -> 1 (-15px), offset flips to +7px (visual y: 8 -> 7)
+    expect(subRowOffsetPx(8, 15)).toBe(7);
+    expect(subRowOffsetPx(14, 15)).toBe(1);
+    expect(subRowOffsetPx(Number.NaN, 15)).toBe(0);
+    expect(subRowOffsetPx(5, 0)).toBe(0);
+  });
+
+  /** xterm as the shift sees it: 15 px rows, a queued draw for every row change, and a log of what reaches the screen. */
+  function rig() {
+    const log: string[] = [];
+    const listeners = new Map<string, () => void>();
+    const style = {
+      transition: "",
+      _t: "",
+      get transform() { return this._t; },
+      set transform(value: string) { this._t = value; log.push(value === "" ? "rest" : value.replace(/.*, (-?[\d.]+)px, 0\)/, "shift $1")); },
+    };
+    let scrolled: ((event: { scrollTop: number; inSmoothScrolling?: boolean; scrollTopChanged?: boolean }) => void) | null = null;
+    let drawn: (() => void) | null = null;
+    const active = { viewportY: 40, baseY: 50, type: "normal" as "normal" | "alternate" };
+    const modes = { mouseTrackingMode: "none" };
+    const queue: { _rowStart?: number; _rowEnd?: number } = {};
+    const draw = () => { log.push(`draw ${active.viewportY}`); drawn?.(); };
+    const at = { scrollTop: 600 };
+    const cell = { height: 15 };
+    /** The furthest position, as xterm last measured it; it clamps to this. */
+    let furthest = 50 * 15;
+    const scroll = (to: number, inSmoothScrolling = false) => {
+      const scrollTop = Math.max(0, Math.min(to, furthest));
+      at.scrollTop = scrollTop;
+      const row = Math.round(scrollTop / cell.height);
+      if (row !== active.viewportY) { active.viewportY = row; queue._rowStart = 0; queue._rowEnd = 9; }
+      if (measures) {
+        measures = false;
+        viewport._isSyncing = true;
+        try { scrolled?.({ scrollTop, scrollTopChanged: false }); } finally { viewport._isSyncing = false; }
+      }
+      scrolled?.({ scrollTop, inSmoothScrolling, scrollTopChanged: true });
+    };
+    let measures = false;
+    const model = { _smoothScrolling: null as { to: { scrollTop: number }; startTime: number; duration: number } | null };
+    const scrollable = {
+      _scrollable: model,
+      onScroll: (run: typeof scrolled) => { scrolled = run; return { dispose: () => { scrolled = null; } }; },
+      getScrollPosition: () => at,
+      getScrollDimensions: () => ({ height: 10 * cell.height, scrollHeight: furthest + 10 * cell.height }),
+      setScrollPosition(update: { scrollTop: number; reuseAnimation?: boolean }) {
+        // As `SmoothScrollingOperation.start` does: 10 ms are taken to have passed.
+        if (update.reuseAnimation) { model._smoothScrolling = { to: { scrollTop: update.scrollTop }, startTime: Date.now() - 10, duration: 160 }; return; }
+        model._smoothScrolling = null;
+        scroll(update.scrollTop);
+      },
+      setScrollDimensions(size: { height: number; scrollHeight: number }) {
+        furthest = size.scrollHeight - size.height;
+        if (at.scrollTop > furthest) scroll(furthest);
+      },
+    };
+    const plain = scrollable.setScrollPosition;
+    const viewport = { _scrollableElement: scrollable, _isSyncing: false };
+    const feel = createScrollFeel({
+      element: {
+        addEventListener: (type: string, run: () => void) => { listeners.set(type, run); },
+        removeEventListener: (type: string) => { listeners.delete(type); },
+        querySelector: () => ({ isConnected: true, offsetHeight: 150, style }),
+      } as unknown as HTMLElement,
+      rows: 10,
+      options: { smoothScrollDuration: SMOOTH_SCROLL_MS },
+      modes,
+      buffer: { active },
+      dimensions: { css: { cell } },
+      onRender: (run) => { drawn = run; return { dispose: () => { drawn = null; } }; },
+      _core: {
+        _renderService: { refreshRows: draw, _renderDebouncer: queue },
+        _viewport: viewport,
+      },
+      scrollLines: () => {},
+    });
+    return {
+      feel, log, style, active, modes, listeners, scroll, at, cell, draw, model, scrollable,
+      measureDuringNextScroll() { measures = true; },
+      patched: () => scrollable.setScrollPosition !== plain,
+      /** A new line while there is room: the range grows, and at the bottom xterm follows. */
+      addLine() {
+        const follows = active.viewportY === active.baseY;
+        active.baseY += 1;
+        furthest += cell.height;
+        viewport._isSyncing = true;
+        try {
+          scrolled?.({ scrollTop: at.scrollTop, scrollTopChanged: false });
+          if (follows) { active.viewportY += 1; queue._rowStart = 0; queue._rowEnd = 9; scrollable.setScrollPosition({ scrollTop: active.viewportY * cell.height }); }
+        } finally { viewport._isSyncing = false; }
+      },
+      /** A new line drops the oldest: the same text is a row lower in number, and xterm asks for that whole row. */
+      dropLine() {
+        active.viewportY -= 1;
+        viewport._isSyncing = true;
+        try { scrollable.setScrollPosition({ scrollTop: active.viewportY * cell.height }); } finally { viewport._isSyncing = false; }
+      },
+      /** The next animation frame: xterm draws what is queued. */
+      frame() { if (queue._rowStart === undefined) return; queue._rowStart = queue._rowEnd = undefined; draw(); },
+      subscribed: () => scrolled !== null || drawn !== null,
+    };
+  }
+
+  it("holds a trackpad's shift until xterm drew the rows it belongs to, and asks for no draw of its own", () => {
+    // Shifting first left the old rows at the new offset for a frame: a jump back of almost a row.
+    // A draw of its own would be made inside the wheel event, on top of xterm's.
+    const r = rig();
+    r.scroll(596);
+    expect(r.log).toEqual(["shift 4.00"]);
+    r.scroll(590);
+    expect(r.log).toEqual(["shift 4.00"]);
+    r.frame();
+    expect(r.log).toEqual(["shift 4.00", "draw 39", "shift -5.00"]);
+    r.feel.detach();
+  });
+
+  it("draws once per row in a glide, which is already inside a frame", () => {
+    const r = rig();
+    r.scroll(596, true);
+    r.scroll(590, true);
+    expect(r.log).toEqual(["shift 4.00", "draw 39", "shift -5.00"]);
+    r.frame();
+    expect(r.log).toHaveLength(3);
+    r.feel.detach();
+  });
+
+  it("costs nothing while output carries the view along at the tail", () => {
+    const r = rig();
+    r.scroll(750);
+    for (let i = 0; i < 3; i += 1) { r.addLine(); r.frame(); }
+    expect(r.log).toEqual(["draw 51", "draw 52", "draw 53"]);
+    r.feel.detach();
+  });
+
+  it("takes a scroll for one though xterm measures new lines in the middle of it", () => {
+    const r = rig();
+    // The range's event comes first, from inside the scroll's own, and already has its position.
+    r.measureDuringNextScroll();
+    r.scroll(590);
+    r.frame();
+    expect(r.style.transform).toBe("translate3d(0, -5.00px, 0)");
+    r.feel.detach();
+  });
+
+  it("holds the shift through new lines until it is time to rest", () => {
+    for (const from of [750, 600]) {
+      const r = rig();
+      r.scroll(from);
+      r.frame();
+      r.scroll(from - 4);
+      for (let i = 0; i < 5; i += 1) { r.addLine(); r.draw(); }
+      expect(r.style.transform, String(from)).toBe("translate3d(0, 4.00px, 0)");
+      r.feel.detach();
+    }
+  });
+
+  it("comes to rest while lines keep coming, at the bottom and further up", () => {
+    vi.useFakeTimers();
+    try {
+      for (const [from, by] of [[750, -4], [600, 4]]) {
+        const r = rig();
+        r.scroll(from);
+        r.frame();
+        r.scroll(from + by);
+        expect(r.style.transform).not.toBe("");
+        // Each line raises the event of a scroll; taken for one, the shift stayed for as long as a build printed.
+        for (let i = 0; i < 30; i += 1) { r.addLine(); r.frame(); vi.advanceTimersByTime(16); }
+        expect(r.style.transform, String(from)).toBe("");
+        expect(r.active.viewportY, String(from)).toBe(from === 750 ? 80 : 41);
+        expect(vi.getTimerCount()).toBe(0);
+        r.feel.detach();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("comes to rest on the next row the way it was going, never back", () => {
+    vi.useFakeTimers();
+    try {
+      const r = rig();
+      r.scroll(596); // up: row 40 lies behind, so row 39 is drawn where it is, 11 px off, and eases in
+      r.log.length = 0;
+      vi.advanceTimersByTime(SUBROW_SETTLE_MS + 5);
+      expect(r.log).toEqual([]);
+      r.frame();
+      expect(r.log).toEqual(["draw 39", "shift -11.00", "rest"]);
+      expect(r.style.transition).not.toBe("");
+      expect(r.at.scrollTop).toBe(585);
+      expect(vi.getTimerCount()).toBe(0);
+      // Scrolled on before that row was drawn: the scroll wins.
+      r.scroll(581);
+      vi.advanceTimersByTime(SUBROW_SETTLE_MS + 5);
+      r.scroll(568);
+      r.frame();
+      expect(r.style.transform).toBe("translate3d(0, 2.00px, 0)");
+      r.feel.detach();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("eases to the row drawn when that is the way it was going, and xterm's own position rests there too", () => {
+    vi.useFakeTimers();
+    try {
+      const r = rig();
+      r.scroll(590);
+      r.scroll(596);
+      vi.advanceTimersByTime(SUBROW_SETTLE_MS + 5);
+      expect(r.style.transform).toBe("");
+      expect(r.style.transition).not.toBe("");
+      // Left at 596, the next pixel of scrolling would jump by the four that were eased away.
+      expect(r.at.scrollTop).toBe(600);
+      expect(vi.getTimerCount()).toBe(0);
+      r.scroll(599);
+      expect(r.style.transition).toBe("");
+      expect(r.style.transform).toBe("translate3d(0, 1.00px, 0)");
+      r.feel.detach();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the part of a row it scrolled when a full history drops lines", () => {
+    // xterm sets a whole row for each one: a slow scroll never got past its first event.
+    const r = rig();
+    r.scroll(596);
+    for (let i = 0; i < 30; i += 1) r.dropLine();
+    expect(r.at.scrollTop).toBe(596 - 30 * 15);
+    // The text on screen has not changed, so nothing is drawn and the next event need not wait for it.
+    r.scroll(r.at.scrollTop - 2);
+    expect(r.log).toEqual(["shift 4.00", "shift 6.00"]);
+    r.feel.detach();
+    expect(r.patched()).toBe(false);
+  });
+
+  it("keeps the text on its row from every place between two, at the row heights text sizes give", () => {
+    // Rounded to whole pixels, a place near the middle became the next row.
+    for (const height of [12, 12.5, 14.5, 17, 20.5, 21.5, 27.5]) {
+      for (let part = -0.49; part < 0.5; part += 0.02) {
+        const r = rig();
+        r.cell.height = height;
+        r.draw();
+        r.scroll((40 + part) * height);
+        for (let i = 0; i < 30; i += 1) r.dropLine();
+        const where = `${height} px, ${part.toFixed(2)} of a row`;
+        expect(r.active.viewportY, where).toBe(10);
+        expect(r.at.scrollTop, where).toBeCloseTo((10 + part) * height, 6);
+        r.feel.detach();
+      }
+    }
+  });
+
+  it("lets a glide run on when a full history drops lines: the rest of the way in the rest of the time", () => {
+    vi.useFakeTimers();
+    try {
+      const r = rig();
+      const began = Date.now() - 60;
+      r.scroll(590, true);
+      const moved = Date.now();
+      r.model._smoothScrolling = { to: { scrollTop: 540 }, startTime: began, duration: 160 };
+      vi.advanceTimersByTime(7);
+      // However many lines there are between two frames, it is the same glide: from
+      // where it last moved, ending when it would have.
+      for (let i = 1; i <= 3; i += 1) {
+        r.dropLine();
+        expect(r.at.scrollTop).toBe(590 - i * 15);
+        expect(r.model._smoothScrolling).toEqual({ to: { scrollTop: 540 - i * 15 }, startTime: moved, duration: 100 });
+      }
+      // On its way to the bottom it still ends at the bottom.
+      r.model._smoothScrolling = { to: { scrollTop: 750 }, startTime: Date.now(), duration: 160 };
+      r.dropLine();
+      expect(r.model._smoothScrolling.to.scrollTop).toBe(750);
+      r.feel.detach();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets xterm follow its buffer even if carrying fails", () => {
+    // An exception there would leave xterm's own flag set, and it would never follow again.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const r = rig();
+    r.scroll(596);
+    r.scrollable.getScrollDimensions = () => { throw new Error("another xterm"); };
+    r.dropLine();
+    expect(r.at.scrollTop).toBe(39 * 15);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(r.patched()).toBe(false);
+    warn.mockRestore();
+    r.feel.detach();
+  });
+
+  it("returns to the bottom from a nudge there: a row up would stop following output", () => {
+    vi.useFakeTimers();
+    try {
+      const r = rig();
+      r.scroll(750);
+      r.frame();
+      r.scroll(746);
+      vi.advanceTimersByTime(SUBROW_SETTLE_MS + 5);
+      expect(r.active.viewportY).toBe(50);
+      expect(r.at.scrollTop).toBe(750);
+      r.feel.detach();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("puts xterm's position back on a row when the rows change height", () => {
+    for (const height of [20, 11]) {
+      const r = rig();
+      r.scroll(596);
+      r.cell.height = height;
+      r.draw();
+      expect(r.style.transform).toBe("");
+      // xterm's range was still the old rows': clamped to it, the view went to another row.
+      expect(r.active.viewportY, `${height} px`).toBe(40);
+      expect(r.at.scrollTop, `${height} px`).toBe(40 * height);
+      r.feel.detach();
+    }
+  });
+
+  it("never shifts the alternate screen or a program that reads the mouse, and drops a shift they find", () => {
+    const r = rig();
+    r.scroll(596);
+    r.active.type = "alternate";
+    r.scroll(484);
+    r.frame();
+    expect(r.style.transform).toBe("");
+    r.active.type = "normal";
+    r.modes.mouseTrackingMode = "any";
+    r.scroll(476);
+    expect(r.style.transform).toBe("");
+    r.feel.detach();
+  });
+
+  it("lets go of xterm on detach, also in the middle of a scroll", () => {
+    vi.useFakeTimers();
+    try {
+      const r = rig();
+      r.scroll(596);
+      r.feel.detach();
+      expect(r.style.transform).toBe("");
+      expect(r.subscribed()).toBe(false);
+      expect(r.listeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

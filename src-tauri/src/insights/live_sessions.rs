@@ -2365,6 +2365,7 @@ mod tests {
             ts_ms: 1,
             cwd: Some(main.to_string_lossy().into_owned()),
             claimed_symbols: Vec::new(),
+            file_symbols: std::collections::BTreeMap::new(),
         };
         let facet = attribute_with(&observation_of(session.clone()), &listing, &[], &[claim]);
         assert_eq!(

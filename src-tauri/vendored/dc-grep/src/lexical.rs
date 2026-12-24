@@ -612,7 +612,8 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
 
     let mut ranked: Vec<(String, f32, usize)> = Vec::new();
     for (path, (score, present)) in scores {
-        if !crate::contained_relative(&path) {
+        // An index written before a folder was excluded still names its files.
+        if !crate::contained_relative(&path) || crate::is_excluded_machinery_rel(&path, false) {
             continue;
         }
         if !scope.is_empty() && !in_scope(&path, &scope) {

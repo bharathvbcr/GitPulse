@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::diff::IndexEntry;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_global_observed_with_env, git_text,
     git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
@@ -9,11 +10,13 @@ use crate::engine::git_cli::{
 use crate::engine::git_reader::{
     config_entries_fresh, config_snapshot, config_snapshot_fresh, ConfigEntry,
 };
+use crate::engine::merge_tree::Move;
 use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
 use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
+use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
@@ -72,6 +75,15 @@ fn assert_canonical_lock_order(tier: LockTier) {
     }
 }
 
+static ACTIVE_GIT_MUTATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of in-process repository or worktree Git mutation guards currently
+/// held. Consulted by the updater readiness gate before restarting.
+pub fn active_git_mutation_count() -> usize {
+    ACTIVE_GIT_MUTATIONS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub struct RepoMutationLock {
     tier: LockTier,
     in_proc: Mutex<()>,
@@ -92,6 +104,7 @@ impl<'a> RepoMutationGuard<'a> {
         cross_proc: Option<AdvisoryFileLock>,
         in_proc: std::sync::MutexGuard<'a, ()>,
     ) -> Self {
+        ACTIVE_GIT_MUTATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if tier == LockTier::Common {
             COMMON_LOCK_DEPTH.with(|d| d.set(d.get() + 1));
         }
@@ -109,6 +122,7 @@ impl Drop for RepoMutationGuard<'_> {
         if self.tier == LockTier::Common {
             COMMON_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         }
+        ACTIVE_GIT_MUTATIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -140,6 +154,9 @@ struct StackFileEntry {
     parent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_oid: Option<String>,
+    /// See [`StackBranchMeta::one_of_several`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    one_of_several: bool,
 }
 
 fn open_mutation_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
@@ -372,6 +389,9 @@ const MAX_INDEX_PATH_BYTES: usize = 4 * 1024 * 1024;
 /// Leave room for Git's executable and quoting within Windows' command limit.
 const MAX_INDEX_ARGV_BYTES: usize = 12 * 1024;
 const MAX_INDEX_CHUNK_PATHS: usize = 128;
+/// The most paths Manvi's gate reads on one `git checkout` or `git rm` line. It
+/// refuses a longer one whole, so a bigger selection is judged in several lines.
+pub(crate) const MAX_GATED_DISCARD_PATHS: usize = 64;
 /// ASCII files staged by one `git add` in [`GitWriter::stage_files_attributed`];
 /// the bound on its stdin (about 150 KiB at typical note paths). Non-ASCII
 /// names in a batch cost further processes, in chunks of
@@ -417,26 +437,21 @@ impl Default for StashSaveOptions {
 
 impl StashSaveOptions {
     /// The argv, program included, that the gate judges and the writer runs.
-    pub fn argv(&self, message: Option<&str>) -> Vec<String> {
-        let mut argv: Vec<String> = vec!["git".into(), "stash".into(), "push".into()];
-        if self.include_untracked {
-            argv.push("-u".into());
-        }
-        if self.keep_index {
-            argv.push("--keep-index".into());
-        }
+    pub fn argv(&self, message: Option<&str>) -> HostCommand {
+        let mut argv = HostCommand::git(["stash", "push"])
+            .word_if(self.include_untracked, "-u")
+            .word_if(self.keep_index, "--keep-index");
         if let Some(message) = message {
-            argv.extend(["-m".into(), message.into()]);
+            argv = argv.text_for("-m", message);
         }
         if !self.paths.is_empty() {
-            argv.push("--".into());
+            argv = argv.word("--");
             let mut seen = HashSet::new();
-            argv.extend(
-                self.paths
-                    .iter()
-                    .filter(|path| seen.insert(path.as_str()))
-                    .map(|path| format!(":(literal){path}")),
-            );
+            for path in &self.paths {
+                if seen.insert(path.as_str()) {
+                    argv = argv.literal_path(path);
+                }
+            }
         }
         argv
     }
@@ -533,6 +548,90 @@ impl CloneOptions {
         }
         argv.push("--".to_string());
         argv
+    }
+}
+
+/// Options for [`GitWriter::fetch_with`]. The default preserves legacy fetch
+/// behavior (`git fetch --all --prune` when no remote is set, or
+/// `git fetch <remote>` for a single remote).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FetchOptions {
+    /// Override `--prune`. `None` prunes when fetching all remotes and does not
+    /// prune a single remote; `Some(true)` forces `--prune`; `Some(false)` omits
+    /// `--prune` unless `prune_tags` is also enabled.
+    pub prune: Option<bool>,
+    /// Fetch all tags from the remote (`--tags`).
+    pub tags: bool,
+    /// Prune local tags that no longer exist on the remote (`--prune-tags`).
+    /// Always implies `--prune` because Git ignores `--prune-tags` without it.
+    /// Needs one named remote and, when it would delete anything,
+    /// `confirmed_prune_tags`.
+    pub prune_tags: bool,
+    /// The [`crate::engine::remotes::PruneTagsPreview::token`] of the tags the
+    /// person agreed to delete. Not a Git flag.
+    pub confirmed_prune_tags: Option<String>,
+    /// Deepen a shallow repository's history by this many commits (`--deepen <N>`).
+    pub deepen: Option<u32>,
+    /// Convert a shallow repository into a complete one (`--unshallow`).
+    pub unshallow: bool,
+}
+
+impl FetchOptions {
+    /// Rejects invalid or contradictory fetch flags before spawning Git.
+    pub fn validate(&self) -> Result<(), CommandError> {
+        if self.deepen.is_some() && self.unshallow {
+            return Err("Cannot combine deepen with unshallow in the same fetch".into());
+        }
+        if let Some(deepen) = self.deepen {
+            if deepen == 0 || deepen > MAX_CLONE_DEPTH {
+                return Err(format!("Fetch deepen must be between 1 and {MAX_CLONE_DEPTH}").into());
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::validate`], plus what depends on where the fetch goes. Pruning
+    /// tags against all remotes would let each one delete the tags only another
+    /// one has, and depth options do not reach any of them, so both are refused
+    /// without a named remote.
+    pub fn validate_for(&self, remote: Option<&str>) -> Result<(), CommandError> {
+        self.validate()?;
+        if self.prune_tags && remote.is_none() {
+            return Err("Choose one remote to prune tags. With all remotes, each one would delete the tags only another one has.".into());
+        }
+        // `git fetch --all` does not pass depth options on to each remote's
+        // fetch, so it would report success and leave the history shallow.
+        if remote.is_none() && (self.deepen.is_some() || self.unshallow) {
+            return Err("Choose one remote to deepen or unshallow".into());
+        }
+        Ok(())
+    }
+
+    /// Refuses a tag-pruning fetch from `remote` unless the tags it would
+    /// delete now are the ones that were confirmed. Nothing to delete needs no
+    /// confirmation.
+    fn require_confirmed_prune(&self, repo: &Path, remote: &str) -> Result<(), CommandError> {
+        if !self.prune_tags {
+            return Ok(());
+        }
+        let now = crate::engine::remotes::tags_to_prune(repo, remote)?;
+        if now.total == 0 || self.confirmed_prune_tags.as_deref() == Some(now.token.as_str()) {
+            return Ok(());
+        }
+        let tags = if now.total == 1 { "tag" } else { "tags" };
+        Err(if self.confirmed_prune_tags.is_some() {
+            format!(
+                "The tags to delete changed since you confirmed: it is now {} local {tags} that '{remote}' does not have. Nothing was fetched. Fetch again to review them.",
+                now.total
+            )
+        } else {
+            format!(
+                "This fetch would delete {} local {tags} that '{remote}' does not have. Nothing was fetched. Review them and confirm first.",
+                now.total
+            )
+        }
+        .into())
     }
 }
 
@@ -654,8 +753,9 @@ pub enum AutoFetchOutcome {
 }
 
 /// The argv, program included, of an automatic fetch. No `--prune`: an
-/// unattended run only adds remote-tracking refs, never removes one.
-pub const AUTO_FETCH_ARGV: [&str; 4] = ["git", "fetch", "--all", "--quiet"];
+/// unattended run only adds remote-tracking refs, never removes one. Nor a
+/// tag: see [`GitWriter::fetch_argv`] on `--no-prune-tags`.
+pub const AUTO_FETCH_ARGV: [&str; 5] = ["git", "fetch", "--all", "--no-prune-tags", "--quiet"];
 
 /// An automatic fetch holds the repository's mutation lock while it runs,
 /// so it gets a short deadline: a slow network must not keep a user's
@@ -1039,7 +1139,7 @@ pub enum IdentityScope {
 }
 
 impl IdentityScope {
-    fn flag(self) -> &'static str {
+    pub(crate) fn flag(self) -> &'static str {
         match self {
             IdentityScope::Repo => "--local",
             IdentityScope::Global => "--global",
@@ -1209,6 +1309,20 @@ pub(crate) fn apply_provenance_trailers(
     if message.is_empty() || !provenance_trailers_enabled(repo) {
         return message.to_string();
     }
+    apply_provenance_trailers_with_enabled(true, message, session)
+}
+
+/// Same as [`apply_provenance_trailers`] using a pre-evaluated
+/// `waylode.provenanceTrailers` boolean so batch loops avoid spawning
+/// `git config` per commit.
+pub(crate) fn apply_provenance_trailers_with_enabled(
+    enabled: bool,
+    message: &str,
+    session: Option<&CommitSessionContext>,
+) -> String {
+    if !enabled || message.is_empty() {
+        return message.to_string();
+    }
     let Some(ctx) = session else {
         return message.to_string();
     };
@@ -1295,7 +1409,16 @@ impl GitWriter {
     }
 
     /// Stages many files in a bounded number of git processes and reports each
-    /// file's own outcome, in the order given.
+    /// file's own outcome, in the order given, judging every planned
+    /// `git add -- :(literal)<path>...` chunk through `judge` before running
+    /// git.
+    ///
+    /// Why this takes `judge`: callers that stage user- or agent-supplied paths
+    /// must route the full literal-pathspec argv through the policy gate before
+    /// any `git add` process runs. A policy refusal from `judge` fails the
+    /// batch closed immediately — it never triggers `.gitignore` filtering or
+    /// binary-halving retries that could stage allowed siblings or re-invoke
+    /// staging on sub-batches — and aborts any remaining batches.
     ///
     /// One `git add` (paths on stdin, literal pathspecs) per
     /// [`STAGE_BATCH_PATHS`] files (plus one per 128 files whose names are not
@@ -1319,19 +1442,43 @@ impl GitWriter {
     /// applied when a later one fails; the error says so. A lock held by
     /// someone else is not a per-file fault, so it is never halved: the whole
     /// group reports it after one bounded retry.
+    pub fn stage_files_attributed_with<J, V>(
+        repo_path: &str,
+        files: &[String],
+        mut judge: J,
+    ) -> Vec<Result<(), CommandError>>
+    where
+        J: FnMut(&[&str]) -> Result<V, CommandError>,
+    {
+        let mut outcomes: Vec<Result<(), CommandError>> = vec![Ok(()); files.len()];
+        let mut split_budget = STAGE_SPLIT_BUDGET;
+        let mut offset = 0;
+        while offset < files.len() {
+            let end = (offset + STAGE_BATCH_PATHS).min(files.len());
+            if let Some(denial) = Self::stage_group(
+                repo_path,
+                &files[offset..end],
+                &mut outcomes[offset..end],
+                &mut split_budget,
+                &mut judge,
+            ) {
+                for outcome in &mut outcomes[end..] {
+                    *outcome = Err(denial.clone());
+                }
+                break;
+            }
+            offset = end;
+        }
+        outcomes
+    }
+
+    /// Test-only ungated wrapper around [`Self::stage_files_attributed_with`].
+    #[cfg(test)]
     pub fn stage_files_attributed(
         repo_path: &str,
         files: &[String],
     ) -> Vec<Result<(), CommandError>> {
-        let mut outcomes: Vec<Result<(), CommandError>> = vec![Ok(()); files.len()];
-        let mut split_budget = STAGE_SPLIT_BUDGET;
-        for (batch, slots) in files
-            .chunks(STAGE_BATCH_PATHS)
-            .zip(outcomes.chunks_mut(STAGE_BATCH_PATHS))
-        {
-            Self::stage_group(repo_path, batch, slots, &mut split_budget);
-        }
-        outcomes
+        Self::stage_files_attributed_with(repo_path, files, |_| Ok(()))
     }
 
     /// Which of `files` git would refuse to add because a `.gitignore` rule
@@ -1356,20 +1503,39 @@ impl GitWriter {
         }
     }
 
-    fn stage_group(
+    fn stage_group<J, V>(
         repo_path: &str,
         files: &[String],
         outcomes: &mut [Result<(), CommandError>],
         split_budget: &mut usize,
-    ) {
+        judge: &mut J,
+    ) -> Option<CommandError>
+    where
+        J: FnMut(&[&str]) -> Result<V, CommandError>,
+    {
         if files.is_empty() {
-            return;
+            return None;
         }
-        let error = match Self::change_index_with(repo_path, files, IndexAction::Stage, |_| Ok(()))
-        {
-            Ok(_) => return,
-            Err(error) => error,
-        };
+        let mut gate_denied = false;
+        let error =
+            match Self::change_index_with(repo_path, files, IndexAction::Stage, |argv| match judge(
+                argv,
+            ) {
+                Ok(verdict) => Ok(verdict),
+                Err(err) => {
+                    gate_denied = true;
+                    Err(err)
+                }
+            }) {
+                Ok(_) => return None,
+                Err(error) => error,
+            };
+        if gate_denied {
+            for outcome in outcomes {
+                *outcome = Err(error.clone());
+            }
+            return Some(error);
+        }
         // `git add` exits 1 for an ignored path yet stages every other path in
         // the set, so a batch that failed is not always untouched. Ignored
         // paths are named exactly, outside the halving budget, and the rest are
@@ -1391,20 +1557,27 @@ impl GitWriter {
                     }
                 }
                 let mut rest_outcomes = vec![Ok(()); rest.len()];
-                Self::stage_group(repo_path, &rest, &mut rest_outcomes, split_budget);
+                let denial =
+                    Self::stage_group(repo_path, &rest, &mut rest_outcomes, split_budget, judge);
                 for (slot, outcome) in rest_slots.into_iter().zip(rest_outcomes) {
                     outcomes[slot] = outcome;
                 }
-                return;
+                return denial;
             }
         }
         if files.len() > 1 && !is_transient_git_lock_error(error.message()) && *split_budget > 0 {
             *split_budget -= 1;
             let (left_files, right_files) = files.split_at(files.len() / 2);
             let (left, right) = outcomes.split_at_mut(left_files.len());
-            Self::stage_group(repo_path, left_files, left, split_budget);
-            Self::stage_group(repo_path, right_files, right, split_budget);
-            return;
+            if let Some(denial) =
+                Self::stage_group(repo_path, left_files, left, split_budget, judge)
+            {
+                for outcome in right {
+                    *outcome = Err(denial.clone());
+                }
+                return Some(denial);
+            }
+            return Self::stage_group(repo_path, right_files, right, split_budget, judge);
         }
         let error = if files.len() > 1 {
             error.wrap(|error| {
@@ -1419,6 +1592,7 @@ impl GitWriter {
         for outcome in outcomes {
             *outcome = Err(error.clone());
         }
+        None
     }
 
     pub fn unstage_file(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
@@ -1632,7 +1806,7 @@ impl GitWriter {
     pub fn delete_path(
         repo_path: &str,
         path: &str,
-        gate: impl FnOnce(&[Vec<String>]) -> Result<(), CommandError>,
+        gate: impl FnOnce(&[HostCommand]) -> Result<(), CommandError>,
     ) -> Result<DeleteOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
@@ -1651,20 +1825,12 @@ impl GitWriter {
         let spec = literal_paths(&repo, &[path.to_string()])?.remove(0);
         let tracked = Self::tracked_count(&repo, path)?;
         let untracked = Self::untracked_count(&repo, &spec)?;
-        let mut plan: Vec<Vec<String>> = Vec::new();
+        let mut plan: Vec<HostCommand> = Vec::new();
         if tracked > 0 {
-            plan.push(
-                ["git", "rm", "-r", "-q", "--", spec.as_str()]
-                    .map(String::from)
-                    .to_vec(),
-            );
+            plan.push(HostCommand::git(["rm", "-r", "-q", "--"]).pathspec(&spec));
         }
         if untracked > 0 {
-            plan.push(
-                ["git", "clean", "-f", "-d", "-q", "--", spec.as_str()]
-                    .map(String::from)
-                    .to_vec(),
-            );
+            plan.push(HostCommand::git(["clean", "-f", "-d", "-q", "--"]).pathspec(&spec));
         }
         if plan.is_empty() {
             return Err(format!(
@@ -1799,7 +1965,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo.join(".githooks/pre-commit").is_file()
     }
 
-    fn refuse_fixture_identity(repo: &Path, amend: bool) -> Result<(), CommandError> {
+    pub(crate) fn refuse_fixture_identity(repo: &Path, amend: bool) -> Result<(), CommandError> {
         if !Self::guards_fixture_identity(repo) {
             return Ok(());
         }
@@ -2067,15 +2233,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// The argv pair [`Self::set_identity`] runs, program included. Shared
     /// with the command gate so the judged lines are the lines that run.
-    pub fn identity_argv(scope: IdentityScope, name: &str, email: &str) -> [Vec<String>; 2] {
-        let line = |key: &str, value: &str| {
-            vec![
-                "git".to_string(),
-                "config".to_string(),
-                scope.flag().to_string(),
-                key.to_string(),
-                value.to_string(),
-            ]
+    pub fn identity_argv(scope: IdentityScope, name: &str, email: &str) -> [HostCommand; 2] {
+        let line = |key: &'static str, value: &str| {
+            HostCommand::git(["config"])
+                .word(scope.flag())
+                .word(key)
+                .setting(value)
         };
         [line("user.name", name), line("user.email", email)]
     }
@@ -3043,6 +3206,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 StackBranchMeta {
                     parent_branch: entry.parent,
                     base_oid,
+                    one_of_several: entry.one_of_several,
                 },
             );
         }
@@ -3057,6 +3221,18 @@ Unset the local override with `git config --local --unset-all user.name` and \
         parent: &str,
         base_oid: Option<&str>,
     ) -> Result<(), CommandError> {
+        Self::set_stack_entry(repo, branch, parent, base_oid, false)
+    }
+
+    /// [`Self::set_stack_parent`], for one that may only mark the commit of another:
+    /// see [`StackBranchMeta::one_of_several`].
+    pub(crate) fn set_stack_entry(
+        repo: &Path,
+        branch: &str,
+        parent: &str,
+        base_oid: Option<&str>,
+        one_of_several: bool,
+    ) -> Result<(), CommandError> {
         validate_short_ref_name(branch)?;
         validate_short_ref_name(parent)?;
         if branch == parent {
@@ -3069,6 +3245,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let entry = StackFileEntry {
             parent: parent.to_string(),
             base_oid: base_oid.map(str::to_string),
+            one_of_several,
         };
         Self::mutate_stacks_file(repo, |data| {
             data.branches.insert(branch_key, entry);
@@ -3138,6 +3315,23 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// Defense-in-depth branch protection for internal branch mutation helpers:
+    /// refuses branches protected by `.waylode/ci.toml` `[land_queue]` (failing
+    /// closed when `.waylode/ci.toml` is invalid or untrusted) or locked-in via
+    /// `waylode.lockedBranch` / `gitpulse.lockedBranch` / `archive/`.
+    fn enforce_branch_not_protected(
+        repo: &Path,
+        branch_name: &str,
+        action: &str,
+    ) -> Result<(), CommandError> {
+        match crate::harness::branch_protection::branch_hold(repo, branch_name) {
+            Some(hold) => {
+                Err(format!("refusing to {action} '{branch_name}': {}", hold.reason).into())
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Deletes a local branch after capturing its tip SHA.
     ///
     /// The tip is resolved **before** `git branch -d` / `-D` removes the ref,
@@ -3149,12 +3343,64 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch_name: &str,
         force: bool,
     ) -> Result<String, CommandError> {
+        Self::delete_branch_confirmed(repo_path, branch_name, force).map(|(tip, _)| tip)
+    }
+
+    /// Refuses unless `branch` is still at `landed`, the commit that was landed: a
+    /// later one is on no other branch, and clearing up after the landing would take it.
+    pub(crate) fn landed_branch_unmoved(
+        repo: &Path,
+        branch: &str,
+        landed: &str,
+    ) -> Result<(), CommandError> {
+        let tip = git_text(
+            repo,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )?;
+        if tip.trim() == landed {
+            return Ok(());
+        }
+        Err(CommandError::plain(format!(
+            "{branch} has moved since it landed, so nothing of it was removed."
+        )))
+    }
+
+    /// Deletes a branch that landed at `landed`, and only while it is still there. The
+    /// caller has judged [`Self::delete_branch_argv`]. `Some` says where a commit is kept
+    /// that was made between that check and the deletion.
+    pub(crate) fn delete_landed_branch(
+        repo_path: &str,
+        branch: &str,
+        force: bool,
+        landed: &str,
+    ) -> Result<Option<String>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        Self::landed_branch_unmoved(&repo, branch, landed)?;
+        let deleted = Self::delete_branch(repo_path, branch, force)?;
+        Ok(keep_commit_made_since_landing(
+            &repo, branch, landed, &deleted,
+        ))
+    }
+
+    /// [`Self::delete_branch`], also saying whether the returned commit is the
+    /// one Git said it deleted. `false` means that could not be read, and the
+    /// commit is only where the branch was just before.
+    pub(crate) fn delete_branch_confirmed(
+        repo_path: &str,
+        branch_name: &str,
+        force: bool,
+    ) -> Result<(String, bool), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::delete_branch_argv(branch_name, force)?;
+        Self::enforce_branch_not_protected(
+            &repo,
+            branch_name,
+            if force { "force-delete" } else { "delete" },
+        )?;
         if force {
             // `-d` leaves these to git's own safety nets; `-D` bypasses them,
             // so the checks must be re-done server side.
@@ -3183,7 +3429,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .trim()
             .to_string();
         validate_oid(&tip)?;
-        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        let said = git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        // A commit made between that read and the deletion went with the ref.
+        let deleted = deleted_branch_tip(&repo, &said);
+        let confirmed = deleted.is_some();
+        let tip = deleted.unwrap_or(tip);
         if validate_short_ref_name(branch_name).is_ok() {
             Self::clear_stack_metadata(&repo, branch_name)?;
         }
@@ -3193,11 +3443,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             if let Some(ref grandparent) = deleted_parent {
                 if grandparent != &child {
-                    Self::set_stack_parent(
+                    Self::set_stack_entry(
                         &repo,
                         &child,
                         grandparent,
                         child_meta.base_oid.as_deref(),
+                        child_meta.one_of_several,
                     )?;
                     continue;
                 }
@@ -3207,7 +3458,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // Journal only after a successful delete so a refused `-d` never claims
         // the branch is gone. The tip itself was resolved before the ref left.
         record_deleted_branch_tip(repo_path, branch_name, &tip, &argv);
-        Ok(tip)
+        Ok((tip, confirmed))
     }
 
     pub fn rename_branch(
@@ -3221,6 +3472,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::rename_branch_argv(old_name, new_name)?;
+        Self::enforce_branch_not_protected(&repo, old_name, "rename")?;
         let all_meta = Self::read_stack_metadata(&repo)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         if old_name != new_name {
@@ -3232,16 +3484,18 @@ Unset the local override with `git config --local --unset-all user.name` and \
                     continue;
                 }
                 if child_meta.parent_branch == old_name {
-                    Self::set_stack_parent(&repo, child, new_name, child_meta.base_oid.as_deref())?;
+                    let base = child_meta.base_oid.as_deref();
+                    Self::set_stack_entry(&repo, child, new_name, base, child_meta.one_of_several)?;
                 }
             }
             if let Some(old_meta) = all_meta.get(old_name) {
                 if old_meta.parent_branch != new_name {
-                    Self::set_stack_parent(
+                    Self::set_stack_entry(
                         &repo,
                         new_name,
                         &old_meta.parent_branch,
                         old_meta.base_oid.as_deref(),
+                        old_meta.one_of_several,
                     )?;
                 }
             }
@@ -3276,26 +3530,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
             )
             .into());
         }
-        match crate::engine::land_queue::ci_toml_protected_branch_reason(&repo, branch_name) {
-            Ok(Some(reason)) => {
-                return Err(format!(
-                    "Cannot force-move '{branch_name}': it is {reason}. Use Reset Branch Here on a checkout of it instead."
-                )
-                .into());
-            }
-            Ok(None) => {}
-            Err(err) => {
-                return Err(format!(
-                    "Cannot force-move '{branch_name}': failing closed because .waylode/ci.toml is untrusted or invalid ({})",
-                    err.message()
-                )
-                .into());
-            }
-        }
-        if crate::engine::worktree::check_branch_locked_in(&repo, branch_name)?.is_some() {
+        if let Some(hold) = crate::harness::branch_protection::branch_hold(&repo, branch_name) {
             return Err(format!(
-                "Cannot force-move '{branch_name}': it is locked-in ({} or archive/)",
-                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
+                "Cannot force-move '{branch_name}': {}. Use Reset Branch Here on a checkout of it instead.",
+                hold.reason
             )
             .into());
         }
@@ -3357,12 +3595,25 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::checkout_outcome(&repo)
     }
 
-    pub fn apply_patch_to_index(repo_path: &str, patch_content: &str) -> Result<(), CommandError> {
+    /// Applies a patch to the index if the file's entry is still the one the
+    /// patch's diff was read from. The entry is read under the same lock, right
+    /// before git runs, so no other Waylode write fits between; another program
+    /// writing the index in that moment is not caught.
+    pub fn apply_patch_to_index(
+        repo_path: &str,
+        patch_content: &str,
+        shown: &IndexEntry,
+    ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
         let _guard = _wt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = format!(":(literal){}", shown.path());
+        shown.check(&git_text(
+            &repo,
+            &["ls-files", "--stage", "-z", "--", path.as_str()],
+        )?)?;
         let argv = Self::apply_patch_to_index_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())
@@ -3776,7 +4027,51 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
     }
 
-    pub fn fetch(repo_path: &str, remote: Option<&str>) -> Result<String, CommandError> {
+    /// Builds the exact `git fetch` argv shared by the command gate and
+    /// [`Self::fetch_with`], so what is judged is what is spawned.
+    pub fn fetch_argv(remote: Option<&str>, options: &FetchOptions) -> Vec<String> {
+        let mut argv = vec!["git".to_string(), "fetch".to_string()];
+        if remote.is_none() {
+            argv.push("--all".to_string());
+        }
+        let prune = options.prune.unwrap_or(remote.is_none()) || options.prune_tags;
+        if prune {
+            argv.push("--prune".to_string());
+        }
+        if options.tags {
+            argv.push("--tags".to_string());
+        }
+        // Said either way: `fetch.pruneTags` or `remote.<name>.pruneTags` in
+        // someone's git config would otherwise delete never-pushed tags on a
+        // fetch that asked nobody.
+        argv.push(
+            if options.prune_tags {
+                "--prune-tags"
+            } else {
+                "--no-prune-tags"
+            }
+            .to_string(),
+        );
+        if let Some(deepen) = options.deepen {
+            argv.push("--deepen".to_string());
+            argv.push(deepen.to_string());
+        }
+        if options.unshallow {
+            argv.push("--unshallow".to_string());
+        }
+        if let Some(r) = remote {
+            argv.push(r.to_string());
+        }
+        argv
+    }
+
+    /// Runs `git fetch` with explicit [`FetchOptions`] after validating them.
+    pub fn fetch_with(
+        repo_path: &str,
+        remote: Option<&str>,
+        options: &FetchOptions,
+    ) -> Result<String, CommandError> {
+        options.validate_for(remote)?;
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -3785,20 +4080,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if let Some(r) = remote {
             crate::engine::remotes::require_configured(&repo, r)?;
             validate_ref_name(r)?;
-            git_text_network(&repo, &["fetch", r])
-        } else {
-            git_text_network(&repo, &["fetch", "--all", "--prune"])
+            options.require_confirmed_prune(&repo, r)?;
         }
+        let argv = Self::fetch_argv(remote, options);
+        let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+        git_text_network(&repo, &args)
+    }
+
+    pub fn fetch(repo_path: &str, remote: Option<&str>) -> Result<String, CommandError> {
+        Self::fetch_with(repo_path, remote, &FetchOptions::default())
     }
 
     /// The line a confirmed commit-graph write runs, program included: the one
     /// builder the preview, the command gate and [`Self::commit_graph_write`]
     /// all read, so what was shown and judged is what is spawned.
-    pub fn commit_graph_write_argv() -> Vec<String> {
-        COMMIT_GRAPH_WRITE_ARGV
-            .iter()
-            .map(|part| (*part).to_string())
-            .collect()
+    pub fn commit_graph_write_argv() -> HostCommand {
+        HostCommand::literals(&COMMIT_GRAPH_WRITE_ARGV)
     }
 
     /// The preview of a commit-graph write: the exact argv, the common
@@ -3875,7 +4172,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .into());
         }
         Ok(CommitGraphWritePlan {
-            argv: Self::commit_graph_write_argv(),
+            argv: Self::commit_graph_write_argv().to_vec(),
             common_dir: common.to_string_lossy().into_owned(),
             state: report.state,
             timeout_secs: COMMIT_GRAPH_WRITE_TIMEOUT.as_secs(),
@@ -3934,7 +4231,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         git_supports: bool,
     ) -> Result<CommitGraphWriteOutcome, CommandError> {
         let argv = Self::commit_graph_write_argv();
-        if confirmed != argv.as_slice() {
+        if confirmed != &*argv {
             return Err(format!(
                 "The confirmed command `{}` is not the commit-graph write `{}`; nothing ran",
                 confirmed.join(" "),
@@ -4100,12 +4397,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         argv
     }
 
-    pub fn pull(
+    /// The argv (after `git`) a pull of `branch` runs, resolved once so the gate
+    /// judges exactly what [`Self::pull_planned`] executes.
+    ///
+    /// `git pull` only ever updates the branch HEAD is on. Naming another branch
+    /// without a remote therefore fast-forwards that branch from its own upstream
+    /// with a non-forced fetch refspec, and leaves HEAD and the working tree alone.
+    /// Everything else is [`Self::pull_argv`].
+    pub fn plan_pull(
         repo_path: &str,
         remote: Option<&str>,
         branch: Option<&str>,
         rebase: Option<bool>,
-    ) -> Result<String, CommandError> {
+    ) -> Result<Vec<String>, CommandError> {
         let repo = validate_repo(repo_path)?;
         if let Some(remote) = remote {
             crate::engine::remotes::require_configured(&repo, remote)?;
@@ -4113,6 +4417,32 @@ Unset the local override with `git config --local --unset-all user.name` and \
         for name in remote.into_iter().chain(branch) {
             validate_agent_ref_name(name)?;
         }
+        if let (None, Some(name)) = (remote, branch) {
+            if read_head_branch(&repo)?.as_deref() != Some(name) {
+                return plan_branch_fast_forward(&repo, name);
+            }
+        }
+        Ok(Self::pull_argv(remote, branch, rebase)
+            .into_iter()
+            .map(String::from)
+            .collect())
+    }
+
+    pub fn pull(
+        repo_path: &str,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        rebase: Option<bool>,
+    ) -> Result<String, CommandError> {
+        Self::pull_planned(
+            repo_path,
+            &Self::plan_pull(repo_path, remote, branch, rebase)?,
+        )
+    }
+
+    /// Runs an argv [`Self::plan_pull`] made.
+    pub fn pull_planned(repo_path: &str, args: &[String]) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
         // Canonical lock order: per-worktree lock before common-directory lock.
         let _wt_lock = worktree_mutation_lock(&repo);
         let _wt_guard = _wt_lock
@@ -4122,10 +4452,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A pull that does not fast-forward records a merge or replays local
-        // commits, and either one writes the configured identity.
-        Self::refuse_fixture_identity(&repo, false)?;
-        git_text_network(&repo, &Self::pull_argv(remote, branch, rebase))
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if args.first() == Some(&"pull") {
+            // A pull that does not fast-forward records a merge or replays local
+            // commits, and either one writes the configured identity.
+            Self::refuse_fixture_identity(&repo, false)?;
+        }
+        git_text_network(&repo, &args)
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -4252,25 +4585,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     /// Exact argv [`Self::set_repo_config_value`] runs, shared with the policy gate.
-    pub fn set_repo_config_argv(key: &str, value: &str) -> Vec<String> {
-        vec![
-            "git".to_string(),
-            "config".to_string(),
-            "--local".to_string(),
-            key.to_string(),
-            value.to_string(),
-        ]
+    pub fn set_repo_config_argv(key: &str, value: &str) -> HostCommand {
+        HostCommand::git(["config", "--local"])
+            .setting(key)
+            .setting(value)
     }
 
     /// Exact argv [`Self::unset_repo_config_value`] runs, shared with the policy gate.
-    pub fn unset_repo_config_argv(key: &str) -> Vec<String> {
-        vec![
-            "git".to_string(),
-            "config".to_string(),
-            "--local".to_string(),
-            "--unset-all".to_string(),
-            key.to_string(),
-        ]
+    pub fn unset_repo_config_argv(key: &str) -> HostCommand {
+        HostCommand::git(["config", "--local", "--unset-all"]).setting(key)
     }
 
     /// Effective Git configuration entries for the keys the panel edits
@@ -4369,7 +4692,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             Err(BoundedRead::TooLarge | BoundedRead::Grew) => {
                 return Err(format!(
-                    "{} exceeds {} byte limit; edit it outside GitPulse to avoid truncation",
+                    "{} exceeds {} byte limit; edit it outside Waylode to avoid truncation",
                     exclude.display(),
                     Self::GIT_EXCLUDE_CAP
                 )
@@ -4387,7 +4710,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         };
         String::from_utf8(buf).map_err(|_| {
             CommandError::from(format!(
-                "{} is not valid UTF-8; edit it outside GitPulse to avoid corrupting it",
+                "{} is not valid UTF-8; edit it outside Waylode to avoid corrupting it",
                 exclude.display()
             ))
         })
@@ -4775,403 +5098,227 @@ Unset the local override with `git config --local --unset-all user.name` and \
         .unwrap_or_else(|| onto.to_string()))
     }
 
-    /// Linear ODB fast-path restacking via `git replay --ref-action=print`.
+    /// Prepares moving every branch in `updates` from its old to its new commit,
+    /// and each checkout that has one along with it. Changes nothing yet.
     ///
-    /// Replays `<old_base>..<top_branch>` onto `<onto>` in the object database
-    /// without mutating refs/index/worktrees during replay, verifies every
-    /// checked-out worktree holder for every affected ref satisfies clean or
-    /// disjoint-dirty guards, applies all ref updates atomically via
-    /// `git update-ref --stdin`, advances checked-out holders safely with
-    /// rollback, and updates persisted `waylodeBaseOid` metadata.
-    ///
-    /// Returns `OdbRestackOutcome::Fallback` (leaving every ref and worktree
-    /// untouched) on conflict (`rc=1`), merge commits in range (`rc=128`),
-    /// unsupported git (`rc=129`), or unsafe/dirty worktree holders.
-    pub(crate) fn execute_restack_odb(
+    /// The inner `Err` says why it must not be done: a checkout is missing, its
+    /// index is locked, it is busy, or it holds changes the move would run over.
+    /// `git worktree lock` is no reason: it only keeps a worktree from being removed.
+    /// Without `are_there` the branches are not at their old commits yet, and the
+    /// checkouts are not looked at.
+    fn plan_branch_moves(
         repo_canon: &Path,
-        top_branch: &str,
-        onto: &str,
-        old_base: &str,
-    ) -> Result<OdbRestackOutcome, CommandError> {
-        validate_short_ref_name(top_branch)?;
-        validate_short_ref_name(onto)?;
-        if old_base != onto {
-            validate_oid_or_revision(old_base)?;
-        }
-        if let Some(parked) = crate::engine::repo_op::detect(repo_canon)? {
-            return Err(format!(
-                "A {} is already in progress in this repository; \
-                 finish or abort it before restacking",
-                parked.kind.label()
-            )
-            .into());
-        }
-        Self::refuse_fixture_identity(repo_canon, false)?;
-        // Fail closed if `symbolic-ref HEAD` cannot be read.
-        let _ = crate::engine::git_reader::head_branch(repo_canon)?;
-
-        let onto_oid = Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{onto}"))
-            .or_else(|_| Self::rev_parse_commit_oid(repo_canon, onto))?;
-        let top_oid = Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{top_branch}"))?;
-        let old_base_oid = if old_base == onto {
-            onto_oid.clone()
-        } else {
-            Self::rev_parse_commit_oid(repo_canon, old_base)?
+        updates: &[ReplayRefUpdate],
+        are_there: bool,
+    ) -> Result<Result<BranchMoves, String>, CommandError> {
+        let names = updates.iter().map(|update| update.short_name.as_str());
+        let holders = match restack_holders(repo_canon, names)? {
+            Ok(holders) => holders,
+            Err(reason) => return Ok(Err(reason)),
         };
-
-        let updates = if old_base_oid == top_oid {
-            if top_oid == onto_oid {
-                Self::update_restacked_base_oids(repo_canon, &[], top_branch, onto, &onto_oid)?;
-                return Ok(OdbRestackOutcome::Applied {
-                    message: format!("'{top_branch}' is already up to date with '{onto}'."),
-                });
-            }
-            vec![ReplayRefUpdate {
-                refname: format!("refs/heads/{top_branch}"),
-                short_name: top_branch.to_string(),
-                new_oid: onto_oid.clone(),
-                old_oid: top_oid.clone(),
-            }]
-        } else {
-            let range = format!("{old_base_oid}..refs/heads/{top_branch}");
-            let run = git_captured(
-                repo_canon,
-                &[
-                    "replay",
-                    "--ref-action=print",
-                    "--contained",
-                    "--onto",
-                    &onto_oid,
-                    &range,
-                ],
-            )?
-            .require_complete("git replay")?;
-            match run.status_code {
-                0 => {
-                    let parsed = parse_replay_updates(&run.stdout)?;
-                    if parsed.is_empty() {
-                        if top_oid == onto_oid {
-                            Self::update_restacked_base_oids(
-                                repo_canon,
-                                &[],
-                                top_branch,
-                                onto,
-                                &onto_oid,
-                            )?;
-                            return Ok(OdbRestackOutcome::Applied {
-                                message: format!(
-                                    "'{top_branch}' is already up to date with '{onto}'."
-                                ),
-                            });
-                        }
-                        return Ok(OdbRestackOutcome::Fallback {
-                            reason: "git replay produced no ref updates".to_string(),
-                        });
-                    }
-                    parsed
-                }
-                1 => {
-                    return Ok(OdbRestackOutcome::Fallback {
-                        reason: "conflict during ODB replay".to_string(),
-                    });
-                }
-                128 | 129 => {
-                    let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
-                    return Ok(OdbRestackOutcome::Fallback {
-                        reason: if stderr.is_empty() {
-                            format!("git replay exited {}", run.status_code)
-                        } else {
-                            summarize_git_failure(&stderr)
-                        },
-                    });
-                }
-                code => {
-                    let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
-                    return Ok(OdbRestackOutcome::Fallback {
-                        reason: if stderr.is_empty() {
-                            format!("git replay exited {code}")
-                        } else {
-                            summarize_git_failure(&stderr)
-                        },
-                    });
-                }
-            }
-        };
-
-        let entries = crate::engine::worktree::read_worktree_entries(repo_canon)?;
-        let mut plans: Vec<RestackBranchPlan> = Vec::with_capacity(updates.len());
-        for update in &updates {
+        let mut plans: Vec<BranchMovePlan> = Vec::with_capacity(updates.len());
+        for (update, holders) in updates.iter().zip(holders) {
             let old_tree = restack_tree_of(repo_canon, &update.old_oid)?;
             let new_tree = restack_tree_of(repo_canon, &update.new_oid)?;
-            let holders: Vec<RestackHolder> = entries
-                .iter()
-                .filter(|entry| entry.branch.as_deref() == Some(update.short_name.as_str()))
-                .map(|entry| RestackHolder {
-                    path: PathBuf::from(&entry.path),
-                    is_prunable: entry.is_prunable,
-                })
-                .collect();
-            if let Err(reason) = refuse_unsafe_restack_holders(
-                repo_canon,
-                &update.short_name,
-                &old_tree,
-                &new_tree,
-                &holders,
-            ) {
-                return Ok(OdbRestackOutcome::Fallback { reason });
+            if are_there {
+                if let Err(reason) = refuse_unsafe_restack_holders(
+                    repo_canon,
+                    &update.short_name,
+                    &old_tree,
+                    &new_tree,
+                    &holders,
+                ) {
+                    return Ok(Err(reason));
+                }
             }
             let mut pre_digests = Vec::with_capacity(holders.len());
             for holder in &holders {
                 let digest = restack_cached_index_digest(&holder.path, &old_tree)?;
                 pre_digests.push(digest);
             }
-            plans.push(RestackBranchPlan {
+            let switch = |from: &str, to: &str| {
+                HostCommand::git(["read-tree", "-m", "-u"])
+                    .oid(from)
+                    .oid(to)
+            };
+            plans.push(BranchMovePlan {
                 update: update.clone(),
+                advance: switch(&old_tree, &new_tree),
+                put_back: switch(&new_tree, &old_tree),
                 old_tree,
                 new_tree,
                 holders,
                 pre_digests,
             });
         }
-
-        let mut stdin = String::new();
-        for plan in &plans {
-            stdin.push_str(&format!(
-                "update {} {} {}\n",
-                plan.update.refname, plan.update.new_oid, plan.update.old_oid
-            ));
-        }
-        let ref_tx =
-            git_captured_with_stdin(repo_canon, &["update-ref", "--stdin"], stdin.as_bytes())?
-                .require_complete("git update-ref --stdin")?;
-        if !ref_tx.success {
-            let stderr = String::from_utf8_lossy(&ref_tx.stderr).trim().to_string();
-            return Err(format!(
-                "Atomic ref update failed during restack of '{top_branch}' onto '{onto}': {}",
-                summarize_git_failure(&stderr)
-            )
-            .into());
-        }
-
-        let mut advanced: Vec<(&PathBuf, &str, &str, [u8; 32])> = Vec::new();
-        for plan in &plans {
-            for (holder, &pre_digest) in plan.holders.iter().zip(plan.pre_digests.iter()) {
-                if let Err(err) =
-                    advance_restack_checkout(&holder.path, &plan.old_tree, &plan.new_tree)
-                {
-                    let rollback_msg = restore_after_failed_restack_advance(
-                        repo_canon,
-                        &plans,
-                        &holder.path,
-                        &plan.old_tree,
-                        pre_digest,
-                        &advanced,
-                        &err,
-                    );
-                    return Err(rollback_msg.into());
-                }
-                advanced.push((&holder.path, &plan.old_tree, &plan.new_tree, pre_digest));
-            }
-        }
-
-        Self::update_restacked_base_oids(repo_canon, &updates, top_branch, onto, &onto_oid)?;
-        let branch_list: Vec<&str> = updates.iter().map(|u| u.short_name.as_str()).collect();
-        Ok(OdbRestackOutcome::Applied {
-            message: format!(
-                "Restacked [{}] onto '{onto}' via object database",
-                branch_list.join(", ")
-            ),
-        })
+        Ok(Ok(BranchMoves {
+            update_refs: HostCommand::git(["update-ref", "--stdin"]),
+            refresh_index: HostCommand::git(["update-index", "-q", "--refresh"]),
+            plans,
+            refs_only: false,
+        }))
     }
 
-    fn update_restacked_base_oids(
-        repo: &Path,
-        updates: &[ReplayRefUpdate],
-        top_branch: &str,
-        onto: &str,
-        onto_oid: &str,
-    ) -> Result<(), CommandError> {
-        let all_meta = Self::read_stack_metadata(repo)?;
-        let new_tips: HashMap<&str, &str> = updates
-            .iter()
-            .map(|u| (u.short_name.as_str(), u.new_oid.as_str()))
-            .collect();
-
-        for update in updates {
-            let Some(meta) = all_meta.get(&update.short_name) else {
-                continue;
-            };
-            if meta.parent_branch == onto {
-                Self::set_stack_parent(repo, &update.short_name, onto, Some(onto_oid))?;
-            } else if let Some(&new_parent_oid) = new_tips.get(meta.parent_branch.as_str()) {
-                Self::set_stack_parent(
-                    repo,
-                    &update.short_name,
-                    &meta.parent_branch,
-                    Some(new_parent_oid),
-                )?;
-            } else if update.short_name == top_branch {
-                Self::set_stack_parent(repo, &update.short_name, onto, Some(onto_oid))?;
-            }
-        }
-
-        if updates.is_empty() {
-            if let Some(meta) = all_meta.get(top_branch) {
-                if meta.parent_branch == onto {
-                    Self::set_stack_parent(repo, top_branch, onto, Some(onto_oid))?;
-                }
-            }
-        }
-        Ok(())
+    /// `git replay` for one branch. Without `--contained`, so a branch that
+    /// points into the same commits is not moved along.
+    pub(crate) fn replay_branch_argv(onto_oid: &str, base_oid: &str, branch: &str) -> HostCommand {
+        HostCommand::git(["replay", "--ref-action=print", "--onto"])
+            .oid(onto_oid)
+            .range(base_oid, &format!("refs/heads/{branch}"))
     }
 
-    /// Executes a restack with full preflight and rollback semantics. Caller
-    /// MUST hold the repo mutation lock.
+    /// Refuses when the installed Git cannot run [`Self::replay_branch_argv`].
     ///
-    /// Attempts the linear ODB fast path (`execute_restack_odb` with
-    /// `git replay --ref-action=print`) first; falls back cleanly to working-tree
-    /// `git rebase --onto` on conflict (`rc=1`), merge commits (`rc=128`), or
-    /// unsafe/dirty holders without mutating any checkout on failure.
-    pub fn execute_restack(
+    /// Asked beforehand, because a missing command exits with 1, which is also
+    /// how `git replay` reports a conflict.
+    pub(crate) fn require_replay(repo_canon: &Path) -> Result<(), CommandError> {
+        let help = git_captured(repo_canon, &["replay", "-h"])?;
+        let offered = [&help.stdout, &help.stderr]
+            .iter()
+            .any(|text| String::from_utf8_lossy(text).contains("--ref-action"));
+        if offered {
+            return Ok(());
+        }
+        let version = git_text(repo_canon, &["version"])?;
+        Err(format!(
+            "it needs `git replay --ref-action`, which came with Git 2.53, and Waylode uses {} \
+             from {}. Install a newer Git.{}`git rebase --onto` does without it",
+            version.trim(),
+            crate::engine::git_cli::git_program(),
+            crate::engine::restack_facts::BY_HAND,
+        )
+        .into())
+    }
+
+    /// Runs `replay`, an allowed [`Self::replay_branch_argv`] for `branch`, and answers with
+    /// the commit `branch` would point at. Writes objects only: no ref, index or
+    /// file changes.
+    pub(crate) fn replay_branch(
+        repo_canon: &Path,
+        replay: Allowed<'_>,
+        branch: &str,
+        old_tip: &str,
+    ) -> Result<BranchReplay, CommandError> {
+        Self::refuse_fixture_identity(repo_canon, false)?;
+        let run = replay.run(git_captured)?.require_complete("git replay")?;
+        let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+        match run.status_code {
+            0 => {}
+            1 => return Ok(BranchReplay::Conflict),
+            code => {
+                return Err(match stderr.is_empty() {
+                    true => format!("git replay exited {code}"),
+                    false => summarize_git_failure(&stderr),
+                }
+                .into())
+            }
+        }
+        match parse_replay_updates(&run.stdout)?.as_slice() {
+            [only] if only.short_name == branch && only.old_oid == old_tip => {
+                Ok(BranchReplay::NewTip(only.new_oid.clone()))
+            }
+            // It copied nothing. That is never a branch that has been restacked.
+            [] => Err(format!("git replay found no commits of '{branch}' to copy").into()),
+            _ => Err(format!("git replay did not answer for '{branch}' at {old_tip} alone").into()),
+        }
+    }
+
+    /// What a restack from `old_tip` to `new_tip` that was stopped has written into
+    /// `checkout`. Somebody can have changed the same files since, so it does not say
+    /// that they can go.
+    pub(crate) fn files_a_restack_left(
+        repo: &Path,
+        old_tip: &str,
+        new_tip: &str,
+        checkout: &Path,
+    ) -> Option<String> {
+        let at = checkout.display();
+        let trees = restack_tree_of(repo, old_tip)
+            .and_then(|old| restack_tree_of(repo, new_tip).map(|new| (old, new)))
+            .map_err(CommandError::into_message);
+        match trees.and_then(|(old, new)| changed_among_incoming(repo, &old, &new, checkout)) {
+            Ok(None) => None,
+            Ok(Some(named)) => Some(format!(
+                "These files in {at} can still be from the restack; look at them before you \
+                 commit: {named}"
+            )),
+            Err(why) => Some(format!(
+                "Whether files of the restack are left in {at} could not be checked: {why}"
+            )),
+        }
+    }
+
+    /// Moves `branch` alone from `from` to `to`, after its ref moved and its checkout
+    /// did not follow. The checkout already shows `to`, so nothing in it changes.
+    pub(crate) fn plan_ref_put_back(branch: &str, from: &str, to: &str) -> BranchMoves {
+        let switch = || HostCommand::git(["read-tree", "-m", "-u"]);
+        BranchMoves {
+            update_refs: HostCommand::git(["update-ref", "--stdin"]),
+            refresh_index: HostCommand::git(["update-index", "-q", "--refresh"]),
+            plans: vec![BranchMovePlan {
+                update: ReplayRefUpdate {
+                    refname: format!("refs/heads/{branch}"),
+                    short_name: branch.to_string(),
+                    new_oid: to.to_string(),
+                    old_oid: from.to_string(),
+                },
+                old_tree: String::new(),
+                new_tree: String::new(),
+                holders: Vec::new(),
+                pre_digests: Vec::new(),
+                advance: switch(),
+                put_back: switch(),
+            }],
+            refs_only: true,
+        }
+    }
+
+    /// [`Self::plan_branch_moves`] for `(branch, old tip, new tip)`.
+    pub(crate) fn plan_moves(
+        repo_canon: &Path,
+        moves: &[(&str, &str, &str)],
+    ) -> Result<Result<BranchMoves, String>, CommandError> {
+        let mut updates = Vec::with_capacity(moves.len());
+        for (branch, old_tip, new_tip) in moves {
+            validate_short_ref_name(branch)?;
+            updates.push(ReplayRefUpdate {
+                refname: format!("refs/heads/{branch}"),
+                short_name: branch.to_string(),
+                new_oid: new_tip.to_string(),
+                old_oid: old_tip.to_string(),
+            });
+        }
+        Self::plan_branch_moves(repo_canon, &updates, true)
+    }
+
+    /// [`Self::plan_moves`] for a branch that will only be at `from` when this runs, so
+    /// that its commands can be asked about before. Whether the checkout can follow is
+    /// seen by [`AllowedMoves::run`] alone: until then git compares it with another commit.
+    pub(crate) fn plan_move_from_elsewhere(
         repo_canon: &Path,
         branch: &str,
-        onto: &str,
-        upstream: &str,
-    ) -> Result<String, CommandError> {
+        from: &str,
+        to: &str,
+    ) -> Result<Result<BranchMoves, String>, CommandError> {
         validate_short_ref_name(branch)?;
-        validate_short_ref_name(onto)?;
-        // Upstream is either the validated `onto` fallback or a git-emitted
-        // OID from merge-base; anything else must never reach argv.
-        if upstream != onto {
-            validate_oid(upstream)?;
-        }
-
-        // In-progress detection runs BEFORE the dirty-tree check: a mid-rebase
-        // worktree is by definition dirty, and "finish the other rebase" is
-        // the actionable cause while "commit your changes" is its symptom.
-        // Naming the actual operation matters: "finish the rebase" sends the
-        // user hunting for a rebase that is really a parked cherry-pick, and
-        // `git rebase --abort` does not clear one.
-        if let Some(parked) = crate::engine::repo_op::detect(repo_canon)? {
-            return Err(format!(
-                "A {} is already in progress in this repository; \
-                 finish or abort it before restacking",
-                parked.kind.label()
-            )
-            .into());
-        }
-        // A restack re-commits every replayed commit as the configured committer.
-        Self::refuse_fixture_identity(repo_canon, false)?;
-
-        // symbolic-ref fails on detached HEAD; then there is no branch to restore.
-        // A refused read is an error, never "detached": the restore below
-        // would then be skipped and the repository left on the wrong branch.
-        let original_head = crate::engine::git_reader::head_branch(repo_canon)?;
-
-        if let OdbRestackOutcome::Applied { message } =
-            Self::execute_restack_odb(repo_canon, branch, onto, upstream)?
-        {
-            return Ok(message);
-        }
-
-        let dirty = git_text(repo_canon, &["status", "--porcelain"])?;
-        if !dirty.trim().is_empty() {
-            return Err(
-                "Working tree has uncommitted changes; commit or stash before restacking".into(),
-            );
-        }
-
-        let restore_checkout = |repo_canon: &Path, target: &str| -> Result<(), String> {
-            if git_text(repo_canon, &["checkout", target]).is_ok() {
-                return Ok(());
-            }
-            // One retry: index refresh races are the common transient cause.
-            if git_text(repo_canon, &["checkout", target]).is_ok() {
-                return Ok(());
-            }
-            Err(format!("checkout '{target}' failed"))
+        let update = ReplayRefUpdate {
+            refname: format!("refs/heads/{branch}"),
+            short_name: branch.to_string(),
+            new_oid: to.to_string(),
+            old_oid: from.to_string(),
         };
-
-        match git_text(repo_canon, &["rebase", "--onto", onto, upstream, branch]) {
-            Ok(output) => {
-                if original_head.as_deref() != Some(branch) {
-                    if let Some(ref orig) = original_head {
-                        if let Err(checkout_err) = restore_checkout(repo_canon, orig) {
-                            return Err(format!(
-                                "Restack succeeded: '{branch}' was rebased onto '{onto}', but \
-                                 restoring your previous branch '{orig}' failed ({checkout_err}). \
-                                 The repository is left on '{branch}'."
-                            )
-                            .into());
-                        }
-                    }
-                }
-                if let Ok(all_meta) = Self::read_stack_metadata(repo_canon) {
-                    if all_meta.contains_key(branch) {
-                        if let Ok(onto_oid) =
-                            Self::rev_parse_commit_oid(repo_canon, &format!("refs/heads/{onto}"))
-                        {
-                            let _ =
-                                Self::set_stack_parent(repo_canon, branch, onto, Some(&onto_oid));
-                        }
-                    }
-                }
-                Ok(output)
-            }
-            Err(rebase_err) => {
-                // Abort the half-applied rebase, then put the user back on
-                // their original branch (--abort lands on `branch`, not where
-                // the user was). Neither cleanup failure hides the primary
-                // error; the message names the true end-state instead.
-                let abort = git_text(repo_canon, &["rebase", "--abort"]);
-                // An abort with no rebase to abort (the rebase never started)
-                // fails harmlessly; one that failed with a rebase still parked
-                // is not a rollback, and an undecidable state is treated the
-                // same way.
-                let still_parked = !matches!(crate::engine::repo_op::detect(repo_canon), Ok(None));
-                if let (Err(abort_err), true) = (&abort, still_parked) {
-                    // Nothing was rolled back, and checking out another
-                    // branch now would fail or compound it.
-                    return Err(format!(
-                        "Restack of '{branch}' onto '{onto}' failed and could not be rolled back \
-                         (git rebase --abort failed: {}); the repository is still mid-rebase. \
-                         Original failure: {}",
-                        summarize_git_failure(abort_err.message()),
-                        summarize_git_failure(rebase_err.message())
-                    )
-                    .into());
-                }
-                let end_state = match &original_head {
-                    Some(orig) if orig != branch => {
-                        if restore_checkout(repo_canon, orig).is_err() {
-                            format!("'{branch}' is checked out (restore of '{orig}' failed)")
-                        } else {
-                            format!("the repository is back on '{orig}'")
-                        }
-                    }
-                    _ => format!("'{branch}' is checked out"),
-                };
-                Err(format!(
-                    "Restack of '{branch}' onto '{onto}' failed and was rolled back ({end_state}): {}",
-                    summarize_git_failure(rebase_err.message())
-                ).into())
-            }
-        }
+        Self::plan_branch_moves(repo_canon, &[update], false)
     }
 
-    /// Convenience wrapper used outside the gated command path (tests): takes
-    /// the mutation lock, resolves the upstream, executes with preflight and
-    /// rollback. The production command plans/judges/executes under ONE lock
-    /// span via [`Self::prepare_restack`] + [`Self::execute_restack`] instead.
-    pub fn restack(repo_path: &str, branch: &str, onto: &str) -> Result<String, CommandError> {
-        let repo = validate_repo(repo_path)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _guard = guard;
-        let upstream = Self::prepare_restack(&repo, branch, onto, None)?;
-        Self::execute_restack(&repo, branch, onto, &upstream)
+    /// The merge commits among the commits of `tip` since `base`, newest first.
+    pub(crate) fn merge_commits_since(
+        repo_canon: &Path,
+        base: &str,
+        tip: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        let range = format!("{base}..{tip}");
+        let listed = git_text(repo_canon, &["rev-list", "--merges", &range, "--"])?;
+        Ok(listed.lines().map(str::to_string).collect())
     }
 
     pub fn create_tag(
@@ -5258,30 +5405,27 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commit_id: &str,
         file_path: &str,
         parent: bool,
-    ) -> Result<Vec<String>, CommandError> {
+    ) -> Result<HostCommand, CommandError> {
         validate_oid(commit_id)?;
         if file_path.is_empty() || file_path.contains('\0') {
             return Err("Invalid file path".into());
         }
-        let source = if parent {
-            format!("{commit_id}^")
+        let restore = HostCommand::git(["restore", "--source"]);
+        let restore = if parent {
+            restore.first_parent_of(commit_id)
         } else {
-            commit_id.to_string()
+            restore.oid(commit_id)
         };
-        let spec = format!(":(literal){file_path}");
-        Ok(vec![
-            "git".to_string(),
-            "restore".to_string(),
-            "--source".to_string(),
-            source,
-            "--".to_string(),
-            spec,
-        ])
+        Ok(restore.word("--").literal_path(file_path))
     }
 
     /// Restores a single file's working-tree content from `commit_id` (or from
     /// `<commit_id>^` when `parent` is true, allowing recovery of files deleted
     /// in `commit_id`).
+    ///
+    /// Git overwrites without asking, so the path is checked here, inside the
+    /// locks. `Some` means nothing was restored: a person has to see what would
+    /// be lost and pass its token as `confirmed`.
     ///
     /// Leaves the index untouched unless the user stages the restored file.
     /// Acquires `worktree_mutation_lock` before `repo_mutation_lock` to respect
@@ -5291,7 +5435,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commit_id: &str,
         file_path: &str,
         parent: bool,
-    ) -> Result<(), CommandError> {
+        confirmed: Option<&str>,
+    ) -> Result<Option<crate::engine::restore_loss::RestoreLoss>, CommandError> {
         let repo = validate_repo(repo_path)?;
         validate_oid(commit_id)?;
         let _dest = sandbox_join(&repo, file_path)?;
@@ -5317,8 +5462,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
         }
         let argv = Self::restore_file_from_commit_argv(commit_id, file_path, parent)?;
+        crate::engine::restore_loss::require_source(&repo, commit_id, parent, file_path)?;
+        let loss = crate::engine::restore_loss::check(&repo, file_path)?;
+        if let Some(loss) = loss.filter(|loss| confirmed != Some(loss.token.as_str())) {
+            return Ok(Some(loss));
+        }
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
-        Ok(())
+        Ok(None)
     }
 
     pub fn stash_save(repo_path: &str, message: Option<&str>) -> Result<String, CommandError> {
@@ -5917,6 +6067,48 @@ fn resolve_clone_destination(dest: &Path) -> Result<PathBuf, CommandError> {
     }
 }
 
+/// The commit a branch was at when `git branch -d|-D` deleted it, as a full id,
+/// read from what Git said ("Deleted branch x (was 1a2b3c4)."). `None` when it
+/// says no such thing or the id no longer names one commit.
+pub(crate) fn deleted_branch_tip(repo: &Path, said: &str) -> Option<String> {
+    let (_, rest) = said.rsplit_once("(was ")?;
+    let (short, _) = rest.split_once(')')?;
+    validate_oid(short).ok()?;
+    let full = git_text(
+        repo,
+        &["rev-parse", "--verify", &format!("{short}^{{commit}}")],
+    )
+    .ok()?;
+    is_full_oid(full.trim()).then(|| full.trim().to_string())
+}
+
+/// Keeps the commit `branch` was deleted at under a backup ref, if that is not the one
+/// that landed, and says where it is.
+fn keep_commit_made_since_landing(
+    repo: &Path,
+    branch: &str,
+    landed: &str,
+    deleted: &str,
+) -> Option<String> {
+    if deleted == landed {
+        return None;
+    }
+    // Not the name of a backup of the landed commit, which may be a second old.
+    let label = format!("{branch}-after-landing");
+    // Not asked about: the delete that was judged has happened, and a refusal
+    // here would only lose the commit's name.
+    let kept =
+        match crate::engine::worktree::create_branch_backup_ref(repo, &label, deleted, &mut |_| {
+            Ok(())
+        }) {
+            Ok(kept) => format!("is kept at {kept}"),
+            Err(why) => format!("could not be kept under a name: {}", why.into_message()),
+        };
+    Some(format!(
+        "{branch} was deleted at a commit made after the one that landed. That commit {kept}. To get the branch back, run: git branch {branch} {deleted}"
+    ))
+}
+
 /// Journals the tip SHA of a branch [`GitWriter::delete_branch`] just deleted.
 ///
 /// Gate rows authorise the request; this row is the restore record. `before_ref`
@@ -6251,10 +6443,8 @@ impl GitWriter {
     /// Git's argv for opening the configured external merge tool on one file.
     /// The command judges this line and [`Self::launch_mergetool`] spawns it, so
     /// the judged line is the run line.
-    pub fn launch_mergetool_argv(file_path: &str) -> Vec<String> {
-        ["git", "mergetool", "--no-prompt", "--", file_path]
-            .map(String::from)
-            .to_vec()
+    pub fn launch_mergetool_argv(file_path: &str) -> HostCommand {
+        HostCommand::git(["mergetool", "--no-prompt", "--"]).path(file_path)
     }
 
     /// Validates `repo_path` and `file_path`, verifies `merge.tool` is configured,
@@ -6281,10 +6471,15 @@ impl GitWriter {
     /// Records one pre-operation undo snapshot before mutating any file, handles delete/modify
     /// conflicts via stage inspection (`git rm -f` when the chosen side deleted the path), and
     /// collects per-file successes and failures without aborting valid paths.
-    pub fn bulk_resolve_conflicts(
+    ///
+    /// The caller has judged the checkout line. `gate` judges the add and removal lines, which
+    /// depend on the index, for the whole selection before the first write, so a refusal leaves
+    /// the index, the files and the op log as they were.
+    pub(crate) fn bulk_resolve_conflicts_with_gate(
         repo_path: &str,
         paths: &[String],
         side: BulkResolveSide,
+        gate: crate::engine::worktree::GitWriteGate<'_>,
     ) -> Result<BulkResolveConflictsOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let literal = literal_paths(&repo, paths)?;
@@ -6300,20 +6495,18 @@ impl GitWriter {
             BulkResolveSide::Theirs => ("--theirs", 3u8, "theirs"),
         };
 
-        let op_snapshot = Self::record_op_snapshot(
-            repo_path,
-            &format!("bulk-resolve-conflicts ({side_label})"),
-            None,
-            None,
-            &OpAsk::default(),
-        )?;
-
         let ls_raw = git_text(&repo, &["ls-files", "-u", "-z"])?;
         let stages_by_path = parse_unmerged_stages(&ls_raw);
 
-        let mut resolved = Vec::new();
         let mut failed = Vec::new();
-
+        // A side that has the path is checked out and staged; a side that
+        // deleted it removes the file. Which one runs is known only from the
+        // index, so it is decided here, under the lock, before anything is
+        // judged: a removal must never pass the gate as a checkout.
+        let mut keep: Vec<String> = Vec::new();
+        let mut remove: Vec<String> = Vec::new();
+        // (literal path, whether the chosen side has it), in the order asked for.
+        let mut plan: Vec<(&str, bool)> = Vec::new();
         for literal_path in &literal {
             let raw_path = literal_path
                 .strip_prefix(":(literal)")
@@ -6326,11 +6519,61 @@ impl GitWriter {
                 continue;
             };
 
-            let step_result = if stages.contains(&target_stage) {
-                git_text(&repo, &["checkout", side_flag, "--", literal_path])
-                    .and_then(|_| git_text(&repo, &["add", "--", literal_path]))
+            let kept = stages.contains(&target_stage);
+            plan.push((literal_path, kept));
+            if kept { &mut keep } else { &mut remove }.push(literal_path.clone());
+        }
+        if plan.is_empty() {
+            return Err("None of the selected files is in a conflicted (unmerged) state".into());
+        }
+
+        let checkout: [&'static str; 3] = ["checkout", side_flag, "--"];
+        let add: [&'static str; 2] = ["add", "--"];
+        let rm: [&'static str; 3] = ["rm", "-f", "--"];
+        // git runs once per path, so one path's failure is that path's alone.
+        // The gate judges the same subcommand and flags over the same files,
+        // in bounded lines, and every line before the first write. It is given
+        // the paths as git gets them, `:(literal)` included: a file named
+        // `.e*` is judged as that file, not as a pattern.
+        for (verb, selected, most) in [
+            (&add[..], &keep, MAX_INDEX_CHUNK_PATHS),
+            (&rm[..], &remove, MAX_GATED_DISCARD_PATHS),
+        ] {
+            let opening: Vec<&'static str> =
+                std::iter::once("git").chain(verb.iter().copied()).collect();
+            for part in selected.chunks(most) {
+                for paths in index_chunks(&[], part) {
+                    let line = paths
+                        .iter()
+                        .fold(HostCommand::literals(&opening), |line, path| {
+                            line.pathspec(path)
+                        });
+                    gate(&line.line())?;
+                }
+            }
+        }
+
+        let op_snapshot = Self::record_op_snapshot(
+            repo_path,
+            &format!("bulk-resolve-conflicts ({side_label})"),
+            None,
+            None,
+            &OpAsk::default(),
+        )?;
+
+        let run = |verb: &[&str], path: &str| {
+            let args: Vec<&str> = verb.iter().copied().chain(std::iter::once(path)).collect();
+            git_text(&repo, &args)
+        };
+        let mut resolved = Vec::new();
+        for (literal_path, kept) in plan {
+            let raw_path = literal_path
+                .strip_prefix(":(literal)")
+                .unwrap_or(literal_path);
+            let step_result = if kept {
+                run(&checkout, literal_path).and_then(|_| run(&add, literal_path))
             } else {
-                git_text(&repo, &["rm", "-f", "--", literal_path])
+                run(&rm, literal_path)
             };
 
             match step_result {
@@ -6503,6 +6746,78 @@ fn validate_push_branch(name: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// A planned push that forces, as a command Waylode may vouch for: only one
+/// that names its remote and one branch, and never a branch that is protected.
+/// `None` for every other push, which is then judged on its words alone.
+pub(crate) fn force_push_command(repo: &Path, args: &[String]) -> Option<HostCommand> {
+    let rest = args.strip_prefix(&["push".to_string()])?;
+    let rest = rest.strip_prefix(&FORCE_PUSH_FLAGS.map(String::from))?;
+    let (track, rest) = match rest.split_first() {
+        Some((first, rest)) if first == "-u" => (true, rest),
+        _ => (false, rest),
+    };
+    let [remote, branch] = rest else {
+        return None;
+    };
+    // `heads/main` is main to git, so a name that starts with a ref namespace
+    // is no plain branch. A configuration that cannot be read protects it.
+    let namespace = branch.split('/').next().unwrap_or_default();
+    let protected = matches!(branch.as_str(), "main" | "master" | "HEAD")
+        // A name may start with `+`, and in a push that is not part of the name.
+        || branch.starts_with('+')
+        || ["refs", "heads", "tags", "remotes"].contains(&namespace.to_lowercase().as_str())
+        || !matches!(
+            crate::engine::land_queue::ci_toml_protected_branch_reason(repo, branch),
+            Ok(None)
+        )
+        || !matches!(pushed_elsewhere(repo, remote, branch), Ok(false));
+    (!protected).then(|| {
+        HostCommand::git(["push", FORCE_PUSH_FLAGS[0], FORCE_PUSH_FLAGS[1]])
+            .word_if(track, "-u")
+            .reference(remote)
+            .reference(branch)
+    })
+}
+
+/// Whether git's configuration sends `git push <remote> <branch>` to a branch of
+/// another name: a push refspec of the remote's, or `push.default=upstream` on a
+/// branch that tracks one. The command would name one branch and rewrite another.
+fn pushed_elsewhere(repo: &Path, remote: &str, branch: &str) -> Result<bool, CommandError> {
+    if config_get_exact(repo, &format!("remote.{remote}.push"))?.is_some() {
+        return Ok(true);
+    }
+    let upstream = config_get_exact(repo, "push.default")?
+        .is_some_and(|mode| matches!(mode.as_str(), "upstream" | "tracking"));
+    Ok(upstream
+        && config_get_exact(repo, &format!("branch.{branch}.merge"))?
+            .is_some_and(|merge| merge != format!("refs/heads/{branch}")))
+}
+
+/// The remote and branch a bare push would write, when nothing in the
+/// configuration sends it anywhere else: the current branch's own upstream, of
+/// the same name. A push that rewrites history then names what it rewrites.
+fn upstream_of_the_same_name(
+    repo: &Path,
+    branch: &str,
+) -> Result<Option<(String, String)>, CommandError> {
+    let get = |key: &str| config_get_exact(repo, key);
+    let Some(remote) = get(&format!("branch.{branch}.remote"))? else {
+        return Ok(None);
+    };
+    let elsewhere = get(&format!("branch.{branch}.pushRemote"))?.is_some()
+        || get("remote.pushDefault")?.is_some()
+        || get(&format!("remote.{remote}.push"))?.is_some()
+        || get(&format!("remote.{remote}.mirror"))?.is_some()
+        || get("push.default")?
+            .is_some_and(|mode| !matches!(mode.as_str(), "simple" | "upstream" | "current"))
+        || get(&format!("branch.{branch}.merge"))?.as_deref()
+            != Some(&format!("refs/heads/{branch}"));
+    if elsewhere || !crate::engine::remotes::list_names(repo)?.contains(&remote) {
+        return Ok(None);
+    }
+    Ok(Some((remote, branch.to_string())))
+}
+
 fn plan_push_argv(
     repo: &Path,
     remote: Option<&str>,
@@ -6524,6 +6839,12 @@ fn plan_push_argv(
                 args.push("-u".into());
                 args.push(remote);
                 args.push(branch);
+            } else if force {
+                if let Some((remote, branch)) = upstream_of_the_same_name(repo, &branch)? {
+                    validate_agent_ref_name(&remote)?;
+                    validate_push_branch(&branch)?;
+                    args.extend([remote, branch]);
+                }
             }
         }
         (Some(remote), None) => {
@@ -6544,7 +6865,7 @@ fn plan_push_argv(
             // would turn any caller-supplied word into a push target. The
             // remote is resolved explicitly, from a configured name.
             validate_push_branch(branch)?;
-            let remote = implicit_push_remote(repo)?;
+            let remote = implicit_push_remote(repo, branch)?;
             validate_agent_ref_name(&remote)?;
             args.push(remote);
             args.push(branch.to_string());
@@ -6553,21 +6874,43 @@ fn plan_push_argv(
     Ok(args)
 }
 
-/// The configured remote a push with no named remote goes to: the current
-/// branch's own `branch.<name>.remote` when it names a configured remote,
-/// else the same choice an unpublished branch makes.
-fn implicit_push_remote(repo: &Path) -> Result<String, CommandError> {
+/// The configured remote a push of `branch` with no named remote goes to: that
+/// branch's own `branch.<name>.remote` when it names a configured remote, then
+/// the checked-out branch's, else the same choice an unpublished branch makes.
+fn implicit_push_remote(repo: &Path, branch: &str) -> Result<String, CommandError> {
     // Detached HEAD is an answer (no branch, so no branch remote); a HEAD or
     // config read that failed is not, and must not fall through to a default.
-    if let Some(branch) = read_head_branch(repo)? {
-        let key = format!("branch.{branch}.remote");
-        if let Some(configured) = config_get_exact(repo, &key)? {
+    let head = read_head_branch(repo)?;
+    for name in std::iter::once(branch).chain(head.as_deref()) {
+        if let Some(configured) = config_get_exact(repo, &format!("branch.{name}.remote"))? {
             if crate::engine::remotes::list_names(repo)?.contains(&configured) {
                 return Ok(configured);
             }
         }
     }
     unpublished_push_remote(repo)
+}
+
+/// The fetch that fast-forwards local `branch`, which HEAD is not on, from the
+/// upstream its own configuration names. No leading `+`, so git refuses a branch
+/// that has diverged; git also refuses one checked out in another worktree.
+fn plan_branch_fast_forward(repo: &Path, branch: &str) -> Result<Vec<String>, CommandError> {
+    validate_push_branch(branch)?;
+    let read = |key: &str| config_get_exact(repo, &format!("branch.{branch}.{key}"));
+    let (Some(remote), Some(merge)) = (read("remote")?, read("merge")?) else {
+        return Err(format!("`{branch}` has no upstream branch to pull from.").into());
+    };
+    crate::engine::remotes::require_configured(repo, &remote)?;
+    validate_agent_ref_name(&remote)?;
+    let Some(upstream) = merge.strip_prefix("refs/heads/") else {
+        return Err(format!("The upstream of `{branch}` ({merge}) is not a branch.").into());
+    };
+    validate_push_branch(upstream)?;
+    Ok(vec![
+        "fetch".to_string(),
+        remote,
+        format!("refs/heads/{upstream}:refs/heads/{branch}"),
+    ])
 }
 
 /// The one validator for a branch, tag, remote or revision name that reaches a
@@ -6746,8 +7089,9 @@ pub fn validate_oid_or_revision(rev: &str) -> Result<(), CommandError> {
 // - Working-tree & ref integrity on Undo: every ref restore runs under
 //   `harness::guard` (`cmd_undo_op_snapshot`), checks `repo_op::detect` to refuse
 //   parked multi-step states, refuses dirty working trees unless `confirm_dirty` is
-//   explicitly set after UI review, and executes atomic `git update-ref --stdin -z`
+//   explicitly set after UI review, and executes atomic `git update-ref --stdin`
 //   with explicit expected old OIDs (CAS), refusing and naming any moved ref.
+//   Every line is judged before the first one runs (`op_undo`).
 // - Config hygiene: snapshot creation uses inline `-c` flags only (`user.name`,
 //   `user.email`, `commit.gpgsign=false`) and cap/expiry eviction deletes refs via
 //   `git update-ref -d` without ever modifying `.git/config`.
@@ -6762,6 +7106,11 @@ pub(crate) const SNAPSHOT_IDENTITY_ARGS: [&str; 6] = [
     "-c",
     "commit.gpgsign=false",
 ];
+
+// Not judged exactly as run: Waylode's own records under `refs/gitpulse/` (these
+// snapshots, land proposals, turn checkpoints, handoffs, and the backup of a
+// branch that has landed) are written without asking the gate, except where a
+// caller passes one. No branch, tag or file of the repository is there.
 
 /// Ref prefix under which pre-op agent snapshots are stored.
 pub const OP_REF_PREFIX: &str = "refs/gitpulse/ops/";
@@ -6828,6 +7177,8 @@ pub struct OpUndoOutcome {
     pub restored_refs: usize,
     pub head_before: Option<String>,
     pub head_after: Option<String>,
+    /// The branches that stay as they are, each with the reason.
+    pub kept: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -7040,7 +7391,11 @@ fn prune_op_snapshots_locked(
     expiry_secs: u64,
     keep_seq: Option<u64>,
 ) -> Result<usize, CommandError> {
-    let tips = list_op_ref_tips(repo)?;
+    // What a restack can still be undone with stays, whatever else was recorded since,
+    // and does not count: there are never more of these than restacks on record.
+    let needed = crate::engine::post_land_restack::needed_snapshots(repo)?;
+    let mut tips = list_op_ref_tips(repo)?;
+    tips.retain(|(_, op_ref, _)| !needed.contains(op_ref));
     let mut survivors: Vec<(u64, String, String)> = Vec::new();
     let mut removed = 0usize;
 
@@ -7099,12 +7454,6 @@ fn prune_op_snapshots_locked(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OdbRestackOutcome {
-    Applied { message: String },
-    Fallback { reason: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct ReplayRefUpdate {
     refname: String,
     short_name: String,
@@ -7112,17 +7461,367 @@ struct ReplayRefUpdate {
     old_oid: String,
 }
 
+/// What replaying one branch came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BranchReplay {
+    NewTip(String),
+    Conflict,
+}
+
+#[derive(PartialEq, Eq)]
 struct RestackHolder {
     path: PathBuf,
     is_prunable: bool,
 }
 
-struct RestackBranchPlan {
+/// The checkouts that have each of `branches`, in that order. The inner `Err`
+/// says which one a rebase or bisect has taken over, wherever that runs: Git
+/// lists its worktree as detached.
+fn restack_holders<'a>(
+    repo: &Path,
+    branches: impl Iterator<Item = &'a str>,
+) -> Result<Result<Vec<Vec<RestackHolder>>, String>, CommandError> {
+    let busy = crate::engine::restack_facts::branches_in_an_operation(repo)?;
+    let entries = crate::engine::worktree::read_worktree_entries(repo)?;
+    let mut holders = Vec::new();
+    for branch in branches {
+        if let Some(why) = busy.get(branch) {
+            return Ok(Err(format!("'{branch}': {why}")));
+        }
+        let of_branch = entries
+            .iter()
+            .filter(|entry| entry.branch.as_deref() == Some(branch))
+            .map(|entry| RestackHolder {
+                path: PathBuf::from(&entry.path),
+                is_prunable: entry.is_prunable,
+            });
+        holders.push(of_branch.collect());
+    }
+    Ok(Ok(holders))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stops the next [`AllowedMoves::run`] of this thread as a crash would, after
+    /// the refs moved and before a checkout follows.
+    pub(crate) static CRASH_AFTER_REFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct BranchMovePlan {
     update: ReplayRefUpdate,
     old_tree: String,
     new_tree: String,
     holders: Vec<RestackHolder>,
     pre_digests: Vec<[u8; 32]>,
+    /// Brings a checkout from the old tree to the new one, and back.
+    advance: HostCommand,
+    put_back: HostCommand,
+}
+
+/// Branches about to move, with every command that will be used for it. A gate is
+/// asked in [`Self::judged`], and only what comes back from it can run them.
+pub(crate) struct BranchMoves {
+    update_refs: HostCommand,
+    refresh_index: HostCommand,
+    plans: Vec<BranchMovePlan>,
+    /// No checkout follows, because it already shows what the ref goes back to.
+    refs_only: bool,
+}
+
+/// One checkout that follows its branch, allowed there and back.
+struct CheckoutMove<'a> {
+    plan: &'a BranchMovePlan,
+    path: &'a Path,
+    pre_digest: [u8; 32],
+    ahead: Move<'a>,
+    behind: Move<'a>,
+}
+
+/// [`BranchMoves`] that a gate has allowed, each command for the folder it runs in.
+/// The way back is among them: once a branch has moved, nothing is asked any more.
+#[must_use]
+pub(crate) struct AllowedMoves<'a> {
+    moves: &'a BranchMoves,
+    repo: &'a Path,
+    update_refs: Allowed<'a>,
+    /// The checkouts that follow, and what puts the refs back when one cannot.
+    following: Option<(Allowed<'a>, Vec<CheckoutMove<'a>>)>,
+}
+
+impl BranchMoves {
+    /// Asks `gate` about every command, the ones that put things back after a
+    /// failure included. The refs move in `repo_canon`, the files in each checkout.
+    pub(crate) fn judged<'a>(
+        &'a self,
+        repo_canon: &'a Path,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    ) -> Result<AllowedMoves<'a>, CommandError> {
+        let update_refs = self.update_refs.args().judged_in(repo_canon, gate)?;
+        let follows = self.plans.iter().any(|plan| !plan.holders.is_empty());
+        let refs_back = follows
+            .then(|| self.update_refs.args().judged_in(repo_canon, gate))
+            .transpose()?;
+        let refresh = &self.refresh_index;
+        let mut checkouts = Vec::new();
+        for plan in &self.plans {
+            for (holder, &pre_digest) in plan.holders.iter().zip(&plan.pre_digests) {
+                let path = &holder.path;
+                checkouts.push(CheckoutMove {
+                    plan,
+                    path,
+                    pre_digest,
+                    ahead: Move::judged(path, refresh, &plan.advance, gate)?,
+                    behind: Move::judged(path, refresh, &plan.put_back, gate)?,
+                });
+            }
+        }
+        Ok(AllowedMoves {
+            moves: self,
+            repo: repo_canon,
+            update_refs,
+            following: refs_back.map(|back| (back, checkouts)),
+        })
+    }
+
+    /// Before any ref moves: whether everything is still as it was planned.
+    fn require_as_planned(&self, repo_canon: &Path) -> Result<(), CommandError> {
+        // Asked when the move was planned, and again now: a gate was asked in
+        // between, which takes time, and `read-tree -u` overwrites an ignored file
+        // that has appeared in the place of an incoming one. The list of checkouts
+        // is read again too: one that was added since would be left behind.
+        let names = self
+            .plans
+            .iter()
+            .map(|plan| plan.update.short_name.as_str());
+        let now = restack_holders(repo_canon, names)??;
+        let moved = self
+            .plans
+            .iter()
+            .zip(&now)
+            .find(|(plan, now)| !self.refs_only && plan.holders != **now);
+        if let Some((plan, _)) = moved {
+            return Err(format!(
+                "'{}' was checked out or released somewhere meanwhile. Try again",
+                plan.update.short_name
+            )
+            .into());
+        }
+        for plan in &self.plans {
+            refuse_unsafe_restack_holders(
+                repo_canon,
+                &plan.update.short_name,
+                &plan.old_tree,
+                &plan.new_tree,
+                &plan.holders,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl AllowedMoves<'_> {
+    /// Moves the branches, all or none. An error is a ref that moved meanwhile, or
+    /// a checkout that could not follow, after which everything was put back as
+    /// far as the message says.
+    pub(crate) fn run(self) -> Result<(), CommandError> {
+        let Self {
+            moves,
+            repo,
+            update_refs,
+            following,
+        } = self;
+        moves.require_as_planned(repo)?;
+        let mut stdin = String::new();
+        for plan in &moves.plans {
+            stdin.push_str(&format!(
+                "update {} {} {}\n",
+                plan.update.refname, plan.update.new_oid, plan.update.old_oid
+            ));
+        }
+        let ref_tx = update_refs
+            .run(|dir, args| git_captured_with_stdin(dir, args, stdin.as_bytes()))?
+            .require_complete("git update-ref --stdin")?;
+        if !ref_tx.success {
+            let stderr = String::from_utf8_lossy(&ref_tx.stderr).trim().to_string();
+            return Err(format!(
+                "Atomic ref update failed for [{}]: {}",
+                moves
+                    .plans
+                    .iter()
+                    .map(|plan| plan.update.short_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                summarize_git_failure(&stderr)
+            )
+            .into());
+        }
+
+        #[cfg(test)]
+        if CRASH_AFTER_REFS.take() {
+            panic!("a crash between the refs and the checkout");
+        }
+
+        let Some((refs_back, checkouts)) = following else {
+            return Ok(());
+        };
+        let mut advanced = Vec::with_capacity(checkouts.len());
+        for checkout in checkouts {
+            let CheckoutMove {
+                plan,
+                path,
+                pre_digest,
+                ahead,
+                behind,
+            } = checkout;
+            if let Err(err) = ahead.run() {
+                let failed = (plan, path, pre_digest);
+                return Err(moves
+                    .put_everything_back(repo, refs_back, failed, advanced, &err)
+                    .into());
+            }
+            advanced.push((plan, path, pre_digest, behind));
+        }
+        Ok(())
+    }
+}
+
+impl BranchMoves {
+    /// Undoes a half-done [`AllowedMoves::run`] and says what came of it.
+    fn put_everything_back(
+        &self,
+        repo: &Path,
+        refs_back: Allowed<'_>,
+        (failed_plan, failed_path, failed_pre_digest): (&BranchMovePlan, &Path, [u8; 32]),
+        advanced: Vec<(&BranchMovePlan, &Path, [u8; 32], Move<'_>)>,
+        why: &CommandError,
+    ) -> String {
+        let mut unresolved = Vec::new();
+        for (plan, holder_path, pre_digest, behind) in advanced.into_iter().rev() {
+            match behind.run() {
+                Err(error) => {
+                    unresolved.push(format!(
+                        "{} could not be moved back ({})",
+                        holder_path.display(),
+                        error.message()
+                    ));
+                }
+                Ok(()) => match restack_cached_index_digest(holder_path, &plan.old_tree) {
+                    Ok(digest) if digest == pre_digest => {}
+                    Ok(_) => unresolved.push(format!(
+                        "the staged index of {} changed during rollback",
+                        holder_path.display()
+                    )),
+                    Err(error) => unresolved.push(format!(
+                        "the staged index of {} could not be verified ({})",
+                        holder_path.display(),
+                        error.message()
+                    )),
+                },
+            }
+        }
+
+        let mut revert_stdin = String::new();
+        for plan in &self.plans {
+            revert_stdin.push_str(&format!(
+                "update {} {} {}\n",
+                plan.update.refname, plan.update.old_oid, plan.update.new_oid
+            ));
+        }
+        match refs_back.run(|dir, args| git_captured_with_stdin(dir, args, revert_stdin.as_bytes()))
+        {
+            Ok(run) if run.success => {}
+            Ok(run) => unresolved.push(format!(
+                "refs could not be rolled back ({})",
+                String::from_utf8_lossy(&run.stderr).trim()
+            )),
+            Err(error) => unresolved.push(format!(
+                "refs could not be rolled back ({})",
+                error.message()
+            )),
+        }
+
+        match restack_cached_index_digest(failed_path, &failed_plan.old_tree) {
+            Ok(digest) if digest == failed_pre_digest => {}
+            Ok(_) => unresolved.push(format!(
+                "the staged index of {} no longer matches its pre-restack state",
+                failed_path.display()
+            )),
+            Err(error) => unresolved.push(format!(
+                "the staged index of {} could not be verified ({})",
+                failed_path.display(),
+                error.message()
+            )),
+        }
+
+        unresolved.extend(files_left_behind(repo, failed_plan, failed_path));
+
+        if unresolved.is_empty() {
+            format!(
+            "Checkout {} could not be advanced after restack ({}), so all refs were rolled back.",
+            failed_path.display(),
+            why.message()
+        )
+        } else {
+            format!(
+            "Checkout {} could not be advanced after restack ({}), and rollback was incomplete: {}.",
+            failed_path.display(),
+            why.message(),
+            unresolved.join("; ")
+        )
+        }
+    }
+}
+
+/// `git read-tree` writes files before it writes the index, so one that failed
+/// half-way leaves some of the new version behind. They are named, not removed:
+/// that is only known to be safe for whoever knows the files.
+fn files_left_behind(repo: &Path, plan: &BranchMovePlan, checkout: &Path) -> Option<String> {
+    let at = checkout.display();
+    match changed_among_incoming(repo, &plan.old_tree, &plan.new_tree, checkout) {
+        Ok(None) => None,
+        Ok(Some(named)) => Some(format!(
+            "files of the new version are still in {at}: {named}"
+        )),
+        Err(why) => Some(format!(
+            "whether files of the new version are left in {at} could not be checked ({why})"
+        )),
+    }
+}
+
+/// The files that going from `old_tree` to `new_tree` writes and that are not as the
+/// index of `checkout` has them.
+fn changed_among_incoming(
+    repo: &Path,
+    old_tree: &str,
+    new_tree: &str,
+    checkout: &Path,
+) -> Result<Option<String>, String> {
+    const NAMED: usize = 10;
+    let (incoming, _) = restack_incoming_changes(repo, old_tree, new_tree)?;
+    let changed = match crate::engine::worktree::user_changed_paths(&checkout.to_string_lossy()) {
+        Ok((changed, false)) => changed,
+        Ok((_, true)) => return Err("too many files changed".to_string()),
+        Err(error) => return Err(error.message().to_string()),
+    };
+    // One that is ignored is not among the changed ones.
+    let left: Vec<&str> = incoming
+        .iter()
+        .filter(|entry| {
+            changed.contains(&entry.path)
+                || (entry.old_mode == "000000"
+                    && std::fs::symlink_metadata(checkout.join(&entry.path)).is_ok())
+        })
+        .map(|entry| entry.path.as_str())
+        .collect();
+    if left.is_empty() {
+        return Ok(None);
+    }
+    let named = left.iter().take(NAMED).copied().collect::<Vec<_>>();
+    let more = match left.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Ok(Some(format!("{}{more}", named.join(", "))))
 }
 
 struct RestackIncomingEntry {
@@ -7469,97 +8168,6 @@ fn restack_cached_index_digest(path: &Path, old_tree: &str) -> Result<[u8; 32], 
         )));
     }
     Ok(Sha256::digest(&run.stdout).into())
-}
-
-fn advance_restack_checkout(
-    path: &Path,
-    from_tree: &str,
-    to_tree: &str,
-) -> Result<(), CommandError> {
-    git_text(path, &["update-index", "-q", "--refresh"])?;
-    git_text(path, &["read-tree", "-m", "-u", from_tree, to_tree]).map(|_| ())
-}
-
-fn restore_after_failed_restack_advance(
-    repo: &Path,
-    plans: &[RestackBranchPlan],
-    failed_path: &Path,
-    failed_old_tree: &str,
-    failed_pre_digest: [u8; 32],
-    advanced: &[(&PathBuf, &str, &str, [u8; 32])],
-    why: &CommandError,
-) -> String {
-    let mut unresolved = Vec::new();
-    for (holder_path, old_tree, new_tree, pre_digest) in advanced.iter().rev() {
-        match advance_restack_checkout(holder_path, new_tree, old_tree) {
-            Err(error) => {
-                unresolved.push(format!(
-                    "{} could not be moved back ({})",
-                    holder_path.display(),
-                    error.message()
-                ));
-            }
-            Ok(()) => match restack_cached_index_digest(holder_path, old_tree) {
-                Ok(digest) if digest == *pre_digest => {}
-                Ok(_) => unresolved.push(format!(
-                    "the staged index of {} changed during rollback",
-                    holder_path.display()
-                )),
-                Err(error) => unresolved.push(format!(
-                    "the staged index of {} could not be verified ({})",
-                    holder_path.display(),
-                    error.message()
-                )),
-            },
-        }
-    }
-
-    let mut revert_stdin = String::new();
-    for plan in plans {
-        revert_stdin.push_str(&format!(
-            "update {} {} {}\n",
-            plan.update.refname, plan.update.old_oid, plan.update.new_oid
-        ));
-    }
-    match git_captured_with_stdin(repo, &["update-ref", "--stdin"], revert_stdin.as_bytes()) {
-        Ok(run) if run.success => {}
-        Ok(run) => unresolved.push(format!(
-            "refs could not be rolled back ({})",
-            String::from_utf8_lossy(&run.stderr).trim()
-        )),
-        Err(error) => unresolved.push(format!(
-            "refs could not be rolled back ({})",
-            error.message()
-        )),
-    }
-
-    match restack_cached_index_digest(failed_path, failed_old_tree) {
-        Ok(digest) if digest == failed_pre_digest => {}
-        Ok(_) => unresolved.push(format!(
-            "the staged index of {} no longer matches its pre-restack state",
-            failed_path.display()
-        )),
-        Err(error) => unresolved.push(format!(
-            "the staged index of {} could not be verified ({})",
-            failed_path.display(),
-            error.message()
-        )),
-    }
-
-    if unresolved.is_empty() {
-        format!(
-            "Checkout {} could not be advanced after restack ({}), so all refs were rolled back.",
-            failed_path.display(),
-            why.message()
-        )
-    } else {
-        format!(
-            "Checkout {} could not be advanced after restack ({}), and rollback was incomplete: {}.",
-            failed_path.display(),
-            why.message(),
-            unresolved.join("; ")
-        )
-    }
 }
 
 #[cfg(test)]
@@ -8059,241 +8667,6 @@ impl GitWriter {
             seq,
             expected_refs,
             confirm_dirty: false,
-        })
-    }
-
-    /// Restores every ref recorded by snapshot `plan.seq` through atomic CAS
-    /// `git update-ref --stdin -z`. Refuses before touching any ref if a
-    /// multi-step operation is parked, the working tree is dirty without
-    /// `confirm_dirty`, or any expected ref moved since review (naming every
-    /// moved ref). Appends a `git.op.undo` ledger row with `before_ref`/`after_ref`.
-    pub(crate) fn undo_op_snapshot_with_gate(
-        repo_path: &str,
-        plan: &OpUndoPlan,
-        gate: crate::engine::worktree::GitWriteGate<'_>,
-    ) -> Result<OpUndoOutcome, CommandError> {
-        let repo = validate_repo(repo_path)?;
-        let lock = repo_mutation_lock(&repo);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        if let Some(parked) = crate::engine::repo_op::detect(&repo)? {
-            return Err(format!(
-                "Cannot undo op snapshot while a {} is in progress. Finish or abort it first.",
-                parked.kind.label()
-            )
-            .into());
-        }
-
-        let op_ref = format!("{OP_REF_PREFIX}{}", plan.seq);
-        let tips = list_op_ref_tips(&repo)?;
-        let (_, _, snapshot_oid) = tips
-            .into_iter()
-            .find(|(s, _, _)| *s == plan.seq)
-            .ok_or_else(|| format!("Op snapshot {op_ref} does not exist"))?;
-        let payload = read_op_payload(&repo, plan.seq, &op_ref, &snapshot_oid)?;
-
-        let head_before = read_head_oid(&repo)?;
-        let head_sym_before = read_head_symbolic_ref(&repo)?;
-        let live_rows = read_heads_and_tags(&repo)?;
-        let absent_oid = repo_absent_oid(&repo, head_before.as_deref(), &live_rows)?;
-        let live_map: HashMap<String, String> =
-            live_rows.into_iter().map(|r| (r.refname, r.oid)).collect();
-
-        let mut expected_map: HashMap<&str, Option<&str>> =
-            HashMap::with_capacity(plan.expected_refs.len());
-        for exp in &plan.expected_refs {
-            validate_agent_ref_name(&exp.refname)?;
-            if let Some(oid) = &exp.expected_oid {
-                validate_oid(oid)?;
-            }
-            if expected_map
-                .insert(exp.refname.as_str(), exp.expected_oid.as_deref())
-                .is_some()
-            {
-                return Err(format!(
-                    "Undo plan contains duplicate expectation for {}",
-                    exp.refname
-                )
-                .into());
-            }
-        }
-
-        for recorded in &payload.refs {
-            validate_agent_ref_name(&recorded.refname)?;
-            validate_oid(&recorded.oid)?;
-            if !expected_map.contains_key(recorded.refname.as_str()) {
-                return Err(format!(
-                    "Undo plan omits recorded ref {} from snapshot {}",
-                    recorded.refname, plan.seq
-                )
-                .into());
-            }
-        }
-
-        let mut moved_refs = Vec::new();
-        for exp in &plan.expected_refs {
-            let live_oid = live_map.get(&exp.refname).map(String::as_str);
-            if live_oid != exp.expected_oid.as_deref() {
-                moved_refs.push(exp.refname.clone());
-            }
-        }
-        if !moved_refs.is_empty() {
-            return Err(format!(
-                "Cannot undo op snapshot {}: ref moved since review ({}). Refresh snapshots and review again.",
-                plan.seq,
-                moved_refs.join(", ")
-            )
-            .into());
-        }
-
-        if !plan.confirm_dirty && working_tree_has_user_changes(&repo)? {
-            return Err(
-                "Working tree has uncommitted changes; confirm dirty-worktree overwrite before undoing this op."
-                    .into(),
-            );
-        }
-
-        // Validate any recorded pre-op stash before mutating refs so a missing or
-        // corrupt stash object fails closed without leaving half-restored state.
-        if let Some(ref stash_oid) = payload.stash_oid {
-            validate_oid(stash_oid)?;
-            let check = git_captured(
-                &repo,
-                &["cat-file", "-e", &format!("{stash_oid}^{{commit}}")],
-            )?;
-            if !check.success {
-                return Err(format!(
-                    "Cannot undo op snapshot {}: pre-op stash {stash_oid} is missing or invalid.",
-                    plan.seq
-                )
-                .into());
-            }
-            gate(
-                &HostCommand::git(["stash", "apply", "--index"])
-                    .stash_entry(stash_oid)
-                    .line(),
-            )?;
-        }
-
-        // Identify branches/tags created after the snapshot (never touching
-        // protected/external namespaces like `refs/gitpulse/*` or `refs/remotes/*`).
-        let recorded_set: HashSet<&str> = payload.refs.iter().map(|r| r.refname.as_str()).collect();
-        let mut created_refs: Vec<(&str, &str)> = live_map
-            .iter()
-            .filter(|(refname, _)| {
-                !recorded_set.contains(refname.as_str())
-                    && (refname.starts_with("refs/heads/") || refname.starts_with("refs/tags/"))
-                    && !refname.starts_with(RESERVED_GITPULSE_REF_PREFIX)
-                    && !refname.starts_with("refs/remotes/")
-            })
-            .map(|(refname, oid)| (refname.as_str(), oid.as_str()))
-            .collect();
-        created_refs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for &(created_ref, created_oid) in &created_refs {
-            validate_agent_ref_name(created_ref)?;
-            validate_oid(created_oid)?;
-        }
-
-        if !payload.refs.is_empty() || !created_refs.is_empty() {
-            gate(&HostCommand::git(["update-ref", "--stdin"]).line())?;
-            let mut batch = Vec::new();
-            batch.extend_from_slice(b"start\0");
-            for recorded in &payload.refs {
-                let old_oid = live_map
-                    .get(&recorded.refname)
-                    .map(String::as_str)
-                    .unwrap_or(absent_oid);
-                batch.extend_from_slice(b"update ");
-                batch.extend_from_slice(recorded.refname.as_bytes());
-                batch.push(0);
-                batch.extend_from_slice(recorded.oid.as_bytes());
-                batch.push(0);
-                batch.extend_from_slice(old_oid.as_bytes());
-                batch.push(0);
-            }
-            for &(created_ref, live_oid) in &created_refs {
-                batch.extend_from_slice(b"delete ");
-                batch.extend_from_slice(created_ref.as_bytes());
-                batch.push(0);
-                batch.extend_from_slice(live_oid.as_bytes());
-                batch.push(0);
-            }
-            batch.extend_from_slice(b"prepare\0commit\0");
-
-            let run = git_captured_with_stdin(&repo, &["update-ref", "--stdin", "-z"], &batch)?;
-            if !run.success {
-                return Err(format!(
-                    "Atomic CAS update-ref failed for snapshot {}: {}",
-                    plan.seq,
-                    String::from_utf8_lossy(&run.stderr).trim()
-                )
-                .into());
-            }
-        }
-
-        let mut head_target_changed = false;
-        if let Some(sym) = &payload.head_ref {
-            validate_agent_ref_name(sym)?;
-            if head_sym_before.as_deref() != Some(sym.as_str()) {
-                git_text(&repo, &["symbolic-ref", "HEAD", sym])?;
-                head_target_changed = true;
-            }
-        } else if let Some(detached_oid) = &payload.head_oid {
-            validate_oid(detached_oid)?;
-            if head_sym_before.is_some() || head_before.as_deref() != Some(detached_oid.as_str()) {
-                git_text(&repo, &["update-ref", "--no-deref", "HEAD", detached_oid])?;
-                head_target_changed = true;
-            }
-        }
-
-        let head_after = read_head_oid(&repo)?;
-        if (head_before != head_after
-            || head_target_changed
-            || (plan.confirm_dirty && payload.stash_oid.is_some()))
-            && head_after.is_some()
-        {
-            git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"])?;
-        }
-
-        if let Some(ref stash_oid) = payload.stash_oid {
-            let apply = git_captured(&repo, &["stash", "apply", "--index", stash_oid])?;
-            if !apply.success {
-                // Clear any half-applied conflict markers/unmerged entries without
-                // dropping `stash_oid` (which remains pinned under `op_ref`).
-                if head_after.is_some() {
-                    let _ = git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"]);
-                }
-                let stderr = String::from_utf8_lossy(&apply.stderr).trim().to_string();
-                let stdout = String::from_utf8_lossy(&apply.stdout).trim().to_string();
-                let detail = if stderr.is_empty() { stdout } else { stderr };
-                return Err(format!(
-                    "Restored refs for snapshot {}, but applying pre-op stash {stash_oid} failed ({detail}); the stash remains preserved on {op_ref}.",
-                    plan.seq
-                )
-                .into());
-            }
-        }
-
-        let restored_refs = payload.refs.len() + created_refs.len();
-
-        crate::ledger::record_op_undo_event(
-            repo_path,
-            plan.seq,
-            &op_ref,
-            head_before.as_deref(),
-            head_after.as_deref(),
-            restored_refs,
-            crate::ledger::ids::now_millis(),
-        );
-
-        Ok(OpUndoOutcome {
-            seq: plan.seq,
-            op_ref,
-            restored_refs,
-            head_before,
-            head_after,
         })
     }
 
@@ -8921,11 +9294,18 @@ mod tests {
             GitWriter::create_tag(repo, "v9.9.10", None, Some("signed release"), true, None)
                 .map(|()| String::new()),
         );
-        assert_refused(
-            dir.path(),
-            "restack",
-            GitWriter::restack(repo, "side", "main"),
-        );
+        assert_refused(dir.path(), "restack", {
+            let checks = crate::engine::post_land_restack::Checks {
+                gate: &|_| Ok(()),
+                worktree_free: &|_| Ok(()),
+            };
+            let base = git_stdout(dir.path(), &["merge-base", "main", "side"]);
+            crate::engine::stack_restack::plan(dir.path(), "side", "main", &base)
+                .and_then(|plan| {
+                    crate::engine::stack_restack::apply(repo, dir.path(), &plan, &checks)
+                })
+                .map(|done| format!("{done:?}"))
+        });
         let base = git_stdout(dir.path(), &["rev-parse", "main~1"]);
         let head = git_stdout(dir.path(), &["rev-parse", "main"]);
         assert_refused(
@@ -9883,7 +10263,7 @@ mod tests {
             .expect("git add");
         assert!(out.status.success());
 
-        GitWriter::restore_file_from_commit(root, &c1, "tracked.txt", false)
+        GitWriter::restore_file_from_commit(root, &c1, "tracked.txt", false, None)
             .expect("restoring tracked.txt from c1 should succeed");
 
         assert_eq!(
@@ -9930,10 +10310,10 @@ mod tests {
         assert!(!dir.path().join("doomed.txt").exists());
 
         // Restoring at c2 fails because doomed.txt is absent there.
-        assert!(GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", false).is_err());
+        assert!(GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", false, None).is_err());
 
         // Restoring from c2^ (parent: true) recovers doomed.txt.
-        GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", true)
+        GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", true, None)
             .expect("restoring deleted file with parent=true should succeed");
         assert_eq!(
             std::fs::read_to_string(dir.path().join("doomed.txt")).unwrap(),
@@ -9950,7 +10330,7 @@ mod tests {
             .trim()
             .to_string();
 
-        let err = GitWriter::restore_file_from_commit(root, &root_oid, "tracked.txt", true)
+        let err = GitWriter::restore_file_from_commit(root, &root_oid, "tracked.txt", true, None)
             .expect_err("root commit has no parent");
         assert!(
             format!("{err:?}").contains("root commit"),
@@ -9973,14 +10353,15 @@ mod tests {
                 "argv builder must reject invalid oid {bad_oid:?}"
             );
             assert!(
-                GitWriter::restore_file_from_commit(root, bad_oid, "tracked.txt", false).is_err(),
+                GitWriter::restore_file_from_commit(root, bad_oid, "tracked.txt", false, None)
+                    .is_err(),
                 "writer must reject invalid oid {bad_oid:?}"
             );
         }
 
         for bad_path in ["../escape.txt", "/etc/passwd", ".git/config", ""] {
             assert!(
-                GitWriter::restore_file_from_commit(root, &head, bad_path, false).is_err(),
+                GitWriter::restore_file_from_commit(root, &head, bad_path, false, None).is_err(),
                 "writer must reject escaping/invalid path {bad_path:?}"
             );
         }
@@ -9994,7 +10375,7 @@ mod tests {
         let _c2 = write_commit(&dir, "a.txt", "a-v2\n", "a v2");
 
         // A wildcard pathspec must NOT expand to match a.txt.
-        let result = GitWriter::restore_file_from_commit(root, &c1, "*.txt", false);
+        let result = GitWriter::restore_file_from_commit(root, &c1, "*.txt", false, None);
         assert!(
             result.is_err(),
             "wildcard pathspec must be treated literally and fail when no file named '*.txt' exists"
@@ -11958,8 +12339,10 @@ mod tests {
         );
         let [plain, forced] = plan_plain_and_forced(&repo);
         assert_eq!(plain.unwrap(), vec!["push"]);
+        // Forced, it names what the configuration says it rewrites.
         let mut expected = vec!["push".to_string()];
         expected.extend(FORCE_PAIR.map(String::from));
+        expected.extend(["team".to_string(), "main".to_string()]);
         assert_eq!(forced.unwrap(), expected);
     }
 
@@ -12189,6 +12572,12 @@ mod tests {
         git_in(repo.path(), &["config", "--unset", "branch.main.remote"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
         assert_eq!(argv, vec!["push", "origin", "feat"]);
+
+        // The pushed branch's own remote outranks the checked-out branch's.
+        git_in(repo.path(), &["config", "branch.main.remote", "origin"]);
+        git_in(repo.path(), &["config", "branch.feat.remote", "team"]);
+        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
+        assert_eq!(argv, vec!["push", "team", "feat"]);
     }
 
     #[test]
@@ -13319,6 +13708,75 @@ mod tests {
         (local, origin)
     }
 
+    /// Pull on a branch that is not checked out used to run a bare `git pull`,
+    /// which merged HEAD's upstream into HEAD and left the named branch behind.
+    #[test]
+    fn pulling_another_branch_fast_forwards_it_and_leaves_head_alone() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+        let trunk = git_text(local.path(), &["branch", "--show-current"]).unwrap();
+        let trunk = trunk.trim();
+        git_ok(local.path(), &["branch", "mine-kept"]);
+        git_ok(local.path(), &["checkout", "-q", "-b", "work"]);
+        git_ok(local.path(), &["branch", "-f", trunk, "HEAD~1"]);
+        let head = git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
+
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some(trunk), None).unwrap(),
+            [
+                "fetch".to_string(),
+                "origin".to_string(),
+                format!("refs/heads/{trunk}:refs/heads/{trunk}"),
+            ]
+        );
+        GitWriter::pull(&path, None, Some(trunk), None).unwrap();
+        let rev = |name: &str| git_text(local.path(), &["rev-parse", name]).unwrap();
+        assert_eq!(rev(trunk), rev(&format!("refs/remotes/origin/{trunk}")));
+        assert_eq!(rev("HEAD"), head, "HEAD must not move");
+        assert!(!local.path().join("theirs.txt").exists());
+
+        // Diverged: refused, not forced. No upstream: refused, not guessed.
+        git_ok(local.path(), &["branch", "-f", trunk, "mine-kept"]);
+        assert!(GitWriter::pull(&path, None, Some(trunk), None).is_err());
+        assert_eq!(rev(trunk), rev("mine-kept"));
+        let err = GitWriter::plan_pull(&path, None, Some("mine-kept"), None).unwrap_err();
+        assert!(err.message().contains("no upstream"), "{}", err.message());
+
+        // The checked-out branch still takes git's own pull.
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some("work"), None).unwrap(),
+            ["pull"]
+        );
+    }
+
+    /// Moving a branch another worktree has checked out would leave that worktree
+    /// showing the update as changes to undo.
+    #[test]
+    fn pulling_a_branch_another_worktree_has_checked_out_is_refused() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+        let trunk = git_text(local.path(), &["branch", "--show-current"]).unwrap();
+        let trunk = trunk.trim();
+        git_ok(local.path(), &["checkout", "-q", "-b", "work"]);
+        git_ok(local.path(), &["branch", "-f", trunk, "HEAD~1"]);
+        let parent = tempfile::tempdir().unwrap();
+        let other = parent.path().join("other");
+        git_ok(
+            local.path(),
+            &["worktree", "add", "-q", other.to_str().unwrap(), trunk],
+        );
+        let before = git_text(&other, &["rev-parse", "HEAD"]).unwrap();
+
+        let err = GitWriter::pull(&path, None, Some(trunk), None).unwrap_err();
+        assert!(err.message().contains("checked out"), "{}", err.message());
+        assert_eq!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
+        assert_eq!(git_text(&other, &["status", "--porcelain"]).unwrap(), "");
+
+        // There it is an ordinary pull.
+        GitWriter::pull(other.to_str().unwrap(), None, Some(trunk), None).unwrap();
+        assert_ne!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
+    }
+
     #[test]
     fn pull_with_rebase_replays_local_commits_without_a_merge() {
         let (local, _origin) = diverged_clone();
@@ -13544,6 +14002,467 @@ mod tests {
         assert_ne!(
             git_text(local.path(), &["rev-parse", "origin/main"]).unwrap(),
             before
+        );
+    }
+
+    /// Git's own settings can ask for tag pruning. No fetch the app runs may
+    /// follow them unasked, the unattended one least of all.
+    #[test]
+    fn a_git_config_that_prunes_tags_deletes_none_on_an_ordinary_fetch() {
+        let (local, _origin) = diverged_clone();
+        let repo = local.path();
+        for key in ["fetch.pruneTags", "remote.origin.pruneTags", "fetch.prune"] {
+            git_text(repo, &["config", key, "true"]).unwrap();
+        }
+        git_text(repo, &["tag", "never-pushed"]).unwrap();
+        let path = repo_path(&local);
+        GitWriter::fetch(&path, Some("origin")).unwrap();
+        GitWriter::fetch(&path, None).unwrap();
+        assert_eq!(
+            GitWriter::auto_fetch(&path).unwrap(),
+            AutoFetchOutcome::Fetched
+        );
+        assert_eq!(
+            git_text(repo, &["tag", "--list"]).unwrap().trim(),
+            "never-pushed"
+        );
+    }
+
+    #[test]
+    fn fetch_options_validate_rejects_invalid_and_contradictory_flags() {
+        assert!(FetchOptions::default().validate().is_ok());
+        assert!(FetchOptions {
+            deepen: Some(1),
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(FetchOptions {
+            deepen: Some(MAX_CLONE_DEPTH),
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(FetchOptions {
+            unshallow: true,
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_ok());
+
+        assert!(FetchOptions {
+            deepen: Some(0),
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(FetchOptions {
+            deepen: Some(MAX_CLONE_DEPTH + 1),
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(FetchOptions {
+            deepen: Some(5),
+            unshallow: true,
+            ..FetchOptions::default()
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn fetch_argv_preserves_defaults_and_maps_all_five_options() {
+        assert_eq!(
+            GitWriter::fetch_argv(None, &FetchOptions::default()),
+            ["git", "fetch", "--all", "--prune", "--no-prune-tags"]
+        );
+        assert_eq!(
+            GitWriter::fetch_argv(Some("origin"), &FetchOptions::default()),
+            ["git", "fetch", "--no-prune-tags", "origin"]
+        );
+        assert_eq!(
+            GitWriter::fetch_argv(
+                None,
+                &FetchOptions {
+                    prune: Some(false),
+                    ..FetchOptions::default()
+                },
+            ),
+            ["git", "fetch", "--all", "--no-prune-tags"]
+        );
+        // Git ignores --prune-tags unless --prune is also present.
+        assert_eq!(
+            GitWriter::fetch_argv(
+                Some("origin"),
+                &FetchOptions {
+                    prune: Some(false),
+                    prune_tags: true,
+                    ..FetchOptions::default()
+                },
+            ),
+            ["git", "fetch", "--prune", "--prune-tags", "origin"]
+        );
+        assert_eq!(
+            GitWriter::fetch_argv(
+                Some("origin"),
+                &FetchOptions {
+                    prune: Some(true),
+                    tags: true,
+                    prune_tags: true,
+                    deepen: Some(10),
+                    unshallow: false,
+                    // A confirmation is the app's own check, never a Git flag.
+                    confirmed_prune_tags: Some("agreed".into()),
+                },
+            ),
+            [
+                "git",
+                "fetch",
+                "--prune",
+                "--tags",
+                "--prune-tags",
+                "--deepen",
+                "10",
+                "origin"
+            ]
+        );
+        assert_eq!(
+            GitWriter::fetch_argv(
+                Some("origin"),
+                &FetchOptions {
+                    unshallow: true,
+                    ..FetchOptions::default()
+                },
+            ),
+            ["git", "fetch", "--no-prune-tags", "--unshallow", "origin"]
+        );
+    }
+
+    #[test]
+    fn fetch_options_serde_defaults_and_denies_unknown_fields() {
+        let parsed: FetchOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, FetchOptions::default());
+
+        let full: FetchOptions = serde_json::from_str(
+            r#"{"prune":true,"tags":true,"prune_tags":true,"deepen":3,"unshallow":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            full,
+            FetchOptions {
+                prune: Some(true),
+                tags: true,
+                prune_tags: true,
+                deepen: Some(3),
+                unshallow: false,
+                confirmed_prune_tags: None,
+            }
+        );
+
+        assert!(serde_json::from_str::<FetchOptions>(r#"{"unknown_flag":true}"#).is_err());
+    }
+
+    #[test]
+    fn fetch_with_deepen_and_unshallow_expand_shallow_clone() {
+        let src = init_repo_with_commit();
+        write_commit(&src, "two.txt", "2\n", "two");
+        write_commit(&src, "three.txt", "3\n", "three");
+        write_commit(&src, "four.txt", "4\n", "four");
+        let parent = tempfile::TempDir::new().unwrap();
+        let url = format!("file://{}", src.path().display());
+        let cloned = GitWriter::clone_repo_with(
+            &url,
+            parent.path().join("shallow").to_str().unwrap(),
+            &CloneOptions {
+                depth: Some(1),
+                ..CloneOptions::default()
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        let cloned_path = Path::new(&cloned);
+        crate::test_support::trust_repo(cloned_path);
+
+        assert_eq!(
+            git_text(cloned_path, &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .trim(),
+            "1"
+        );
+
+        // Invalid options fail before spawning Git.
+        assert!(GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                deepen: Some(0),
+                ..FetchOptions::default()
+            },
+        )
+        .is_err());
+        assert!(GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                deepen: Some(1),
+                unshallow: true,
+                ..FetchOptions::default()
+            },
+        )
+        .is_err());
+
+        // Depth options need a named remote: `--all` would drop them.
+        for options in [
+            FetchOptions {
+                deepen: Some(1),
+                ..FetchOptions::default()
+            },
+            FetchOptions {
+                unshallow: true,
+                ..FetchOptions::default()
+            },
+        ] {
+            let error = GitWriter::fetch_with(&cloned, None, &options).unwrap_err();
+            assert!(error.message().contains("Choose one remote"));
+        }
+
+        // Deepen by 1 commit: 1 -> 2 commits.
+        GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                deepen: Some(1),
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            git_text(cloned_path, &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .trim(),
+            "2"
+        );
+
+        // Unshallow brings the remaining commits: 2 -> 4 commits.
+        GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                unshallow: true,
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            git_text(cloned_path, &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .trim(),
+            "4"
+        );
+        assert!(
+            !cloned_path.join(".git/shallow").exists(),
+            "unshallow removes .git/shallow"
+        );
+    }
+
+    #[test]
+    fn fetch_with_tags_and_prune_tags_syncs_and_prunes_tags() {
+        let src = init_repo_with_commit();
+        git_in(src.path(), &["tag", "v1.0"]);
+        let parent = tempfile::TempDir::new().unwrap();
+        let url = format!("file://{}", src.path().display());
+        let cloned = GitWriter::clone_repo_with(
+            &url,
+            parent.path().join("tags").to_str().unwrap(),
+            &CloneOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let cloned_path = Path::new(&cloned);
+        crate::test_support::trust_repo(cloned_path);
+
+        // Add an unreferenced-by-branch tag on a detached commit so --tags is needed.
+        git_in(src.path(), &["checkout", "--detach"]);
+        write_commit(&src, "detached.txt", "d\n", "detached");
+        git_in(src.path(), &["tag", "v2.0-detached"]);
+        git_in(src.path(), &["checkout", "main"]);
+
+        GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                tags: true,
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+        let tags_after_fetch = git_text(cloned_path, &["tag", "-l"]).unwrap();
+        assert!(
+            tags_after_fetch.lines().any(|t| t == "v2.0-detached"),
+            "expected v2.0-detached in {tags_after_fetch:?}"
+        );
+
+        // Delete v1.0 on the remote and fetch with prune_tags (even with prune: Some(false)).
+        git_in(src.path(), &["tag", "-d", "v1.0"]);
+        let preview = crate::engine::remotes::prune_tags_preview(&cloned, "origin").unwrap();
+        assert_eq!(preview.tags, ["v1.0"]);
+        GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                prune: Some(false),
+                prune_tags: true,
+                confirmed_prune_tags: Some(preview.token),
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+        let tags_after_prune = git_text(cloned_path, &["tag", "-l"]).unwrap();
+        assert!(
+            !tags_after_prune.lines().any(|t| t == "v1.0"),
+            "v1.0 should have been pruned: {tags_after_prune:?}"
+        );
+    }
+
+    /// A clone of a repository tagged `shared`, holding `never-pushed` as well.
+    fn clone_with_a_tag_only_it_has() -> (tempfile::TempDir, tempfile::TempDir, String) {
+        let src = init_repo_with_commit();
+        git_in(src.path(), &["tag", "shared"]);
+        let parent = tempfile::TempDir::new().unwrap();
+        let cloned = GitWriter::clone_repo_with(
+            &format!("file://{}", src.path().display()),
+            parent.path().join("clone").to_str().unwrap(),
+            &CloneOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        crate::test_support::trust_repo(Path::new(&cloned));
+        git_in(Path::new(&cloned), &["tag", "never-pushed"]);
+        (src, parent, cloned)
+    }
+
+    fn tag_names(repo: &str) -> Vec<String> {
+        git_text(Path::new(repo), &["tag", "-l"])
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn prune_tags_only() -> FetchOptions {
+        FetchOptions {
+            prune_tags: true,
+            ..FetchOptions::default()
+        }
+    }
+
+    /// One checkbox deleted every local tag the remote did not have, the ones
+    /// never pushed anywhere included, and a deleted tag leaves no reflog.
+    #[test]
+    fn a_tag_pruning_fetch_nobody_confirmed_deletes_no_tag() {
+        let (_src, _parent, cloned) = clone_with_a_tag_only_it_has();
+        let answer = GitWriter::fetch_with(&cloned, Some("origin"), &prune_tags_only());
+        assert_eq!(tag_names(&cloned), ["never-pushed", "shared"]);
+        let refusal = answer.expect_err("the fetch must be refused, not half done");
+        assert!(
+            refusal
+                .message()
+                .contains("1 local tag that 'origin' does not have"),
+            "{}",
+            refusal.message()
+        );
+    }
+
+    /// Each remote would delete the tags only another one has.
+    #[test]
+    fn pruning_tags_is_refused_for_all_remotes() {
+        let (_src, _parent, cloned) = clone_with_a_tag_only_it_has();
+        let answer = GitWriter::fetch_with(&cloned, None, &prune_tags_only());
+        assert_eq!(tag_names(&cloned), ["never-pushed", "shared"]);
+        let refusal = answer.expect_err("no remote was named");
+        assert!(refusal.message().contains("Choose one remote"));
+    }
+
+    #[test]
+    fn a_confirmed_tag_pruning_fetch_deletes_exactly_the_previewed_tags() {
+        let (_src, _parent, cloned) = clone_with_a_tag_only_it_has();
+        let preview = crate::engine::remotes::prune_tags_preview(&cloned, "origin").unwrap();
+        assert_eq!(preview.total, 1);
+        assert_eq!(preview.tags, ["never-pushed"]);
+
+        // A tag made after the person looked is not one they agreed to lose.
+        git_in(Path::new(&cloned), &["tag", "made-later"]);
+        let confirmed = |token: &str| FetchOptions {
+            confirmed_prune_tags: Some(token.to_string()),
+            ..prune_tags_only()
+        };
+        let refusal =
+            GitWriter::fetch_with(&cloned, Some("origin"), &confirmed(&preview.token)).unwrap_err();
+        assert!(refusal.message().contains("changed since you confirmed"));
+        assert_eq!(tag_names(&cloned), ["made-later", "never-pushed", "shared"]);
+
+        let again = crate::engine::remotes::prune_tags_preview(&cloned, "origin").unwrap();
+        GitWriter::fetch_with(&cloned, Some("origin"), &confirmed(&again.token)).unwrap();
+        assert_eq!(tag_names(&cloned), ["shared"]);
+
+        // Nothing left to delete, so nothing to confirm.
+        GitWriter::fetch_with(&cloned, Some("origin"), &prune_tags_only()).unwrap();
+        assert_eq!(tag_names(&cloned), ["shared"]);
+    }
+
+    /// An unreachable remote is an error. An empty list would read as "nothing
+    /// will be deleted".
+    #[test]
+    fn a_tag_comparison_that_could_not_run_is_an_error() {
+        let (src, _parent, cloned) = clone_with_a_tag_only_it_has();
+        drop(src);
+        assert!(crate::engine::remotes::prune_tags_preview(&cloned, "origin").is_err());
+        assert!(crate::engine::remotes::prune_tags_preview(&cloned, "nowhere").is_err());
+        assert!(GitWriter::fetch_with(&cloned, Some("origin"), &prune_tags_only()).is_err());
+        assert_eq!(tag_names(&cloned), ["never-pushed", "shared"]);
+    }
+
+    #[test]
+    fn fetch_with_single_remote_prune_removes_stale_tracking_branch() {
+        let src = init_repo_with_commit();
+        git_in(src.path(), &["branch", "ephemeral"]);
+        let parent = tempfile::TempDir::new().unwrap();
+        let url = format!("file://{}", src.path().display());
+        let cloned = GitWriter::clone_repo_with(
+            &url,
+            parent.path().join("prune").to_str().unwrap(),
+            &CloneOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let cloned_path = Path::new(&cloned);
+        crate::test_support::trust_repo(cloned_path);
+
+        git_in(src.path(), &["branch", "-D", "ephemeral"]);
+
+        // Default single-remote fetch does not prune.
+        GitWriter::fetch(&cloned, Some("origin")).unwrap();
+        let refs_default = git_text(cloned_path, &["branch", "-r"]).unwrap();
+        assert!(
+            refs_default.contains("origin/ephemeral"),
+            "default single-remote fetch must not prune: {refs_default:?}"
+        );
+
+        // Explicit prune: Some(true) removes the stale tracking ref.
+        GitWriter::fetch_with(
+            &cloned,
+            Some("origin"),
+            &FetchOptions {
+                prune: Some(true),
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+        let refs_pruned = git_text(cloned_path, &["branch", "-r"]).unwrap();
+        assert!(
+            !refs_pruned.contains("origin/ephemeral"),
+            "prune: Some(true) should remove stale tracking ref: {refs_pruned:?}"
         );
     }
 
@@ -13912,6 +14831,61 @@ mod tests {
         assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 5);
     }
 
+    /// A policy refusal from `judge` must fail closed before running `git add`
+    /// and must never halve the batch to stage allowed siblings.
+    #[test]
+    fn stage_files_attributed_with_fails_closed_on_gate_denial_without_halving() {
+        let dir = init_repo_with_commit();
+        let path = repo_path(&dir);
+        std::fs::write(dir.path().join("allowed.txt"), "ok\n").unwrap();
+        std::fs::write(dir.path().join("restricted.txt"), "secret\n").unwrap();
+        let files = vec!["allowed.txt".to_string(), "restricted.txt".to_string()];
+
+        let mut seen_argvs: Vec<Vec<String>> = Vec::new();
+        let (outcomes, labels) = crate::engine::process::spawn_labels_during(|| {
+            GitWriter::stage_files_attributed_with(&path, &files, |argv| {
+                seen_argvs.push(argv.iter().map(|s| (*s).to_string()).collect());
+                if argv.iter().any(|arg| arg.contains("restricted.txt")) {
+                    return Err(CommandError::from("policy denied: restricted.txt"));
+                }
+                Ok(())
+            })
+        });
+
+        assert_eq!(
+            seen_argvs.len(),
+            1,
+            "gate denial must not halve/retry sub-batches: {seen_argvs:?}"
+        );
+        assert_eq!(
+            seen_argvs[0],
+            vec![
+                "git",
+                "add",
+                "--",
+                ":(literal)allowed.txt",
+                ":(literal)restricted.txt"
+            ]
+        );
+        assert_eq!(
+            adds(&labels),
+            0,
+            "no git add process may spawn after gate denial: {labels:?}"
+        );
+        assert!(
+            outcomes.iter().all(|o| {
+                o.as_ref()
+                    .is_err_and(|e| e.message().contains("policy denied: restricted.txt"))
+            }),
+            "every slot must carry the gate denial: {outcomes:?}"
+        );
+        assert!(
+            staged_names(&dir).is_empty(),
+            "neither allowed nor restricted file may be staged: {:?}",
+            staged_names(&dir)
+        );
+    }
+
     /// An error from a mixed selection says what was applied: the plain paths
     /// went in before the accented ones failed.
     #[test]
@@ -14047,6 +15021,52 @@ mod bound_to_checked_state {
         );
     }
 
+    /// What landed is one commit, not the branch: work added to the branch since then is
+    /// on nothing else, and clearing up after the landing must leave it.
+    #[test]
+    fn a_landed_branch_with_newer_work_is_not_deleted() {
+        let dir = repo_on("main");
+        let p = dir.path();
+        let repo = p.to_str().unwrap();
+        let oid = |rev: &str| git_text(p, &["rev-parse", rev]).unwrap().trim().to_string();
+        git_in(p, &["checkout", "-q", "-b", "lane"]);
+        git_in(p, &["commit", "-q", "--allow-empty", "-m", "landed"]);
+        let landed = oid("lane");
+        git_in(p, &["commit", "-q", "--allow-empty", "-m", "newer work"]);
+        let newer = oid("lane");
+        git_in(p, &["checkout", "-q", "main"]);
+
+        for force in [false, true] {
+            let refused = GitWriter::delete_landed_branch(repo, "lane", force, &landed)
+                .expect_err("newer work went with the branch");
+            assert!(refused.message().contains("has moved"), "{refused:?}");
+            assert_eq!(oid("lane"), newer);
+        }
+
+        // Unchanged since the landing, it goes, and there is nothing to report.
+        let done = GitWriter::delete_landed_branch(repo, "lane", true, &newer).unwrap();
+        assert_eq!(done, None);
+        assert!(!branch_exists(p, "lane"));
+
+        // A commit made between the check and the deletion is kept and named.
+        assert_eq!(
+            keep_commit_made_since_landing(p, "lane", &landed, &landed),
+            None
+        );
+        let said = keep_commit_made_since_landing(p, "lane", &landed, &newer).unwrap();
+        assert!(said.contains(&format!("git branch lane {newer}")), "{said}");
+        let kept = git_text(
+            p,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/gitpulse/backups/",
+            ],
+        )
+        .unwrap();
+        assert_eq!(kept.trim(), newer);
+    }
+
     /// A refused `symbolic-ref HEAD` read is not "HEAD is detached": the
     /// rebase would skip `branch -f` and report success with HEAD detached.
     #[test]
@@ -14083,37 +15103,6 @@ mod bound_to_checked_state {
         );
         assert!(on_branch, "HEAD was left detached");
         assert_eq!(rev(p, "refs/heads/main"), c3, "main must not have moved");
-    }
-
-    /// Same class for restack: a refused HEAD read must stop it before the
-    /// rebase starts, not be read as "no branch to restore".
-    #[test]
-    fn a_restack_does_not_treat_a_failed_head_read_as_detached() {
-        let dir = repo_on("main");
-        let p = dir.path();
-        git_in(p, &["checkout", "-q", "-b", "feature"]);
-        let tip = commit_file(p, "f.txt");
-        git_in(p, &["checkout", "-q", "main"]);
-        commit_file(p, "m.txt");
-        let main_tip = rev(p, "main");
-
-        let result = crate::engine::process::with_forced_spawn_failure_of("symbolic-ref", || {
-            GitWriter::execute_restack(p, "feature", "main", &main_tip)
-        });
-
-        assert!(
-            result.is_err(),
-            "a failed HEAD read let the restack report {result:?}"
-        );
-        assert_eq!(
-            rev(p, "refs/heads/feature"),
-            tip,
-            "feature must not have moved"
-        );
-        assert!(
-            git_text(p, &["symbolic-ref", "--quiet", "HEAD"]).is_ok(),
-            "HEAD was left detached"
-        );
     }
 
     /// The identity shown (and checked) is the one a commit records: git
@@ -14938,199 +15927,6 @@ mod bound_to_checked_state {
             .expect("ipc child");
         assert_eq!(ipc_child.parent_branch_name.as_deref(), Some("feat-parent"));
     }
-
-    #[test]
-    fn three_branch_linear_stack_restacks_via_git_replay_without_corrupting_checked_out_worktree() {
-        let dir = repo_on("main");
-        let p = dir.path();
-        let canon = p.canonicalize().unwrap();
-        let path_str = canon.to_str().unwrap();
-        crate::test_support::trust_repo(&canon);
-        let c0 = commit_file(&canon, "base.txt");
-
-        GitWriter::create_branch(path_str, "b1", None).expect("b1");
-        git_in(&canon, &["checkout", "-q", "b1"]);
-        commit_file(&canon, "b1.txt");
-
-        GitWriter::create_branch(path_str, "b2", None).expect("b2");
-        git_in(&canon, &["checkout", "-q", "b2"]);
-        commit_file(&canon, "b2.txt");
-
-        GitWriter::create_branch(path_str, "b3", None).expect("b3");
-        git_in(&canon, &["checkout", "-q", "b3"]);
-        commit_file(&canon, "b3.txt");
-
-        // Advance main while b2 is checked out in a linked worktree with a disjoint dirty file.
-        git_in(&canon, &["checkout", "-q", "main"]);
-        let new_main = commit_file(&canon, "main_advance.txt");
-
-        let wt_parent = tempfile::tempdir().unwrap();
-        let wt_b2 = wt_parent.path().join("wt-b2");
-        git_in(&canon, &["worktree", "add", wt_b2.to_str().unwrap(), "b2"]);
-        std::fs::write(wt_b2.join("disjoint_local.txt"), "keep me\n").unwrap();
-
-        // If wt_b2 has an OVERLAPPING dirty file (main_advance.txt, which the
-        // incoming rebase onto new_main adds), ODB restack must refuse cleanly
-        // with Fallback without touching any ref or worktree.
-        std::fs::write(wt_b2.join("main_advance.txt"), "overlapping dirty edit\n").unwrap();
-        let pre_b3 = rev(&canon, "refs/heads/b3");
-        let unsafe_res = GitWriter::execute_restack_odb(&canon, "b3", "main", &c0)
-            .expect("unsafe check returns Fallback");
-        assert!(
-            matches!(unsafe_res, OdbRestackOutcome::Fallback { .. }),
-            "overlapping dirty holder must fall back, got {unsafe_res:?}"
-        );
-        assert_eq!(
-            rev(&canon, "refs/heads/b3"),
-            pre_b3,
-            "fallback must not move refs"
-        );
-        assert_eq!(
-            std::fs::read_to_string(wt_b2.join("main_advance.txt")).unwrap(),
-            "overlapping dirty edit\n",
-            "fallback must not overwrite dirty holder file"
-        );
-        // Remove the overlapping untracked file so only disjoint_local.txt remains dirty.
-        std::fs::remove_file(wt_b2.join("main_advance.txt")).unwrap();
-
-        let applied = GitWriter::execute_restack_odb(&canon, "b3", "main", &c0)
-            .expect("3-branch ODB restack");
-        assert!(
-            matches!(applied, OdbRestackOutcome::Applied { .. }),
-            "expected ODB fast-path apply, got {applied:?}"
-        );
-
-        let b1_tip = rev(&canon, "refs/heads/b1");
-        let b2_tip = rev(&canon, "refs/heads/b2");
-        let b3_tip = rev(&canon, "refs/heads/b3");
-        assert_eq!(rev(&canon, "refs/heads/b1^"), new_main);
-        assert_eq!(rev(&canon, "refs/heads/b2^"), b1_tip);
-        assert_eq!(rev(&canon, "refs/heads/b3^"), b2_tip);
-        assert_eq!(rev(&wt_b2, "HEAD"), b2_tip);
-        assert_eq!(
-            git_text(&wt_b2, &["symbolic-ref", "--short", "HEAD"])
-                .unwrap()
-                .trim(),
-            "b2"
-        );
-        // Worktree wt_b2 must have main_advance.txt + b1.txt + b2.txt, NO staged deletions,
-        // and disjoint_local.txt untouched.
-        assert!(wt_b2.join("main_advance.txt").exists());
-        assert!(wt_b2.join("b1.txt").exists());
-        assert!(wt_b2.join("b2.txt").exists());
-        assert_eq!(
-            std::fs::read_to_string(wt_b2.join("disjoint_local.txt")).unwrap(),
-            "keep me\n"
-        );
-        let wt_status = git_text(&wt_b2, &["status", "--porcelain"]).unwrap();
-        assert_eq!(wt_status.trim(), "?? disjoint_local.txt");
-
-        // Persisted waylodeBaseOid must track the newly replayed parent tips.
-        let meta = GitWriter::read_stack_metadata(&canon).unwrap();
-        assert_eq!(meta["b1"].base_oid.as_deref(), Some(new_main.as_str()));
-        assert_eq!(meta["b2"].base_oid.as_deref(), Some(b1_tip.as_str()));
-        assert_eq!(meta["b3"].base_oid.as_deref(), Some(b2_tip.as_str()));
-        assert_ne!(b3_tip, c0);
-    }
-
-    #[test]
-    fn restack_odb_falls_back_cleanly_on_merge_commit_and_conflict() {
-        // Case A: merge commit in range -> git replay exits 128 -> Fallback, then
-        // execute_restack falls back cleanly to working-tree `git rebase --onto`.
-        let dir = repo_on("main");
-        let p = dir.path();
-        let canon = p.canonicalize().unwrap();
-        let c0 = commit_file(&canon, "base.txt");
-
-        git_in(&canon, &["checkout", "-q", "-b", "side"]);
-        let side_tip = commit_file(&canon, "side.txt");
-
-        git_in(&canon, &["checkout", "-q", "main"]);
-        git_in(&canon, &["checkout", "-q", "-b", "feat-merge", &c0]);
-        commit_file(&canon, "feat.txt");
-        git_in(
-            &canon,
-            &["merge", "--no-ff", "-q", &side_tip, "-m", "merge side"],
-        );
-        let pre_merge_tip = rev(&canon, "refs/heads/feat-merge");
-
-        git_in(&canon, &["checkout", "-q", "main"]);
-        let new_main = commit_file(&canon, "main_new.txt");
-
-        let odb_merge = GitWriter::execute_restack_odb(&canon, "feat-merge", "main", &c0)
-            .expect("merge commit returns Fallback");
-        assert!(
-            matches!(odb_merge, OdbRestackOutcome::Fallback { .. }),
-            "merge commit must fall back, got {odb_merge:?}"
-        );
-        assert_eq!(
-            rev(&canon, "refs/heads/feat-merge"),
-            pre_merge_tip,
-            "fallback must leave branch untouched"
-        );
-        GitWriter::execute_restack(&canon, "feat-merge", "main", &c0)
-            .expect("working-tree fallback must rebase merge branch cleanly");
-        assert!(canon.join("base.txt").exists());
-        assert_eq!(
-            git_text(&canon, &["merge-base", "main", "feat-merge"])
-                .unwrap()
-                .trim(),
-            new_main
-        );
-
-        // Case B: conflict -> git replay exits 1 -> Fallback, and execute_restack
-        // aborts and rolls back cleanly without corrupting worktrees.
-        let dir2 = repo_on("main");
-        let p2 = dir2.path();
-        let canon2 = p2.canonicalize().unwrap();
-        std::fs::write(canon2.join("shared.txt"), "base\n").unwrap();
-        git_in(&canon2, &["add", "shared.txt"]);
-        git_in(&canon2, &["commit", "-q", "-m", "base shared"]);
-        let base2 = rev(&canon2, "HEAD");
-
-        git_in(&canon2, &["checkout", "-q", "-b", "feat-conflict"]);
-        std::fs::write(canon2.join("shared.txt"), "feature change\n").unwrap();
-        git_in(&canon2, &["add", "shared.txt"]);
-        git_in(&canon2, &["commit", "-q", "-m", "feature shared"]);
-        let conflict_tip = rev(&canon2, "HEAD");
-
-        git_in(&canon2, &["checkout", "-q", "main"]);
-        std::fs::write(canon2.join("shared.txt"), "main change\n").unwrap();
-        git_in(&canon2, &["add", "shared.txt"]);
-        git_in(&canon2, &["commit", "-q", "-m", "main shared"]);
-
-        let odb_conflict = GitWriter::execute_restack_odb(&canon2, "feat-conflict", "main", &base2)
-            .expect("conflict returns Fallback");
-        assert!(
-            matches!(odb_conflict, OdbRestackOutcome::Fallback { .. }),
-            "conflict must fall back, got {odb_conflict:?}"
-        );
-        assert_eq!(rev(&canon2, "refs/heads/feat-conflict"), conflict_tip);
-        assert!(git_text(&canon2, &["status", "--porcelain"])
-            .unwrap()
-            .trim()
-            .is_empty());
-
-        let err = GitWriter::execute_restack(&canon2, "feat-conflict", "main", &base2)
-            .expect_err("conflicting rebase must roll back and fail");
-        assert!(
-            err.message().contains("rolled back"),
-            "got: {}",
-            err.message()
-        );
-        assert_eq!(rev(&canon2, "refs/heads/feat-conflict"), conflict_tip);
-        assert_eq!(
-            git_text(&canon2, &["symbolic-ref", "--short", "HEAD"])
-                .unwrap()
-                .trim(),
-            "main"
-        );
-        assert!(git_text(&canon2, &["status", "--porcelain"])
-            .unwrap()
-            .trim()
-            .is_empty());
-        assert!(crate::engine::repo_op::detect(&canon2).unwrap().is_none());
-    }
 }
 
 /// A move that does not happen leaves no new folder behind.
@@ -15699,7 +16495,7 @@ mod move_path_leftovers {
     }
 
     #[test]
-    fn repo_config_and_exclude_warm_read_latency_is_under_50ms() {
+    fn repo_config_and_exclude_reads_start_at_most_one_git_process() {
         use crate::procguard::LockedSpawn;
         let dir = init_config_test_repo();
         let path = dir.path().to_str().unwrap();
@@ -15707,13 +16503,13 @@ mod move_path_leftovers {
         GitWriter::write_git_exclude(path, "*.tmp\n.env.local\n").unwrap();
 
         let host = tempfile::TempDir::new().unwrap();
-        let linked = host.path().join("timing-wt");
+        let linked = host.path().join("reads-wt");
         let out = std::process::Command::new("git")
             .args([
                 "worktree",
                 "add",
                 "-b",
-                "timing-branch",
+                "reads-branch",
                 linked.to_str().unwrap(),
             ])
             .current_dir(dir.path())
@@ -15723,41 +16519,27 @@ mod move_path_leftovers {
         crate::test_support::trust_repo(&linked);
         let linked_path = linked.to_str().unwrap();
 
-        // Warm-up reads.
-        let _ = GitWriter::list_repo_config(path).unwrap();
-        let _ = GitWriter::read_git_exclude(path).unwrap();
-        let _ = GitWriter::list_repo_config(linked_path).unwrap();
-        let _ = GitWriter::read_git_exclude(linked_path).unwrap();
-
-        let measure = |label: &str, f: &dyn Fn()| {
-            let mut samples_us = Vec::with_capacity(10);
-            for _ in 0..10 {
-                let start = Instant::now();
-                f();
-                samples_us.push(start.elapsed().as_micros());
+        // The settings panel reads both on every open: the config costs one git process
+        // and the exclude file none, however slow this machine is to start one.
+        for repo in [path, linked_path] {
+            let spawned_by = |read: &dyn Fn()| {
+                let cwd = Path::new(repo).canonicalize().unwrap();
+                let before = crate::engine::process::spawn_log::spawns_in(&cwd).len();
+                read();
+                crate::engine::process::spawn_log::spawns_in(&cwd).split_off(before)
+            };
+            for _ in 0..3 {
+                let config = spawned_by(&|| {
+                    GitWriter::list_repo_config(repo).unwrap();
+                });
+                assert_eq!(config.len(), 1, "{repo}: {config:?}");
+                assert!(config[0].iter().any(|arg| arg == "config"), "{config:?}");
+                let exclude = spawned_by(&|| {
+                    GitWriter::read_git_exclude(repo).unwrap();
+                });
+                assert!(exclude.is_empty(), "{repo}: {exclude:?}");
             }
-            samples_us.sort_unstable();
-            let median_ms = samples_us[5] as f64 / 1000.0;
-            let p95_ms = samples_us[9] as f64 / 1000.0;
-            eprintln!("[timing] {label}: median={median_ms:.2}ms p95={p95_ms:.2}ms");
-            assert!(
-                p95_ms < 50.0,
-                "{label} warm p95 latency {p95_ms:.2}ms exceeded 50ms budget"
-            );
-        };
-
-        measure("list_repo_config (standard)", &|| {
-            let _ = GitWriter::list_repo_config(path).unwrap();
-        });
-        measure("read_git_exclude (standard)", &|| {
-            let _ = GitWriter::read_git_exclude(path).unwrap();
-        });
-        measure("list_repo_config (worktree)", &|| {
-            let _ = GitWriter::list_repo_config(linked_path).unwrap();
-        });
-        measure("read_git_exclude (worktree)", &|| {
-            let _ = GitWriter::read_git_exclude(linked_path).unwrap();
-        });
+        }
 
         let _ = std::process::Command::new("git")
             .args(["worktree", "remove", "--force", linked.to_str().unwrap()])
@@ -16074,6 +16856,80 @@ qa = "require_full_suite"
     }
 
     #[test]
+    fn delete_and_rename_branch_enforce_ci_toml_and_locked_in_protection_fail_closed() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+
+        git_text(repo, &["branch", "release/2.0"]).unwrap();
+        git_text(repo, &["branch", "keep/locked"]).unwrap();
+        git_text(repo, &["branch", "feat/disposable"]).unwrap();
+        git_text(
+            repo,
+            &[
+                "config",
+                "--local",
+                "--add",
+                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY,
+                "keep/locked",
+            ],
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nprotected_branches = [\"release/*\"]\n",
+        )
+        .unwrap();
+
+        // 1. Protected `.waylode/ci.toml` branch cannot be deleted (force or safe) or renamed.
+        for force in [false, true] {
+            let err = GitWriter::delete_branch(repo_str, "release/2.0", force)
+                .expect_err("ci.toml protected branch delete must be refused");
+            assert!(
+                err.message().contains(".waylode/ci.toml"),
+                "expected ci.toml reason, got {err:?}"
+            );
+        }
+        let err = GitWriter::rename_branch(repo_str, "release/2.0", "release/old")
+            .expect_err("ci.toml protected branch rename must be refused");
+        assert!(
+            err.message().contains(".waylode/ci.toml"),
+            "expected ci.toml reason, got {err:?}"
+        );
+
+        // 2. Locked-in branch cannot be deleted or renamed.
+        let err = GitWriter::delete_branch(repo_str, "keep/locked", true)
+            .expect_err("locked-in branch delete must be refused");
+        assert!(err.message().contains("locked-in"), "{err:?}");
+        let err = GitWriter::rename_branch(repo_str, "keep/locked", "keep/other")
+            .expect_err("locked-in branch rename must be refused");
+        assert!(err.message().contains("locked-in"), "{err:?}");
+
+        // 3. Invalid `.waylode/ci.toml` fails closed even for an ordinary branch.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nunknown_key = \"bad\"\n",
+        )
+        .unwrap();
+        let err = GitWriter::delete_branch(repo_str, "feat/disposable", false)
+            .expect_err("malformed ci.toml must fail closed on delete");
+        assert!(err.message().contains("failing closed"), "{err:?}");
+        let err = GitWriter::rename_branch(repo_str, "feat/disposable", "feat/renamed")
+            .expect_err("malformed ci.toml must fail closed on rename");
+        assert!(err.message().contains("failing closed"), "{err:?}");
+
+        // 4. Valid `.waylode/ci.toml` allows renaming and deleting unprotected branches.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nprotected_branches = [\"release/*\"]\n",
+        )
+        .unwrap();
+        GitWriter::rename_branch(repo_str, "feat/disposable", "feat/renamed").unwrap();
+        GitWriter::delete_branch(repo_str, "feat/renamed", false).unwrap();
+    }
+
+    #[test]
     fn force_move_branch_refuses_branch_checked_out_in_main_or_linked_worktree() {
         let dir = init_branch_test_repo();
         let repo = dir.path();
@@ -16226,6 +17082,9 @@ qa = "require_full_suite"
         );
     }
 }
+
+#[path = "git_writer_op_undo.rs"]
+mod op_undo;
 
 #[cfg(test)]
 #[path = "git_writer_adv_tests.rs"]

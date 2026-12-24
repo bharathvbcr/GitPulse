@@ -2579,6 +2579,33 @@ pub(crate) fn agent_ancestor_of(
     )
 }
 
+/// The parent and start of every process, from one scan. `Err` when the table
+/// could not be read.
+pub(crate) fn process_links() -> Result<HashMap<i32, ProcLink>, String> {
+    Ok(os::read_session_rows()?.links)
+}
+
+/// Everything below `roots` in `links`, without the roots, as `(pid, start_us)`.
+/// A process whose parent has ended belongs to `init` by then and is not found.
+pub(crate) fn descendants_in(links: &HashMap<i32, ProcLink>, roots: &[i32]) -> Vec<(i32, u64)> {
+    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+    for (pid, link) in links {
+        children.entry(link.ppid).or_default().push(*pid);
+    }
+    let mut seen: std::collections::HashSet<i32> = roots.iter().copied().collect();
+    let mut open = roots.to_vec();
+    let mut found = Vec::new();
+    while let Some(parent) = open.pop() {
+        for pid in children.get(&parent).into_iter().flatten() {
+            if seen.insert(*pid) {
+                found.push((*pid, links[pid].start_us));
+                open.push(*pid);
+            }
+        }
+    }
+    found
+}
+
 /// Every process as `(pid, ppid, start_us)`, at most `limit` of them, for a
 /// caller that walks descendants once (a shutdown that looks for what
 /// inherited a background priority). Empty when the platform cannot list.

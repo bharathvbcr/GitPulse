@@ -340,9 +340,13 @@ pub(super) fn spawn<R: tauri::Runtime>(
     // Decided once, here, so the build is checked for the flags it is given.
     let hook = claude_hook::for_launch(&source.provider);
     let collision_hook = claude_hook::for_collision_guard(&source.provider);
+    let git_root = crate::engine::git_cli::find_git_root(std::path::Path::new(&source.cwd))
+        .unwrap_or_else(|| std::path::PathBuf::from(&source.cwd));
+    let trusted_repo = crate::repository_trust::TrustedRepoRoot::require(&git_root)
+        .map_err(|e| WorkbenchError::new("repository_unavailable", e.into_message()))?;
     let collision_env = terminal_command::apply_provider_collision_gate(
         &source.provider,
-        std::path::Path::new(&source.cwd),
+        &trusted_repo,
         collision_hook.binary(),
     );
     let options = terminal_command::LaunchOptions {
@@ -383,7 +387,7 @@ pub(super) fn spawn<R: tauri::Runtime>(
     outcome
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn start<R: tauri::Runtime>(
     app: &AppHandle<R>,

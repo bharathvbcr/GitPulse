@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import type { RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
+  import type { GitHooksLostPayload, RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
   import { readRepoChange, routeRepoChange } from "./lib/repos/changeScope";
   import type { LedgerAppended } from "./lib/ledger/types";
   import { onDestroy, onMount, tick, untrack } from "svelte";
@@ -103,8 +103,8 @@
     onboardingStore,
     openSetupWizard,
   } from "./lib/tools/onboardingStore";
+  import { activeOnboardingSurface } from "./lib/tools/onboardingCoordinator";
 
-  const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
   const onboardingActionError = onboardingStore.actionError;
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
@@ -1436,6 +1436,16 @@
       (err) => diagnostics.warn("boot:repo-gone", err),
     );
 
+    // Git is pointed at a Waylode hook folder that is gone, so none of the
+    // repository's own hooks run. It stays up until the person closes it.
+    const gitHooksLostListenReady = listen<GitHooksLostPayload>("git-hooks-lost", (event) => {
+      const { path, problem } = event.payload ?? {};
+      if (problem) toastStore.error(`${path}: ${problem}`, undefined, 0);
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:git-hooks-lost", err),
+    );
+
     // The action journal follows the durable ledger rather than accumulating
     // in memory. Every guarded mutation announces its cursor; active repos
     // debounce into a combined sync while inactive repos are marked dirty and
@@ -1465,7 +1475,11 @@
       if (listeners.disposed) return;
       markMainReady();
       bootCoordinator.enterPostReadyIdle();
-      void repoStore.hydrateBackgroundTabs();
+      // The other tabs are scanned whatever became of the first scan.
+      void repoStore.hydrateActiveTab()
+        .catch((error) => diagnostics.warn("boot:active-tab", error))
+        .then(() => (listeners.disposed ? undefined : repoStore.hydrateBackgroundTabs()))
+        .catch((error) => diagnostics.warn("boot:background-tabs", error));
       runDeferredGitPreflight();
       if (isTauri()) {
         loadModsBoot()
@@ -1496,6 +1510,7 @@
         incidentsListenReady,
         devmapListenReady,
         repoGoneListenReady,
+        gitHooksLostListenReady,
         ledgerListenReady,
         awakeOpenSettingsListenReady,
         tick(),
@@ -1917,7 +1932,7 @@
       class="bottom-10 right-6"
     />
 
-    {#if $showFirstRunCard}
+    {#if $activeOnboardingSurface === "first-run-card"}
       <div
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"

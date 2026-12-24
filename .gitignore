@@ -312,6 +312,8 @@ Session.vim
 \#*\#
 .#*
 core
+# A crate of the terminal engine, not a core dump.
+!/crates/waylode-term/core/
 core.[0-9]*
 vgcore.*
 *.crash

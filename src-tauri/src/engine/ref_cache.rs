@@ -484,10 +484,32 @@ fn kept() -> &'static KeptTable {
 /// test thread, to have the process-wide table's `'static` type.
 #[cfg(test)]
 fn kept() -> &'static KeptTable {
-    thread_local! {
-        static TABLE: &'static KeptTable = Box::leak(Box::new(Mutex::new(HashMap::new())));
+    TABLE.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TABLE: std::cell::Cell<&'static KeptTable> =
+        std::cell::Cell::new(Box::leak(Box::new(Mutex::new(HashMap::new()))));
+}
+
+/// One thread's table, for the threads a test starts to stand for callers of
+/// one process: production callers share a table, so a caller that arrives
+/// after the answer was kept finds it.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct KeptAnswers(&'static KeptTable);
+
+#[cfg(test)]
+impl KeptAnswers {
+    pub(crate) fn of_this_thread() -> Self {
+        Self(kept())
     }
-    TABLE.with(|table| *table)
+
+    /// Makes this the calling thread's table.
+    pub(crate) fn share(self) {
+        TABLE.with(|table| table.set(self.0));
+    }
 }
 
 /// Evicts cached ref listings and shrinks the backing table capacity when idle.
@@ -1458,8 +1480,15 @@ mod tests {
             "tag listing"
         );
         assert_eq!(count("%gd%x00"), 1, "stash listing");
-        // Named and All differ in their ref patterns, so each is one listing.
-        assert_eq!(count("%(objecttype)"), 2, "graph decorations");
+        // Named and All differ in their ref patterns, so each is one listing,
+        // read in-process and kept like any other.
+        assert_eq!(count("%(objecttype)"), 0, "graph decorations by child");
+        use crate::engine::worktree::read_log;
+        assert_eq!(
+            read_log::reads_of(read_log::Kind::RefDecorations, &fx.main),
+            2,
+            "graph decorations"
+        );
         // One walk per scope, however often the graph reloads.
         assert_eq!(count("--topo-order"), 2, "history walks");
         let exact = |args: &[&str]| {

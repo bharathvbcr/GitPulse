@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 import {
   activityLine,
+  footprintOf,
   capacityLine,
   holderCells,
   missesLine,
@@ -144,5 +145,13 @@ describe("overflowLine", () => {
     expect(overflowLine(status({ overflow: { slot: 0, pid: 5, record: null } }))).toContain(
       "an unrecorded build",
     );
+  });
+});
+
+describe("footprintOf", () => {
+  it("formats a measured footprint and gives the reason when there is none", () => {
+    const format = (n: number) => `${n} B`;
+    expect(footprintOf({ footprint: { status: "value", value: 5 } } as IdleSession, format)).toBe("5 B");
+    expect(footprintOf({ footprint: { status: "none", value: "unreadable" } } as unknown as IdleSession, format)).toBe("unreadable");
   });
 });

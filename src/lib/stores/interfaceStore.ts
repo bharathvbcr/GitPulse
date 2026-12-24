@@ -19,7 +19,7 @@ import {
 } from "../graph/graphLayout";
 import { VIEW_TABS, type ViewTab } from "../repos/persist";
 import {
-  isGraphRefCap,
+  parseGraphRefCap,
   isLinearRunCollapseMode,
   isRefScope,
   type GraphRefCap,
@@ -57,13 +57,12 @@ import {
 import type { Appearance } from "../ui/color/derive";
 import { densityFromLegacy, type Density } from "../ui/appearance/density";
 import type { GitPulseTheme } from "../ui/appearance/themeSchema";
-import type { BackdropId } from "../ui/appearance/backdrops";
-import { clearThemePatch, presetPatch, themeSelectionPatch, type ThemePreset } from "../ui/appearance/presets";
+import type { BackdropId } from "../ui/appearance/backdropIds";
+import { clearThemePatch, presetPatch, themeSelectionPatch, type ThemePreset } from "../ui/appearance/themePatch";
 import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLogo";
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
-import { customWallpaper } from "../ui/appearance/wallpaperStore";
-import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
+import { createLazyCustomWallpaper, installLazyWallpaperMotion } from "../ui/appearance/lazyWallpaper";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
@@ -422,6 +421,13 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   terminalGpu: boolean;
   /**
+   * Run new terminals on the Rust engine (`terminal/rust/`): parsing, history
+   * and drawing on their own thread. On by default. A session keeps the engine
+   * it opened with, and one whose engine fails goes on in xterm. It draws with
+   * WebGL only, so `terminalGpu` off means xterm, for live sessions too.
+   */
+  terminalRustEngine: boolean;
+  /**
    * Automatically copies non-whitespace terminal text selections to the
    * clipboard on mouse/keyboard selection completion. On by default.
    */
@@ -742,6 +748,7 @@ const DEFAULTS: InterfacePrefs = {
   terminalOptionAsMeta: true,
   terminalSmoothWheel: true,
   terminalGpu: true,
+  terminalRustEngine: true,
   terminalCopyOnSelect: true,
   terminalAgentComposer: false,
   terminalLauncher: "shell",
@@ -950,9 +957,7 @@ function readPrefs(): InterfacePrefs {
       graphRefScope: isRefScope(parsed.graphRefScope)
         ? parsed.graphRefScope
         : DEFAULTS.graphRefScope,
-      graphRefCap: isGraphRefCap(parsed.graphRefCap)
-        ? parsed.graphRefCap
-        : DEFAULTS.graphRefCap,
+      graphRefCap: parseGraphRefCap(parsed.graphRefCap) ?? DEFAULTS.graphRefCap,
       graphCollapseLinearRuns: isLinearRunCollapseMode(parsed.graphCollapseLinearRuns)
         ? parsed.graphCollapseLinearRuns
         : DEFAULTS.graphCollapseLinearRuns,
@@ -1019,6 +1024,7 @@ function readPrefs(): InterfacePrefs {
       terminalOptionAsMeta: bool(parsed.terminalOptionAsMeta, DEFAULTS.terminalOptionAsMeta),
       terminalSmoothWheel: bool(parsed.terminalSmoothWheel, DEFAULTS.terminalSmoothWheel),
       terminalGpu: bool(parsed.terminalGpu, DEFAULTS.terminalGpu),
+      terminalRustEngine: bool(parsed.terminalRustEngine, DEFAULTS.terminalRustEngine),
       terminalCopyOnSelect: bool(parsed.terminalCopyOnSelect, DEFAULTS.terminalCopyOnSelect),
       terminalAgentComposer: bool(parsed.terminalAgentComposer, DEFAULTS.terminalAgentComposer),
       terminalLauncher: SESSION_TYPES.find((launcher) => launcher.kind === parsed.terminalLauncher)?.kind ?? "shell",
@@ -1412,6 +1418,7 @@ function createInterfaceStore() {
     setTerminalOptionAsMeta: (on: boolean) => patch({ terminalOptionAsMeta: on }),
     setTerminalSmoothWheel: (on: boolean) => patch({ terminalSmoothWheel: on }),
     setTerminalGpu: (on: boolean) => patch({ terminalGpu: on }),
+    setTerminalRustEngine: (on: boolean) => patch({ terminalRustEngine: on }),
     setTerminalCopyOnSelect: (on: boolean) => patch({ terminalCopyOnSelect: on }),
     setTerminalAgentComposer: (on: boolean) => patch({ terminalAgentComposer: on }),
     setTerminalLauncher: (launcher: SessionKind) => patch({ terminalLauncher: SESSION_TYPES.find((l) => l.kind === launcher)?.kind ?? "shell" }),
@@ -1522,6 +1529,8 @@ function createInterfaceStore() {
 
 export const interfaceStore = createInterfaceStore();
 
+const lazyCustomWallpaper = createLazyCustomWallpaper(interfaceStore);
+
 // The document follows the preferences from here on, whichever window or test
 // harness imported the store first; there is one subscription and it lives as
 // long as the page. It is a no-op without a document.
@@ -1529,14 +1538,14 @@ installAppearance({
   prefs: interfaceStore,
   theme: themeStore,
   platform: hostPlatform,
-  customBackdrop: customWallpaper,
+  customBackdrop: lazyCustomWallpaper,
 });
-// The moving wallpaper, beside the still: it decides on its own inputs (the
-// host's power and load among them) and owns the one layer that moves.
-installWallpaperMotion({
+// The moving wallpaper, beside the still: loaded on demand only when motion is
+// enabled for a non-"none" backdrop.
+installLazyWallpaperMotion({
   prefs: interfaceStore,
   platform: hostPlatform,
-  custom: customWallpaper,
+  custom: lazyCustomWallpaper,
   pulse: hostLoadPulse,
   startPulse: startHostLoad,
 });

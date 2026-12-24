@@ -4,8 +4,9 @@
 //! Offline workspace archive export, import, and host-path rebinding.
 //!
 //! Enables migrating Waylode VM state (`workbench.sqlite`, `ledger.sqlite`,
-//! `terminal-sessions.v1.jsonl`, `stack_lease.json` + its base snapshot,
-//! `devmap.sqlite`, and `repository-trust-v1/` records) across VM rebuilds or
+//! `terminal-sessions.v1.sqlite` / legacy `terminal-sessions.v1.jsonl`,
+//! `stack_lease.json` + its base snapshot,
+//! and `devmap.sqlite`) across VM rebuilds or
 //! root-path moves completely offline with zero network calls and zero Labs
 //! entitlement checks.
 //!
@@ -88,6 +89,8 @@ pub struct ImportReport {
     pub source_repo_root: String,
     pub entries_imported: usize,
     pub restored_stores: Vec<String>,
+    /// Approvals the archive held, none of which was read or stored.
+    pub trust_entries_ignored: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -109,9 +112,6 @@ pub struct RebindReport {
     pub terminal_rows_updated: usize,
     pub stack_lease_rebound: bool,
     pub devmap_stores_rebound: usize,
-    pub trust_repo_grants_restamped: usize,
-    pub trust_legacy_grants_restamped: usize,
-    pub trust_folder_grants_restamped: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +123,7 @@ pub struct RebindReport {
 pub enum StoreKind {
     WorkbenchSqlite,
     LedgerSqlite,
+    TerminalSessionsSqlite,
     TerminalSessionsJsonl,
     StackLeaseJson,
     StackBaseSqlite,
@@ -131,6 +132,7 @@ pub enum StoreKind {
     StackBaseManifest,
     StackDeltaSqlite,
     DevmapSqlite,
+    /// An approval, in archives written before 2026-12-22. Never installed.
     TrustRecord,
 }
 
@@ -239,7 +241,7 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
     let mut included_stores: Vec<String> = Vec::new();
 
     // 1. workbench.sqlite
-    let workbench_src = opts.config_dir.join("workbench.sqlite");
+    let workbench_src = crate::workbench::board_adoption::settled_board_in(&opts.config_dir)?;
     if workbench_src.is_file() {
         let staged = staging.path().join("workbench.sqlite");
         snapshot_sqlite(&workbench_src, &staged)?;
@@ -276,14 +278,36 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
         included_stores.push("ledger.sqlite".to_string());
     }
 
-    // 3. terminal-sessions.v1.jsonl
-    let term_src = opts
+    // 3. terminal-sessions.v1.sqlite (or legacy terminal-sessions.v1.jsonl)
+    let term_db_src = opts
+        .config_dir
+        .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+    let term_jsonl_src = opts
         .config_dir
         .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
-    if term_src.is_file() {
-        let staged = staging.path().join("terminal-sessions.v1.jsonl");
-        fs::copy(&term_src, &staged)
-            .map_err(|e| format!("cannot copy {}: {e}", term_src.display()))?;
+    if term_db_src.is_file() {
+        let staged = staging
+            .path()
+            .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+        snapshot_sqlite(&term_db_src, &staged)?;
+        verify_sqlite_integrity(&staged)?;
+        crate::terminal::session_ledger::validate_sqlite_session_ledger(&staged)?;
+        manifest.schema_versions.terminal_sessions = Some(EXPECTED_TERMINAL_LEDGER_VERSION);
+        let (size_bytes, sha256) = hash_file(&staged)?;
+        manifest.entries.push(ManifestEntry {
+            archive_path: "profile/terminal-sessions.v1.sqlite".to_string(),
+            kind: StoreKind::TerminalSessionsSqlite,
+            size_bytes,
+            sha256,
+        });
+        staged_files.push(("profile/terminal-sessions.v1.sqlite".to_string(), staged));
+        included_stores.push(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE.to_string());
+    } else if term_jsonl_src.is_file() {
+        let staged = staging
+            .path()
+            .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
+        fs::copy(&term_jsonl_src, &staged)
+            .map_err(|e| format!("cannot copy {}: {e}", term_jsonl_src.display()))?;
         validate_terminal_sessions_jsonl(&staged)?;
         manifest.schema_versions.terminal_sessions = Some(EXPECTED_TERMINAL_LEDGER_VERSION);
         let (size_bytes, sha256) = hash_file(&staged)?;
@@ -294,7 +318,7 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
             sha256,
         });
         staged_files.push(("profile/terminal-sessions.v1.jsonl".to_string(), staged));
-        included_stores.push("terminal-sessions.v1.jsonl".to_string());
+        included_stores.push(crate::terminal::session_ledger::SESSION_LEDGER_FILE.to_string());
     }
 
     // 4. stack_lease.json + its base (base.sqlite, the CSR sidecar when the lease
@@ -421,54 +445,6 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
         included_stores.push("devmap.sqlite".to_string());
     }
 
-    // 6. repository-trust-v1/
-    let trust_dir = opts.config_dir.join("repository-trust-v1");
-    if trust_dir.is_dir() {
-        let mut names: Vec<String> = Vec::new();
-        for entry_res in fs::read_dir(&trust_dir)
-            .map_err(|e| format!("cannot read trust store {}: {e}", trust_dir.display()))?
-        {
-            let entry = entry_res.map_err(|e| format!("cannot read trust entry: {e}"))?;
-            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-                continue;
-            };
-            if name.starts_with('.') {
-                continue;
-            }
-            let meta = fs::symlink_metadata(entry.path())
-                .map_err(|e| format!("cannot inspect trust record {name}: {e}"))?;
-            if !meta.is_file() || meta.file_type().is_symlink() {
-                continue;
-            }
-            names.push(name);
-        }
-        names.sort();
-        if !names.is_empty() {
-            let trust_stage_dir = staging.path().join("trust");
-            fs::create_dir_all(&trust_stage_dir)
-                .map_err(|e| format!("cannot create trust staging dir: {e}"))?;
-            for name in names {
-                let src = trust_dir.join(&name);
-                let bytes = fs::read(&src)
-                    .map_err(|e| format!("cannot read trust record {}: {e}", src.display()))?;
-                crate::repository_trust::validate_trust_record_bytes(&name, &bytes)?;
-                let dst = trust_stage_dir.join(&name);
-                fs::write(&dst, &bytes)
-                    .map_err(|e| format!("cannot stage trust record {name}: {e}"))?;
-                let (size_bytes, sha256) = hash_file(&dst)?;
-                let archive_path = format!("profile/repository-trust-v1/{name}");
-                manifest.entries.push(ManifestEntry {
-                    archive_path: archive_path.clone(),
-                    kind: StoreKind::TrustRecord,
-                    size_bytes,
-                    sha256,
-                });
-                staged_files.push((archive_path, dst));
-            }
-            included_stores.push("repository-trust-v1/".to_string());
-        }
-    }
-
     // Write manifest.json into staging, then pack into a temporary tar archive
     // beside opts.output_archive and atomically rename into place.
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
@@ -493,7 +469,18 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
     let total_bytes = fs::metadata(&tmp_archive)
         .map_err(|e| format!("cannot stat temporary archive: {e}"))?
         .len();
-    atomic_install_file(&tmp_archive, &opts.output_archive, Some(0o600))?;
+    let mut packed =
+        File::open(&tmp_archive).map_err(|e| format!("cannot open the new archive: {e}"))?;
+    crate::fs_entry::install_inside(
+        archive_parent,
+        &archive_parent.join(
+            opts.output_archive
+                .file_name()
+                .ok_or("the output archive needs a file name")?,
+        ),
+        &mut packed,
+        Some(0o600),
+    )?;
 
     Ok(ExportReport {
         ok: true,
@@ -584,7 +571,7 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
     //    any live destination file.
     let mut install_plan: Vec<(PathBuf, PathBuf, Option<u32>, bool)> = Vec::new();
     let mut restored_stores: Vec<String> = Vec::new();
-    let mut saw_trust = false;
+    let mut trust_entries_ignored = 0usize;
     let mut staged_stack = StagedStackImport::default();
 
     for entry in &manifest.entries {
@@ -598,7 +585,7 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
                         "unsupported workbench.sqlite schema version {ver} (supported 1..={MAX_SUPPORTED_WORKBENCH_VERSION})"
                     ));
                 }
-                let dst = opts.config_dir.join("workbench.sqlite");
+                let dst = crate::workbench::board_adoption::board_in(&opts.config_dir);
                 install_plan.push((staged_path.clone(), dst, Some(0o600), true));
                 restored_stores.push("workbench.sqlite".to_string());
             }
@@ -615,12 +602,31 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
                 install_plan.push((staged_path.clone(), dst, None, true));
                 restored_stores.push("ledger.sqlite".to_string());
             }
+            StoreKind::TerminalSessionsSqlite => {
+                verify_sqlite_integrity(staged_path)?;
+                crate::terminal::session_ledger::validate_sqlite_session_ledger(staged_path)?;
+                let dst = opts
+                    .config_dir
+                    .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+                install_plan.push((staged_path.clone(), dst, Some(0o600), true));
+                restored_stores
+                    .push(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE.to_string());
+            }
             StoreKind::TerminalSessionsJsonl => {
                 validate_terminal_sessions_jsonl(staged_path)?;
                 let dst = opts
                     .config_dir
-                    .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
-                install_plan.push((staged_path.clone(), dst, Some(0o600), false));
+                    .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+                if install_plan
+                    .iter()
+                    .any(|(_, planned, _, _)| *planned == dst)
+                {
+                    return Err("archive holds two terminal session stores".to_string());
+                }
+                let converted = staged_path.with_extension("converted.sqlite");
+                crate::terminal::session_ledger::convert_jsonl_to_sqlite(staged_path, &converted)?;
+                verify_sqlite_integrity(&converted)?;
+                install_plan.push((converted, dst, Some(0o600), true));
                 restored_stores.push("terminal-sessions.v1.jsonl".to_string());
             }
             StoreKind::StackLeaseJson
@@ -642,21 +648,7 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
                 install_plan.push((staged_path.clone(), dst, None, true));
                 restored_stores.push("devmap.sqlite".to_string());
             }
-            StoreKind::TrustRecord => {
-                let file_name = entry
-                    .archive_path
-                    .strip_prefix("profile/repository-trust-v1/")
-                    .ok_or_else(|| format!("invalid trust archive path {}", entry.archive_path))?;
-                if file_name.contains('/') || file_name.is_empty() || file_name.starts_with('.') {
-                    return Err(format!("invalid trust record file name {file_name:?}"));
-                }
-                let bytes = fs::read(staged_path)
-                    .map_err(|e| format!("cannot read staged trust record {file_name}: {e}"))?;
-                crate::repository_trust::validate_trust_record_bytes(file_name, &bytes)?;
-                let dst = opts.config_dir.join("repository-trust-v1").join(file_name);
-                install_plan.push((staged_path.clone(), dst, Some(0o600), false));
-                saw_trust = true;
-            }
+            StoreKind::TrustRecord => trust_entries_ignored += 1,
         }
     }
 
@@ -671,8 +663,16 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
         }
         None => (None, None),
     };
-    if saw_trust {
-        restored_stores.push("repository-trust-v1/".to_string());
+    // Looked at together, so a file that may not be written stops the import before the
+    // first one that may.
+    for (_, dst, _, _) in &install_plan {
+        check_store_file(&repo_root, &opts.config_dir, dst)?;
+    }
+    if let Some((_, dst)) = &stack_lease_install {
+        check_store_file(&repo_root, &opts.config_dir, dst)?;
+    }
+    if let Some(shared) = &shared_base {
+        shared.check()?;
     }
 
     // 5. Commit phase, under the shared bases lock for a Format-3 base: the
@@ -686,7 +686,7 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
         shared.publish()?;
     }
     for (staged_path, dst_path, mode, is_sqlite) in &install_plan {
-        atomic_install_file(staged_path, dst_path, *mode)?;
+        install_store_file(&repo_root, &opts.config_dir, staged_path, dst_path, *mode)?;
         if *is_sqlite {
             remove_sqlite_sidecars(dst_path);
         }
@@ -695,7 +695,7 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
         shared.register()?;
     }
     if let Some((staged_lease, lease_dst)) = &stack_lease_install {
-        atomic_install_file(staged_lease, lease_dst, None)?;
+        install_store_file(&repo_root, &opts.config_dir, staged_lease, lease_dst, None)?;
     }
 
     Ok(ImportReport {
@@ -705,6 +705,7 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
         source_repo_root: manifest.source_repo_root,
         entries_imported: manifest.entries.len(),
         restored_stores,
+        trust_entries_ignored,
     })
 }
 
@@ -718,6 +719,9 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
 /// Every store rewrite is staged in a private temporary directory, schema-checked,
 /// integrity-checked, and (for trust grants) ownership/permission-checked BEFORE
 /// any live destination file is modified.
+///
+/// Approvals are not moved: each covers the directory a person approved, so the repository
+/// asks again at its new place, and an "always ask" stays as it is.
 pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
     if opts.old_root.as_os_str().is_empty() || !opts.old_root.is_absolute() {
         return Err(format!(
@@ -756,16 +760,13 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
         terminal_rows_updated: 0,
         stack_lease_rebound: false,
         devmap_stores_rebound: 0,
-        trust_repo_grants_restamped: 0,
-        trust_legacy_grants_restamped: 0,
-        trust_folder_grants_restamped: 0,
     };
 
     // Pending atomic swaps: (staged_file, live_dst, optional_mode, is_sqlite)
     let mut staged_swaps: Vec<(PathBuf, PathBuf, Option<u32>, bool)> = Vec::new();
 
     // 1. workbench.sqlite
-    let workbench_live = opts.config_dir.join("workbench.sqlite");
+    let workbench_live = crate::workbench::board_adoption::settled_board_in(&opts.config_dir)?;
     if workbench_live.exists() {
         let staged = staging.path().join("workbench.sqlite");
         snapshot_sqlite(&workbench_live, &staged)?;
@@ -790,14 +791,34 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
         staged_swaps.push((staged, ledger_live, None, true));
     }
 
-    // 3. terminal-sessions.v1.jsonl
+    // 3. terminal-sessions.v1.sqlite (and legacy terminal-sessions.v1.jsonl if present)
+    let term_db_live = opts
+        .config_dir
+        .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+    let has_term_db = term_db_live.exists();
+    if has_term_db {
+        let staged = staging
+            .path()
+            .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+        snapshot_sqlite(&term_db_live, &staged)?;
+        verify_sqlite_integrity(&staged)?;
+        crate::terminal::session_ledger::validate_sqlite_session_ledger(&staged)?;
+        let updated =
+            crate::terminal::session_ledger::rebind_sqlite_prefixes(&staged, &old_root, &new_root)?;
+        verify_sqlite_integrity(&staged)?;
+        report.terminal_rows_updated += updated;
+        staged_swaps.push((staged, term_db_live, Some(0o600), true));
+    }
     let term_live = opts
         .config_dir
         .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
     if term_live.exists() {
         let staged = staging.path().join("terminal-sessions.v1.jsonl");
         let updated = rebind_terminal_sessions_staged(&term_live, &staged, &old_root, &new_root)?;
-        report.terminal_rows_updated = updated;
+        // Beside a database this file holds older copies of the same rows.
+        if !has_term_db {
+            report.terminal_rows_updated += updated;
+        }
         staged_swaps.push((staged, term_live, Some(0o600), false));
     }
 
@@ -836,13 +857,19 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
         staged_swaps.push((staged, devmap_live, None, true));
     }
 
-    // 6. repository-trust-v1/ (staged validation + private ownership check)
-    let trust_root = opts.config_dir.join("repository-trust-v1");
-    let staged_trust =
-        crate::repository_trust::stage_rebind_trust_store(&trust_root, &old_root, &new_root)?;
-    report.trust_repo_grants_restamped = staged_trust.repo_grants_restamped;
-    report.trust_legacy_grants_restamped = staged_trust.legacy_grants_restamped;
-    report.trust_folder_grants_restamped = staged_trust.folder_grants_restamped;
+    for (_, live_dst, _, _) in &staged_swaps {
+        check_store_file(&new_root, &opts.config_dir, live_dst)?;
+    }
+    if let Some(plan) = &staged_stack {
+        check_store_file(&new_root, &opts.config_dir, &plan.lease_live)?;
+        if plan.private_rebound_base.is_some() {
+            let base = plan.base_dir.join(BASE_SQLITE_NAME);
+            check_store_file(&new_root, &opts.config_dir, &base)?;
+        }
+        if let Some(shared) = &plan.shared {
+            shared.check()?;
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Atomic commit phase: every validation check above has passed.
@@ -860,18 +887,16 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
         shared.publish()?;
     }
     for (staged, live_dst, mode, is_sqlite) in &staged_swaps {
-        atomic_install_file(staged, live_dst, *mode)?;
+        install_store_file(&new_root, &opts.config_dir, staged, live_dst, *mode)?;
         if *is_sqlite {
             remove_sqlite_sidecars(live_dst);
         }
     }
 
     if let Some(stack_plan) = staged_stack {
-        commit_rebind_stack_lease(stack_plan)?;
+        commit_rebind_stack_lease(stack_plan, &new_root, &opts.config_dir)?;
         report.stack_lease_rebound = true;
     }
-
-    crate::repository_trust::commit_staged_trust_rebind(&trust_root, &staged_trust)?;
 
     report.ok = true;
     Ok(report)
@@ -1610,13 +1635,20 @@ impl SharedBasePlan {
         base_blob_dir(&self.common_git_dir, &self.blob_sha256)
     }
 
+    /// Whether every folder this plan writes to is a real one inside the Git directory.
+    fn check(&self) -> Result<(), String> {
+        let blobs = bases_blobs_dir(&self.common_git_dir).join("entry");
+        crate::fs_entry::check_inside(&self.common_git_dir, &blobs)?;
+        crate::fs_entry::check_inside(&self.common_git_dir, &self.registry_path)?;
+        Ok(())
+    }
+
     /// Takes the shared bases lock, then checks that a blob this plan reuses is
     /// still published: GC may have evicted it since it was verified. Both run
     /// before any live file is swapped.
     fn lock_and_recheck(&self) -> Result<devmap_store::WriterLock, String> {
         let bases = bases_root_dir(&self.common_git_dir);
-        fs::create_dir_all(&bases)
-            .map_err(|e| format!("cannot create {}: {e}", bases.display()))?;
+        crate::fs_entry::make_dir_inside(&self.common_git_dir, &bases)?;
         let lock_path = bases.join(BASES_LOCK_NAME);
         let lock = devmap_store::Store::lock_file_at(&lock_path, BASES_LOCK_WAIT).map_err(|e| {
             format!(
@@ -1650,13 +1682,12 @@ impl SharedBasePlan {
     fn register(&self) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&self.registry)
             .map_err(|e| format!("cannot serialize base lease registry record: {e}"))?;
-        devmap_query::artifacts::write_atomic(&self.registry_path, &bytes).map_err(|e| {
-            format!(
-                "cannot write base lease registry {}: {e}",
-                self.registry_path.display()
-            )
-        })?;
-        Ok(())
+        crate::fs_entry::install_inside(
+            &self.common_git_dir,
+            &self.registry_path,
+            &mut bytes.as_slice(),
+            None,
+        )
     }
 }
 
@@ -1685,7 +1716,7 @@ fn place_blob(common_git_dir: &Path, blob: &BlobToPlace, lease: &StackLease) -> 
         return Ok(());
     }
     let blobs = bases_blobs_dir(common_git_dir);
-    fs::create_dir_all(&blobs).map_err(|e| format!("cannot create {}: {e}", blobs.display()))?;
+    crate::fs_entry::make_dir_inside(common_git_dir, &blobs)?;
     let stage = blobs.join(format!(
         ".stage-blob-{}-{}",
         std::process::id(),
@@ -2000,6 +2031,11 @@ fn prepare_rebind_stack_lease(
             fs::set_permissions(&staged_base, fs::Permissions::from_mode(0o600))
                 .map_err(|e| format!("cannot make staged base.sqlite writable: {e}"))?;
         }
+        // Windows copies the read-only attribute along with the bytes, and the copy of a
+        // sealed base is only ever a sealed copy until it is cleared.
+        #[cfg(not(unix))]
+        devmap_store::seed::set_file_writable(&staged_base)
+            .map_err(|e| format!("cannot make staged base.sqlite writable: {e:#}"))?;
         let target_source = PathBuf::from(&lease.source_repo_root);
         let rebind_root = if target_source.exists() {
             target_source
@@ -2090,10 +2126,14 @@ fn prepare_rebind_stack_lease(
 /// a Format-3 lane's registry record (its blob was published by the caller,
 /// which holds the shared bases lock), then the lease, restamped from the base
 /// it now points at.
-fn commit_rebind_stack_lease(mut plan: StagedStackRebind) -> Result<(), String> {
+fn commit_rebind_stack_lease(
+    mut plan: StagedStackRebind,
+    repo_root: &Path,
+    config_dir: &Path,
+) -> Result<(), String> {
     let base_live = plan.base_dir.join(BASE_SQLITE_NAME);
     if let Some(ref staged_base) = plan.private_rebound_base {
-        atomic_install_file(staged_base, &base_live, Some(0o444))?;
+        install_store_file(repo_root, config_dir, staged_base, &base_live, Some(0o444))?;
         remove_sqlite_sidecars(&base_live);
     }
     if let Some(shared) = &plan.shared {
@@ -2120,7 +2160,8 @@ fn commit_rebind_stack_lease(mut plan: StagedStackRebind) -> Result<(), String> 
 
     let bytes = serde_json::to_vec_pretty(&plan.updated_lease)
         .map_err(|e| format!("failed to serialize stack_lease.json: {e}"))?;
-    atomic_write_bytes(&plan.lease_live, &bytes, None)?;
+    let folder = store_folder(repo_root, config_dir, &plan.lease_live);
+    crate::fs_entry::install_inside(&folder, &plan.lease_live, &mut bytes.as_slice(), None)?;
     Ok(())
 }
 
@@ -2176,7 +2217,9 @@ fn compute_file_record(file: &File, sha256: String) -> Result<FileRecord, String
 // SQLite & path helpers
 // ---------------------------------------------------------------------------
 
-fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
+/// A consistent single-file copy of a live database (`VACUUM INTO`), what its
+/// write-ahead log holds included. `src` is opened read-only.
+pub(crate) fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
     let src_conn = Connection::open_with_flags(
         src,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -2200,7 +2243,7 @@ fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_sqlite_integrity(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_sqlite_integrity(path: &Path) -> Result<(), String> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -2418,22 +2461,44 @@ fn find_all_devmap_sqlites(repo_root: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
-fn resolve_devmap_dest(repo_root: &Path, rel_override: Option<&str>) -> Result<PathBuf, String> {
-    let rel = rel_override.unwrap_or(".devcouncil/codeintel/devmap.sqlite");
-    validate_safe_rel_path(rel)?;
-    Ok(repo_root.join(rel))
+/// The destination of a store whose place the archive names: `current`, or that store's
+/// place under either state directory. Anything else would let an archive's author pick a
+/// file of the repository to overwrite.
+fn known_place(
+    repo_root: &Path,
+    named: Option<&str>,
+    current: PathBuf,
+    places: &[&str],
+) -> Result<PathBuf, String> {
+    let Some(named) = named else {
+        return Ok(current);
+    };
+    let dst = repo_root.join(named);
+    if places.contains(&named) || dst == current {
+        validate_safe_rel_path(named)?;
+        return Ok(dst);
+    }
+    Err(format!(
+        "the archive names {named:?}, which is not a place Waylode keeps this store"
+    ))
 }
 
-fn resolve_stack_lease_dest(
-    repo_root: &Path,
-    rel_override: Option<&str>,
-) -> Result<PathBuf, String> {
-    if let Some(rel) = rel_override {
-        validate_safe_rel_path(rel)?;
-        Ok(repo_root.join(rel))
-    } else {
-        Ok(stack_lease_path(repo_root))
-    }
+fn resolve_devmap_dest(repo_root: &Path, named: Option<&str>) -> Result<PathBuf, String> {
+    let current = repo_root.join(".devcouncil/codeintel/devmap.sqlite");
+    let places = [
+        ".devcouncil/codeintel/devmap.sqlite",
+        ".devmap/codeintel/devmap.sqlite",
+        ".devmap/devmap.sqlite",
+    ];
+    known_place(repo_root, named, current, &places)
+}
+
+fn resolve_stack_lease_dest(repo_root: &Path, named: Option<&str>) -> Result<PathBuf, String> {
+    let places = [
+        ".devcouncil/codeintel/stack_lease.json",
+        ".devmap/codeintel/stack_lease.json",
+    ];
+    known_place(repo_root, named, stack_lease_path(repo_root), &places)
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -2524,103 +2589,37 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Copies `staged_src` into a sibling temp file in `dst`'s parent directory,
-/// fsyncs, applies optional permissions, and atomically renames into `dst`.
-fn atomic_install_file(staged_src: &Path, dst: &Path, mode: Option<u32>) -> Result<(), String> {
-    let parent = dst
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| {
-        format!(
-            "cannot create destination directory {}: {e}",
-            parent.display()
-        )
-    })?;
-    let pid = std::process::id();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".waylode-swap-{pid}-{seq}"));
-    let copy_res = (|| -> Result<(), String> {
-        let mut src = File::open(staged_src)
-            .map_err(|e| format!("cannot open staged file {}: {e}", staged_src.display()))?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut out = opts
-            .open(&tmp)
-            .map_err(|e| format!("cannot create swap file {}: {e}", tmp.display()))?;
-        std::io::copy(&mut src, &mut out)
-            .map_err(|e| format!("cannot copy staged file into {}: {e}", tmp.display()))?;
-        out.sync_all()
-            .map_err(|e| format!("cannot sync swap file {}: {e}", tmp.display()))?;
-        drop(out);
-        #[cfg(unix)]
-        if let Some(m) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(m))
-                .map_err(|e| format!("cannot set permissions on {}: {e}", tmp.display()))?;
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        fs::rename(&tmp, dst)
-            .map_err(|e| format!("cannot atomically replace {}: {e}", dst.display()))?;
-        #[cfg(unix)]
-        {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok(())
-    })();
-    if copy_res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    copy_res
+/// The folder a store file must stay in: the profile, the repository, or the state
+/// directory when `DEVMAP_HOME` keeps that outside both.
+fn store_folder(repo_root: &Path, config_dir: &Path, dst: &Path) -> PathBuf {
+    let folder = if dst.starts_with(config_dir) {
+        config_dir
+    } else {
+        repo_root
+    };
+    crate::workspace_pack::store_folder(repo_root, folder, dst)
 }
 
-fn atomic_write_bytes(dst: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
-    let parent = dst
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
-    let pid = std::process::id();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".waylode-write-{pid}-{seq}"));
-    let write_res = (|| -> Result<(), String> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode.unwrap_or(0o600));
-        }
-        let mut out = opts
-            .open(&tmp)
-            .map_err(|e| format!("cannot create temp file {}: {e}", tmp.display()))?;
-        out.write_all(bytes)
-            .and_then(|()| out.sync_all())
-            .map_err(|e| format!("cannot write temp file {}: {e}", tmp.display()))?;
-        drop(out);
-        fs::rename(&tmp, dst)
-            .map_err(|e| format!("cannot atomically replace {}: {e}", dst.display()))?;
-        #[cfg(unix)]
-        {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write_res
+fn check_store_file(repo_root: &Path, config_dir: &Path, dst: &Path) -> Result<(), String> {
+    crate::fs_entry::check_inside(&store_folder(repo_root, config_dir, dst), dst).map(drop)
+}
+
+/// Installs one staged file, through the write `workspace unpack` shares.
+fn install_store_file(
+    repo_root: &Path,
+    config_dir: &Path,
+    staged: &Path,
+    dst: &Path,
+    mode: Option<u32>,
+) -> Result<(), String> {
+    let mut source =
+        File::open(staged).map_err(|e| format!("cannot open {}: {e}", staged.display()))?;
+    crate::fs_entry::install_inside(
+        &store_folder(repo_root, config_dir, dst),
+        dst,
+        &mut source,
+        mode,
+    )
 }
 
 // ---------------------------------------------------------------------------

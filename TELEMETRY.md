@@ -17,8 +17,10 @@ This notice explains both what Waylode **never transmits** off your machine and 
 ## 2. Opt-In Release Check
 
 - **Default:** **Off**.
-- **When explicitly enabled in Settings → Updates:** Waylode runs `git ls-remote` at most once per day against the public GitHub release tags for `bharathvbcr/GitPulse` to check whether a newer tag exists.
-- **Data sent:** None beyond a standard unauthenticated Git tag listing request. No user tokens, repository paths, or hardware telemetry are ever sent.
+- **When explicitly enabled in Settings → Updates:** Waylode fetches the signed manifest of its update channel over HTTPS, at most once per day, from the `update-channels` release of `bharathvbcr/GitPulse` on GitHub (or the update address an enterprise policy sets) to check whether a newer version exists.
+- **Data sent:** None beyond a standard unauthenticated HTTPS download, whose address names the channel (stable or beta). No user tokens, repository paths, install ID or hardware telemetry are sent.
+- **Update downloads:** made only when an update is applied, over HTTPS, without a token.
+- **Labs channels are the one exception:** with a Labs update channel and both `WAYLODE_UPDATER_BROKER_URL` and `WAYLODE_ACCOUNT_SESSION_TOKEN` set in the environment, the updater sends that account session token to that broker, to check the entitlement and fetch the Labs manifest. It goes to no other host, and nothing is sent when an enterprise policy disables updates. The exact cases are in [docs/SECURITY.md](docs/SECURITY.md) (*Opt-In Release Checks*).
 - **Verified in CI:** `scripts/update-privacy-contract.test.ts` verifies the opt-in release check contract against `docs/SECURITY.md`.
 
 ---

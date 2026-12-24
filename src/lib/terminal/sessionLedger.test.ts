@@ -251,6 +251,44 @@ describe("sessionLedger store dismissal and reopen lifecycle (S2-03 & S2-05)", (
     expect(corruptResult).toEqual({ reopened: false, offer: corruptOffer, error: "unreadable" });
   });
 
+  it("reopens a session no host could vouch for only after the person confirms, and never with Reopen all", async () => {
+    const reason = "Could not check an older terminal host for this session; it may still be running there.";
+    const unverified = makeOffer({ end_state: "running", resumable: false, unverified: true, reason });
+    const enqueued: TaskTerminalRequest[] = [];
+    const confirm = vi.fn(async () => false);
+    const deps = {
+      check: async () => ({ offer: unverified }),
+      confirm,
+      repo: {
+        showRepositorySurface: vi.fn(),
+        snapshot: () => ({ openTabs: [{ id: "tab-1", path: "/work/repo" }], activeTabId: "tab-1" }),
+        activateTab: vi.fn(async () => {}),
+        openRepo: vi.fn(async () => true),
+        setTerminalOpen: vi.fn(() => true),
+        identity: { caseInsensitive: false },
+      },
+      enqueue: (req: TaskTerminalRequest) => enqueued.push(req),
+    };
+
+    expect(await reopenSessionLedgerOffer(unverified, deps)).toEqual({ reopened: false, offer: unverified, error: reason });
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining(reason) }));
+    expect(enqueued).toEqual([]);
+
+    confirm.mockResolvedValue(true);
+    expect(await reopenSessionLedgerOffer(unverified, deps)).toMatchObject({ reopened: true });
+    // The confirmation goes along: the backend decides again when it starts.
+    expect(enqueued.map((req) => req.resume)).toEqual([
+      expect.objectContaining({ ledgerRowId: "row-1", acknowledgeUncertain: true }),
+    ]);
+
+    // An older host that does run it is not to be overruled.
+    const held = makeOffer({ end_state: "running", resumable: false, reason: "Still running on an older terminal host" });
+    confirm.mockClear();
+    expect(await reopenSessionLedgerOffer(held, { ...deps, check: async () => ({ offer: held }) })).toMatchObject({ reopened: false });
+    expect(await reopenAllSessionLedgerOffers([unverified, held], deps)).toMatchObject({ reopened: 0, failed: 0 });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
   it("reopens multiple app_quit Claude tabs via reopenAllSessionLedgerOffers while reporting per-row failures", async () => {
     const o1 = makeOffer({ row_id: "r1", native_id: UUID_1, mode: "edit" });
     const o2 = makeOffer({ row_id: "r2", native_id: UUID_2, mode: null });

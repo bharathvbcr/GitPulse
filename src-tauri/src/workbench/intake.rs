@@ -33,14 +33,17 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// The store refuses a deleted id with exactly this message; `place` turns it
 /// into an outcome. Pinned by a test so a wording change upstream fails loudly.
 const DELETED_ID_REFUSAL: &str = "deleted task IDs cannot be reused";
 const ITEM_PREFIX: &str = "ft-";
 
-/// Where the profile database lives when no test overrides it.
-pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
+/// Where the profile database lives when no test overrides it. For naming it;
+/// to open it, ask [`default_profile_path`].
+pub(crate) fn board_path() -> Result<PathBuf, WorkbenchError> {
     crate::path_layout::resolve_channel_state_entry(
         crate::path_layout::ACTIVE_CHANNEL,
         "workbench.sqlite",
@@ -51,6 +54,136 @@ pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
             "Cannot resolve the Waylode profile directory.",
         )
     })
+}
+
+/// [`board_path`] for a process that does not own the profile. While the board
+/// of an earlier build waits for the app to bring it over, this is an error:
+/// opening the board before that would show, or create, an empty one.
+pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
+    static SETTLED: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let path = board_path()?;
+    let mut settled = crate::supervisor::lock_or_recover(&SETTLED);
+    if settled.as_ref() != Some(&path) {
+        super::board_adoption::pending(
+            &path,
+            &super::board_adoption::earlier_boards(),
+            super::board_adoption::Edition::active(),
+        )
+        .map_err(|error| WorkbenchError::new("store_error", error))?;
+        *settled = Some(path.clone());
+    }
+    Ok(path)
+}
+
+/// The code of the answer while an earlier board is being copied. The board view
+/// shows that as progress and asks again.
+const BOARD_ADOPTING: &str = "board_adopting";
+/// The code when that copy failed; [`retry_adoption`] lets the next ask try again.
+const BOARD_NOT_ADOPTED: &str = "board_not_adopted";
+const ADOPTION_NOTE: &str = "Task board of an earlier version";
+/// How long a request waits for the copy before it answers [`BOARD_ADOPTING`].
+const ADOPTION_PATIENCE: Duration = Duration::from_secs(1);
+
+/// The path asked about, and how its adoption ended; `None` while it runs.
+type Adoption = Option<(PathBuf, Option<Result<(), String>>)>;
+static ADOPTION: Mutex<Adoption> = Mutex::new(None);
+static ADOPTION_ENDED: Condvar = Condvar::new();
+
+/// [`board_path`] for the host that owns the profile, with the board of an
+/// earlier build brought there first ([`super::board_adoption`]), on a thread of
+/// its own because a large board takes a while.
+///
+/// Done once per process and path. A failure is kept too: a caller that polls
+/// would otherwise copy a whole board every time.
+pub(crate) fn owned_profile_path() -> Result<PathBuf, WorkbenchError> {
+    adopted_profile_path(Some(ADOPTION_PATIENCE))
+}
+
+/// [`owned_profile_path`] that waits as long as the copy takes, for work done
+/// once at startup that would otherwise be skipped until the next one.
+pub(crate) fn wait_for_owned_profile() -> Result<PathBuf, WorkbenchError> {
+    adopted_profile_path(None)
+}
+
+/// Forgets a failed adoption, so that the next request tries again. The person
+/// asks for this; nothing does it by itself.
+pub(crate) fn retry_adoption() {
+    let mut asked = crate::supervisor::lock_or_recover(&ADOPTION);
+    if matches!(&*asked, Some((_, Some(Err(_))))) {
+        *asked = None;
+    }
+}
+
+fn adopted_profile_path(patience: Option<Duration>) -> Result<PathBuf, WorkbenchError> {
+    adopted_profile_path_on(patience, &|work| {
+        crate::supervisor::spawn_one_of_many("board-adoption", ADOPTION_NOTE, work).map(drop)
+    })
+}
+
+pub(super) type StartThread<'a> = &'a dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+pub(super) fn adopted_profile_path_on(
+    patience: Option<Duration>,
+    start: StartThread<'_>,
+) -> Result<PathBuf, WorkbenchError> {
+    let path = board_path()?;
+    let mut asked = crate::supervisor::lock_or_recover(&ADOPTION);
+    if asked.as_ref().is_none_or(|(of, _)| *of != path) {
+        *asked = Some((path.clone(), None));
+        let (target, sources) = (path.clone(), super::board_adoption::earlier_boards());
+        let started = start(Box::new(move || {
+            let ended = std::panic::catch_unwind(|| {
+                super::board_adoption::adopt(
+                    &target,
+                    &sources,
+                    super::board_adoption::Edition::active(),
+                )
+            })
+            .unwrap_or_else(|_| Err("bringing the earlier task board over failed".into()));
+            match &ended {
+                Ok(()) => crate::supervisor::note_recovered(ADOPTION_NOTE),
+                Err(error) => {
+                    log::error!(target: "workbench", "{error}");
+                    crate::supervisor::note_degraded(ADOPTION_NOTE, error);
+                }
+            }
+            let mut asked = crate::supervisor::lock_or_recover(&ADOPTION);
+            if let Some((_, state)) = asked.as_mut().filter(|(of, _)| *of == target) {
+                *state = Some(ended);
+            }
+            ADOPTION_ENDED.notify_all();
+        }));
+        if let Err(error) = started {
+            let error = format!(
+                "The task board of an earlier version was not brought over: {error}. Try again."
+            );
+            crate::supervisor::note_degraded(ADOPTION_NOTE, &error);
+            *asked = Some((path.clone(), Some(Err(error))));
+        }
+    }
+    let started = Instant::now();
+    loop {
+        match asked.as_ref() {
+            Some((of, Some(ended))) if *of == path => {
+                return ended
+                    .clone()
+                    .map(|()| path)
+                    .map_err(|error| WorkbenchError::new(BOARD_NOT_ADOPTED, error));
+            }
+            _ if patience.is_some_and(|patience| started.elapsed() >= patience) => {
+                return Err(WorkbenchError::new(
+                    BOARD_ADOPTING,
+                    "Your tasks are being brought over from the earlier version.",
+                ));
+            }
+            _ => {
+                asked = ADOPTION_ENDED
+                    .wait_timeout(asked, Duration::from_millis(100))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -267,7 +400,13 @@ impl ExternalTask {
 
     /// The fields an `items.put` carries, checked against the board's rules
     /// here so a refusal names the field rather than surfacing as a store code.
-    fn item_fields(&self, repository_name: &str) -> Result<Map<String, Value>, String> {
+    /// `own` is what the card being replaced holds for a wave already: sent
+    /// back as it was, it is not refused.
+    fn item_fields(
+        &self,
+        repository_name: &str,
+        own: &WaveMarks,
+    ) -> Result<Map<String, Value>, String> {
         file_tasks::validate_task_key(&self.key)?;
         let title = file_tasks::validate_title(&self.title)?;
         let status = match &self.status {
@@ -337,6 +476,14 @@ impl ExternalTask {
             file_tasks::MAX_LABEL_BYTES,
             "labels",
         )?;
+        if let Some(label) = labels
+            .iter()
+            .find(|label| is_wave_label(label) && !own.labels.contains(label))
+        {
+            return Err(format!(
+                "Waylode sets labels that start with {WAVE_LABEL_PREFIX:?} itself, on the cards of a wave it runs; file the task without the label {label:?}"
+            ));
+        }
         let criteria = bounded(
             &self.acceptance_criteria,
             file_tasks::MAX_TASK_CRITERIA,
@@ -372,6 +519,7 @@ impl ExternalTask {
                 file_tasks::MAX_TASK_LOGS
             ));
         }
+        check_no_wave_record("raw logs", &own.without_lines(logs))?;
         let mut fields = Map::new();
         fields.insert("title".into(), json!(title));
         fields.insert("description".into(), json!(description));
@@ -779,6 +927,36 @@ fn linked_board_item(
     Ok(get_item(store, key)?.filter(|item| links(item, repository_id)))
 }
 
+/// The live card a filed key names in this repository: the one filed under it,
+/// or the board's own card with that id.
+fn card_named(
+    store: &Store,
+    repository_id: &str,
+    key: &str,
+) -> Result<Option<Value>, WorkbenchError> {
+    match get_item(store, &item_id(repository_id, key))? {
+        Some(card) => Ok(Some(card).filter(|card| links(card, repository_id))),
+        None => linked_board_item(store, repository_id, key),
+    }
+}
+
+/// What the card this task would replace holds for a wave: nothing when it
+/// replaces none.
+fn wave_marks_kept(
+    store: &Store,
+    repository_id: &str,
+    key: &str,
+    replace: bool,
+) -> Result<WaveMarks, WorkbenchError> {
+    if !replace {
+        return Ok(WaveMarks::default());
+    }
+    Ok(card_named(store, repository_id, key)?
+        .as_ref()
+        .map(WaveMarks::of)
+        .unwrap_or_default())
+}
+
 /// Put one task on the board under `repository` (a registered record).
 pub(crate) fn place(
     store: &Store,
@@ -834,8 +1012,9 @@ fn place_once(
         .as_str()
         .ok_or_else(|| WorkbenchError::new("protocol_error", "Repository record has no id."))?;
     let repository_name = repository["name"].as_str().unwrap_or_default();
+    let own = wave_marks_kept(store, repository_id, &task.key, replace)?;
     let mut fields = task
-        .item_fields(repository_name)
+        .item_fields(repository_name, &own)
         .map_err(|message| WorkbenchError::new("invalid_input", message))?;
     let id = item_id(repository_id, &task.key);
     let current = get_item(store, &id)?;
@@ -875,6 +1054,9 @@ fn place_once(
         },
         current => (id, current),
     };
+    if let Some(card) = current.as_ref().filter(|_| replace) {
+        keep_wave_marks(&mut fields, card)?;
+    }
 
     // The caller's revision, when it sent one, is checked against the card
     // this call is about to replace — the one just read — and refused before
@@ -1420,8 +1602,19 @@ fn add_task_once(
     check_reviewed_len(reviewed_related)?;
     check_expected_revision(expected_revision, replace)?;
     let local = resolve_for_agent(repo_path)?;
+    // One lookup serves the parent check and the creation checks below.
+    let known_repository = find(store, &local.identity)?;
     // Validate before registering, so a bad request leaves no trace.
-    task.item_fields(&local.name)
+    let own = match &known_repository {
+        Some(repository) => wave_marks_kept(
+            store,
+            repository["id"].as_str().unwrap_or_default(),
+            &task.key,
+            replace,
+        )?,
+        None => WaveMarks::default(),
+    };
+    task.item_fields(&local.name, &own)
         .map_err(|message| WorkbenchError::new("invalid_input", message))?;
     let mut related_seen = None;
     let mut scan_sequence = None;
@@ -1429,8 +1622,6 @@ fn add_task_once(
     // scanned. A repository the board has never seen has no task to be a
     // parent of.
     let mut parent_item = None;
-    // One lookup serves the parent check and the creation checks below.
-    let known_repository = find(store, &local.identity)?;
     match (&known_repository, &task.parent) {
         (Some(repository), Some(reference)) => {
             let repository_id = repository["id"].as_str().unwrap_or_default();
@@ -1949,9 +2140,188 @@ fn resend(item: &Value, id: &str, revision: i64, request: &str) -> Map<String, V
     input
 }
 
+/// Starts the labels Waylode puts on the cards of a wave it runs
+/// (`WAVE_LABEL_PREFIX` in `src/lib/workbench/waveStore.ts`).
+const WAVE_LABEL_PREFIX: &str = "wave:";
+/// Starts the log line in which Waylode keeps a wave's record on those cards
+/// (`WAVE_MARK` in `src/lib/workbench/waveStore.ts`).
+const WAVE_RECORD_MARK: &str = "[gitpulse-wave]";
+
+/// Ends a line for some reader of the text. The page splits at `\n` alone; this
+/// is wider, so that no reader sees a line here that was not looked at.
+fn ends_line(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Shows nothing at the start of a line or a label. Wider than
+/// `char::is_whitespace`: JavaScript's `trim` also drops a byte order mark.
+fn shows_nothing(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
+}
+
+/// Whether `label` is one that only Waylode sets, for a wave.
+fn is_wave_label(label: &str) -> bool {
+    label
+        .trim_start_matches(shows_nothing)
+        .get(..WAVE_LABEL_PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(WAVE_LABEL_PREFIX))
+}
+
+/// Whether `line` is one that only Waylode writes, for a wave.
+fn is_wave_record(line: &str) -> bool {
+    line.trim_start_matches(shows_nothing)
+        .starts_with(WAVE_RECORD_MARK)
+}
+
+/// Whether `text` has a line that only Waylode writes, for a wave.
+fn has_wave_record(text: &str) -> bool {
+    text.split(ends_line).any(is_wave_record)
+}
+
+/// What Waylode keeps on a card for a wave: its label, and its line in the logs.
+#[derive(Debug, Default)]
+struct WaveMarks {
+    labels: Vec<String>,
+    lines: Vec<String>,
+}
+
+impl WaveMarks {
+    fn of(card: &Value) -> Self {
+        Self {
+            labels: labels_of(card)
+                .into_iter()
+                .filter(|label| is_wave_label(label))
+                .collect(),
+            lines: logs_of(card)
+                .split('\n')
+                .filter(|line| is_wave_record(line))
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    /// `text` without these very lines, and as it is when it has none of them.
+    fn without_lines(&self, text: &str) -> String {
+        if !text
+            .split('\n')
+            .any(|line| self.lines.iter().any(|own| own == line))
+        {
+            return text.to_owned();
+        }
+        let kept: Vec<&str> = text
+            .split('\n')
+            .filter(|line| !self.lines.iter().any(|own| own == line))
+            .collect();
+        kept.join("\n").trim_end_matches('\n').to_owned()
+    }
+}
+
+fn labels_of(item: &Value) -> Vec<String> {
+    item["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|label| label.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn logs_of(item: &Value) -> &str {
+    item["logs"].as_str().unwrap_or_default()
+}
+
+/// Replacing a card's content leaves what Waylode keeps on it for a wave, as it
+/// is on the card now, whatever of it was sent.
+fn keep_wave_marks(fields: &mut Map<String, Value>, card: &Value) -> Result<(), WorkbenchError> {
+    let own = WaveMarks::of(card);
+    let refused = |message: String| WorkbenchError::new("invalid_input", message);
+    let plain = |labels: Vec<String>| -> Vec<String> {
+        labels
+            .into_iter()
+            .filter(|label| !is_wave_label(label))
+            .collect()
+    };
+    let sent = Value::Object(fields.clone());
+    // `item_fields` judged the text against the card as it was a read earlier.
+    if logs_of(&sent) != logs_of(card) {
+        check_no_wave_record("raw logs", &own.without_lines(logs_of(&sent))).map_err(refused)?;
+    }
+    if fields.contains_key("labels") || !own.labels.is_empty() {
+        let mut labels = plain(labels_of(&sent));
+        if labels == plain(labels_of(card)) {
+            labels = labels_of(card);
+        } else {
+            labels.extend(own.labels.iter().cloned());
+            if labels.len() > file_tasks::MAX_TASK_LABELS {
+                return Err(refused(format!(
+                    "labels has {} items with the label of the wave this task is in; at most {}",
+                    labels.len(),
+                    file_tasks::MAX_TASK_LABELS
+                )));
+            }
+        }
+        fields.insert("labels".into(), json!(labels));
+    }
+    if !own.lines.is_empty() {
+        let logs = own.without_lines(logs_of(&sent));
+        let logs = if logs == own.without_lines(logs_of(card)) {
+            logs_of(card).to_owned()
+        } else {
+            let mut lines: Vec<&str> = if logs.is_empty() {
+                Vec::new()
+            } else {
+                logs.split('\n').collect()
+            };
+            lines.extend(own.lines.iter().map(String::as_str));
+            let logs = lines.join("\n");
+            if logs.len() > file_tasks::MAX_TASK_LOGS {
+                return Err(refused(format!(
+                    "raw logs exceed {} bytes with the record of the wave this task is in",
+                    file_tasks::MAX_TASK_LOGS
+                )));
+            }
+            logs
+        };
+        fields.insert("logs".into(), json!(logs));
+    }
+    Ok(())
+}
+
+/// Refuses text for a card's logs that holds a line only Waylode writes.
+/// `what` names the text for the caller.
+fn check_no_wave_record(what: &str, text: &str) -> Result<(), String> {
+    if has_wave_record(text) {
+        return Err(format!(
+            "{what} must not have a line that starts with {WAVE_RECORD_MARK:?}: Waylode keeps its own record of a wave there; leave that line out"
+        ));
+    }
+    Ok(())
+}
+
 /// `logs` with `block` appended as its own paragraph, or `None` when the
-/// result would not fit in a task's logs.
+/// result would not fit in a task's logs. A line in `block` that looks like a
+/// wave's record is quoted: a block is what somebody said, never that record.
 fn append_log(logs: &str, block: &str) -> Option<String> {
+    let quoted = has_wave_record(block).then(|| {
+        block
+            .split_inclusive(ends_line)
+            .map(|line| {
+                if is_wave_record(line) {
+                    format!("> {line}")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<String>()
+    });
+    let block = quoted.as_deref().unwrap_or(block);
     let joined = if logs.trim().is_empty() {
         block.to_owned()
     } else {
@@ -2040,6 +2410,8 @@ pub(crate) fn complete_task(
             format!("The summary exceeds {MAX_SUMMARY_CHARS} characters."),
         ));
     }
+    check_no_wave_record("The summary", summary.unwrap_or_default())
+        .map_err(|message| WorkbenchError::new("invalid_input", message))?;
     let repository = board_repository(store, repo_path)?;
     let repository_id = repository["id"].as_str().unwrap_or_default().to_owned();
     let repository_identity = repository["identity_key"]
@@ -2232,6 +2604,8 @@ fn check_reason<'a>(reason: &'a str, doing: &str) -> Result<&'a str, WorkbenchEr
             format!("The reason exceeds {MAX_REASON_CHARS} characters."),
         ));
     }
+    check_no_wave_record("The reason", reason)
+        .map_err(|message| WorkbenchError::new("invalid_input", message))?;
     Ok(reason)
 }
 

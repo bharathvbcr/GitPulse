@@ -242,6 +242,7 @@ fn decode_ipc_payload(resp: tauri::ipc::Response) -> waylode_lib::graph::CommitG
 
 #[test]
 fn hundred_k_session_stays_cached_within_memory_budget() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let commits = synthetic_history(100_000);
     let hint = MainlineHint {
         branch_tips: vec![commits[0].id.clone()],
@@ -290,6 +291,7 @@ fn hundred_k_session_stays_cached_within_memory_budget() {
 
 #[test]
 fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_updates() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let base_count = 300;
     let base_commits = synthetic_history(base_count);
     let base_hint = MainlineHint {
@@ -453,6 +455,7 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
 
 #[test]
 fn prefix_solve_falls_back_when_budget_exceeded_or_mainline_anchor_changes() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let base_count = MAX_PREFIX_CONVERGENCE_ROWS + 64;
     let base_commits = synthetic_history(base_count);
     let base_hint = MainlineHint {
@@ -510,6 +513,7 @@ fn prefix_solve_falls_back_when_budget_exceeded_or_mainline_anchor_changes() {
 
 #[test]
 fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let temp = tempfile::tempdir().expect("tempdir");
 
     // Part A: Multi-tip incremental reload parity via `cmd_get_commit_graph`.
@@ -759,6 +763,7 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
 
 #[test]
 fn tail_truncation_trims_long_continuation_and_drops_orphaned_merge_segments() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     // Build a 320-commit graph containing:
     // 1. A long-span continuation/first-parent edge whose target lies near the tail
     //    (row 290 -> row 318, spanning 28 rows).
@@ -869,6 +874,7 @@ fn tail_truncation_trims_long_continuation_and_drops_orphaned_merge_segments() {
 
 #[test]
 fn chunked_cow_structural_sharing_and_window_hash_parity_across_consecutive_updates() {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let base_count = 1_500usize;
     let mut current_commits = synthetic_history(base_count);
 
@@ -991,4 +997,167 @@ fn chunked_cow_structural_sharing_and_window_hash_parity_across_consecutive_upda
     let fresh =
         SolvedGraphSession::new("gh-seq-fresh".to_string(), session.key.clone(), fresh_rows);
     assert_rows_and_crossings_match(&session, &fresh, "10 consecutive updates");
+}
+
+/// Builds a deterministic wide history with `concurrent_branches` active side
+/// branches alongside mainline (total `concurrent_branches + 1` concurrent
+/// lanes) so a 12-color palette is saturated across the top of the graph.
+fn wide_concurrent_history(total_commits: usize, concurrent_branches: usize) -> Vec<RawCommitNode> {
+    assert!(total_commits > concurrent_branches * 3 + 20);
+    // Reserve numeric IDs in descending order (row 0 has the largest ID).
+    let id_for = |row: usize| format!("{:040x}", total_commits - row);
+    let mut commits = Vec::with_capacity(total_commits);
+
+    // Row 0: mainline tip -> row (1 + concurrent_branches * 2).
+    let first_main_after_tips = 1 + concurrent_branches * 2;
+    commits.push(node(total_commits, vec![id_for(first_main_after_tips)]));
+
+    // Rows 1 ..= 2*concurrent_branches: `concurrent_branches` active 2-commit
+    // feature branches, each forking off a distinct mainline commit below.
+    for b in 0..concurrent_branches {
+        let tip_row = 1 + b * 2;
+        let mid_row = tip_row + 1;
+        let fork_row = first_main_after_tips + 2 + b;
+        commits.push(node(total_commits - tip_row, vec![id_for(mid_row)]));
+        commits.push(node(total_commits - mid_row, vec![id_for(fork_row)]));
+    }
+
+    // Remaining rows: straight mainline down to root.
+    for row in first_main_after_tips..total_commits {
+        let parents = if row + 1 < total_commits {
+            vec![id_for(row + 1)]
+        } else {
+            Vec::new()
+        };
+        commits.push(node(total_commits - row, parents));
+    }
+
+    commits
+}
+
+#[test]
+fn sixteen_lane_saturated_palette_incremental_matches_full_solve() {
+    let base_count = 200usize;
+    let base_commits = wide_concurrent_history(base_count, 15);
+    let base_hint = MainlineHint {
+        branch_tips: vec![base_commits[0].id.clone()],
+        fallback_tip: None,
+    };
+    let (base_rows, base_frontier) = LaneSolver::new(12).solve_with_hints_and_frontier(
+        base_commits.clone(),
+        &base_hint,
+        &HashMap::new(),
+    );
+    let old_mainline_id = base_commits[0].id.as_str();
+    let base_session = Arc::new(SolvedGraphSession::with_metadata(
+        "gh-wide-base".to_string(),
+        SessionKey {
+            repo_path: "/parity/wide-16-lane".to_string(),
+            view_key: 16,
+            graph_token: Some("tok-wide-0".to_string()),
+        },
+        base_rows.clone(),
+        SessionMetadata {
+            frontier: Some(base_frontier),
+            ..SessionMetadata::default()
+        },
+    ));
+
+    assert!(
+        base_session.max_lane >= 15,
+        "fixture must saturate 12-color palette with >= 16 concurrent lanes (got max_lane={})",
+        base_session.max_lane
+    );
+    for row in &base_rows {
+        if !row.is_mainline {
+            assert_ne!(
+                row.color_index, 0,
+                "non-mainline commit {} must avoid MAINLINE_COLOR (0) even under palette saturation",
+                row.id
+            );
+        }
+    }
+
+    // Case 1: Single-tip mainline advance on a 16-lane saturated-palette session.
+    {
+        let new_tip = node(base_count + 1, vec![base_commits[0].id.clone()]);
+        let prefix = vec![new_tip.clone()];
+        let next_hint = MainlineHint {
+            branch_tips: vec![new_tip.id.clone()],
+            fallback_tip: None,
+        };
+        let solved = LaneSolver::new(12)
+            .solve_incremental_prefix_session(
+                &prefix,
+                &base_session,
+                base_count,
+                &next_hint,
+                Some(old_mainline_id),
+                base_session.metadata.frontier.as_ref(),
+            )
+            .expect(
+                "16-lane mainline advance must converge incrementally under palette saturation",
+            );
+
+        let updated = SolvedGraphSession::apply_incremental_prefix(
+            Arc::clone(&base_session),
+            "gh-wide-main".to_string(),
+            base_session.key.clone(),
+            solved,
+            SessionMetadata::default(),
+        )
+        .unwrap_or_else(|_| panic!("16-lane apply_incremental_prefix failed"));
+
+        let mut full_commits = Vec::with_capacity(base_count);
+        full_commits.push(new_tip);
+        full_commits.extend(base_commits.iter().take(base_count - 1).cloned());
+        let (full_rows, _) =
+            LaneSolver::new(12).solve_with_row_hints(full_commits, &next_hint, &base_rows);
+        let fresh = SolvedGraphSession::new(
+            "gh-wide-main-fresh".to_string(),
+            base_session.key.clone(),
+            full_rows,
+        );
+
+        assert_rows_and_crossings_match(&updated, &fresh, "16-lane mainline advance");
+    }
+
+    // Case 2: New side-branch commit added while all 12 palette slots are in use.
+    {
+        let fork_parent = base_commits[33].id.clone();
+        let side_tip = node(base_count + 2, vec![fork_parent]);
+        let prefix = vec![side_tip.clone()];
+        let solved = LaneSolver::new(12)
+            .solve_incremental_prefix_session(
+                &prefix,
+                &base_session,
+                base_count,
+                &base_hint,
+                Some(old_mainline_id),
+                base_session.metadata.frontier.as_ref(),
+            )
+            .expect("16-lane new side branch must converge incrementally under palette saturation");
+
+        let updated = SolvedGraphSession::apply_incremental_prefix(
+            Arc::clone(&base_session),
+            "gh-wide-side".to_string(),
+            base_session.key.clone(),
+            solved,
+            SessionMetadata::default(),
+        )
+        .unwrap_or_else(|_| panic!("16-lane side-branch apply_incremental_prefix failed"));
+
+        let mut full_commits = Vec::with_capacity(base_count);
+        full_commits.push(side_tip);
+        full_commits.extend(base_commits.iter().take(base_count - 1).cloned());
+        let (full_rows, _) =
+            LaneSolver::new(12).solve_with_row_hints(full_commits, &base_hint, &base_rows);
+        let fresh = SolvedGraphSession::new(
+            "gh-wide-side-fresh".to_string(),
+            base_session.key.clone(),
+            full_rows,
+        );
+
+        assert_rows_and_crossings_match(&updated, &fresh, "16-lane new side branch");
+    }
 }

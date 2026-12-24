@@ -9,7 +9,7 @@
 //! object database, index, refs, or working tree.
 
 use crate::engine::git_cli::{git_captured, git_captured_quarantined, resolve_git_common_dir};
-use crate::engine::object_quarantine::{MergeOutcome, ObjectQuarantine};
+use crate::engine::object_quarantine::{parse_merge_tree_output, MergeOutcome, ObjectQuarantine};
 use crate::engine::process::DEFAULT_TIMEOUT;
 use crate::engine::research_patch_fusion::atoms::{apply_atoms_to_content, EditAtom};
 use crate::engine::research_patch_fusion::{require_runtime_flag, FusionError};
@@ -182,6 +182,96 @@ pub(crate) fn merge_candidates_quarantined_retained_unchecked(
             steps,
         },
         quarantine: Some(quarantine),
+    })
+}
+
+/// Sequentially merges two or more candidate commit/tree OIDs sharing `base_oid`
+/// inside a caller-owned [`ObjectQuarantine`].
+///
+/// Unlike [`merge_candidates_quarantined_retained`], this reuses `quarantine`
+/// directly so ephemeral tree OIDs synthesized into `quarantine` for dirty
+/// worktrees are visible to `git merge-tree --write-tree` without writing a
+/// single byte to the main repository object database.
+///
+/// Refuses to run unless `WAYLODE_RESEARCH_PATCH_FUSION=1` is set.
+pub fn merge_trees_in_shared_quarantine(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    alternates: &OsString,
+    base_oid: &str,
+    candidate_trees: &[String],
+    timeout: Duration,
+) -> Result<QuarantinedMergeResult, FusionError> {
+    require_runtime_flag()?;
+    if candidate_trees.is_empty() {
+        return Err(FusionError::InvalidCandidateSet(
+            "no candidate tree OIDs provided for quarantined merge".to_string(),
+        ));
+    }
+    if candidate_trees.len() == 1 {
+        return Ok(QuarantinedMergeResult {
+            tree_oid: Some(candidate_trees[0].clone()),
+            clean: true,
+            conflict_paths: Vec::new(),
+            steps: 0,
+        });
+    }
+
+    let mut current = candidate_trees[0].clone();
+    let mut steps = 0usize;
+
+    for next in candidate_trees.iter().skip(1) {
+        steps += 1;
+        let run = git_captured_quarantined(
+            repo,
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+                "--merge-base",
+                base_oid,
+                &current,
+                next,
+            ],
+            quarantine.path(),
+            alternates,
+            None,
+            None,
+            timeout,
+        )
+        .map_err(|e| FusionError::Quarantine(e.into_message()))?;
+        let run = run
+            .require_complete("git merge-tree")
+            .map_err(|e| FusionError::Quarantine(e.into_message()))?;
+        let outcome = parse_merge_tree_output(
+            &run.stdout,
+            run.status_code,
+            &String::from_utf8_lossy(&run.stderr),
+        )
+        .map_err(|e| FusionError::Quarantine(e.to_string()))?;
+
+        match outcome {
+            MergeOutcome::Clean { tree } => {
+                current = tree;
+            }
+            MergeOutcome::Conflicted { paths, .. } => {
+                return Ok(QuarantinedMergeResult {
+                    tree_oid: None,
+                    clean: false,
+                    conflict_paths: paths,
+                    steps,
+                });
+            }
+        }
+    }
+
+    Ok(QuarantinedMergeResult {
+        tree_oid: Some(current),
+        clean: true,
+        conflict_paths: Vec::new(),
+        steps,
     })
 }
 

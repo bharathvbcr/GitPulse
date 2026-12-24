@@ -21,8 +21,10 @@ pub(crate) mod gix_pool;
 pub(crate) mod gix_refs;
 pub mod gix_status;
 pub mod handoff;
+pub(crate) mod index_notes;
 pub mod land_proposals;
 pub mod land_queue;
+pub(crate) mod left_behind;
 pub mod lfs;
 pub mod maintenance;
 pub mod merge_tree;
@@ -32,6 +34,7 @@ mod merge_tree_adversarial_tests;
 mod merge_tree_tests;
 pub mod object_quarantine;
 pub mod portless;
+pub mod post_land_restack;
 pub mod process;
 pub mod provenance;
 pub mod ref_cache;
@@ -46,8 +49,12 @@ pub mod research_semantic_collision;
 pub mod research_task_routing;
 #[cfg(feature = "research-watchdog")]
 pub mod research_watchdog;
+pub mod restack_facts;
+pub mod restore_loss;
+pub mod retired_lane;
 pub mod scope_inference;
 pub mod sqlite_wal;
+pub mod stack_restack;
 pub mod stash;
 pub mod submodules;
 pub mod text_shape;
@@ -58,6 +65,8 @@ pub mod worktree;
 mod worktree_family_adversarial_tests;
 mod worktree_family_disk;
 pub mod worktree_hooks;
+pub mod worktree_tool;
+pub(crate) mod worktree_undo;
 
 pub use agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,
