@@ -230,7 +230,7 @@ const LIST: Record<string, Row[]> = {
     ["waylode_pr_sync", "guard_command", 1, "own", "git fetch --no-tags."],
     ["handle_session_teardown", "guard_command", 1, "own", "Checks that the gate answers; the tool's own checks decide."],
     ["handle_worktree_merge_batch", "guard_command", 2, "own", "git merge, and git branch -D once it has landed."],
-    ["handle_worktree_commit", "guard_command", 5, "own", "git add and git commit, for all files or the named ones."],
+    ["handle_worktree_commit", "guard_command", 6, "own", "git add and git commit, for all files or the named ones; a commit that names its paths asks about staging them as well."],
   ],
   "storage/hygiene/global.rs": [
     ["perform", "guard_command", 2, "unrouted", "The cleaner, on its timer and from Run now. An idle worktree Waylode made has a route of its own."],
