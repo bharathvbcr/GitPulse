@@ -217,6 +217,41 @@ pub struct CoverageFamilyStatus {
     pub tool_detail: String,
     /// Honest bound for the UI so a multi-minute generate is not a hang.
     pub duration_hint: String,
+    /// How `suggested_commands` relate to each other: `"all"` when every
+    /// command must run in order (one per Rust workspace or Go module, or the
+    /// C/C++ configure, build, test, gcovr sequence), `"first_success"` when
+    /// they are alternative runners. The frontend used to infer this from the
+    /// family name and had `native` wrong: the four steps still ran in order,
+    /// but as alternatives, so a failed configure or build did not stop the
+    /// chain, each intermediate step that exited 0 was relabelled as having
+    /// produced no report, and the copied report joined them with "or".
+    /// Defaulted on read so a report serialized before the field existed
+    /// still deserializes.
+    #[serde(default = "default_coverage_command_mode")]
+    pub command_mode: String,
+}
+
+/// Every command is required, in order.
+const COVERAGE_COMMAND_MODE_ALL: &str = "all";
+/// Commands are alternatives; the first one that succeeds is the answer.
+const COVERAGE_COMMAND_MODE_FIRST_SUCCESS: &str = "first_success";
+
+fn default_coverage_command_mode() -> String {
+    COVERAGE_COMMAND_MODE_FIRST_SUCCESS.to_string()
+}
+
+/// The execution mode of a family's planned commands.
+///
+/// Keyed by family because the planners' shapes are fixed per ecosystem:
+/// `rust` and `go` emit one command per workspace/module and `native` emits
+/// one pipeline of dependent steps, while every other planner lists
+/// alternative runners. Fail closed to `first_success` for a family added
+/// later: running one alternative is the smaller mistake.
+fn coverage_command_mode(family: &str) -> &'static str {
+    match family {
+        "rust" | "go" | "native" => COVERAGE_COMMAND_MODE_ALL,
+        _ => COVERAGE_COMMAND_MODE_FIRST_SUCCESS,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2507,9 +2542,12 @@ fn swift_coverage_plan(
             "Install the Swift toolchain, then rescan.",
         ));
     }
-    LanguageCoveragePlan::ready(
-        generate,
-        "Swift test coverage usually finishes in a few minutes.",
+    // `swift test --enable-code-coverage` writes an LLVM JSON export and a
+    // profdata file under `.build/`; no `CoverageFormat` parses either, so a
+    // Run button here could only ever end in "no report found". Say what to
+    // export instead of offering a command whose output cannot be read.
+    LanguageCoveragePlan::unavailable(
+        "Waylode cannot read the LLVM JSON that `swift test --enable-code-coverage` writes. Export lcov.info (for example with `llvm-cov export --format=lcov`) or cobertura.xml into coverage/, then rescan.",
     )
 }
 
@@ -2631,9 +2669,11 @@ fn dart_coverage_plan(repo: &Path, has_pubspec: bool, dart_ready: bool) -> Langu
             "Install the Dart SDK, then rescan.",
         ));
     }
-    LanguageCoveragePlan::ready(
-        vec!["dart test --coverage=coverage".into()],
-        "Dart test coverage usually finishes in about a minute.",
+    // `dart test --coverage=coverage` writes per-test VM JSON under
+    // `coverage/test/`, which no `CoverageFormat` parses. Same reasoning as
+    // Swift: name the export step rather than plan a run that cannot report.
+    LanguageCoveragePlan::unavailable(
+        "Waylode cannot read the VM JSON that `dart test --coverage=coverage` writes. Convert it to coverage/lcov.info (for example with `format_coverage --lcov` from package:coverage), then rescan.",
     )
 }
 
@@ -2653,6 +2693,7 @@ fn apply_language_plan(status: &mut CoverageFamilyStatus, plan: LanguageCoverage
     status.tool_ready = plan.tool_ready;
     status.tool_detail = plan.tool_detail;
     status.duration_hint = plan.duration_hint;
+    status.command_mode = coverage_command_mode(&status.family).to_string();
     if status.suggested_commands.is_empty() {
         status.tool_ready = false;
         if status.tool_detail.is_empty() {
@@ -2931,6 +2972,7 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                command_mode: default_coverage_command_mode(),
             }
         });
         let label = if family == "rust" { "Rust" } else { info.name };
@@ -4929,6 +4971,7 @@ mod tests {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                command_mode: default_coverage_command_mode(),
             },
         );
         let cands = collect_candidates(&families, &[], &[], &[]);
@@ -4954,6 +4997,7 @@ mod tests {
                 tool_ready: true,
                 tool_detail: String::new(),
                 duration_hint: String::new(),
+                command_mode: default_coverage_command_mode(),
             },
         );
         let cands = collect_candidates(&families, &[], &[], &[]);
@@ -6036,17 +6080,24 @@ src/main.go:4.1,4.8 1 0
         let plan = swift_coverage_plan(Path::new("."), &[], true);
         assert!(plan.generate.is_empty());
         assert!(plan.tool_detail.contains("Package.swift"));
-        let ready = swift_coverage_plan(Path::new("."), &[String::new()], true);
-        assert_eq!(
-            ready.generate,
-            vec!["swift test --enable-code-coverage".to_string()]
-        );
-        assert!(ready.tool_ready);
-        let nested = swift_coverage_plan(Path::new("."), &["ios".to_string()], true);
-        assert_eq!(
-            nested.generate,
-            vec!["swift test --package-path ios --enable-code-coverage".to_string()]
-        );
+        // A manifest and a toolchain are still not enough: the command's
+        // output is LLVM JSON, which no parser here reads, so the plan must
+        // name the export step instead of offering a run that cannot report.
+        for dirs in [vec![String::new()], vec!["ios".to_string()]] {
+            let gated = swift_coverage_plan(Path::new("."), &dirs, true);
+            assert!(
+                gated.generate.is_empty(),
+                "swift must not plan a command whose output is unparseable: {:?}",
+                gated.generate
+            );
+            assert!(!gated.tool_ready);
+            assert!(
+                gated.tool_detail.contains("lcov.info")
+                    && gated.tool_detail.contains("cobertura.xml"),
+                "expected export instructions, got: {}",
+                gated.tool_detail
+            );
+        }
         let vendored = swift_coverage_plan(
             Path::new("."),
             &["src-tauri/framework/tauri/mobile/ios-api".to_string()],
@@ -6110,18 +6161,91 @@ src/main.go:4.1,4.8 1 0
             .iter()
             .find(|f| f.family == "swift")
             .expect("swift");
-        let expected = "swift test --package-path ios --enable-code-coverage".to_string();
-        if swift.suggested_commands.is_empty() {
-            assert!(!swift.tool_ready);
-            assert!(
-                swift.tool_detail.to_ascii_lowercase().contains("swift"),
-                "missing Swift runtime must be named: {:?}",
-                swift.tool_detail
-            );
-        } else {
-            assert_eq!(swift.suggested_commands, vec![expected]);
-            assert_argv_safe(&swift.suggested_commands);
+        // Whether or not the host has Swift, nothing is planned: either the
+        // runtime is missing, or its JSON output is one Waylode cannot read.
+        // Both must say so and name Swift.
+        assert!(
+            swift.suggested_commands.is_empty(),
+            "swift must not plan a command whose output is unparseable: {:?}",
+            swift.suggested_commands
+        );
+        assert!(!swift.tool_ready);
+        assert!(
+            swift.tool_detail.to_ascii_lowercase().contains("swift"),
+            "the Swift dead end must be named: {:?}",
+            swift.tool_detail
+        );
+    }
+
+    #[test]
+    fn dart_plan_is_gated_on_a_parseable_report() {
+        let missing = dart_coverage_plan(Path::new("."), false, true);
+        assert!(missing.generate.is_empty());
+        assert!(missing.tool_detail.contains("pubspec.yaml"));
+        let gated = dart_coverage_plan(Path::new("."), true, true);
+        assert!(
+            gated.generate.is_empty(),
+            "dart must not plan a command whose output is unparseable: {:?}",
+            gated.generate
+        );
+        assert!(!gated.tool_ready);
+        assert!(
+            gated.tool_detail.contains("coverage/lcov.info"),
+            "expected export instructions, got: {}",
+            gated.tool_detail
+        );
+    }
+
+    /// The frontend runs `suggested_commands` in the mode published here, so
+    /// a sequential pipeline published as alternatives keeps going past a
+    /// failed step and reports each successful intermediate step as having
+    /// produced no report. `native` is the regression: configure, build, test
+    /// and gcovr depend on each other.
+    #[test]
+    fn command_mode_is_all_for_sequential_families_and_first_success_otherwise() {
+        for family in ["rust", "go", "native"] {
+            assert_eq!(coverage_command_mode(family), "all", "{family}");
         }
+        for family in [
+            "javascript",
+            "python",
+            "jvm",
+            "swift",
+            "dotnet",
+            "php",
+            "ruby",
+            "dart",
+            "beam",
+            "unknown",
+        ] {
+            assert_eq!(coverage_command_mode(family), "first_success", "{family}");
+        }
+
+        let repo = git_repo();
+        write(repo.path(), "CMakeLists.txt", "project(app)\n");
+        write(repo.path(), "src/main.c", "int main(void) { return 0; }\n");
+        write(repo.path(), "web/index.js", "export const a = 1;\n");
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan");
+        let mode = |name: &str| {
+            report
+                .families
+                .iter()
+                .find(|f| f.family == name)
+                .unwrap_or_else(|| panic!("{name} family"))
+                .command_mode
+                .clone()
+        };
+        assert_eq!(mode("native"), "all");
+        assert_eq!(mode("javascript"), "first_success");
+
+        // A report serialized before the field existed still deserializes.
+        let mut legacy = serde_json::to_value(&report.families[0]).expect("serialize");
+        legacy
+            .as_object_mut()
+            .expect("object")
+            .remove("command_mode");
+        let read: CoverageFamilyStatus = serde_json::from_value(legacy).expect("deserialize");
+        assert_eq!(read.command_mode, "first_success");
     }
 
     #[test]
