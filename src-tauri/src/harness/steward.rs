@@ -5785,6 +5785,8 @@ mod tests {
         use crate::mcp::{AgentInboxArgs, AgentRegisterArgs, AgentSendArgs};
         use crate::procguard::LockedSpawn;
 
+        // The default mailbox is found through the environment, several times below.
+        let _serial = crate::harness::sidecar::test_serial();
         let tmp = tempfile::tempdir().unwrap();
         let repo = crate::engine::process::canonicalize_plain(tmp.path()).unwrap();
         let repo_str = repo.to_string_lossy().into_owned();

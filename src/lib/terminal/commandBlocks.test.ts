@@ -11,6 +11,8 @@ import {
   formatCommandDuration,
   formatFailedCommandForAgent,
   parseOsc133,
+  planCommandInsert,
+  readBlockCommand,
   parseOsc7501,
   parseOsc7Path,
   resolveOsc7Subdir,
@@ -184,6 +186,83 @@ describe("commandBlocks", () => {
         running: false,
       },
     ]);
+  });
+
+  it("takes the first line of output for output, not for the command, when a shell marks it from the next row", () => {
+    // What zsh, bash and fish do: `133;C` comes after Enter, on the row below the command.
+    const rows = ["PROMPT % echo hi", "hi", "there", "PROMPT % "];
+    const tracker = createCommandBlockTracker(4);
+    tracker.onMark({ kind: "prompt_start" }, () => mockMarker(0));
+    tracker.onMark({ kind: "command_executed" }, () => mockMarker(1));
+    tracker.onMark({ kind: "command_finished", exitCode: 0 }, () => mockMarker(3));
+    const block = tracker.lastCompletedBlock()!;
+    const buffer = { length: rows.length, getLine: (y: number) => (rows[y] === undefined ? undefined : { translateToString: () => rows[y] }) };
+    expect(extractBlockCommand(buffer, block)).toBe("echo hi");
+    expect(extractBlockOutput(buffer, block)).toBe("hi\nthere");
+    const detail = tracker.lastFinishedDetail()!;
+    expect(extractBlockCommand(buffer, { promptLine: detail.promptMarker.line, outputStartLine: detail.outputStartMarker!.line })).toBe("echo hi");
+  });
+
+  it("finds no output where a command printed none, and keeps a wrapped command whole", () => {
+    const rows = [{ text: "PROMPT % touch some-long-na" }, { text: "me", isWrapped: true }, { text: "PROMPT % " }];
+    const tracker = createCommandBlockTracker(4);
+    tracker.onMark({ kind: "prompt_start" }, () => mockMarker(0));
+    tracker.onMark({ kind: "command_executed" }, () => mockMarker(2));
+    tracker.onMark({ kind: "command_finished", exitCode: 0 }, () => mockMarker(2));
+    const block = tracker.lastCompletedBlock()!;
+    const buffer = { length: rows.length, getLine: (y: number) => (rows[y] ? { isWrapped: rows[y].isWrapped, translateToString: () => rows[y].text } : undefined) };
+    expect(extractBlockCommand(buffer, block)).toBe("touch some-long-name");
+    expect(extractBlockOutput(buffer, block)).toBe("");
+  });
+
+  describe("a command read from the screen", () => {
+    /** What would be put on a new shell's command line; `rows` are the prompt's rows and the command's. */
+    const plan = (...rows: string[]) => planCommandInsert(extractBlockCommand(
+      { length: rows.length, getLine: (y: number) => (rows[y] === undefined ? undefined : { translateToString: () => rows[y] }) },
+      { promptLine: 0, outputStartLine: rows.length - 1 },
+    ));
+
+    it("is refused whole when it has more than one line, and never cut", () => {
+      for (const rows of [
+        ["dev: cd build &&", "> rm -rf *"],
+        ["dev: cd build &&", "rm -rf *"],
+        ["$ cat <<EOF >", "> ./deploy.sh"],
+        ["% for a in 1 2; do", "for> echo $a", "for> done"],
+        ["% !!", "rm -rf build"],
+        ["~/code/app on main", "\u276f cargo test"],
+      ]) expect(plan(...rows), rows.join(" / ")).toHaveProperty("refused");
+    });
+
+    it("carries no Enter, also where the guess is wrong", () => {
+      for (const [row, text] of [
+        ["% cargo test", "cargo test"],
+        ["% !!", "!!"],
+        ["dev: echo a > b", "b"],
+        ["% make          12:30:01", "make          12:30:01"],
+        ["\u279c  repo git:(main) \u2717 make", "repo git:(main) \u2717 make"],
+      ]) expect(plan(row)).toEqual({ text });
+    });
+
+    it("is refused when some of it was not read", () => {
+      const read = (rows: ({ text: string; isWrapped?: boolean } | undefined)[], outputStartLine: number) => readBlockCommand(
+        { length: rows.length, getLine: (y) => rows[y] && { isWrapped: rows[y].isWrapped, translateToString: () => rows[y]!.text } },
+        { promptLine: 0, outputStartLine },
+      );
+      // 3,610 characters behind a prompt: cut to 2,046, it passed for a whole one.
+      const long = Array.from({ length: 19 }, (_, i) => ({ text: i === 0 ? `% ${"a".repeat(188)}` : "b".repeat(190), isWrapped: i > 0 }));
+      for (const { command, cut } of [read(long, 18), read([{ text: "% make" }, undefined, { text: "x" }], 1), read([undefined], 0)]) {
+        expect(cut).toBe(true);
+        expect(planCommandInsert(command, cut)).toHaveProperty("refused");
+      }
+      expect(read([{ text: "% make" }], 0)).toEqual({ command: "make", cut: false });
+    });
+
+    it("is refused with characters that act or can't be seen, when empty, and when it may be cut off", () => {
+      for (const text of ["", "  \n ", "ls\u0003", "ls\ttmp", "ls \u202e", "ls \u3164", "ls\u2800x", "l\u034fs", "ls\ufe0f", "ls\u00a0-la", "a\rb", "x".repeat(2048)]) {
+        expect(planCommandInsert(text), JSON.stringify(text.slice(0, 20))).toHaveProperty("refused");
+      }
+      expect(planCommandInsert(" ls -la \n")).toEqual({ text: "ls -la" });
+    });
   });
 
   it("records command duration, extracts prompt command text, bounds decoration ring, and formats failed command payloads", () => {

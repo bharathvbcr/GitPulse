@@ -160,7 +160,9 @@ if (params.has("check")) {
   const fetchesBefore = calls.filter(c => c.cmd === "cmd_fetch").length;
   await key("Enter"); await settle(); await new Promise(resolve => setTimeout(resolve, 100));
   check("a palette command with no prompt runs in the repository in front, through the store", (f => f.length === 1 && f[0].args.repoPath === origin)(calls.filter(c => c.cmd === "cmd_fetch").slice(fetchesBefore)));
-  await idle(); if (!input()) await open();
+  // The command closes the palette when it has its answer. Until then the palette is idle and has the
+  // focus, and what is typed into it is lost.
+  await closed(); await open();
   await type("%");
   const activeRepoOption = [...root.querySelectorAll("[role=option]")].find(el => el.querySelector("[data-palette-badge]")?.textContent?.trim() === "Active");
   check("active repository row shows an Active badge while keeping its path visible", Boolean(activeRepoOption) && activeRepoOption.textContent.includes(origin) && activeRepoOption.getAttribute("aria-disabled") === "true");

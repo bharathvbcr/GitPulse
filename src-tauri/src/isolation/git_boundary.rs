@@ -1697,13 +1697,16 @@ mod tests {
             "missing user.email:\n{cfg}"
         );
 
-        // Commit inside isolated clone WITHOUT passing GIT_AUTHOR_*/GIT_COMMITTER_* env.
+        // Commit inside isolated clone WITHOUT passing GIT_AUTHOR_*/GIT_COMMITTER_* env,
+        // and with a global config that names no one either.
+        let no_identity = tmp.path().join("no-identity.gitconfig");
+        crate::test_support::env::write_git_config(&no_identity, "").unwrap();
         std::fs::write(clone_dir.join("work.txt"), "hello\n").unwrap();
         let add = std::process::Command::new("git")
             .current_dir(&clone_dir)
             .args(["add", "work.txt"])
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE)
+            .env("GIT_CONFIG_GLOBAL", &no_identity)
             .output_locked()
             .unwrap();
         assert!(add.status.success());
@@ -1712,7 +1715,7 @@ mod tests {
             .current_dir(&clone_dir)
             .args(["commit", "-m", "isolated commit"])
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE)
+            .env("GIT_CONFIG_GLOBAL", &no_identity)
             .env_remove("GIT_AUTHOR_NAME")
             .env_remove("GIT_AUTHOR_EMAIL")
             .env_remove("GIT_COMMITTER_NAME")
@@ -1740,7 +1743,7 @@ mod tests {
             .current_dir(&clone_dir)
             .args(["push", "origin", "HEAD"])
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE)
+            .env("GIT_CONFIG_GLOBAL", &no_identity)
             .output_locked()
             .unwrap();
         assert!(
@@ -1847,9 +1850,35 @@ mod tests {
         crate::test_support::git_in(&host_repo, &["add", "README.md"]);
         crate::test_support::git_in(&host_repo, &["commit", "-m", "initial"]);
 
+        // The config writes below land in the clone this makes and nowhere else:
+        // `tests/git_config_posture.rs` exempts them on that ground.
+        let host_config = host_repo.join(".git").join("config");
+        let untouched = std::fs::read(&host_config).unwrap();
+
         let clone_dir = tmp.path().join("lane-clone");
         let lane =
             prepare_isolated_shallow_clone(&host_repo, &clone_dir, "waylode-lane/id-test").unwrap();
+        assert_eq!(std::fs::read(&host_config).unwrap(), untouched);
+        let own_config = std::fs::read_to_string(clone_dir.join(".git/config")).unwrap();
+        assert!(own_config.contains("no_push"), "{own_config}");
+
+        // An existing directory is refused before any git runs, so the user's
+        // repository can never be the "clone", by its path or through a link.
+        #[cfg(not(unix))]
+        let existing = [host_repo.clone()];
+        #[cfg(unix)]
+        let existing = {
+            let link = tmp.path().join("link-to-host");
+            std::os::unix::fs::symlink(&host_repo, &link).unwrap();
+            [host_repo.clone(), link]
+        };
+        for dir in existing {
+            let refused =
+                prepare_isolated_shallow_clone(&host_repo, &dir, "waylode-lane/id-test-2")
+                    .expect_err("an existing repository was taken for a clone");
+            assert!(refused.contains("already exists"), "{refused}");
+            assert_eq!(std::fs::read(&host_config).unwrap(), untouched);
+        }
         assert_eq!(lane.git_user_name.as_deref(), Some("Lane Author"));
         assert_eq!(lane.git_user_email.as_deref(), Some("lane@example.com"));
         let env = lane.git_identity_env();

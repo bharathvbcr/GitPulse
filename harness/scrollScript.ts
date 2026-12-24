@@ -6,8 +6,12 @@
  * gestures, the synthetic output and the round order. They live apart from
  * `scrollBench.ts` so a unit test can import them without a browser.
  */
-export type Renderer = "webgl" | "dom";
+/** xterm.js with either of its renderers, or the Rust engine (`src/lib/terminal/rust`). */
+export type Renderer = "webgl" | "dom" | "rust";
 export type Input = "wheel" | "wheel-fast" | "pixel" | "pixel-int";
+
+/** How a fraction of a row is shown: not at all, or by shifting the row layer with a CSS transform. */
+export type SubRow = "off" | "css";
 
 export interface Arm {
   renderer: Renderer;
@@ -19,6 +23,8 @@ export interface Arm {
   sens: number;
   /** `attachScrollGuard` from `src/lib/terminal/scrollFeel.ts` on the terminal. */
   guard: boolean;
+  /** Only read on a guarded arm: `scrollFeel.ts` owns both the guard and the shift. */
+  subrow: SubRow;
 }
 
 export const COLS = 120;
@@ -76,7 +82,7 @@ export function gesture(input: Input): Array<[number, number]> {
 }
 
 /** The stream an agent produces while the person reads history. */
-export const STREAM_CHUNK = (next: () => number, from: number) => Array.from({ length: STREAM_LINES }, (_, i) => line(next, from + i)).join("");
+export const STREAM_CHUNK = (next: () => number, from: number, lines = STREAM_LINES) => Array.from({ length: lines }, (_, i) => line(next, from + i)).join("");
 
 /** `arms` in the order round `round` runs them: rotated, so each arm leads, and trails, in turn. */
 export function roundOrder<T>(arms: readonly T[], round: number): T[] {
@@ -90,10 +96,14 @@ export function roundOrder<T>(arms: readonly T[], round: number): T[] {
  * renderer, input and output, not four. That also keeps a WebKit page to
  * `3 * rounds` WebGL contexts, under the 16 it allows live (`gpuRenderer.ts`).
  */
-export function armsFor(options: { renderers: Renderer[]; inputs: Input[]; streams: boolean[]; smooths: number[]; sens: number[]; guards: boolean[] }): Arm[] {
+export function armsFor(options: { renderers: Renderer[]; inputs: Input[]; streams: boolean[]; smooths: number[]; sens: number[]; guards: boolean[]; subrows?: SubRow[] }): Arm[] {
   const arms: Arm[] = [];
-  for (const renderer of options.renderers) for (const input of options.inputs) for (const stream of options.streams)
-    for (const smooth of options.smooths) for (const sens of options.sens) for (const guard of options.guards) if (smooth !== 0 || !guard) arms.push({ renderer, input, stream, smooth, sens, guard });
+  for (const renderer of options.renderers.filter((one) => one !== "rust")) for (const input of options.inputs) for (const stream of options.streams)
+    for (const smooth of options.smooths) for (const sens of options.sens) for (const guard of options.guards)
+      for (const subrow of guard ? options.subrows ?? ["css"] : ["off" as const]) if (smooth !== 0 || !guard) arms.push({ renderer, input, stream, smooth, sens, guard, subrow });
+  // The Rust engine has one way to scroll: it glides and shows part rows itself, and `scrollFeel.ts` never runs on it.
+  if (options.renderers.includes("rust")) for (const input of options.inputs) for (const stream of options.streams)
+    arms.push({ renderer: "rust", input, stream, smooth: 150, sens: 1, guard: false, subrow: "off" });
   return arms;
 }
 

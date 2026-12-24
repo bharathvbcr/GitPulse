@@ -48,6 +48,8 @@ const ALLOWED_HARNESS_PATHS: &[&str] = &[
     "/harness/firebase.html",
     "/harness/delivery.html",
     "/harness/terminal.html",
+    "/harness/terminal-shift.html",
+    "/harness/rust-terminal.html",
     "/harness/impact.html",
     "/harness/secrets.html",
     "/harness/markdown.html",
@@ -435,6 +437,12 @@ fn main() {
         }
     });
 }
+
+/// The test home, set up before `main`: this target links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[cfg(test)]
+#[path = "../src/test_support/env.rs"]
+mod hermetic_env;
 
 #[cfg(test)]
 mod tests {

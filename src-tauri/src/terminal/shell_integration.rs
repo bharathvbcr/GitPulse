@@ -110,7 +110,8 @@ if [[ -o interactive && "$__gp_shell_integration" != "0" && -z "${__GITPULSE_OSC
     fi
     local REPLY=""
     __gitpulse_urlencode_pwd
-    builtin printf '\e]7;file://%s%s\a\e]133;A\a' "${HOST:-localhost}" "$REPLY"
+    # redraw=1: zsh draws its whole prompt again when the window changes size (see crates/waylode-term/vt/src/prompt.rs).
+    builtin printf '\e]7;file://%s%s\a\e]133;A;redraw=1\a' "${HOST:-localhost}" "$REPLY"
   }
 
   __gitpulse_preexec() {
@@ -457,6 +458,22 @@ mod tests {
             cmd.get_env("ZDOTDIR").and_then(|v| v.to_str()),
             Some(root.join("zsh").to_str().unwrap())
         );
+    }
+
+    /// The terminal holds the rows of a prompt whose shell says it draws all of them again, and what does
+    /// not fit is cut. Only zsh may say so: bash draws no more than the last line, and fish is not checked.
+    #[test]
+    fn only_zsh_says_that_it_draws_its_whole_prompt_again() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = ensure_scripts_in(tmp.path()).expect("scripts written");
+        let marks = |script: &str| {
+            let text = std::fs::read_to_string(root.join(script)).expect("script");
+            let all = text.matches(r"]133;A").count();
+            (all, text.matches(r"]133;A;redraw=1\a").count())
+        };
+        assert_eq!(marks("zsh/.zshrc"), (1, 1));
+        assert_eq!(marks("bash/gitpulse.bash"), (1, 0));
+        assert_eq!(marks("fish/fish/vendor_conf.d/gitpulse.fish"), (1, 0));
     }
 
     #[test]

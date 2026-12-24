@@ -3,8 +3,9 @@
 
 import { describe, expect, it } from "vitest";
 import type { Task, TaskCard, TaskDraft, TaskStatus } from "./client";
-import { DISCOVERY_PAGES, WAVE_MARK, createWavePersister, decodeWave, encodeWave, findActiveWave, waveLabel, type WaveTaskApi } from "./waveStore";
-import type { WaveMember, WaveRecord } from "./waveLaunch";
+import { readFileSync } from "node:fs";
+import { DISCOVERY_PAGES, WAVE_LABEL_PREFIX, WAVE_MARK, clearUnreadable, createWavePersister, decodeWave, encodeWave, endWave, findActiveWave, waveLabel, type WaveTaskApi } from "./waveStore";
+import { stoppedWave, type WaveMember, type WaveRecord } from "./waveLaunch";
 
 const member = (taskId: string, phase: WaveMember["phase"] = "running"): WaveMember => ({ taskId, title: `T ${taskId}`, phase, runId: `run-${taskId}`, requestId: `req-${taskId}`, cwd: `/wt/${taskId}`, head: null, detail: "", startedAt: 5 });
 const record = (patch: Partial<WaveRecord> = {}): WaveRecord => ({ v: 1, id: "w1", repositoryId: "r", n: 3, batchesLeft: 1, batch: 1, state: "running", members: [member("a"), member("b")], attempted: ["a", "b"], note: "", seq: 4, ...patch });
@@ -128,7 +129,9 @@ describe("persister", () => {
   });
 });
 
-describe("finding the wave a restart should continue", () => {
+const none = { record: null, cards: [], unreadable: [], complete: true };
+
+describe("finding the wave a restart left running", () => {
   it("returns the highest-seq running record among labelled cards", async () => {
     const b = board(); b.add("a"); b.add("b"); b.add("z");
     await createWavePersister(b.api)(record({ seq: 3 }));
@@ -136,6 +139,7 @@ describe("finding the wave a restart should continue", () => {
     const old = b.tasks.get("b")!; old.logs = encodeWave(record({ seq: 1 }));
     const found = await findActiveWave(b.api);
     expect(found.record!.seq).toBe(3);
+    expect(found.cards).toEqual(["a", "b"]);
     expect(found!.complete).toBe(true);
   });
 
@@ -144,13 +148,44 @@ describe("finding the wave a restart should continue", () => {
     b.add("done", { labels: [waveLabel("w1")], logs: encodeWave(record({ state: "done" })) });
     b.add("liar", { labels: [waveLabel("w9")], logs: encodeWave(record({ id: "w1" })) });
     b.add("plain");
-    expect(await findActiveWave(b.api)).toEqual({ record: null, complete: true });
+    expect(await findActiveWave(b.api)).toEqual(none);
   });
 
-  it("never reads a labelled card whose record cannot be decoded as no wave: the look is incomplete", async () => {
+  it("never reads a labelled card whose record cannot be decoded as no wave: it is named", async () => {
     const b = board();
-    b.add("junk", { labels: [waveLabel("w2")], logs: `${WAVE_MARK}{oops` });
-    expect(await findActiveWave(b.api)).toEqual({ record: null, complete: false });
+    b.add("junk", { title: "Damaged", labels: [waveLabel("w2")], logs: `${WAVE_MARK}{oops` });
+    b.add("newer", { title: "Newer", labels: [waveLabel("w3")], logs: `a trace\n${encodeWave(record({ id: "w3", v: 2 as 1 }))}` });
+    expect(await findActiveWave(b.api)).toEqual({
+      record: null, cards: [], complete: true,
+      unreadable: [{ taskId: "junk", title: "Damaged", label: waveLabel("w2") }, { taskId: "newer", title: "Newer", label: waveLabel("w3") }],
+    });
+    // Beside a wave that can be read, both are reported.
+    b.add("a", { labels: [waveLabel("w1")], logs: encodeWave(record()) });
+    const found = await findActiveWave(b.api);
+    expect(found.record!.id).toBe("w1");
+    expect(found.unreadable).toHaveLength(2);
+  });
+
+  it("does not take a label alone for a wave", async () => {
+    const b = board();
+    b.add("imported", { labels: ["wave:2", "bug"] });
+    b.add("split", { labels: [waveLabel("w1")], logs: "a trace that names [gitpulse-wave] in a line" });
+    expect(await findActiveWave(b.api)).toEqual(none);
+  });
+
+  it("clears a wave that cannot be read on the cards shown, keeping their text, and refuses one that can be read by now", async () => {
+    const b = board();
+    b.add("junk", { labels: ["bug", waveLabel("w2")], logs: `a trace\n${WAVE_MARK}{oops\nmore` });
+    b.add("z");
+    const { unreadable } = await findActiveWave(b.api);
+    await clearUnreadable(b.api, unreadable);
+    expect(b.saves).toEqual(["junk"]);
+    expect(b.tasks.get("junk")).toMatchObject({ labels: ["bug"], logs: `a trace\n> ${WAVE_MARK}{oops\nmore` });
+    expect(await findActiveWave(b.api)).toEqual(none);
+
+    Object.assign(b.tasks.get("junk")!, { labels: [waveLabel("w1")], logs: encodeWave(record()) });
+    await expect(clearUnreadable(b.api, unreadable)).rejects.toThrow(/changed after it was shown/);
+    expect(b.tasks.get("junk")!.labels).toEqual([waveLabel("w1")]);
   });
 
   it("says it looked at only part of the board when a status runs past its page cap", async () => {
@@ -158,6 +193,51 @@ describe("finding the wave a restart should continue", () => {
     for (let i = 0; i < (DISCOVERY_PAGES + 1) * 2; i += 1) b.add(`t${i}`);
     b.add("hit", { labels: [waveLabel("w1")], logs: encodeWave(record()) });
     // The labelled card is past the cap: "none found" is reported as a partial look, never as none.
-    expect(await findActiveWave(b.api)).toEqual({ record: null, complete: false });
+    expect(await findActiveWave(b.api)).toEqual({ ...none, complete: false });
+  });
+});
+
+describe("ending a wave nobody runs", () => {
+  it("takes the mark off the cards that carry it, keeps their other text, and writes to no other card", async () => {
+    const b = board(); b.add("a", { labels: ["bug"], logs: "an agent's paste" }); b.add("b"); b.add("z");
+    await createWavePersister(b.api)(record());
+    b.tasks.get("b")!.labels = [];
+    b.saves.length = 0;
+    const found = await findActiveWave(b.api);
+    expect(found.cards).toEqual(["a"]);
+    await endWave(b.api, stoppedWave(found.record!), found.cards);
+    expect(b.saves).toEqual(["a"]);
+    const a = b.tasks.get("a")!;
+    expect(a.labels).toEqual(["bug"]);
+    expect(a.logs).toContain("an agent's paste");
+    expect(a.logs!.split("\n").filter((l) => l.startsWith(WAVE_MARK))).toHaveLength(1);
+    expect(decodeWave(a.logs)).toMatchObject({ state: "cancelled", seq: 5 });
+    expect(await findActiveWave(b.api)).toEqual(none);
+  });
+});
+
+describe("the label and the mark", () => {
+  it("are the ones the host leaves to Waylode when a task is filed", () => {
+    const intake = readFileSync(new URL("../../../src-tauri/src/workbench/intake.rs", import.meta.url), "utf8");
+    expect(intake).toContain(`const WAVE_LABEL_PREFIX: &str = "${WAVE_LABEL_PREFIX}";`);
+    expect(intake).toContain(`const WAVE_RECORD_MARK: &str = "${WAVE_MARK.trim()}";`);
+  });
+
+  it("are never read from text the host does not refuse", async () => {
+    // The cases the host's test reads too (`intake_tests.rs`).
+    const cases = JSON.parse(readFileSync(new URL("../../../src-tauri/src/workbench/fixtures/wave_marks.json", import.meta.url), "utf8")) as { name: string; field: "labels" | "logs"; text: string; page: boolean; refused: boolean }[];
+    expect(new Set(cases.filter((c) => c.page).map((c) => c.field))).toEqual(new Set(["labels", "logs"]));
+    for (const c of cases) {
+      let read: boolean;
+      if (c.field === "logs") read = decodeWave(c.text.replace("[gitpulse-wave] {}", () => encodeWave(record()))) !== null;
+      else {
+        // A label taken for a wave's makes the page look at the card's record.
+        const b = board();
+        b.add("a", { labels: [c.text], logs: `${WAVE_MARK}{oops` });
+        read = (await findActiveWave(b.api)).unreadable.length > 0;
+      }
+      expect(read, c.name).toBe(c.page);
+      expect(c.refused || !read, c.name).toBe(true);
+    }
   });
 });

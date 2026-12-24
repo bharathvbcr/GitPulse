@@ -475,6 +475,8 @@
   // or repeats a card the reader can already see. Scoped to the pane: another
   // pane's cards are another thread's.
   let onScreen = $state<ReadonlySet<string>>(new Set());
+  /** Cards waiting on the reader: permission requests and the agent's open questions. */
+  const PENDING_PROMPT = '.mavi-approval[data-request], .mavi-question[data-state="open"][data-request]';
   let requestIds = $derived(approvals.map((a) => a.approval?.requestId ?? "").join(","));
   $effect(() => {
     void requestIds;
@@ -492,7 +494,7 @@
         }
         onScreen = new Set(seen);
       });
-      for (const el of paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")) observer.observe(el);
+      for (const el of paneEl.querySelectorAll<HTMLElement>(PENDING_PROMPT)) observer.observe(el);
     });
     return () => {
       cancelled = true;
@@ -533,8 +535,8 @@
   function reviewApproval() {
     if (!paneEl) return;
     const target =
-      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
-      paneEl.querySelector<HTMLElement>(".mavi-approval");
+      [...paneEl.querySelectorAll<HTMLElement>(PENDING_PROMPT)].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
+      paneEl.querySelector<HTMLElement>(PENDING_PROMPT);
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
   }
@@ -745,6 +747,7 @@
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
+          {focused}
           {thread}
           {root}
           {working}

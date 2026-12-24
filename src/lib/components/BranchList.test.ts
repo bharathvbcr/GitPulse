@@ -888,7 +888,7 @@ describe("BranchList orphan creation and force-move menu gating", () => {
     expect(submitBody).toContain("if (createOrphan)");
     expect(submitBody).toContain("askConfirm(");
     expect(submitBody).toContain("repoStore.createOrphanBranch(name, target)");
-    expect(submitBody).toContain("repoStore.createBranch(name)");
+    expect(submitBody).toContain("repoStore.createBranch(name, undefined, target)");
   });
 
   it("gates Move branch to commit… to local non-current branches in the context menu", () => {

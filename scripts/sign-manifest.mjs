@@ -187,7 +187,7 @@ export function buildUpdateMeta({
  *
  * @param {string} filePath
  * @param {string} version
- * @param {(program: string, args: string[], options: object) => { status: number | null, stdout?: string, stderr?: string, error?: Error }} [runner]
+ * @param {(program: string, args: string[], options: { encoding: "utf8", env: NodeJS.ProcessEnv }) => { status: number | null, stdout?: string, stderr?: string, error?: Error }} [runner]
  */
 export function signWithTauriSigner(filePath, version, runner = spawnSync) {
   const cleanVersion = version.replace(/^v/, "");

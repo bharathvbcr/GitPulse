@@ -202,7 +202,7 @@ impl EventFilter {
 
     /// Zero-I/O check: returns `true` when `event` names ONLY ignorable
     /// `<common_dir>` paths — either internal git noise (`*.lock`, `objects/*`,
-    /// `logs/*`, `worktrees/*`, etc., excluding this checkout's own `git_dir`
+    /// `logs/*`, a sibling's index, etc., excluding this checkout's own `git_dir`
     /// state such as `index`/`HEAD`) or loose/remote branch refs that do not
     /// match this worktree's tracked branch, base ref, or repo-wide scope.
     ///

@@ -182,7 +182,7 @@
                 {/if}
               </div>
               <div class="flex items-center gap-1 shrink-0">
-                {#if offer.resumable}
+                {#if offer.resumable || offer.unverified}
                   <button
                     type="button"
                     class="gp-btn"

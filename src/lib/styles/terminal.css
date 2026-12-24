@@ -1,6 +1,14 @@
 /* SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram */
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 
+/* A terminal's rows are shifted by a fraction of a row while it scrolls
+   (terminal/scrollFeel.ts): clip them to the pane. `clip`, as focus or an input
+   method can still scroll a `hidden` box; that one is for WebKit before 16. */
+.xterm .xterm-scrollable-element {
+  overflow: hidden;
+  overflow: clip;
+}
+
 /* xterm.css hard-codes `background-color: #000` on its viewport, with the note
    "On OS X this is required in order for the scroll bar to appear fully
    opaque". That is a black slab under a translucent terminal, and it is the

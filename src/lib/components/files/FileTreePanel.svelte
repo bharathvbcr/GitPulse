@@ -1265,7 +1265,7 @@
     if (!scope) return;
     const repo = scope.repo;
     const untracked = new Set(
-      $repoStore.statuses.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path),
+      statuses.filter((s) => isUntrackedStatusCode(s.status_code)).map((s) => s.path),
     );
     // That set is the repository in front. A worktree shown by override is
     // asked for its own, and nothing is deleted when it cannot say: an

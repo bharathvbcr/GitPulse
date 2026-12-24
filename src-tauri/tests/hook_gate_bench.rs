@@ -57,7 +57,7 @@ fn call(hook: &Path, home: &Path, manvi: &Path, logs: &Path, payload: &str) -> D
         .arg("command-gate")
         .env(waylode_lib::logging::LOG_DIR_ENV, logs)
         .env("HOME", home)
-        .env("GITPULSE_MANVI_BIN", manvi)
+        .env("WAYLODE_MANVI_BIN", manvi)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -101,7 +101,7 @@ fn command_gate_cost_with_and_without_the_app() {
     );
     // The env owner serializes the write and restores it on drop.
     let serial = hermetic_env::env_serial();
-    let _env = hermetic_env::bind_env(&serial).set("GITPULSE_MANVI_BIN", &manvi);
+    let _env = hermetic_env::bind_env(&serial).set("WAYLODE_MANVI_BIN", &manvi);
     let rounds = env_usize("GITPULSE_BENCH_ROUNDS", 7);
     let calls = env_usize("GITPULSE_BENCH_CALLS", 30);
 

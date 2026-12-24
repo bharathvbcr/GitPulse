@@ -187,3 +187,31 @@ fn a_check_that_cannot_run_restores_nothing() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(read(&path), "mine\n");
 }
+
+/// Git takes "the version before the commit that added it" for a deletion.
+#[test]
+fn a_file_without_an_earlier_version_is_left_alone() {
+    // What the file holds, and whether that is staged.
+    for (now, staged) in [("added\n", false), ("edit\n", true), ("edit\n", false)] {
+        let (dir, _) = once_committed("other.txt");
+        let root = dir.path();
+        let file = root.join("new.txt");
+        std::fs::write(&file, "added\n").unwrap();
+        git_in(root, &["add", "new.txt"]);
+        git_in(root, &["commit", "-q", "-m", "add"]);
+        let added = git_text(root, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(&file, now).unwrap();
+        if staged {
+            git_in(root, &["add", "new.txt"]);
+        }
+        let before = git_text(root, &["status", "--porcelain"]).unwrap();
+
+        let root_str = root.to_str().unwrap();
+        let why =
+            GitWriter::restore_file_from_commit(root_str, added.trim(), "new.txt", true, None)
+                .expect_err("there is no earlier version");
+        assert!(why.message().contains("no earlier version"), "{why:?}");
+        assert_eq!(read(&file), now);
+        assert_eq!(git_text(root, &["status", "--porcelain"]).unwrap(), before);
+    }
+}

@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  importThemeFile,
   MAX_THEME_FILE_BYTES,
   exportCurrentTheme,
   importThemeText,
@@ -10,7 +11,7 @@ import {
   themeToPatch,
 } from "./themeFile";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
-import { validateTheme } from "./themeSchema";
+import { THEME_SCHEMA_ID, validateTheme } from "./themeSchema";
 
 function prefs(changes: Partial<AppearancePrefs> = {}): AppearancePrefs {
   return { ...APPEARANCE_DEFAULTS, ...changes };
@@ -197,5 +198,40 @@ describe("themeFileName", () => {
     });
     if (!parsed.ok) throw new Error("fixture");
     expect(themeFileName(parsed.theme)).toBe("my-théme-v2.waylode-theme.json");
+  });
+});
+
+describe("importThemeFile", () => {
+  const named = (name: string, size: number, text = "") =>
+    ({ name, size, text: async () => text, arrayBuffer: async () => new TextEncoder().encode(text).buffer }) as unknown as File;
+
+  it("refuses an oversized archive or JSON file without reading it", async () => {
+    const unread = (name: string) =>
+      ({
+        name,
+        size: 1024 * 1024 * 1024,
+        text: () => Promise.reject(new Error("read")),
+        arrayBuffer: () => Promise.reject(new Error("read")),
+      }) as unknown as File;
+    for (const name of ["big.vsix", "big.json"]) {
+      const result = await importThemeFile(unread(name));
+      expect(result.ok, name).toBe(false);
+      expect(!result.ok && result.reason).toContain("larger than");
+    }
+  });
+
+  it("reads a theme file's text, and reports an archive that is not one", async () => {
+    const theme = JSON.stringify({
+      schema: THEME_SCHEMA_ID,
+      name: "Picked",
+      appearance: "dark",
+      colors: { base: "#0b0e17", accent: "#809eff" },
+    });
+    const good = await importThemeFile(named("picked.waylode-theme.json", theme.length, theme));
+    const direct = importThemeText(theme);
+    expect(good.ok).toBe(true);
+    expect(good).toEqual(direct);
+    const bad = await importThemeFile(named("broken.VSIX", 4, "nope"));
+    expect(bad.ok).toBe(false);
   });
 });

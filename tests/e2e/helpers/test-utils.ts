@@ -98,15 +98,21 @@ export function createFixtureGitRepo(
   git(...commitArgs);
 }
 
+const SCHEMA_VERSIONS = JSON.parse(
+  readFileSync(path.join(PROJECT_ROOT, "packages/shared-contracts/schema-versions/v1.json"), "utf8"),
+);
+
 /**
- * Standard Schema constants defined in PROJECT.md and DevCouncil owner
+ * The schema numbers this tree builds with, read from DevCouncil's vendored
+ * manifest so a re-vendor moves the fixtures with it.
  */
 export const SCHEMA_CONSTANTS = Object.freeze({
-  CURRENT_SCHEMA_VERSION: 29,
-  MIN_READER_SCHEMA_VERSION: 29,
-  DC_STORE_SCHEMA_VERSION: 11,
-  WORKBENCH_SCHEMA_VERSION: 16,
-  EXTRACTION_SCHEMA_VERSION: 99,
+  CURRENT_SCHEMA_VERSION: SCHEMA_VERSIONS.devmap_store.current_schema_version as number,
+  MIN_READER_SCHEMA_VERSION: SCHEMA_VERSIONS.devmap_store.min_reader_schema_version as number,
+  DC_STORE_SCHEMA_VERSION: SCHEMA_VERSIONS.dc_store.schema_version as number,
+  WORKBENCH_SCHEMA_VERSION: SCHEMA_VERSIONS.dc_store.workbench_schema as number,
+  EXTRACTION_SCHEMA_VERSION: Number(SCHEMA_VERSIONS.devmap_formats.extraction_schema_version),
+  CODE_GRAPH_SCHEMA_VERSION: SCHEMA_VERSIONS.devmap_formats.code_graph_schema_version as number,
   ZSTD_MAGIC_HEADER: Buffer.from([0x28, 0xb5, 0x2f, 0xfd]),
 });
 

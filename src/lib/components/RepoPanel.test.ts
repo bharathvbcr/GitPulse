@@ -204,6 +204,15 @@ describe("RepoPanel fetch options bar", () => {
     expect(source).toContain("repoStore.fetch(fetchRemote || undefined, undefined, options)");
   });
 
+  it("offers deepen and unshallow only for a named remote", () => {
+    // `git fetch --all` does not pass depth options on to each remote's fetch.
+    expect(source).toContain('const fetchDepthAvailable = $derived(fetchRemote !== "")');
+    expect(source).toContain("fetchUnshallow || !fetchDepthAvailable ? null : parseFetchDeepen(fetchDeepen)");
+    expect(source).toContain("unshallow: fetchUnshallow && fetchDepthAvailable");
+    expect(source).toContain("disabled={busy !== null || !fetchDepthAvailable || fetchUnshallow}");
+    expect(source).toContain("disabled={busy !== null || !fetchDepthAvailable}");
+  });
+
   it("offers Prune tags only for one remote, and starts with it off and disabled", () => {
     const { body } = render(RepoPanel);
     expect(body).toContain("Choose one remote to prune tags");

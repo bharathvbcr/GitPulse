@@ -65,7 +65,7 @@ function parseReadiness(raw: unknown): TaskReadiness | null {
   return {
     id: raw.id,
     ready: raw.ready,
-    ready_with_subtasks: typeof raw.ready_with_subtasks === "boolean" ? raw.ready_with_subtasks : raw.ready,
+    ready_with_subtasks: typeof raw.ready_with_subtasks === "boolean" ? raw.ready_with_subtasks : false,
     readiness_reason: reason,
     blocked_by: parseLinkedRefs(raw.blocked_by),
     blocking: parseLinkedRefs(raw.blocking),

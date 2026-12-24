@@ -2637,20 +2637,20 @@ describe("repoStore diff selection", () => {
       hunks: [],
     };
     const invoke = makeInvoke({
-      cmd_stage_selective_patch: async () => {
-        calls.push("stage");
+      cmd_stage_selective_patch: async (_cmd, args) => {
+        calls.push(`stage ${args?.indexId}`);
         return undefined as never;
       },
-      cmd_unstage_selective_patch: async () => {
-        calls.push("unstage");
+      cmd_unstage_selective_patch: async (_cmd, args) => {
+        calls.push(`unstage ${args?.indexId}`);
         return undefined as never;
       },
     });
     const { store } = makeStore(invoke);
     await store.openRepo("/r/patch");
-    await store.stageSelectivePatch(patch, true);
-    await store.stageSelectivePatch(patch, false);
-    expect(calls).toEqual(["stage", "unstage"]);
+    await store.stageSelectivePatch(patch, true, "422c2b7");
+    await store.stageSelectivePatch(patch, false, "19ad5dd");
+    expect(calls).toEqual(["stage 422c2b7", "unstage 19ad5dd"]);
   });
 
   it.each([false, true])("bulk staging stays on its originating repository (staged=%s)", async (is_staged) => {
@@ -3494,7 +3494,7 @@ describe("repoStore index and worktree mutations refresh the status facet only",
   it.each([
     ["stageFile", (s: Store) => s.stageFile("a.ts")],
     ["unstageFile", (s: Store) => s.unstageFile("b.ts")],
-    ["stage patch", (s: Store) => s.stageSelectivePatch(patch, true)],
+    ["stage patch", (s: Store) => s.stageSelectivePatch(patch, true, "422c2b7")],
     ["stageAll", (s: Store) => s.stageAll()],
     ["discard", (s: Store) => s.discardChanges("a.ts")],
   ])("mid-merge, %s re-reads the operation and moves the review revision", async (_name, mutate) => {
@@ -3514,8 +3514,8 @@ describe("repoStore index and worktree mutations refresh the status facet only",
   it.each([
     ["stageFile", (s: Store) => s.stageFile("a.ts")],
     ["unstageFile", (s: Store) => s.unstageFile("b.ts")],
-    ["stage patch", (s: Store) => s.stageSelectivePatch(patch, true)],
-    ["unstage patch", (s: Store) => s.stageSelectivePatch(patch, false)],
+    ["stage patch", (s: Store) => s.stageSelectivePatch(patch, true, "422c2b7")],
+    ["unstage patch", (s: Store) => s.stageSelectivePatch(patch, false, "19ad5dd")],
     ["stageAll", (s: Store) => s.stageAll()],
     ["unstageAll", (s: Store) => s.unstageAll()],
     ["discard", (s: Store) => s.discardChanges("a.ts")],
@@ -3560,7 +3560,7 @@ describe("repoStore post-mutation selection refetch", () => {
     await store.selectFileDiff("a.ts");
     expect(diffPaths).toEqual(["a.ts"]);
 
-    await store.stageSelectivePatch(patch, true);
+    await store.stageSelectivePatch(patch, true, "422c2b7");
     // selectFileDiff after refresh is fire-and-forget inside runMutating.
     await flushMicro();
     expect(diffPaths).toEqual(["a.ts", "a.ts"]);

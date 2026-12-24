@@ -536,8 +536,8 @@
   async function submitCreate() {
     const name = createName.trim();
     if (!name) return;
+    const target = repoStore.captureTarget();
     if (createOrphan) {
-      const target = repoStore.captureTarget();
       const confirmed = await askConfirm({
         title: "Create orphan branch?",
         message: `Create and switch to orphan branch "${name}"? Tracked files will be cleared from the working tree and index for a new root commit.`,
@@ -552,7 +552,7 @@
       creating = false;
       return;
     }
-    const outcome = await repoStore.createBranch(name);
+    const outcome = await repoStore.createBranch(name, undefined, target);
     // F14: a failed create keeps the form open and the typed name intact.
     if (!outcome.ok) return;
     createName = "";

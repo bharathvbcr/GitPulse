@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MergeTeardownFailure } from "../branches/mergeTeardown";
 import type { MergeTeardownError } from "../branches/types";
 import {
-  MAX_WAVE_SIZE, clampWaveSize, clampWaves, planBatch, resumeWave, scopesOverlap, startWave,
+  MAX_WAVE_SIZE, clampWaveSize, clampWaves, planBatch, resumeWave, scopesOverlap, startWave, stoppedWave,
   type Candidate, type MainState, type MergeRead, type PostMerge, type RunRead, type Suggestion, type VerdictRead, type WaveDeps, type WaveRecord,
 } from "./waveLaunch";
 
@@ -452,6 +452,58 @@ describe("restart mid-wave", () => {
     expect(done.members[0]!.detail).toMatch(/Interrupted while merging/);
   });
 
+  const resting = (phase: WaveRecord["members"][number]["phase"], over: Partial<WaveRecord["members"][number]> = {}): WaveRecord => ({
+    v: 1, id: "w", repositoryId: "r", n: 1, batchesLeft: 0, batch: 1, state: "running", attempted: ["a"], note: "", seq: 5,
+    members: [{ taskId: "a", title: "Task a", phase, runId: "run-a", requestId: "req-a", cwd: "/wt/a", head: "h0", detail: "", startedAt: 1, ...over }],
+  });
+  const ended = (): Map<string, RunRead> => new Map([["run-a", { state: "exited", exitCode: 0, cwd: "/wt/a", reason: "" }]]);
+
+  it("verifies a task that was ready to merge again, and merges the commit its worktree is at now", async () => {
+    const w = world({ runs: ended() });
+    const done = await (await resumeWave(resting("ready"), w.deps)).finished;
+    expect(w.verifies).toEqual(["a", "a"]);
+    expect(w.persisted.findIndex((r) => r.members[0]!.phase === "verifying")).toBeLessThan(w.persisted.findIndex((r) => r.members[0]!.phase === "merging"));
+    expect([...w.heads]).toEqual([["a", "h1"]]);
+    expect(phases(done)).toEqual({ a: "merged" });
+  });
+
+  it("holds a task that was ready to merge when the verdict reached now is not a pass, or is for another commit", async () => {
+    for (const verdict of [{ state: "failed", stale: false, head: "h1" }, passed("h0"), { ...passed(), stale: true }]) {
+      const w = world({ runs: ended(), verdict: () => verdict });
+      const done = await (await resumeWave(resting("ready", { head: "h1" }), w.deps)).finished;
+      expect(w.merged, JSON.stringify(verdict)).toEqual([]);
+      expect(phases(done)).toEqual({ a: "held" });
+    }
+  });
+
+  it("merges nothing for a task whose recorded run the store does not have, or that did not end well", async () => {
+    for (const phase of ["ready", "verifying"] as const) {
+      const missing = world();
+      expect(phases(await (await resumeWave(resting(phase), missing.deps)).finished)).toEqual({ a: "held" });
+      const failed = world({ runs: new Map([["run-a", { state: "exited", exitCode: 1, cwd: "/wt/a", reason: "" }]]) });
+      expect(phases(await (await resumeWave(resting(phase), failed.deps)).finished)).toEqual({ a: "held" });
+      expect([...missing.merged, ...failed.merged, ...missing.verifies, ...failed.verifies]).toEqual([]);
+    }
+  });
+
+  it("takes the worktree from the run, not from the record", async () => {
+    const w = world({ runs: ended() });
+    const seen: string[] = [];
+    w.deps.headOf = async (cwd) => { seen.push(cwd); return "h1"; };
+    await (await resumeWave(resting("ready", { cwd: "/wt/other" }), w.deps)).finished;
+    expect(new Set(seen)).toEqual(new Set(["/wt/a"]));
+  });
+
+  it("a wave stopped instead of resumed is over, with every unfinished task accounted for", () => {
+    const at = (phase: WaveRecord["members"][number]["phase"]) => stoppedWave(resting(phase, { detail: phase === "verifying_merge" ? "Merged a." : "" })).members[0]!;
+    for (const phase of ["launching", "running", "verifying", "ready"] as const) expect(at(phase)).toMatchObject({ phase: "stopped", detail: expect.stringMatching(/Stopped by the person/) });
+    expect(at("merging")).toMatchObject({ phase: "held", detail: expect.stringMatching(/Interrupted while merging/) });
+    expect(at("verifying_merge")).toMatchObject({ phase: "held", detail: expect.stringMatching(/^Merged a\. The wave was stopped before the merge was re-verified/) });
+    expect(at("merged").phase).toBe("merged");
+    expect(at("held").phase).toBe("held");
+    expect(stoppedWave(resting("ready"))).toMatchObject({ state: "cancelled", seq: 6 });
+  });
+
   it("returns a wave that is not running exactly as it was, doing nothing", async () => {
     const w = world();
     const record: WaveRecord = { v: 1, id: "x", repositoryId: "r", n: 3, batchesLeft: 2, batch: 1, state: "cancelled", members: [], attempted: [], note: "n", seq: 7 };
@@ -714,9 +766,10 @@ describe("adversarial: merge halting and main state", () => {
     await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, first.deps)).finished;
     const ready = first.persisted.find((r) => r.members.some((m) => m.phase === "ready"));
     expect(ready).toBeTruthy();
-    const second = world({ candidates: [[task("a"), task("b")]] });
+    const second = world({ candidates: [[task("a"), task("b")]], runs: first.runs });
     second.deps.mainState = async () => ({ dirty: 0, operation: "merge" });
     const done = await (await resumeWave(structuredClone(ready!), second.deps)).finished;
+    expect(second.verifies.sort()).toEqual(["a", "b"]);
     expect(second.merged).toEqual([]);
     expect(done.members.every((m) => m.phase !== "merged")).toBe(true);
   });
@@ -873,9 +926,10 @@ describe("verifying members together", () => {
     const mid = w.persisted.find((r) => r.members.length === 2 && r.members.every((m) => m.phase === "verifying"));
     expect(mid).toBeTruthy();
     // Resumed from there, the verifications are started again and the wave finishes.
-    const again = world({ candidates: [[task("a"), task("b")]], scopes: { a: ["a"], b: ["b"] } });
+    const again = world({ candidates: [[task("a"), task("b")]], scopes: { a: ["a"], b: ["b"] }, runs: w.runs });
     const done = await (await resumeWave(structuredClone(mid!), again.deps)).finished;
     expect(done.state).toBe("done");
+    expect(again.verifies.slice(0, 2).sort()).toEqual(["a", "b"]);
     expect(again.merged).toEqual(["a", "b"]);
   });
 

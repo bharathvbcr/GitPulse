@@ -12,18 +12,24 @@
 //! Everything here degrades: with no harness installed Waylode still commits,
 //! pushes and rebases, and every unguarded action is reported as unguarded.
 
+pub(crate) mod absence_memo;
 pub(crate) mod anthropic_account;
 pub(crate) mod branch_protection;
 pub(crate) mod claude_key;
 pub use claude_key::declare_headless_key_owner;
+mod git_program;
 pub mod host_command;
+pub(crate) mod host_route;
 pub mod hosted;
+#[cfg(test)]
+pub(crate) mod same_folder;
 // Only the macOS Keychain drivers ask it; its tests run on any Unix.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) mod login_keychain;
 pub mod manvi_use;
 pub mod policy;
 pub mod protocol;
+pub(crate) mod removal;
 pub(crate) mod review;
 mod scratch;
 #[cfg(all(test, unix))]
@@ -37,7 +43,9 @@ mod concurrent_tests;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub(crate) use git_program::{is_git_program, normalized_program};
 pub use host_command::{GateArgv, HostCommand};
+pub(crate) use host_route::{HostRoute, McpTool};
 pub use policy::{
     check_command, check_command_allowing, check_file, render_command, HostScope, PolicyStatus,
     PolicyVerdict,
@@ -116,7 +124,13 @@ pub fn guard_command(repo_path: &str, argv: &[&str]) -> Result<PolicyVerdict, St
 /// [`guard_command`] for a gate closure: judges the whole line `argv` stands
 /// for, whether or not its words name the program.
 pub fn guard_argv(repo_path: &str, argv: &GateArgv<'_>) -> Result<PolicyVerdict, String> {
-    guard_command(repo_path, &argv.full())
+    gated(judge_marked(
+        repo_path,
+        argv.root(repo_path)?,
+        &argv.full(),
+        &[],
+        None,
+    )?)
 }
 
 /// Guards a command while declaring an allowlist for it.
@@ -132,7 +146,7 @@ pub(crate) fn guard_command_allowing(
     argv: &[&str],
     allowed: &[String],
 ) -> Result<PolicyVerdict, String> {
-    judge_command_allowing(repo_path, argv, allowed).and_then(gated)
+    judge_marked(repo_path, repo_path, argv, allowed, None).and_then(gated)
 }
 
 /// [`guard_command`] that hands back the recorded verdict instead of turning a
@@ -149,13 +163,21 @@ pub(crate) fn guard_command_allowing(
 ///
 /// `Err` only when there is no checkout to judge the command under.
 pub fn judge_command(repo_path: &str, argv: &[&str]) -> Result<PolicyVerdict, String> {
-    judge_command_allowing(repo_path, argv, &[])
+    judge_marked(repo_path, repo_path, argv, &[], None)
 }
 
-fn judge_command_allowing(
+/// The one body behind every judged line. `mark` says the line is a command
+/// Waylode built and is about to run; see [`host_route`].
+///
+/// `root` is the checkout the command runs in, which is what the harness judges
+/// it under. `repo_path` is the repository the request is for: it owns the scope
+/// and the ledger row. They differ when a landing works in another checkout.
+fn judge_marked(
     repo_path: &str,
+    root: &str,
     argv: &[&str],
     allowed: &[String],
+    mark: Option<&host_route::Mark<'_>>,
 ) -> Result<PolicyVerdict, String> {
     let command = render_command(argv);
     // Resolved once: the scope this action is judged under and the ledger row
@@ -170,6 +192,7 @@ fn judge_command_allowing(
             &command,
             serde_json::to_string(argv).ok(),
             &refused,
+            mark,
         );
         return Ok(*refused);
     }
@@ -182,11 +205,12 @@ fn judge_command_allowing(
             &command,
             serde_json::to_string(argv).ok(),
             &refused,
+            mark,
         );
         return Ok(refused);
     }
     let verdict = match scope_at(&address) {
-        Ok(scope) => check_command_allowing(repo_path, &command, scope.as_ref(), allowed),
+        Ok(scope) => policy::check_own_command(root, &command, scope.as_ref(), allowed, mark),
         Err(failure) if failure.kind == ScopeFailureKind::Missing => {
             return Err(failure.missing_checkout(&command));
         }
@@ -201,6 +225,7 @@ fn judge_command_allowing(
         &command,
         argv_json,
         &verdict,
+        mark,
     );
     Ok(verdict)
 }
@@ -247,6 +272,17 @@ fn judge_command_allowing(
 /// `hooks::serve_gate`). It is the one body both run, so they cannot disagree
 /// about what a scope is.
 pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str) -> ScopedVerdict {
+    check_command_in_scope_from(lane, repo_path, repo_path, command)
+}
+
+/// [`check_command_in_scope`] for a shell that stands in `cwd`, a folder of the
+/// checkout: a relative `cd` on the line starts there.
+pub(crate) fn check_command_in_scope_from(
+    lane: Lane,
+    repo_path: &str,
+    cwd: &str,
+    command: &str,
+) -> ScopedVerdict {
     if let Some(protected) = command_protected_write_target(repo_path, command) {
         return ScopedVerdict {
             bound: false,
@@ -254,7 +290,7 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
             verdict: protected_agent_write_verdict(command, &protected),
         };
     }
-    if let Some(refused) = branch_protection::gate_shell_command(repo_path, command) {
+    if let Some(refused) = branch_protection::gate_shell_command(cwd, command) {
         return ScopedVerdict {
             bound: false,
             unscoped: None,
@@ -666,7 +702,7 @@ fn is_assignment_word(word: &str) -> bool {
 }
 
 fn is_git_command_word(tok: &ShellToken<'_>) -> bool {
-    !tok.expands && (tok.text == "git" || tok.text.ends_with("/git"))
+    !tok.expands && is_git_program(&tok.text)
 }
 
 fn is_git_dir_env_assignment(word: &str) -> bool {
@@ -690,6 +726,23 @@ fn parse_git_invocation(clause: &str) -> Option<GitInvocation<'_>> {
         c_args,
         dir_overrides,
     })
+}
+
+/// A folder named in a shell line, as the program started from it gets it. Git
+/// Bash on Windows, the shell agents run there, spells `C:\repo` as `/c/repo`
+/// (Cygwin as `/cygdrive/c/repo`) and rewrites it for a native program such as
+/// git; read as it stands it is a folder that does not exist.
+fn shell_dir(dir: &str, windows: bool) -> std::borrow::Cow<'_, str> {
+    if windows {
+        let rest = dir.strip_prefix("/cygdrive").unwrap_or(dir);
+        let mut parts = rest.splitn(3, '/');
+        if let (Some(""), Some(drive), path) = (parts.next(), parts.next(), parts.next()) {
+            if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() {
+                return format!("{drive}:/{}", path.unwrap_or_default()).into();
+            }
+        }
+    }
+    dir.into()
 }
 
 /// `(flag index, value index when separate, value, value expands)` for one `-C` flag.
@@ -729,7 +782,7 @@ fn git_c_args_and_overrides(tokens: &[ShellToken<'_>], at: usize) -> (Vec<GitCAr
                     c_args.push((
                         i,
                         Some(i + 1),
-                        tokens[i + 1].text.clone(),
+                        shell_dir(&tokens[i + 1].text, cfg!(windows)).into_owned(),
                         tokens[i + 1].expands,
                     ));
                     i + 2
@@ -738,7 +791,8 @@ fn git_c_args_and_overrides(tokens: &[ShellToken<'_>], at: usize) -> (Vec<GitCAr
                 }
             }
             opt if opt.starts_with("-C") && opt.len() > 2 => {
-                c_args.push((i, None, opt[2..].to_string(), tok.expands));
+                let dir = shell_dir(&opt[2..], cfg!(windows)).into_owned();
+                c_args.push((i, None, dir, tok.expands));
                 i + 1
             }
             "--git-dir" | "--work-tree" => {
@@ -850,9 +904,10 @@ fn command_position(tokens: &[ShellToken<'_>]) -> usize {
             at += 2;
             continue;
         }
-        if !tok.quoted
-            && (is_assignment_word(&tok.text)
-                || matches!(
+        // By what is written: in `NAME="a b"` the name stands outside the quotes.
+        if is_assignment_word(tok.raw)
+            || (!tok.quoted
+                && matches!(
                     tok.text.as_str(),
                     "if" | "elif"
                         | "while"
@@ -915,10 +970,6 @@ fn locate_git(tokens: &[ShellToken<'_>]) -> Option<usize> {
         j += 1;
     }
     first
-}
-
-fn is_git_text(word: &str) -> bool {
-    word == "git" || word.ends_with("/git")
 }
 
 fn is_dash_c_text(word: &str) -> bool {
@@ -1089,7 +1140,7 @@ fn clause_has_unresolved_git_c(clause: &str, in_script: bool, depth: usize) -> b
                     }
                 }
             }
-            if is_git_text(word) {
+            if is_git_program(word) {
                 if seen_dir_env {
                     return true;
                 }
@@ -1304,7 +1355,22 @@ fn normalize_slash_components(path: &Path) -> Vec<String> {
     parts
 }
 
-fn resolve_existing_prefix_and_tail(path: &Path) -> PathBuf {
+/// Resolves symlinks (including dangling symlinks) component-by-component up to
+/// 40 hops and canonicalizes the deepest existing ancestor so platform aliases
+/// like `/var` vs `/private/var` match consistently.
+pub(crate) fn resolve_existing_prefix_and_tail(path: &Path) -> PathBuf {
+    resolve_existing_prefix_and_tail_inner(path).0
+}
+
+/// Like [`resolve_existing_prefix_and_tail`], but returns `None` if symlink
+/// resolution exceeds the 40-hop limit or a symlink cannot be read, allowing
+/// security-sensitive callers (such as capability grant checks) to fail closed.
+pub(crate) fn resolve_existing_prefix_and_tail_checked(path: &Path) -> Option<PathBuf> {
+    let (resolved, ok) = resolve_existing_prefix_and_tail_inner(path);
+    ok.then_some(resolved)
+}
+
+fn resolve_existing_prefix_and_tail_inner(path: &Path) -> (PathBuf, bool) {
     // Follow symlinks (including dangling symlinks) component-by-component up to 40 hops,
     // then canonicalize the deepest existing ancestor so `/var` vs `/private/var` matches.
     let mut cur = PathBuf::new();
@@ -1327,42 +1393,55 @@ fn resolve_existing_prefix_and_tail(path: &Path) -> PathBuf {
     remaining.reverse();
 
     let mut hops = 0usize;
+    let mut ok = true;
     while let Some(seg) = remaining.pop() {
         if seg == ".." {
-            cur.pop();
+            if cur.as_os_str().is_empty() || cur.ends_with("..") {
+                cur.push("..");
+            } else {
+                cur.pop();
+            }
             continue;
         }
         cur.push(&seg);
         if let Ok(meta) = std::fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() {
                 if hops >= 40 {
+                    ok = false;
                     break;
                 }
-                if let Ok(target) = std::fs::read_link(&cur) {
-                    hops += 1;
-                    if target.is_absolute() {
-                        cur = PathBuf::new();
-                    } else {
-                        cur.pop();
+                match std::fs::read_link(&cur) {
+                    Ok(target) => {
+                        hops += 1;
+                        if target.is_absolute() {
+                            cur = PathBuf::new();
+                        } else {
+                            cur.pop();
+                        }
+                        let mut expanded: Vec<std::ffi::OsString> = target
+                            .components()
+                            .filter_map(|c| match c {
+                                std::path::Component::RootDir => {
+                                    cur.push(std::path::MAIN_SEPARATOR_STR);
+                                    None
+                                }
+                                std::path::Component::Prefix(p) => {
+                                    cur.push(p.as_os_str());
+                                    None
+                                }
+                                std::path::Component::CurDir => None,
+                                std::path::Component::ParentDir => {
+                                    Some(std::ffi::OsString::from(".."))
+                                }
+                                std::path::Component::Normal(s) => Some(s.to_os_string()),
+                            })
+                            .collect();
+                        expanded.reverse();
+                        remaining.extend(expanded);
                     }
-                    let mut expanded: Vec<std::ffi::OsString> = target
-                        .components()
-                        .filter_map(|c| match c {
-                            std::path::Component::RootDir => {
-                                cur.push(std::path::MAIN_SEPARATOR_STR);
-                                None
-                            }
-                            std::path::Component::Prefix(p) => {
-                                cur.push(p.as_os_str());
-                                None
-                            }
-                            std::path::Component::CurDir => None,
-                            std::path::Component::ParentDir => Some(std::ffi::OsString::from("..")),
-                            std::path::Component::Normal(s) => Some(s.to_os_string()),
-                        })
-                        .collect();
-                    expanded.reverse();
-                    remaining.extend(expanded);
+                    // Not followed, but the rest of the path is still walked: a
+                    // caller that ignores `ok` must not lose the segments below.
+                    Err(_) => ok = false,
                 }
             }
         }
@@ -1370,22 +1449,23 @@ fn resolve_existing_prefix_and_tail(path: &Path) -> PathBuf {
 
     let mut tail = Vec::new();
     let mut probe = cur.clone();
-    loop {
+    let resolved = loop {
         if let Ok(canon) = probe.canonicalize() {
             let mut resolved = canon;
             for seg in tail.into_iter().rev() {
                 resolved.push(seg);
             }
-            return resolved;
+            break resolved;
         }
         let Some(name) = probe.file_name().map(|s| s.to_os_string()) else {
-            return cur;
+            break cur;
         };
         tail.push(name);
         if !probe.pop() {
-            return cur;
+            break cur;
         }
-    }
+    };
+    (resolved, ok)
 }
 
 fn components_match_protected_target(
@@ -1867,6 +1947,7 @@ pub(crate) fn guard_file(
                 file_path,
                 None,
                 &verdict,
+                None,
             );
             return gated(verdict);
         }
@@ -1879,6 +1960,7 @@ pub(crate) fn guard_file(
         file_path,
         None,
         &verdict,
+        None,
     );
     gated(verdict)
 }
@@ -1886,6 +1968,7 @@ pub(crate) fn guard_file(
 /// How many file checks [`guard_files`] keeps in flight at once. The sidecar
 /// correlates replies by id, so overlapping calls proceed side by side; the cap
 /// keeps one rename from queueing thousands of requests behind each other.
+#[cfg(test)]
 const GUARD_FILES_CONCURRENCY: usize = 8;
 
 /// Evaluates `op` on each of `files`, one verdict per file, in order — exactly
@@ -1901,6 +1984,7 @@ const GUARD_FILES_CONCURRENCY: usize = 8;
 ///
 /// A scope that cannot be resolved blocks every file alike; that case hands
 /// the list to [`guard_file`] unchanged so its classification is the one used.
+#[cfg(all(test, unix))]
 pub(crate) fn guard_files(
     repo_path: &str,
     files: &[&str],
@@ -1912,6 +1996,7 @@ pub(crate) fn guard_files(
 /// [`guard_files`] with `workers` checks in flight. Production always runs
 /// [`GUARD_FILES_CONCURRENCY`]; the count is a parameter so a test drives the
 /// same concurrent path, not a one-worker stand-in.
+#[cfg(test)]
 fn guard_files_with(
     repo_path: &str,
     files: &[&str],
@@ -1956,6 +2041,7 @@ fn guard_files_with(
             file,
             None,
             &verdict,
+            None,
         );
         verdicts.push(gated(verdict)?);
     }
@@ -1968,6 +2054,7 @@ fn guard_files_with(
 /// Slot `i` holds the result for `files[i]`, or `None` if it was never
 /// claimed. Because files are claimed in order and every worker finishes
 /// before this returns, every slot before the first refusing one is `Some`.
+#[cfg(test)]
 fn judge_in_order<V: Send>(
     files: &[&str],
     workers: usize,
@@ -2335,8 +2422,23 @@ fn record_gate(
     target: &str,
     argv_json: Option<String>,
     verdict: &PolicyVerdict,
+    mark: Option<&host_route::Mark<'_>>,
 ) {
     use crate::ledger::{ActorKind, Draft, Outcome};
+
+    // Which route marked the command, and whether that is what allowed it:
+    // `verdict_json` carries Manvi's own words for the same thing.
+    let detail = mark.map_or_else(
+        || r#"{"phase":"gate"}"#.to_string(),
+        |mark| {
+            serde_json::json!({
+                "phase": "gate",
+                "marked_by": mark.route(),
+                "host_action": verdict.is_host_action(),
+            })
+            .to_string()
+        },
+    );
 
     // A refusal and a gate that could not run are both "this did not happen".
     // `gated` turns each into an `Err`, and the ledger must agree with it —
@@ -2369,7 +2471,7 @@ fn record_gate(
             Outcome::Ok
         }),
         verdict_json: serde_json::to_string(verdict).ok(),
-        detail_json: Some(r#"{"phase":"gate"}"#.to_string()),
+        detail_json: Some(detail),
         ..Default::default()
     });
 }
@@ -2653,21 +2755,15 @@ mod scope_tests {
         }))
     }
 
-    /// `git worktree list` children spawned in `cwd` while `f` ran.
+    /// Worktree listings of `cwd` read while `f` ran, in-process or by git.
     #[cfg(unix)]
     fn family_resolutions<T>(cwd: &str, f: impl FnOnce() -> T) -> (T, usize) {
         let cwd = std::path::Path::new(cwd);
-        let before = crate::engine::process::spawn_log::spawns_in(cwd).len();
+        use crate::engine::worktree::read_log;
+        let listings = || read_log::reads_of(read_log::Kind::Listing, cwd);
+        let before = listings();
         let value = f();
-        let count = crate::engine::process::spawn_log::spawns_in(cwd)
-            .into_iter()
-            .skip(before)
-            .filter(|argv| {
-                argv.windows(2)
-                    .any(|w| w[0] == "worktree" && w[1] == "list")
-            })
-            .count();
-        (value, count)
+        (value, listings() - before)
     }
 
     /// One gated action resolves its worktree family once. The scope lookup

@@ -7,8 +7,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    configured_self_hosted_gitlab_hosts, forge_http_request, is_trusted_gitlab_host,
+    lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind, ForgeNoteReceipt,
+    ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -52,7 +53,14 @@ impl GitLabProvider {
     }
 
     fn auth_token(host: &str) -> Option<zeroize::Zeroizing<String>> {
-        lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
+        // A Keychain token is stored for one host; the environment's is not, so it
+        // goes only to a host the person vouched for.
+        let envs = if is_trusted_gitlab_host(host, &configured_self_hosted_gitlab_hosts()) {
+            GITLAB_TOKEN_ENVS
+        } else {
+            &[]
+        };
+        lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, envs)
     }
 
     fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
@@ -65,7 +73,7 @@ impl GitLabProvider {
         let resp = forge_http_request(Method::GET, url, &headers, None)?;
         if resp.status == 401 || resp.status == 403 {
             return Err(CommandError::from(format!(
-                "GitLab authentication required for {} (HTTP {}). Store a token in Keychain or set GITLAB_TOKEN.",
+                "GitLab authentication required for {} (HTTP {}). Store a token in Keychain or set GITLAB_TOKEN; a self-hosted GitLab must also be listed in WAYLODE_GITLAB_HOSTS.",
                 repo.host, resp.status
             )));
         }
@@ -384,5 +392,27 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn ambient_gitlab_tokens_go_only_to_trusted_hosts() {
+        let serial = crate::test_support::env::env_serial();
+        let _hosts = crate::test_support::env::bind_env(&serial).set("WAYLODE_GITLAB_HOSTS", "");
+        let _token =
+            crate::test_support::env::bind_env(&serial).set("GITLAB_TOKEN", "canary-inert-0000");
+        let _gl_token = crate::test_support::env::bind_env(&serial).set("GL_TOKEN", "");
+        let sent = |host: &str| GitLabProvider::auth_token(host).map(|t| t.to_string());
+
+        assert_eq!(sent("gitlab.untrusted.invalid"), None);
+        assert_eq!(sent("gitlab.com.evil.invalid"), None);
+        assert_eq!(sent("gitlab.com").as_deref(), Some("canary-inert-0000"));
+
+        let _configured = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_GITLAB_HOSTS", "gitlab.corp.example");
+        assert_eq!(
+            sent("GitLab.Corp.Example").as_deref(),
+            Some("canary-inert-0000")
+        );
+        assert_eq!(sent("gitlab.untrusted.invalid"), None);
     }
 }

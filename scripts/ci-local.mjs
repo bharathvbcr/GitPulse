@@ -81,6 +81,8 @@ const CARGO_MANIFEST = "src-tauri/Cargo.toml";
 const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
 // Likewise its own workspace, Cargo.lock and target dir.
 const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
+// The workspace of the four terminal engine crates.
+const TERM_ENGINE_MANIFEST = "crates/waylode-term/Cargo.toml";
 // A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
 const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
 // The workspace of waylode-core-lib and waylode-protocol, with its own Cargo.lock; waylode-vt is excluded from it.
@@ -192,11 +194,40 @@ export const GATES = [
     covers: ["bun run check:release"],
   },
   {
+    id: "suite-lock",
+    name: "Suite lockfile compatibility gate",
+    program: "bun",
+    args: ["run", "check:suite-lock"],
+    covers: ["bun run check:suite-lock"],
+  },
+  {
+    id: "dco",
+    name: "DCO sign-off on this branch's commits",
+    program: "bun",
+    args: ["run", "check:dco"],
+    covers: ["bun run check:dco"],
+    why: "ci.yml passes the pull request's head and base; here the script's defaults (HEAD, origin/main) name the same range",
+  },
+  {
     id: "brand-assets",
     name: "Brand assets parity check",
     program: "bun",
     args: ["run", "check:brand-assets"],
     covers: ["bun run check:brand-assets"],
+  },
+  {
+    id: "perf-docs",
+    name: "Performance docs parity check",
+    program: "bun",
+    args: ["run", "check:perf-docs"],
+    covers: ["bun run check:perf-docs"],
+  },
+  {
+    id: "mcp-docs",
+    name: "MCP docs and links parity check",
+    program: "bun",
+    args: ["run", "check:mcp-docs"],
+    covers: ["bun run check:mcp-docs"],
   },
   {
     id: "docs-parity",
@@ -371,6 +402,34 @@ export const GATES = [
     program: "cargo",
     args: ["test", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
+    id: "term-engine-fmt",
+    name: "Terminal engine crates format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", TERM_ENGINE_MANIFEST, "--all", "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${TERM_ENGINE_MANIFEST} --all -- --check`],
+  },
+  {
+    id: "term-engine-clippy",
+    name: "Terminal engine crates lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", TERM_ENGINE_MANIFEST, "--workspace", "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${TERM_ENGINE_MANIFEST} --workspace --locked --all-targets -- -D warnings`],
+  },
+  {
+    id: "term-engine-tests",
+    name: "Terminal engine crates tests",
+    program: "cargo",
+    args: ["test", "--manifest-path", TERM_ENGINE_MANIFEST, "--workspace", "--locked", "--no-fail-fast", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${TERM_ENGINE_MANIFEST} --workspace --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
+    id: "term-engine-rebuild",
+    name: "Terminal engine module rebuilt and compared",
+    program: "node",
+    args: ["scripts/build-term-wasm.mjs", "--check", "--rebuild"],
+    covers: ["node scripts/build-term-wasm.mjs --check --rebuild"],
   },
   {
     id: "vt-fmt",

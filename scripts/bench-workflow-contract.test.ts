@@ -181,24 +181,29 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(tier2).toMatch(/runs-on:\s*\[self-hosted,\s*macOS,\s*ARM64,\s*dedicated-macos-aarch64\]/);
     expect(tier2).toMatch(/GITPULSE_BENCH_RUNNER_CLASS:\s*dedicated-macos-aarch64/);
 
-    // Full mode (no --smoke on standard cargo bench loop), tight 1.35x ratio + --strict-new.
+    // Full mode (no --smoke on standard cargo bench loop), tight 1.35x ratio + per-metric resource gates + --strict-new.
     expect(tier2).toMatch(/node scripts\/bench-manifest\.mjs --group standard --platform macos/);
-    expect(tier2).toMatch(/node scripts\/bench-compare\.mjs[^\n]*--ratio 1\.35[^\n]*--strict-new/);
+    expect(tier2).toMatch(
+      /node scripts\/bench-compare\.mjs[^\n]*--ratio 1\.35[^\n]*--cpu-ratio [0-9.]+[^\n]*--rss-ratio [0-9.]+[^\n]*--disk-ratio [0-9.]+[^\n]*--strict-new/,
+    );
 
-    // Live footprint soak + reproducible competitor parity, fleet competitor, and startup harnesses.
+    // Live footprint soak + reproducible competitor parity and startup harnesses.
     expect(tier2).toMatch(/node scripts\/bench-idle-soak\.mjs --live-footprint/);
     expect(tier2).toMatch(/node scripts\/bench-competitor-parity\.mjs/);
-    expect(tier2).toMatch(/node scripts\/bench-fleet-competitor\.mjs[^\n]*--tool git-town[^\n]*--json[^\n]*--markdown/);
     expect(tier2).toMatch(/node scripts\/bench-startup\.mjs/);
 
-    // Pinned plain-Git OSS competitor (`git-town`) with SHA-256 verification and interleaved adapter env var.
+    // Pinned plain-Git OSS competitor (`git-town`) with SHA-256 verification and native Rust interleaved runner env vars.
     expect(tier2).toMatch(/git-town_macos_arm_64\.tar\.gz/);
     expect(tier2).toMatch(/shasum -a 256 -c -/);
-    expect(tier2).toMatch(/GITPULSE_BENCH_COMPETITOR_CMD="node \$PWD\/scripts\/bench-fleet-competitor\.mjs --tool git-town"/);
+    expect(tier2).toMatch(/GITPULSE_BENCH_COMPETITOR_TOOL="git-town"/);
+    expect(tier2).toMatch(/GITPULSE_BENCH_COMPETITOR_JSON="\$WAYLODE_DEDICATED_REPORTS_DIR\/fleet_competitor_oss\.json"/);
+    expect(tier2).toMatch(/GITPULSE_BENCH_COMPETITOR_MD="\$WAYLODE_DEDICATED_REPORTS_DIR\/fleet_competitor_oss\.md"/);
+    expect(tier2).not.toMatch(/bench-fleet-competitor\.mjs/);
+    expect(tier1).not.toMatch(/GITPULSE_BENCH_COMPETITOR_TOOL/);
     expect(tier1).not.toMatch(/GITPULSE_BENCH_COMPETITOR_CMD/);
     expect(tier1).not.toMatch(/bench-fleet-competitor\.mjs/);
 
-    // Dedicated baseline exists, covers all 33 benches, and has time_gated: true rows.
+    // Dedicated baseline exists, covers all 34 benches, and has time_gated: true rows.
     const dedicatedPath = path.join(REPO_ROOT, "src-tauri/benches/baselines/dedicated-macos-aarch64.json");
     expect(existsSync(dedicatedPath), "dedicated-macos-aarch64.json must be committed").toBe(true);
     const dedicated = JSON.parse(readFileSync(dedicatedPath, "utf8"));

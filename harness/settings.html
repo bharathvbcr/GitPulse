@@ -221,6 +221,12 @@
           { id: "register:claude", kind: "register", agent: "claude", title: "Register with Claude Code", target: "claude plugin list --json", state: "done", detail: "The gitpulse@gitpulse plugin already provides the server.", commands: [] },
           { id: "register:codex", kind: "register", agent: "codex", title: "Register with Codex", target: "codex mcp add gitpulse", state: "blocked", detail: "gitpulse is registered with a different command.", commands: codexCommands },
         ],
+        // The backend writes the prompt (agent_connect.rs `build_setup_prompt`); the panel only copies it.
+        setup_prompt: [
+          "Help me connect Waylode's MCP server to my coding agents.",
+          "- waylode-mcp: /Applications/GitPulse.app/Contents/MacOS/gitpulse-mcp",
+          "   - Claude Code: run `claude plugin list --json`.",
+        ].join("\n"),
       });
       window.__gpConnect = { applies: 0, plans: 0, linked: false };
       localStorage.removeItem("gitpulse_ai_model");
@@ -527,6 +533,13 @@
                 { id: "camera", label: "Camera", reason: "Waylode never captures video or photos." },
               ],
             };
+          }
+          if (cmd === "cmd_turn_checkpoint_settings" || cmd === "cmd_turn_checkpoint_settings_save") {
+            return { enabled: args?.enabled ?? false, supported: true };
+          }
+          // ClaimGuardSettingsView (commands/app.rs): both guards ask by default.
+          if (cmd === "cmd_claim_guard_settings" || cmd === "cmd_claim_guard_settings_save") {
+            return { shared_checkout_guard: "ask", cross_worktree_claim_guard: "ask", ...args?.settings };
           }
           if (cmd === "cmd_list_trusted_repositories") return [];
           // tool_config.rs answers Vec<CustomLauncherProfile>; none are configured here.
@@ -1025,7 +1038,7 @@
           tab("appearance").click();
           await wait(60);
           requestManviFocus("steward");
-          await wait(500);
+          await until(() => document.activeElement === stewardCard && inView(stewardCard), 8000);
           check("requestManviFocus('steward') opens Settings → Agents and focuses the steward card", !panel("agents").hidden && document.activeElement === stewardCard && inView(stewardCard) && stewardCard.classList.contains("gp-focus-flash") && get(manviFocusRequest) === null);
           await wait(1500);
 
@@ -1041,7 +1054,7 @@
           check("the linked card is scrolled into view", inView(model));
           check("the linked card wears the focus flash", model.classList.contains("gp-focus-flash"));
           check("the request is consumed so it cannot fire twice", get(manviFocusRequest) === null);
-          await wait(1500);
+          await until(() => !model.classList.contains("gp-focus-flash"), 8000);
           check("the flash clears by itself", !model.classList.contains("gp-focus-flash"));
 
           // A second request while the dialog is already open.
@@ -1108,13 +1121,22 @@
           check("a search that leaves one group on a page drops its bar", !panel("agents").hidden && pillBar() === null);
           await typeSearch("");
           check("clearing the search brings the bar back", pills().length >= 5);
-          tab("updates").click();
+          tab("mods").click();
           await wait(60);
           check("a page that is one group has no bar", !pillBar());
+          tab("updates").click();
+          await wait(60);
+          const licences = document.querySelector('[data-setting="licences"] details');
+          licences.querySelector("summary").click();
+          for (let waited = 0; !licences.querySelector("[data-licences]") && waited < 3000; waited += 50) await wait(50);
+          check("the licences of what Waylode is built from can be read in the app", () => ["Tauri", "Stencil Labs, Inc.", "Christopher Jeffrey", "Permission is hereby granted"].every((part) => licences.querySelector("[data-licences]")?.textContent.includes(part)));
           tab("terminal").click();
           await wait(400);
-          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Font & scrollback|Input & rendering");
-          check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input"].every((id) =>
+          // The Browser card is for macOS, so it has a pill only where its row is shown.
+          const browserRow = [...panel("terminal").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "terminal-browser");
+          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|")
+            === ["Dock & new tab", "Font & scrollback", "Input & rendering", ...(browserRow && !browserRow.hidden ? ["Browser"] : [])].join("|"));
+          check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input", "terminal-browser"].every((id) =>
             [...panel("terminal").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === id)?.querySelector(".gp-card"))));
           await typeSearch("voiceover");
           check("a search for one Terminal card shows only that card", !panel("terminal").hidden
@@ -1132,7 +1154,7 @@
           requestManviFocus("model");
           check("a request while closed stays pending", get(manviFocusRequest) === "model");
           await open(true);
-          await wait(500);
+          await until(() => document.activeElement === document.getElementById("manvi-section-model"), 8000);
           check("opening with a pending request lands on its card", !panel("agents").hidden && document.activeElement === document.getElementById("manvi-section-model"));
           await open(false);
           check("closing clears the flash", document.querySelectorAll(".gp-focus-flash").length === 0);

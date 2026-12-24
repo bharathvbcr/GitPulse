@@ -7,8 +7,8 @@ node node_modules/vite/bin/vite.js --config vite.config.ts --host 127.0.0.1 --po
 ```
 
 Open `http://127.0.0.1:5197/harness/conflicts.html` for the interactive preview.
-Add `?theme=light` for light mode or `?check=1` to run 95 browser regressions.
-The checks must report **95/95**, with no crashes or unconfigured IPC calls,
+Add `?theme=light` for light mode or `?check=1` to run 97 browser regressions.
+The checks must report **97/97**, with no crashes or unconfigured IPC calls,
 in `window.__gpResult` and the visible result badge. A missing result is not a pass.
 
 The harness mounts the production component and uses explicit IPC fixtures.

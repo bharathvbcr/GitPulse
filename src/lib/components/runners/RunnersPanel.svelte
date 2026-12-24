@@ -138,7 +138,11 @@
   let vmHourlyCents = $state<string | number | null>("");
   let teardownConfirmId = $state<string | null>(null);
 
+  /** Switching repositories starts a new read; an older one must not draw over it. */
+  let refreshTicket = 0;
+
   async function refreshAll() {
+    const ticket = ++refreshTicket;
     loading = true;
     error = null;
     try {
@@ -149,6 +153,7 @@
         getProvisionStatus(),
         getCloudVmsConfig(),
       ]);
+      if (ticket !== refreshTicket) return;
       status = nextStatus;
       runners = nextRunners;
       sessions = nextSessions;
@@ -166,9 +171,10 @@
         budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
       }
     } catch (err) {
+      if (ticket !== refreshTicket) return;
       error = formatError(err);
     } finally {
-      loading = false;
+      if (ticket === refreshTicket) loading = false;
     }
     // After the rest has rendered: the approvals read asks ssh about every approved host.
     void refreshApprovals();

@@ -311,10 +311,9 @@ fn main_file_freelist(conn: &Connection) -> Result<i64> {
 /// which is when the profile is busiest, and the file it is asked about can be
 /// several gigabytes.
 fn header_freelist(path: &std::path::Path) -> Result<i64> {
-    use std::io::Read;
     let mut header = [0u8; 40];
-    std::fs::File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
+    open_kept(path)
+        .and_then(|file| read_start(&file, &mut header))
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::UnexpectedEof {
                 Error::invalid("main database header is shorter than 40 bytes")
@@ -325,6 +324,63 @@ fn header_freelist(path: &std::path::Path) -> Result<i64> {
     let mut raw = [0u8; 4];
     raw.copy_from_slice(&header[36..40]);
     Ok(i64::from(u32::from_be_bytes(raw)))
+}
+
+/// A descriptor of the database at `path` that is never closed.
+///
+/// POSIX locks belong to the process and the file: closing any descriptor of the
+/// database would drop the locks of every connection this process has on it, and
+/// another process could then remove the WAL those connections are still using.
+/// So each database is opened here once and held until the process ends. The key
+/// is the file, not its name: a database replaced at the same path is opened
+/// afresh, and one that is held cannot have its identity reused.
+#[cfg(unix)]
+fn open_kept(path: &std::path::Path) -> std::io::Result<std::sync::Arc<std::fs::File>> {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Arc, Mutex, PoisonError};
+    /// A process works with a handful of profiles. Past this the count is
+    /// refused, as it is for a file that cannot be read.
+    const MAX_KEPT: usize = 64;
+    type Kept = Vec<((u64, u64), Arc<std::fs::File>)>;
+    static KEPT: Mutex<Kept> = Mutex::new(Vec::new());
+
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let meta = std::fs::metadata(path)?;
+    let wanted = (meta.dev(), meta.ino());
+    if let Some((_, file)) = kept.iter().find(|(key, _)| *key == wanted) {
+        return Ok(Arc::clone(file));
+    }
+    if kept.len() >= MAX_KEPT {
+        return Err(std::io::Error::other(format!(
+            "this process already holds {MAX_KEPT} databases open to read their headers"
+        )));
+    }
+    let file = Arc::new(std::fs::File::open(path)?);
+    // The name may have moved to another file since it was asked about. Whichever
+    // file was opened is kept: from here on, no path may close it.
+    let key = file
+        .metadata()
+        .map_or(wanted, |meta| (meta.dev(), meta.ino()));
+    kept.push((key, Arc::clone(&file)));
+    Ok(file)
+}
+
+/// Windows locks belong to the handle that took them, so closing this one
+/// releases nothing.
+#[cfg(not(unix))]
+fn open_kept(path: &std::path::Path) -> std::io::Result<std::sync::Arc<std::fs::File>> {
+    std::fs::File::open(path).map(std::sync::Arc::new)
+}
+
+/// Positioned, because the kept descriptor is shared.
+#[cfg(unix)]
+fn read_start(file: &std::fs::File, buf: &mut [u8]) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, 0)
+}
+
+#[cfg(not(unix))]
+fn read_start(mut file: &std::fs::File, buf: &mut [u8]) -> std::io::Result<()> {
+    std::io::Read::read_exact(&mut file, buf)
 }
 
 #[cfg(test)]
@@ -365,5 +421,98 @@ mod tests {
         let answer = header_freelist(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(answer.unwrap(), 42);
+    }
+
+    #[cfg(unix)]
+    const PROBE_DB: &str = "DC_STORE_LOCK_PROBE_DB";
+
+    /// The child half of the lock test below: a process never conflicts with
+    /// its own locks, so another one has to ask. Ignored, so it is never run as
+    /// a test of its own.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "child process for the lock test in this module"]
+    fn probe_process() {
+        let Some(db) = std::env::var_os(PROBE_DB) else {
+            return;
+        };
+        let refused = |sql: &str| {
+            let conn = Connection::open(&db).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            conn.execute_batch(sql).is_err()
+        };
+        let writer = refused("BEGIN IMMEDIATE;");
+        // Exclusive locking before the first read keeps the WAL index in heap
+        // memory, so `-shm` is never consulted: only the SHARED lock on the
+        // database itself can refuse this.
+        let exclusive =
+            refused("PRAGMA locking_mode=EXCLUSIVE; SELECT count(*) FROM sqlite_master;");
+        println!("PROBE writer_refused={writer} exclusive_refused={exclusive}");
+    }
+
+    #[cfg(unix)]
+    fn seen_by_another_process(db: &std::path::Path) -> String {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workbench::compaction::tests::probe_process",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(PROBE_DB, db)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout
+            .split("PROBE ")
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .unwrap_or_else(|| {
+                panic!(
+                    "the probe printed nothing: {stdout} {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })
+            .to_string()
+    }
+
+    /// Closing any descriptor of a file drops every POSIX lock the process has
+    /// on it. The header is read exactly when a checkpoint is blocked, so when
+    /// other connections, often of this process, are using the database.
+    #[cfg(unix)]
+    #[test]
+    fn reading_the_header_keeps_the_locks_of_a_live_connection() {
+        const HELD: &str = "writer_refused=true exclusive_refused=true";
+        let dir = scratch("locks");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(1);
+             BEGIN IMMEDIATE; INSERT INTO t VALUES(2);",
+        )
+        .unwrap();
+        assert_eq!(seen_by_another_process(&db), HELD, "before the read");
+        for _ in 0..2 {
+            main_file_freelist(&conn).unwrap();
+        }
+        assert_eq!(seen_by_another_process(&db), HELD, "after the read");
+        conn.execute_batch("COMMIT").unwrap();
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database that was replaced at the same path is a different file, and
+    /// the count published for it must be its own.
+    #[test]
+    fn a_replaced_file_is_read_afresh() {
+        let (path, next) = (scratch("replaced"), scratch("replacement"));
+        std::fs::write(&path, header_with_freelist(7)).unwrap();
+        assert_eq!(header_freelist(&path).unwrap(), 7);
+        std::fs::write(&next, header_with_freelist(9)).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        assert_eq!(header_freelist(&path).unwrap(), 9);
+        let _ = std::fs::remove_file(&path);
     }
 }

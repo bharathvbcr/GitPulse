@@ -172,3 +172,23 @@ describe("copyImageBlob", () => {
     expect(written[0]["image/png"]).toBe(blob);
   });
 });
+
+describe("copying a picture that fails to render", () => {
+  it("leaves no unhandled rejection when the clipboard never reads the picture", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const clipboard = { write: vi.fn(async () => {}) };
+      class Item {
+        constructor(readonly items: Record<string, unknown>) {}
+      }
+      const failing = Promise.reject(new Error("render failed"));
+      await copyImageBlob(failing, "image/png", { clipboard, ClipboardItemCtor: Item });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(clipboard.write).toHaveBeenCalledTimes(1);
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+});

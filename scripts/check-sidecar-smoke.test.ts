@@ -13,9 +13,11 @@ import {
   checkManviContracts,
   checkSchemaManifest,
   goModReplaceDirectives,
+  manifestContradictions,
   readVendoredWorkbenchSchema,
 } from "./check-sidecar-smoke.mjs";
 import { readVendoredSchema } from "./check-vendor-schema.mjs";
+import { computeManifestDigest } from "../packages/shared-contracts/index.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(REPO, "scripts", "check-sidecar-smoke.mjs");
@@ -115,6 +117,7 @@ replace (
     );
     expect(checkSchemaManifest(okPath, store, workbench).ok).toBe(true);
 
+    // Old on purpose: numbers no vendored crate writes any more.
     const stalePath = path.join(dir, "stale.json");
     writeFileSync(
       stalePath,
@@ -191,6 +194,7 @@ exit 1`,
       "utf8",
     );
 
+    // Old on purpose, here and in the fake devmap below: both must be refused.
     const badManifest = path.join(dir, "v1.json");
     writeFileSync(
       badManifest,
@@ -269,6 +273,43 @@ exit 1`,
     const result = checkManviContracts(manviRoot);
     expect(result.ok).toBe(false);
     expect(result.errors.join("\n")).toContain("packages/shared-contracts/manifest.json");
+  });
+
+  describe("the contract manifests of two versions", () => {
+    const manifest = (files: Record<string, string>, change: object = {}) => {
+      const doc = { package: "@bharathvbcr/shared-contracts", version: "1.0.0", files };
+      return JSON.stringify({ ...doc, digest: computeManifestDigest(doc), ...change });
+    };
+    const [a, b, c] = ["a", "b", "c"].map((digit) => digit.repeat(64));
+    const manvi = manifest({ "one.json": a, "two.json": b });
+
+    test("agree when they list the same, also under another version", () => {
+      expect(manifestContradictions(manvi, manifest({ "one.json": a, "two.json": b }, { version: "9.0.0" }))).toEqual([]);
+    });
+
+    test("agree when there are more contracts here", () => {
+      expect(manifestContradictions(manvi, manifest({ "one.json": a, "two.json": b, "new/v1.json": c }))).toEqual([]);
+    });
+
+    test("contradict each other when one is missing here", () => {
+      expect(manifestContradictions(manvi, manifest({ "one.json": a, "new/v1.json": c }))).toEqual(["two.json is missing here"]);
+    });
+
+    test("contradict each other when one is different", () => {
+      expect(manifestContradictions(manvi, manifest({ "one.json": a, "two.json": c }))).toEqual([
+        `two.json local sha256=${c} != Manvi sha256=${b}`,
+      ]);
+    });
+
+    test("are refused when Manvi's cannot be trusted or read", () => {
+      const local = manifest({ "one.json": a });
+      expect(manifestContradictions(manifest({ "one.json": a }, { digest: c }), local)).toEqual([
+        "Manvi's digest is not that of the files it lists",
+      ]);
+      expect(manifestContradictions(manifest({}), local)).toEqual(["Manvi's lists no files"]);
+      expect(manifestContradictions("{", local)[0]).toMatch(/^not JSON/);
+      expect(manifestContradictions(manifest({ "one.json": a }, { package: "other" }), local)[0]).toMatch(/^package /);
+    });
   });
 
   test("CLI --manvi-root passes on parity and fails on serve schema or manifest drift", () => {

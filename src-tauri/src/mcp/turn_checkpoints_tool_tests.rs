@@ -147,3 +147,98 @@ fn the_arguments_are_bounded_at_the_wire() {
         );
     }
 }
+
+/// A restore that cannot happen is refused before anything is judged, so the
+/// harness never allows, and the ledger never records, a restore over unsaved
+/// work.
+#[cfg(unix)]
+#[test]
+fn a_restore_is_checked_before_it_is_judged() {
+    use crate::harness::host_route::tests::sent::{recorder, requests, HOST_ACTION};
+    let serial = crate::harness::sidecar::test_serial();
+    let harness = tempfile::tempdir().unwrap();
+    let binary =
+        crate::harness::sidecar::bind_test_binary(&serial, recorder(harness.path(), HOST_ACTION));
+    let repo = git_repo();
+    let path = repo.path().to_str().unwrap().to_string();
+    crate::test_support::trust_repo(repo.path());
+    write(repo.path(), "seed.txt", "seed\n");
+    git_in(repo.path(), &["add", "seed.txt"]);
+    git_in(repo.path(), &["commit", "-q", "-m", "seed"]);
+    write(repo.path(), "seed.txt", "checkpoint\n");
+    let taken = take(&path, 50_000_000);
+    assert_eq!(taken.outcome, tc::CaptureOutcome::Captured, "{taken:?}");
+    let listed =
+        handle_tool_call("waylode_turn_checkpoints", &json!({ "repo_path": path })).expect("list");
+    let checkpoint = listed["checkpoints"][0]["ref_name"]
+        .as_str()
+        .expect("ref")
+        .to_string();
+    write(repo.path(), "seed.txt", "unsaved\n");
+
+    let restore = |args: Value| {
+        let mut call = json!({ "repo_path": path });
+        call.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        handle_tool_call("waylode_checkpoint_restore", &call)
+    };
+    for refused in [
+        json!({ "checkpoint_ref": checkpoint }),
+        json!({ "checkpoint_ref": "refs/gitpulse/turns/none/1" }),
+        json!({ "checkpoint_ref": "refs/heads/main" }),
+        json!({ "checkpoint_ref": checkpoint, "worktree_path": harness.path() }),
+    ] {
+        let answer = restore(refused.clone());
+        assert!(answer.is_err(), "{refused}: {answer:?}");
+        assert!(requests(harness.path()).is_empty(), "{refused} was judged");
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("seed.txt")).unwrap(),
+        "unsaved\n"
+    );
+
+    // Forced, it reaches the gate as anybody's command would: without Waylode's
+    // words, so the real harness refuses it.
+    drop(binary);
+    let refusing = tempfile::tempdir().unwrap();
+    {
+        let _refusing = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder(
+                refusing.path(),
+                r#"{"action":"deny","rule":"command.git_read_argument","severity":"hard","reason":"no","target":"","task_id":"","demoted":""}"#,
+            ),
+        );
+        let answer = restore(json!({ "checkpoint_ref": checkpoint, "force": true }));
+        let said = answer.expect_err("forcing is a person's to do");
+        assert!(
+            said.contains(crate::harness::host_route::FORCE_IN_APP),
+            "{said}"
+        );
+    }
+    let forced = requests(refusing.path());
+    assert_eq!(forced.len(), 1, "{forced:?}");
+    assert!(forced[0].get("host_argv").is_none(), "{forced:?}");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("seed.txt")).unwrap(),
+        "unsaved\n"
+    );
+    let _binary = crate::harness::sidecar::bind_test_binary(
+        &serial,
+        harness.path().join("manvi").to_string_lossy(),
+    );
+
+    git_in(repo.path(), &["checkout", "-q", "--", "seed.txt"]);
+    restore(json!({ "checkpoint_ref": checkpoint })).expect("a clean tree is restored");
+    let judged = requests(harness.path());
+    assert_eq!(judged.len(), 1, "{judged:?}");
+    assert_eq!(
+        judged[0]["host_argv"],
+        json!(["git", "read-tree", "--reset", "-u", checkpoint])
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("seed.txt")).unwrap(),
+        "checkpoint\n"
+    );
+}

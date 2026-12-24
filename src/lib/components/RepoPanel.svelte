@@ -147,7 +147,11 @@
   const fetchPruneTags = $derived(pruneTagsTicked && fetchRemote !== "");
   let fetchDeepen = $state("");
   let fetchUnshallow = $state(false);
-  const parsedFetchDeepen = $derived(fetchUnshallow ? null : parseFetchDeepen(fetchDeepen));
+  // `git fetch --all` drops depth options instead of passing them to each remote.
+  const fetchDepthAvailable = $derived(fetchRemote !== "");
+  const parsedFetchDeepen = $derived(
+    fetchUnshallow || !fetchDepthAvailable ? null : parseFetchDeepen(fetchDeepen),
+  );
   const fetchDeepenInvalid = $derived(parsedFetchDeepen === "invalid");
   let autoFetchOn = $state(false);
   let autoFetchMinutes = $state(DEFAULT_AUTO_FETCH_MINUTES);
@@ -303,7 +307,7 @@
       tags: fetchTags,
       prune_tags: fetchPruneTags,
       deepen: fetchUnshallow ? null : parsedFetchDeepen,
-      unshallow: fetchUnshallow,
+      unshallow: fetchUnshallow && fetchDepthAvailable,
     };
     if (fetchPruneTags) {
       const confirmed = await confirmPruneTags();
@@ -680,11 +684,12 @@
             disabled={busy !== null || fetchRemote === ""}
             onchange={(next) => {
               pruneTagsTicked = next;
+              if (armed?.kind === "prune-tags") armed = null;
               if (next) fetchPrune = true;
             }}
           />
         </span>
-        <label class="inline-flex items-center gap-1" title="Deepen a shallow repository by N commits (--deepen).">
+        <label class="inline-flex items-center gap-1" title={fetchDepthAvailable ? "Deepen a shallow repository by N commits (--deepen)." : "Choose one remote to deepen its history."}>
           Deepen
           <input
             type="text"
@@ -694,14 +699,14 @@
             aria-label="Deepen commit count"
             aria-invalid={fetchDeepenInvalid ? "true" : undefined}
             bind:value={fetchDeepen}
-            disabled={busy !== null || fetchUnshallow}
+            disabled={busy !== null || !fetchDepthAvailable || fetchUnshallow}
           />
         </label>
-        <span title="Convert a shallow repository into a full clone (--unshallow).">
+        <span title={fetchDepthAvailable ? "Convert a shallow repository into a full clone (--unshallow)." : "Choose one remote to fetch its full history."}>
           <Checkbox
             label="Unshallow"
-            checked={fetchUnshallow}
-            disabled={busy !== null}
+            checked={fetchUnshallow && fetchDepthAvailable}
+            disabled={busy !== null || !fetchDepthAvailable}
             onchange={(next) => {
               fetchUnshallow = next;
               if (next) fetchDeepen = "";

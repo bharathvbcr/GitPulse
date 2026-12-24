@@ -20,9 +20,10 @@ pub mod serve;
 pub mod viz;
 
 pub use cli::{
-    build, doctor, is_build_in_flight, preview, preview_many, preview_path_eligible, refresh,
-    resolve_binary, status as cli_status, BuildOutcome, CliStatus, DevmapLookup, DoctorReport,
-    PreviewFileResult, PreviewOutcome, PREVIEW_DEBOUNCE,
+    build, doctor, is_build_in_flight, merge_queue_plan as cli_merge_queue_plan, preview,
+    preview_many, preview_path_eligible, refresh, resolve_binary, status as cli_status,
+    BuildOutcome, CliStatus, DevmapLookup, DoctorReport, PreviewFileResult, PreviewOutcome,
+    MERGE_QUEUE_PLAN_DEADLINE, PREVIEW_DEBOUNCE,
 };
 #[cfg(feature = "gui")]
 pub use diagnostics::set_app_handle as set_build_progress_handle;
@@ -44,6 +45,7 @@ pub use repo_map::{
     load_repo_map, parse_repo_map, repo_map_path, CapMeta, LivenessMeta, PreferredDeadLists,
     RepoMapDocument, RepoMapLoad, RepoMapSubsystem,
 };
+pub use serve::MergeQueuePlanRequest;
 pub use viz::{
     code_graph_path, load_code_graph_viz, load_map_preview, GraphVizKind, GraphVizLoad,
     DEFAULT_VIZ_MAX_NODES,

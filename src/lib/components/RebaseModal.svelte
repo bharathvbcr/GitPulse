@@ -59,6 +59,7 @@
   const repoGeneration = $derived($repoStore.generation);
   const defaultBranch = $derived($repoStore.defaultBranch);
 
+  const branchesStore = repoStore.branches;
   const branchOptions = $derived.by(() => {
     const seen = new Set<string>();
     const ordered: string[] = [];
@@ -70,10 +71,10 @@
       }
     };
     add(defaultBranch);
-    for (const branch of $repoStore.branches) {
+    for (const branch of $branchesStore) {
       if (!branch.is_remote) add(branch.name);
     }
-    for (const branch of $repoStore.branches) {
+    for (const branch of $branchesStore) {
       if (branch.is_remote) add(branch.name);
     }
     return ordered;

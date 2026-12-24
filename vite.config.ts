@@ -331,6 +331,8 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(appVersion()),
     __APP_BUILD_ID__: JSON.stringify(buildStamp.id),
   },
+  // The terminal worker (`src/lib/terminal/rust/worker.ts`) imports modules.
+  worker: { format: "es" },
   build: {
     // Pinned to Vite 8's own default ("baseline-widely-available") so a Vite
     // upgrade cannot silently raise the oldest webview that parses the bundle:

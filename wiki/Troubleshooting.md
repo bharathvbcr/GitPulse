@@ -97,6 +97,10 @@ Waylode has no approval for that repository: it is not approved, not inside a tr
 
 A terminal or agent session was refused because a directory on the checkout's path can be written by other users, so the path could be pointed at a different directory after the repository was approved. Approving the repository again changes nothing: remove group and other write access from that directory (`chmod go-w <directory>`), or set its sticky bit. On Linux a group-write bit alone is not the cause when the directory's group is your own private group (Ubuntu's `umask 002` default); if it still appears on such a directory, the group is not provably yours alone (another member or account has it, the account is served by a directory service, or `/etc/passwd` or `/etc/group` could not be read), and the fix is the same.
 
+## Git says `unknown repository extension found` and names `relativeworktrees`
+
+That Git is older than 2.48. With Git 2.48 or newer, creating a worktree in Waylode sets `extensions.relativeWorktrees` on the repository, and it stays after the worktree is removed. Update the older Git, or [undo the setting](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ZERO_COPY_AGENTIC_WORKTREES.md#relative-worktree-links-and-older-git) with the newer one.
+
 ## Manvi is not installed
 
 Settings shows "Manvi is not installed" with **Set up Manvi**, which builds Manvi from source with Go (Settings → Agents → Manvi policy). Until then Git actions run without policy checks. No published Manvi release is pinned yet (v0.0.5 links an older dc-store).

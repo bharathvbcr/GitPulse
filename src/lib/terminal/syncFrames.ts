@@ -152,6 +152,8 @@ function createScanner() {
   let count = 0;
   let sync = false;
   let blockOpen = false;
+  /** The escape being read has an intermediate byte, so its final byte does not name RIS. */
+  let escIntermediate = false;
 
   function beginCsi(at: number) {
     mode = CSI;
@@ -218,6 +220,7 @@ function createScanner() {
         if (b === ESC) {
           mode = ESCAPE;
           seqStart = at;
+          escIntermediate = false;
           continue;
         }
         if (b === CAN || b === SUB) {
@@ -231,9 +234,19 @@ function createScanner() {
             if (b === 0x5b) beginCsi(seqStart);
             else if (b >= 0x20 && b <= 0x2f) {
               // ESC intermediate: the sequence goes on.
+              escIntermediate = true;
             } else if (b < 0x20 || b === 0x7f) {
               // A control executes and the escape goes on.
-            } else mode = GROUND;
+            } else {
+              mode = GROUND;
+              // RIS (ESC c) resets every DEC private mode in xterm
+              // (CoreService.reset), 2026 included: the block is over. The
+              // host's screen replay begins with one.
+              if (b === 0x63 && !escIntermediate && blockOpen) {
+                blockOpen = false;
+                onEffect("close", seqStart < 0 ? 0 : seqStart);
+              }
+            }
             break;
           case CSI: {
             if (b < 0x20 || b === 0x7f) break; // executes or is ignored; the sequence goes on
