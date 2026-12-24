@@ -42,6 +42,7 @@ export function mirrorRustRows(): void {
         await this.load(top, top + this.rows);
         rows.dataset.top = String(top);
         const { width, height } = this.dimensions.css.cell;
+        rows.dataset.cell = `${width}x${height}`;
         while (rows.childElementCount > this.rows) rows.lastElementChild?.remove();
         while (rows.childElementCount < this.rows) rows.append(document.createElement("div"));
         [...rows.children].forEach((row, i) => {

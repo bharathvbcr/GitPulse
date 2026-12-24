@@ -5750,7 +5750,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             written = [];
             let typed = "", moved = 0;
             // Work that the hand-over has to wait for, so that it takes a while.
-            void output(shell, "漢\x1b[99999b".repeat(600));
+            await output(shell, "漢\x1b[99999b".repeat(600));
             interfaceStore.setTerminalScreenReader(true);
             const field = () => front().querySelector("textarea.xterm-helper-textarea");
             for (let i = 0; i < 4000 && moved < 40; i += 1) {
@@ -5909,18 +5909,32 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             for (let i = 3; i < data.length; i += 4) if (data[i] > 64) count += 1;
             return count;
           };
+          /** Whether the picture is a screen of M: 190 cells with at least a fifth of each inked. A screen of dots, or one line, has far less. */
+          const dark = () => {
+            const [width, height] = (pane()?.querySelector(".xterm-rows")?.dataset.cell ?? "").split("x").map(Number);
+            const canvas = pane()?.querySelector("canvas");
+            const scale = canvas?.clientWidth ? canvas.width / canvas.clientWidth : 1;
+            return ink() > 190 * width * height * scale * scale * 0.2;
+          };
           let round = 0;
-          /** Shows each terminal in turn and prints a full screen to it, dark and light by turns: those whose picture did not get it. */
+          /** Whether the screen each terminal was last given was one of M. */
+          const wasDark = new Map();
+          /**
+           * Shows each terminal in turn and prints a full screen to it, dark and light by turns: those whose picture did not get it.
+           * What it held must be drawn before the next screen is printed, and the next screen is told from it by how much is inked,
+           * not by a change from whatever the canvas had at that moment: a canvas shown again keeps its last picture until the worker draws.
+           */
           const standing = async (some) => {
             round += 1;
             const still = [];
             for (const id of some) {
               const shown = await show(id);
-              await until(() => ink() > 0, 3000);
+              const held = await until(() => ink() > 0 && dark() === (wasDark.get(id) ?? false), 3000);
               const before = ink();
               printTo(id, `\x1b[2J\x1b[H${id} before the view, round ${round}${`\r\n${(round % 2 ? "M" : ".").repeat(38)}`.repeat(5)}`);
-              const drawn = await until(() => round % 2 ? ink() > before * 1.3 : ink() < before * 0.7, 3000);
-              if (!shown || !drawn || pane().dataset.engine !== "rust") still.push([id, shown, drawn, pane()?.dataset.engine, before, ink()]);
+              const drawn = await until(() => ink() > 0 && dark() === !!(round % 2), 3000);
+              wasDark.set(id, !!(round % 2));
+              if (!shown || !held || !drawn || pane().dataset.engine !== "rust") still.push([id, shown, held, drawn, pane()?.dataset.engine, before, ink()]);
             }
             return still;
           };
