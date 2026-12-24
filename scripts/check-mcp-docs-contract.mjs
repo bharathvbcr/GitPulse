@@ -57,6 +57,7 @@ export const DEFAULT_COUNT_TRACKED_FILES = [
 const IGNORED_DIRS = new Set([".git", "node_modules", "target", "dist", "build"]);
 const SKILL_TEXT_EXTS = new Set([".md", ".json", ".txt", ".yaml", ".yml"]);
 
+/** @param {string} value */
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -64,6 +65,9 @@ function escapeRegExp(value) {
 /**
  * Word-boundary match for a tool name: rejects identifier characters ([A-Za-z0-9_])
  * immediately before or after the token.
+ *
+ * @param {string} text
+ * @param {string} token
  */
 export function hasWholeToken(text, token) {
   const pattern = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(token)}(?![A-Za-z0-9_])`);
@@ -72,6 +76,8 @@ export function hasWholeToken(text, token) {
 
 /**
  * Parse canonical MCP tool names and counts from the schema snapshot.
+ *
+ * @param {string} snapshotPath
  */
 export function loadCanonicalTools(snapshotPath) {
   const raw = readFileSync(snapshotPath, "utf8");
@@ -92,10 +98,17 @@ export function loadCanonicalTools(snapshotPath) {
 /**
  * Recursively collect files matching an extension predicate from a list of
  * relative files or directories.
+ *
+ * @param {string} rootDir
+ * @param {string[]} entries
+ * @param {Set<string> | null} [allowedExts] every extension when absent
+ * @returns {string[]}
  */
 export function collectFiles(rootDir, entries, allowedExts) {
+  /** @type {string[]} */
   const results = [];
 
+  /** @param {string} absPath */
   function walk(absPath) {
     if (!existsSync(absPath)) return;
     const stat = statSync(absPath);
@@ -122,8 +135,13 @@ export function collectFiles(rootDir, entries, allowedExts) {
 
 /**
  * Verify every canonical tool appears with word boundaries in at least one file.
+ *
+ * @param {string[]} tools
+ * @param {Array<{ absPath: string, content: string }>} fileRecords
+ * @returns {string[]}
  */
 export function checkToolCoverage(tools, fileRecords) {
+  /** @type {string[]} */
   const missing = [];
   for (const tool of tools) {
     const found = fileRecords.some((rec) => hasWholeToken(rec.content, tool));
@@ -137,10 +155,15 @@ export function checkToolCoverage(tools, fileRecords) {
 /**
  * Strip fenced code blocks line-by-line while preserving line numbers (replacing
  * fenced lines with empty strings).
+ *
+ * @param {string} content
+ * @returns {string[]}
  */
 export function maskFencedCodeLines(content) {
   const lines = content.split(/\r?\n/);
+  /** @type {string[]} */
   const output = new Array(lines.length);
+  /** @type {{ char: string, len: number } | null} */
   let activeFence = null;
 
   for (let i = 0; i < lines.length; i++) {
@@ -174,15 +197,19 @@ export function maskFencedCodeLines(content) {
 /**
  * Strip inline backtick code spans from a single Markdown line so code examples
  * do not trigger link checks.
+ *
+ * @param {string} line
  */
 function stripInlineCodeSpans(line) {
   return line.replace(/(`+)[^`]*?\1/g, (match) => " ".repeat(match.length));
 }
 
+/** @param {string} target */
 function isExternalTarget(target) {
   return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target) || target.startsWith("//");
 }
 
+/** @param {string} rawTarget */
 function normalizeLinkTarget(rawTarget) {
   let target = rawTarget.trim();
   if (target.startsWith("<") && target.endsWith(">")) {
@@ -200,8 +227,12 @@ function normalizeLinkTarget(rawTarget) {
 /**
  * Check all relative Markdown links in a file, skipping fenced code blocks and
  * inline code spans, and URL-decoding percent-encoded paths.
+ *
+ * @param {{ rootDir: string, absPath: string, content: string }} input
+ * @returns {Array<{ file: string, line: number, target: string, resolved: string }>}
  */
 export function checkRelativeLinksInFile({ rootDir, absPath, content }) {
+  /** @type {Array<{ file: string, line: number, target: string, resolved: string }>} */
   const broken = [];
   const relFile = path.relative(rootDir, absPath);
   const fileDir = path.dirname(absPath);
@@ -249,6 +280,7 @@ export function checkRelativeLinksInFile({ rootDir, absPath, content }) {
   return broken;
 }
 
+/** @param {string} line */
 function isHistoricalOrDoNotSayLine(line) {
   // Preserve historical v0.2.0-beta.1 (66 gitpulse_* tools) notes.
   if (/\bv?0\.2\.0-beta\.1\b/i.test(line) || /\bbeta\.1\b/i.test(line)) {
@@ -266,6 +298,15 @@ function isHistoricalOrDoNotSayLine(line) {
 
 /**
  * Detect stale MCP tool counts in tracked documentation files.
+ *
+ * @param {{
+ *   rootDir: string,
+ *   trackedFiles: string[],
+ *   total: number,
+ *   waylodeCount: number,
+ *   devmapCount: number,
+ * }} input
+ * @returns {Array<{ file: string, line: number, found: string, expected: string }>}
  */
 export function checkStaleToolCounts({
   rootDir,
@@ -274,6 +315,7 @@ export function checkStaleToolCounts({
   waylodeCount,
   devmapCount,
 }) {
+  /** @type {Array<{ file: string, line: number, found: string, expected: string }>} */
   const issues = [];
 
   for (const relPath of trackedFiles) {
