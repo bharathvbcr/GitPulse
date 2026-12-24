@@ -1526,10 +1526,19 @@ pub(crate) struct StreamingChild {
     child: std::process::Child,
     guard: crate::procguard::Registration,
     reaped: bool,
-    _permit: super::gate::SpawnPermit<'static>,
+    permit: super::gate::SpawnPermit<'static>,
 }
 
 impl StreamingChild {
+    /// Lets this child's owner start further children while it runs: the
+    /// child keeps its concurrency slot but no longer counts against the
+    /// background class cap (see `SpawnPermit::release_class_share`). For a
+    /// stream whose owner spawns one-shot commands beside it, and holds at
+    /// most one such stream at a time.
+    pub(crate) fn release_class_share(&mut self) {
+        self.permit.release_class_share();
+    }
+
     pub(crate) fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
         self.child.stdin.take()
     }
@@ -1630,7 +1639,7 @@ pub(crate) fn spawn_streaming(
             child,
             guard,
             reaped: false,
-            _permit: permit,
+            permit,
         }),
         Err(err) => {
             if !is_cancellation(&err) {

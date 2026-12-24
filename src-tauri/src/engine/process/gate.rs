@@ -1846,6 +1846,36 @@ pub(super) struct SpawnPermit<'a> {
     background: bool,
 }
 
+impl SpawnPermit<'_> {
+    /// Stops counting this permit against the background class cap while it
+    /// keeps its concurrency slot. A no-op for a permit of any other class,
+    /// and for one that already gave its share back.
+    ///
+    /// For a long-lived child whose owner has to start further children while
+    /// it runs. Where the cap is one (a host of three cores or fewer), a
+    /// background thread holding such a child could never start another: the
+    /// only holder of the class share was itself, so the nested spawn waited
+    /// out its whole deadline. The child still occupies a slot under the
+    /// overall limit and has spent its rate token, so the host is bounded as
+    /// before; what widens is the background class, by the number of children
+    /// released this way. Call it only for a child whose owner bounds how many
+    /// it holds (the land queue: one stream per rebuild).
+    pub(super) fn release_class_share(&mut self) {
+        if !std::mem::take(&mut self.background) {
+            return;
+        }
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.background = state.background.saturating_sub(1);
+        drop(state);
+        // A background waiter may have been held back by this share alone.
+        self.gate.released.notify_all();
+    }
+}
+
 impl Drop for SpawnPermit<'_> {
     fn drop(&mut self) {
         let mut state = self
