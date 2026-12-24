@@ -123,12 +123,12 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(libSrc).toMatch(/ri_phys_footprint/);
   });
 
-  it("enforces Cargo.toml manifest parity across all 33 benchmarks with zero hardcoded BENCHES list", () => {
+  it("enforces Cargo.toml manifest parity across all 34 benchmarks with zero hardcoded BENCHES list", () => {
     expect(workflow).not.toMatch(/^\s+BENCHES:/m);
     expect(workflow).toContain("node scripts/bench-manifest.mjs");
 
     const manifest = parseBenchManifest(CARGO_TOML_PATH);
-    expect(manifest.length).toBe(33);
+    expect(manifest.length).toBe(34);
 
     const rsFiles = readdirSync(BENCHES_DIR)
       .filter((f) => f.endsWith(".rs"))
@@ -143,11 +143,11 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
 
     const linuxBenches = discoverBenches({ manifestPath: CARGO_TOML_PATH, platform: "linux" });
     const macosBenches = discoverBenches({ manifestPath: CARGO_TOML_PATH, platform: "macos" });
-    expect(linuxBenches.length).toBe(32);
-    expect(macosBenches.length).toBe(33);
+    expect(linuxBenches.length).toBe(33);
+    expect(macosBenches.length).toBe(34);
   });
 
-  it("enables --strict-new in Tier 1 and covers 32 Linux benches + 33 counter-only macOS benches", () => {
+  it("enables --strict-new in Tier 1 and covers 33 Linux benches + 34 counter-only macOS benches", () => {
     const tier1Block = workflow.slice(0, workflow.indexOf("benches-dedicated-macos:"));
     expect(tier1Block).toMatch(/node scripts\/bench-compare\.mjs[^\n]*--strict-new/);
 
@@ -198,7 +198,7 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(tier1).not.toMatch(/GITPULSE_BENCH_COMPETITOR_CMD/);
     expect(tier1).not.toMatch(/bench-fleet-competitor\.mjs/);
 
-    // Dedicated baseline exists, covers all 33 benches, and has time_gated: true rows.
+    // Dedicated baseline exists, covers all 34 benches, and has time_gated: true rows.
     const dedicatedPath = path.join(REPO_ROOT, "src-tauri/benches/baselines/dedicated-macos-aarch64.json");
     expect(existsSync(dedicatedPath), "dedicated-macos-aarch64.json must be committed").toBe(true);
     const dedicated = JSON.parse(readFileSync(dedicatedPath, "utf8"));

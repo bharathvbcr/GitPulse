@@ -436,8 +436,13 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 524 with cmd_resolve_repo_paths_batch (the boot coordinator's one-call path resolution).
     // 525 with cmd_research_runtime_status (unified research runtime status snapshot).
     // 525 with cmd_set_task_planned_symbols (structured dc-store planned_symbols write endpoint).
+    // 536 with cmd_land_queue_status, cmd_host_load_history,
+    // cmd_fetch_prune_tags_preview, the repository config and exclude-file commands
+    // (cmd_list_repo_config, cmd_set_repo_config, cmd_unset_repo_config,
+    // cmd_read_git_exclude, cmd_write_git_exclude), cmd_force_move_branch and
+    // cmd_create_orphan_branch: 526 + 10.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(526);
+    expect(found.size).toBe(536);
     expect(found.has("cmd_research_runtime_status")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);

@@ -162,6 +162,16 @@ export const GATES = [
     covers: ['bun run check:fixture-authors "$TIP" "$BASE"'],
   },
   {
+    // ci.yml's dco job checks a pull request's range and skips every other
+    // event; with no arguments the script checks HEAD against origin/main,
+    // which is the range a pull request from this checkout would be held to.
+    id: "dco",
+    name: "DCO 1.1 sign-off on unpushed commits",
+    program: "bun",
+    args: ["run", "check:dco"],
+    covers: ['bun run check:dco "$TIP" "$BASE"'],
+  },
+  {
     id: "ipc-contract",
     name: "IPC command contract",
     program: "bun",
@@ -190,11 +200,32 @@ export const GATES = [
     covers: ["bun run check:release"],
   },
   {
+    id: "suite-lock",
+    name: "Suite lockfile compatibility",
+    program: "bun",
+    args: ["run", "check:suite-lock"],
+    covers: ["bun run check:suite-lock"],
+  },
+  {
     id: "brand-assets",
     name: "Brand assets parity check",
     program: "bun",
     args: ["run", "check:brand-assets"],
     covers: ["bun run check:brand-assets"],
+  },
+  {
+    id: "perf-docs",
+    name: "Performance docs parity check",
+    program: "bun",
+    args: ["run", "check:perf-docs"],
+    covers: ["bun run check:perf-docs"],
+  },
+  {
+    id: "mcp-docs",
+    name: "MCP docs and links parity check",
+    program: "bun",
+    args: ["run", "check:mcp-docs"],
+    covers: ["bun run check:mcp-docs"],
   },
   {
     id: "docs-parity",
