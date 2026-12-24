@@ -123,6 +123,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook notify session_start",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "WorktreeCreate": [

@@ -4505,6 +4505,29 @@ describe("repoStore stash actions", () => {
     expect(outcome.ok).toBe(false);
     expect(outcome.error).toContain("Refresh the stash list");
   });
+
+  it("clears the list as it was shown and brings back one backup", async () => {
+    const calls: unknown[] = [];
+    const answer = (output: unknown) =>
+      (async (cmd: string, args?: Record<string, unknown>) => {
+        calls.push([cmd, args]);
+        return { policy: null, output };
+      }) as InvokeFn;
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_stash_clear: answer({ count: 2, backup: "refs/b" }),
+        cmd_stash_bring_back: answer({ count: 2 }),
+      }),
+    );
+    await store.openRepo("/r/a");
+    const entries = ["aaaa", "bbbb"].map((oid, index) => ({ ...entry, oid, index }));
+    expect((await store.stashClear(entries)).output).toEqual({ count: 2, backup: "refs/b" });
+    expect((await store.stashBringBack("refs/b")).output).toEqual({ count: 2 });
+    expect(calls).toEqual([
+      ["cmd_stash_clear", { repoPath: "/r/a", expectedOids: ["aaaa", "bbbb"] }],
+      ["cmd_stash_bring_back", { repoPath: "/r/a", reference: "refs/b" }],
+    ]);
+  });
 });
 
 describe("repoStore live-update health", () => {
@@ -5211,6 +5234,11 @@ describe("repoStore mutation targets", () => {
       };
     const invoke = makeInvoke({
       cmd_discard_changes: track("cmd_discard_changes"),
+      cmd_discard_changes_batch: track("cmd_discard_changes_batch"),
+      cmd_preview_clean_untracked: async (_c, args) => {
+        calls.push({ cmd: "cmd_preview_clean_untracked", repoPath: String(args?.repoPath) });
+        return ["u1.txt", "u2.txt"] as never;
+      },
       cmd_restore_file_from_commit: track("cmd_restore_file_from_commit"),
       cmd_reset: track("cmd_reset"),
       cmd_delete_branch: track("cmd_delete_branch"),
@@ -5284,6 +5312,11 @@ describe("repoStore mutation targets", () => {
   it.each([
     ["discardChanges", (s: Mutating, t: never) => s.discardChanges("f", t), "cmd_discard_changes"],
     [
+      "discardChangesBatch",
+      (s: Mutating, t: never) => s.discardChangesBatch([{ path: "f1", kind: "new", token: "1" }], t),
+      "cmd_discard_changes_batch",
+    ],
+    [
       "restoreFileFromCommit",
       (s: Mutating, t: never) => s.restoreFileFromCommit("a".repeat(40), "f", false, t),
       "cmd_restore_file_from_commit",
@@ -5304,6 +5337,33 @@ describe("repoStore mutation targets", () => {
     expect(await pending).toBe(true);
     await run(store, target as never);
     expect(calls).toEqual([{ cmd, repoPath: "/r/a" }]);
+  });
+
+  it("previewDiscard and discardChangesBatch send the shown files to the captured checkout", async () => {
+    const ipcCalls: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const file = { path: "a b.txt", kind: "new" as const, token: "1" };
+    const invoke = makeInvoke({
+      cmd_preview_discard: async (cmd, args) => {
+        ipcCalls.push({ cmd, args });
+        return { checkout: "/r/a", files: [file], left: [] } as never;
+      },
+      cmd_discard_changes_batch: async (cmd, args) => {
+        ipcCalls.push({ cmd, args });
+        return { policy: { status: "allowed", checked: true }, output: { discarded: 1 } } as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/a");
+    const target = store.captureTarget()!;
+    await store.openRepo("/r/b");
+
+    const plan = await store.previewDiscard(true, target);
+    const outcome = await store.discardChangesBatch(plan.files, target);
+    expect(outcome.output).toEqual({ discarded: 1 });
+    expect(ipcCalls).toEqual([
+      { cmd: "cmd_preview_discard", args: { repoPath: "/r/a", newOnly: true } },
+      { cmd: "cmd_discard_changes_batch", args: { repoPath: "/r/a", files: [{ path: "a b.txt", token: "1" }] } },
+    ]);
   });
 
   it("an Undo created after a delete restores into the originating repository", async () => {
@@ -5756,6 +5816,51 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
     expect(await store.worktreeMergeTeardown({ worktreePath: "/w", targetBranch: null, squash: false, expectedTip: "x" }, a)).toMatchObject({ ok: false, refused: true });
     expect(await store.removeWorktree("/w", false, null)).toMatchObject({ ok: false, refused: true });
     expect(sent).toEqual([]);
+  });
+
+  it("moveWorktree and repairWorktree send to the target repository, journal by kind, and refuse closed tabs", async () => {
+    const action = vi.spyOn(harnessStore, "recordAction");
+    const { store } = makeStore(makeInvoke({
+      cmd_move_worktree: record("cmd_move_worktree"),
+      cmd_repair_worktree: record("cmd_repair_worktree"),
+    }));
+    await store.openRepo("/r/a");
+    const a = store.captureTarget()!;
+    await store.openRepo("/r/b");
+    expect((await store.moveWorktree("/w/old", "/w/new", a, true)).ok).toBe(true);
+    const links = { moved: null, getsGitFile: ["/w/x"] };
+    const byHand = { moved: { recorded: "/w/old", now_at: "/w/new" }, getsGitFile: [] };
+    expect((await store.repairWorktree(links, a, true)).ok).toBe(true);
+    expect((await store.repairWorktree(byHand, a, true)).ok).toBe(true);
+    expect(sent).toEqual([
+      { cmd: "cmd_move_worktree", args: { repoPath: "/r/a", sourcePath: "/w/old", destinationPath: "/w/new" } },
+      { cmd: "cmd_repair_worktree", args: { repoPath: "/r/a", ...links } },
+      { cmd: "cmd_repair_worktree", args: { repoPath: "/r/a", ...byHand } },
+    ]);
+    const kinds = action.mock.calls.map(([entry]) => entry.kind);
+    expect(kinds).toEqual(expect.arrayContaining(["worktree-move", "worktree-repair"]));
+
+    await store.closeTab(a.tabId);
+    expect(await store.moveWorktree("/w/old", "/w/new", a, true)).toMatchObject({ ok: false, refused: true });
+    expect(await store.repairWorktree(links, a, true)).toMatchObject({ ok: false, refused: true });
+    expect(sent).toHaveLength(3);
+  });
+
+  it("auto-fetch follows a worktree to its new folder", async () => {
+    const done = { policy: null, output: { moved: [{ from: "/w/old", to: "/w/new" }], not_followed: [] } };
+    const answer = (async () => done) as InvokeFn;
+    const { store } = makeStore(makeInvoke({ cmd_move_worktree: answer, cmd_repair_worktree: answer }));
+    await store.openRepo("/r/a");
+    const a = store.captureTarget()!;
+    for (const relocate of [
+      () => store.moveWorktree("/w/old", "/w/new", a, true),
+      () => store.repairWorktree({ moved: { recorded: "/w/old", now_at: "/w/new" }, getsGitFile: [] }, a, true),
+    ]) {
+      store.setAutoFetch("/w/old", { enabled: true, minutes: 15 });
+      expect((await relocate()).ok).toBe(true);
+      expect(store.autoFetchSetting("/w/old")).toBeNull();
+      expect(store.autoFetchSetting("/w/new")).toEqual({ enabled: true, minutes: 15 });
+    }
   });
 
   it("handled keeps a failure off the session's error banner, while it is still returned and journalled as failed", async () => {

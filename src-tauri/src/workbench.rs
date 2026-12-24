@@ -48,6 +48,7 @@ pub(crate) mod process_birth;
 pub(crate) mod rate_governor;
 mod receipts;
 mod reconcile;
+pub(crate) use reconcile::AttemptsIn;
 pub(crate) mod retention;
 pub mod review;
 mod send_to_agent;
@@ -287,7 +288,17 @@ impl WorkbenchState {
     /// MCP call has no channel for, and a stale claim must not make the app
     /// unable to remove a worktree.
     pub(crate) fn refuse_if_in_use(&self, worktree_path: &str) -> Result<(), String> {
-        self.refuse_if_run_working_in(worktree_path)?;
+        self.refuse_if_in_use_before(worktree_path, "removing")
+    }
+
+    /// [`Self::refuse_if_in_use`] for `doing` ("moving") the worktree: any of it
+    /// takes the folder away from whoever works there.
+    pub(crate) fn refuse_if_in_use_before(
+        &self,
+        worktree_path: &str,
+        doing: &str,
+    ) -> Result<(), String> {
+        self.refuse_if_run_working_in(worktree_path, doing)?;
         let target = std::path::Path::new(worktree_path);
         let target = target
             .canonicalize()
@@ -299,7 +310,7 @@ impl WorkbenchState {
         match crate::sysload::procscan::processes_using(&target) {
             Ok(pids) if pids.is_empty() => Ok(()),
             Ok(pids) => Err(format!(
-                "{} still using this worktree ({}). Close {} before removing the worktree.",
+                "{} still using this worktree ({}). Close {} before {doing} the worktree.",
                 if pids.len() == 1 { "A process is" } else { "Processes are" },
                 crate::terminal::foreground::describe_pids(&pids),
                 if pids.len() == 1 { "it" } else { "them" },
@@ -314,7 +325,7 @@ impl WorkbenchState {
     /// it, naming the run and its task. "Working" is what run reconciliation
     /// would keep: a held run that is not provably over. A profile that does
     /// not exist yet has no runs, and is not created by asking.
-    pub(crate) fn refuse_if_run_working_in(&self, worktree_path: &str) -> Result<(), String> {
+    fn refuse_if_run_working_in(&self, worktree_path: &str, doing: &str) -> Result<(), String> {
         let exists = self
             .profile_path()
             .map_err(|e| {
@@ -334,7 +345,7 @@ impl WorkbenchState {
         match reconcile::working_in(self, &target) {
             Ok(None) => Ok(()),
             Ok(Some((run, why))) => Err(format!(
-                "Task run {} for \"{}\" is still working in this worktree ({}). Stop it, or wait for it to finish, before removing the worktree.",
+                "Task run {} for \"{}\" is still working in this worktree ({}). Stop it, or wait for it to finish, before {doing} the worktree.",
                 run["id"].as_str().unwrap_or("?"),
                 run["task_title"].as_str().unwrap_or("an untitled task"),
                 why.trim_end_matches('.'),
@@ -380,6 +391,20 @@ impl WorkbenchState {
                 run["task_title"].as_str().unwrap_or("an untitled task"),
             )),
         }
+    }
+
+    /// Whether a task attempt is recorded in `worktree_path`, in any state. An
+    /// error is no answer: not every attempt could be read.
+    pub(crate) fn attempts_in(&self, worktree_path: &str) -> Result<AttemptsIn, String> {
+        let words = |error: WorkbenchError| error.message;
+        if !self.profile_path().map_err(words)?.exists() {
+            return Ok(AttemptsIn::None);
+        }
+        let target = std::path::Path::new(worktree_path);
+        let target = target
+            .canonicalize()
+            .unwrap_or_else(|_| target.to_path_buf());
+        reconcile::attempts_in(self, &target).map_err(words)
     }
 
     /// The limit the next preparation passes to the store.

@@ -422,6 +422,8 @@ Read options:
 Send options:
   --child <session-id>        Child session id (or pass as positional arg)
   --input <text>              Plain-text input (ANSI escapes and NUL refused)
+  --key <name>                A named key instead of input; ctrl+c alone is sent
+                              while a dialog is open or a person is typing
   --newline | --no-newline    Append trailing newline (default: true)
 
 Close options:
@@ -1248,32 +1250,24 @@ fn call_repo_path(call: &waylode_lib::terminal::orchestrate::OrchestrateCall) ->
 fn dispatch_term_call(
     call: waylode_lib::terminal::orchestrate::OrchestrateCall,
 ) -> Result<serde_json::Value, String> {
+    // The terminal family the person turned off in `tools.json` is off here too.
+    if let Some(refusal) = waylode_lib::tool_config::mcp_tool_refusal(call.tool_name()) {
+        return Err(refusal);
+    }
     waylode_lib::repository_trust::require(std::path::Path::new(call_repo_path(&call)))
         .map_err(|e| e.into_message())?;
-    #[cfg(target_os = "macos")]
-    {
-        static NEXT_TERM_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let profile = waylode_lib::path_layout::runtime_dir()
-            .ok_or_else(|| "GitPulse's profile directory is unknown (no HOME)".to_string())?;
-        let owner = waylode_lib::desktop::instance::reach_owner(
-            &profile,
-            std::time::Duration::from_secs(2),
-        )
-        .ok_or_else(|| {
-            "GitPulse is not running, so there is no terminal orchestrator to reach".to_string()
-        })?;
-        let seq = NEXT_TERM_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let req_id = format!("hook-term-{}-{seq}", std::process::id());
-        owner.orchestrate(&req_id, call)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = call;
-        Err(
-            "Terminal orchestration over the desktop mailbox is available on macOS only for now"
-                .to_string(),
-        )
-    }
+    waylode_lib::terminal::orchestrate::require_terminals().map_err(str::to_string)?;
+    static NEXT_TERM_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let profile = waylode_lib::path_layout::runtime_dir()
+        .ok_or_else(|| "GitPulse's profile directory is unknown (no HOME)".to_string())?;
+    let owner =
+        waylode_lib::desktop::instance::reach_owner(&profile, std::time::Duration::from_secs(2))
+            .ok_or_else(|| {
+                "GitPulse is not running, so there is no terminal orchestrator to reach".to_string()
+            })?;
+    let seq = NEXT_TERM_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let req_id = format!("hook-term-{}-{seq}", std::process::id());
+    owner.orchestrate(&req_id, call)
 }
 
 fn run_term_cli(args: &[String]) -> i32 {

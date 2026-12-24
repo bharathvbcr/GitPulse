@@ -35,6 +35,9 @@ const BACK_STEP_MS = 1_000;
 const BEAT_LATE_MS = 40;
 /** What the reader's own hand moves is drawn at once, unless the pane was drawn this recently. */
 const SAME_FRAME_MS = 6;
+/** The first output this soon after a key, if it is this short, is taken for its echo: it is drawn at once too. */
+const ECHO_WITHIN_MS = 80;
+const ECHO_MAX_BYTES = 1024;
 
 interface WorkerScope {
   postMessage(message: FromWorker, transfer?: Transferable[]): void;
@@ -76,6 +79,8 @@ class Pane {
   /** The size the canvas gets with the next picture. */
   private box: { width: number; height: number } | null = null;
   drawnAt = -Infinity;
+  /** When a key last went to the program whose echo is still to come. */
+  typedAt = -Infinity;
   /** The write whose output is not all taken yet, and what has to wait for it. */
   taking: number | null = null;
   readonly waiting: ToWorker[] = [];
@@ -180,13 +185,13 @@ class Pane {
   /** Brings the picture up to date, unless earlier ones are still being drawn: then the next beat asks again. */
   draw(now: number) {
     clearTimeout(this.wake);
-    this.drawnAt = now;
     const { x } = this.engine;
     const drawable = this.shown && this.gl !== null;
     const behind = drawable && this.gl!.behind();
     const seen = drawable && !behind;
     if (seen) this.takeBox();
     if (this.gl && seen && x.pane_frame(this.at, now)) {
+      this.drawnAt = now;
       const { epoch, crowded, glyphs } = this.engine.requests(this.at, this.metrics);
       if (epoch !== this.epoch) { this.epoch = epoch; this.gl.setMetrics(this.metrics, this.baseline); }
       for (const { slot, flags, bytes } of glyphs) {
@@ -367,8 +372,11 @@ function handle(engine: Engine, message: ToWorker, itsTurn = false) {
       pane.taking = message.token;
       // What the output says goes out ahead of the word that it was read.
       pane.report(false);
-      settled(pane);
-      schedule(pane);
+      if (settled(pane) && message.bytes.length <= ECHO_MAX_BYTES && now - pane.typedAt < ECHO_WITHIN_MS && now - pane.drawnAt > SAME_FRAME_MS) {
+        pane.typedAt = -Infinity;
+        due.delete(pane);
+        pane.draw(now);
+      } else schedule(pane);
       return;
     case "close": panes.delete(id); pane.close(); return;
     case "resize": x.pane_resize(at, message.cols, message.rows); break;
@@ -379,6 +387,7 @@ function handle(engine: Engine, message: ToWorker, itsTurn = false) {
     case "shown": pane.setShown(message.shown); return;
     case "focus": x.pane_focus(at, Number(message.focused), now); break;
     case "key": {
+      pane.typedAt = now;
       const key = encoder.encode(message.key);
       const code = encoder.encode(message.code);
       const both = new Uint8Array(key.length + code.length);
@@ -389,7 +398,7 @@ function handle(engine: Engine, message: ToWorker, itsTurn = false) {
       took(message.seq);
       break;
     }
-    case "input": x.pane_input(at, engine.put(encoder.encode(message.text)), Number(message.typed), now); pane.report(false); took(message.seq); break;
+    case "input": if (message.typed) pane.typedAt = now; x.pane_input(at, engine.put(encoder.encode(message.text)), Number(message.typed), now); pane.report(false); took(message.seq); break;
     case "paste": {
       const pasted = x.pane_paste(at, engine.put(encoder.encode(message.text)), Number(message.bracketed), now);
       pane.report(false);

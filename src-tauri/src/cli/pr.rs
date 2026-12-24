@@ -6,7 +6,7 @@
 use crate::github::orchestrate::{
     cluster_prs, execute_plan, list_prs, plan_dry_run, sync_pr_refs, PrClusterMatchKind,
     PrClusterRequest, PrExecuteRequest, PrListRequest, PrMergeMethod, PrPlanActionKind,
-    PrPlanRequest, PrSyncRequest,
+    PrPlanRequest, PrSyncRequest, RequestedDependencyPolicy, DEPENDENCY_POLICY_IN_APP,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -30,6 +30,10 @@ SUBCOMMANDS:
     plan       Run cumulative speculative merge simulation inside ObjectQuarantine and emit SHA-256 plan_hash
     execute    Execute an approved dry-run plan via gh (fails closed on missing/mismatched receipt, hash, or head SHA)
 
+DEPENDENCIES:
+    A pull request is skipped while one it is stacked on, or one its code depends on, is skipped, and
+    while it is in a dependency cycle. Only a person can loosen this, in the Waylode app.
+
 OPTIONS:
     --repo <path>              Repository path (defaults to current working directory)
     --remote <name>            Git remote name for `sync` (default: origin)
@@ -40,7 +44,7 @@ OPTIONS:
     --delete-branch            Delete non-locked head branches after merge
     --lock <branch>            Extra branch name to treat as locked-in (repeatable)
     --plan-hash <sha256>       Expected SHA-256 plan_hash from `wl pr plan`
-    --approval-receipt <id>    Human approval receipt for `execute`; must name the plan (first 12 chars of plan_hash)
+    --approval-receipt <id>    Human approval receipt for `execute`; must contain the whole plan_hash `wl pr plan` printed
     --approved-by <name>       Optional approver identity recorded with the receipt
     --expect-head <n=sha>      Pinned head SHA for PR #<n> (repeatable; required for every PR merged or closed)
     --rate-limit-ms <ms>       Spacing between remote mutations in milliseconds (default: 500)
@@ -136,6 +140,11 @@ fn strip_eq_value(arg: &str, prefix: &str) -> Result<Option<String>, String> {
         return Ok(Some(val.to_string()));
     }
     Ok(None)
+}
+
+/// `--dependency-policy`, with its value in the same word or the next.
+fn names_dependency_policy(arg: &str) -> bool {
+    arg == "--dependency-policy" || arg.starts_with("--dependency-policy=")
 }
 
 fn parse_u64_flag(raw: &str, flag: &str) -> Result<u64, String> {
@@ -298,6 +307,8 @@ fn parse_plan(args: &[OsString]) -> Result<PrCommand, String> {
             merge_method = PrMergeMethod::parse_str(&val)?;
         } else if let Some(val) = strip_eq_value(arg, "--method=")? {
             merge_method = PrMergeMethod::parse_str(&val)?;
+        } else if names_dependency_policy(arg) {
+            return Err(DEPENDENCY_POLICY_IN_APP.to_string());
         } else if arg == "--lock" {
             locked_branches.push(take_value(args, &mut i, "--lock")?);
         } else if let Some(val) = strip_eq_value(arg, "--lock=")? {
@@ -368,6 +379,8 @@ fn parse_execute(args: &[OsString]) -> Result<PrCommand, String> {
             merge_method = PrMergeMethod::parse_str(&val)?;
         } else if let Some(val) = strip_eq_value(arg, "--method=")? {
             merge_method = PrMergeMethod::parse_str(&val)?;
+        } else if names_dependency_policy(arg) {
+            return Err(DEPENDENCY_POLICY_IN_APP.to_string());
         } else if arg == "--lock" {
             locked_branches.push(take_value(args, &mut i, "--lock")?);
         } else if let Some(val) = strip_eq_value(arg, "--lock=")? {
@@ -614,6 +627,7 @@ pub fn run(cmd: PrCommand) -> i32 {
                 merge_method,
                 delete_branch,
                 locked_branches,
+                dependency_policy: RequestedDependencyPolicy::default(),
             };
             match plan_dry_run(&req) {
                 Ok(plan) => {
@@ -633,9 +647,10 @@ pub fn run(cmd: PrCommand) -> i32 {
                             .count();
                         let _ = writeln!(
                             out,
-                            "Dry-run plan for {} (plan_hash={}, devmap={}, deps={}, conflicts={}, cycles={}): {} merge, {} close_duplicate, {} skipped",
+                            "Dry-run plan for {} (plan_hash={}, policy={}, devmap={}, deps={}, conflicts={}, cycles={}): {} merge, {} close_duplicate, {} skipped",
                             plan.base_ref,
                             plan.plan_hash,
+                            plan.dependency_policy.as_str(),
                             devmap_label,
                             plan.dependencies.len(),
                             conflict_pairs,
@@ -652,10 +667,21 @@ pub fn run(cmd: PrCommand) -> i32 {
                                 PrPlanActionKind::Merge => "merge",
                                 PrPlanActionKind::CloseDuplicate => "close_duplicate",
                                 PrPlanActionKind::SkipConflict => "skip_conflict",
+                                PrPlanActionKind::SkipDependency => "skip_dependency",
+                                PrPlanActionKind::SkipCycle => "skip_cycle",
                                 PrPlanActionKind::SkipEmpty => "skip_empty",
                                 PrPlanActionKind::SkipUnknown => "skip_unknown",
                             };
                             let mut tags = Vec::new();
+                            if !step.blocked_by.is_empty() {
+                                let blockers = step
+                                    .blocked_by
+                                    .iter()
+                                    .map(|n| format!("#{n}"))
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                tags.push(format!("blocked by {blockers}"));
+                            }
                             if !step.depends_on.is_empty() {
                                 let deps = step
                                     .depends_on
@@ -721,6 +747,7 @@ pub fn run(cmd: PrCommand) -> i32 {
                 merge_method,
                 delete_branch,
                 locked_branches,
+                dependency_policy: RequestedDependencyPolicy::default(),
                 expected_head_shas,
                 rate_limit_delay_ms,
                 admin,
@@ -874,5 +901,30 @@ mod tests {
         assert!(parse(&os(&["bogus"])).is_err());
         assert!(parse(&os(&["plan", "--method", "invalid"])).is_err());
         assert!(parse(&os(&["execute", "--expect-head", "bad"])).is_err());
+    }
+
+    /// Whatever value is given, the strict one included, so nothing of it is
+    /// read and nothing is ignored in silence.
+    #[test]
+    fn a_dependency_policy_is_refused_and_not_offered() {
+        for sub in ["plan", "execute"] {
+            for given in [
+                &["--dependency-policy", "stacked_only"][..],
+                &["--dependency-policy", "strict"][..],
+                &["--dependency-policy"][..],
+                &["--dependency-policy=stacked_only"][..],
+                &["--json", "--dependency-policy="][..],
+            ] {
+                let args: Vec<&str> = std::iter::once(sub).chain(given.iter().copied()).collect();
+                assert_eq!(
+                    parse(&os(&args)),
+                    Err(DEPENDENCY_POLICY_IN_APP.to_string()),
+                    "{args:?}"
+                );
+            }
+        }
+        for offered in ["dependency-policy", "stacked_only"] {
+            assert!(!PR_USAGE.contains(offered), "{offered} is offered");
+        }
     }
 }

@@ -26,7 +26,9 @@ describe("Mavi approval shortcuts", () => {
     const card = read("mavi/MaviApproval.svelte");
     const handler = between(card, "function onKeymapAction(", "$effect(");
     expect(handler).toContain("!focused");
-    expect(handler).toContain('closest("[inert]")');
+    // Under the expanded dock (`inert`) or any other way out of sight: what
+    // the check covers is asserted in mavi/onScreen.test.ts.
+    expect(handler).toContain("!reachesReader(sectionEl)");
     expect(card).toContain("bind:this={sectionEl}");
     expect(read("mavi/MaviTimeline.svelte")).toMatch(/<MaviApproval[\s\S]*?\{focused\}[\s\S]*?\/>/);
     expect(read("mavi/MaviPane.svelte")).toMatch(/<MaviTimeline\s+\{focused\}/);

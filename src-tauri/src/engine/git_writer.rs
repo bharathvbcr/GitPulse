@@ -7,6 +7,7 @@ use crate::engine::git_cli::{
     git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
     resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
 };
+use crate::engine::git_reader::parse_status_records;
 use crate::engine::git_reader::{
     config_entries_fresh, config_snapshot, config_snapshot_fresh, ConfigEntry,
 };
@@ -16,6 +17,7 @@ use crate::engine::process::{
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
 use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
+use crate::engine::stash::PushError;
 use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
@@ -387,7 +389,7 @@ const MAX_REPLAY_COMMITS: usize = 200;
 const MAX_INDEX_PATHS: usize = 20_000;
 const MAX_INDEX_PATH_BYTES: usize = 4 * 1024 * 1024;
 /// Leave room for Git's executable and quoting within Windows' command limit.
-const MAX_INDEX_ARGV_BYTES: usize = 12 * 1024;
+pub(crate) const MAX_INDEX_ARGV_BYTES: usize = 12 * 1024;
 const MAX_INDEX_CHUNK_PATHS: usize = 128;
 /// The most paths Manvi's gate reads on one `git checkout` or `git rm` line. It
 /// refuses a longer one whole, so a bigger selection is judged in several lines.
@@ -423,6 +425,17 @@ pub struct StashSaveOptions {
     /// Stash only these repository-relative paths. Empty stashes everything.
     /// Each is passed as a `:(literal)` pathspec, so `*` is a file name.
     pub paths: Vec<String>,
+    /// Stash what is staged and nothing else. Goes with none of the above.
+    pub staged_only: bool,
+}
+
+/// Git's `--staged` form takes a message, so one stands in when none is typed.
+const STAGED_MESSAGE: &str = "Staged changes";
+
+fn staged_message(message: Option<&str>) -> &str {
+    message
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(STAGED_MESSAGE)
 }
 
 impl Default for StashSaveOptions {
@@ -431,6 +444,7 @@ impl Default for StashSaveOptions {
             include_untracked: true,
             keep_index: false,
             paths: Vec::new(),
+            staged_only: false,
         }
     }
 }
@@ -438,6 +452,11 @@ impl Default for StashSaveOptions {
 impl StashSaveOptions {
     /// The argv, program included, that the gate judges and the writer runs.
     pub fn argv(&self, message: Option<&str>) -> HostCommand {
+        // One fixed form; [`Self::validate_staged`] refuses the other options.
+        if self.staged_only {
+            return HostCommand::git(["stash", "push", "--staged"])
+                .text_for("-m", staged_message(message));
+        }
         let mut argv = HostCommand::git(["stash", "push"])
             .word_if(self.include_untracked, "-u")
             .word_if(self.keep_index, "--keep-index");
@@ -454,6 +473,14 @@ impl StashSaveOptions {
             }
         }
         argv
+    }
+
+    fn validate_staged(&self) -> Result<(), CommandError> {
+        if self.staged_only && (self.include_untracked || self.keep_index || !self.paths.is_empty())
+        {
+            return Err("Staged changes only can't be combined with other stash options.".into());
+        }
+        Ok(())
     }
 
     /// Checks the selected paths stay inside `repo` and fit one command line.
@@ -474,6 +501,170 @@ impl StashSaveOptions {
             .into());
         }
         Ok(())
+    }
+
+    /// Refuses, before anything runs, the chosen paths `git stash push -u` is
+    /// known to fail on:
+    ///
+    /// - a path the index has nothing at (a staged removal, the old name of a
+    ///   staged rename, a path that is not there);
+    /// - with `--keep-index`, a new file.
+    ///
+    /// What Git refuses without saving or changing anything is left to Git.
+    /// A file and a folder that changed places are [`crate::engine::stash::push`]'s
+    /// to refuse, for a selection and for the whole working tree.
+    fn refuse_half_way_selections(&self, repo: &Path) -> Result<(), CommandError> {
+        if self.paths.is_empty() || !self.include_untracked {
+            return Ok(());
+        }
+        let specs: Vec<String> = self
+            .paths
+            .iter()
+            .map(|path| format!(":(literal){path}"))
+            .collect();
+        let mut listing = vec!["ls-files", "-z", "--"];
+        listing.extend(specs.iter().map(String::as_str));
+        let indexed = git_text(repo, &listing)?;
+        let status = git_text(
+            repo,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+            ],
+        )?;
+        let records = parse_status_records(status.as_bytes());
+
+        let chosen: Vec<&str> = self
+            .paths
+            .iter()
+            .map(|path| path.trim_end_matches('/'))
+            .collect();
+        // The path itself, or something below it when it names a folder.
+        let under = |entry: &str, path: &str| {
+            entry
+                .strip_prefix(path)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let in_index = |path: &str| indexed.split('\0').any(|entry| under(entry, path));
+        let marked = |path: &str, mark: char| {
+            records
+                .iter()
+                .any(|record| record.index_status == mark && under(&record.path, path))
+        };
+
+        let any_indexed = chosen.iter().any(|path| in_index(path));
+        let mut gone = Vec::new();
+        let mut only_new = Vec::new();
+        for path in chosen.iter().copied().filter(|path| !in_index(path)) {
+            let (new, removed) = (marked(path, '?'), marked(path, 'D'));
+            if new && self.keep_index {
+                only_new.push(path);
+            } else if !new && (removed || std::fs::symlink_metadata(repo.join(path)).is_err())
+                || new && removed && !any_indexed
+            {
+                gone.push(path);
+            }
+        }
+        if !gone.is_empty() {
+            return Err(format!(
+                "Nothing was stashed. Git has no file to stash at {} (a staged removal, or the \
+                 old name of a staged rename). Leave it out, or commit the staged change first.",
+                first_few(&gone)
+            )
+            .into());
+        }
+        if !only_new.is_empty() {
+            return Err(format!(
+                "Nothing was stashed. With \"Keep staged changes\" on, Git cannot stash new \
+                 files: {}. Leave out \"Keep staged changes\" or the new files.",
+                first_few(&only_new)
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// The first five paths, and how many more.
+fn first_few(paths: &[&str]) -> String {
+    let mut text = paths[..paths.len().min(5)].join(", ");
+    if paths.len() > 5 {
+        text.push_str(&format!(" and {} more", paths.len() - 5));
+    }
+    text
+}
+
+/// The command an autostash setting is read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Autostash {
+    Merge,
+    /// `rebase` is what the pull's own words say, if they say.
+    Pull {
+        rebase: Option<bool>,
+    },
+}
+
+/// A boolean setting; `None` when unset. One Git cannot read as a boolean counts
+/// as on: Git either refuses it or, for `pull.rebase=merges`, rebases.
+pub(crate) fn config_flag(repo: &Path, name: &str) -> Result<Option<bool>, CommandError> {
+    let run = git_captured(repo, &["config", "--type=bool", "--get", name])?;
+    Ok(match run.status_code {
+        1 => None,
+        0 => Some(String::from_utf8_lossy(&run.stdout).trim() != "false"),
+        _ => Some(true),
+    })
+}
+
+/// Whether the command would stash before it runs, as Git 2.54 and 2.56 decide:
+/// `pull.autostash` alone when set; else `rebase.autostash` for a pull that
+/// rebases; else `merge.autostash`, which the branch's `mergeoptions` overrides.
+fn autostash_is_on(repo: &Path, how: Autostash) -> Result<bool, CommandError> {
+    let branch = crate::engine::git_reader::head_branch(repo)?;
+    let merging = || -> Result<bool, CommandError> {
+        if let Some(branch) = &branch {
+            let options = config_get_exact(repo, &format!("branch.{branch}.mergeoptions"))?;
+            let said = options.as_deref().and_then(|options| {
+                options
+                    .split_whitespace()
+                    .rev()
+                    .find_map(|word| match word {
+                        "--autostash" => Some(true),
+                        "--no-autostash" => Some(false),
+                        _ => None,
+                    })
+            });
+            if let Some(said) = said {
+                return Ok(said);
+            }
+        }
+        Ok(config_flag(repo, "merge.autostash")?.unwrap_or(false))
+    };
+    let Autostash::Pull { rebase } = how else {
+        return merging();
+    };
+    if let Some(set) = config_flag(repo, "pull.autostash")? {
+        return Ok(set);
+    }
+    let rebasing = match rebase {
+        Some(said) => said,
+        None => {
+            let own = match &branch {
+                Some(branch) => config_flag(repo, &format!("branch.{branch}.rebase"))?,
+                None => None,
+            };
+            match own {
+                Some(set) => set,
+                None => config_flag(repo, "pull.rebase")?.unwrap_or(false),
+            }
+        }
+    };
+    if rebasing {
+        Ok(config_flag(repo, "rebase.autostash")?.unwrap_or(false))
+    } else {
+        merging()
     }
 }
 
@@ -1803,6 +1994,11 @@ impl GitWriter {
     /// repositories alone; whatever is left is reported, not swept with a
     /// recursive filesystem delete. Every command is handed to `gate` before
     /// the first one runs.
+    ///
+    /// `clean` runs first, while the tracked `.gitignore` files inside the path
+    /// are still there: after `git rm` had taken one away, `clean` removed the
+    /// files it had ignored. A dry run of the `rm` goes before both, so a file
+    /// with changes still refuses the whole delete with nothing removed.
     pub fn delete_path(
         repo_path: &str,
         path: &str,
@@ -1826,11 +2022,11 @@ impl GitWriter {
         let tracked = Self::tracked_count(&repo, path)?;
         let untracked = Self::untracked_count(&repo, &spec)?;
         let mut plan: Vec<HostCommand> = Vec::new();
-        if tracked > 0 {
-            plan.push(HostCommand::git(["rm", "-r", "-q", "--"]).pathspec(&spec));
-        }
         if untracked > 0 {
             plan.push(HostCommand::git(["clean", "-f", "-d", "-q", "--"]).pathspec(&spec));
+        }
+        if tracked > 0 {
+            plan.push(HostCommand::git(["rm", "-r", "-q", "--"]).pathspec(&spec));
         }
         if plan.is_empty() {
             return Err(format!(
@@ -1838,6 +2034,9 @@ impl GitWriter {
             ).into());
         }
         gate(&plan)?;
+        if tracked > 0 && untracked > 0 {
+            git_text(&repo, &["rm", "-r", "-n", "-q", "--", spec.as_str()])?;
+        }
         for (index, argv) in plan.iter().enumerate() {
             let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
             git_text(&repo, &args).map_err(|error| {
@@ -1845,7 +2044,7 @@ impl GitWriter {
                     error
                 } else {
                     error.wrap(|error| {
-                        format!("The tracked files were removed, but removing the untracked ones failed: {error}")
+                        format!("The untracked files were removed, but removing the tracked ones failed: {error}")
                     })
                 }
             })?;
@@ -4440,6 +4639,24 @@ Unset the local override with `git config --local --unset-all user.name` and \
         )
     }
 
+    /// Refuses a pull or a merge that would stash first, where that stash would
+    /// delete something. The person's autostash setting is left as it is, and
+    /// is read by the same Git in the same environment as the command.
+    pub(crate) fn refuse_autostash_loss(
+        repo: &Path,
+        how: Autostash,
+        nothing: &str,
+    ) -> Result<(), CommandError> {
+        if !autostash_is_on(repo, how)? {
+            return Ok(());
+        }
+        // A stash made on the way lands on what a symbolic list points at.
+        crate::engine::stash::refuse_symbolic_list(repo)
+            .map_err(|e| e.wrap(|why| format!("{nothing}. Autostash is on. {why}")))?;
+        crate::engine::stash::changed_places(repo, &[])
+            .map_err(|e| e.wrap(|why| format!("{nothing}. With autostash on, {why}")))
+    }
+
     /// Runs an argv [`Self::plan_pull`] made.
     pub fn pull_planned(repo_path: &str, args: &[String]) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
@@ -4457,6 +4674,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
             // A pull that does not fast-forward records a merge or replays local
             // commits, and either one writes the configured identity.
             Self::refuse_fixture_identity(&repo, false)?;
+            let rebase = args.iter().rev().find_map(|arg| match *arg {
+                "--rebase" => Some(true),
+                "--no-rebase" => Some(false),
+                _ => None,
+            });
+            Self::refuse_autostash_loss(&repo, Autostash::Pull { rebase }, "Nothing was pulled")?;
         }
         git_text_network(&repo, &args)
     }
@@ -4959,6 +5182,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if mode != MergeMode::FfOnly {
             Self::refuse_fixture_identity(&repo, false)?;
         }
+        Self::refuse_autostash_loss(&repo, Autostash::Merge, "Nothing was merged")?;
         let argv = Self::merge_argv(branch_name, mode);
         gate(&GateArgv::plain_args(&argv))?;
         git_text(&repo, &argv)
@@ -4976,6 +5200,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // Checked first: once the merge has staged the squash, a missing
         // identity would leave it stranded in the index.
         Self::require_commit_identity(repo).map_err(SquashFailure::Merge)?;
+        Self::refuse_autostash_loss(repo, Autostash::Merge, "Nothing was merged")
+            .map_err(SquashFailure::Merge)?;
         let merge = Self::merge_argv(branch, MergeMode::Squash);
         gate(&GateArgv::plain_args(&merge)).map_err(SquashFailure::Merge)?;
         git_text(repo, &merge).map_err(SquashFailure::Conflict)?;
@@ -5369,6 +5595,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dest = sandbox_join(&repo, file_path)?;
+        // A file and a folder that changed places are refused here too.
+        crate::engine::stash::changed_places(&repo, &[file_path.to_string()])
+            .map_err(|e| e.wrap(|why| format!("Nothing was discarded: {why}")))?;
         // Existence before the fact is what separates "untracked file that
         // clean will remove" from a pathspec that never matched anything.
         let existed_before = std::fs::symlink_metadata(&dest).is_ok();
@@ -5485,11 +5714,25 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _wt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        options.validate_staged()?;
         options.validate_paths(&repo)?;
+        options.refuse_half_way_selections(&repo)?;
         Self::refuse_if_parked(&repo, "stash")?;
         let argv = options.argv(message);
         let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
-        git_text(&repo, &args)
+        let pushed = if options.staged_only {
+            crate::engine::stash::push_staged(&repo, &args, staged_message(message))
+        } else {
+            crate::engine::stash::push(&repo, &args, &options.paths, message)
+                .map(|(printed, _)| printed)
+        };
+        match pushed {
+            Ok(printed) => Ok(printed),
+            Err(PushError::Refused(error)) => {
+                Err(error.wrap(|why| format!("Nothing was stashed. {why}")))
+            }
+            Err(PushError::NothingSaved(error) | PushError::Saved(error)) => Err(error),
+        }
     }
 
     /// Refuses when the worktree is already parked mid-operation, naming it.
@@ -5499,7 +5742,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// operation's control files collide with the first's. Consulting the same
     /// detector the recovery banner uses means the refusal names the operation
     /// the user can actually see and abort.
-    fn refuse_if_parked(repo_canon: &Path, verb: &str) -> Result<(), CommandError> {
+    pub(crate) fn refuse_if_parked(repo_canon: &Path, verb: &str) -> Result<(), CommandError> {
         if let Some(parked) = crate::engine::repo_op::detect(repo_canon)? {
             return Err(format!(
                 "Cannot {verb} while a {} is in progress. Finish or abort it first.",
@@ -6371,7 +6614,7 @@ fn config_get_outcome(name: &str, run: BoundedRun) -> Result<Option<String>, Com
     }
 }
 
-fn config_get_exact(repo: &Path, name: &str) -> Result<Option<String>, CommandError> {
+pub(crate) fn config_get_exact(repo: &Path, name: &str) -> Result<Option<String>, CommandError> {
     config_get_outcome(name, git_captured(repo, &["config", "--get", name])?)
 }
 
@@ -8259,6 +8502,9 @@ impl AskerDeadline {
 /// ledger row for one write together, and the deadline it will stop waiting at.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OpAsk<'a> {
+    /// A stash commit the asker already made of the state being snapshotted,
+    /// to keep in place of the tracked changes alone.
+    pub(crate) stash: Option<&'a str>,
     pub(crate) request_id: Option<&'a str>,
     pub(crate) deadline: Option<AskerDeadline>,
 }
@@ -8359,7 +8605,11 @@ impl GitWriter {
         let head_ref = read_head_symbolic_ref(&repo)?;
         let head_oid = read_head_oid(&repo)?;
         let live_refs = read_heads_and_tags(&repo)?;
-        let stash_oid = match crate::engine::stash::stash_create_in(&repo) {
+        let made = match ask.stash {
+            Some(oid) => Ok(Some(oid.to_string())),
+            None => crate::engine::stash::stash_create_in(&repo),
+        };
+        let stash_oid = match made {
             Ok(oid) => oid,
             Err(err) => {
                 let lower = err.message().to_ascii_lowercase();
@@ -8686,6 +8936,7 @@ impl GitWriter {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| cwd.to_string());
         let ask = OpAsk {
+            stash: None,
             request_id: Some(id),
             deadline: Some(AskerDeadline::new(not_after_send, budget)),
         };
@@ -11066,6 +11317,7 @@ mod tests {
         );
 
         let ask = super::OpAsk {
+            stash: None,
             request_id: Some("cross-proc-deadline"),
             deadline: Some(super::AskerDeadline {
                 expires_at: std::time::Instant::now() + std::time::Duration::from_millis(80),

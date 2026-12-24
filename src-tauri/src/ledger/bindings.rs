@@ -585,6 +585,80 @@ pub fn unbind_with(
     Ok(row)
 }
 
+/// What the ledger holds for one worktree by its place, read while git still has
+/// it there, for [`BeforeMove::follow`].
+pub(crate) struct BeforeMove {
+    anchor: String,
+    keys: Vec<String>,
+    /// Its task, and the spelling of the old place that is bound to it.
+    bound: Option<(String, String)>,
+}
+
+/// `None` when the repository has no ledger. `places` are the spellings of the
+/// worktree's place.
+pub(crate) fn before_move(
+    repo_path: &str,
+    places: &[String],
+) -> Result<Option<BeforeMove>, LedgerError> {
+    let anchor = repository_address_readonly(repo_path)?.anchor;
+    if !super::is_initialised(&anchor) {
+        return Ok(None);
+    }
+    let root = std::path::Path::new(&anchor);
+    let mut keys: Vec<String> = places
+        .iter()
+        .flat_map(|place| super::WorktreeKey::of(root, std::path::Path::new(place)).spellings())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let mut bound = None;
+    for place in places {
+        let address = BindingAddress {
+            anchor: anchor.clone(),
+            worktree: place.clone(),
+        };
+        if let Some(found) = binding_at(&address)? {
+            bound = Some((found.task_id, place.clone()));
+            break;
+        }
+    }
+    Ok(Some(BeforeMove {
+        anchor,
+        keys,
+        bound,
+    }))
+}
+
+impl BeforeMove {
+    /// Gives the worktree now at `worktree_path` what was kept for its old
+    /// place. The binding is recorded again rather than rewritten, and the old
+    /// place is unbound: a worktree made there later is a new one.
+    pub(crate) fn follow(&self, worktree_path: &str) -> Result<(), LedgerError> {
+        super::rekey_worktree(
+            &self.anchor,
+            &self.keys,
+            std::path::Path::new(worktree_path),
+        )?;
+        let Some((task, old)) = &self.bound else {
+            return Ok(());
+        };
+        bind_with(&self.anchor, worktree_path, task, |_| {
+            Some(serde_json::json!({ "moved_from": old }).to_string())
+        })?;
+        append(Draft {
+            repo_path: self.anchor.clone(),
+            worktree_path: Some(old.clone()),
+            action: UNBIND.to_string(),
+            object: Some(old.clone()),
+            actor_kind: Some(ActorKind::Human),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(serde_json::json!({ "moved_to": worktree_path }).to_string()),
+            ..Default::default()
+        })?;
+        Ok(())
+    }
+}
+
 /// The task `worktree_path` is bound to, if any.
 ///
 /// Finds the newest bind/unbind naming this path with one indexed query.

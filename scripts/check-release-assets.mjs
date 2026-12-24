@@ -93,10 +93,10 @@ export const PLATFORM_INSTALLERS = Object.freeze({
 });
 
 /**
- * The four headless CLI/daemon binaries shipped in each Linux headless `.tar.gz`
- * bundle (`cargo build --release --locked --no-default-features`). The desktop
- * GUI binary (`waylode`) is intentionally excluded so cloud/headless Linux hosts
- * do not need WebKitGTK or desktop libraries.
+ * The five headless CLI/daemon/wrapper binaries shipped in each Linux headless
+ * `.tar.gz` bundle (`cargo build --release --locked --no-default-features`).
+ * The desktop GUI binary (`waylode`) is intentionally excluded so
+ * cloud/headless Linux hosts do not need WebKitGTK or desktop libraries.
  *
  * @type {readonly string[]}
  */
@@ -105,6 +105,7 @@ export const HEADLESS_BINARIES = Object.freeze([
   "waylode-mcp",
   "wayloded",
   "waylode-ptyd",
+  "waylode-rustc",
 ]);
 
 /**
@@ -160,8 +161,8 @@ export function bundleArgs(platform, version) {
 }
 
 /**
- * The 14 binaries shipped in each unified headless suite archive:
- * 5 Waylode headless binaries + 6 DevCouncil binaries + 3 Manvi binaries.
+ * The 15 binaries shipped in each unified headless suite archive:
+ * 6 Waylode headless binaries + 6 DevCouncil binaries + 3 Manvi binaries.
  *
  * @type {readonly string[]}
  */
@@ -171,6 +172,7 @@ export const SUITE_BINARIES = Object.freeze([
   "waylode-mcp",
   "waylode-hook",
   "waylode-ptyd",
+  "waylode-rustc",
   "devcouncil",
   "devmap",
   "dcstore",

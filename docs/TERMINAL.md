@@ -274,7 +274,7 @@ address — `localhost:5173`, a bare port such as `3000`, a website such as
   Turn on **Settings → Terminal → Browser → Only open local addresses** to refuse
   anything that is not `localhost`, `127.0.0.0/8` or `::1`, including a remote
   frame inside a local page; the session says which address it blocked. The
-  setting is on every plan, covers agents' requests too, and applies to the next
+  setting is on every plan and applies to the next
   page loaded.
 - **What a website cannot do here.** Links that open a new window, downloads, and
   the camera and microphone are refused, and sign-ins are gone when the session
@@ -315,12 +315,12 @@ address — `localhost:5173`, a bare port such as `3000`, a website such as
   loads the address again once the server is up. A server that answers with an error page shows
   that page.
 - **Agents can open one.** An agent calls the `waylode_browser_open` (legacy alias `gitpulse_browser_open`) MCP tool
-  with a trusted repository and an address; Waylode comes to the front,
+  with a trusted repository and a local address; Waylode comes to the front,
   opens that repository and its dock, and shows the page — reusing, and
   reloading, a session already on that address, so an agent that edits and
   asks again shows the change. Requests from several agents wait their turn,
   and one that cannot be carried out is shown as a notice. The tool only
-  opens pages: an agent cannot read, drive or close them.
+  opens pages: an agent cannot read, drive or close them. Agents open local addresses only; open any other page yourself.
 - **Keys go to the page while it has focus,** so the dock's shortcuts work again
   once you click the address bar or the tab strip.
 - A browser tab runs no process: it does not count against the terminal session
@@ -575,7 +575,8 @@ and prints the delay of a typed letter, the longest time the picture stood still
 a scroll, and how even the movement is, with the spread and the number of rounds
 each engine won. It prints nothing on a busy machine. The keyboard, the compositor
 and the display are not in these times; `scripts/terminal-motion-bench.swift` films
-windows and has the last two.
+windows and has the last two, and with `--keys` the time from a key to its letter
+on the display. Numbers are in [PERFORMANCE.md](PERFORMANCE.md).
 
 ### Looking at it by hand
 

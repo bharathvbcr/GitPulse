@@ -11,7 +11,6 @@ pub mod editor;
 pub mod exit;
 pub mod hibernate;
 pub mod identity_migration;
-#[cfg(unix)]
 pub mod instance;
 pub mod labs_entitlement;
 #[cfg(target_os = "macos")]
@@ -719,7 +718,6 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
 /// hosted terminal tab (`TerminalSession.svelte`), forwards a peer turn to a
 /// parked Managed run (`managed_run::deliver_peer_follow_up`), or spawns an
 /// unattended kickoff session (`gitpulse_kickoff_agent`).
-#[cfg(unix)]
 pub fn serve_agent_deliver<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     request: &instance::Request,
@@ -1019,7 +1017,6 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     }))
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -1199,7 +1196,6 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
 
 /// The peer-message envelope a managed run receives. The recipient's own peer id rides along as
 /// `to`, as it does for hook deliveries, so the run replies as itself instead of guessing.
-#[cfg(any(unix, test))]
 fn managed_peer_xml(
     msg_id: &str,
     m: &crate::engine::agent_bus::AgentBusMessage,
@@ -1256,7 +1252,6 @@ pub fn is_main_ready<R: Runtime>(app: &AppHandle<R>) -> bool {
 /// mounted tab now. Nothing has been written to the PTY when this returns: the
 /// tab's pill (or its auto-wake) does that later, so the outcome says the wake
 /// is scheduled, or queued while the window is hibernated.
-#[cfg(unix)]
 fn schedule_agy_banner_wake<R: Runtime>(
     app: &AppHandle<R>,
     peer: &crate::engine::agent_bus::PeerRecord,

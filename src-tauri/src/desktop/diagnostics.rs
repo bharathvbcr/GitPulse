@@ -53,6 +53,7 @@ pub struct BinariesSummary {
     pub waylode_version: String,
     pub devmap: BinaryVersionInfo,
     pub manvi: BinaryVersionInfo,
+    pub helper_downloads: crate::cli::doctor::HelperDownloads,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -313,6 +314,7 @@ fn collect_live_inputs(repo_path: Option<&str>) -> DiagnosticsBundle {
             path: tools.manvi.path,
             detail: tools.manvi.stale_config.or(tools.manvi.reason),
         },
+        helper_downloads: crate::cli::doctor::helper_downloads(),
     };
 
     let sys = crate::sysload::status();
@@ -774,6 +776,7 @@ mod tests {
                     path: Some(r"C:\Users\bob_win\bin\manvi.exe".to_owned()),
                     detail: Some("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload.sig123".to_owned()),
                 },
+                helper_downloads: crate::cli::doctor::helper_downloads(),
             },
             host_load: HostLoadSummary {
                 platform: "advise".to_owned(),
@@ -914,6 +917,7 @@ mod tests {
                         path: None,
                         detail: None,
                     },
+                    helper_downloads: crate::cli::doctor::helper_downloads(),
                 },
                 host_load: HostLoadSummary {
                     platform: "governed".to_owned(),

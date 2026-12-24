@@ -65,7 +65,7 @@ describe("MaviApproval keyboard triage", () => {
   });
 });
 
-describe("MaviApproval answers only a request the reader can see", () => {
+describe("MaviApproval leaves a covered request unanswered", () => {
   const otherTool = (input: Record<string, unknown>): ToolItem => ({
     kind: "tool",
     id: "tool-2",
@@ -101,20 +101,23 @@ describe("MaviApproval answers only a request the reader can see", () => {
     expect(body).not.toContain("data-input-cut");
   });
 
-  it("ignores the global shortcuts while its surface is hidden or inert", () => {
-    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
-    expect(source).toContain('sectionEl.closest("[inert], .hidden") !== null');
-    expect(source).toContain("if (hiddenFromReader()) return;");
-    // The guard sits ahead of both answers in the window-wide handler.
-    const handler = source.slice(source.indexOf("function onKeymapAction"));
-    expect(handler.indexOf("hiddenFromReader()")).toBeLessThan(handler.indexOf("void answer("));
-
+  it("does not dispatch the shortcuts while another surface is in front", () => {
     const app = readFileSync(new URL("../../../App.svelte", import.meta.url), "utf8");
     const branch = app.slice(app.indexOf('case "mavi.approve":'), app.indexOf('case "diff.next_file":'));
     expect(branch).toContain('$interfaceStore.globalSurface !== "repository" ||');
     expect(branch).toContain('$repoStore.activeTab !== "mavi" ||');
-    expect(branch).toContain("viewCoveredByTerminal");
+    expect(branch.indexOf("viewCoveredByTerminal")).toBeGreaterThan(-1);
     expect(branch.indexOf("viewCoveredByTerminal")).toBeLessThan(branch.indexOf("dispatchKeymapSurfaceAction(action)"));
+  });
+
+  it("checks that nothing covers the card before either shortcut route answers", () => {
+    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    for (const name of ["function handleKeydown", "function onKeymapAction"]) {
+      const handler = source.slice(source.indexOf(name), source.indexOf("\n  }\n", source.indexOf(name)));
+      const guard = handler.indexOf("reachesReader(sectionEl)");
+      expect(guard, name).toBeGreaterThan(-1);
+      expect(guard, name).toBeLessThan(handler.indexOf("void answer("));
+    }
   });
 });
 

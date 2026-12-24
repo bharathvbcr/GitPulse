@@ -14,6 +14,7 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
+  import { get } from "svelte/store";
   import { isTauri } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { describeError } from "../ui/copy/describeFailure";
@@ -33,6 +34,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import {
     FolderGit2,
+    FolderInput,
     Plus,
     Trash2,
     ExternalLink,
@@ -40,6 +42,7 @@
     Unlock,
     Sparkles,
     Eraser,
+    Wrench,
     AlertTriangle,
     GitMerge,
     GitFork,
@@ -86,6 +89,8 @@
   import LazyView from "./LazyView.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
+  import { browserStorage } from "../repos/persist";
+  import { followRelocation, notFollowedNotice, repairQuestion, unsavedIn, type MovedByHand, type RepairPreview, type Relocation } from "../worktrees/relocate";
   import { submoduleLossNote } from "../repos/submodules";
   import { trustExtended } from "../repos/trustExtension";
   import { listAllLiveRuns, type TaskRun } from "../workbench/client";
@@ -199,6 +204,11 @@
   let forkingPath = $state<string | null>(null);
   let forkTarget: MutationTarget | null = null;
   let forkTimer: ReturnType<typeof setTimeout> | null = null;
+  let isRepairing = $state(false);
+  let movingPath = $state<string | null>(null);
+  let moveDestination = $state("");
+  let isMoving = $state(false);
+  let moveTarget: MutationTarget | null = null;
   /** Rows with a lock or unlock in flight: a second click waits for the first, whose answer decides which one it is. */
   const locking = new Set<string>();
   let mergeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -283,6 +293,9 @@
       forkTimer = null;
       forkConfirmPath = null;
       forkingPath = null;
+      movingPath = null;
+      moveDestination = "";
+      moveTarget = null;
     };
   });
 
@@ -309,6 +322,11 @@
       aiSummaries = {};
       loadingSummaries = {};
       error = null;
+      isRepairing = false;
+      isMoving = false;
+      movingPath = null;
+      moveDestination = "";
+      moveTarget = null;
       isLoading = path !== null;
       isCreating = false;
       showAddForm = false;
@@ -595,6 +613,106 @@
     // one this prune was for.
     if (!tabScope.isCurrent(epoch)) return;
     await load();
+  }
+
+  /** The move or repair is done: tabs, stored state, and what did not follow. */
+  async function afterRelocation(done: Relocation | undefined) {
+    if (!done) return;
+    await followRelocation(
+      done,
+      repoStore,
+      () => ({ openTabs: get(repoStore).openTabs, activeId: get(repoStore).activeTabId }),
+      browserStorage(),
+    );
+    const left = notFollowedNotice(done);
+    if (left) toastStore.warning(left);
+  }
+
+  /**
+   * Repairs the links of every worktree, or records `moved` at its new folder.
+   * The folders something is written into are named first: whose they are by now
+   * only the person can know for certain. False when it was not done.
+   */
+  async function repairLinks(target: MutationTarget, moved: MovedByHand | null, epoch: number): Promise<boolean> {
+    let preview: RepairPreview;
+    try {
+      preview = await invoke<RepairPreview>("cmd_worktree_repair_preview", { repoPath: target.path });
+    } catch (e: unknown) {
+      const message = reportPanelError("worktrees", e);
+      if (tabScope.isCurrent(epoch)) error = message;
+      return false;
+    }
+    const question = repairQuestion(moved, preview);
+    if (question !== null) {
+      const agreed = await askConfirm({ title: "Repair worktree links", message: question, confirmLabel: "Repair" });
+      if (!agreed) return false;
+    }
+    const outcome = await repoStore.repairWorktree({ moved, getsGitFile: preview.gets_git_file }, target, true);
+    if (!outcome.ok) {
+      showFailure(outcome, "Couldn't repair worktrees", epoch);
+      return false;
+    }
+    await afterRelocation(outcome.output);
+    return true;
+  }
+
+  async function repair() {
+    const target = repoStore.captureTarget();
+    if (!target || isRepairing) return;
+    const epoch = tabScope.epoch;
+    isRepairing = true;
+    error = null;
+    try {
+      if ((await repairLinks(target, null, epoch)) && tabScope.isCurrent(epoch)) await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) isRepairing = false;
+    }
+  }
+
+  function toggleMoveForm(wt: WorktreeInfo) {
+    if (movingPath === wt.path) {
+      cancelMove();
+      return;
+    }
+    moveTarget = repoStore.captureTarget();
+    movingPath = wt.path;
+    moveDestination = wt.path;
+  }
+
+  function cancelMove() {
+    movingPath = null;
+    moveDestination = "";
+    moveTarget = null;
+  }
+
+  /** Moves the folder, or records where somebody moved it to. */
+  async function submitMove(wt: WorktreeInfo) {
+    const target = moveTarget;
+    const destinationPath = moveDestination.trim();
+    if (!target || !destinationPath || isMoving) return;
+    const unsaved = unsavedIn(wt.path);
+    if (unsaved.length > 0) {
+      error = `Save or discard your edits in this worktree first: ${unsaved.join(", ")}`;
+      return;
+    }
+    const epoch = tabScope.epoch;
+    isMoving = true;
+    error = null;
+    try {
+      if (wt.is_prunable) {
+        const moved = { recorded: wt.path, now_at: destinationPath };
+        if (!(await repairLinks(target, moved, epoch))) return;
+      } else {
+        const outcome = await repoStore.moveWorktree(wt.path, destinationPath, target, true);
+        if (!outcome.ok) return showFailure(outcome, "Couldn't move the worktree", epoch);
+        await afterRelocation(outcome.output);
+      }
+      if (tabScope.isCurrent(epoch)) cancelMove();
+      if (!repoStore.targetIsActive(target)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) isMoving = false;
+    }
   }
 
   async function create() {
@@ -1294,6 +1412,15 @@
     </span>
     <div class="flex items-center gap-1">
       <button
+        onclick={repair}
+        disabled={isRepairing}
+        title={isRepairing ? "Repairing worktree links…" : "Repair worktree administrative links"}
+        aria-label="Repair worktree links"
+        class="p-0.5 rounded-full {isRepairing ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'} transition-colors"
+      >
+        <Wrench size={11} class={isRepairing ? "animate-spin" : ""} />
+      </button>
+      <button
         onclick={prune}
         title="Prune stale worktree metadata"
         aria-label="Prune stale worktree metadata"
@@ -1366,7 +1493,7 @@
         }}
       />
       {#if runHooks}
-        <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
+        <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent" data-waylode-protected="true">
           {#if hooksError}
             <p role="alert" class="text-danger">{hooksError}</p>
           {:else if hooksBusy && !hooksPreview}
@@ -1583,7 +1710,7 @@
                     ? "Conflicts predicted"
                     : batchPlan.has_conflicts === false
                       ? "Clean plan"
-                      : "FIFO fallback"}
+                      : "Not fully checked"}
                 </span>
               </div>
               {#if batchPlan.degraded_reason}
@@ -1865,6 +1992,16 @@
                 <RefreshCw size={10} />
               </button>
               <button
+                onclick={() => toggleMoveForm(wt)}
+                disabled={isMoving && movingPath === wt.path}
+                title={wt.is_prunable ? "This worktree's folder was moved: say where it is now" : "Move this worktree to another folder"}
+                aria-label={wt.is_prunable ? `Say where ${wt.name} is now` : `Move ${wt.name}`}
+                data-testid="worktree-move"
+                class="p-0.5 rounded-full {movingPath === wt.path ? 'text-accent' : 'hover:bg-surfaceHover hover:text-accent'}"
+              >
+                <FolderInput size={11} />
+              </button>
+              <button
                 onclick={() => void toggleLock(wt)}
                 title={wt.is_locked ? "Unlock this worktree" : "Lock this worktree"}
                 aria-label={wt.is_locked ? `Unlock ${wt.name}` : `Lock ${wt.name}`}
@@ -2033,6 +2170,52 @@
             <div class="text-micro font-semibold text-accent pt-0.5" role="status" data-testid="worktree-fork-confirm">
               Fork {wt.branch ?? wt.name} (HEAD, uncommitted changes, and saved Claude conversation) into a new worktree? Click Fork once more to run.
             </div>
+          {/if}
+
+          {#if movingPath === wt.path}
+            <form
+              class="pt-1 space-y-1"
+              data-testid="worktree-move-form"
+              onsubmit={(e) => {
+                e.preventDefault();
+                void submitMove(wt);
+              }}
+            >
+              <p class="text-micro text-textMuted">
+                {#if wt.is_prunable}
+                  Git records {wt.branch ?? "this worktree"} at {wt.path}, but it is not there any more. Name the folder it is in now.
+                {:else}
+                  The whole folder moves, with your changes and any other repository inside it. Nothing may be running in it. Isolation settings, and the folders you trust in Claude Code or Codex, go on naming the old one.
+                {/if}
+              </p>
+              <input
+                bind:value={moveDestination}
+                placeholder="/absolute/path"
+                aria-label={wt.is_prunable ? `Folder ${wt.name} is in now` : `New folder for ${wt.name}`}
+                required
+                class="gp-field w-full font-mono text-micro"
+              />
+              <div class="flex items-center justify-end gap-1">
+                <button
+                  type="button"
+                  onclick={cancelMove}
+                  class="px-1.5 py-0.5 rounded text-micro text-textMuted hover:bg-surfaceHover"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isMoving || !moveDestination.trim()}
+                  class="px-1.5 py-0.5 rounded text-micro font-medium bg-accent/15 text-accent hover:bg-accent/25 disabled:opacity-50"
+                >
+                  {#if wt.is_prunable}
+                    {isMoving ? "Repairing…" : "Repair"}
+                  {:else}
+                    {isMoving ? "Moving…" : "Move"}
+                  {/if}
+                </button>
+              </div>
+            </form>
           {/if}
 
           {#if aiSummaries[wt.path]}

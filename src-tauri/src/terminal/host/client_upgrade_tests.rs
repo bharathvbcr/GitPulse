@@ -15,6 +15,7 @@ fn spawn_mock_host(
     socket_path: PathBuf,
     build: &'static str,
     encrypts_saved_output: bool,
+    reports_prompts: bool,
     sessions: usize,
     retired_flag: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -45,6 +46,7 @@ fn spawn_mock_host(
                                 pid: std::process::id(),
                                 sessions,
                                 encrypts_saved_output,
+                                reports_prompts,
                             })
                             .unwrap(),
                         ),
@@ -99,14 +101,28 @@ fn try_retire_idle_socket_retires_empty_host_and_leaves_busy_host_running() {
 
     let idle_sock = dir.path().join(super::super::socket_name(PROTOCOL));
     let idle_retired = Arc::new(AtomicBool::new(false));
-    let handle = spawn_mock_host(idle_sock.clone(), "0.9.0", false, 0, idle_retired.clone());
+    let handle = spawn_mock_host(
+        idle_sock.clone(),
+        "0.9.0",
+        false,
+        true,
+        0,
+        idle_retired.clone(),
+    );
     assert!(try_retire_idle_socket(&idle_sock));
     handle.join().unwrap();
     assert!(idle_retired.load(Ordering::Acquire));
 
     let busy_sock = dir.path().join("ptyd-v99.sock");
     let busy_retired = Arc::new(AtomicBool::new(false));
-    let _busy = spawn_mock_host(busy_sock.clone(), "0.9.0", false, 2, busy_retired.clone());
+    let _busy = spawn_mock_host(
+        busy_sock.clone(),
+        "0.9.0",
+        false,
+        true,
+        2,
+        busy_retired.clone(),
+    );
     assert!(!try_retire_idle_socket(&busy_sock));
     assert!(!busy_retired.load(Ordering::Acquire));
 }
@@ -116,7 +132,7 @@ fn legacy_discover_all_includes_same_protocol_sockets_in_legacy_profile_dir() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join(super::super::socket_name(PROTOCOL));
     let retired = Arc::new(AtomicBool::new(false));
-    let _handle = spawn_mock_host(sock.clone(), "1.4.0", false, 1, retired);
+    let _handle = spawn_mock_host(sock.clone(), "1.4.0", false, true, 1, retired);
 
     let scan = super::super::legacy::discover_all(dir.path());
     assert_eq!(scan.hosts.len(), 1);
@@ -143,7 +159,7 @@ fn the_notice_of_an_older_host_says_when_it_saves_plain_text() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join(super::super::socket_name(PROTOCOL));
         let retired = Arc::new(AtomicBool::new(false));
-        let _host = spawn_mock_host(socket, build, encrypts, 2, retired.clone());
+        let _host = spawn_mock_host(socket, build, encrypts, true, 2, retired.clone());
         let client = client_for(dir.path());
         client.connect().unwrap();
         let notices = client.trouble();
@@ -160,6 +176,7 @@ fn the_notice_of_an_older_host_says_when_it_saves_plain_text() {
             pid: 1,
             sessions: 2,
             encrypts_saved_output: encrypts,
+            reports_prompts: false,
         };
         let other = skew(PROTOCOL, 4, &hello, 2, true);
         assert_eq!(other.contains("unencrypted"), !encrypts, "{other}");
@@ -168,7 +185,7 @@ fn the_notice_of_an_older_host_says_when_it_saves_plain_text() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join(super::super::socket_name(PROTOCOL));
     let retired = Arc::new(AtomicBool::new(false));
-    let _host = spawn_mock_host(socket, same, true, 0, retired.clone());
+    let _host = spawn_mock_host(socket, same, true, true, 0, retired.clone());
     let client = client_for(dir.path());
     client.connect().unwrap();
     assert!(client.trouble().is_empty(), "{:?}", client.trouble());
@@ -184,7 +201,21 @@ fn an_idle_host_that_does_not_say_it_encrypts_is_replaced_whatever_its_version()
     let socket = dir.path().join(super::super::socket_name(PROTOCOL));
     let retired = Arc::new(AtomicBool::new(false));
     let build = crate::updates::CURRENT_VERSION;
-    let host = spawn_mock_host(socket, build, false, 0, retired.clone());
+    let host = spawn_mock_host(socket, build, false, true, 0, retired.clone());
+    let client = client_for(dir.path());
+    assert!(client.connect().is_err());
+    assert!(retired.load(Ordering::Acquire));
+    host.join().unwrap();
+}
+
+/// So is one that does not say its shells report their prompt.
+#[test]
+fn an_idle_host_that_does_not_say_its_shells_report_a_prompt_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join(super::super::socket_name(PROTOCOL));
+    let retired = Arc::new(AtomicBool::new(false));
+    let build = crate::updates::CURRENT_VERSION;
+    let host = spawn_mock_host(socket, build, true, false, 0, retired.clone());
     let client = client_for(dir.path());
     assert!(client.connect().is_err());
     assert!(retired.load(Ordering::Acquire));

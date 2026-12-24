@@ -5,8 +5,13 @@
 
 use super::*;
 use crate::engine::worktree::MergeTeardownError;
+use crate::engine::worktree_move::{
+    move_worktree_with, preview_repair, repair_worktrees_with, Asked, MovedByHand, NotFollowed,
+    Relocation, RepairPreview,
+};
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
+use crate::workbench::AttemptsIn;
 
 // ---------------------------------------------------------------------------
 // Linked worktrees: how agents parallelize, so they are first-class here.
@@ -351,6 +356,173 @@ pub async fn cmd_prune_worktree(repo_path: String) -> Result<Guarded<()>, IpcErr
         Ok(Guarded { policy, output: () })
     })
     .await
+}
+
+/// Moves a linked worktree's folder, unless somebody works in it, and gives what
+/// is recorded for it the new place.
+#[tauri::command(async)]
+pub async fn cmd_move_worktree(
+    app: AppHandle,
+    repo_path: String,
+    source_path: String,
+    destination_path: String,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+    terminals: State<'_, crate::terminal::TerminalSessions>,
+) -> Result<Guarded<Relocation>, IpcError> {
+    let workbench = workbench.inner().clone();
+    let tabs = terminals.session_ledger().clone();
+    off_thread(move || {
+        let moved = move_worktree_guarded(
+            &workbench,
+            &tabs,
+            &repo_path,
+            &source_path,
+            &destination_path,
+            &guard_argv,
+        )?;
+        tabs.emit_view(&app);
+        Ok(moved)
+    })
+    .await
+}
+
+/// Body of [`cmd_move_worktree`].
+pub(crate) fn move_worktree_guarded(
+    workbench: &crate::workbench::WorkbenchState,
+    tabs: &crate::terminal::session_ledger::SessionLedger,
+    repo_path: &str,
+    source_path: &str,
+    destination_path: &str,
+    gate: WorktreeGate<'_>,
+) -> Result<Guarded<Relocation>, CommandError> {
+    let attempts = attempts_of_a_move(workbench, source_path)?;
+    let (policy, mut output) = move_worktree_with(
+        repo_path,
+        source_path,
+        destination_path,
+        &Asked {
+            in_use: &|path| {
+                // Also one that is about to start there.
+                workbench
+                    .refuse_if_run_uses(path)
+                    .map_err(|why| format!("The worktree was not moved: {why}."))?;
+                workbench.refuse_if_in_use_before(path, "moving")
+            },
+            judge: gate,
+            terminals: &|moved| {
+                tabs.follow_moved_worktree(moved);
+                Ok(())
+            },
+        },
+    )?;
+    output.not_followed.extend(attempts);
+    Ok(Guarded { policy, output })
+}
+
+/// What a move cannot carry along: a task attempt keeps the folder it ran in.
+/// The worktree that was made for an attempt is not moved at all, because its
+/// card finds the folder by its name.
+fn attempts_of_a_move(
+    workbench: &crate::workbench::WorkbenchState,
+    source_path: &str,
+) -> Result<Option<NotFollowed>, CommandError> {
+    let note = |why: String| {
+        Some(NotFollowed {
+            what: "task attempts".to_owned(),
+            why,
+        })
+    };
+    match workbench.attempts_in(source_path) {
+        Ok(AttemptsIn::None) => Ok(None),
+        Ok(AttemptsIn::Ran(ran)) => Ok(note(format!(
+            "{ran} task {} in this worktree and still {} the old folder",
+            if ran == 1 {
+                "attempt ran"
+            } else {
+                "attempts ran"
+            },
+            if ran == 1 { "names" } else { "name" },
+        ))),
+        Ok(AttemptsIn::MadeFor(title)) => Err(format!(
+            "This worktree was made for an attempt at the task \"{title}\", and its card finds it \
+             only in this folder, so it was not moved. Merge it or remove it from the card."
+        )
+        .into()),
+        Err(why) if in_the_attempts_folder(source_path) => Err(format!(
+            "Could not find out whether this worktree belongs to a task attempt, so it was not \
+             moved: {why}"
+        )
+        .into()),
+        Err(why) => Ok(note(format!(
+            "could not find out whether any ran in this worktree: {why}"
+        ))),
+    }
+}
+
+/// Whether `path` is where the worktrees of task attempts are made.
+fn in_the_attempts_folder(path: &str) -> bool {
+    let mut above = std::path::Path::new(path)
+        .ancestors()
+        .skip(1)
+        .map(|folder| folder.file_name().and_then(|name| name.to_str()));
+    above.next().flatten() == Some("worktrees") && above.next().flatten() == Some(".gitpulse")
+}
+
+/// What a repair would write besides the links that are wrong, so that it can be
+/// said before. Reads only.
+#[tauri::command(async)]
+pub async fn cmd_worktree_repair_preview(repo_path: String) -> Result<RepairPreview, IpcError> {
+    off_thread(move || preview_repair(&repo_path)).await
+}
+
+/// Repairs the links between the repository and its worktrees. `moved` names one
+/// whose folder was moved by hand, `gets_git_file` what
+/// [`cmd_worktree_repair_preview`] listed.
+#[tauri::command(async)]
+pub async fn cmd_repair_worktree(
+    app: AppHandle,
+    repo_path: String,
+    moved: Option<MovedByHand>,
+    gets_git_file: Vec<String>,
+    terminals: State<'_, crate::terminal::TerminalSessions>,
+) -> Result<Guarded<Relocation>, IpcError> {
+    let tabs = terminals.session_ledger().clone();
+    off_thread(move || {
+        let repaired = repair_worktree_guarded(
+            &tabs,
+            &repo_path,
+            moved.as_ref(),
+            &gets_git_file,
+            &guard_argv,
+        )?;
+        tabs.emit_view(&app);
+        Ok(repaired)
+    })
+    .await
+}
+
+/// Body of [`cmd_repair_worktree`].
+pub(crate) fn repair_worktree_guarded(
+    tabs: &crate::terminal::session_ledger::SessionLedger,
+    repo_path: &str,
+    moved: Option<&MovedByHand>,
+    gets_git_file: &[String],
+    gate: WorktreeGate<'_>,
+) -> Result<Guarded<Relocation>, CommandError> {
+    let (policy, output) = repair_worktrees_with(
+        repo_path,
+        moved,
+        gets_git_file,
+        &Asked {
+            in_use: &|_| Ok(()),
+            judge: gate,
+            terminals: &|moved| {
+                tabs.follow_moved_worktree(moved);
+                Ok(())
+            },
+        },
+    )?;
+    Ok(Guarded { policy, output })
 }
 
 /// Merges a worktree branch into target_branch (defaulting to main), tears down
@@ -3282,5 +3454,131 @@ mod tests {
                 .trim()
                 .to_string();
         assert_eq!(good_parent, new_main);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_worktree_guarded_refuses_when_active_process_uses_source_path() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path().join("repo");
+        let lane = dir.path().join("lane");
+        let moved = dir.path().join("lane-moved");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "base.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "init"]);
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/busy",
+                lane.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&repo);
+        crate::test_support::trust_repo(&lane);
+
+        use crate::procguard::LockedSpawn as _;
+        let workbench = crate::workbench::WorkbenchState::for_profile(&dir.path().join("board"));
+        let tabs = crate::terminal::session_ledger::SessionLedger::in_memory();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read line"])
+            .current_dir(&lane)
+            .stdin(std::process::Stdio::piped())
+            .spawn_locked()
+            .expect("spawn process in worktree");
+
+        // The Manvi on this machine may not know the command yet; what is asked
+        // of it is held by `the_gate_reads_the_line_git_runs`.
+        let gate = |_: &str, _: &GateArgv<'_>| Ok(allowed_for_tests());
+        let refused = move_worktree_guarded(
+            &workbench,
+            &tabs,
+            repo.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            moved.to_str().unwrap(),
+            &gate,
+        )
+        .expect_err("move_worktree_guarded must refuse while a process uses source_path")
+        .into_message();
+        assert!(
+            refused.contains("still using this worktree") && refused.contains("before moving"),
+            "expected active-process refusal, got: {refused}"
+        );
+        assert!(lane.is_dir());
+        assert!(!moved.exists());
+
+        drop(child.stdin.take());
+        let _ = child.wait();
+
+        move_worktree_guarded(
+            &workbench,
+            &tabs,
+            repo.to_str().unwrap(),
+            lane.to_str().unwrap(),
+            moved.to_str().unwrap(),
+            &gate,
+        )
+        .expect("move_worktree_guarded succeeds once process exits");
+        assert!(!lane.exists());
+        assert!(moved.is_dir());
+    }
+
+    #[test]
+    fn a_repair_asks_the_gate_and_carries_the_tabs() {
+        let (main, parent, paths) = crate::test_support::repo_with_worktrees(1);
+        crate::test_support::trust_repo(main.path());
+        let to = parent.path().join("by-hand");
+        std::fs::rename(&paths[0], &to).expect("moved by hand");
+        let tabs = crate::terminal::session_ledger::SessionLedger::in_memory();
+        let seen = std::sync::Mutex::new(Vec::<Vec<String>>::new());
+        let gate = |_: &str, argv: &GateArgv<'_>| {
+            seen.lock()
+                .unwrap()
+                .push(argv.iter().map(|s| (*s).to_string()).collect());
+            Ok(allowed_for_tests())
+        };
+        let moved = MovedByHand {
+            recorded: paths[0].to_str().unwrap().to_owned(),
+            now_at: to.to_str().unwrap().to_owned(),
+        };
+        let repo = main.path().to_str().unwrap();
+        let done = repair_worktree_guarded(&tabs, repo, Some(&moved), &[], &gate)
+            .expect("the repair")
+            .output;
+        assert_eq!(done.moved.len(), 1);
+        repair_worktree_guarded(&tabs, repo, None, &[], &gate).expect("a repair of the links");
+        assert_eq!(
+            seen.into_inner().unwrap(),
+            [
+                vec!["git", "worktree", "repair", to.to_str().unwrap()],
+                vec!["git", "worktree", "repair"],
+            ]
+        );
+    }
+
+    fn allowed_for_tests() -> crate::harness::PolicyVerdict {
+        use crate::harness::{PolicyStatus, PolicyVerdict};
+        PolicyVerdict {
+            status: PolicyStatus::Allowed,
+            checked: true,
+            target: String::new(),
+            rule: String::new(),
+            severity: String::new(),
+            reason: String::new(),
+            demoted: String::new(),
+            grant_id: String::new(),
+            granted_by: String::new(),
+            widened: String::new(),
+            degraded: Vec::new(),
+            task_id: String::new(),
+            detail: String::new(),
+            detail_code: String::new(),
+        }
     }
 }

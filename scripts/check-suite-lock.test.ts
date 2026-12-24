@@ -43,17 +43,18 @@ describe("suite-lock.json contract and validator", () => {
   it("passes full structural, checksum, target, binary, pin, and schema-compatibility validation", () => {
     const lock = makeValidLock();
     expect(validateSuiteLock(lock)).toEqual([]);
-    expect(SUITE_BINARIES).toHaveLength(15);
+    expect(SUITE_BINARIES).toHaveLength(16);
+    expect(SUITE_BINARIES).toContain("waylode-rustc");
     expect(SUITE_BINARIES).toContain("dc-compat");
     expect(LINUX_SUITE_BINARIES).toEqual(["manvi-proxy-bridge"]);
     expect(REQUIRED_TARGETS).toHaveLength(6);
     for (const target of REQUIRED_TARGETS) {
       const bins = lock.targets[target].assets[0].binaries;
       if (target.includes("linux")) {
-        expect(bins).toHaveLength(16);
+        expect(bins).toHaveLength(17);
         expect(bins).toContain("manvi-proxy-bridge");
       } else {
-        expect(bins).toHaveLength(15);
+        expect(bins).toHaveLength(16);
         expect(bins).not.toContain("manvi-proxy-bridge");
       }
       expect(bins).toEqual(expectedSuiteBinaries(target));

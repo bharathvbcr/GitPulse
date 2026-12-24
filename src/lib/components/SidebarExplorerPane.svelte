@@ -193,7 +193,7 @@
       repoPath={baseRepoPath}
       selectedFile={$repoStore.selectedFilePath}
       revealRequest={$treeRevealRequest}
-      onSelectFile={(path) => void handleOpenFile(path, null, null)}
+      onSelectFile={(path, line, col) => void handleOpenFile(path, line ?? null, col ?? null)}
       onPinFile={(path) => void handleOpenFile(path, null, null, true)}
       onSelectMatch={(path, line, col) => void handleOpenFile(path, line, col)}
       onOpenRepo={handleOpenRepo}

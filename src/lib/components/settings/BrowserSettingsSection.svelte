@@ -36,7 +36,7 @@
   <h3 class="gp-label">Browser</h3>
   <Toggle
     label="Only open local addresses"
-    description="Browser sessions open any website by default. Turn this on to allow only localhost, 127.x and [::1], for you and for agents. It applies to the next page loaded."
+    description="Browser sessions open any website by default. Turn this on to allow only localhost, 127.x and [::1]. It applies to the next page loaded. Agents can only open local addresses either way."
     checked={localOnly ?? false}
     disabled={busy || localOnly === null}
     onchange={(next) => void run(() => browserIpc.saveSettings({ local_only: next }))}

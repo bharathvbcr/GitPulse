@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::diff::IndexEntry;
+use crate::engine::discard;
 use crate::engine::git_writer::{CommitSessionContext, SecretPolicy};
 use crate::ipc_error::CommandError;
 
@@ -210,10 +211,65 @@ pub async fn cmd_discard_changes(
     file_path: String,
 ) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        // A folder's name says nothing about what is in it: each file is listed
+        // and judged, and they go to a stash entry instead of being removed.
+        if discard::is_folder(&repo_path, &file_path)? {
+            let files = discard::in_folder(&repo_path, &file_path)?;
+            let (verdicts, _) = discard::discard_with(
+                &repo_path,
+                &files,
+                |path, op| guard_file(&repo_path, path, op).map_err(CommandError::from),
+                |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
+            )?;
+            let policy = verdicts
+                .into_iter()
+                .reduce(strictest_verdict)
+                .ok_or("No files were evaluated")?;
+            return Ok(Guarded { policy, output: () });
+        }
         let op = discard_file_op(&repo_path, &file_path);
         let policy = guard_file(&repo_path, &file_path, op)?;
         GitWriter::discard_changes(&repo_path, &file_path)?;
         Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Lists what discarding this checkout's unstaged changes would take, for the
+/// person to confirm. With `new_only`, only the files that are not in Git.
+#[tauri::command(async)]
+pub async fn cmd_preview_discard(
+    repo_path: String,
+    new_only: bool,
+) -> Result<discard::DiscardPlan, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        discard::plan(&repo_path, new_only)
+    })
+    .await
+}
+
+/// Discards exactly the files the person confirmed, into one stash entry.
+/// Every file and the command are judged before anything is written.
+#[tauri::command(async)]
+pub async fn cmd_discard_changes_batch(
+    repo_path: String,
+    files: Vec<discard::ShownFile>,
+) -> Result<Guarded<discard::Discarded>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let (verdicts, output) = discard::discard_with(
+            &repo_path,
+            &files,
+            |file_path, op| guard_file(&repo_path, file_path, op).map_err(CommandError::from),
+            |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
+        )?;
+        let policy = verdicts
+            .into_iter()
+            .reduce(strictest_verdict)
+            .ok_or("No files were evaluated")?;
+        Ok(Guarded { policy, output })
     })
     .await
 }

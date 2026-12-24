@@ -90,6 +90,8 @@ pub(crate) struct IndexNotes {
     pub submodules: BTreeSet<String>,
     /// Entries Git was told not to compare, and that differ on the disk.
     pub hidden: Vec<String>,
+    /// Entries marked assume-unchanged and not skip-worktree.
+    pub assumed: BTreeSet<String>,
 }
 
 /// Reads the index for submodules, which a setting can hide from `git status`,
@@ -124,6 +126,9 @@ pub(crate) fn index_notes(worktree: &Path) -> Result<IndexNotes, String> {
         if submodule {
             notes.submodules.insert(path);
             continue;
+        }
+        if assumed && !skipped {
+            notes.assumed.insert(path.clone());
         }
         let meta = match std::fs::symlink_metadata(worktree.join(&path)) {
             Ok(meta) => meta,

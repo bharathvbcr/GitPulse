@@ -179,7 +179,7 @@ fn retarget_entry(hooks: &mut Value, (hook, g, h): &(String, usize, usize), to: 
 fn removing_any_notify_entry_fails_the_guard() {
     let shipped = manifest()["hooks"].clone();
     let positions = notify_positions(&shipped);
-    assert_eq!(positions.len(), 13);
+    assert_eq!(positions.len(), 14);
     for position in &positions {
         let mut copy = shipped.clone();
         delete_entry(&mut copy, position);
@@ -190,7 +190,7 @@ fn removing_any_notify_entry_fails_the_guard() {
     }
     let launch = injected();
     let positions = notify_positions(&launch);
-    assert_eq!(positions.len(), 6);
+    assert_eq!(positions.len(), 7);
     for position in &positions {
         let mut copy = launch.clone();
         delete_entry(&mut copy, position);

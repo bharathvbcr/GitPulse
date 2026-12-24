@@ -896,6 +896,8 @@ struct Standing {
     subject: Option<String>,
     /// Said by a hook, with a reason, rather than inferred from a bell.
     from_hook: bool,
+    /// The agent session a hook said it for, when it said which.
+    by: Option<String>,
     /// When it was said.
     since: Instant,
 }
@@ -1512,6 +1514,14 @@ fn admit_at(
     if notice.origin == Origin::Hook {
         entry.hooked_at = Some(now);
     }
+    // While a question stands, only the session that asked can answer it by
+    // report.
+    if notice.urgency() != bridge::Urgency::Blocking && another_sessions_question(entry, &notice) {
+        if notice.role() == bridge::Role::Banner {
+            counters.coalesced.fetch_add(1, Ordering::Relaxed);
+        }
+        return farewell;
+    }
     if let Some(pid) = notice
         .provider_session_id
         .as_deref()
@@ -1536,6 +1546,18 @@ fn admit_at(
         update_hub_state(entry, event, is_agent, now_ms);
     }
     farewell
+}
+
+/// Whether a question a hook asked for one agent session stands, and `notice`
+/// is a hook's report that does not name that session.
+fn another_sessions_question(entry: &Tracked, notice: &Notice) -> bool {
+    notice.origin == Origin::Hook
+        && entry.standing.as_ref().is_some_and(|standing| {
+            standing.from_hook
+                && standing.urgency() == bridge::Urgency::Blocking
+                && standing.by.is_some()
+                && standing.by != notice.provider_session_id
+        })
 }
 
 fn admit_body(
@@ -1714,9 +1736,22 @@ fn stand(entry: &mut Tracked, notice: &Notice, now_ms: u64) {
         attention: attention.clone(),
         subject: notice.subject.clone(),
         from_hook: notice.origin == Origin::Hook,
+        by: notice.provider_session_id.clone(),
         since: entry.touched,
     });
     entry.unannounced = Some(attention);
+}
+
+/// Whether a tool that ran answers what was asked: its own call always does,
+/// any other work only the main agent's, and never a permission.
+pub(crate) fn tool_run_answers(
+    asked: Option<&str>,
+    ran: Option<&str>,
+    permission: bool,
+    subagent: bool,
+) -> bool {
+    let own_call = matches!((asked, ran), (Some(asked), Some(ran)) if asked == ran);
+    own_call || (!permission && !subagent)
 }
 
 /// Ends what `entry` stands asking for, when `notice` is what answers it.
@@ -1744,7 +1779,7 @@ fn resolve(entry: &mut Tracked, notice: &Notice, known: bool, now_ms: u64, count
         // A finished or failed session has said its last word, and it stays
         // said; a question it asked can no longer be answered. A subagent
         // ending is not the parent session ending.
-        Some("session_ended") => {
+        Some("session_ended" | "session_start") => {
             !notice.subagent
                 && !matches!(
                     standing.need(),
@@ -1757,12 +1792,12 @@ fn resolve(entry: &mut Tracked, notice: &Notice, known: bool, now_ms: u64, count
         // and a subagent works on regardless of what its parent is blocked
         // on. So a permission ends only on its own call, and anything else
         // only on the main agent's own work.
-        Some("tool_finished") => match (&standing.subject, &notice.subject) {
-            (Some(asked), Some(ran)) => {
-                asked == ran || (!standing.is_permission() && !notice.subagent)
-            }
-            _ => !standing.is_permission() && !notice.subagent,
-        },
+        Some("tool_finished") => tool_run_answers(
+            standing.subject.as_deref(),
+            notice.subject.as_deref(),
+            standing.is_permission(),
+            notice.subagent,
+        ),
         _ => false,
     };
     if !answers {

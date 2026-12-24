@@ -16,6 +16,9 @@ function hasRender(events: unknown): events is { render: { on(run: () => void): 
 /** The lines, from 1, whose links the engine has been told since this was last emptied: by then it has shown one, or not. */
 export const answeredLines: number[] = [];
 
+/** While true, the text here is not read again, so the page knows no more of the engine's rows than the app would. */
+export const mirror = { still: false };
+
 export function mirrorRustRows(): void {
   const register = RustTerminal.prototype.registerLinkProvider;
   RustTerminal.prototype.registerLinkProvider = function (this: RustTerminal, provider) {
@@ -34,6 +37,7 @@ export function mirrorRustRows(): void {
     if (!pen) throw new Error("no 2D canvas to measure text with");
     let [busy, again] = [false, false];
     const copy = async () => {
+      if (mirror.still) return;
       if (busy) { again = true; return; }
       busy = true;
       do {

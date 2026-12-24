@@ -9,6 +9,7 @@
   import { isSvgFile } from "../files/svgPreview";
   import { displayName, sameRepo, type PathIdentityOptions } from "../repos/paths";
   import type { LinkAction } from "../terminal/links";
+  import { PAGE_TEXT_REFUSAL, takesPageText } from "../terminal/agentPromptText";
   import type { ResolvedPathTarget } from "../files/explorerFolder";
 
   interface TermDims {
@@ -788,6 +789,10 @@
   let hasCompletedBlock = $state(false);
   let copiedLabel = $state<string | null>(null);
   let contextMenu = $state<{ x: number; y: number } | null>(null);
+  /** Counts right-clicks and what overtakes one: a menu still waiting for its rows then does not open. */
+  let contextMenuAsked = 0;
+  /** How long a right-click waits for a Rust engine's rows. Then the menu opens with what is known. */
+  const CONTEXT_ROWS_WITHIN_MS = 500;
   let contextHtmlTarget = $state<TerminalHtmlTarget | null>(null);
   let contextSvgTarget = $state<TerminalSvgTarget | null>(null);
   let consumedInitialCommand = false;
@@ -2879,6 +2884,14 @@
     return copyAndFlash(last.output, "Copied command output", "Couldn't copy the last command output.");
   }
 
+  // The menu acts on this terminal: with another one on the screen, by whoever's hand, it goes or does not come.
+  $effect(() => {
+    if (onscreen) return;
+    contextMenuAsked += 1;
+    contextMenu = null;
+    contextHtmlTarget = null;
+    contextSvgTarget = null;
+  });
   const viewportMenuPopover = $derived<PopoverOptions | null>(
     contextMenu
       ? {
@@ -2976,8 +2989,10 @@
    * reason otherwise. A block with line breaks goes in only as one bracketed
    * paste (`planInsert`); typed, its first break would submit it.
    */
-  export function insertChecked(text: string, options?: { focus?: boolean; pasted?: (end: Promise<PasteEnd>) => void }): string | null {
+  export function insertChecked(text: string, options?: { focus?: boolean; pageText?: boolean; pasted?: (end: Promise<PasteEnd>) => void }): string | null {
     if (!text) return "There is nothing to insert.";
+    // Text a web page wrote: decided by what this tab was started as.
+    if (options?.pageText && !takesPageText(launcher)) return PAGE_TEXT_REFUSAL;
     if (disposed || exited) return "That session has ended.";
     const current = term ?? leaving;
     if (current) {
@@ -3394,15 +3409,35 @@
       }
       event.preventDefault();
       event.stopPropagation();
-      hasActiveSelection = Boolean(term?.hasSelection());
-      hasCompletedBlock = commandBlocks.lastCompletedBlock() !== null;
-      const selected = term?.hasSelection() ? term.getSelection() : null;
+      const asked = ++contextMenuAsked;
       const pointerCell = pointerTerminalCell(event);
-      const pointerToken = tokenUnderTerminalPointer(pointerCell);
+      const current = term;
+      // The link shown under the pointer now, whatever is there once the rows have come.
       const hoveredAtPointer =
         pointerCell && isCellInTerminalRange(hoveredLinkRange, pointerCell.row1, pointerCell.col1)
           ? hoveredLinkRaw
           : null;
+      if (!(current instanceof RustTerminal) || !pointerCell) {
+        openViewportContextMenu(event, hoveredAtPointer, tokenUnderTerminalPointer(pointerCell));
+        return;
+      }
+      // Its text is in the engine: here are only the rows of the last hover, and none once a line was printed since.
+      void current.loadAround(pointerCell.row1 - 1, CONTEXT_ROWS_WITHIN_MS).catch(() => null).then((line) => {
+        if (disposed || !onscreen || asked !== contextMenuAsked) return;
+        // Without the row that was clicked the menu names no file: another one would be the wrong one.
+        const token = line === null || term !== current ? null : tokenUnderTerminalPointer({ row1: line + 1, col1: pointerCell.col1 });
+        openViewportContextMenu(event, hoveredAtPointer, token);
+      });
+    };
+    const overtakeContextMenu = (event: Event) => {
+      // Held down while clicking, Ctrl or Shift repeats its keydown on Windows and Linux.
+      if (event instanceof KeyboardEvent && ["Control", "Shift", "Alt", "Meta"].includes(event.key)) return;
+      contextMenuAsked += 1;
+    };
+    const openViewportContextMenu = (event: MouseEvent, hoveredAtPointer: string | null, pointerToken: string | null) => {
+      hasActiveSelection = Boolean(term?.hasSelection());
+      hasCompletedBlock = commandBlocks.lastCompletedBlock() !== null;
+      const selected = term?.hasSelection() ? term.getSelection() : null;
       // Resolve by pointer proximity first (hovered link -> cell token -> selection)
       // so right-clicking an SVG token never loses to an unrelated HTML selection.
       const hoveredHtml = resolveTerminalHtmlCandidate(hoveredAtPointer, workPath, activeCwdSubdir);
@@ -3580,6 +3615,7 @@
       host.addEventListener("copy", onCopyCapture, true);
       host.addEventListener("pointerdown", onHostPointerDown, true);
       for (const type of READER_GESTURES) host.addEventListener(type, onReaderGesture, { capture: true, passive: true });
+      for (const type of ["pointerdown", "keydown"] as const) window.addEventListener(type, overtakeContextMenu, true);
       window.addEventListener("pointerup", onWindowPointerUp);
       window.addEventListener("pointercancel", onWindowPointerUp);
       // The native window's live-resize is a drag of its own: the PTY hears the
@@ -3690,6 +3726,7 @@
         host.removeEventListener("copy", onCopyCapture, true);
         host.removeEventListener("pointerdown", onHostPointerDown, true);
         for (const type of READER_GESTURES) host.removeEventListener(type, onReaderGesture, { capture: true });
+        for (const type of ["pointerdown", "keydown"] as const) window.removeEventListener(type, overtakeContextMenu, true);
         window.removeEventListener("pointerup", onWindowPointerUp);
         window.removeEventListener("pointercancel", onWindowPointerUp);
         window.removeEventListener("resize", onWindowResize);
@@ -4351,6 +4388,7 @@
           role="group"
           aria-label="Clipboard write request"
           data-testid="terminal-osc52-ask"
+          data-waylode-protected="true"
           class="gp-card flex flex-wrap gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]"
         >
           <span class="min-w-0 [overflow-wrap:anywhere]">A program in this tab that is not a local agent wants to copy text to your clipboard.</span>

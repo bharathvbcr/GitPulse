@@ -60,6 +60,10 @@ struct Shared {
     hello_delay_ms: AtomicU64,
     /// A spawn is answered as a host would: the session is listed from then on.
     spawn_ok: AtomicBool,
+    /// The hello does not say that the host's shells report their prompt.
+    older_shells: AtomicBool,
+    /// The last spawn asked for carried a prompt key.
+    spawn_had_key: AtomicBool,
     /// A spawn is refused, this long after it is asked.
     spawn_reject_ms: AtomicU64,
     /// Accepting; false drops the listener, so a connect is refused.
@@ -235,6 +239,7 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                     pid: std::process::id(),
                     sessions: shared.sessions.lock().unwrap().len(),
                     encrypts_saved_output: true,
+                    reports_prompts: !shared.older_shells.load(Ordering::Acquire),
                 })
                 .unwrap())
             }
@@ -300,6 +305,10 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                 }
             }
             Request::Spawn { request } => {
+                let had_key = request.env.as_ref().is_some_and(|env| {
+                    env.contains_key(crate::terminal::shell_integration::PROMPT_KEY_ENV)
+                });
+                shared.spawn_had_key.store(had_key, Ordering::Release);
                 if shared.hang_spawn.load(Ordering::Acquire) {
                     continue;
                 }
@@ -984,6 +993,32 @@ fn a_spawn_confirmed_while_the_adoption_is_listing_is_still_vouched_for() {
         app.host.knows("term-8-a"),
         "a live session the host confirmed during the adoption is not vouched for"
     );
+}
+
+/// A host from before shells reported their prompt is one whose hello does not
+/// say they do. Its shells are not waited for, and are not handed the key.
+#[test]
+fn a_host_that_does_not_say_its_shells_report_a_prompt_gets_no_key() {
+    for reports in [false, true] {
+        // With a session: an idle host that does not say so is replaced.
+        let fake = FakeHost::start(&[("term-8-held", None)]);
+        fake.shared.spawn_ok.store(true, Ordering::Release);
+        fake.shared.older_shells.store(!reports, Ordering::Release);
+        let app = fixture(fake.config());
+        let mut request = spawn_request("term-8-k");
+        request.env = Some(
+            [(
+                crate::terminal::shell_integration::PROMPT_KEY_ENV.to_owned(),
+                "key".to_owned(),
+            )]
+            .into(),
+        );
+        let started = the_client(&app)
+            .spawn(Arc::new(NullEvents), request, nowhere(), None)
+            .expect("spawned");
+        assert_eq!(started.reports_prompts, reports);
+        assert_eq!(fake.shared.spawn_had_key.load(Ordering::Acquire), reports);
+    }
 }
 
 /// Session events that keep the ids of the exits they were handed.

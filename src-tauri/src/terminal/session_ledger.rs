@@ -2010,6 +2010,28 @@ impl SessionLedger {
             .collect()
     }
 
+    /// Gives the tabs of a moved worktree its new place, so that a closed one
+    /// opens there again. Nothing runs in it: a move waits for that.
+    pub fn follow_moved_worktree(&self, moved: &crate::engine::worktree_move::Relocated) {
+        let changed: Vec<String> = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .entries
+                .iter_mut()
+                .filter_map(|entry| match entry {
+                    Entry::Valid(row) => carry_row(row, moved).then(|| row.row_id.clone()),
+                    Entry::Corrupt { .. } | Entry::UnsupportedVersion { .. } => None,
+                })
+                .collect()
+        };
+        if !changed.is_empty() {
+            self.persist_changes(changed, []);
+        }
+    }
+
     /// Synchronously drains any queued deferred writes (e.g., startup repair,
     /// trim, or live title updates) in a single SQLite WAL transaction.
     pub fn flush_deferred(&self) {
@@ -3851,6 +3873,35 @@ pub(crate) fn rebind_sqlite_prefixes(
     Ok(updated)
 }
 
+/// `row` with the paths of a moved worktree at its new place. The relative ones
+/// are taken again from the new paths, and a repository that kept its own place
+/// keeps it here.
+fn carry_row(row: &mut StoredRow, moved: &crate::engine::worktree_move::Relocated) -> bool {
+    let mut changed = moved.carry(&mut row.repo_path);
+    changed |= moved.carry(&mut row.cwd);
+    if let Some(start) = &mut row.start_dir {
+        changed |= moved.carry(start);
+    }
+    if changed {
+        let root = PathBuf::from(&row.repo_path);
+        let relative =
+            |path: &str| crate::portable_repo_id::repo_relative_path(&root, Path::new(path));
+        if row.cwd_rel.is_some() {
+            row.cwd_rel = relative(&row.cwd);
+        }
+        if row.start_dir_rel.is_some() {
+            if let Some(start) = row
+                .start_dir
+                .as_deref()
+                .filter(|s| Path::new(s).is_absolute())
+            {
+                row.start_dir_rel = relative(start);
+            }
+        }
+    }
+    changed
+}
+
 fn rewrite_path_prefix_for_rebind(
     path: &Path,
     old_root: &Path,
@@ -3967,6 +4018,37 @@ mod tests {
             relaunched.view_with(|_, _| Transcript::Found).offers.len(),
             1
         );
+    }
+
+    /// A closed tab opens where its worktree is now, also after a restart.
+    #[test]
+    fn the_tabs_of_a_moved_worktree_follow_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_path = dir.path().join(SESSION_LEDGER_FILE);
+        let base = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        let (from, near, to) = (base.join("wt"), base.join("wt-2"), base.join("moved"));
+        fs::create_dir_all(from.join("src")).unwrap();
+        fs::create_dir_all(&near).unwrap();
+        let ledger = SessionLedger::open(&ledger_path);
+        let mut inside = spawn_spec("term-1-0", "claude", Some(UUID_1), &from, None);
+        inside.cwd = from.join("src").to_str().unwrap().to_owned();
+        inside.start_dir = Some(inside.cwd.clone());
+        let row = ledger.record_spawn(inside);
+        let other = ledger.record_spawn(spawn_spec("term-1-1", "claude", None, &near, None));
+        assert!(ledger.mark_parked("term-1-0") && ledger.mark_parked("term-1-1"));
+
+        fs::rename(&from, &to).unwrap();
+        ledger.follow_moved_worktree(&crate::engine::worktree_move::Relocated::new(
+            from.to_str().unwrap(),
+            to.to_str().unwrap(),
+        ));
+        drop(ledger);
+        let relaunched = SessionLedger::open(&ledger_path);
+        let offer = relaunched.check_reopen(&row).expect("the row").offer;
+        assert_eq!(Path::new(&offer.repo_path), to);
+        assert_eq!(Path::new(&offer.cwd), to.join("src"));
+        let offer = relaunched.check_reopen(&other).expect("the row").offer;
+        assert_eq!(Path::new(&offer.repo_path), near);
     }
 
     #[test]

@@ -22,14 +22,15 @@
 //!    merge conflicts across worktree `HEAD`s in an isolated scratch object store.
 
 use crate::codeintel::worktree_overlay::{
-    compute_worktree_dirty_nodes_readonly, map_candidate_scope_to_csr_nodes,
-    open_worktree_or_anchor_csr, DirtyNodeScan,
+    compute_ref_dirty_nodes, compute_worktree_dirty_nodes_readonly,
+    map_candidate_scope_to_csr_nodes, open_worktree_or_anchor_csr, DirtyNodeScan,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
-use crate::engine::object_quarantine::MergeCandidate;
+use crate::engine::object_quarantine::{MergeCandidate, UNRELATED_HISTORIES};
 use crate::engine::worktree::{
     admit_worktree_pair_git_safe, head_branch_from_metadata, list_worktrees_lite, WorktreeInfo,
 };
+use crate::engine::worktree_move::Relocated;
 use crate::ipc_error::CommandError;
 use devmap_query::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -885,6 +886,12 @@ pub struct ParallelAgentRadarReport {
     /// worktree whose directory is missing is unscanned without an entry here.
     #[serde(default)]
     pub scan_errors: Vec<RadarScanError>,
+    /// Set when the symbol-level (semantic) layer was not run although there is
+    /// a code map: it is in another format, damaged or otherwise unreadable. An
+    /// empty `semantic_conflicts` then says nothing. It holds no launch or
+    /// publish by itself; `fail_on_incomplete` counts it as incomplete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_unchecked: Option<String>,
     /// Optional precomputed gate verdict produced by `waylode-worktree radar`.
     /// Absent on legacy reports, which fall back to all-layer failure in publishers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -996,6 +1003,10 @@ pub struct LaunchPreflightVerdict {
     pub worktrees_unscanned: usize,
     pub truncated: bool,
     pub scan_errors: Vec<RadarScanError>,
+    /// The radar's [`ParallelAgentRadarReport::semantic_unchecked`]. Shown to
+    /// the person launching; it does not degrade the verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_unchecked: Option<String>,
     #[serde(default)]
     pub inferred_files: Vec<String>,
     #[serde(default)]
@@ -2369,6 +2380,73 @@ pub(crate) fn release_lanes_matching(
         }
         Ok(removed)
     })
+}
+
+/// The lane bus of one repository, held for writing. Every write to it prunes
+/// the claims of worktrees whose folder is gone, so whoever moves one holds the
+/// bus from before the folder leaves until [`HeldLanes::follow`] is done.
+pub(crate) struct HeldLanes<'a> {
+    dir: &'a Path,
+}
+
+/// Runs `f` while nothing else writes the lane bus of `repo_path`.
+pub(crate) fn with_lanes_held<T>(
+    repo_path: &str,
+    f: impl FnOnce(&HeldLanes<'_>) -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    with_bus_lock(&lanes_dir, false, || f(&HeldLanes { dir: &lanes_dir }))
+}
+
+impl HeldLanes<'_> {
+    /// Gives the claims, agents and handoffs of a moved worktree its new place.
+    /// All three are tried; the first failure is returned.
+    pub(crate) fn follow(&self, moved: &Relocated) -> Result<(), CommandError> {
+        let claims = self.rewrite(CLAIMS_FILE, |state: &mut ClaimsState| {
+            let mut changed = false;
+            for path in state.lanes.iter_mut().flat_map(|l| &mut l.worktree_path) {
+                changed |= moved.carry(path);
+            }
+            changed
+        });
+        let peers = self.rewrite(PEERS_FILE, |state: &mut PeersState| {
+            let mut changed = false;
+            for peer in &mut state.peers {
+                changed |= moved.carry(&mut peer.worktree_path);
+                for path in &mut peer.workspace_paths {
+                    changed |= moved.carry(path);
+                }
+            }
+            changed
+        });
+        let handoffs = self.rewrite(HANDOFFS_FILE, |state: &mut HandoffsState| {
+            let mut changed = false;
+            for path in state.handoffs.iter_mut().flat_map(|h| &mut h.worktree_path) {
+                changed |= moved.carry(path);
+            }
+            changed
+        });
+        claims.and(peers).and(handoffs)
+    }
+
+    fn rewrite<S: for<'de> Deserialize<'de> + Serialize + Default>(
+        &self,
+        file: &str,
+        change: impl FnOnce(&mut S) -> bool,
+    ) -> Result<(), CommandError> {
+        let path = self.dir.join(file);
+        if !path.is_file() {
+            return Ok(());
+        }
+        let mut state: S = read_json_bounded(&path, 4 * 1024 * 1024)?;
+        if !change(&mut state) {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec_pretty(&state)
+            .map_err(|e| CommandError::from(format!("cannot serialize {file}: {e}")))?;
+        write_durable_atomic_0600(&path, &bytes)
+            .map_err(|e| CommandError::from(format!("cannot write {}: {e}", path.display())))
+    }
 }
 
 /// Explicitly prunes expired, deleted-worktree, and dead-owner claims from `lanes/claims.json`,
@@ -7817,6 +7895,206 @@ fn radar_odb_conflicts(
     (conflicts, mc.truncated, errors)
 }
 
+/// Resolves user-supplied peer Git refs (such as fetched `refs/waylode/pr/<n>/head`
+/// refs in CI) into read-only synthetic `WorktreeInfo` lanes for ODB merge-tree
+/// comparison against local worktrees.
+fn resolve_peer_ref_lanes(
+    anchor_path: &Path,
+    peer_refs: &[String],
+    scan_errors: &mut Vec<RadarScanError>,
+) -> Vec<WorktreeInfo> {
+    let mut seen = HashSet::new();
+    let mut lanes = Vec::new();
+    for raw in peer_refs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        let valid = !trimmed.starts_with('-')
+            && !trimmed.contains('\0')
+            && !trimmed.chars().any(|c| c.is_control())
+            && (crate::engine::git_writer::is_full_oid(trimmed)
+                || crate::engine::git_writer::validate_ref_name(trimmed).is_ok());
+        if !valid {
+            scan_errors.push(RadarScanError {
+                worktree: trimmed.to_string(),
+                error: format!("invalid peer ref name: {trimmed:?}"),
+            });
+            continue;
+        }
+        let spec = format!("{trimmed}^{{commit}}");
+        match crate::engine::git_cli::git_text(anchor_path, &["rev-parse", "--verify", &spec]) {
+            Ok(out) => {
+                let oid = out.trim();
+                if crate::engine::git_writer::is_full_oid(oid) {
+                    lanes.push(WorktreeInfo {
+                        path: format!("peer-ref:{trimmed}"),
+                        name: trimmed.to_string(),
+                        head: oid.to_string(),
+                        branch: Some(trimmed.to_string()),
+                        is_bare: false,
+                        is_detached: false,
+                        is_main: false,
+                        is_locked: false,
+                        is_prunable: false,
+                        dirty_files: None,
+                        diff_stat: None,
+                        main_divergence: None,
+                        active_routes: Vec::new(),
+                        scan_note: None,
+                        status_read: crate::engine::worktree::StatusRead::NotRead,
+                    });
+                } else {
+                    scan_errors.push(RadarScanError {
+                        worktree: trimmed.to_string(),
+                        error: format!("peer ref {trimmed:?} did not resolve to a commit OID"),
+                    });
+                }
+            }
+            Err(err) => {
+                scan_errors.push(RadarScanError {
+                    worktree: trimmed.to_string(),
+                    error: format!(
+                        "failed to resolve peer ref {trimmed:?}: {}",
+                        err.into_message()
+                    ),
+                });
+            }
+        }
+    }
+    lanes
+}
+
+/// Runs Layer 3 ODB merge conflict checks across local worktrees and optional
+/// supplied peer Git refs via quarantined `git merge-tree --write-tree`.
+///
+/// Local worktrees are compared pairwise via `radar_odb_conflicts`. When
+/// `peer_lanes` is non-empty, each local worktree is also compared against each
+/// peer lane (even when only one local checkout exists, such as a CI runner),
+/// without comparing peer lanes against each other.
+fn radar_odb_conflicts_with_peer_refs(
+    anchor_path: &Path,
+    non_bare: &[&WorktreeInfo],
+    peer_lanes: &[WorktreeInfo],
+    active_paths: &HashSet<String>,
+    max_pairs: usize,
+    odb_budget: Duration,
+) -> (Vec<OdbPairConflict>, bool, Vec<RadarScanError>) {
+    let started = Instant::now();
+    let deadline = started.checked_add(odb_budget).unwrap_or(started);
+
+    let (mut conflicts, mut truncated, mut errors) =
+        radar_odb_conflicts(anchor_path, non_bare, active_paths, max_pairs, odb_budget);
+
+    if peer_lanes.is_empty() || non_bare.is_empty() {
+        return (conflicts, truncated, errors);
+    }
+
+    let remaining_budget = deadline.saturating_duration_since(Instant::now());
+    if remaining_budget.is_zero() {
+        errors.push(RadarScanError {
+            worktree: anchor_path.to_string_lossy().into_owned(),
+            error: "ODB peer-ref merge layer skipped: 25s radar budget exhausted".to_string(),
+        });
+        return (conflicts, true, errors);
+    }
+
+    if let Err(reason) = crate::engine::object_quarantine::refuse_partial_clone(anchor_path) {
+        errors.push(RadarScanError {
+            worktree: anchor_path.to_string_lossy().into_owned(),
+            error: format!(
+                "ODB peer-ref merge layer skipped: {}",
+                reason.into_message()
+            ),
+        });
+        return (conflicts, truncated, errors);
+    }
+
+    // Prioritize the main/anchor worktree first so CI single-checkout and primary
+    // worktree pairs always consume budget before secondary worktrees.
+    let mut ordered_local: Vec<&WorktreeInfo> = non_bare.to_vec();
+    ordered_local.sort_by_key(|w| (!w.is_main, w.path.as_str()));
+
+    let mut stream: Option<Result<crate::engine::object_quarantine::MergeTreeStream, String>> =
+        None;
+    let mut pairs_checked = 0usize;
+    let pair_budget_cap = Duration::from_secs(5);
+
+    'outer: for local in ordered_local {
+        if !crate::engine::git_writer::is_full_oid(&local.head) {
+            continue;
+        }
+        for peer in peer_lanes {
+            if !crate::engine::git_writer::is_full_oid(&peer.head) || local.head == peer.head {
+                continue;
+            }
+            if pairs_checked >= max_pairs {
+                truncated = true;
+                break 'outer;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                truncated = true;
+                errors.push(RadarScanError {
+                    worktree: anchor_path.to_string_lossy().into_owned(),
+                    error: "ODB peer-ref merge layer truncated: 25s radar budget exhausted"
+                        .to_string(),
+                });
+                break 'outer;
+            }
+            pairs_checked += 1;
+            let stream_res = stream.get_or_insert_with(|| {
+                crate::engine::object_quarantine::ObjectQuarantine::open_stream(
+                    anchor_path,
+                    deadline,
+                )
+                .map_err(|err| err.to_string())
+            });
+            let verdict = match stream_res {
+                Ok(active_stream) => {
+                    let pair_deadline = now
+                        .checked_add(pair_budget_cap)
+                        .unwrap_or(deadline)
+                        .min(deadline);
+                    active_stream.merge_candidate_until(&local.head, &peer.head, pair_deadline)
+                }
+                Err(reason) => MergeCandidate::Unknown {
+                    reason: reason.clone(),
+                },
+            };
+            match verdict {
+                MergeCandidate::Clean { .. } => {}
+                MergeCandidate::Conflict { paths, paths_total } => {
+                    conflicts.push(OdbPairConflict {
+                        worktree_a: local.path.clone(),
+                        branch_a: local.branch.clone(),
+                        worktree_b: peer.path.clone(),
+                        branch_b: peer.branch.clone(),
+                        state: "conflict".to_string(),
+                        paths,
+                        paths_total,
+                        reason: None,
+                    });
+                }
+                MergeCandidate::Unknown { reason } => {
+                    conflicts.push(OdbPairConflict {
+                        worktree_a: local.path.clone(),
+                        branch_a: local.branch.clone(),
+                        worktree_b: peer.path.clone(),
+                        branch_b: peer.branch.clone(),
+                        state: "unknown".to_string(),
+                        paths: Vec::new(),
+                        paths_total: 0,
+                        reason: Some(reason),
+                    });
+                }
+            }
+        }
+    }
+
+    (conflicts, truncated, errors)
+}
+
 struct RadarScanInternal {
     report: ParallelAgentRadarReport,
     anchor_path: PathBuf,
@@ -7827,12 +8105,20 @@ struct RadarScanInternal {
     deadline: Instant,
 }
 
-fn scan_parallel_agent_radar_internal(repo_path: &str) -> Result<RadarScanInternal, CommandError> {
+fn scan_parallel_agent_radar_internal(
+    repo_path: &str,
+    peer_refs: &[String],
+) -> Result<RadarScanInternal, CommandError> {
     let radar_started = Instant::now();
     let radar_deadline = radar_started + RADAR_TOTAL_BUDGET;
     let overlay_deadline = radar_started + RADAR_OVERLAY_BUDGET;
 
     let repo = validate_repo_git_safe(repo_path)?;
+    // Comparing with other refs reads what a fetch brought in from elsewhere:
+    // only for a repository a person has approved.
+    if !peer_refs.is_empty() {
+        crate::repository_trust::require(&repo)?;
+    }
     let lanes = list_live_lanes(repo_path)?;
     let worktrees = list_worktrees_lite(repo_path)?;
     let non_bare: Vec<_> = worktrees.iter().filter(|w| !w.is_bare).collect();
@@ -7861,21 +8147,60 @@ fn scan_parallel_agent_radar_internal(repo_path: &str) -> Result<RadarScanIntern
     let csr_opt = open_worktree_or_anchor_csr(&anchor_path);
     let csr_graph_available = csr_opt.is_some();
     let csr_generation = csr_opt.as_ref().map(|(_, g)| *g);
+    let peer_lanes = resolve_peer_ref_lanes(&anchor_path, peer_refs, &mut scan_errors);
 
     let OverlayScan {
-        scanned: worktrees_scanned,
-        unscanned: worktrees_unscanned,
+        scanned: mut worktrees_scanned,
+        unscanned: mut worktrees_unscanned,
         truncated: overlays_truncated,
         errors: overlay_errors,
-        overlays,
+        mut overlays,
     } = scan_worktree_overlays_within(&non_bare, Some(overlay_deadline), |wt| {
         compute_worktree_dirty_nodes_readonly(&wt.path, Some(&anchor_path))
     });
     scan_errors.extend(overlay_errors);
     truncated |= overlays_truncated;
 
+    // Each peer ref is scanned from the object store: nothing is checked out.
+    if csr_opt.is_some() {
+        for (index, peer) in peer_lanes.iter().enumerate() {
+            if Instant::now() >= overlay_deadline {
+                worktrees_unscanned += peer_lanes.len() - index;
+                truncated = true;
+                scan_errors.push(RadarScanError {
+                    worktree: peer.path.clone(),
+                    error: "peer-ref overlay scan budget (10s) exhausted".to_string(),
+                });
+                break;
+            }
+            match compute_ref_dirty_nodes(&anchor_path, &peer.head) {
+                Ok(found) => {
+                    worktrees_scanned += 1;
+                    truncated |= found.truncated;
+                    if !found.dirty_nodes.is_empty() {
+                        overlays.push((peer.path.clone(), peer.branch.clone(), found.dirty_nodes));
+                    }
+                }
+                Err(err) => {
+                    worktrees_unscanned += 1;
+                    scan_errors.push(RadarScanError {
+                        worktree: peer.path.clone(),
+                        error: err.message().to_string(),
+                    });
+                }
+            }
+        }
+    }
+
     let mut semantic_conflicts = match csr_opt.as_ref() {
-        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr),
+        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr)
+            .into_iter()
+            // Match `radar_odb_conflicts_with_peer_refs`: compare local vs local
+            // and local vs peer, never peer vs peer.
+            .filter(|c| {
+                !(c.worktree_a.starts_with("peer-ref:") && c.worktree_b.starts_with("peer-ref:"))
+            })
+            .collect(),
         None => Vec::new(),
     };
     crate::engine::research_runtime::on_worktree_radar_semantic_scan(
@@ -7895,9 +8220,10 @@ fn scan_parallel_agent_radar_internal(repo_path: &str) -> Result<RadarScanIntern
         }
     }
     let odb_budget = RADAR_ODB_BUDGET.min(radar_deadline.saturating_duration_since(Instant::now()));
-    let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts(
+    let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts_with_peer_refs(
         &anchor_path,
         &non_bare,
+        &peer_lanes,
         &active_paths,
         crate::tool_config::fleet_limits().max_odb_radar_pairs,
         odb_budget,
@@ -7916,6 +8242,10 @@ fn scan_parallel_agent_radar_internal(repo_path: &str) -> Result<RadarScanIntern
         odb_merge_conflicts,
         truncated,
         scan_errors,
+        semantic_unchecked: crate::codeintel::semantic_layer_unchecked(
+            &anchor_path,
+            csr_graph_available,
+        ),
         gate_verdict: None,
     };
 
@@ -8616,7 +8946,17 @@ pub mod watchdog {
 pub fn scan_parallel_agent_radar(
     repo_path: &str,
 ) -> Result<ParallelAgentRadarReport, CommandError> {
-    Ok(scan_parallel_agent_radar_internal(repo_path)?.report)
+    scan_parallel_agent_radar_with_peer_refs(repo_path, &[])
+}
+
+/// Runs the 3-layer parallel agent collision radar across all worktrees,
+/// registered lanes, and additional read-only peer Git refs (for example,
+/// fetched peer pull request head refs on a single-checkout CI runner).
+pub fn scan_parallel_agent_radar_with_peer_refs(
+    repo_path: &str,
+    peer_refs: &[String],
+) -> Result<ParallelAgentRadarReport, CommandError> {
+    Ok(scan_parallel_agent_radar_internal(repo_path, peer_refs)?.report)
 }
 
 fn normalize_preflight_rel_path(raw: &str) -> Option<String> {
@@ -8776,6 +9116,32 @@ fn holder_matches_exclusion(holder: &AgentLaneClaim, req: &LaunchPreflightReques
     false
 }
 
+/// What the preflight reports for a pair of worktrees git gave no answer for,
+/// which is not "no conflict". A worktree whose history has nothing in common with
+/// the other's, such as one for `gh-pages`, is not reported: git never merges the
+/// two, so there is nothing to find out, and every launch would ask about it. The
+/// branch a launch is meant for has a check of its own, which does report it.
+///
+/// Git says the same of two branches whose common ancestor a shallow clone left
+/// out, and those can conflict. So it counts only where `whole_history` says that
+/// the repository is not shallow; not being able to tell is not that.
+fn unanswered_pair(
+    pair: &OdbPairConflict,
+    whole_history: impl FnOnce() -> bool,
+) -> Option<RadarScanError> {
+    let reason = pair.reason.as_deref().unwrap_or("no reason was given");
+    if reason.contains(UNRELATED_HISTORIES) && whole_history() {
+        return None;
+    }
+    Some(RadarScanError {
+        worktree: pair.worktree_a.clone(),
+        error: format!(
+            "whether it merges with {} was not established: {reason}",
+            pair.branch_b.as_deref().unwrap_or(&pair.worktree_b)
+        ),
+    })
+}
+
 /// Evaluates all 3 radar layers plus worktree dirtiness and target branch divergence
 /// for a candidate launch before any worktree, branch, or task state is mutated.
 ///
@@ -8793,7 +9159,7 @@ pub fn evaluate_launch_preflight(
         overlays,
         csr_opt,
         deadline,
-    } = scan_parallel_agent_radar_internal(&req.repo_path)?;
+    } = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
 
     let non_bare: Vec<&WorktreeInfo> = worktrees.iter().filter(|w| !w.is_bare).collect();
     let mut candidate_file_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -9116,10 +9482,8 @@ pub fn evaluate_launch_preflight(
     }
 
     // Layer 3: Quarantined ODB 3-way merge conflicts & target branch divergence.
+    let mut whole_history: Option<bool> = None;
     for odb in &report.odb_merge_conflicts {
-        if odb.state != "conflict" {
-            continue;
-        }
         let touches_target = same_worktree_path(&odb.worktree_a, checkout_ref)
             || same_worktree_path(&odb.worktree_b, checkout_ref)
             || req.target_branch.as_deref().is_some_and(|tb| {
@@ -9130,7 +9494,17 @@ pub fn evaluate_launch_preflight(
                     .paths
                     .iter()
                     .any(|p| candidate_files.iter().any(|cf| paths_overlap(cf, p))));
-        if touches_target {
+        if touches_target && odb.state != "conflict" {
+            let whole_history = || {
+                *whole_history.get_or_insert_with(|| {
+                    crate::engine::provenance::is_shallow(&anchor_path)
+                        .is_ok_and(|shallow| !shallow)
+                })
+            };
+            report
+                .scan_errors
+                .extend(unanswered_pair(odb, whole_history));
+        } else if touches_target {
             odb_hits.push(PreflightOdbHit {
                 worktree_a: odb.worktree_a.clone(),
                 branch_a: odb.branch_a.clone(),
@@ -9146,7 +9520,12 @@ pub fn evaluate_launch_preflight(
 
     if let Some(ref tb) = req.target_branch {
         let tb = tb.trim();
-        if !tb.is_empty() && Instant::now() < deadline {
+        if !tb.is_empty() && Instant::now() >= deadline {
+            report.scan_errors.push(RadarScanError {
+                worktree: anchor_path.to_string_lossy().into_owned(),
+                error: format!("branch merge-tree check against {tb} skipped: out of time"),
+            });
+        } else if !tb.is_empty() {
             let target_ref = format!("refs/heads/{tb}");
             let target_exists = crate::engine::git_cli::git_text(
                 &anchor_path,
@@ -9164,7 +9543,7 @@ pub fn evaluate_launch_preflight(
                 } else {
                     format!("refs/heads/{anchor_branch}")
                 };
-                let (behind, ahead) = crate::engine::git_cli::git_text(
+                let counted = crate::engine::git_cli::git_text(
                     &anchor_path,
                     &[
                         "rev-list",
@@ -9179,11 +9558,21 @@ pub fn evaluate_launch_preflight(
                     let l = parts.next()?.parse::<usize>().ok()?;
                     let r = parts.next()?.parse::<usize>().ok()?;
                     Some((l, r))
-                })
-                .unwrap_or((0, 0));
+                });
+                if counted.is_none() {
+                    report.scan_errors.push(RadarScanError {
+                        worktree: anchor_path.to_string_lossy().into_owned(),
+                        error: format!(
+                            "branch merge-tree check ({anchor_branch} vs {tb}) skipped: \
+                             their commits could not be compared"
+                        ),
+                    });
+                }
+                let (behind, ahead) = counted.unwrap_or((0, 0));
 
                 let mut merge_conflicts = Vec::new();
-                if ahead > 0 && behind > 0 && Instant::now() < deadline {
+                // Past the deadline this answers `Unknown`, which is reported.
+                if ahead > 0 && behind > 0 {
                     match crate::engine::object_quarantine::merge_tree_candidate(
                         &anchor_path,
                         &base_ref,
@@ -9336,6 +9725,7 @@ pub fn evaluate_launch_preflight(
         worktrees_unscanned: report.worktrees_unscanned,
         truncated: report.truncated,
         scan_errors: report.scan_errors,
+        semantic_unchecked: report.semantic_unchecked,
         inferred_files: candidate_files,
         inferred_symbols: candidate_symbols,
         policy_decision,
@@ -9509,7 +9899,7 @@ pub fn plan_wave_batch(req: &WaveBatchPlanRequest) -> Result<WaveBatchPlanResult
         }
     }
 
-    let result = plan_wave_batch_core(
+    let mut result = plan_wave_batch_core(
         &mut normalized_candidates,
         req.max_batch_size,
         csr_graph_available,
@@ -9521,6 +9911,15 @@ pub fn plan_wave_batch(req: &WaveBatchPlanRequest) -> Result<WaveBatchPlanResult
                 .unwrap_or_default()
         },
     );
+    // A map that is there and could not be read is not a missing one.
+    if !csr_graph_available {
+        if let Some(why) = crate::codeintel::unread_map_reason(&anchor_path) {
+            result.degraded_notice = Some(format!(
+                "{}. Scheduled using file-overlap and symbol-overlap edges only.",
+                why.trim_end_matches('.')
+            ));
+        }
+    }
     Ok(result)
 }
 
@@ -15865,6 +16264,156 @@ mod tests {
             read_worktree_dirty_paths(&repo).unwrap().untracked,
             ["hidden.txt"]
         );
+    }
+
+    #[test]
+    fn a_pair_git_gives_no_answer_for_is_reported() {
+        let pair = |reason: Option<&str>| OdbPairConflict {
+            worktree_a: "/a".into(),
+            branch_a: Some("one".into()),
+            worktree_b: "/b".into(),
+            branch_b: Some("two".into()),
+            state: "unknown".into(),
+            paths: Vec::new(),
+            paths_total: 0,
+            reason: reason.map(String::from),
+        };
+        for reason in [Some("the time was up"), None] {
+            let error = unanswered_pair(&pair(reason), || true).expect("reported");
+            assert_eq!(error.worktree, "/a");
+            assert!(error.error.contains("two was not established"), "{error:?}");
+        }
+        let unrelated = pair(Some(UNRELATED_HISTORIES));
+        assert_eq!(unanswered_pair(&unrelated, || true), None);
+        assert!(unanswered_pair(&unrelated, || false).is_some());
+    }
+
+    /// Two branches that change one line conflict. A clone of only their last
+    /// commits has no common ancestor for them, and git says of the two what it
+    /// says of an unrelated history. The preflight must not take it for one.
+    #[test]
+    fn a_shallow_clone_does_not_hide_a_pair_as_unrelated() {
+        use crate::test_support::{git_in, git_repo, trust_repo, write};
+        let main = git_repo();
+        let source = main.path().canonicalize().unwrap();
+        let commit = |text: &str, message: &str| {
+            write(&source, "shared.txt", text);
+            git_in(&source, &["add", "shared.txt"]);
+            git_in(&source, &["commit", "-q", "-m", message]);
+        };
+        commit("base\n", "base");
+        git_in(&source, &["branch", "other"]);
+        commit("one\n", "one");
+        git_in(&source, &["checkout", "-q", "other"]);
+        commit("two\n", "two");
+
+        let parent = tempfile::tempdir().unwrap();
+        let clone = parent.path().join("clone");
+        let url = format!("file://{}", source.display());
+        git_in(
+            parent.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                "--no-single-branch",
+                &url,
+                clone.to_str().unwrap(),
+            ],
+        );
+        trust_repo(&clone);
+        let clone = clone.canonicalize().unwrap();
+        let first = crate::engine::git_cli::git_text(
+            &source,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        )
+        .unwrap();
+        let first = first.lines().find(|name| *name != "other").unwrap();
+        let linked = parent.path().join("linked");
+        git_in(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().unwrap(),
+                &format!("origin/{first}"),
+            ],
+        );
+
+        let repo = clone.to_str().unwrap();
+        let verdict = evaluate_launch_preflight(&LaunchPreflightRequest {
+            repo_path: repo.to_string(),
+            checkout_path: Some(repo.to_string()),
+            candidate_files: vec!["shared.txt".to_string()],
+            scope_source: PreflightScopeSource::Explicit,
+            ..LaunchPreflightRequest::default()
+        })
+        .unwrap();
+        assert!(
+            verdict
+                .scan_errors
+                .iter()
+                .any(|e| e.error.contains(UNRELATED_HISTORIES)),
+            "{verdict:?}"
+        );
+        assert!(!verdict.ok, "{verdict:?}");
+    }
+
+    /// Git refuses to merge two histories with nothing in common. A worktree of
+    /// that kind beside the checkout is no reason to ask at every launch; as the
+    /// branch the launch is meant for, it leaves the preflight undecided.
+    #[test]
+    fn an_unrelated_history_counts_only_as_the_target_of_a_launch() {
+        use crate::test_support::{git_in, git_repo, write};
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        write(&root, "kept.txt", "kept\n");
+        git_in(&root, &["add", "kept.txt"]);
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let text = |args: &[&str]| {
+            crate::engine::git_cli::git_text(&root, args)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let island = text(&["commit-tree", "HEAD^{tree}", "-m", "island"]);
+        let parent = tempfile::tempdir().unwrap();
+        let linked = parent.path().join("island");
+        let linked = linked.to_str().unwrap();
+        git_in(
+            &root,
+            &["worktree", "add", "-q", "-b", "island", linked, &island],
+        );
+
+        let repo = root.to_str().unwrap();
+        let verdict_for = |target_branch: Option<&str>| {
+            evaluate_launch_preflight(&LaunchPreflightRequest {
+                repo_path: repo.to_string(),
+                checkout_path: Some(repo.to_string()),
+                candidate_files: vec!["other.txt".to_string()],
+                scope_source: PreflightScopeSource::Explicit,
+                target_branch: target_branch.map(String::from),
+                ..LaunchPreflightRequest::default()
+            })
+            .unwrap()
+        };
+        let names_it = |verdict: &LaunchPreflightVerdict| {
+            verdict
+                .scan_errors
+                .iter()
+                .any(|e| e.error.contains(UNRELATED_HISTORIES))
+        };
+        let beside = verdict_for(None);
+        assert!(!names_it(&beside), "{beside:?}");
+
+        let meant_for = verdict_for(Some("island"));
+        assert!(names_it(&meant_for), "{meant_for:?}");
+        assert!(meant_for.degraded, "{meant_for:?}");
+        assert!(!meant_for.ok, "{meant_for:?}");
+        assert!(!meant_for.blocked, "{meant_for:?}");
     }
 
     /// A worktree with more uncommitted paths than are compared makes the

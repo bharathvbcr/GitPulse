@@ -34,6 +34,7 @@ use std::path::Path;
 const ALLOWED: &[(&str, usize, &str)] = &[
     ("ai/prompt.rs", 1, "both ends were just checked to be the ASCII bytes b'\"' or b'\\'', so `[1..len - 1]` cuts on boundaries"),
     ("ledger/mod.rs", 1, "`serde_json::json!({..}).to_string()` always starts with `{` and ends with `}`"),
+    ("harness/mod.rs", 1, "`ShellToken::word`: `closing` counts the unquoted ')' bytes that `scan_shell_tokens` put at the very end of `text` (any other unquoted byte sets it back to 0), so the tail is ASCII and never longer than the text"),
     ("engine/worktree_hooks.rs", 1, "guarded by starts_with('[') and ends_with(']'), both ASCII"),
     ("analyzer/deps.rs", 1, "cfg(windows) only: guarded by ends_with(\".exe\") on an ASCII-lowercased copy, so the tail is ASCII"),
     ("analyzer/language.rs", 1, "slice of a Vec<&str>, not a str"),

@@ -38,7 +38,8 @@ fn have_real_store(repo: &str) -> bool {
 fn is_schema_mismatch(reason: Option<&str>) -> bool {
     reason.is_some_and(|reason| {
         reason.contains("is not supported by this binary")
-            || reason.contains("this build reads")
+            || reason.contains("built by an older version")
+            || reason.contains("built by a newer version")
             || reason.contains("can be read only by a reader at schema")
     })
 }

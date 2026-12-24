@@ -3451,7 +3451,18 @@ pub fn build_radar_check_request(
         .len()
         .saturating_sub(odb_confirmed);
     let total_conflicts = claim_count + semantic_count + odb_confirmed;
-    let incomplete = report.truncated || !report.scan_errors.is_empty() || odb_unknown > 0;
+    // An unread code map makes the scan incomplete only where the publisher was
+    // told to fail on that; otherwise it is written in the details and holds
+    // nothing. The reason itself names local paths, so it is not published.
+    let unchecked = report.semantic_unchecked.is_some();
+    let unchecked_counts = unchecked
+        && (options.fail_on_incomplete
+            || report
+                .gate_verdict
+                .as_ref()
+                .is_some_and(|verdict| verdict.fail_on_incomplete));
+    let incomplete =
+        report.truncated || !report.scan_errors.is_empty() || odb_unknown > 0 || unchecked_counts;
 
     let (title, summary, check_conclusion, status_state) = if let Some(ref verdict) =
         report.gate_verdict
@@ -3593,6 +3604,40 @@ pub fn build_radar_check_request(
         (t, s, conclusion, state)
     };
 
+    // A passing check must not call unread symbols clean, and says so first so
+    // a commit status cut to 140 characters still does.
+    let (title, summary) = if !unchecked {
+        (title, summary)
+    } else if check_conclusion == "success" {
+        let advisory = report
+            .gate_verdict
+            .as_ref()
+            .map_or(0, |verdict| verdict.advisory_conflicts);
+        let (title_count, found) = if advisory > 0 {
+            (
+                format!(" ({advisory} advisory conflict(s))"),
+                format!(
+                    "No blocking claim or ODB merge collisions; {advisory} advisory conflict(s) \
+                     ({odb_confirmed} ODB merge, {claim_count} claim)"
+                ),
+            )
+        } else {
+            (
+                String::new(),
+                "No claim or ODB merge collisions".to_string(),
+            )
+        };
+        (
+            format!("Collision radar passed{title_count}, symbols not checked"),
+            format!(
+                "Symbols not checked. {found} across {} scanned worktree(s).",
+                report.worktrees_scanned
+            ),
+        )
+    } else {
+        (title, format!("Symbols not checked. {summary}"))
+    };
+
     let mut details_lines = Vec::new();
     for conflict in &report.odb_merge_conflicts {
         let a = conflict
@@ -3641,6 +3686,11 @@ pub fn build_radar_check_request(
             conflict.direct_dirty_node_overlap,
             conflict.caller_callee_linked_nodes
         ));
+    }
+    if unchecked {
+        details_lines.push(
+            "- **Not checked**: symbol-level collisions; a code map could not be read".to_string(),
+        );
     }
     for err in &report.scan_errors {
         details_lines.push(format!(
@@ -8232,6 +8282,7 @@ mod non_ascii_tail_tests {
             odb_merge_conflicts: Vec::new(),
             truncated: false,
             scan_errors: Vec::new(),
+            semantic_unchecked: None,
             gate_verdict: None,
         };
         let opts = RadarCheckOptions::default();
@@ -8463,6 +8514,7 @@ mod non_ascii_tail_tests {
             }],
             truncated: false,
             scan_errors: Vec::new(),
+            semantic_unchecked: None,
             gate_verdict: None,
         };
         let opts = RadarCheckOptions::default();
@@ -8496,5 +8548,76 @@ mod non_ascii_tail_tests {
             .as_deref()
             .is_some_and(|e| e.contains("403")));
         assert_eq!(outcome.response["id"], 99);
+    }
+
+    #[test]
+    fn an_unread_code_map_fails_the_check_only_under_fail_on_incomplete() {
+        use crate::engine::agent_bus::ParallelAgentRadarReport;
+
+        let remote = GitHubRepoRef {
+            host: "github.com".to_string(),
+            owner: "acme".to_string(),
+            name: "repo".to_string(),
+        };
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let report = ParallelAgentRadarReport {
+            worktrees_scanned: 1,
+            worktrees_unscanned: 0,
+            lanes_registered: 0,
+            csr_graph_available: false,
+            csr_generation: None,
+            claim_conflicts: Vec::new(),
+            semantic_conflicts: Vec::new(),
+            odb_merge_conflicts: Vec::new(),
+            truncated: false,
+            scan_errors: Vec::new(),
+            semantic_unchecked: Some("could not read /home/someone/map".into()),
+            gate_verdict: None,
+        };
+        for (fail_on_incomplete, expected) in [(false, "success"), (true, "failure")] {
+            let opts = RadarCheckOptions {
+                fail_on_incomplete,
+                ..RadarCheckOptions::default()
+            };
+            publish_radar_pr_check_with_transport(&remote, sha, &report, &opts, |req| {
+                assert_eq!(req.payload["conclusion"], expected);
+                let summary = req.payload["output"]["summary"]
+                    .as_str()
+                    .unwrap_or_default();
+                assert!(summary.starts_with("Symbols not checked."), "{summary}");
+                assert!(!summary.contains("semantic"), "{summary}");
+                let title = req.payload["output"]["title"].as_str().unwrap_or_default();
+                assert!(!title.contains("clean"), "{title}");
+                let text = req.payload["output"]["text"].as_str().unwrap_or_default();
+                assert!(text.contains("Not checked"), "{text}");
+                assert!(!text.contains("/home/someone"), "{text}");
+                Ok(serde_json::json!({ "id": 1 }))
+            })
+            .expect("publish");
+        }
+
+        let advisory = ParallelAgentRadarReport {
+            gate_verdict: Some(crate::engine::agent_bus::RadarGateVerdict {
+                fail_on: vec!["odb".into()],
+                fail_on_incomplete: false,
+                failed_layers: Vec::new(),
+                blocking_conflicts: 0,
+                advisory_conflicts: 1,
+                blocking_by_layer: Default::default(),
+                advisory_by_layer: Default::default(),
+                incomplete: false,
+                decision: crate::engine::agent_bus::RadarGateDecision::Pass,
+            }),
+            ..report
+        };
+        let opts = RadarCheckOptions::default();
+        publish_radar_pr_check_with_transport(&remote, sha, &advisory, &opts, |req| {
+            assert_eq!(
+                req.payload["output"]["title"],
+                "Collision radar passed (1 advisory conflict(s)), symbols not checked"
+            );
+            Ok(serde_json::json!({ "id": 1 }))
+        })
+        .expect("publish");
     }
 }

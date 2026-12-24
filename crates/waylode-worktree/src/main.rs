@@ -30,8 +30,9 @@ use waylode_lib::codeintel::{
 };
 use waylode_lib::engine::agent_bus::{
     list_lanes, post_message, read_messages, register_or_update_lane,
-    register_or_update_lane_with_file_symbols, release_lane, scan_parallel_agent_radar,
-    MessageOrigin, RadarGateDecision, RadarGateVerdict, RadarLayerCounts,
+    register_or_update_lane_with_file_symbols, release_lane,
+    scan_parallel_agent_radar_with_peer_refs, MessageOrigin, RadarGateDecision, RadarGateVerdict,
+    RadarLayerCounts,
 };
 use waylode_lib::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use waylode_lib::engine::git_reader::compute_default_base;
@@ -60,10 +61,6 @@ use waylode_worktree::campaign_formal::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// `radar --peer-ref` and `--peer-refs`: scanning another ref needs changes to the
-/// repository's worktrees, which must pass the policy gate first.
-const PEER_REFS_UNAVAILABLE: &str = "radar --peer-ref is not available in this version; radar compares the worktrees of this repository";
 
 const USAGE: &str = "\
 waylode-worktree — Zero-copy worktree engine, DevMap overlay compiler & parallel agent bus
@@ -164,8 +161,11 @@ SUBCOMMANDS:
     radar                Run 3-layer collision radar (claims + 1-hop CSR semantic + ODB merge-tree)
       --repo <path>      Repository checkout path (required)
       --branch <name>    Filter reported conflicts to a specific branch (strips refs/heads/ if present)
+      --peer-ref <ref>   Peer Git ref to compare against local worktrees via quarantined ODB merge-tree (repeatable)
+      --peer-refs <list> Comma-separated peer Git refs to compare against local worktrees
       --fail-on <layers> Comma-separated layers to fail on with exit 10: claim, semantic, odb, all
-      --fail-on-incomplete Exit 3 when the radar scan is truncated or has scan_errors
+      --fail-on-incomplete Exit 3 when the radar scan is truncated, has scan_errors, or a code
+                           map that exists could not be read (no map at all does not count)
       --publish          Publish radar verdict to GitHub via Check Runs (with Commit Status fallback)
       --publish-target <t> Publish target: auto (default), check-run, or commit-status
       --head-sha <sha>   Commit SHA to publish the PR check against (defaults to HEAD)
@@ -436,6 +436,7 @@ enum Subcommand {
     Radar {
         repo: String,
         branch: Option<String>,
+        peer_refs: Vec<String>,
         fail_on: Vec<RadarFailLayer>,
         fail_on_incomplete: bool,
         publish: bool,
@@ -932,6 +933,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
         "radar" => {
             let mut repo = None;
             let mut branch = None;
+            let mut peer_refs = Vec::new();
             let mut fail_on = Vec::new();
             let mut fail_on_incomplete = false;
             let mut publish = false;
@@ -946,9 +948,17 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                     "--branch" => {
                         branch = Some(take_val(rest, &mut i, "--branch").map_err(map_err)?)
                     }
-                    // Refused here, before the repository is opened.
-                    "--peer-ref" | "--peer-refs" => {
-                        return Err((json_mode, PEER_REFS_UNAVAILABLE.to_string()))
+                    "--peer-ref" => {
+                        let raw = take_val(rest, &mut i, "--peer-ref").map_err(map_err)?;
+                        if !raw.trim().is_empty() {
+                            peer_refs.push(raw.trim().to_string());
+                        }
+                    }
+                    "--peer-refs" => {
+                        let raw = take_val(rest, &mut i, "--peer-refs").map_err(map_err)?;
+                        for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            peer_refs.push(item.to_string());
+                        }
                     }
                     "--fail-on" => {
                         let raw = take_val(rest, &mut i, "--fail-on").map_err(map_err)?;
@@ -977,6 +987,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             Subcommand::Radar {
                 repo: require_flag(repo, "--repo", "radar").map_err(map_err)?,
                 branch,
+                peer_refs,
                 fail_on,
                 fail_on_incomplete,
                 publish,
@@ -2080,6 +2091,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
         Subcommand::Radar {
             repo,
             branch,
+            peer_refs,
             fail_on,
             fail_on_incomplete,
             publish,
@@ -2093,14 +2105,16 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             // admission lets unapproved CI checkouts run it without running
             // repo code. `--publish` writes a GitHub check run on the
             // repository's behalf, so it needs a person's approval.
-            if publish {
+            // `--peer-ref` needs one too (the scan asks again itself).
+            if publish || !peer_refs.is_empty() {
                 waylode_lib::repository_trust::require(Path::new(&repo))
                     .map_err(CommandError::into_message)?;
             } else {
                 waylode_lib::repository_trust::require_git_safe(Path::new(&repo))
                     .map_err(CommandError::into_message)?;
             }
-            let mut radar = scan_parallel_agent_radar(&repo).map_err(CommandError::into_message)?;
+            let mut radar = scan_parallel_agent_radar_with_peer_refs(&repo, &peer_refs)
+                .map_err(CommandError::into_message)?;
             if let Some(branch_filter) = branch.as_deref() {
                 filter_radar_for_branch(&mut radar, branch_filter, Some(Path::new(&repo)));
             }
@@ -3121,8 +3135,8 @@ fn emit_error(json_mode: bool, error: &str) {
 }
 
 /// Exit status of a create that made the worktree but left its DevMap index not
-/// current, or a radar run with `--fail-on-incomplete` whose scan was truncated
-/// or had scan errors; the same number waylode-mcp gives an incomplete answer.
+/// current, or a radar run with `--fail-on-incomplete` whose scan was truncated,
+/// had scan errors, or left an existing code map unread; the same number waylode-mcp gives an incomplete answer.
 const EXIT_INCOMPLETE: i32 = 3;
 
 /// Exit status when `radar --fail-on ...` or `claim --fail-on-conflict` detects
@@ -3553,7 +3567,11 @@ fn compute_radar_gate_verdict(
 
     let blocking_conflicts = blocking_by_layer.total();
     let advisory_conflicts = advisory_by_layer.total();
-    let incomplete = radar.truncated || !radar.scan_errors.is_empty() || odb_unknown > 0;
+    // An unread code map counts only for whoever asked to hear of it.
+    let incomplete = radar.truncated
+        || !radar.scan_errors.is_empty()
+        || odb_unknown > 0
+        || (fail_on_incomplete && radar.semantic_unchecked.is_some());
 
     let decision = if blocking_conflicts > 0 {
         RadarGateDecision::Fail
@@ -3664,7 +3682,12 @@ fn evaluate_radar_gate(
         .odb_merge_conflicts
         .iter()
         .any(|c| c.state != "conflict");
-    if fail_on_incomplete && (radar.truncated || !radar.scan_errors.is_empty() || has_unknown_odb) {
+    if fail_on_incomplete
+        && (radar.truncated
+            || !radar.scan_errors.is_empty()
+            || has_unknown_odb
+            || radar.semantic_unchecked.is_some())
+    {
         let mut reasons = Vec::new();
         if radar.truncated {
             reasons.push("report truncated".to_string());
@@ -3674,6 +3697,9 @@ fn evaluate_radar_gate(
         }
         if has_unknown_odb {
             reasons.push("unknown ODB merge verdict(s)".to_string());
+        }
+        if let Some(note) = &radar.semantic_unchecked {
+            reasons.push(note.clone());
         }
         let mut out = json!({
             "ok": false,
@@ -4381,6 +4407,7 @@ mod tests {
                 cmd: Subcommand::Radar {
                     repo: "/tmp/repo".to_string(),
                     branch: Some("refs/heads/feat/a".to_string()),
+                    peer_refs: Vec::new(),
                     fail_on: vec![RadarFailLayer::Odb, RadarFailLayer::Claim],
                     fail_on_incomplete: true,
                     publish: false,
@@ -4407,6 +4434,7 @@ mod tests {
                 cmd: Subcommand::Radar {
                     repo: "/tmp/repo".to_string(),
                     branch: None,
+                    peer_refs: Vec::new(),
                     fail_on: vec![
                         RadarFailLayer::Claim,
                         RadarFailLayer::Semantic,
@@ -4422,11 +4450,15 @@ mod tests {
             }
         );
 
-        let radar_publish_flags = parse_cli(&vec_str(&[
+        let radar_peer_publish = parse_cli(&vec_str(&[
             "--json",
             "radar",
             "--repo",
             "/tmp/repo",
+            "--peer-ref",
+            "refs/waylode/pr/10/head",
+            "--peer-refs",
+            "refs/waylode/pr/11/head,refs/waylode/pr/12/head",
             "--publish",
             "--publish-target",
             "commit-status",
@@ -4437,14 +4469,19 @@ mod tests {
             "--details-url",
             "https://github.com/acme/repo/actions/runs/1",
         ]))
-        .expect("radar publish parse");
+        .expect("radar peer + publish parse");
         assert_eq!(
-            radar_publish_flags,
+            radar_peer_publish,
             Invocation::Command {
                 json: true,
                 cmd: Subcommand::Radar {
                     repo: "/tmp/repo".to_string(),
                     branch: None,
+                    peer_refs: vec![
+                        "refs/waylode/pr/10/head".to_string(),
+                        "refs/waylode/pr/11/head".to_string(),
+                        "refs/waylode/pr/12/head".to_string(),
+                    ],
                     fail_on: Vec::new(),
                     fail_on_incomplete: false,
                     publish: true,
@@ -4538,6 +4575,39 @@ mod tests {
     }
 
     #[test]
+    fn an_unread_code_map_is_incomplete_only_under_fail_on_incomplete() {
+        let mut report = waylode_lib::engine::agent_bus::ParallelAgentRadarReport {
+            worktrees_scanned: 1,
+            worktrees_unscanned: 0,
+            lanes_registered: 0,
+            csr_graph_available: false,
+            csr_generation: None,
+            claim_conflicts: Vec::new(),
+            semantic_conflicts: Vec::new(),
+            odb_merge_conflicts: Vec::new(),
+            truncated: false,
+            scan_errors: Vec::new(),
+            // No map at all.
+            semantic_unchecked: None,
+            gate_verdict: None,
+        };
+        let layers = [RadarFailLayer::Odb];
+        let missing = evaluate_radar_gate(&report, &layers, true);
+        assert_eq!(exit_code_for_value(true, &missing), 0);
+
+        report.semantic_unchecked = Some("Symbol-level collisions not checked. why".into());
+        let unasked = evaluate_radar_gate(&report, &layers, false);
+        assert_eq!(exit_code_for_value(true, &unasked), 0);
+        assert_eq!(unasked["gate_verdict"]["incomplete"], json!(false));
+
+        let asked = evaluate_radar_gate(&report, &layers, true);
+        assert_eq!(exit_code_for_value(true, &asked), EXIT_INCOMPLETE);
+        assert_eq!(asked["gate_verdict"]["incomplete"], json!(true));
+        let error = asked["error"].as_str().expect("says why");
+        assert!(error.contains("not checked"), "{error}");
+    }
+
+    #[test]
     fn radar_gate_exit_codes_handle_clean_collision_and_incomplete() {
         use waylode_lib::engine::agent_bus::{
             ParallelAgentRadarReport, RadarScanError, SemanticLaneConflict,
@@ -4554,6 +4624,7 @@ mod tests {
             odb_merge_conflicts: Vec::new(),
             truncated: false,
             scan_errors: Vec::new(),
+            semantic_unchecked: None,
             gate_verdict: None,
         };
 
@@ -4631,6 +4702,7 @@ mod tests {
             odb_merge_conflicts: Vec::new(),
             truncated: false,
             scan_errors: Vec::new(),
+            semantic_unchecked: None,
             gate_verdict: None,
         };
 
@@ -4752,6 +4824,7 @@ mod tests {
         let advisory = execute_subcommand(Subcommand::Radar {
             repo: repo_str.clone(),
             branch: None,
+            peer_refs: Vec::new(),
             fail_on: Vec::new(),
             fail_on_incomplete: false,
             publish: false,
@@ -4775,6 +4848,7 @@ mod tests {
         let gated = execute_subcommand(Subcommand::Radar {
             repo: repo_str.clone(),
             branch: None,
+            peer_refs: Vec::new(),
             fail_on: vec![RadarFailLayer::Odb],
             fail_on_incomplete: false,
             publish: false,
@@ -4792,6 +4866,7 @@ mod tests {
         let branch_hit = execute_subcommand(Subcommand::Radar {
             repo: repo_str.clone(),
             branch: Some("refs/heads/feat/a".to_string()),
+            peer_refs: Vec::new(),
             fail_on: vec![RadarFailLayer::Odb],
             fail_on_incomplete: false,
             publish: false,
@@ -4808,6 +4883,7 @@ mod tests {
         let branch_clean = execute_subcommand(Subcommand::Radar {
             repo: repo_str.clone(),
             branch: Some("feat/clean".to_string()),
+            peer_refs: Vec::new(),
             fail_on: vec![RadarFailLayer::Odb],
             fail_on_incomplete: false,
             publish: false,
@@ -4878,6 +4954,7 @@ mod tests {
         let claim_radar = execute_subcommand(Subcommand::Radar {
             repo: repo_str,
             branch: Some("feat/b".to_string()),
+            peer_refs: Vec::new(),
             fail_on: vec![RadarFailLayer::Claim],
             fail_on_incomplete: false,
             publish: false,
@@ -5070,22 +5147,6 @@ mod tests {
     }
 
     #[test]
-    fn radar_refuses_peer_refs_before_it_looks_at_the_repository() {
-        for flag in [
-            ["--peer-ref", "refs/waylode/pr/1/head"],
-            ["--peer-refs", "a,b"],
-            ["--peer-ref", ""],
-        ] {
-            // No `--repo`, so a parser that read on would name that instead.
-            let (json, message) =
-                parse_cli(&vec_str(&["--json", "radar", flag[0], flag[1]])).unwrap_err();
-            assert!(json);
-            assert_eq!(message, PEER_REFS_UNAVAILABLE);
-        }
-        assert!(!USAGE.contains("--peer-ref"), "the help offers it");
-    }
-
-    #[test]
     fn radar_succeeds_on_inert_unapproved_single_worktree_repo() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("inert-ci-repo");
@@ -5101,6 +5162,7 @@ mod tests {
         let clean = execute_subcommand(Subcommand::Radar {
             repo: repo.to_string_lossy().into_owned(),
             branch: Some("feat/current-pr".to_string()),
+            peer_refs: Vec::new(),
             fail_on: vec![RadarFailLayer::Odb],
             fail_on_incomplete: false,
             publish: false,
@@ -5112,6 +5174,105 @@ mod tests {
         .expect("radar on inert repo should succeed without approval");
         assert_eq!(clean["ok"], json!(true));
         assert_eq!(exit_code_for_value(true, &clean), 0);
+    }
+
+    #[test]
+    fn radar_compares_peer_refs_only_in_an_approved_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("inert-ci-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "Waylode Test"]);
+        run_git(&repo, &["config", "user.email", "test@waylode.local"]);
+        std::fs::write(repo.join("shared.txt"), "line1\nbase\nline3\n").unwrap();
+        run_git(&repo, &["add", "shared.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "base"]);
+
+        // Create peer PR #101 ref that conflicts with our PR branch.
+        run_git(&repo, &["checkout", "-q", "-b", "peer/conflict"]);
+        std::fs::write(repo.join("shared.txt"), "line1\npeer-101\nline3\n").unwrap();
+        run_git(&repo, &["add", "shared.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "peer 101"]);
+        run_git(&repo, &["update-ref", "refs/waylode/pr/101/head", "HEAD"]);
+
+        // Create peer PR #102 ref that touches an unrelated file (clean against HEAD).
+        run_git(&repo, &["checkout", "-q", "main"]);
+        run_git(&repo, &["checkout", "-q", "-b", "peer/clean"]);
+        std::fs::write(repo.join("other.txt"), "independent\n").unwrap();
+        run_git(&repo, &["add", "other.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "peer 102"]);
+        run_git(&repo, &["update-ref", "refs/waylode/pr/102/head", "HEAD"]);
+
+        // Check out our PR branch in detached HEAD (matching GitHub Actions checkout),
+        // with ONLY ONE local worktree and NO session trust approval.
+        run_git(&repo, &["checkout", "-q", "main"]);
+        run_git(&repo, &["checkout", "-q", "-b", "feat/current-pr"]);
+        std::fs::write(repo.join("shared.txt"), "line1\ncurrent-pr\nline3\n").unwrap();
+        run_git(&repo, &["add", "shared.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "current pr"]);
+        run_git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
+
+        // Nobody has approved this repository yet.
+        let compare_with_102 = || Subcommand::Radar {
+            repo: repo_str.clone(),
+            branch: Some("feat/current-pr".to_string()),
+            peer_refs: vec!["refs/waylode/pr/102/head".to_string()],
+            fail_on: vec![RadarFailLayer::Odb],
+            fail_on_incomplete: false,
+            publish: false,
+            publish_target: RadarPublishTarget::Auto,
+            head_sha: None,
+            check_name: None,
+            details_url: None,
+        };
+        execute_subcommand(compare_with_102()).expect_err("an unapproved repository");
+        trust_for_this_process(&repo_str);
+
+        // 1. Against clean peer ref only -> exits 0.
+        let clean = execute_subcommand(Subcommand::Radar {
+            repo: repo_str.clone(),
+            branch: Some("feat/current-pr".to_string()),
+            peer_refs: vec!["refs/waylode/pr/102/head".to_string()],
+            fail_on: vec![RadarFailLayer::Odb],
+            fail_on_incomplete: false,
+            publish: false,
+            publish_target: RadarPublishTarget::Auto,
+            head_sha: None,
+            check_name: None,
+            details_url: None,
+        })
+        .expect("radar against a clean peer ref");
+        assert_eq!(clean["ok"], json!(true));
+        assert_eq!(exit_code_for_value(true, &clean), 0);
+
+        // 2. Against conflicting peer ref -> exits 10 (EXIT_COLLISION) even on detached HEAD.
+        let colliding = execute_subcommand(Subcommand::Radar {
+            repo: repo_str,
+            branch: Some("feat/current-pr".to_string()),
+            peer_refs: vec![
+                "refs/waylode/pr/102/head".to_string(),
+                "refs/waylode/pr/101/head".to_string(),
+            ],
+            fail_on: vec![RadarFailLayer::Odb],
+            fail_on_incomplete: false,
+            publish: false,
+            publish_target: RadarPublishTarget::Auto,
+            head_sha: None,
+            check_name: None,
+            details_url: None,
+        })
+        .expect("radar peer conflict scan on inert repo");
+        assert_eq!(colliding["ok"], json!(false));
+        assert_eq!(exit_code_for_value(true, &colliding), EXIT_COLLISION);
+        assert_eq!(colliding["failed_layers"], json!(["odb"]));
+        let odb_list = colliding["radar"]["odb_merge_conflicts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(odb_list.len(), 1);
+        assert_eq!(odb_list[0]["branch_b"], json!("refs/waylode/pr/101/head"));
+        assert_eq!(odb_list[0]["paths"], json!(["shared.txt"]));
     }
 
     #[test]
@@ -5147,6 +5308,7 @@ mod tests {
             }],
             truncated: false,
             scan_errors: Vec::new(),
+            semantic_unchecked: None,
             gate_verdict: None,
         };
         let opts = build_cli_radar_check_options(

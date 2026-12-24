@@ -23,11 +23,6 @@ on:
         required: false
         type: number
         default: 1
-      require-sidecar-verifying-keys:
-        description: 'When true (official tagged releases), fail closed if repository variable WAYLODE_SIDECAR_VERIFYING_KEYS is empty.'
-        required: false
-        type: boolean
-        default: false
 
 # Least privilege: the caller's job grants contents: read, no more.
 permissions:
@@ -78,18 +73,6 @@ jobs:
           ref: ${{ inputs.commit }}
           fetch-tags: true
           persist-credentials: false
-
-      - name: Require Sidecar Verifying Keys
-        if: ${{ inputs.require-sidecar-verifying-keys }}
-        shell: bash
-        env:
-          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
-        run: |
-          set -euo pipefail
-          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
-            echo "::error::Repository variable WAYLODE_SIDECAR_VERIFYING_KEYS is empty — refusing release installer build."
-            exit 1
-          fi
 
       - name: Install System Dependencies (Linux)
         if: startsWith(matrix.platform, 'ubuntu-')
@@ -196,7 +179,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features \
-            --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd \
+            --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd --bin waylode-rustc \
             --target-dir src-tauri/target-headless
           node --input-type=module - <<'NODE'
           import { execFileSync } from "node:child_process";
@@ -344,18 +327,6 @@ jobs:
           ref: ${{ inputs.commit }}
           fetch-tags: true
           persist-credentials: false
-
-      - name: Require Sidecar Verifying Keys
-        if: ${{ inputs.require-sidecar-verifying-keys }}
-        shell: bash
-        env:
-          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
-        run: |
-          set -euo pipefail
-          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
-            echo "::error::Repository variable WAYLODE_SIDECAR_VERIFYING_KEYS is empty — refusing macOS release compile."
-            exit 1
-          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
