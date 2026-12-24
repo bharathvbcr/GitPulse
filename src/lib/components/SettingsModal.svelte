@@ -24,34 +24,32 @@
   import TurnCheckpointsSetting from "./TurnCheckpointsSetting.svelte";
   import ClaimGuardSettings from "./ClaimGuardSettings.svelte";
   import { LAYERS } from "../ui/layers";
-  import {
-    Settings,
-    ShieldCheck,
-    Palette,
-    PanelsTopLeft,
-    Eye,
-    ToggleRight,
-    GitBranch,
-    FileCode,
-    FlaskConical,
-    RefreshCw,
-    Plug,
-    Lock,
-    Copy,
-    Check,
-    AlertTriangle,
-    RotateCcw,
-    Search,
-    Keyboard,
-    X,
-    Puzzle,
-    SquareTerminal,
-    Sliders,
-    ArrowUp,
-    ArrowDown,
-    EyeOff,
-    Moon,
-  } from "@lucide/svelte";
+  import Settings from "@lucide/svelte/icons/settings";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Palette from "@lucide/svelte/icons/palette";
+  import PanelsTopLeft from "@lucide/svelte/icons/panels-top-left";
+  import Eye from "@lucide/svelte/icons/eye";
+  import ToggleRight from "@lucide/svelte/icons/toggle-right";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import FlaskConical from "@lucide/svelte/icons/flask-conical";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Plug from "@lucide/svelte/icons/plug";
+  import Lock from "@lucide/svelte/icons/lock";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Check from "@lucide/svelte/icons/check";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Search from "@lucide/svelte/icons/search";
+  import Keyboard from "@lucide/svelte/icons/keyboard";
+  import X from "@lucide/svelte/icons/x";
+  import Puzzle from "@lucide/svelte/icons/puzzle";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import Sliders from "@lucide/svelte/icons/sliders";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import Moon from "@lucide/svelte/icons/moon";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");

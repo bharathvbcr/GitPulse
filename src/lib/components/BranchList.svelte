@@ -70,33 +70,31 @@
   import { portal } from "../dom/portal";
   import Checkbox from "./Checkbox.svelte";
   import ChurnBar from "./ChurnBar.svelte";
-  import {
-    AlertTriangle,
-    ChevronDown,
-    ChevronRight,
-    Cloud,
-    Copy,
-    Crosshair,
-    Download,
-    FileDiff,
-    GitBranch,
-    GitCompare,
-    GitMerge,
-    Loader2,
-    MoreHorizontal,
-    Pencil,
-    Plus,
-    RefreshCw,
-    Search,
-    ShieldAlert,
-    ShieldCheck,
-    Sparkles,
-    Star,
-    Tag,
-    Trash2,
-    Upload,
-    X,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Cloud from "@lucide/svelte/icons/cloud";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Crosshair from "@lucide/svelte/icons/crosshair";
+  import Download from "@lucide/svelte/icons/download";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitCompare from "@lucide/svelte/icons/git-compare";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
+  import MoreHorizontal from "@lucide/svelte/icons/more-horizontal";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Search from "@lucide/svelte/icons/search";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import Star from "@lucide/svelte/icons/star";
+  import Tag from "@lucide/svelte/icons/tag";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Upload from "@lucide/svelte/icons/upload";
+  import X from "@lucide/svelte/icons/x";
 
   const FILTER_DEBOUNCE_MS = 80;
   // First-paint estimates for the context menu before the portaled node

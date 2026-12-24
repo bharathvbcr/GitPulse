@@ -4,7 +4,12 @@
 <script lang="ts">
   import { toastStore, type ToastItem, type ToastKind } from "../stores/toastStore";
   import { notificationRoutingStore, SEVERITY_LABELS } from "../notifications/routing";
-  import { BellOff, CheckCircle2, Info, AlertTriangle, AlertCircle, X } from "@lucide/svelte";
+  import BellOff from "@lucide/svelte/icons/bell-off";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import Info from "@lucide/svelte/icons/info";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import X from "@lucide/svelte/icons/x";
   import { fly, fade } from "svelte/transition";
   import { LAYERS } from "../ui/layers";
   import { motionExitMs, motionMs } from "../motion/tokens";

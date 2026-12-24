@@ -7,7 +7,7 @@
    * Model choice lives in Local model servers; this surface only summarizes it.
    */
   import { onMount, untrack, type Snippet } from "svelte";
-  import { Sparkles } from "@lucide/svelte";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
   import { get } from "svelte/store";
   import {
     automaticUpdates,

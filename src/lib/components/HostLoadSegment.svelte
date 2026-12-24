@@ -3,16 +3,14 @@
 
 <script lang="ts">
   import { tick } from "svelte";
-  import {
-    Battery,
-    Cpu,
-    Gauge,
-    Gpu,
-    HardDrive,
-    MemoryStick,
-    Plug,
-    Thermometer,
-  } from "@lucide/svelte";
+  import Battery from "@lucide/svelte/icons/battery";
+  import Cpu from "@lucide/svelte/icons/cpu";
+  import Gauge from "@lucide/svelte/icons/gauge";
+  import Gpu from "@lucide/svelte/icons/gpu";
+  import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import MemoryStick from "@lucide/svelte/icons/memory-stick";
+  import Plug from "@lucide/svelte/icons/plug";
+  import Thermometer from "@lucide/svelte/icons/thermometer";
   import { portal } from "../dom/portal";
   import { bytes } from "../health/hostLoad";
   import {

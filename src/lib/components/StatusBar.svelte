@@ -9,23 +9,21 @@
   import { LAYERS } from "../ui/layers";
   import { graphStore } from "../stores/graphStore";
   import CommitCadence from "./CommitCadence.svelte";
-  import {
-    GitBranch,
-    RefreshCw,
-    AlertTriangle,
-    FileDiff,
-    ArrowUp,
-    ArrowDown,
-    CheckCircle2,
-    GitMerge,
-    HelpCircle,
-    Bell,
-    BellOff,
-  } from "@lucide/svelte";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import HelpCircle from "@lucide/svelte/icons/help-circle";
+  import Bell from "@lucide/svelte/icons/bell";
+  import BellOff from "@lucide/svelte/icons/bell-off";
   import { notificationRoutingStore } from "../notifications/routing";
   import { tabMarker, tabTooltip } from "../repos/operation";
   import { describeWatch, watchMarker } from "../repos/watchState";
-  import { RadioTower } from "@lucide/svelte";
+  import RadioTower from "@lucide/svelte/icons/radio-tower";
   import { interfaceStore } from "../stores/interfaceStore";
   import { featureStore } from "../features/featureStore";
   import { elementHidden } from "../features/clamp";

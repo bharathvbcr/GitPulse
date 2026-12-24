@@ -2,7 +2,13 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, RotateCcw, Settings, ShieldAlert } from "@lucide/svelte";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import Filter from "@lucide/svelte/icons/filter";
+  import History from "@lucide/svelte/icons/history";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Settings from "@lucide/svelte/icons/settings";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";

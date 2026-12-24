@@ -16,7 +16,8 @@
    * which directory, under which permission mode, and waits.
    */
   import { onMount, untrack } from "svelte";
-  import { Bot, X } from "@lucide/svelte";
+  import Bot from "@lucide/svelte/icons/bot";
+  import X from "@lucide/svelte/icons/x";
   import { portal } from "../dom/portal";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";

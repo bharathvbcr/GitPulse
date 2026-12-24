@@ -14,7 +14,8 @@
    * Placed and dismissed by the shared popover owner: portaled to the body,
    * anchored under its own trigger, and clamped to the window.
    */
-  import { Bookmark, X } from "@lucide/svelte";
+  import Bookmark from "@lucide/svelte/icons/bookmark";
+  import X from "@lucide/svelte/icons/x";
   import { interfaceStore } from "../stores/interfaceStore";
   import { portal } from "../dom/portal";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";

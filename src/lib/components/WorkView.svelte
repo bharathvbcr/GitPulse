@@ -47,26 +47,24 @@
   import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { openExternal } from "../desktop/openExternal";
-  import {
-    AlertTriangle,
-    ArrowDown,
-    ArrowUp,
-    ExternalLink,
-    GitBranch,
-    GitPullRequest,
-    LayoutGrid,
-    Play,
-    RefreshCw,
-    Search,
-    ShieldCheck,
-    Trees,
-    Bot,
-    FileDiff,
-    GitMerge,
-    ChevronRight,
-    Plug,
-    Layers,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitPullRequest from "@lucide/svelte/icons/git-pull-request";
+  import LayoutGrid from "@lucide/svelte/icons/layout-grid";
+  import Play from "@lucide/svelte/icons/play";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Search from "@lucide/svelte/icons/search";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Trees from "@lucide/svelte/icons/trees";
+  import Bot from "@lucide/svelte/icons/bot";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Plug from "@lucide/svelte/icons/plug";
+  import Layers from "@lucide/svelte/icons/layers";
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import Skeleton from "./Skeleton.svelte";

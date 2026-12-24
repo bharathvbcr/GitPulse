@@ -17,19 +17,17 @@
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
   import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
-  import {
-    ChevronDown,
-    ChevronRight,
-    Download,
-    Plus,
-    X,
-    Folder,
-    Bot,
-    LayoutGrid,
-    ListChecks,
-    SquareTerminal,
-    BellRing,
-  } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Download from "@lucide/svelte/icons/download";
+  import Plus from "@lucide/svelte/icons/plus";
+  import X from "@lucide/svelte/icons/x";
+  import Folder from "@lucide/svelte/icons/folder";
+  import Bot from "@lucide/svelte/icons/bot";
+  import LayoutGrid from "@lucide/svelte/icons/layout-grid";
+  import ListChecks from "@lucide/svelte/icons/list-checks";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import BellRing from "@lucide/svelte/icons/bell-ring";
   import { isPromptOpen } from "../stores/modalStore";
   import {
     confirmCloseGroup as closeGroupConfirm,

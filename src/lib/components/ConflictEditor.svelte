@@ -577,7 +577,16 @@
   import { tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
-  import { Check, GitMerge, AlertTriangle, ChevronUp, ChevronDown, FileCode2, Search, RotateCcw, Loader2, ExternalLink } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import FileCode2 from "@lucide/svelte/icons/file-code-2";
+  import Search from "@lucide/svelte/icons/search";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import Checkbox from "./Checkbox.svelte";

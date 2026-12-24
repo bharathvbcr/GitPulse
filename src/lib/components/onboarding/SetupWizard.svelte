@@ -6,17 +6,15 @@
    * Resumable setup wizard for optional `devmap` (DevCouncil) and `manvi` CLIs.
    * Steps: explain → source → preflight → install → verify → connect → done.
    */
-  import {
-    X,
-    Download,
-    Check,
-    ChevronLeft,
-    ChevronRight,
-    Clipboard,
-    Terminal,
-    AlertTriangle,
-    FolderOpen,
-  } from "@lucide/svelte";
+  import X from "@lucide/svelte/icons/x";
+  import Download from "@lucide/svelte/icons/download";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
   import { invoke } from "../../ipc/invoke";
   import { describeError } from "../../ui/copy/describeFailure";
   import { LAYERS } from "../../ui/layers";

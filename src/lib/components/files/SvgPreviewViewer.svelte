@@ -4,30 +4,28 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { get } from "svelte/store";
-  import {
-    Eye,
-    Code,
-    Columns,
-    Rows2,
-    ExternalLink,
-    Copy,
-    Check,
-    RotateCw,
-    Maximize2,
-    Scan,
-    Sun,
-    Moon,
-    Grid3x3,
-    Grid2x2,
-    Link2,
-    ImageDown,
-    Pause,
-    Play,
-    Info,
-    Shield,
-    AlertTriangle,
-    FileImage,
-  } from "@lucide/svelte";
+  import Eye from "@lucide/svelte/icons/eye";
+  import Code from "@lucide/svelte/icons/code";
+  import Columns from "@lucide/svelte/icons/columns";
+  import Rows2 from "@lucide/svelte/icons/rows-2";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Check from "@lucide/svelte/icons/check";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
+  import Scan from "@lucide/svelte/icons/scan";
+  import Sun from "@lucide/svelte/icons/sun";
+  import Moon from "@lucide/svelte/icons/moon";
+  import Grid3x3 from "@lucide/svelte/icons/grid-3x3";
+  import Grid2x2 from "@lucide/svelte/icons/grid-2x2";
+  import Link2 from "@lucide/svelte/icons/link-2";
+  import ImageDown from "@lucide/svelte/icons/image-down";
+  import Pause from "@lucide/svelte/icons/pause";
+  import Play from "@lucide/svelte/icons/play";
+  import Info from "@lucide/svelte/icons/info";
+  import Shield from "@lucide/svelte/icons/shield";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import FileImage from "@lucide/svelte/icons/file-image";
   import { invoke } from "../../ipc/invoke";
   import { getFolderFileBlob, isExplorerBrowseFolder } from "../../files/explorerFolder";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";

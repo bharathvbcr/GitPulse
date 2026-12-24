@@ -44,22 +44,20 @@
   import { onMount, tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
-  import {
-    PanelLeftClose,
-    PanelLeftOpen,
-    FileText,
-    Copy,
-    ExternalLink,
-    FileCode2,
-    ChevronRight,
-    X,
-    Layers,
-    GitCommit,
-    ShieldAlert,
-    Activity,
-    Columns2,
-    XCircle,
-  } from "@lucide/svelte";
+  import PanelLeftClose from "@lucide/svelte/icons/panel-left-close";
+  import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import Copy from "@lucide/svelte/icons/copy";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import FileCode2 from "@lucide/svelte/icons/file-code-2";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import X from "@lucide/svelte/icons/x";
+  import Layers from "@lucide/svelte/icons/layers";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import Activity from "@lucide/svelte/icons/activity";
+  import Columns2 from "@lucide/svelte/icons/columns-2";
+  import XCircle from "@lucide/svelte/icons/x-circle";
   import { describeError } from "../ui/copy/describeFailure";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { copyText } from "../desktop/clipboard";

@@ -4,20 +4,18 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { keyedList } from "../../ui/eachKeys";
-  import {
-    Eye,
-    Code,
-    Columns,
-    Rows2,
-    ExternalLink,
-    Copy,
-    Check,
-    ListTree,
-    BookOpen,
-    Clock,
-    Sparkles,
-    WrapText,
-  } from "@lucide/svelte";
+  import Eye from "@lucide/svelte/icons/eye";
+  import Code from "@lucide/svelte/icons/code";
+  import Columns from "@lucide/svelte/icons/columns";
+  import Rows2 from "@lucide/svelte/icons/rows-2";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Check from "@lucide/svelte/icons/check";
+  import ListTree from "@lucide/svelte/icons/list-tree";
+  import BookOpen from "@lucide/svelte/icons/book-open";
+  import Clock from "@lucide/svelte/icons/clock";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import WrapText from "@lucide/svelte/icons/wrap-text";
   import { observeResize } from "../../dom/observeResize";
   import { resolveMarkDevLayout } from "../../files/markdevLayout";
   import { openInDefaultApp } from "../../desktop/openInShell";

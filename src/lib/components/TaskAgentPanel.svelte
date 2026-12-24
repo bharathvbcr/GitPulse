@@ -22,7 +22,10 @@
    * the only thing this pane is for, and the form is open.
    */
   import { onDestroy, untrack } from "svelte";
-  import { ChevronDown, ChevronRight, RotateCw, SquareTerminal } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import AttemptReview from "./AttemptReview.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";

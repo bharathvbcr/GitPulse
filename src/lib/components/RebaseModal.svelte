@@ -19,7 +19,12 @@
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
   import { describeFailure } from "../ui/copy/describeFailure";
-  import { GitMerge, Check, AlertCircle, ArrowUp, ArrowDown, Loader2 } from "@lucide/svelte";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import Check from "@lucide/svelte/icons/check";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
 
   let {
     isOpen = false,

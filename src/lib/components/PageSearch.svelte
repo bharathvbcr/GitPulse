@@ -36,7 +36,10 @@
    * caret marks it. ⌘F focuses it on every surface that has a repository open.
    */
   import { onMount } from "svelte";
-  import { ChevronDown, ChevronUp, Search, X } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import Search from "@lucide/svelte/icons/search";
+  import X from "@lucide/svelte/icons/x";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
   import { diagnostics } from "../diagnostics/diagnostics";

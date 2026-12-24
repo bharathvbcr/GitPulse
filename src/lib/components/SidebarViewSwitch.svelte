@@ -22,7 +22,9 @@
    * not a flex box on its own: before this the icon sat on its own baseline
    * at the left edge and the label floated centred beside it.
    */
-  import { FolderTree, GitBranch, GitGraph } from "@lucide/svelte";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitGraph from "@lucide/svelte/icons/git-graph";
   import { crossfade } from "svelte/transition";
   import { focusTabAt, tabProps } from "../dom/tablist";
   import { isMacOS } from "../platform";

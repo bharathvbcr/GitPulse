@@ -9,20 +9,18 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
   import { invoke } from "../../ipc/invoke";
-  import {
-    Activity,
-    RefreshCw,
-    Check,
-    Undo2,
-    Layers,
-    GitCommit,
-    FileText,
-    Clock,
-    CheckCircle2,
-    Flame,
-    PanelRightClose,
-    MessagesSquare,
-  } from "@lucide/svelte";
+  import Activity from "@lucide/svelte/icons/activity";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Check from "@lucide/svelte/icons/check";
+  import Undo2 from "@lucide/svelte/icons/undo-2";
+  import Layers from "@lucide/svelte/icons/layers";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import Clock from "@lucide/svelte/icons/clock";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import Flame from "@lucide/svelte/icons/flame";
+  import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
+  import MessagesSquare from "@lucide/svelte/icons/messages-square";
   import { maviStore } from "../../mavi/store.svelte";
   import { formatAge } from "../../storage/format";
   import { askConfirm } from "../../stores/modalStore";

@@ -45,7 +45,12 @@
 </script>
 
 <script lang="ts">
-  import { Copy, Flame, LoaderCircle, RefreshCw, Rocket, Server } from "@lucide/svelte";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Flame from "@lucide/svelte/icons/flame";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Rocket from "@lucide/svelte/icons/rocket";
+  import Server from "@lucide/svelte/icons/server";
   import { keyedList } from "../ui/eachKeys";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { harnessStore, verdictLabel, type PolicyVerdict } from "../stores/harnessStore";

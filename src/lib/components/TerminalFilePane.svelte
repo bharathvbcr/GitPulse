@@ -3,19 +3,17 @@
 
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import {
-    PanelLeftClose,
-    PanelLeftOpen,
-    FolderTree,
-    ExternalLink,
-    Copy,
-    Check,
-    RotateCw,
-    Send,
-    FileText,
-    AlertCircle,
-    Maximize2,
-  } from "@lucide/svelte";
+  import PanelLeftClose from "@lucide/svelte/icons/panel-left-close";
+  import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Check from "@lucide/svelte/icons/check";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
+  import Send from "@lucide/svelte/icons/send";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
   import { invoke } from "../ipc/invoke";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";

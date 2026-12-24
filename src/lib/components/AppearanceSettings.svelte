@@ -2,7 +2,8 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { Check, RotateCcw } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { hostPlatform } from "../stores/platformStore";

@@ -266,31 +266,29 @@
   import { formatError } from "../ui/formatError";
   import { invoke } from "../ipc/invoke";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import {
-    ArrowDownWideNarrow,
-    ArrowUpWideNarrow,
-    Check,
-    ChevronDown,
-    ChevronUp,
-    Code,
-    Copy,
-    Download,
-    ExternalLink,
-    Eye,
-    FileCode,
-    GitBranch,
-    HardDrive,
-    History,
-    MessageSquare,
-    MessageSquarePlus,
-    AlertTriangle,
-    Palette,
-    PanelLeftOpen,
-    PictureInPicture2,
-    Send,
-    Trash2,
-    WrapText,
-  } from "@lucide/svelte";
+  import ArrowDownWideNarrow from "@lucide/svelte/icons/arrow-down-wide-narrow";
+  import ArrowUpWideNarrow from "@lucide/svelte/icons/arrow-up-wide-narrow";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import Code from "@lucide/svelte/icons/code";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Download from "@lucide/svelte/icons/download";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import Eye from "@lucide/svelte/icons/eye";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import History from "@lucide/svelte/icons/history";
+  import MessageSquare from "@lucide/svelte/icons/message-square";
+  import MessageSquarePlus from "@lucide/svelte/icons/message-square-plus";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Palette from "@lucide/svelte/icons/palette";
+  import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
+  import PictureInPicture2 from "@lucide/svelte/icons/picture-in-picture-2";
+  import Send from "@lucide/svelte/icons/send";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import WrapText from "@lucide/svelte/icons/wrap-text";
   import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";

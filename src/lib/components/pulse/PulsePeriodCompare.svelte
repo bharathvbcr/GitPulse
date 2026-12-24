@@ -4,7 +4,10 @@
 <script lang="ts">
   import { computePeriodCompare } from "../../pulse/metrics";
   import type { PulseCommitSummary } from "../../pulse/types";
-  import { ArrowUpRight, ArrowDownRight, Minus, TrendingUp } from "@lucide/svelte";
+  import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
+  import ArrowDownRight from "@lucide/svelte/icons/arrow-down-right";
+  import Minus from "@lucide/svelte/icons/minus";
+  import TrendingUp from "@lucide/svelte/icons/trending-up";
 
   let {
     commits = [],

@@ -49,7 +49,8 @@
    * window so short that the panel's own chrome overflows the cap.
    */
   import { onMount, untrack } from "svelte";
-  import { Archive, ExternalLink } from "@lucide/svelte";
+  import Archive from "@lucide/svelte/icons/archive";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";

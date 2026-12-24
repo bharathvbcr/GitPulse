@@ -30,24 +30,22 @@
   import { repoScope } from "../repos/repoScope.svelte";
   import { reportFailure } from "../stores/mutationOutcome";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
-  import {
-    FolderGit2,
-    Plus,
-    Trash2,
-    ExternalLink,
-    Lock,
-    Unlock,
-    Sparkles,
-    Eraser,
-    AlertTriangle,
-    GitMerge,
-    GitFork,
-    Globe,
-    RefreshCw,
-    ChevronLeft,
-    ChevronRight,
-    Layers,
-  } from "@lucide/svelte";
+  import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import Lock from "@lucide/svelte/icons/lock";
+  import Unlock from "@lucide/svelte/icons/unlock";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import Eraser from "@lucide/svelte/icons/eraser";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import GitFork from "@lucide/svelte/icons/git-fork";
+  import Globe from "@lucide/svelte/icons/globe";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Layers from "@lucide/svelte/icons/layers";
   import {
     buildBatchMergeLanes,
     dirtyReviewQueue,

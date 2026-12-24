@@ -2,7 +2,10 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { AlertTriangle, LoaderCircle, Rocket, Tag } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import Rocket from "@lucide/svelte/icons/rocket";
+  import Tag from "@lucide/svelte/icons/tag";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { ipcErrorKind } from "../ipc/invoke";
   import { currentRepoPath, repoStore } from "../stores/repoStore";

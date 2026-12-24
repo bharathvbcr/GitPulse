@@ -31,35 +31,33 @@
     TAB_COLOR_LABEL,
     type TabColor,
   } from "../repos/tabColors";
-  import {
-    ChevronRight,
-    Pin,
-    X,
-    FolderOpen,
-    Layers,
-    SquareTerminal,
-    PinOff,
-    ArrowLeftToLine,
-    ArrowRightToLine,
-    FolderPlus,
-    FolderInput,
-    FolderMinus,
-    FolderTree,
-    Copy,
-    CopyX,
-    ShieldOff,
-    PanelRightClose,
-    ChevronsDownUp,
-    ChevronsUpDown,
-    Eye,
-    EyeOff,
-    ListCollapse,
-    UnfoldVertical,
-    FoldVertical,
-    Pencil,
-    Ungroup,
-    RotateCcw,
-  } from "@lucide/svelte";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Pin from "@lucide/svelte/icons/pin";
+  import X from "@lucide/svelte/icons/x";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import Layers from "@lucide/svelte/icons/layers";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import PinOff from "@lucide/svelte/icons/pin-off";
+  import ArrowLeftToLine from "@lucide/svelte/icons/arrow-left-to-line";
+  import ArrowRightToLine from "@lucide/svelte/icons/arrow-right-to-line";
+  import FolderPlus from "@lucide/svelte/icons/folder-plus";
+  import FolderInput from "@lucide/svelte/icons/folder-input";
+  import FolderMinus from "@lucide/svelte/icons/folder-minus";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
+  import Copy from "@lucide/svelte/icons/copy";
+  import CopyX from "@lucide/svelte/icons/copy-x";
+  import ShieldOff from "@lucide/svelte/icons/shield-off";
+  import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
+  import ChevronsDownUp from "@lucide/svelte/icons/chevrons-down-up";
+  import ChevronsUpDown from "@lucide/svelte/icons/chevrons-up-down";
+  import Eye from "@lucide/svelte/icons/eye";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import ListCollapse from "@lucide/svelte/icons/list-collapse";
+  import UnfoldVertical from "@lucide/svelte/icons/unfold-vertical";
+  import FoldVertical from "@lucide/svelte/icons/fold-vertical";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import Ungroup from "@lucide/svelte/icons/ungroup";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import LazyMount from "./LazyMount.svelte";
   import { loadRepoGroupPicker, loadRepoLogoChoices } from "./lazyLoaders";
 

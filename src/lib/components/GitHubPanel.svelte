@@ -31,25 +31,23 @@
   import { filterStore } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
   import { readGitHubContext } from "../ipc/githubContext";
-  import {
-    FolderGit2,
-    GitPullRequest,
-    ExternalLink,
-    Play,
-    GitBranch,
-    Tag,
-    Workflow,
-    RotateCcw,
-    Square,
-    Terminal,
-    LoaderCircle,
-    CircleDot,
-    ChevronRight,
-    Plus,
-    Search,
-    X,
-    ChevronDown,
-  } from "@lucide/svelte";
+  import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
+  import GitPullRequest from "@lucide/svelte/icons/git-pull-request";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import Play from "@lucide/svelte/icons/play";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import Tag from "@lucide/svelte/icons/tag";
+  import Workflow from "@lucide/svelte/icons/workflow";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Square from "@lucide/svelte/icons/square";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import CircleDot from "@lucide/svelte/icons/circle-dot";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Search from "@lucide/svelte/icons/search";
+  import X from "@lucide/svelte/icons/x";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";

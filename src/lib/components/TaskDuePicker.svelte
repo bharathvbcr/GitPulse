@@ -28,7 +28,12 @@
    * should be the last before it gets one.
    */
   import { onMount } from "svelte";
-  import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Clock, WandSparkles } from "@lucide/svelte";
+  import CalendarDays from "@lucide/svelte/icons/calendar-days";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Clock from "@lucide/svelte/icons/clock";
+  import WandSparkles from "@lucide/svelte/icons/wand-sparkles";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { shouldDismissOverlay } from "../ui/dismiss";

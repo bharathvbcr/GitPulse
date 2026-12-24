@@ -11,7 +11,8 @@
    * tab is open and whether or not the dock is.
    */
   import { onMount } from "svelte";
-  import { RotateCw, X } from "@lucide/svelte";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
+  import X from "@lucide/svelte/icons/x";
   import { toastStore } from "../stores/toastStore";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";

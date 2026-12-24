@@ -21,7 +21,7 @@
    * notice reads it itself, once per repository.
    */
   import type { Snippet } from "svelte";
-  import { Loader2 } from "@lucide/svelte";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
   import { buildBlockReason } from "../codeintel/buildBlock";
   import { liveIndex } from "../codeintel/liveIndex";
   import { tooltipWalkIncomplete } from "../codeintel/walkIncomplete";

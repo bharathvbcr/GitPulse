@@ -3,7 +3,11 @@
 
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Plus, RefreshCw, Save, Terminal, Trash2 } from "@lucide/svelte";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Save from "@lucide/svelte/icons/save";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
   import {
     listCustomLaunchers,
     saveCustomLaunchers,

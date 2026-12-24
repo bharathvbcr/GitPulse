@@ -2,7 +2,10 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { Check, Copy, Download, ShieldCheck } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Download from "@lucide/svelte/icons/download";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
   import {
     exportDiagnosticsBundle,
     type DiagnosticsBundleReceipt,

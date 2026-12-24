@@ -13,7 +13,7 @@
    * `updateHostLoadSettings`, which merges onto the latest settings, so no
    * row saves another's stale copy.
    */
-  import { AlertTriangle } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import { explainError } from "../workbench/client";
   import {
     DEFAULT_THRESHOLDS,

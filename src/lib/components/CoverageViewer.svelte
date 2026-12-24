@@ -28,19 +28,17 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
   import { runManviAction } from "../terminal/manviAction";
-  import {
-    Percent,
-    RefreshCw,
-    FileCode,
-    Sparkles,
-    LoaderCircle,
-    Clipboard,
-    Play,
-    Check,
-    X,
-    Bug,
-    TriangleAlert,
-  } from "@lucide/svelte";
+  import Percent from "@lucide/svelte/icons/percent";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import Play from "@lucide/svelte/icons/play";
+  import Check from "@lucide/svelte/icons/check";
+  import X from "@lucide/svelte/icons/x";
+  import Bug from "@lucide/svelte/icons/bug";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatError, isMissingFileError } from "../ui/formatError";
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";

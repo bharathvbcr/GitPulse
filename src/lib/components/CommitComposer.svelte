@@ -14,17 +14,15 @@
     type AiGeneration,
     type PolicyVerdict,
   } from "../stores/harnessStore";
-  import {
-    Send,
-    Sparkles,
-    AlertTriangle,
-    ShieldCheck,
-    ShieldAlert,
-    Loader,
-    Users,
-    Bot,
-    X,
-  } from "@lucide/svelte";
+  import Send from "@lucide/svelte/icons/send";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import Loader from "@lucide/svelte/icons/loader";
+  import Users from "@lucide/svelte/icons/users";
+  import Bot from "@lucide/svelte/icons/bot";
+  import X from "@lucide/svelte/icons/x";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import { isCoAuthorTrailerOnly } from "../commit/coAuthors";
   import {

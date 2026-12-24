@@ -8,7 +8,7 @@
    * with the next message. Threads shown in other panes are listed first.
    * Nothing is sent from here; the reader still reads and sends the message.
    */
-  import { Share2 } from "@lucide/svelte";
+  import Share2 from "@lucide/svelte/icons/share-2";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";

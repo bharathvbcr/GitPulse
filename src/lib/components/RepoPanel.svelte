@@ -30,21 +30,19 @@
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import {
-    Cloud,
-    Package,
-    Archive,
-    RefreshCw,
-    AlertTriangle,
-    ShieldAlert,
-    Loader2,
-    Plus,
-    Trash2,
-    Download,
-    SlidersHorizontal,
-    EyeOff,
-    RotateCcw,
-  } from "@lucide/svelte";
+  import Cloud from "@lucide/svelte/icons/cloud";
+  import Package from "@lucide/svelte/icons/package";
+  import Archive from "@lucide/svelte/icons/archive";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Download from "@lucide/svelte/icons/download";
+  import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import { identityProblem } from "../repos/gitPreflight";
   import {
     CURATED_SELECT_SETTINGS,

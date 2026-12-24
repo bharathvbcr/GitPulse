@@ -3,21 +3,19 @@
 
 <script lang="ts">
   import { onMount } from "svelte";
-  import {
-    Cloud,
-    Cpu,
-    Download,
-    HardDrive,
-    Play,
-    Plus,
-    RefreshCw,
-    RotateCcw,
-    Server,
-    ShieldCheck,
-    Square,
-    Trash2,
-    Wrench,
-  } from "@lucide/svelte";
+  import Cloud from "@lucide/svelte/icons/cloud";
+  import Cpu from "@lucide/svelte/icons/cpu";
+  import Download from "@lucide/svelte/icons/download";
+  import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import Play from "@lucide/svelte/icons/play";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Server from "@lucide/svelte/icons/server";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Square from "@lucide/svelte/icons/square";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Wrench from "@lucide/svelte/icons/wrench";
   import RunnerApprovals from "./RunnerApprovals.svelte";
   import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
   import BringBackReview from "./BringBackReview.svelte";

@@ -4,7 +4,9 @@
 <script lang="ts">
   import { computePunchCard } from "../../pulse/metrics";
   import type { PulseCommitSummary, PunchCardCell } from "../../pulse/types";
-  import { Clock, Moon, ShieldCheck } from "@lucide/svelte";
+  import Clock from "@lucide/svelte/icons/clock";
+  import Moon from "@lucide/svelte/icons/moon";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
 
   let {
     commits = [],

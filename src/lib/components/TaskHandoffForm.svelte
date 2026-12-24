@@ -20,7 +20,7 @@
    */
   import { onDestroy, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { FolderOpen } from "@lucide/svelte";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
   import Checkbox from "./Checkbox.svelte";
   import { getLaunchPreflight } from "../insights/client";
   import type { LaunchPreflightVerdict } from "../insights/preflightTypes";

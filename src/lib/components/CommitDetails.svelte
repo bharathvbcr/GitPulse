@@ -9,24 +9,22 @@
   import { resolveCurrentCommitId } from "../graph/currentCommit";
   import { harnessStore, aiReadiness, describeAiTarget, type AiGeneration } from "../stores/harnessStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
-  import {
-    GitCommit,
-    Calendar,
-    Plus,
-    Minus,
-    ShieldCheck,
-    ShieldAlert,
-    Sparkles,
-    Loader,
-    AlertTriangle,
-    Copy,
-    Check,
-    Bug,
-    GitBranchPlus,
-    RotateCcw,
-    Tag,
-    Undo2,
-  } from "@lucide/svelte";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
+  import Calendar from "@lucide/svelte/icons/calendar";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Minus from "@lucide/svelte/icons/minus";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import Loader from "@lucide/svelte/icons/loader";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Check from "@lucide/svelte/icons/check";
+  import Bug from "@lucide/svelte/icons/bug";
+  import GitBranchPlus from "@lucide/svelte/icons/git-branch-plus";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Tag from "@lucide/svelte/icons/tag";
+  import Undo2 from "@lucide/svelte/icons/undo-2";
   import {
     createBranchAt,
     resetKeepTo,

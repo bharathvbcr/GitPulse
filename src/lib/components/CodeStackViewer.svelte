@@ -31,19 +31,17 @@
   import { askConfirm } from "../stores/modalStore";
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
-  import {
-    Layers,
-    GitBranch,
-    RefreshCw,
-    ArrowUp,
-    ArrowDown,
-    ArrowUpFromLine,
-    CircleAlert,
-    Info,
-    Send,
-    Check,
-    X,
-  } from "@lucide/svelte";
+  import Layers from "@lucide/svelte/icons/layers";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import ArrowUpFromLine from "@lucide/svelte/icons/arrow-up-from-line";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import Info from "@lucide/svelte/icons/info";
+  import Send from "@lucide/svelte/icons/send";
+  import Check from "@lucide/svelte/icons/check";
+  import X from "@lucide/svelte/icons/x";
   import {
     buildStackNavigationTable,
     planStackPrChain,

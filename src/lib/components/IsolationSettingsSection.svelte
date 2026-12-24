@@ -3,7 +3,11 @@
 
 <script lang="ts">
   import { onMount } from "svelte";
-  import { AlertTriangle, RefreshCw, Shield, ShieldAlert, ShieldCheck } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Shield from "@lucide/svelte/icons/shield";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
   import SettingSegment from "./SettingSegment.svelte";
   import {
     auditDevcontainer,

@@ -3,7 +3,8 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
-  import { Maximize2, SquareTerminal } from "@lucide/svelte";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import {
     clearExplorerBrowseFolder,

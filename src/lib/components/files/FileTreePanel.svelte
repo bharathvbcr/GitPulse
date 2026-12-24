@@ -8,36 +8,34 @@
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
   import { listFolderFiles, listRepoFiles, peekRepoListing } from "../../files/repoListing";
-  import {
-    AlertCircle,
-    ArrowLeft,
-    ChevronDown,
-    ChevronRight,
-    CornerDownLeft,
-    Folder,
-    FolderGit2,
-    FolderOpen,
-    Search,
-    FilePlus,
-    FolderPlus,
-    Copy,
-    ExternalLink,
-    GitCommit,
-    Layers,
-    FileCode,
-    Eye,
-    Columns,
-    MoreVertical,
-    Check,
-    Undo2,
-    FoldVertical,
-    SlidersHorizontal,
-    X,
-    PencilLine,
-    Trash2,
-    TextSearch,
-    SquareArrowOutUpRight,
-  } from "@lucide/svelte";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CornerDownLeft from "@lucide/svelte/icons/corner-down-left";
+  import Folder from "@lucide/svelte/icons/folder";
+  import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import Search from "@lucide/svelte/icons/search";
+  import FilePlus from "@lucide/svelte/icons/file-plus";
+  import FolderPlus from "@lucide/svelte/icons/folder-plus";
+  import Copy from "@lucide/svelte/icons/copy";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
+  import Layers from "@lucide/svelte/icons/layers";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import Eye from "@lucide/svelte/icons/eye";
+  import Columns from "@lucide/svelte/icons/columns";
+  import MoreVertical from "@lucide/svelte/icons/more-vertical";
+  import Check from "@lucide/svelte/icons/check";
+  import Undo2 from "@lucide/svelte/icons/undo-2";
+  import FoldVertical from "@lucide/svelte/icons/fold-vertical";
+  import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
+  import X from "@lucide/svelte/icons/x";
+  import PencilLine from "@lucide/svelte/icons/pencil-line";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import TextSearch from "@lucide/svelte/icons/text-search";
+  import SquareArrowOutUpRight from "@lucide/svelte/icons/square-arrow-out-up-right";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { debounce } from "../../async/debounce";
   import { formatError } from "../../ui/formatError";

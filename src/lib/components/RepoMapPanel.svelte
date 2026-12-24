@@ -76,7 +76,8 @@
   import { deferredStripText, isStatusDeferred } from "../codeintel/indexDeferral";
   import { bindHorizontalWheel, scrollChildIntoHorizontalView } from "../dom/overflowHint";
   import { focusTabAt, handleTablistKeydown, panelId, tabId, tabProps } from "../dom/tablist";
-  import { Loader2, Network } from "@lucide/svelte";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
+  import Network from "@lucide/svelte/icons/network";
   import EmptyState from "./EmptyState.svelte";
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
@@ -112,7 +113,8 @@
     visibleAreaRows,
   } from "../codeintel/codeMap";
   import { tick } from "svelte";
-  import { ChevronDown, ChevronRight } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import type {
     DevmapCliStatus,
     DevmapStatusPayload,

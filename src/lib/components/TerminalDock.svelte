@@ -51,7 +51,8 @@
   import { get } from "svelte/store";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import { ChevronDown, PanelBottom } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import PanelBottom from "@lucide/svelte/icons/panel-bottom";
   import { interfaceStore } from "../stores/interfaceStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import type { MutationTarget } from "../repos/storeTypes";

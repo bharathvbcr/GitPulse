@@ -189,12 +189,10 @@
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import ViewBar from "./lib/components/ViewBar.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
-  import {
-    FolderOpen,
-    Download,
-    Clock,
-    Bug,
-  } from "@lucide/svelte";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import Download from "@lucide/svelte/icons/download";
+  import Clock from "@lucide/svelte/icons/clock";
+  import Bug from "@lucide/svelte/icons/bug";
   import {
     GRAPH_FETCH_DEBOUNCE_MS,
     createGraphFetchScheduler,

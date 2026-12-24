@@ -91,7 +91,8 @@
    */
   const COMMIT_OVERSCAN = 8;
   import { LAYERS } from "../ui/layers";
-  import { GitCommit, Loader } from "@lucide/svelte";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
+  import Loader from "@lucide/svelte/icons/loader";
   import CommitRow from "./CommitRow.svelte";
   import EmptyState from "./EmptyState.svelte";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";

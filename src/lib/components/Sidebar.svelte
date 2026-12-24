@@ -82,27 +82,25 @@
     SIDEBAR_MIN_WIDTH,
     SIDEBAR_RESIZE_STEP,
   } from "../sidebar/metrics";
-  import {
-    AlertTriangle,
-    Archive,
-    ArrowDownToLine,
-    ArrowUpFromLine,
-    CheckCircle2,
-    ChevronDown,
-    ChevronRight,
-    DownloadCloud,
-    FolderGit2,
-    FolderTree,
-    GitBranch,
-    GitGraph,
-    Minus,
-    PanelLeftClose,
-    PanelLeftOpen,
-    Pin,
-    PinOff,
-    Plus,
-    Search,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Archive from "@lucide/svelte/icons/archive";
+  import ArrowDownToLine from "@lucide/svelte/icons/arrow-down-to-line";
+  import ArrowUpFromLine from "@lucide/svelte/icons/arrow-up-from-line";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import DownloadCloud from "@lucide/svelte/icons/download-cloud";
+  import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitGraph from "@lucide/svelte/icons/git-graph";
+  import Minus from "@lucide/svelte/icons/minus";
+  import PanelLeftClose from "@lucide/svelte/icons/panel-left-close";
+  import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
+  import Pin from "@lucide/svelte/icons/pin";
+  import PinOff from "@lucide/svelte/icons/pin-off";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Search from "@lucide/svelte/icons/search";
   import ScrollCue from "./ScrollCue.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { prefersReducedMotion } from "../motion/easing";

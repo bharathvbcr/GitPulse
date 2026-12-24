@@ -3,12 +3,10 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import {
-    Image as ImageIcon,
-    Binary,
-    Maximize2,
-    ExternalLink,
-  } from "@lucide/svelte";
+  import ImageIcon from "@lucide/svelte/icons/image";
+  import Binary from "@lucide/svelte/icons/binary";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
   import { openInDefaultApp } from "../../desktop/openInShell";
   import { repoStore } from "../../stores/repoStore";
   import type { LineEnding } from "../../files/types";

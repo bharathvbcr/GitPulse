@@ -19,7 +19,14 @@
   import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
-  import { Keyboard, X, Search, Layers, GitBranch, LayoutGrid, FileDiff, SquareTerminal } from "@lucide/svelte";
+  import Keyboard from "@lucide/svelte/icons/keyboard";
+  import X from "@lucide/svelte/icons/x";
+  import Search from "@lucide/svelte/icons/search";
+  import Layers from "@lucide/svelte/icons/layers";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import LayoutGrid from "@lucide/svelte/icons/layout-grid";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import { terminalGuideShortcuts } from "../terminal/shortcutGuide";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { isDialogEscape } from "../keyboard/dialogEscape";

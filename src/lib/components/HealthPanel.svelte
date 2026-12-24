@@ -61,21 +61,19 @@
     type AutoScanBackoff,
   } from "../runtime/autoScan";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
-  import {
-    ShieldAlert,
-    RefreshCw,
-    Package,
-    AlertTriangle,
-    Clipboard,
-    LoaderCircle,
-    Sparkles,
-    Play,
-    Check,
-    Terminal,
-    FolderOpen,
-    ShieldCheck,
-    Code,
-  } from "@lucide/svelte";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Package from "@lucide/svelte/icons/package";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import Play from "@lucide/svelte/icons/play";
+  import Check from "@lucide/svelte/icons/check";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Code from "@lucide/svelte/icons/code";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import {
     harnessStore,
