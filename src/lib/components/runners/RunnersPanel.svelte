@@ -44,6 +44,7 @@
     probeNotice,
     removeRunnerMacSigninToken,
     revokeRunnerApproval,
+    routeAddRunnerHostKey,
     saveRunnerMacSigninToken,
     setRunnerMacSignin,
     listRunnerSessions,
@@ -195,20 +196,23 @@
       return;
     }
     if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
+      error = "A pinned SSH host public key (<type> <base64>) or host CA line (@cert-authority <host> <type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
       return;
     }
+    const { hostPublicKey, hostCaLine } = routeAddRunnerHostKey(newHostKey);
     busyId = "add-runner";
     error = null;
     notice = null;
     try {
-      const added = await addRunner(newAlias, newLabel || null, newHostKey);
+      const added = await addRunner(newAlias, newLabel || null, hostPublicKey, hostCaLine);
       runners = [...runners, added];
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
       newLabel = "";
       newHostKey = "";
-      notice = `Added SSH runner "${added.label}" with pinned host key.`;
+      notice = hostCaLine
+        ? `Added SSH runner "${added.label}" with pinned host CA.`
+        : `Added SSH runner "${added.label}" with pinned host key.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -579,13 +583,13 @@
         <input
           type="text"
           class="gp-field font-mono text-micro"
-          placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
+          placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…) or @cert-authority line"
           bind:value={newHostKey}
-          aria-label="Pinned SSH host public key"
+          aria-label="Pinned SSH host public key or host CA line"
           data-testid="runner-hostkey-input"
         />
         <div class="flex items-center justify-between gap-2">
-          <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
+          <span class="text-micro text-textMuted">Out-of-band host key or host CA required (no TOFU).</span>
           <button
             type="submit"
             class="gp-btn"
