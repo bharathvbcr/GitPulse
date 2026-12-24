@@ -136,7 +136,7 @@ export function understatedChurnTitle(
 export function understatedTotalTitle(summary: Pick<StatusDashboard, "understated">): string | undefined {
   const n = summary.understated;
   return n > 0
-    ? `Total added / deleted lines across all changed files — at least this much: ${n} file${n === 1 ? "" : "s"} could not be fully counted`
+    ? `Total added / deleted lines across all changed files — at least this much: ${n} file${n === 1 ? "" : "s"} couldn't be fully counted`
     : undefined;
 }
 

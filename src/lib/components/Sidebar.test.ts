@@ -566,7 +566,7 @@ describe("Sidebar repoStatusViewState guards", () => {
     });
     const flagged = render(Sidebar).body;
     expect(flagged).toContain("~+2");
-    expect(flagged).toContain("1 file could not be fully counted");
+    expect(flagged).toContain("1 file couldn't be fully counted");
 
     mockRepo.statuses = [row({ path: "a.ts", status_code: " M", additions: 2, deletions: 1 })];
     const verified = render(Sidebar).body;

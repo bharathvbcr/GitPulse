@@ -181,8 +181,8 @@ describe("understated churn", () => {
 
   it("says how many files a total could not count", () => {
     expect(understatedTotalTitle({ understated: 0 })).toBeUndefined();
-    expect(understatedTotalTitle({ understated: 1 })).toMatch(/at least this much: 1 file could not/);
-    expect(understatedTotalTitle({ understated: 3 })).toMatch(/3 files could not/);
+    expect(understatedTotalTitle({ understated: 1 })).toMatch(/at least this much: 1 file couldn't be fully counted$/);
+    expect(understatedTotalTitle({ understated: 3 })).toMatch(/3 files couldn't/);
   });
 });
 
