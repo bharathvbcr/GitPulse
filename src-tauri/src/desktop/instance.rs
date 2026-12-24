@@ -378,7 +378,7 @@ impl Request {
                 if url.len() > crate::browser::MAX_URL_CHARS {
                     return Err("browse URL is too long".into());
                 }
-                crate::browser::policy::check_loopback(url)
+                crate::browser::policy::check_url(url, crate::browser::policy::reach())
                     .map(|_| ())
                     .map_err(|why| format!("browse URL refused: {why}"))
             }
