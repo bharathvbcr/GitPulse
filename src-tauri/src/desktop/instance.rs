@@ -242,6 +242,12 @@ pub enum Request {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
+        /// The capability token of the terminal session a `teardown:*` request
+        /// names as its caller (in `branch`); the owner checks the pair before
+        /// acting. Absent on every other request, and when the teardown caller
+        /// names no session, so those keep the frame older owners accept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_token: Option<String>,
     },
     /// Asks the app owner to snapshot `refs/heads`, `refs/tags`, and
     /// `git stash create` under `refs/gitpulse/ops/<n>` before a gated agent
@@ -479,6 +485,7 @@ impl Request {
                 branch,
                 prompt,
                 task_id,
+                caller_token,
             } => {
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("deliver request id is empty, too long or not printable".into());
@@ -531,6 +538,19 @@ impl Request {
                         || tid.chars().any(char::is_control)
                     {
                         return Err("deliver task_id is empty, too long or not printable".into());
+                    }
+                }
+                if let Some(tok) = caller_token.as_deref() {
+                    if !peer_id.starts_with("teardown:") {
+                        return Err("deliver caller_token is for a teardown request only".into());
+                    }
+                    if tok.is_empty()
+                        || tok.len() > MAX_NATIVE_ID
+                        || tok.chars().any(char::is_control)
+                    {
+                        return Err(
+                            "deliver caller_token is empty, too long or not printable".into()
+                        );
                     }
                 }
                 Ok(())

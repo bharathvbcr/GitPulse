@@ -341,7 +341,7 @@ describe("suspects and agent-host integration commands", () => {
     });
     const answer = await getSuspects("/repo", "panic in parse", "v1", 3);
     expect(invoke).toHaveBeenCalledWith("cmd_codeintel_suspects", { repoPath: "/repo", symptom: "panic in parse", since: "v1", depth: 3 });
-    expect(answer.scope).toEqual({ indexed_head: "abc", since: "v1", cone_size: 2, blamed_symbols: 0, refusals: ["too big"] });
+    expect(answer.scope).toEqual({ indexed_head: "abc", since: "v1", cone_size: 2, blamed_symbols: 0, refusals: ["too big"], resolved_targets: [] });
   });
 
   it.each([

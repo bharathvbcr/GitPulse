@@ -170,6 +170,150 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
+#[cfg(feature = "gui")]
+struct HostLoadPulseGate {
+    last_pulse: std::sync::Mutex<Option<sysload::HostLoadPulse>>,
+    last_emitted: std::sync::Mutex<Option<sysload::HostLoadPulse>>,
+    suppressed: std::sync::atomic::AtomicBool,
+}
+
+/// Who would hear a `host-load-pulse` now.
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PulseAudience {
+    /// The main window is on screen: every change is delivered.
+    OnScreen,
+    /// The window is hidden or minimized but its WebView lives. Nobody reads
+    /// the meters, yet the page's idle shedder frees memory on a pressure
+    /// change in exactly this state, so those still go out.
+    Hidden,
+    /// The WebView is hibernated or absent: nothing is listening.
+    Asleep,
+}
+
+#[cfg(feature = "gui")]
+impl HostLoadPulseGate {
+    fn new() -> Self {
+        Self {
+            last_pulse: std::sync::Mutex::new(None),
+            last_emitted: std::sync::Mutex::new(None),
+            suppressed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn on_tick<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>, pulse: sysload::HostLoadPulse) {
+        self.deliver(app, pulse, host_load_pulse_audience(app));
+    }
+
+    fn deliver<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        pulse: sysload::HostLoadPulse,
+        audience: PulseAudience,
+    ) {
+        use std::sync::atomic::Ordering;
+        use tauri::Emitter as _;
+
+        harness::steward::notify_pulse(&pulse);
+        *self
+            .last_pulse
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pulse);
+
+        // Hidden counts as suppressed even when this pulse goes out: the ones
+        // after it may not, and showing the window catches up on them.
+        self.suppressed
+            .store(audience != PulseAudience::OnScreen, Ordering::Release);
+        let should_emit = {
+            let mut guard = self
+                .last_emitted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let wanted = match audience {
+                PulseAudience::OnScreen => sysload::should_emit_pulse(guard.as_ref(), &pulse),
+                PulseAudience::Hidden => guard
+                    .as_ref()
+                    .is_none_or(|last| last.pressure != pulse.pressure),
+                PulseAudience::Asleep => false,
+            };
+            if wanted {
+                *guard = Some(pulse);
+            }
+            wanted
+        };
+        if should_emit {
+            if let Err(error) = app.emit("host-load-pulse", pulse) {
+                log::debug!(target: "host_load", "pulse not delivered: {error}");
+            }
+        }
+    }
+
+    fn emit_catchup<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>) -> bool {
+        use std::sync::atomic::Ordering;
+        use tauri::Emitter as _;
+
+        if host_load_pulse_audience(app) != PulseAudience::OnScreen {
+            return false;
+        }
+        if !self.suppressed.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        let pulse = *self
+            .last_pulse
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(pulse) = pulse else {
+            return false;
+        };
+        *self
+            .last_emitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pulse);
+        if let Err(error) = app.emit("host-load-pulse", pulse) {
+            log::debug!(target: "host_load", "catch-up pulse not delivered: {error}");
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(feature = "gui")]
+fn host_load_pulse_gate() -> &'static HostLoadPulseGate {
+    static GATE: std::sync::OnceLock<HostLoadPulseGate> = std::sync::OnceLock::new();
+    GATE.get_or_init(HostLoadPulseGate::new)
+}
+
+#[cfg(feature = "gui")]
+fn host_load_pulse_audience<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> PulseAudience {
+    use tauri::Manager as _;
+
+    if sysload::sampler::is_app_hibernated() {
+        return PulseAudience::Asleep;
+    }
+    if app
+        .try_state::<desktop::DesktopState>()
+        .is_some_and(|desktop| desktop.hibernation.is_hibernated_or_absent())
+    {
+        return PulseAudience::Asleep;
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_visible().is_ok_and(|visible| !visible)
+            || window.is_minimized().is_ok_and(|minimized| minimized)
+        {
+            return PulseAudience::Hidden;
+        }
+    }
+    PulseAudience::OnScreen
+}
+
+/// Emits one immediate catch-up `host-load-pulse` if pulses were suppressed
+/// while the app was hibernated or the main window was hidden/minimized and
+/// the window is now visible.
+#[cfg(feature = "gui")]
+pub(crate) fn emit_catchup_host_load_pulse<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    host_load_pulse_gate().emit_catchup(app)
+}
+
 /// Emits [`engine::land_queue::LAND_QUEUE_TRAIN_EVENT`] updates from the
 /// global [`engine::land_queue::LandQueueRegistry`] onto the Tauri event bus.
 #[cfg(feature = "gui")]
@@ -206,11 +350,11 @@ fn attach_land_queue_event_sink<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 /// Starts the app's host-load sampler, emitting each tick's pulse as
-/// `host-load-pulse`. A platform with no sensor, or no config directory,
-/// logs why and runs without one; Health then reports the sensor dead.
+/// `host-load-pulse` when the main window is visible and not hibernated. A
+/// platform with no sensor, or no config directory, logs why and runs without
+/// one; Health then reports the sensor dead.
 #[cfg(feature = "gui")]
 fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    use tauri::Emitter as _;
     let Some(dir) = path_layout::state_dir() else {
         log::warn!(target: "host_load", "no per-user config directory; the host-load sampler is not running");
         return;
@@ -221,26 +365,13 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     options.profile_choice = Box::new(|| tool_config::host_load_settings().profile);
     options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
     let emitter = app.clone();
-    let last_emitted = std::sync::Mutex::new(None::<sysload::HostLoadPulse>);
     options.on_tick = Some(Box::new(move |pulse| {
-        harness::steward::notify_pulse(&pulse);
-        let should_emit = {
-            let mut guard = last_emitted
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if sysload::should_emit_pulse(guard.as_ref(), &pulse) {
-                *guard = Some(pulse);
-                true
-            } else {
-                false
-            }
-        };
-        if should_emit {
-            if let Err(error) = emitter.emit("host-load-pulse", pulse) {
-                log::debug!(target: "host_load", "pulse not delivered: {error}");
-            }
-        }
+        host_load_pulse_gate().on_tick(&emitter, pulse);
     }));
+    let wake_app = app.clone();
+    sysload::sampler::set_unhibernate_hook(Some(std::sync::Arc::new(move || {
+        emit_catchup_host_load_pulse(&wake_app);
+    })));
     match sysload::start_app(options) {
         // Runs for the life of the process; the handle is not needed to stop
         // it, because the process exiting is what stops it.
@@ -650,45 +781,66 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             repository_trust::begin_async_migration();
             // Build `"main"` lazily on `--background` when the persisted tray
             // hint confirms the status icon is enabled, so login launches use
-            // 0 MB WebView RAM until revealed. When `--background` is absent, or
-            // when tray visibility is unknown/disabled, build `"main"` now
-            // (hidden on `--background` so `menuStateStore` can project
-            // `showStatusIcon`).
+            // 0 MB WebView RAM until revealed. When `--background` is absent or
+            // the persisted hint confirms the status icon is disabled (or tray
+            // setup fails), show `"main"` immediately so the app is never
+            // stranded without a window or status icon. When tray visibility is
+            // unknown on `--background`, build `"main"` hidden until
+            // `menuStateStore` projects `showStatusIcon`.
             {
                 let is_background = std::env::args_os().any(|arg| arg == "--background");
                 let tray_hint = desktop::hibernate::read_boot_tray_hint();
-                let skip_main_on_bg = is_background && matches!(tray_hint, Some((true, _)));
-                if skip_main_on_bg {
-                    let (_, hide_dock) = tray_hint.unwrap_or((true, true));
-                    if let Err(error) =
-                        desktop::apply_background_boot_tray(app.handle(), true, hide_dock)
-                    {
-                        log::warn!(
-                            target: "setup",
-                            "lazy background tray setup failed; building main window: {error}"
-                        );
-                        if let Err(build_err) = desktop::hibernate::build_main_window_with_visibility(
+                match desktop::hibernate::resolve_background_boot_mode(is_background, tray_hint) {
+                    desktop::hibernate::BackgroundBootMode::ShowMain => {
+                        if let Err(error) = desktop::hibernate::build_main_window_with_visibility(
+                            app.handle(),
+                            false,
+                            true,
+                        ) {
+                            log::error!(target: "setup", "main window creation failed: {error}");
+                        }
+                    }
+                    desktop::hibernate::BackgroundBootMode::LazyTray {
+                        hide_dock_when_closed,
+                    } => {
+                        if let Err(error) = desktop::apply_background_boot_tray(
+                            app.handle(),
+                            true,
+                            hide_dock_when_closed,
+                        ) {
+                            log::warn!(
+                                target: "setup",
+                                "lazy background tray setup failed; building main window: {error}"
+                            );
+                            if let Err(build_err) =
+                                desktop::hibernate::build_main_window_with_visibility(
+                                    app.handle(),
+                                    false,
+                                    true,
+                                )
+                            {
+                                log::error!(
+                                    target: "setup",
+                                    "main window creation failed: {build_err}"
+                                );
+                            }
+                        }
+                    }
+                    desktop::hibernate::BackgroundBootMode::HiddenUntilMenuSync => {
+                        if let Err(error) = desktop::hibernate::build_main_window_with_visibility(
                             app.handle(),
                             false,
                             false,
                         ) {
-                            log::error!(target: "setup", "main window creation failed: {build_err}");
+                            log::error!(target: "setup", "main window creation failed: {error}");
                         }
-                    }
-                } else if let Err(error) = desktop::hibernate::build_main_window_with_visibility(
-                    app.handle(),
-                    false,
-                    !is_background,
-                ) {
-                    log::error!(target: "setup", "main window creation failed: {error}");
-                }
-                if is_background && !skip_main_on_bg {
-                    workbench::external_changes::note_main_window_on_screen(false);
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = app
-                            .handle()
-                            .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                        workbench::external_changes::note_main_window_on_screen(false);
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = app
+                                .handle()
+                                .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                        }
                     }
                 }
             }
@@ -1362,6 +1514,115 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
 #[cfg(all(feature = "gui", not(target_os = "macos")))]
 static DESKTOP_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
     std::sync::OnceLock::new();
+
+#[cfg(all(test, feature = "gui"))]
+mod host_load_pulse_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    };
+    use tauri::Listener as _;
+
+    fn hibernation_test_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    fn sample_pulse() -> sysload::HostLoadPulse {
+        sysload::pulse_of(&sysload::status())
+    }
+
+    #[test]
+    fn host_load_pulse_is_suppressed_while_hibernated_and_catches_up_on_unhibernate() {
+        let _guard = hibernation_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                sysload::sampler::set_unhibernate_hook(None);
+                sysload::sampler::set_app_hibernated(false);
+            }
+        }
+        let _reset = ResetGuard;
+
+        let app = tauri::test::mock_builder()
+            .build(context())
+            .expect("mock app");
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        app.listen("host-load-pulse", move |_event| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let gate = Arc::new(HostLoadPulseGate::new());
+        let wake_gate = gate.clone();
+        let wake_app = app.handle().clone();
+        sysload::sampler::set_unhibernate_hook(Some(Arc::new(move || {
+            wake_gate.emit_catchup(&wake_app);
+        })));
+
+        // Active (non-hibernated): tick emits normally.
+        sysload::sampler::set_app_hibernated(false);
+        gate.on_tick(app.handle(), sample_pulse());
+        assert_eq!(received.load(Ordering::SeqCst), 1);
+
+        // Hibernated: ticks must not emit host-load-pulse to webviews.
+        sysload::sampler::set_app_hibernated(true);
+        gate.on_tick(app.handle(), sample_pulse());
+        gate.on_tick(app.handle(), sample_pulse());
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            1,
+            "hibernated ticks must suppress host-load-pulse IPC emission"
+        );
+
+        // Un-hibernating emits exactly one immediate catch-up pulse.
+        sysload::sampler::set_app_hibernated(false);
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            2,
+            "set_app_hibernated(false) must emit one immediate catch-up host-load-pulse"
+        );
+
+        // Calling catch-up again without another suppressed tick is a no-op.
+        assert!(!gate.emit_catchup(app.handle()));
+        assert_eq!(received.load(Ordering::SeqCst), 2);
+    }
+
+    /// The page's idle shedder acts on critical pressure while the window is
+    /// hidden, so that change is delivered then; the meters' own are not.
+    #[test]
+    fn a_hidden_window_still_hears_of_a_pressure_change() {
+        let app = tauri::test::mock_builder()
+            .build(context())
+            .expect("mock app");
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        app.listen("host-load-pulse", move |_event| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let gate = HostLoadPulseGate::new();
+        let send = |pulse, audience| {
+            gate.deliver(app.handle(), pulse, audience);
+            received.load(Ordering::SeqCst)
+        };
+        let mut pulse = sample_pulse();
+        pulse.pressure = sysload::PressureInput::Normal;
+        assert_eq!(send(pulse, PulseAudience::OnScreen), 1);
+
+        pulse.cpu_pct = Some(97.0);
+        assert_eq!(send(pulse, PulseAudience::Hidden), 1, "a meter moved");
+        pulse.pressure = sysload::PressureInput::Critical;
+        assert_eq!(send(pulse, PulseAudience::Hidden), 2, "pressure rose");
+        assert_eq!(send(pulse, PulseAudience::Hidden), 2, "said once");
+
+        pulse.pressure = sysload::PressureInput::Normal;
+        assert_eq!(send(pulse, PulseAudience::Asleep), 2, "nobody listens");
+        assert!(gate.suppressed.load(Ordering::SeqCst));
+    }
+}
 
 #[cfg(all(test, feature = "gui"))]
 mod train_event_tests {

@@ -1000,7 +1000,18 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       .filter((line) => !line.trimStart().startsWith("#"))
       .join("\n");
     expect(nonComments).toContain("rust:1.100-bookworm");
-    for (const dir of ["src-tauri/crates", "src-tauri/vendored", "src-tauri/framework", "src-tauri/build_support"]) {
+    for (const dir of [
+      "src-tauri/crates",
+      "src-tauri/vendored",
+      "src-tauri/framework",
+      "src-tauri/build_support",
+      "src-tauri/tests",
+      "src-tauri/benches",
+      "src-tauri/examples",
+      "src-tauri/protocols",
+      "contracts",
+      "scripts/fixtures",
+    ]) {
       expect(nonComments, dir).toContain(`COPY ${dir} ./${dir}`);
     }
     for (const bin of [

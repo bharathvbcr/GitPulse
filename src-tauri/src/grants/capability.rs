@@ -97,6 +97,32 @@ fn validate_repo_root(repo_path: &str) -> Result<PathBuf, String> {
     crate::engine::git_cli::validate_repo_path(repo_path)
 }
 
+/// Whether a grant read back from the ledger is one [`create_grant_at`] could have written.
+///
+/// The ledger is a file in the repository, so an entry may have been edited by hand or have
+/// arrived with a clone. One that outlives the longest lifetime, names a protected or outside
+/// place, or carries a shell operator was never offered to a person in that form.
+fn persisted_grant_is_valid(grant: &CapabilityGrant) -> bool {
+    !grant.id.trim().is_empty()
+        && (1..=MAX_TTL_SECS).contains(&grant.ttl_secs)
+        && grant
+            .expires_at_epoch_secs
+            .checked_sub(grant.created_at_epoch_secs)
+            .is_some_and(|life| life <= MAX_TTL_SECS)
+        && !(grant.path_globs.is_empty() && grant.argv_prefixes.is_empty())
+        && grant
+            .path_globs
+            .iter()
+            .all(|glob| validate_path_glob(glob).is_ok())
+        && grant.argv_prefixes.iter().all(|prefix| {
+            let trimmed = prefix.trim();
+            !trimmed.is_empty() && tokenize_simple_command(trimmed).is_some()
+        })
+}
+
+/// The grants in the ledger that [`persisted_grant_is_valid`] accepts. The others are left
+/// out rather than reported, so they cover nothing, are not listed, and go at the next write,
+/// while the grants a person did make keep working and can still be revoked.
 fn read_grants_raw(repo_root: &Path) -> Result<Vec<CapabilityGrant>, String> {
     let path = capability_grants_path(repo_root);
     match crate::ledger::read_checked_state_file(&path, Some(repo_root)) {
@@ -105,8 +131,10 @@ fn read_grants_raw(repo_root: &Path) -> Result<Vec<CapabilityGrant>, String> {
             if raw.trim().is_empty() {
                 return Ok(Vec::new());
             }
-            serde_json::from_str::<Vec<CapabilityGrant>>(&raw)
-                .map_err(|e| format!("capability grants file is unreadable: {e}"))
+            let mut grants = serde_json::from_str::<Vec<CapabilityGrant>>(&raw)
+                .map_err(|e| format!("capability grants file is unreadable: {e}"))?;
+            grants.retain(persisted_grant_is_valid);
+            Ok(grants)
         }
         Err(e) => Err(e.to_string()),
     }
@@ -751,9 +779,10 @@ pub(crate) fn list_active_grants_at(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let grants = read_grants_raw(&repo_root)?;
+    // One dated in the future was not made on this clock; its lifetime would start late.
     Ok(grants
         .into_iter()
-        .filter(|g| g.expires_at_epoch_secs > now_secs)
+        .filter(|g| g.created_at_epoch_secs <= now_secs && g.expires_at_epoch_secs > now_secs)
         .collect())
 }
 
@@ -890,6 +919,39 @@ fn hides_a_path(tokens: &[String], known: usize) -> bool {
         })
 }
 
+/// Whether a short flag carries, attached to it, a place no grant may cover: `-thooks` run in
+/// `.git`, or `-tlink` where `link` leads out of the repository.
+///
+/// Which letters of such a word are flags is the program's to say, so every tail after a
+/// leading letter is read as a possible value. A tail that names nothing protected, like the
+/// `f` of `-rf` or the `5` of `-n5`, changes nothing. A word holding `=` is read the same
+/// way, since `-te=x` may name a directory called `e=x`.
+fn flag_value_is_protected(repo_root: &Path, tokens: &[String], wd_rel: Option<&str>) -> bool {
+    tokens
+        .iter()
+        .skip(1)
+        .filter(|token| token.starts_with('-') && !token.starts_with("--"))
+        .any(|token| {
+            let letters = token[1..]
+                .bytes()
+                .take_while(u8::is_ascii_alphabetic)
+                .count();
+            (1..=letters).any(|taken| {
+                let value = normalize_slash_path(&token[1 + taken..]);
+                if value.is_empty() {
+                    return false;
+                }
+                let from_root = match wd_rel {
+                    Some(wd) if !Path::new(&value).is_absolute() && !value.starts_with('~') => {
+                        format!("{wd}/{value}")
+                    }
+                    _ => value,
+                };
+                is_protected_path(repo_root, &from_root)
+            })
+        })
+}
+
 fn to_repo_relative(repo_root: &Path, candidate: &str) -> Option<String> {
     let normalized = normalize_slash_path(candidate);
     if normalized.is_empty() || normalized.contains('\0') {
@@ -959,6 +1021,9 @@ pub(crate) fn check_grant_match_at(
         if is_protected_path(&repo_root, cand) {
             return Ok(None);
         }
+    }
+    if flag_value_is_protected(&repo_root, &cmd_tokens, wd_rel.as_deref()) {
+        return Ok(None);
     }
 
     let mut targets: Vec<String> = Vec::new();
@@ -1764,5 +1829,176 @@ mod tests {
         ] {
             assert!(!granted(command, None), "{command}");
         }
+    }
+
+    /// Revives #114: a value attached to a short flag is a place, and the shell's globs,
+    /// braces and `~` are never read as literal names.
+    #[test]
+    fn grant_parsing_and_path_containment_reject_known_bypass_vectors() {
+        let repo = temp_repo();
+        let root = repo.path().canonicalize().unwrap();
+        let repo_str = root.to_str().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("marker.txt"), "ok").unwrap();
+
+        create_grant_at(
+            repo_str,
+            CreateGrantRequest {
+                ttl_secs: 300,
+                path_globs: vec!["**/*".into()],
+                argv_prefixes: vec!["cp".into(), "cargo test".into(), "git status".into()],
+                reason: "regression test".into(),
+                granted_by: Some("tester".into()),
+            },
+            1_700_000_000,
+        )
+        .expect("create grant");
+        let granted = |command: &str, dir: Option<&str>| {
+            check_grant_match_at(repo_str, command, dir, 1_700_000_010)
+                .unwrap()
+                .is_some()
+        };
+
+        for (command, dir) in [
+            ("cp marker.txt .git/hooks/canary", None),
+            ("cp marker.txt .git/hook[s]/canary", None),
+            ("cp marker.txt .waylode/capability-grants.jso?", None),
+            ("cp marker.txt .git/{hooks,info}/canary", None),
+            ("cp marker.txt .git/hooks/*", None),
+            ("cp -t.git/hooks marker.txt", None),
+            ("cp -rt.git/hooks marker.txt", None),
+            ("cp -o.git/config marker.txt", None),
+            ("cp marker.txt ~/canary.txt", None),
+            ("cp marker.txt '~/canary.txt'", None),
+            ("cp marker.txt ~", None),
+            ("cp marker.txt hooks/canary", Some(".git")),
+            // The flag's value has no separator in it, and is read from where the command runs.
+            ("cp -thooks marker.txt", Some(".git")),
+            ("cp -rthooks marker.txt", Some(".git")),
+            ("cp -t.ssh marker.txt", None),
+            ("cp -t.. marker.txt", None),
+        ] {
+            assert!(!granted(command, dir), "{command} in {dir:?}");
+        }
+
+        // Flags that hold only letters or a number, and places inside, are still covered.
+        for (command, dir) in [
+            ("cp -r src/a src/b", None),
+            ("cp -rf src/a src/b", None),
+            ("cp -tsrc marker.txt", None),
+            ("cp marker.txt src/out.txt", None),
+            ("cargo test --lib", None),
+            ("cargo test -j8", None),
+            ("git status -s", None),
+        ] {
+            assert!(granted(command, dir), "{command} in {dir:?}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = tempfile::tempdir().unwrap();
+            let escape_dir = root.join("escape_dir");
+            symlink(outside.path(), &escape_dir).unwrap();
+            // A name with `=` in it is still a name when it is attached to a flag.
+            symlink(outside.path(), root.join("e=x")).unwrap();
+            let abs_wd = escape_dir.to_string_lossy().into_owned();
+            let abs_child_wd = escape_dir.join("new_sub").to_string_lossy().into_owned();
+            let abs_cp = format!(
+                "cp marker.txt {}",
+                escape_dir.join("new_sub/file.txt").to_string_lossy()
+            );
+            for (command, dir) in [
+                ("cp marker.txt out.txt", Some(abs_wd.as_str())),
+                ("cp marker.txt out.txt", Some(abs_child_wd.as_str())),
+                ("cp marker.txt out.txt", Some("escape_dir")),
+                ("cp marker.txt escape_dir/new_sub/file.txt", None),
+                ("cp -tescape_dir marker.txt", None),
+                ("cp -rtescape_dir marker.txt", None),
+                ("cp -te=x marker.txt", None),
+                ("cp -rte=x marker.txt", None),
+                (abs_cp.as_str(), None),
+            ] {
+                assert!(!granted(command, dir), "{command} in {dir:?}");
+            }
+        }
+    }
+
+    /// Revives the read-side check of #1325: the ledger is a file in the repository, so an
+    /// entry is trusted only if creating it would have been allowed.
+    #[test]
+    fn a_saved_grant_that_could_not_have_been_created_covers_nothing() {
+        let repo = temp_repo();
+        let root = validate_repo_root(repo.path().to_str().unwrap()).unwrap();
+        let repo_str = root.to_str().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let now = 1_700_000_000u64;
+
+        let saved =
+            |id: &str, created: u64, ttl: u64, expires: u64, globs: &[&str], argv: &[&str]| {
+                CapabilityGrant {
+                    id: id.into(),
+                    repo_path: repo_str.to_owned(),
+                    granted_by: "local-user".into(),
+                    reason: "edited by hand".into(),
+                    path_globs: globs.iter().map(|g| (*g).into()).collect(),
+                    argv_prefixes: argv.iter().map(|p| (*p).into()).collect(),
+                    created_at_epoch_secs: created,
+                    expires_at_epoch_secs: expires,
+                    created_at: epoch_secs_to_iso8601(created),
+                    expires_at: epoch_secs_to_iso8601(expires),
+                    ttl_secs: ttl,
+                }
+            };
+        let far = now + MAX_TTL_SECS + 10;
+        let refused = [
+            saved("ttl", now, MAX_TTL_SECS + 1, now + 60, &["**"], &[]),
+            saved("lifetime", now, 60, far, &["**"], &[]),
+            saved("backwards", now + 60, 60, now + 30, &["**"], &[]),
+            saved("protected", now, 60, now + 60, &[".git/**"], &[]),
+            saved("outside", now, 60, now + 60, &["../**"], &[]),
+            saved(
+                "chain",
+                now,
+                60,
+                now + 60,
+                &[],
+                &["touch src/a && rm -rf /"],
+            ),
+            saved("empty", now, 60, now + 60, &[], &[]),
+            saved("", now, 60, now + 60, &["**"], &[]),
+        ];
+        for bad in refused {
+            let id = bad.id.clone();
+            write_grants_atomic(&root, &[bad]).unwrap();
+            assert!(read_grants_raw(&root).unwrap().is_empty(), "{id:?}");
+            assert!(
+                check_grant_match_at(repo_str, "touch src/a.rs", None, now + 10)
+                    .unwrap()
+                    .is_none(),
+                "{id:?}"
+            );
+        }
+
+        // One dated in the future is not active until then, however short its lifetime.
+        let later = saved("later", far, 60, far + 60, &["**"], &[]);
+        let good = saved("good", now, 60, now + 60, &["**"], &[]);
+        let unfit = saved("ttl", now, MAX_TTL_SECS + 1, now + 60, &["**"], &[]);
+        write_grants_atomic(&root, &[later, good, unfit]).unwrap();
+        let active = list_active_grants_at(repo_str, now + 10).unwrap();
+        assert_eq!(
+            active.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+            ["good"]
+        );
+        let matched = check_grant_match_at(repo_str, "touch src/a.rs", None, now + 10)
+            .unwrap()
+            .expect("the valid grant still applies");
+        assert_eq!(matched.grant_id, "good");
+
+        // The next write drops what was left out, and a valid grant can still be revoked.
+        assert!(revoke_grant(repo_str, "good").unwrap());
+        let on_disk = std::fs::read_to_string(capability_grants_path(&root)).unwrap();
+        assert!(!on_disk.contains("\"ttl\""), "{on_disk}");
     }
 }

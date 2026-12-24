@@ -134,6 +134,40 @@ export async function runHealthChecks(ctx) {
     check("the step that settled after the switch is still journaled", () => journal("remediation-step").length === staleJournal + 1);
     await rescan("findings");
 
+    // Same guarantee when the host keeps the panel mounted across switches:
+    // the panel cancels the batch itself, clears the plan, and never runs
+    // remaining steps in the next repository.
+    button("Fix with Manvi").click();
+    await until(() => !!section("plan") && has(section("plan"), "Run all steps"));
+    knobs.runDelay = 300;
+    runs.length = 0;
+    const unkeyedJournal = journal("remediation-step").length;
+    button("Run all steps").click(); await tick(); await wait();
+    await repoStore.openRepo("/fixture/Other"); await wait();
+    check("an unkeyed switch clears the previous repository's remediation plan immediately", () => !section("plan"));
+    await new Promise(resolve => setTimeout(resolve, 700));
+    check(`an unkeyed switch stops a running batch after the step in flight (ran ${runs.map(run => `${run.repoPath}:${run.args.join(" ")}`).join(", ")})`, () =>
+      runs.length === 1 && runs[0].repoPath === REPO);
+    check("the step abandoned by an unkeyed switch is still journaled", () => journal("remediation-step").length === unkeyedJournal + 1);
+    knobs.runDelay = 0;
+
+    // An in-flight Fix with Manvi request is also cancelled by an unkeyed switch:
+    // its late response never renders the old repository's plan on the new one.
+    await repoStore.openRepo(REPO); await settle();
+    let resolveDelayedFix;
+    const prevFixHandler = knobs.fixHandler;
+    knobs.fixHandler = () => new Promise(resolve => { resolveDelayedFix = resolve; });
+    button("Fix with Manvi").click();
+    await until(() => !!section("plan") && has(section("plan"), "Sending the health report"));
+    await repoStore.openRepo("/fixture/Other"); await wait();
+    check("an unkeyed switch cancels an in-flight Fix with Manvi and clears the plan section", () => !section("plan"));
+    resolveDelayedFix(aiResult("1. Stale: `npm audit`"));
+    await wait(120);
+    check("a late Fix with Manvi response from the previous repository never lands on the new one", () => !section("plan"));
+    knobs.fixHandler = prevFixHandler;
+    await switchTo(REPO);
+    await rescan("findings");
+
     button("Fix with Manvi").click();
     await until(() => !!section("plan") && has(section("plan"), "Rescan health"));
     repoStore.setTerminalOpen(false);
@@ -280,6 +314,55 @@ export async function runHealthChecks(ctx) {
       !section("summary") && !has(root, "unused_0"));
     await settle();
     knobs.scanDelay = 0;
+
+    // Unkeyed switch to a freshly cached repository: clears previous repo's
+    // dead-code data immediately while reusing the cached dependency audit.
+    await repoStore.openRepo("/fixture/CachedSwitch");
+    await settle();
+    await repoStore.openRepo(REPO);
+    await settle();
+    const cachedScansBefore = scanCalls("/fixture/CachedSwitch");
+    knobs.dead = () => new Promise(resolve => setTimeout(() => resolve({
+      source_freshness: { fresh: true, generation_id: 12 }, available: true, reason: null,
+      items: [], total: 0, shown: 0, truncated: false,
+      rungs: { deterministic: 0, high: 0, speculative: 0, filtered_out: 0 },
+    }), 350));
+    await repoStore.openRepo("/fixture/CachedSwitch");
+    await wait(60);
+    check("an unkeyed switch to a cached repository clears the previous repository's dead symbols immediately", () =>
+      !!section("summary") && !has(root, "unused_0") && scanCalls("/fixture/CachedSwitch") === cachedScansBefore,
+      () => `summary=${!!section("summary")}, unused_0=${has(root, "unused_0")}, scans=${scanCalls("/fixture/CachedSwitch") - cachedScansBefore}`);
+    await settle();
+    knobs.dead = null;
+    check("the cached repository refreshes its own dead-code status without rerunning the dependency audit", () =>
+      has(section("dead-code"), "No dead-code candidates in the indexed graph.") && scanCalls("/fixture/CachedSwitch") === cachedScansBefore);
+
+    // Unkeyed switch to a stale cached repository held by scan backoff:
+    // keeps its cached deps + backoff notice, and never inherits the previous
+    // repository's dead-code or code-graph results.
+    const backoffRealNow = Date.now;
+    try {
+      await repoStore.openRepo("/fixture/BackoffCached");
+      await settle();
+      Date.now = () => backoffRealNow() + 6 * 60_000;
+      setMode("failed");
+      button("Scan local").click();
+      await settle();
+      setMode("findings");
+      await repoStore.openRepo("/fixture/BackoffSource");
+      await settle();
+      await repoStore.openRepo("/fixture/BackoffCached");
+      await wait(120);
+      check("an unkeyed switch to a backed-off cached repository clears stale dead-code and code-graph data", () =>
+        !!section("summary")
+          && has(root, "Automatic scanning is paused")
+          && !has(root, "unused_0")
+          && !has(section("code-graph"), "28845"));
+    } finally {
+      Date.now = backoffRealNow;
+      setMode("findings");
+      resetScanFailuresForTest();
+    }
     await switchTo(REPO);
     await settle();
     knobs.scanDelay = 700;

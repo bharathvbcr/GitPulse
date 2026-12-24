@@ -225,6 +225,23 @@ export function tokensFromSpans(code: string, spans: readonly TreeSitterSpan[]):
 }
 
 /**
+ * Binary-searches the strictly increasing `lineEnds` for the smallest index in
+ * `[0, high)` whose end offset is past `offset`; returns `high` if there is none.
+ */
+function findLineForOffset(lineEnds: readonly number[], offset: number, high: number): number {
+  let low = 0;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (lineEnds[mid] <= offset) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+}
+
+/**
  * Slices document-level highlight spans into one token list per line.
  *
  * Line breaks are `\n` only (matching `String.split("\n")` in the viewers).
@@ -244,20 +261,25 @@ export function lineTokensFromSpans(code: string, spans: readonly TreeSitterSpan
   }
 
   const perLine: TreeSitterSpan[][] = lines.map(() => []);
+  // Spans normally arrive in document order, so a cursor that persists across
+  // spans keeps this O(lines + spans) instead of rescanning from line 0 for
+  // every span. An out-of-order span falls back to a binary search.
+  let cursorLine = 0;
   for (const span of spans) {
     if (span.end <= span.start) continue;
-    let lineIndex = 0;
-    let lineStart = 0;
-    for (; lineIndex < lines.length; lineIndex += 1) {
-      const lineEnd = lineEnds[lineIndex];
-      if (span.start < lineEnd || (span.start === lineEnd && span.start === span.end)) {
-        // Span starts on this line (or at EOF on the last empty segment).
-        break;
+    // The span starts on the first line whose end offset is past `span.start`.
+    if (cursorLine > 0 && span.start < lineEnds[cursorLine - 1]) {
+      // Out-of-order span: it starts before the cursor's line.
+      cursorLine = findLineForOffset(lineEnds, span.start, cursorLine);
+    } else {
+      while (cursorLine < lines.length && lineEnds[cursorLine] <= span.start) {
+        cursorLine += 1;
       }
-      lineStart = lineEnd + (lineIndex < lines.length - 1 ? 1 : 0);
     }
-    if (lineIndex >= lines.length) continue;
+    if (cursorLine >= lines.length) continue;
 
+    let lineIndex = cursorLine;
+    let lineStart = lineIndex === 0 ? 0 : lineEnds[lineIndex - 1] + 1;
     let start = span.start;
     let kind = span.kind;
     while (lineIndex < lines.length && start < span.end) {

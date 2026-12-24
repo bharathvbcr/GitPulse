@@ -46,7 +46,7 @@
   import { askConfirm } from "../../stores/modalStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
-  import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { MAX_MAVI_PANES, maviStore, type MaviComposeRequest } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
   import {
     MAX_MAVI_ATTACHMENTS,
@@ -151,11 +151,14 @@
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
+  /** Whoever filled the form wants to know if it is sent. */
+  let composeSent = $state.raw<((message: string) => void) | undefined>(undefined);
 
   /** Shows the new-thread form prefilled; the page routes compose requests to the focused pane. */
-  export function compose(request: { id: number; message: string; newWorktree: boolean }) {
+  export function compose(request: MaviComposeRequest) {
     composeId = Math.max(composeId + 1, request.id);
     prefill = request.message;
+    composeSent = request.onSent;
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
     initialModel = undefined;
@@ -166,6 +169,7 @@
 
   export function startFreshThread() {
     composeId += 1;
+    composeSent = undefined;
     prefill = "";
     preferWorktree = false;
     initialAgent = undefined;
@@ -293,6 +297,7 @@
     const chosen = pendingHandoff;
     const draft = record ? (maviStore.drafts[record.key] ?? "").trim() : "";
     composeId += 1;
+    composeSent = undefined;
     prefill = draft;
     preferWorktree = false;
     initialAgent = chosen.agent;
@@ -730,6 +735,7 @@
             <MaviNewThread
               bind:this={newThreadRef}
               {prefill}
+              onSent={composeSent}
               {preferWorktree}
               {initialAgent}
               {initialModel}

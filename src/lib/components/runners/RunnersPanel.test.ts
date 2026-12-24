@@ -49,4 +49,48 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("hands a started or reconnected session's terminal to its host to show in a tab", () => {
+    expect(source).toContain("await showTerminalTab(started.session, started.terminal, repo);");
+    expect(source).toContain("await showTerminalTab(session, term, $currentRepoPath ?? \"\");");
+    expect(source).toMatch(/await onOpenTerminalTab\(\{[\s\S]*?terminal,[\s\S]*?\}\);/);
+    const read = (name: string) => readFileSync(join(here, "..", name), "utf8");
+    // Fleet hosts the panel and passes the session to the repository's dock,
+    const fleet = read("FleetView.svelte");
+    expect(fleet).toContain("onOpenTerminalTab: openRunnerTerminalTab");
+    expect(fleet).toMatch(/terminalLaunchRequests\.requestAttach\(at, \{ terminal: tab\.terminal/);
+    // A refusal by the dock arrives after Fleet is hidden, so it is a toast,
+    // and only a toast: nothing is passed back to the panel's error line.
+    const handoff = fleet.slice(fleet.indexOf("async function openRunnerTerminalTab"), fleet.indexOf("The Fleet dashboard:"));
+    expect(handoff.indexOf('interfaceStore.setGlobalSurface("repository")')).toBeLessThan(handoff.indexOf("await attached;"));
+    expect(handoff).toMatch(/try \{\s*await attached;\s*\} catch \(err\) \{[\s\S]*?toastStore\.error\(`The runner session is running, but its terminal tab did not open: \$\{reason\}`\);\s*\}/);
+    // whose panel opens a tab on it, and whose session adopts it without
+    // asking the host for an attach it would refuse.
+    const panel = read("TerminalPanel.svelte");
+    expect(panel).toMatch(/if \(claimed\.attachTerminal\) \{\s*const attached = openAttachedChildTab\(tabState, \{\s*sessionId: claimed\.attachTerminal\.id,\s*spawned: claimed\.attachTerminal,/);
+    expect(panel).toContain("attachSpawned={tab.attachSpawned}");
+    const session = read("TerminalSession.svelte");
+    expect(session).toMatch(/if \(adopted\) \{[\s\S]*?return Promise\.resolve\(adopted\);\s*\}\s*if \(attachTo\) \{/);
+  });
+
+  it("does not restart a runner's tab as a local session", () => {
+    const session = readFileSync(join(here, "..", "TerminalSession.svelte"), "utf8");
+    // Only a runner's session is handed over with its acknowledgement.
+    expect(session).toContain("const runnerAdopted = untrack(() => Boolean(attachSpawned) || isRunnerSession(attachSessionId));");
+    // Restart is disabled and says why,
+    expect(session).toContain("onclick={restart} disabled={!!taskRunId || runnerAdopted}");
+    expect(session).toContain(': runnerAdopted ? RUNNER_NO_RESTART : "Restart this terminal"');
+    // and any second start (Try again, Resume, the exported restart) is
+    // refused before the local spawn, while the first one still adopts.
+    const refuse = session.indexOf("if (runnerAdopted && !attachTo) return Promise.reject(new Error(RUNNER_NO_RESTART));");
+    expect(refuse).toBeGreaterThan(session.indexOf("const attachTo = attachPending;"));
+    expect(refuse).toBeLessThan(session.indexOf("return Promise.resolve(adopted);"));
+    expect(refuse).toBeLessThan(session.indexOf('invoke<TerminalSpawned>("cmd_terminal_spawn"'));
+    // The exported restart and Resume refuse before the lifecycle closes the
+    // live session, so a refusal never leaves the tab disconnected and blank.
+    const early = "if (runnerAdopted && attachPending === null) { warning = RUNNER_NO_RESTART; return";
+    expect(session.split(early).length - 1).toBe(2);
+    const exported = session.indexOf("export function restart() {");
+    expect(session.indexOf(early, exported)).toBeLessThan(session.indexOf("void lifecycle?.restart();", exported));
+  });
 });

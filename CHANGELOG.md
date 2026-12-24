@@ -442,6 +442,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **Brackets around a command no longer hide the settings or hook file it writes.**
+  An agent's command in a subshell, such as `(echo '{}' > .mcp.json)`, was not
+  recognized as writing a protected file, because the closing bracket was read as
+  part of the name. Protected branches and protected files are now read the same way.
+
 - **Agents' commands and protected files.** Waylode's command guard also refuses
   a copy or move into a folder where it would create a protected hook, check,
   grant or settings file. In `.waylode`, `.gitpulse`, `.devcouncil` and `.claude`, in Git's

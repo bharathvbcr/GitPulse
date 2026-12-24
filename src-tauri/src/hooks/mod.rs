@@ -3443,7 +3443,7 @@ pub(crate) fn judge_command(lane: harness::Lane, cwd: &str, command: &str) -> Sc
                     },
                 };
             }
-            harness::check_command_in_scope_from(lane, &root.to_string_lossy(), cwd, command)
+            harness::check_agent_command_in_scope(lane, &root.to_string_lossy(), cwd, command)
         }
         // Outside a repository the line can still name one.
         None => ScopedVerdict {

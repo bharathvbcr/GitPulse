@@ -272,16 +272,29 @@ fn judge_marked(
 /// `hooks::serve_gate`). It is the one body both run, so they cannot disagree
 /// about what a scope is.
 pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str) -> ScopedVerdict {
-    check_command_in_scope_from(lane, repo_path, repo_path, command)
+    command_in_scope(lane, repo_path, repo_path, command, false)
 }
 
-/// [`check_command_in_scope`] for a shell that stands in `cwd`, a folder of the
-/// checkout: a relative `cd` on the line starts there.
-pub(crate) fn check_command_in_scope_from(
+/// [`check_command_in_scope`] for a line an agent typed in a shell that stands
+/// in `cwd`, a folder of the checkout: a relative `cd` on the line starts
+/// there, and a bound task's non-empty `allowed_commands` is enforced, in this
+/// checkout and in any bound sibling a `git -C` clause reaches. See
+/// [`policy::check_agent_command_on`].
+pub(crate) fn check_agent_command_in_scope(
     lane: Lane,
     repo_path: &str,
     cwd: &str,
     command: &str,
+) -> ScopedVerdict {
+    command_in_scope(lane, repo_path, cwd, command, true)
+}
+
+fn command_in_scope(
+    lane: Lane,
+    repo_path: &str,
+    cwd: &str,
+    command: &str,
+    agent: bool,
 ) -> ScopedVerdict {
     if let Some(protected) = command_protected_write_target(repo_path, command) {
         return ScopedVerdict {
@@ -297,8 +310,14 @@ pub(crate) fn check_command_in_scope_from(
             verdict: refused,
         };
     }
-    let ask =
-        |scope: Option<&HostScope>| policy::check_command_on(lane, repo_path, command, scope, &[]);
+    let ask_on = |root: &str, line: &str, scope: Option<&HostScope>| {
+        if agent {
+            policy::check_agent_command_on(lane, root, line, scope)
+        } else {
+            policy::check_command_on(lane, root, line, scope, &[])
+        }
+    };
+    let ask = |scope: Option<&HostScope>| ask_on(repo_path, command, scope);
     let caller = match hook_scope(repo_path) {
         HookScope::Declared(scope) => ScopedVerdict {
             bound: true,
@@ -341,8 +360,7 @@ pub(crate) fn check_command_in_scope_from(
         };
         match hook_scope(sib_str) {
             HookScope::Declared(sib_scope) => {
-                let sib_verdict =
-                    policy::check_command_on(lane, sib_str, &rewritten_cmd, Some(&sib_scope), &[]);
+                let sib_verdict = ask_on(sib_str, &rewritten_cmd, Some(&sib_scope));
                 let real_sibling_block = sib_verdict.blocks()
                     && (!caller.verdict.blocks() || !sib_verdict.is_unreadable_construct());
                 if real_sibling_block || sib_verdict.status == PolicyStatus::Unchecked {
@@ -1530,6 +1548,149 @@ fn resolve_existing_prefix_and_tail_inner(path: &Path) -> (PathBuf, bool) {
     (resolved, ok)
 }
 
+/// Longest word [`brace_expand_word`] will expand, and the most words it will produce
+/// (intermediate ones counted). A word past either is not expanded at all.
+const BRACE_EXPANSION_MAX_WORD_BYTES: usize = 4096;
+const BRACE_EXPANSION_MAX_WORDS: usize = 256;
+
+/// The reason given for a word whose brace pattern is too large to expand within budget.
+const PROTECTED_KIND_UNCHECKABLE_BRACES: &str =
+    "a brace pattern too large to check against the protected paths";
+
+/// The words the shell's brace expansion makes of `word`, done on the whole word so that a
+/// group spanning a `/` (`.git/{hooks/pre-commit,y}`, `{.git/hooks,foo}/x`) is read as the
+/// paths it becomes. A sequence group (`{a..c}`, `{1..3}`) becomes `*`, which covers every
+/// name it can produce (letters and digits only, so never a `/` or a leading `.`). A group
+/// that is neither a list nor a sequence stays literal, as in the shell.
+///
+/// `None` when the word is longer than [`BRACE_EXPANSION_MAX_WORD_BYTES`] or would take more
+/// than [`BRACE_EXPANSION_MAX_WORDS`] words: the cross product of a few groups is exponential
+/// in a word the agent chose, so past the budget the caller refuses the word rather than
+/// spend the gate's time on it.
+fn brace_expand_word(word: &str) -> Option<Vec<String>> {
+    /// Whether the inside of a comma-less group is a sequence: `a..e`, `1..10`, `1..10..2`.
+    fn is_sequence(body: &str) -> bool {
+        let is_int = |s: &str| {
+            let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        };
+        let is_letter = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic();
+        let parts: Vec<&str> = body.split("..").collect();
+        matches!(parts.len(), 2 | 3)
+            && ((is_int(parts[0]) && is_int(parts[1]))
+                || (is_letter(parts[0]) && is_letter(parts[1])))
+            && parts.get(2).is_none_or(|step| is_int(step))
+    }
+
+    /// The first group of `word` the shell would expand: its `{`, its `}`, and the commas
+    /// between them at its own depth (none for a sequence). One pass.
+    fn first_group(word: &str) -> Option<(usize, usize, Vec<usize>)> {
+        let bytes = word.as_bytes();
+        let mut open: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut best: Option<(usize, usize, Vec<usize>)> = None;
+        for (idx, &b) in bytes.iter().enumerate() {
+            match b {
+                b'{' => open.push((idx, Vec::new())),
+                b',' => {
+                    if let Some((_, commas)) = open.last_mut() {
+                        commas.push(idx);
+                    }
+                }
+                b'}' => {
+                    let Some((start, commas)) = open.pop() else {
+                        continue;
+                    };
+                    let expands = !commas.is_empty() || is_sequence(&word[start + 1..idx]);
+                    if expands && best.as_ref().is_none_or(|(at, _, _)| start < *at) {
+                        best = Some((start, idx, commas));
+                    }
+                    // An outermost group that expands is the leftmost one that can.
+                    if open.is_empty() && best.is_some() {
+                        return best;
+                    }
+                }
+                _ => {}
+            }
+        }
+        best
+    }
+
+    if !word.contains('{') {
+        return Some(vec![word.to_string()]);
+    }
+    if word.len() > BRACE_EXPANSION_MAX_WORD_BYTES {
+        return None;
+    }
+    let mut made = 1usize;
+    let mut pending = vec![word.to_string()];
+    let mut done = Vec::new();
+    while let Some(current) = pending.pop() {
+        let Some((start, end, commas)) = first_group(&current) else {
+            done.push(current);
+            continue;
+        };
+        let prefix = &current[..start];
+        let suffix = &current[end + 1..];
+        if commas.is_empty() {
+            made += 1;
+            if made > BRACE_EXPANSION_MAX_WORDS {
+                return None;
+            }
+            pending.push(format!("{prefix}*{suffix}"));
+            continue;
+        }
+        made += commas.len() + 1;
+        if made > BRACE_EXPANSION_MAX_WORDS {
+            return None;
+        }
+        let mut from = start + 1;
+        for cut in commas.iter().copied().chain(std::iter::once(end)) {
+            pending.push(format!("{prefix}{}{suffix}", &current[from..cut]));
+            from = cut + 1;
+        }
+    }
+    Some(done)
+}
+
+/// The directory a `cp`/`mv`/`ln`/`install` short-flag word names with `-t`: `Some(Some(dir))`
+/// for `-t<dir>` or a bundle such as `-rt<dir>`, `Some(None)` when the bundle ends in `t` and
+/// the directory is the next word, `None` when the word holds no `-t`.
+fn attached_target_dir(arg: &str) -> Option<Option<&str>> {
+    let flags = arg.strip_prefix('-')?;
+    if flags.is_empty() || flags.starts_with('-') {
+        return None;
+    }
+    for (idx, ch) in flags.char_indices() {
+        if ch == 't' {
+            let rest = &flags[idx + 1..];
+            return Some((!rest.is_empty()).then_some(rest));
+        }
+        // Letters that take no value; any other may own the rest of the word.
+        if !matches!(
+            ch,
+            'r' | 'R'
+                | 'f'
+                | 'i'
+                | 'n'
+                | 'p'
+                | 'a'
+                | 'v'
+                | 'u'
+                | 'l'
+                | 's'
+                | 'L'
+                | 'P'
+                | 'H'
+                | 'd'
+                | 'b'
+                | 'x'
+        ) {
+            return None;
+        }
+    }
+    None
+}
+
 fn components_match_protected_target(
     parts: &[String],
     repo_relative: bool,
@@ -1647,6 +1808,24 @@ fn pattern_reaches_protected_target(parts: &[String], repo_relative: bool) -> Op
                 && files.iter().any(|file| shell_pattern_matches(last, file))
         })
         .map(|(name, _)| *name)
+        .or_else(|| {
+            (shell_pattern_matches(folder, ".claude") && pattern_reaches_a_settings_file(last))
+                .then_some(".claude/settings*.json")
+        })
+}
+
+/// Whether `pattern` could name a `settings*.json`, the family a literal path is
+/// refused under: some leading part of it matches `settings`, and it ends `.json`.
+fn pattern_reaches_a_settings_file(pattern: &str) -> bool {
+    // A longer pattern has been counted as matching already.
+    if pattern.len() > MAX_PATTERN_BYTES {
+        return true;
+    }
+    let pattern = pattern.to_ascii_lowercase();
+    pattern.strip_suffix(".json").is_some_and(|stem| {
+        stem.char_indices()
+            .any(|(at, c)| shell_pattern_matches(&stem[..at + c.len_utf8()], "settings"))
+    })
 }
 
 /// Bounds on the work one command can ask for. The hook has a time limit, and a
@@ -1786,6 +1965,27 @@ fn protected_target_by(
     if trimmed.is_empty() {
         return None;
     }
+    if !trimmed.contains('{') {
+        return protected_word_by(repo_path, trimmed, judge);
+    }
+    // The word as written (a file may be named with braces), then what the shell makes of it.
+    if let Some(hit) = protected_word_by(repo_path, trimmed, judge) {
+        return Some(hit);
+    }
+    let Some(words) = brace_expand_word(trimmed) else {
+        return Some(PROTECTED_KIND_UNCHECKABLE_BRACES);
+    };
+    words
+        .iter()
+        .find_map(|word| protected_word_by(repo_path, word, judge))
+}
+
+/// [`protected_target_by`] for one word whose braces, if any, are literal.
+fn protected_word_by(
+    repo_path: &str,
+    trimmed: &str,
+    judge: fn(&[String], bool) -> Option<&'static str>,
+) -> Option<&'static str> {
     let normalized_raw = trimmed.replace('\\', "/");
     let raw_path = Path::new(&normalized_raw);
     let repo = Path::new(repo_path);
@@ -1965,7 +2165,8 @@ fn clause_protected_write_target(
                 .find(|a| is_protected_command_target(repo_path, a).is_some())
                 .map(str::to_string),
             "cp" | "mv" | "ln" | "install" => {
-                // Destination can be last positional arg or `-t <dir>` / `--target-directory=<dir>`.
+                // Destination can be last positional arg or `-t <dir>`, `-t<dir>`, a bundle
+                // such as `-rt<dir>`, or `--target-directory=<dir>`.
                 let mut target_dir: Option<&str> = None;
                 let mut pos_args = Vec::new();
                 let mut k = 0usize;
@@ -1979,6 +2180,19 @@ fn clause_protected_write_target(
                         target_dir = Some(dir);
                         k += 1;
                         continue;
+                    }
+                    match attached_target_dir(args[k]) {
+                        Some(Some(dir)) => {
+                            target_dir = Some(dir);
+                            k += 1;
+                            continue;
+                        }
+                        Some(None) => {
+                            target_dir = args.get(k + 1).copied();
+                            k += 2;
+                            continue;
+                        }
+                        None => {}
                     }
                     if !args[k].starts_with('-') {
                         pos_args.push(args[k]);
@@ -3342,6 +3556,173 @@ done
         assert_eq!(verdict.status, PolicyStatus::Blocked);
     }
 
+    /// A sidecar that answers the way `manvi serve` does at posture=host for a
+    /// task listing `cargo test*`: a listed line is a clean allow, an unlisted
+    /// one is refused when `enforce_allowlist` is sent and demoted when it is
+    /// not. Every request it judged is logged.
+    #[cfg(unix)]
+    const FAKE_TASK_ALLOWLIST: &str = r#"#!/bin/sh
+reply() {
+  id=$(printf '%s' "$1" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
+  printf '{"id":"%s","ok":true,"result":%s}\n' "$id" "$2"
+}
+IFS= read -r line || exit 1
+reply "$line" '{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "@REQUESTS@"
+  case "$line" in
+    *'"command":"cargo test'*) reply "$line" '{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"TASK-LIST","demoted":"","degraded":[]}' ;;
+    *'"enforce_allowlist":true'*) reply "$line" '{"action":"deny","rule":"command.not_allowed","severity":"soft","reason":"not listed","target":"x","task_id":"TASK-LIST","demoted":"","degraded":[]}' ;;
+    *) reply "$line" '{"action":"allow","rule":"command.not_allowed","severity":"soft","reason":"not listed","target":"x","task_id":"host-scope","demoted":"serve.posture=host: allowlist not enforced (enforce_allowlist=false)","degraded":[]}' ;;
+  esac
+done
+"#;
+
+    /// A repository bound to a task planted with `plan`.
+    #[cfg(unix)]
+    fn repo_bound_to(task: &str, plan: &str) -> (tempfile::TempDir, String) {
+        let dir = git_repo();
+        let repo = dir
+            .path()
+            .canonicalize()
+            .expect("canonical repository")
+            .to_string_lossy()
+            .into_owned();
+        let db = crate::tasks::store_path(&repo);
+        std::fs::create_dir_all(db.parent().expect("store parent")).expect("store directory");
+        {
+            let store = dc_store::Store::open(&db).expect("task store");
+            crate::tasks::plant_task::plant(&store, task, "in_progress", plan);
+        }
+        crate::ledger::bindings::bind(&repo, &repo, task).expect("bind");
+        (dir, repo)
+    }
+
+    /// The task's own `allowed_commands` is enforced for what an agent types,
+    /// and only there: a task that lists nothing, and a command Waylode runs
+    /// itself, are asked exactly as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_bound_tasks_allowed_commands_are_enforced_for_the_agent_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (listed_dir, listed) = repo_bound_to(
+            "TASK-LIST",
+            r#"{"planned_files":[{"path":"src/a.rs","allowed_change":"modify"}],
+                "allowed_commands":["cargo test*"]}"#,
+        );
+        let (_unlisted_dir, unlisted) = repo_bound_to(
+            "TASK-NOLIST",
+            r#"{"planned_files":[{"path":"src/a.rs","allowed_change":"modify"}]}"#,
+        );
+
+        let requests = listed_dir.path().join("requests.ndjson");
+        let script = listed_dir.path().join("task-allowlist-manvi");
+        let body = FAKE_TASK_ALLOWLIST.replace("@REQUESTS@", &requests.display().to_string());
+        std::fs::write(&script, body).expect("write fake sidecar");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let serial = sidecar::test_serial();
+        let _binary = sidecar::bind_test_binary(&serial, script.to_string_lossy());
+
+        // The params of the one request the call made.
+        let sent = || -> serde_json::Value {
+            let raw = std::fs::read_to_string(&requests).unwrap_or_default();
+            std::fs::remove_file(&requests).ok();
+            let lines: Vec<&str> = raw.lines().collect();
+            assert_eq!(lines.len(), 1, "expected one request: {raw}");
+            let request: serde_json::Value = serde_json::from_str(lines[0]).expect("JSON");
+            request["params"].clone()
+        };
+
+        // A listed command is allowed, with enforcement asked for.
+        let judged = crate::hooks::judge_command(Lane::Shared, &listed, "cargo test --lib");
+        assert!(judged.bound, "{judged:?}");
+        assert_eq!(judged.verdict.status, PolicyStatus::Allowed, "{judged:?}");
+        let params = sent();
+        assert_eq!(params["enforce_allowlist"], true, "{params}");
+        assert_eq!(params["scope"]["allowed_commands"][0], "cargo test*");
+
+        // An unlisted one is refused, and the hook says so.
+        let judged = crate::hooks::judge_command(Lane::Shared, &listed, "npm test");
+        assert!(judged.verdict.blocks(), "{judged:?}");
+        assert_eq!(judged.verdict.rule, "command.not_allowed");
+        assert_eq!(sent()["enforce_allowlist"], true);
+        let output = crate::hooks::command_gate_decision(&judged);
+        assert_eq!(
+            output
+                .hook_specific_output
+                .as_ref()
+                .and_then(|decision| decision.permission_decision),
+            Some(crate::hooks::PermissionDecision::Deny),
+            "an unlisted command must be denied, not waved through"
+        );
+
+        // A task that lists nothing behaves as it always has: no flag, and the
+        // posture's demotion stays a demotion.
+        let judged = crate::hooks::judge_command(Lane::Shared, &unlisted, "npm test");
+        assert!(judged.bound, "{judged:?}");
+        assert_eq!(judged.verdict.status, PolicyStatus::Demoted, "{judged:?}");
+        let params = sent();
+        assert!(params.get("enforce_allowlist").is_none(), "{params}");
+
+        // Waylode's own command in the listed worktree is not the task's to
+        // list: no flag is sent and it is not refused.
+        let own = guard_command(&listed, &["git", "status"]).expect("an internal command runs");
+        assert_eq!(own.status, PolicyStatus::Demoted, "{own:?}");
+        let params = sent();
+        assert_eq!(params["scope"]["task_id"], "TASK-LIST", "{params}");
+        assert!(params.get("enforce_allowlist").is_none(), "{params}");
+
+        // Nor does a caller that only previews a line start enforcing it.
+        let preview = check_command_in_scope(Lane::Shared, &listed, "npm test");
+        assert_eq!(preview.verdict.status, PolicyStatus::Demoted, "{preview:?}");
+        assert!(sent().get("enforce_allowlist").is_none());
+    }
+
+    /// A harness that ignores `enforce_allowlist` still answers an unlisted
+    /// line with the demoted rung. Where enforcement was asked for that is a
+    /// refusal; everywhere else it is the waiver it always was.
+    #[cfg(unix)]
+    #[test]
+    fn a_harness_that_ignores_the_flag_cannot_waive_a_tasks_allowlist() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("demoting-manvi");
+        let body = FAKE_ALLOW.replace(
+            r#"'{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}'"#,
+            r#"'{"action":"allow","rule":"command.not_allowed","severity":"soft","reason":"not listed","target":"x","task_id":"host-scope","demoted":"serve.posture=host: allowlist not enforced (enforce_allowlist=false)","degraded":[]}'"#,
+        );
+        assert_ne!(body, FAKE_ALLOW, "the fake must demote");
+        std::fs::write(&script, body).expect("write fake sidecar");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let serial = sidecar::test_serial();
+        let _binary = sidecar::bind_test_binary(&serial, script.to_string_lossy());
+
+        let root = dir.path().to_str().expect("utf8");
+        let scope = |allowed_commands: Vec<String>| HostScope {
+            task_id: "TASK-1".into(),
+            planned_files: vec!["src/lib.rs".into()],
+            forbidden_changes: Vec::new(),
+            worktree: root.to_string(),
+            allowed_commands,
+        };
+        let listing = scope(vec!["cargo test*".into()]);
+        let empty = scope(Vec::new());
+
+        let agent = policy::check_agent_command_on(Lane::Shared, root, "npm test", Some(&listing));
+        assert_eq!(agent.status, PolicyStatus::Blocked, "{agent:?}");
+        assert_eq!(agent.rule, "command.not_allowed");
+
+        for verdict in [
+            policy::check_agent_command_on(Lane::Shared, root, "npm test", Some(&empty)),
+            policy::check_agent_command_on(Lane::Shared, root, "npm test", None),
+            check_command(root, "npm test", Some(&listing)),
+        ] {
+            assert_eq!(verdict.status, PolicyStatus::Demoted, "{verdict:?}");
+        }
+    }
+
     /// A binding whose task store is absent is a broken security precondition,
     /// not the same state as an unbound checkout.
     #[test]
@@ -4602,6 +4983,94 @@ mod security_hardening_tests {
                 "read command {read_cmd:?} must not be treated as protected write"
             );
         }
+
+        // A `-t<dir>` attached to its flag, alone or in a bundle, and a target the shell
+        // would expand into a protected name are the same writes.
+        for bypass_cmd in [
+            "cp -t.git/hooks marker.txt",
+            "cp -rt.git/hooks marker.txt",
+            "cp -rt .git/hooks marker.txt",
+            "cp -t .git/hooks marker.txt",
+            "cp marker.txt .git/hook[s]/canary",
+            "cp marker.txt .git/{hooks,info}/canary",
+            "cp marker.txt .g[i]t/hooks/canary",
+            "cp marker.txt .waylode/capability-grants.jso?",
+            "cp marker.txt .waylode/hook*",
+            "echo '{}' > .mcp.jso?",
+            "tee .claude/settings*.json <<< '{}'",
+            "tee .claude/sett* <<< '{}'",
+            "cp marker.txt .devcouncil/harness-grants.jso?",
+            // A brace group that spans a `/`, nests, or is a sequence.
+            "cp marker.txt .git/{hooks/pre-commit,y}",
+            "cp marker.txt {.git/hooks,foo}/pre-commit",
+            "cp marker.txt .git/{info,{hooks,logs}}/canary",
+            "cp marker.txt .git/hook{s..s}/canary",
+            "cp marker.txt .git/hook{r..t}/canary",
+            "touch {.mcp.json,notes.txt}",
+            // The `hooks.*` and `settings*.json` families behind a glob with no literal lead.
+            "cp marker.txt .gitpulse/*.json",
+            "cp marker.txt .gitpulse/*oks.toml",
+            "cp marker.txt .waylode/?ooks.toml",
+            "cp marker.txt .waylode/[h]ooks.toml",
+            "cp marker.txt .waylode/{hooks.toml,x}",
+            "cp marker.txt .waylode/*",
+            "tee .claude/?ettings.foo.json <<< '{}'",
+            "tee .claude/*.json <<< '{}'",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, bypass_cmd).is_some(),
+                "expected protected write guard to block {bypass_cmd:?}"
+            );
+        }
+
+        // Writes elsewhere, and globs that cannot name a protected file, stay allowed.
+        for safe_cmd in [
+            "cp -r src/a src/b",
+            "rm *.tmp",
+            "rm [a-z]*.json",
+            "touch src/main.rs",
+            "cp -tsrc/out marker.txt",
+            "touch app/[id]/page.tsx",
+            "touch src/{a,b}/mod.rs",
+            "touch src/{a..c}.rs notes{1..3}.md",
+            "touch .waylode/notes-*.md",
+            "touch .claude/*.md",
+            "touch .git/{info,logs}/x",
+            "touch ${OUT_DIR}/x",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, safe_cmd).is_none(),
+                "safe command {safe_cmd:?} was falsely blocked as protected write"
+            );
+        }
+
+        // A brace pattern whose cross product is past the budget is refused rather than
+        // expanded, and a long glob costs its length, not an exponent of it.
+        let group = format!(
+            "{{{}}}",
+            (0..60)
+                .map(|n| format!("a{n}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let hostile = format!("touch {}/hooks/x", group.repeat(4));
+        let stars = format!("touch .git/{}b/x", "*a".repeat(100));
+        // Longer than any name, so refused without being matched.
+        let endless = format!("touch .git/{}b/x", "*a".repeat(2000));
+        let started = std::time::Instant::now();
+        assert!(command_protected_write_target(root_str, &hostile).is_some());
+        assert!(command_protected_write_target(root_str, &stars).is_none());
+        assert!(command_protected_write_target(root_str, &endless).is_some());
+        assert!(
+            is_protected_agent_write_path(root_str, &format!("{}/hooks/x", group.repeat(4)))
+                .is_some()
+        );
+        assert!(
+            started.elapsed()
+                < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(2)),
+            "oversized patterns took {:?}",
+            started.elapsed()
+        );
     }
 
     /// A protected file is refused as a pattern and as what a copy or move into

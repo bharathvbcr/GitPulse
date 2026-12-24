@@ -1395,6 +1395,21 @@ mod tests {
             words(r"git branch -D mine\)"),
             ["git", "branch", "-D", "mine)"]
         );
+        // An even run of backslashes escapes itself and leaves the `)` the
+        // subshell's; an odd one escapes it.
+        assert_eq!(
+            words(r"git branch -D mine\\)"),
+            ["git", "branch", "-D", r"mine\"]
+        );
+        assert_eq!(
+            words(r"git branch -D mine\\\)"),
+            ["git", "branch", "-D", r"mine\)"]
+        );
+        assert_eq!(
+            words(r"git branch -D mine\\\\))"),
+            ["git", "branch", "-D", r"mine\\"]
+        );
+        assert_eq!(words(r"cd 'C:\there'\\)"), ["cd", r"C:\there\"]);
     }
 
     /// Each line is run by a real shell afterwards, where there is one, to see

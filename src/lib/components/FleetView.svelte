@@ -57,6 +57,39 @@
   const loadRunnersPanel: ViewLoader = () => import("./runners/RunnersPanel.svelte");
   let cleanerOpen = $state(false);
   let runnersOpen = $state(false);
+
+  /**
+   * A runner session started or reconnected from the panel below is already
+   * running: its repository is brought forward, its dock shown, and the dock's
+   * panel handed the session to put in a tab (`terminalLaunchRequests`).
+   */
+  async function openRunnerTerminalTab(tab: {
+    repoPath: string;
+    terminal: TerminalSpawned;
+    launcher: "claude" | "codex";
+    title: string;
+  }) {
+    let at: string | null = tab.repoPath;
+    if ($repoStore.currentPath !== tab.repoPath) {
+      let readyPath: string | null = null;
+      const opened = await repoStore.openRepo(tab.repoPath, { activate: true, onReady: (canonical) => { readyPath = canonical; } });
+      at = opened ? (readyPath ?? tab.repoPath) : null;
+    }
+    if (!at) throw new Error(`Couldn't open ${tab.repoPath}`);
+    interfaceStore.setGlobalSurface("repository");
+    const attached = terminalLaunchRequests.requestAttach(at, { terminal: tab.terminal, launcher: tab.launcher, title: tab.title });
+    repoStore.setTerminalOpen(true);
+    try {
+      await attached;
+    } catch (err) {
+      // Fleet, and the runners panel that would show this, are hidden by now:
+      // the surface switched before the dock could refuse the tab (its strip
+      // is full, say). So it is said where the person is looking, and only
+      // here: passed on, the panel would repeat it on its own line.
+      const reason = err instanceof Error ? err.message : String(err);
+      toastStore.error(`The runner session is running, but its terminal tab did not open: ${reason}`);
+    }
+  }
   /**
    * The Fleet dashboard: every open repository, and every recent one, on a
    * single grid.
@@ -95,6 +128,8 @@
   } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { terminalLaunchRequests } from "../terminal/launchRequests";
+  import type { TerminalSpawned } from "../terminal/runResult";
   import { toastStore } from "../stores/toastStore";
   import { fleetStore } from "../fleet/fleetStore";
   import { buildFleetRows } from "../fleet/row";
@@ -747,7 +782,7 @@
     {#if cleanerOpen}<div class="w-full max-h-[60vh] overflow-auto py-4"><GlobalCleaner /></div>{/if}
     {#if runnersOpen}
       <div class="w-full max-h-[70vh] overflow-auto py-2">
-        <LazyView load={loadRunnersPanel} name="Remote SSH Runners" props={{ active: active && runnersOpen }} />
+        <LazyView load={loadRunnersPanel} name="Remote SSH Runners" props={{ active: active && runnersOpen, onOpenTerminalTab: openRunnerTerminalTab }} />
       </div>
     {/if}
   </div>

@@ -119,13 +119,13 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
 
     const mapped = mapReviewCommentsToGitHub(reviewCommentsStore.forScope("pr:/repo#42"));
     expect(mapped).toEqual([
-      { path: "src/auth.ts", line: 9, side: "LEFT", body: "Keep fallback error" },
+      { path: "src/auth.ts", line: 9, side: "left", body: "Keep fallback error" },
       {
         path: "src/auth.ts",
         start_line: 11,
-        start_side: "RIGHT",
+        start_side: "right",
         line: 13,
-        side: "RIGHT",
+        side: "right",
         body: "Clarify branch condition",
       },
     ]);

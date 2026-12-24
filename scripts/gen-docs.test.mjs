@@ -38,8 +38,8 @@ test("committed GitPulse docs match vendored stack manifest and preserve DevCoun
     assert.equal(item.changed, false, `${item.relPath} drifted from vendored stack manifest`);
   }
 
-  const readme = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
-  assert.match(readme, /`go install …@latest` fails here because the module has a `replace` line:/);
+  const build = fs.readFileSync(path.join(REPO_ROOT, "docs/BUILD_FROM_SOURCE.md"), "utf8");
+  assert.match(build, /`go install …@latest` fails here because the module has a `replace` line:/);
 });
 
 test("GitPulse --check fails when stale schema 17 or unpublished v0.2.0-beta.2 link is reintroduced", () => {
@@ -49,6 +49,7 @@ test("GitPulse --check fails when stale schema 17 or unpublished v0.2.0-beta.2 l
       "protocols/release-train/v1.json",
       "protocols/schema-versions/v1.json",
       "README.md",
+      "docs/BUILD_FROM_SOURCE.md",
       "docs/INSTALLATION.md",
       "contracts/lease.schema.md",
       "docs/RELEASE_NOTES_v0.2.0.md",

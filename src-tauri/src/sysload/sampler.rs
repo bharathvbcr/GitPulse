@@ -312,6 +312,26 @@ impl LeaseWatch {
     }
 }
 
+type UnhibernateHook = Arc<dyn Fn() + Send + Sync>;
+
+fn unhibernate_hook_slot() -> &'static Mutex<Option<UnhibernateHook>> {
+    static HOOK: OnceLock<Mutex<Option<UnhibernateHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers a callback invoked when [`set_app_hibernated`] transitions from
+/// `true` to `false`, allowing the desktop host to emit a catch-up pulse.
+pub fn set_unhibernate_hook(hook: Option<UnhibernateHook>) {
+    *unhibernate_hook_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = hook;
+}
+
+/// Returns whether the main WebView is currently marked hibernated.
+pub fn is_app_hibernated() -> bool {
+    APP_HIBERNATED.load(Ordering::Acquire)
+}
+
 /// Updates whether the main WebView is hibernated. When hibernated and idle,
 /// the sampler releases its `NSProcessInfo` App Nap activity token and relaxes
 /// its cadence to [`HIBERNATED_CADENCE_MS`]; returning `false` wakes it
@@ -320,6 +340,15 @@ pub fn set_app_hibernated(hibernated: bool) {
     let prev = APP_HIBERNATED.swap(hibernated, Ordering::SeqCst);
     if prev != hibernated {
         notify_wake();
+        if prev && !hibernated {
+            let hook = unhibernate_hook_slot()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
 }
 

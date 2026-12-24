@@ -284,6 +284,196 @@ describe("tree-sitter and syntect backend highlight owner", () => {
     expect(lines[1].some((t) => t.type === "number")).toBe(true);
   });
 
+  it("handles empty documents and consecutive empty lines", () => {
+    expect(lineTokensFromSpans("", [])).toEqual([[]]);
+    expect(lineTokensFromSpans("", [{ start: 0, end: 5, kind: "comment" }])).toEqual([[]]);
+    expect(lineTokensFromSpans("", [{ start: -2, end: 5, kind: "comment" }])).toEqual([[]]);
+
+    const code = "/*\n\n\n*/";
+    const lines = lineTokensFromSpans(code, [{ start: 0, end: code.length, kind: "comment" }]);
+    expect(lines).toEqual([[{ text: "/*", type: "comment" }], [], [], [{ text: "*/", type: "comment" }]]);
+  });
+
+  it("handles spans starting on newline characters", () => {
+    const code = "abc\ndef\nghi";
+    const lines = lineTokensFromSpans(code, [
+      // Starts on the `\n` after "abc" and covers "de".
+      { start: 3, end: 6, kind: "string" },
+      // Covers only the `\n` after "def".
+      { start: 7, end: 8, kind: "comment" },
+      // Starts on the `\n` after "def" and covers "gh".
+      { start: 7, end: 10, kind: "keyword" },
+    ]);
+    expect(lines).toEqual([
+      [{ text: "abc", type: "text" }],
+      [
+        { text: "de", type: "string" },
+        { text: "f", type: "text" },
+      ],
+      [
+        { text: "gh", type: "keyword" },
+        { text: "i", type: "text" },
+      ],
+    ]);
+  });
+
+  it("handles spans at or past EOF, and zero-length, inverted, negative, and NaN spans", () => {
+    const code = "ab\ncd";
+    const lines = lineTokensFromSpans(code, [
+      { start: 5, end: 10, kind: "comment" }, // at EOF: moves the cursor past the last line
+      { start: 20, end: 30, kind: "comment" }, // past EOF
+      { start: 1, end: 1, kind: "keyword" }, // zero-length
+      { start: 4, end: 2, kind: "keyword" }, // inverted
+      { start: Number.NaN, end: 2, kind: "keyword" },
+      { start: 0, end: Number.NaN, kind: "keyword" },
+      { start: -3, end: 1, kind: "keyword" }, // before the cursor: binary search
+      { start: 3, end: 5, kind: "number" },
+    ]);
+    expect(lines).toEqual([
+      [
+        { text: "a", type: "keyword" },
+        { text: "b", type: "text" },
+      ],
+      [{ text: "cd", type: "number" }],
+    ]);
+  });
+
+  it("handles unsorted and overlapping multi-line spans", () => {
+    const code = "fn a()\nlet x = 1\nreturn x";
+    const spans: TreeSitterSpan[] = [
+      { start: 17, end: 23, kind: "keyword" }, // "return" on line 2
+      { start: 0, end: 2, kind: "keyword" }, // "fn" on line 0, out of order
+      { start: 7, end: 16, kind: "string" }, // all of line 1
+      { start: 7, end: 10, kind: "keyword" }, // overlaps the start of line 1
+      { start: 3, end: 16, kind: "comment" }, // crosses lines 0..1
+      { start: 15, end: 16, kind: "number" }, // "1" on line 1
+    ];
+    const lines = lineTokensFromSpans(code, spans);
+    expect(lines).toEqual([
+      [
+        { text: "fn", type: "keyword" },
+        { text: " ", type: "text" },
+        { text: "a()", type: "comment" },
+      ],
+      [
+        { text: "let", type: "keyword" },
+        { text: " x = ", type: "text" },
+        { text: "1", type: "number" },
+      ],
+      [
+        { text: "return", type: "keyword" },
+        { text: " x", type: "text" },
+      ],
+    ]);
+  });
+
+  it("matches the per-span line rescan it replaced for arbitrary span lists", () => {
+    /** The previous implementation: restarts the line scan at line 0 for every span. */
+    function naiveLineTokensFromSpans(code: string, spans: readonly TreeSitterSpan[]) {
+      const lines = code.split("\n");
+      const lineEnds: number[] = [];
+      let offset = 0;
+      for (let i = 0; i < lines.length; i += 1) {
+        offset += lines[i].length;
+        lineEnds.push(offset);
+        if (i < lines.length - 1) offset += 1;
+      }
+      const perLine: TreeSitterSpan[][] = lines.map(() => []);
+      for (const span of spans) {
+        if (span.end <= span.start) continue;
+        let lineIndex = 0;
+        let lineStart = 0;
+        for (; lineIndex < lines.length; lineIndex += 1) {
+          const lineEnd = lineEnds[lineIndex];
+          if (span.start < lineEnd || (span.start === lineEnd && span.start === span.end)) break;
+          lineStart = lineEnd + (lineIndex < lines.length - 1 ? 1 : 0);
+        }
+        if (lineIndex >= lines.length) continue;
+        let start = span.start;
+        while (lineIndex < lines.length && start < span.end) {
+          const lineEnd = lineEnds[lineIndex];
+          const localStart = Math.max(0, start - lineStart);
+          const localEnd = Math.min(lines[lineIndex].length, span.end - lineStart);
+          if (localEnd > localStart) {
+            perLine[lineIndex].push({ start: localStart, end: localEnd, kind: span.kind });
+          }
+          if (span.end <= lineEnd) break;
+          lineIndex += 1;
+          lineStart = lineEnd + 1;
+          start = lineStart;
+        }
+      }
+      return lines.map((line, index) => tokensFromSpans(line, perLine[index]));
+    }
+
+    // Deterministic LCG so a failure reproduces.
+    let seed = 0x2f6e2b1;
+    const next = (bound: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % bound;
+    };
+    const kinds = ["keyword", "string", "comment", "number", "function"];
+    const oddOffsets = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0.5, 2.5];
+
+    for (let round = 0; round < 400; round += 1) {
+      const lineCount = next(7);
+      const parts: string[] = [];
+      for (let i = 0; i <= lineCount; i += 1) {
+        parts.push("abcdefgh".slice(0, next(9)));
+      }
+      const code = parts.join("\n");
+      const offset = () => (next(25) === 0 ? oddOffsets[next(oddOffsets.length)] : next(code.length + 8) - 3);
+      const spans: TreeSitterSpan[] = [];
+      const spanCount = next(14);
+      for (let i = 0; i < spanCount; i += 1) {
+        const start = offset();
+        // Mostly forward spans, some zero-length or inverted.
+        const end = next(6) === 0 ? offset() : start + next(12);
+        spans.push({ start, end, kind: kinds[next(kinds.length)] });
+      }
+      // Every third round is in document order, the rest stay unsorted.
+      if (round % 3 === 0) spans.sort((a, b) => a.start - b.start || a.end - b.end);
+
+      expect(lineTokensFromSpans(code, spans)).toEqual(naiveLineTokensFromSpans(code, spans));
+    }
+  });
+
+  it("maps 20,000 lines and 160,000 ordered spans onto the right lines", () => {
+    const lineCount = 20_000;
+    const sampleLine = "const value = compute(alpha, beta) + 42;";
+    const templateSpans: ReadonlyArray<[number, number, string]> = [
+      [0, 5, "keyword"],
+      [6, 11, "variable"],
+      [12, 13, "operator"],
+      [14, 21, "function"],
+      [22, 27, "variable"],
+      [29, 33, "variable"],
+      [35, 36, "operator"],
+      [37, 39, "number"],
+    ];
+    const spans: TreeSitterSpan[] = [];
+    for (let i = 0; i < lineCount; i += 1) {
+      const lineOffset = i * (sampleLine.length + 1);
+      for (const [start, end, kind] of templateSpans) {
+        spans.push({ start: lineOffset + start, end: lineOffset + end, kind });
+      }
+    }
+    const code = new Array<string>(lineCount).fill(sampleLine).join("\n");
+
+    const result = lineTokensFromSpans(code, spans);
+
+    expect(spans).toHaveLength(160_000);
+    expect(result).toHaveLength(lineCount);
+    const expectedLineTokens = tokensFromSpans(
+      sampleLine,
+      templateSpans.map(([start, end, kind]) => ({ start, end, kind })),
+    );
+    expect(expectedLineTokens).toHaveLength(16);
+    for (const index of [0, 1, 10_000, lineCount - 1]) {
+      expect(result[index]).toEqual(expectedLineTokens);
+    }
+  });
+
   it("highlightDocument returns null for plaintext and routes syntect languages through cmd_syntax_highlight", async () => {
     vi.mocked(syntaxHighlight).mockClear();
     await expect(highlightDocument("plaintext", "hello")).resolves.toBeNull();

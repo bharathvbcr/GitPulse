@@ -121,9 +121,9 @@
     catch (e) { if (live && mine === epoch) error = formatError(e); }
   }
   $effect(() => {
-    if (!active) return;
-    live = true; epoch++; busy = false; inspecting = false; loading = false; void refresh();
-    const stopTimer = surface.createAdaptiveTimer(() => { void refresh(); }, 3000);
+    if (!surface.isActive()) return;
+    live = true; epoch++; busy = false; inspecting = false; loading = false;
+    const stopTimer = surface.createAdaptiveTimer(() => { void refresh(); }, 3000, { immediate: true });
     return () => { live = false; epoch++; stopTimer(); };
   });
 </script>

@@ -192,13 +192,23 @@ export function themeFromCss(element?: Element | null): GraphTheme {
   if (typeof window === "undefined" || typeof getComputedStyle !== "function") {
     return { ...DEFAULT_THEME };
   }
-  const root = element ?? document.documentElement;
+  // The theme store toggles `light` on the document element, while callers
+  // pass the canvas they paint on, so the class is looked up on both.
+  const docRoot =
+    element?.ownerDocument?.documentElement ??
+    (typeof document !== "undefined" ? document.documentElement : null);
+  const root = element ?? docRoot;
+  if (!root) {
+    return { ...DEFAULT_THEME };
+  }
   const styles = getComputedStyle(root);
   const read = (name: string, fallback: string) => {
     const value = styles.getPropertyValue(name).trim();
     return value.length > 0 ? value : fallback;
   };
-  const appearance: Appearance = root.classList?.contains("light") ? "light" : "dark";
+  const isLight =
+    Boolean(root.classList?.contains("light")) || Boolean(docRoot?.classList?.contains("light"));
+  const appearance: Appearance = isLight ? "light" : "dark";
   const fontFamily = read("--gp-font-ui", read("--font-sans", "ui-sans-serif, system-ui, -apple-system, sans-serif"));
   return {
     // `transparent` is how the stylesheet says "the page shows through here",

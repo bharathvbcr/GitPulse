@@ -463,4 +463,20 @@ describe("a session start in a repository that is not trusted", () => {
     await expect(requests.request("/inert", "shell", undefined, controller.signal)).rejects.toThrow(TERMINAL_SESSION_CANCELED);
     expect(ensureTrusted).not.toHaveBeenCalled();
   });
+
+  it("hands the panel a session that is already running without asking, because it starts nothing here", async () => {
+    const ensureTrusted = vi.fn(async (path: string) => path);
+    const requests = createTerminalLaunchRequests({ ensureTrusted });
+    const spawned = { id: "term-runner-1", shell: "ssh", cwd: "/repo" };
+    const pending = requests.requestAttach("/repo", { terminal: spawned, launcher: "claude", title: " claude · Mac mini " });
+    const claimed = requests.take("/repo");
+    expect(claimed?.attachTerminal).toEqual(spawned);
+    expect(claimed?.launcher).toBe("claude");
+    expect(claimed?.name).toBe("claude · Mac mini");
+    claimed?.complete();
+    await pending;
+    expect(ensureTrusted).not.toHaveBeenCalled();
+    await expect(requests.requestAttach("/repo", { terminal: { ...spawned, id: " " } })).rejects.toThrow("needs the session");
+    expect(requests.take("/repo")).toBeNull();
+  });
 });

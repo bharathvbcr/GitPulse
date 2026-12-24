@@ -392,12 +392,12 @@
   import { createFrameProbe, FRAME_PROBE_OSC, handleFrameProbeCommand } from "../diagnostics/frameProbe";
   import {
     clipEndedTail,
-    endedTail,
-    forgetEndedTail,
     releaseEndedScrollback,
     rememberEndedTail,
     shouldReleaseEndedBuffer,
   } from "../terminal/endedBuffer";
+  import { isRunnerSession } from "../terminal/runnerSessions";
+  import { afterPendingWrites, createEndedHydrator, formatSessionClosedBanner } from "../terminal/endedHydration";
   import type { AgentArtifactRead, TerminalSpawned } from "../terminal/runResult";
   import type { EffectiveIsolation } from "../isolation/types";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -511,6 +511,7 @@
     taskRunId,
     resume,
     attachSessionId,
+    attachSpawned,
     active,
     onscreen = false,
     warming = false,
@@ -564,6 +565,8 @@
     resume?: ResumeLaunch;
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
+    /** `attachSessionId`'s acknowledgement, when its output is already bound on the PTY bus: adopted as it is, not attached again. */
+    attachSpawned?: TerminalSpawned;
     initialPermissionMode?: PermissionMode | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
@@ -1714,6 +1717,8 @@
       if (!(created instanceof RustTerminal) && revealPin.shouldRepin(scrolledBack)) repinToTail(created);
     });
     created.onData((data) => {
+      // A cursor or attribute report asked for by an ended session's replayed output: nobody is waiting for it.
+      if (endedReplaying && isTerminalReplyOnly(data)) return;
       const shape = describeTerminalControl(data);
       if (shape) {
         const line = `pty-input ${shape.detail}`;
@@ -1930,6 +1935,7 @@
     });
     term = created;
     replaying = false;
+    endedReplaying = false;
     appliedTheme = termTheme();
     if (!disposed) {
       for (const token of credit.flush()) paintOutput(token);
@@ -2010,6 +2016,8 @@
 
   /** The terminal is reading output from before this view; what that asked for was done, or not, back then. */
   let replaying = false;
+  /** The replay is an ended session's saved output: nothing is running that xterm's replies to it could answer. */
+  let endedReplaying = false;
 
   function paintOutput(token: PaintToken) {
     const { replay } = token;
@@ -2241,6 +2249,9 @@
   async function resumeEnded(): Promise<ResumeOutcome> {
     const id = resumeOffer;
     if (!id || disposed || !lifecycle) return "failed";
+    if (runnerAdopted && attachPending === null) { warning = RUNNER_NO_RESTART; return "failed"; }
+    endedHydrator.clearForRestart(tabId);
+    endedExitBanner = null;
     withdrawOffer();
     resumeOverride = id;
     return lifecycle.restart();
@@ -2248,6 +2259,18 @@
 
   /** The session this tab is still to take over, until its first start. */
   let attachPending: string | null = untrack(() => attachSessionId ?? null);
+  /** That session's acknowledgement, when its output is already bound on the bus (`attachSpawned`). */
+  let attachSpawnedPending: TerminalSpawned | null = untrack(() => attachSpawned ?? null);
+  /**
+   * Whether this tab shows a session a remote runner started: handed over with
+   * `attachSpawned` (set for nothing else), or, after a reload or from
+   * Sessions, known by its id (`runnerSessions`). Such a tab has no restart: the only start this
+   * view can make is a local `cmd_terminal_spawn` in `workPath`, which would
+   * run a local agent under the runner's title. Reconnecting is the runners
+   * panel's, which hands over a new tab.
+   */
+  const runnerAdopted = untrack(() => Boolean(attachSpawned) || isRunnerSession(attachSessionId));
+  const RUNNER_NO_RESTART = "This tab showed a remote runner session, so it is not restarted here. Reconnect it from Remote SSH Runners in Fleet.";
 
   /**
    * Runs a command that starts or takes over a session with that session's
@@ -2303,6 +2326,11 @@
           // ordinary way, because the session it took over has ended.
           const attachTo = attachPending;
           attachPending = null;
+          const adopted = attachTo && attachSpawnedPending?.id === attachTo ? attachSpawnedPending : null;
+          attachSpawnedPending = null;
+          // Whatever asked (Restart, Try again, Resume): past its first
+          // start, a runner's tab would start a local process.
+          if (runnerAdopted && !attachTo) return Promise.reject(new Error(RUNNER_NO_RESTART));
           const hadResumeOverride = resumeOverride !== null;
           const resumeId = resumeOverride ?? forkedId ?? resume?.sessionId ?? null;
           resumeOverride = null;
@@ -2330,6 +2358,13 @@
             if (spawnResume && reopenRowId && resume?.acknowledgeUncertain) {
               spawnResume = { ...spawnResume, acknowledge_uncertain: true };
             }
+          }
+          if (adopted) {
+            // Its output is already bound to its id, and the host refuses an
+            // attach for a session a view holds. It was started at a size its
+            // starter guessed, so this pane's grid is sent once it is running.
+            if (boxed) lifecycle?.resize(rows, cols, "spawn");
+            return Promise.resolve(adopted);
           }
           if (attachTo) {
             return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId: attachTo, rows, cols, onOutput }));
@@ -2383,6 +2418,12 @@
         state(status, message) {
           spawning = status === "starting";
           if (spawning) {
+            endedHydrator.clearForRestart(tabId);
+            endedReleased = false;
+            endedReplayed = false;
+            endedTrimmed = false;
+            endedRelease += 1;
+            endedExitBanner = null;
             trustNeeded = null;
             preflightBlocked = false;
             withdrawOffer();
@@ -2523,13 +2564,16 @@
           // conversation to offer back, and only one Claude Code saved.
           settleHosted(event, event.id);
           const why = event.error || event.signal || (event.exit_code === null ? "exited" : `exit ${event.exit_code}`);
+          endedExitBanner = formatSessionClosedBanner(why);
           syncFrames.flush();
           rafWrites.flushSync();
-          term?.writeln(`\r\n\u001b[2m[session closed — ${why}]\u001b[0m`);
+          term?.writeln(`\r\n\u001b[2m${endedExitBanner}\u001b[0m`);
         },
         // The close was acknowledged; its exit event may not come at all.
         closed() { settleHosted("closed", null); },
         reset() {
+          endedHydrator.clearForRestart(tabId);
+          endedExitBanner = null;
           return new Promise<void>((resolve) => {
             if (!term || disposed) { resolve(); return; }
             syncFrames.flush();
@@ -2624,7 +2668,14 @@
     await handBackFocus();
   }
 
-  export function restart() { void lifecycle?.restart(); }
+  export function restart() {
+    // Refuse before the lifecycle closes the live session and clears its
+    // output: the spawn guard alone would leave the tab disconnected.
+    if (runnerAdopted && attachPending === null) { warning = RUNNER_NO_RESTART; return; }
+    endedHydrator.clearForRestart(tabId);
+    endedExitBanner = null;
+    void lifecycle?.restart();
+  }
 
   /** Asks the person to trust the refused checkout, then starts again; a decline leaves the row as it was. */
   async function trustAndRestart() {
@@ -2902,8 +2953,20 @@
           : "Couldn't read clipboard for paste.";
       return;
     }
-    if (read.text) insertText(read.text, { focus: true });
+    if (!read.text) return;
+    // Clipboard text is not the app's own insert: it takes the pasted path, which
+    // asks before control characters or unbracketed lines reach the session.
+    const current = term;
+    if (disposed || exited) warning = "That session has ended.";
+    else if (!current || !guardedPaste) warning = "That session is not ready for input yet.";
+    else {
+      guardedPaste(read.text, current);
+      current.focus();
+    }
   }
+
+  /** The DOM paste path's `pastePlainText`, set on mount, for a paste that starts outside a paste event. */
+  let guardedPaste: ((raw: string, current: NonNullable<typeof term>) => void) | null = null;
 
   export async function exportOutput() {
     try { await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: await readRetainedOutput() }); }
@@ -3259,6 +3322,9 @@
   }
 
   export function clearScrollback() {
+    // A host read still out for an ended tab would put back, when it lands,
+    // the history this clears.
+    endedHydrator.invalidate();
     clearFind();
     commandDecorations.clear();
     commandBlocks.clear();
@@ -3566,6 +3632,7 @@
       // reaches xterm, including the keyCode 229 path that resends the textarea.
       for (const type of ERASE_CAPTURE_EVENTS) host.addEventListener(type, onEraseCapture, true);
       host.addEventListener("paste", onPasteCapture, true);
+      guardedPaste = pastePlainText;
       host.addEventListener("webglcontextlost", onContextLost, true);
       host.addEventListener("copy", onCopyCapture, true);
       host.addEventListener("pointerdown", onHostPointerDown, true);
@@ -3697,6 +3764,7 @@
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
       if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
       disposed = true;
+      endedHydrator.invalidate();
       firstCommand.cancel();
       mountTerm = null;
       selectToCopy.reset();
@@ -3927,14 +3995,29 @@
 
   /**
    * An ended session nobody is looking at does not keep its scrollback.
-   * The last screen stays in the viewport. A plain-text tail is written back
-   * only when that viewport is empty, so it is not appended onto the screen
-   * the trim already kept. A live session, hidden or not, is not touched.
+   * The last screen stays in the viewport. Coming back on screen puts the
+   * scrollback back: at once from the in-memory ANSI snapshot when it is
+   * still cached, otherwise from the host's saved transcript
+   * (`readSavedTranscript`), falling back to the plain-text tail or to the
+   * screen the trim kept. Each of those replaces the kept screen rather than
+   * being appended to it. A live session, hidden or not, is not touched.
    * The release restores the scrollback setting once the trim is done; it is
    * read untracked, so a settings change does not re-run the release.
+   *
+   * The release waits for xterm to read what it was already given. The exit
+   * hook writes the last output and the session-closed line in the task that
+   * sets `exited`, and this effect runs before xterm's timer reads them: a
+   * snapshot taken here would replay without the end of the session. A tab
+   * that comes back before that read was never trimmed, and is left alone.
    */
+  const endedHydrator = createEndedHydrator();
   let endedReleased = false;
   let endedReplayed = false;
+  /** The scrollback was dropped and has not been put back. */
+  let endedTrimmed = false;
+  /** Counts releases and returns, so a release that waited on xterm knows it was overtaken. */
+  let endedRelease = 0;
+  let endedExitBanner: string | null = null;
   $effect(() => {
     const release = shouldReleaseEndedBuffer(exited ? "exited" : "running", onscreen);
     const current = term;
@@ -3947,29 +4030,61 @@
         // hidden dock was fitted to a sliver would discard the wrapped rows
         // above that sliver, which reflow back onto the last screen.
         if (endedReleased) return;
-        if (serializeAddon) scrollbackSnapshots.capture(id, () => serializeAddon!.serialize());
-        const tail = clipEndedTail(retainedOutput());
-        if (tail) rememberEndedTail(id, tail);
+        const wasHydrating = endedHydrator.isHydrating();
+        endedHydrator.invalidate();
         endedReleased = true;
         endedReplayed = false;
-        releaseEndedScrollback(current, terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore));
+        const turn = ++endedRelease;
+        // Queued behind the exit hook's last output and banner, and behind a
+        // replay still being read: the capture sees all of it.
+        afterPendingWrites(current, () => {
+          if (turn !== endedRelease || disposed || term !== current || !exited || onscreen) return;
+          // Hidden again while the host read was still out: xterm holds only
+          // the kept screen, and caching that would stop the next return from
+          // asking the host again.
+          if (!wasHydrating) {
+            if (serializeAddon) scrollbackSnapshots.capture(id, () => serializeAddon!.serialize());
+            const tail = clipEndedTail(retainedOutput());
+            if (tail) rememberEndedTail(id, tail);
+          }
+          releaseEndedScrollback(current, terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore));
+          endedTrimmed = true;
+        });
         return;
       }
       if (!endedReleased || endedReplayed) return;
       endedReplayed = true;
       endedReleased = false;
-      // A restart or resume cleared the screen on purpose; the old tail is not
-      // this session's output.
-      const visual = scrollbackSnapshots.take(id);
-      if (!exited) { forgetEndedTail(id); return; }
-      if (retainedOutput().trim()) return;
-      if (visual) {
-        current.write(visual);
-        return;
-      }
-      const tail = endedTail(id);
-      // convertEol is off, and retainedOutput joins lines with a bare \n.
-      if (tail) current.write(tail.replace(/\r?\n/g, "\r\n"));
+      endedRelease += 1;
+      // A restart or resume cleared the screen on purpose; the old snapshot
+      // and tail are not this session's output.
+      if (!exited) { endedTrimmed = false; endedHydrator.clearForRestart(id); return; }
+      // Back before the release got to trim: the scrollback is still there.
+      if (!endedTrimmed) return;
+      const sessionId = nativeSessionId;
+      void endedHydrator.restore({
+        tabId: id,
+        term: current,
+        sessionId,
+        runId: linkedRunId,
+        exitBanner: endedExitBanner,
+        isActive: () => !disposed && exited && onscreen && term === current && nativeSessionId === sessionId,
+        // The reset disposes every marker: the blocks and decorations that
+        // stand on them go with it, as they do when a session restarts. A
+        // host transcript carries the OSC 133 marks and builds them again;
+        // a snapshot or a tail does not, and comes back without them.
+        onReset() {
+          commandDecorations.clear();
+          commandBlocks.clear();
+          hasCompletedBlock = false;
+          searchKey = null;
+        },
+        // Old output: its clipboard writes and frame probes are not done again.
+        onReplay(active) { if (term === current) { replaying = active; endedReplaying = active; } },
+      }).then((result) => {
+        // An abandoned read put nothing back: the next return asks again.
+        if (result.kind !== "aborted" && term === current) endedTrimmed = false;
+      });
     });
   });
 
@@ -4517,7 +4632,7 @@
             <RotateCw size={12} /> Resume
           </button>
         {/if}
-        <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId} title={taskRunId ? "Start a new run from the task details." : "Restart this terminal"}>
+        <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId || runnerAdopted} title={taskRunId ? "Start a new run from the task details." : runnerAdopted ? RUNNER_NO_RESTART : "Restart this terminal"}>
           <RotateCw size={12} /> Restart
         </button>
       {:else if hoveredLink}

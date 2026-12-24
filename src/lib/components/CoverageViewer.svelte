@@ -1091,9 +1091,11 @@
 
   /**
    * Setup then generate for one language. Rust workspace and Go module
-   * commands are cumulative and all must pass; other ecosystems expose
-   * alternative runners, so stop at the first success instead of overwriting
-   * artifacts by running every alternative sequentially.
+   * commands are cumulative and all must pass, and the C/C++ steps are one
+   * chain (configure, build, test, gcovr) that stops at a failed configure
+   * or build; other ecosystems expose alternative runners, so stop at the
+   * first success instead of overwriting artifacts by running every
+   * alternative sequentially.
    *
    * Success is measured by *coverage appearing*, not by exit status. Those are
    * not the same question, and treating them as one is how a repository ends
@@ -1142,9 +1144,12 @@
         durationHint: pipeline.durationHint,
       });
       if (!passed) {
-        // Cumulative sets need every module; alternative runners get to fall
-        // through to the next candidate.
-        if (pipeline.mode === "all") return false;
+        // Cumulative sets need every module, and a dependent chain needs
+        // every step before the next; alternative runners get to fall through
+        // to the next candidate. The one exception in a chain is a step marked
+        // `continueOnFailure` (the C/C++ `ctest`): a failing test keeps its
+        // failed row, and gcovr still reports what the tests that ran covered.
+        if (pipeline.mode === "all" && !step.continueOnFailure) return false;
         continue;
       }
       ranClean = true;

@@ -155,14 +155,18 @@ describe("what GitPulse sends is declared by the contract", () => {
   });
 
   it("policy.check.command params are declared and complete", () => {
-    // Both ways to ask delegate to `ask_command`, which builds the params for
-    // every lane; that is the function that sends them. Only one can mark.
+    // Every way to ask delegates to `ask_command`, which builds the params for
+    // every lane; that is the function that sends them. Only Waylode's own
+    // commands can mark, and only an agent's line enforces its task's list.
     const asks = (fn: RegExp) => block(policyRs, fn);
     expect(asks(/pub\(crate\) fn check_command_on\(/)).toMatch(/\{\s*ask_command\([^)]*, None\)$/);
-    expect(asks(/pub\(super\) fn check_own_command\(/)).toMatch(/\{\s*ask_command\([^)]*, mark\)$/);
+    expect(asks(/pub\(super\) fn check_own_command\(/)).toMatch(/\{\s*ask_command\([^)]*,\s*mark\.map\(Extra::HostArgv\),\s*\)$/);
+    const agent = asks(/pub\(crate\) fn check_agent_command_on\(/);
+    expect(agent).toMatch(/\.then_some\(Extra::EnforceAllowlist\);\s*ask_command\([^)]*, enforce\)$/);
+    expect(agent).not.toContain("HostArgv");
     expect(policyRs.match(/OP_POLICY_CHECK_COMMAND, params/g)).toHaveLength(1);
     const keys = paramKeys(asks(/\nfn ask_command\(/));
-    expect(keys).toEqual(expect.arrayContaining(["command", "root", "scope", "host_argv"]));
+    expect(keys).toEqual(expect.arrayContaining(["command", "root", "scope", "host_argv", "enforce_allowlist"]));
     expect(undeclared(keys, "CommandCheckParams")).toEqual([]);
     expect(missingRequired(keys, "CommandCheckParams")).toEqual([]);
   });

@@ -54,6 +54,45 @@ describe("HealthPanel rendering", () => {
     expect(source).toContain("onclick={() => scan()}");
   });
 
+  it("cancels remediation and resets diagnostics unconditionally on repository switch", () => {
+    const start = source.indexOf("function followRepository(path: string | null) {");
+    expect(start).toBeGreaterThan(-1);
+    const follow = source.slice(start, source.indexOf("async function openExternal"));
+    const nullBranchEnd = follow.indexOf("return;\n    }");
+    expect(nullBranchEnd).toBeGreaterThan(-1);
+    const nullBranch = follow.slice(0, nullBranchEnd);
+    const switchBranch = follow.slice(nullBranchEnd);
+    const beforeCached = switchBranch.slice(0, switchBranch.indexOf("if (cached)"));
+
+    for (const required of [
+      "deadSymbols = [];",
+      "deadSymbolsAvailable = false;",
+      "deadSymbolsReason = null;",
+      "deadSymbolsTotal = 0;",
+      "deadSymbolsTruncated = false;",
+      "deadSymbolsIncomplete = null;",
+      "codegraph = null;",
+      "codegraphReadError = null;",
+      "fixing = false;",
+      "plan = null;",
+      "planError = null;",
+      "stepResults = {};",
+      "runningAll = false;",
+      "actionError = null;",
+    ]) {
+      expect(nullBranch, `!path branch missing ${required}`).toContain(required);
+      expect(beforeCached, `switch branch missing ${required} before if (cached)`).toContain(required);
+    }
+
+    expect(switchBranch).toContain("fixInflight?.cancel();");
+    expect(switchBranch).toContain("stepsInflight?.cancel();");
+
+    const runAllStart = source.indexOf("async function runAllSteps() {");
+    const runAll = source.slice(runAllStart, source.indexOf("async function copyPlan()"));
+    expect(runAll).toContain("if (guard.isLive()) runningAll = false;");
+    expect(runAll).toContain("await runStep(step, guard, repoPath)");
+  });
+
   it("labels outdated results as npm-only, through the catalog heading", () => {
     expect(HEALTH_SECTIONS.find((s) => s.id === "outdated")?.heading).toBe(
       "Outdated npm packages",

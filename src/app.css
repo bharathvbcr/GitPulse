@@ -191,7 +191,13 @@
      sm (24px, also the unmarked height) | md (28px). The `gp-btn-primary/-danger` classes below
      stay as working aliases until Wave 2 migrates their call sites and empties
      them. Only colors and the press transform animate. */
-  @apply inline-flex select-none items-center gap-1.5 whitespace-nowrap rounded-full border bg-surface px-3 py-0 text-xs font-medium text-textPrimary shadow-xs;
+  @apply inline-flex select-none items-center gap-1.5 whitespace-nowrap rounded-full border bg-surface px-3 py-0 text-xs font-medium text-textPrimary;
+  /* The resting shadow is a variable so the keyboard focus ring (the
+     operated-control rule in `@layer utilities` below) can draw over it
+     instead of being replaced by it. Variants set the variable, never
+     `box-shadow`: a variant selector outranks the ring's own. */
+  --gp-shadow-base: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  box-shadow: var(--gp-shadow-base);
   /* Unmarked, it is 24px (DESIGN_LANGUAGE §8), the height of data-size="sm" with the wider pill padding; data-size="md" is the 28px opt-in. No vertical padding, so the line box cannot push it past 24. */
   min-height: 24px;
   border-color: var(--gp-edge);
@@ -230,14 +236,14 @@
   &[data-variant="primary"] {
     @apply border-transparent font-semibold text-onAccent;
     background-image: var(--brand-gradient);
-    box-shadow: var(--shadow-glow);
+    --gp-shadow-base: var(--shadow-glow);
     &:hover {
       @apply border-transparent;
       filter: brightness(1.08);
     }
     &:disabled {
       filter: none;
-      box-shadow: none;
+      --gp-shadow-base: 0 0 transparent;
     }
   }
 
@@ -273,7 +279,7 @@
   &[data-variant="ghost"] {
     background-color: transparent;
     border-color: transparent;
-    box-shadow: none;
+    --gp-shadow-base: 0 0 transparent;
     color: rgb(var(--c-accent));
     &:hover {
       background-color: transparent;
@@ -290,7 +296,8 @@
   transition-duration: var(--gp-dur-fast);
   transition-timing-function: var(--gp-ease-effect);
   background-image: var(--brand-gradient);
-  box-shadow: var(--shadow-glow);
+  --gp-shadow-base: var(--shadow-glow);
+  box-shadow: var(--gp-shadow-base);
   &:hover {
     filter: brightness(1.08);
   }
@@ -300,7 +307,7 @@
   &:disabled {
     @apply cursor-not-allowed opacity-40;
     filter: none;
-    box-shadow: none;
+    --gp-shadow-base: 0 0 transparent;
   }
 }
 
@@ -311,7 +318,8 @@
   transition-duration: var(--gp-dur-fast);
   transition-timing-function: var(--gp-ease-effect);
   background-image: linear-gradient(135deg, rgb(var(--c-danger) / 0.85), rgb(var(--c-danger)));
-  box-shadow: 0 6px 22px -8px rgb(var(--c-danger) / 0.55);
+  --gp-shadow-base: 0 6px 22px -8px rgb(var(--c-danger) / 0.55);
+  box-shadow: var(--gp-shadow-base);
   &:hover {
     filter: brightness(1.08);
   }
@@ -321,7 +329,7 @@
   &:disabled {
     @apply cursor-not-allowed opacity-40;
     filter: none;
-    box-shadow: none;
+    --gp-shadow-base: 0 0 transparent;
   }
 }
 
@@ -532,7 +540,8 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
    band (h-6) so it never sits on a row. */
 @utility gp-scroll-cue-pill {
   @apply pointer-events-auto inline-flex h-6 max-w-[calc(100%-1.5rem)] cursor-pointer items-center gap-1 rounded-full border border-edge bg-surface/90 pr-2 pl-2.5 text-micro font-medium text-textMuted;
-  box-shadow: var(--shadow-bubble-lift);
+  --gp-shadow-base: var(--shadow-bubble-lift);
+  box-shadow: var(--gp-shadow-base);
   &:hover {
     @apply bg-surfaceHover text-textPrimary;
   }
@@ -865,6 +874,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   @apply rounded-full px-2.5 py-1 text-xs text-textMuted;
   /* The sm height (24px) whatever text size a caller picks. */
   min-height: 24px;
+  box-shadow: var(--gp-shadow-base, 0 0 transparent);
   transition-property: color, background-color;
   transition-duration: var(--gp-dur-fast);
   transition-timing-function: var(--gp-ease-effect);
@@ -873,7 +883,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   }
   &[data-active='true'] {
     @apply bg-surface font-semibold text-accent;
-    box-shadow: var(--shadow-bubble);
+    --gp-shadow-base: var(--shadow-bubble);
   }
   /* Compact: inside a field or a narrow rail, where the control is secondary
      to the text beside it. Same 24px target, metadata type, tighter padding. */
@@ -1413,27 +1423,13 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     background-color: rgb(var(--c-accent) / 0.32);
   }
 
-  /* Keyboard focus is a ring on the controls you operate: buttons, tabs,
-     boxes, sliders, colour and file pickers, selects. A text box you type
-     into (text, search, number, time…) carries none; its
-     caret marks it (owner decision 2026-11-11: "don't highlight this when
-     typing", then "turn off the global highlighting rule"). A focused text
-     box always matches :focus-visible, so this rule used to draw a box
-     inside every search pill while typing. Forced colours below still
+  /* A text box you type into (text, search, number, time…) carries no focus
+     ring; its caret marks it (owner decision 2026-11-11: "don't highlight
+     this when typing", then "turn off the global highlighting rule"). A
+     focused text box always matches :focus-visible, so the ring rule used to
+     draw a box inside every search pill while typing. The ring for operated
+     controls is in `@layer utilities` below; forced colours there still
      outline every focused field, text included. */
-  button:focus-visible,
-  [role="button"]:focus-visible,
-  [role="tab"]:focus-visible,
-  input[type="checkbox"]:focus-visible,
-  input[type="radio"]:focus-visible,
-  input[type="range"]:focus-visible,
-  input[type="color"]:focus-visible,
-  input[type="file"]:focus-visible,
-  select:focus-visible {
-    outline: none;
-    box-shadow: var(--ring-focus);
-  }
-
   input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible,
   textarea:focus-visible {
     outline: none;
@@ -1441,6 +1437,32 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
 }
 
 @layer utilities {
+  /* Keyboard focus is a ring on the controls you operate: buttons, tabs,
+     boxes, sliders, colour and file pickers, selects. It lives in this layer,
+     not in base, because every `@utility` is in it: from base, the resting
+     `box-shadow` of gp-btn, gp-btn-primary, gp-btn-danger, gp-scroll-cue-pill
+     and an active gp-seg-btn replaced the ring. Those set `--gp-shadow-base`
+     instead, and the ring is drawn over it.
+
+     `:where()` holds every host at one class of specificity. Coming later in
+     the layer, that still beats a resting `.gp-btn` or `.shadow-*`, and a
+     call site's own `focus-visible:ring-*` (two classes) wins on any host; a
+     bare `[role="tab"]:focus-visible` tied with it and, being later, won. */
+  :where(
+      button,
+      [role="button"],
+      [role="tab"],
+      input[type="checkbox"],
+      input[type="radio"],
+      input[type="range"],
+      input[type="color"],
+      input[type="file"],
+      select
+    ):focus-visible {
+    outline: none;
+    box-shadow: var(--ring-focus), var(--gp-shadow-base, 0 0 transparent);
+  }
+
   /*
  * Forced colours (Windows High Contrast) and high-contrast preferences.
  *

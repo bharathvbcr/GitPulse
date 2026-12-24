@@ -115,6 +115,11 @@ This validates the current host. Run it before opening a pull request; the
 platform jobs in `.github/workflows/ci.yml` and `.github/workflows/coverage.yml`
 must still pass on their respective operating systems.
 
+The browser regressions run under both Chrome (`bun run test:browser:all`) and WKWebView
+(`bun run test:webkit:all`, macOS only), because a fixture can pass under one engine and fail under the
+other. `ci:local` runs both, so prefer it over the individual commands. A frontend build alone does not
+qualify the native application.
+
 The Rust test gate builds an instrumented copy of the crate (about 50 GiB in
 `<cargo target>/llvm-cov-target`). The runner deletes it itself once the coverage floor has
 read `lcov.info`, and also when a gate fails, or when something later in the run throws after
@@ -270,7 +275,7 @@ flowchart TD
 | `bun run check:vendor-edits` | The gate CI and `ci:local` run: `vendor:check` with `--allow-drift`, so a vendored file edited here fails while upstream drift is printed but does not. Bare `vendor:check` fails on drift alone by design — it is the check to run right after `bun run vendor`, not a gate |
 | `bun run check:vendor-schema` | Pins vendored `CURRENT_SCHEMA_VERSION` against the installed `devmap` CLI (when present) so an incompatible store is reported explicitly |
 | `bun run check:schema-parity` | Asks every reader of DevCouncil's schemas which ones it reads, and compares each answer with what DevCouncil's checkout writes: the full `protocols/schema-versions/v1.json` format vector (including `csr_graph_version` and `resolution_reuse_epoch`), devmap store, dc-store, workbench, extraction, and stack lease. The readers are the vendored crates, `devmap` and `dcstore` on PATH, the `waylode-mcp` on PATH, the one bundled in `/Applications/Waylode.app` (`--app` for another), and the DevCouncil commits Manvi and Jarvis pin. Pins are judged by the constants at the pinned commit. The check also compares Waylode's copy of Manvi's serve contract with Manvi's. Each row ends `match`, `stale`, `unverifiable` or `absent`. Only `match` and `absent` pass, and a run where nothing was checked fails. `--source-only` skips installed-binary probes and runs in both `ci:local` and hosted CI (`ci.yml`) against pinned `DEVMAP_REV` |
-| `bun run check:types` | Verifies that Rust serde structs match their TypeScript interfaces field-for-field and wire-type-for-wire-type, across 215 contracts (570 structs, 4034 fields) |
+| `bun run check:types` | Verifies that Rust serde structs match their TypeScript interfaces field-for-field and wire-type-for-wire-type, across 215 contracts (570 structs, 4036 fields) |
 | `bun run check:release` | Asserts all version manifests are in sync: `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, companion crate manifests/locks under `crates/` and internal crate locks under `src-tauri/crates/`, plus every plugin manifest *discovered* under `plugins/<name>/` — the per-client manifests are found rather than listed, so a package added for a new agent client is covered the moment it exists |
 | `bun run release:bump -- <version>` | Bumps every app, crate, lockfile, and plugin manifest to `<version>` (`X.Y.Z` or `X.Y.Z-beta.N`), toggles `bundle.windows.wix.version` and `bundle.targets` for beta vs stable, optionally promotes `CHANGELOG.md` (`--promote-changelog`), supports `--dry-run`, and verifies the tree with `check-release-version.mjs` |
 | `bun run mcp:install` | Installs `waylode-mcp` and `waylode-hook` onto PATH via `cargo install`, so both binaries agent clients spawn are tracked and refreshable rather than hand-placed copies. The hook is not optional: `plugins/waylode/hooks/hooks.json` spawns it by bare name, and a host that cannot start a hook records a non-blocking error and proceeds, so an absent one disables the collision guard and command gate silently |
@@ -279,7 +284,7 @@ flowchart TD
 | `bun run check:workflows` | Lints every workflow with actionlint; a missing actionlint exits 2 (could not run) rather than 1 (workflows are faulty). It also fails any job or step in a workflow the release gate reads (`ci.yml`, `coverage.yml`, taken from `release-state.mjs`) that can skip or fail silently — a job `if:`, `continue-on-error`, a `needs:` on a skippable job, a step `if:` other than `!cancelled()` or a platform selector, a matrix `exclude`, a job that calls a reusable workflow (`uses`) or has no `steps` — unless `RELEASE_GATE_ALLOWLIST` lists it with a reason, because the gate reads the run's conclusion and a skipped job leaves it `success` |
 | `bun run release:notes -- --tag vX.Y.Z` | Prints the changelog section the release workflow will use as the release body; exits 1 if that tag has no section |
 | `bun run release:ready` | Checks that CI and coverage already succeeded for this commit, without creating or mutating a draft. Requires `RELEASE_TAG`, `RELEASE_COMMIT`, and `GH_REPO`. Run this before moving a `v*` tag; prepare cannot wait out an in-flight matrix |
-| `bun run ci:local` | Executes the complete local CI suite (format, clippy, tests, builds, coverage floors) in one command, then deletes the ~50 GiB coverage build unless `CI_LOCAL_KEEP_COVERAGE_BUILD=1`; exits 4 if every gate passed but it could not be removed |
+| `bun run ci:local` | Executes the complete local CI suite (format, clippy, tests, builds, coverage floors) in one command, then deletes the ~50 GiB coverage build unless `CI_LOCAL_KEEP_COVERAGE_BUILD=1`; exits 4 if every gate passed but it could not be removed. It does not run `bun audit` or `cargo deny` (`bun-audit.yml`), the Go `vet` and `-race` jobs, the scheduled deep and parallel-test workflows, or the Linux and Windows builds, which only CI runs |
 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` | Rust linting (warnings treated as errors) |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | Rust backend test suite |
 
@@ -745,6 +750,9 @@ yourself), comment on any issue or PR:
 ```
 @all-contributors please add @username for code, doc
 ```
+
+The bot opens a pull request that updates the README and `.all-contributorsrc`. The
+[emoji key](https://allcontributors.org/docs/en/emoji-key) lists the contribution types.
 
 ---
 

@@ -592,9 +592,49 @@ impl Store {
     }
 
     /// Append one complete line to `<dir>/<day>.jsonl`.
+    ///
+    /// One writer at a time: the crate looks at the last byte to see whether an
+    /// earlier line was cut short, and another process's line that is only partly
+    /// written looks the same, which would put an empty line between the two.
     pub fn append(&self, day: &str, line: &[u8]) -> io::Result<Appended> {
+        #[cfg(unix)]
+        let _writer = self.lock_dir(day);
         self.inner.append(day, line)
     }
+
+    /// The store directory, held against other writers. Locking the directory
+    /// itself leaves no lock file among the records. `None` when nothing would be
+    /// written, or when the lock cannot be had within [`Self::LOCK_WAIT`]: a record
+    /// after a stray empty line is worth more than no record.
+    #[cfg(unix)]
+    fn lock_dir(&self, day: &str) -> Option<std::fs::File> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        if collect_forced_off() || !dc_lappi::record::is_day(day) {
+            return None;
+        }
+        // Made here as the crate makes it, so that the first writers wait too.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(self.dir())
+            .ok()?;
+        let dir = std::fs::File::open(self.dir()).ok()?;
+        let deadline = Instant::now() + Self::LOCK_WAIT;
+        loop {
+            match dir.try_lock() {
+                Ok(()) => return Some(dir),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// How long one record waits for another process's.
+    #[cfg(unix)]
+    const LOCK_WAIT: Duration = Duration::from_secs(5);
 
     /// Whether this is the first failure, so the caller logs exactly once.
     pub fn first_failure(&self) -> bool {

@@ -12,6 +12,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | I want to… | Read |
 | --- | --- |
 | Install the app or update it | [Installation](INSTALLATION.md) |
+| Build Waylode, DevCouncil and Manvi from source | [Build from source](BUILD_FROM_SOURCE.md) |
 | Open a repository and review my first change | [Getting started](GETTING_STARTED.md) |
 | Understand the walkthrough or OS permissions | [Onboarding and permissions](ONBOARDING.md) |
 | See what Waylode does, by area | [Features](FEATURES.md) |
@@ -20,7 +21,6 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | Compare Waylode with other tools | [Why Waylode](WHY_WAYLODE.md) |
 | Design thesis, trade-offs & stack boundaries | [Philosophy](PHILOSOPHY.md) |
 | Find a command or keyboard shortcut | [Command palette](COMMAND_PALETTE.md) · [Keyboard shortcuts](../wiki/Keyboard%20Shortcuts.md) |
-| Explore topics, tags and SEO | [Topics and SEO](../README.md#topics-tags--discoverability) |
 
 ## Everyday workflows
 

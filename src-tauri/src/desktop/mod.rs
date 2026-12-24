@@ -63,6 +63,8 @@ pub struct DesktopState {
     pending_open: Mutex<Option<String>>,
     exit: exit::ExitGate,
     tray_glyph: Mutex<Option<GlyphVariant>>,
+    #[cfg(target_os = "linux")]
+    tray_menu_plan: Mutex<Option<Vec<tray::TrayMenuEntry>>>,
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
@@ -169,6 +171,7 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
                     .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
             }
         }
+        crate::emit_catchup_host_load_pulse(window.app_handle());
     }
     if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
         let app = window.app_handle();
@@ -729,6 +732,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         branch,
         prompt,
         task_id,
+        caller_token,
         ..
     } = request
     else {
@@ -762,6 +766,18 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or("managed teardown requires run_id")?;
+        // The session the caller says it is must be proven before its word stops a run.
+        if branch.is_some() || caller_token.is_some() {
+            let terminals = app
+                .try_state::<crate::terminal::TerminalSessions>()
+                .ok_or("terminal sessions state is unavailable")?;
+            crate::terminal::orchestrate::authorize_teardown_caller(
+                terminals.inner(),
+                repo,
+                branch.as_deref(),
+                caller_token.as_deref(),
+            )?;
+        }
         let wb = app
             .try_state::<crate::workbench::WorkbenchState>()
             .map(|s| s.inner().clone())
@@ -798,6 +814,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             repo,
             target_sid,
             branch.as_deref(),
+            caller_token.as_deref(),
             force_busy,
         );
     }
@@ -814,6 +831,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             &ui,
             repo,
             branch.as_deref(),
+            caller_token.as_deref(),
             force_busy,
             dry_run,
         );
@@ -1479,6 +1497,7 @@ pub fn reveal_main<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     crate::sysload::sampler::set_app_hibernated(false);
     if kept_off_screen() {
         crate::workbench::external_changes::note_main_window_on_screen(true);
+        crate::emit_catchup_host_load_pulse(app);
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -1489,6 +1508,7 @@ pub fn reveal_main<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     window.show().map_err(|error| error.to_string())?;
     window.unminimize().map_err(|error| error.to_string())?;
     crate::workbench::external_changes::note_main_window_on_screen(true);
+    crate::emit_catchup_host_load_pulse(app);
     window.set_focus().map_err(|error| error.to_string())
 }
 
@@ -1574,6 +1594,17 @@ pub fn set_menu_state<R: Runtime>(app: &AppHandle<R>, next: MenuState) -> Result
     menu::apply_presentation(&menu, &next).map_err(|error| error.to_string())?;
     if tray::needs_apply(&previous, &next) {
         tray::apply(app, &next)?;
+    }
+    // A `--background` launch that could not read the tray hint builds `"main"`
+    // hidden and waits for this sync. With the status icon off there is no tray
+    // to bring it back, so the window has to be shown here. Only the renderer's
+    // state decides this: the native pollers redraw the tray from the default
+    // state before the first sync and must not reveal anything.
+    if !next.show_status_icon
+        && app.state::<DesktopState>().hibernation.lifecycle()
+            == hibernate::MainWindowLifecycle::Hidden
+    {
+        reveal_main(app)?;
     }
     *app.state::<DesktopState>()
         .menu_state
@@ -2350,6 +2381,55 @@ mod tests {
     }
 
     #[test]
+    fn set_menu_state_reveals_hidden_main_when_status_icon_stays_false() {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        let serial = crate::test_support::env::env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path().join(".config"));
+
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        install_menu(app.handle()).unwrap();
+        let _main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .visible(false)
+            .build()
+            .unwrap();
+
+        let desktop = app.state::<DesktopState>();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Hidden);
+
+        // Unchanged MenuState::default() has show_status_icon == false and makes
+        // tray::needs_apply return false; set_menu_state must still reveal main.
+        let unchanged = MenuState::default();
+        assert!(!tray::needs_apply(&menu_state(app.handle()), &unchanged));
+        set_menu_state(app.handle(), unchanged).unwrap();
+        assert_eq!(
+            desktop.hibernation.lifecycle(),
+            hibernate::MainWindowLifecycle::Visible
+        );
+
+        // The same holds when tray::needs_apply is true with show_status_icon
+        // still false and no tray installed.
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Hidden);
+        let mut changed = MenuState::default();
+        changed.tray_summary.text = "Ready".into();
+        assert!(tray::needs_apply(&menu_state(app.handle()), &changed));
+        set_menu_state(app.handle(), changed).unwrap();
+        assert_eq!(
+            desktop.hibernation.lifecycle(),
+            hibernate::MainWindowLifecycle::Visible
+        );
+    }
+
+    #[test]
     fn repository_count_churn_does_not_change_switcher_identity() {
         use state::{repository_switcher_key, MenuRepository};
         let a = MenuRepository {
@@ -2507,6 +2587,7 @@ mod tests {
                 branch: None,
                 prompt: None,
                 task_id: None,
+                caller_token: None,
             };
             let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
             assert_eq!(
@@ -2835,6 +2916,7 @@ mod tests {
             branch: None,
             prompt: None,
             task_id: None,
+            caller_token: None,
         };
         let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
         assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");

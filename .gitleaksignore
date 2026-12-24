@@ -16,3 +16,6 @@ b83b86494bfd7f7203dbee293785e6d791ff87ec:src-tauri/src/mavi/summary.rs:private-k
 dfd359813d4fb6895dbd07e70a1ac742d5e6fa80:src-tauri/src/desktop/diagnostics.rs:gitlab-pat:741
 dfd359813d4fb6895dbd07e70a1ac742d5e6fa80:src-tauri/src/github/ci_watch_playbook.rs:private-key:489
 dfd359813d4fb6895dbd07e70a1ac742d5e6fa80:src-tauri/src/ledger/transcript_fts.rs:private-key:682
+
+# A made-up pool token in the MCP tests for pooled child sessions, not a key.
+fd0533ec125ead8824070391b8ff12c1905009ad:src-tauri/src/mcp/mod.rs:generic-api-key:12725

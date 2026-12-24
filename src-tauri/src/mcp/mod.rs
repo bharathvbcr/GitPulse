@@ -7941,6 +7941,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     op,
                     Some(&a.child_session_id),
                     caller_session_id.as_deref(),
+                    caller_token.as_deref(),
                 ) {
                     Some(Ok(reply)) => Ok(reply),
                     Some(Err(err)) => Err(err),
@@ -8454,22 +8455,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: RepoArgs = parse(name, arguments)?;
             let report = crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
                 .map_err(CommandError::into_message)?;
-            Ok(json!({
-                "ok": true,
-                "repo_path": a.repo_path,
-                "worktrees_scanned": report.worktrees_scanned,
-                "worktrees_unscanned": report.worktrees_unscanned,
-                "lanes_registered": report.lanes_registered,
-                "csr_graph_available": report.csr_graph_available,
-                "semantic_unchecked": report.semantic_unchecked,
-                "csr_generation": report.csr_generation,
-                "claim_conflicts": report.claim_conflicts,
-                "semantic_conflicts": report.semantic_conflicts,
-                "odb_merge_conflicts": report.odb_merge_conflicts,
-                "truncated": report.truncated,
-                // Depends on zc/fix-engine 9b404787 (RadarReport::scan_errors).
-                "scan_errors": report.scan_errors
-            }))
+            Ok(worktree_radar_payload(&a.repo_path, &report))
         }
         #[cfg(feature = "research-watchdog")]
         "waylode_watchdog_status" => {
@@ -9171,6 +9157,32 @@ fn best_of_n_rpc(method: &str, params: Value) -> Result<Value, String> {
 /// machine has no board.
 const NO_BOARD: &str = "GitPulse has no task board on this machine yet: nothing has been filed.";
 
+/// Builds the `waylode_worktree_radar` JSON payload with an honest `ok` flag:
+/// `ok` is true only when every worktree was scanned with no scan errors and no
+/// layer was truncated.
+fn worktree_radar_payload(
+    repo_path: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+) -> Value {
+    let ok = report.worktrees_unscanned == 0 && report.scan_errors.is_empty() && !report.truncated;
+    json!({
+        "ok": ok,
+        "repo_path": repo_path,
+        "worktrees_scanned": report.worktrees_scanned,
+        "worktrees_unscanned": report.worktrees_unscanned,
+        "lanes_registered": report.lanes_registered,
+        "csr_graph_available": report.csr_graph_available,
+        "semantic_unchecked": report.semantic_unchecked,
+        "csr_generation": report.csr_generation,
+        "claim_conflicts": report.claim_conflicts,
+        "semantic_conflicts": report.semantic_conflicts,
+        "odb_merge_conflicts": report.odb_merge_conflicts,
+        "truncated": report.truncated,
+        // Depends on zc/fix-engine 9b404787 (RadarReport::scan_errors).
+        "scan_errors": report.scan_errors
+    })
+}
+
 /// `waylode_turn_checkpoints`: the worktree's checkpoint list, or one
 /// checkpoint's bounded patch. A read that could not run says `ok: false` and
 /// why; it is never an empty list.
@@ -9483,6 +9495,66 @@ fn handle_host_load(a: HostLoadArgs) -> Result<Value, String> {
     }))
 }
 
+/// The terminal session a teardown caller says it is, and that session's capability
+/// token, from the arguments or else the caller's environment.
+///
+/// The pair travels to the desktop owner, which checks it before sparing that session
+/// or recording it as the actor (`orchestrate::authorize_teardown_caller`). What can be
+/// refused without the owner is refused here, before anything is torn down: half a
+/// pair, and a token that is not shaped like one. A caller outside a Waylode terminal
+/// names neither.
+fn resolve_teardown_caller(
+    caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let given = |value: Option<&str>, name: &str, legacy: &str| {
+        value
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                crate::env_compat::var_compat(name, legacy)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    };
+    let (sid, tok) = read_caller_env(|| {
+        (
+            given(
+                caller_session_id,
+                crate::terminal::TERMINAL_SESSION_ENV,
+                crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+            ),
+            given(
+                caller_token,
+                crate::terminal::orchestrate::SESSION_TOKEN_ENV,
+                crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+            ),
+        )
+    });
+    match (&sid, &tok) {
+        (None, None) => {}
+        (Some(_), Some(tok)) => {
+            if !crate::terminal::orchestrate::is_well_formed_token(tok) {
+                return Err(crate::terminal::orchestrate::CREDENTIAL_REFUSAL.to_string());
+            }
+        }
+        (Some(_), None) => {
+            return Err(format!(
+                "partial terminal caller credentials: caller_session_id is set without {} / caller_token (provide both, or omit both)",
+                crate::terminal::orchestrate::SESSION_TOKEN_ENV
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(format!(
+                "partial terminal caller credentials: caller_token is set without {} / caller_session_id (provide both, or omit both)",
+                crate::terminal::TERMINAL_SESSION_ENV
+            ));
+        }
+    }
+    Ok((sid, tok))
+}
+
 fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -9491,22 +9563,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
     let mode = a.mode.as_deref().unwrap_or("single");
     let dry_run = a.dry_run.unwrap_or(false);
     let force_busy = a.force_busy.unwrap_or(false);
-    let _ = &a.caller_token;
-    let caller_sid = read_caller_env(|| {
-        a.caller_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                crate::env_compat::var_compat(
-                    crate::terminal::TERMINAL_SESSION_ENV,
-                    crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
-                )
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-            })
-    });
+    let (caller_sid, caller_tok) =
+        resolve_teardown_caller(a.caller_session_id.as_deref(), a.caller_token.as_deref())?;
 
     if mode == "single"
         && a.terminal_session_id.is_none()
@@ -9565,7 +9623,13 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         if dry_run {
             op.push_str(":dry");
         }
-        match a2a::reach_desktop_teardown(&repo_root, &op, None, caller_sid.as_deref()) {
+        match a2a::reach_desktop_teardown(
+            &repo_root,
+            &op,
+            None,
+            caller_sid.as_deref(),
+            caller_tok.as_deref(),
+        ) {
             Some(Ok(reply)) => {
                 if let Some(arr) = reply["closed_terminals"].as_array() {
                     closed_terminals
@@ -9596,8 +9660,13 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                 } else {
                     "teardown:terminal"
                 };
-                match a2a::reach_desktop_teardown(&repo_root, op, Some(tid), caller_sid.as_deref())
-                {
+                match a2a::reach_desktop_teardown(
+                    &repo_root,
+                    op,
+                    Some(tid),
+                    caller_sid.as_deref(),
+                    caller_tok.as_deref(),
+                ) {
                     Some(Ok(_)) => closed_terminals.push(tid.to_string()),
                     Some(Err(err)) => errors.push(format!("terminal teardown {tid}: {err}")),
                     None => errors.push(format!(
@@ -9613,6 +9682,7 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                     "teardown:managed",
                     Some(rid),
                     caller_sid.as_deref(),
+                    caller_tok.as_deref(),
                 ) {
                     Some(Ok(_)) => stopped_run_id = Some(rid.to_string()),
                     Some(Err(err)) => errors.push(format!("managed run stop {rid}: {err}")),
@@ -10834,6 +10904,24 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             },
         );
 
+    // A `paths` commit records those paths and nothing else that is staged, and
+    // stages them itself under the lock it commits under. Git refuses a partial
+    // commit while a merge (or any other operation) is parked, and the `--only`
+    // primitive cannot amend, so those two cases alone keep the older behaviour:
+    // stage the paths, then commit the whole index.
+    let only_paths = match a.paths.as_deref() {
+        Some(paths)
+            if !paths.is_empty()
+                && !amend
+                && crate::engine::repo_op::detect_kind(&family.worktree)
+                    .map_err(CommandError::into_message)?
+                    .is_none() =>
+        {
+            Some(paths)
+        }
+        _ => None,
+    };
+
     let output = if stage_all && !amend {
         crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
         crate::harness::guard_command(wt_str, &["git", "commit", "-m", &a.message])?;
@@ -10850,7 +10938,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
             crate::engine::git_cli::git_text(&family.worktree, &["add", "--all"])
                 .map_err(CommandError::into_message)?;
-        } else if let Some(ref paths) = a.paths {
+        } else if let (Some(paths), None) = (&a.paths, only_paths) {
             if !paths.is_empty() {
                 let outcomes =
                     crate::engine::GitWriter::stage_files_attributed_with(wt_str, paths, |argv| {
@@ -10867,8 +10955,18 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
         if amend {
             commit_argv.push("--amend");
         }
+        if let Some(paths) = only_paths {
+            // The commit below stages these paths itself, so that step is judged
+            // here, before anything is written.
+            let mut add_argv = vec!["git", "add", "--"];
+            add_argv.extend(paths.iter().map(String::as_str));
+            crate::harness::guard_command(wt_str, &add_argv)?;
+            commit_argv.extend(["--only", "--"]);
+            commit_argv.extend(paths.iter().map(String::as_str));
+        }
         crate::harness::guard_command(wt_str, &commit_argv)?;
-        crate::engine::GitWriter::commit_with_session(
+        commit_index_or_only_paths(
+            only_paths,
             wt_str,
             &a.message,
             amend,
@@ -10911,6 +11009,29 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
         "staged_paths": staged_paths,
         "output": output,
     }))
+}
+
+/// The commit step of `waylode_worktree_commit`. With `only_paths` it is the
+/// atomic `git commit --only` of exactly those paths, so whatever else sits in
+/// the worktree's shared index (another agent's staged files) stays staged and
+/// out of a commit advertised as scoped. Without, it commits the whole index.
+fn commit_index_or_only_paths(
+    only_paths: Option<&[String]>,
+    worktree: &str,
+    message: &str,
+    amend: bool,
+    secrets: crate::engine::git_writer::SecretPolicy,
+    no_verify: bool,
+    session: Option<&crate::engine::git_writer::CommitSessionContext>,
+) -> Result<String, CommandError> {
+    match only_paths {
+        Some(paths) => {
+            crate::engine::GitWriter::commit_files_with_session(worktree, message, paths, session)
+        }
+        None => crate::engine::GitWriter::commit_with_session(
+            worktree, message, amend, secrets, no_verify, session,
+        ),
+    }
 }
 
 fn missing_meta(id: Value, field: &str) -> JsonRpcResponse {
@@ -15403,6 +15524,73 @@ mod tests {
         (dir, profile, repo)
     }
 
+    /// A commit advertised as scoped to `paths` records those paths only. What
+    /// another agent staged in the same index stays staged for its own commit.
+    #[test]
+    fn a_paths_commit_leaves_what_others_staged_out_of_it() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap().to_string();
+        crate::test_support::write(dir.path(), "base.txt", "base\n");
+        crate::test_support::git_in(dir.path(), &["add", "base.txt"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+        crate::test_support::write(dir.path(), "theirs.txt", "another agent's work\n");
+        crate::test_support::git_in(dir.path(), &["add", "theirs.txt"]);
+        crate::test_support::write(dir.path(), "mine.txt", "mine\n");
+
+        let (error, committed) = tool_json(
+            "waylode_worktree_commit",
+            json!({"repo_path": repo, "message": "feat: mine", "paths": ["mine.txt"]}),
+        );
+        assert!(!error, "{committed}");
+        assert_eq!(
+            committed["staged_paths"],
+            json!(["mine.txt"]),
+            "{committed}"
+        );
+        assert_eq!(
+            crate::test_support::git_stdout(dir.path(), &["diff", "--cached", "--name-only"])
+                .trim(),
+            "theirs.txt",
+            "the other agent's file is still staged, and not committed"
+        );
+    }
+
+    /// Git refuses a partial commit while a merge is parked, so there a `paths`
+    /// commit still concludes the merge with the whole index, as it always did.
+    #[test]
+    fn a_paths_commit_still_concludes_a_parked_merge() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap().to_string();
+        crate::test_support::write(dir.path(), "base.txt", "base\n");
+        crate::test_support::git_in(dir.path(), &["add", "base.txt"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "-b", "side"]);
+        crate::test_support::write(dir.path(), "side.txt", "side\n");
+        crate::test_support::git_in(dir.path(), &["add", "side.txt"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "side"]);
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "main"]);
+        crate::test_support::git_in(dir.path(), &["merge", "--no-ff", "--no-commit", "side"]);
+        crate::test_support::write(dir.path(), "mine.txt", "mine\n");
+
+        let (error, committed) = tool_json(
+            "waylode_worktree_commit",
+            json!({"repo_path": repo, "message": "merge side", "paths": ["mine.txt"]}),
+        );
+        assert!(!error, "{committed}");
+        assert_eq!(
+            crate::test_support::git_stdout(dir.path(), &["rev-list", "--parents", "-1", "HEAD"])
+                .split_whitespace()
+                .count(),
+            3,
+            "the merge is concluded with both parents"
+        );
+        assert_eq!(
+            crate::test_support::git_stdout(dir.path(), &["status", "--porcelain"]),
+            "",
+            "side.txt and mine.txt are both in the merge commit"
+        );
+    }
+
     /// The task profile belongs to the desktop app. An MCP server that shares
     /// it may be older or newer, so it never moves the schema: a request that
     /// needs the upgrade is refused with a typed error and leaves the profile,
@@ -19727,6 +19915,49 @@ mod tests {
         assert!(radar_after["scan_errors"].is_array(), "{radar_after}");
         assert_eq!(radar_after["lanes_registered"], 1);
         assert_eq!(radar_after["claim_conflicts"].as_array().unwrap().len(), 0);
+        assert_eq!(radar_after["ok"], true, "{radar_after}");
+    }
+
+    #[test]
+    fn worktree_radar_ok_is_false_when_unscanned_errors_or_truncated() {
+        use crate::engine::agent_bus::{ParallelAgentRadarReport, RadarScanError};
+
+        let clean = ParallelAgentRadarReport {
+            worktrees_scanned: 2,
+            worktrees_unscanned: 0,
+            lanes_registered: 1,
+            csr_graph_available: false,
+            csr_generation: None,
+            claim_conflicts: Vec::new(),
+            semantic_conflicts: Vec::new(),
+            odb_merge_conflicts: Vec::new(),
+            truncated: false,
+            scan_errors: Vec::new(),
+            semantic_unchecked: None,
+            gate_verdict: None,
+        };
+        assert_eq!(worktree_radar_payload("/repo", &clean)["ok"], true);
+
+        let unscanned = ParallelAgentRadarReport {
+            worktrees_unscanned: 1,
+            ..clean.clone()
+        };
+        assert_eq!(worktree_radar_payload("/repo", &unscanned)["ok"], false);
+
+        let with_error = ParallelAgentRadarReport {
+            scan_errors: vec![RadarScanError {
+                worktree: "/repo/wt".to_string(),
+                error: "status failed".to_string(),
+            }],
+            ..clean.clone()
+        };
+        assert_eq!(worktree_radar_payload("/repo", &with_error)["ok"], false);
+
+        let truncated = ParallelAgentRadarReport {
+            truncated: true,
+            ..clean
+        };
+        assert_eq!(worktree_radar_payload("/repo", &truncated)["ok"], false);
     }
 
     /// A trusted one-commit repository for the worktree-tool honesty tests.
@@ -22766,6 +22997,23 @@ done
                 .lines()
                 .any(|l| l.trim() == "restricted.txt"),
             "restricted.txt must not be in HEAD: {committed_files:?}"
+        );
+
+        // Staging the path is judged as well as committing it, and first.
+        let log = std::fs::read_to_string(&log_path).expect("read sidecar request log");
+        let judged = |verb: &str| {
+            let (words, line) = (format!("\"{verb}\""), format!("git {verb} "));
+            log.lines().position(|request| {
+                request.contains("policy.check.command")
+                    && request.contains("allowed.txt")
+                    && !request.contains("restricted.txt")
+                    && (request.contains(&words) || request.contains(&line))
+            })
+        };
+        let (add, commit) = (judged("add"), judged("commit"));
+        assert!(
+            add.is_some() && add < commit,
+            "git add must be judged before git commit ({add:?}, {commit:?}):\n{log}"
         );
     }
 }
