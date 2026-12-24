@@ -326,9 +326,10 @@ fn split_declarations(body: &str) -> Result<Vec<&str>, String> {
 }
 
 /// The only custom properties a mod may read with `var()`: the app's theme
-/// tokens (colours and radii). A mod may not define a custom property of its
-/// own, so `--h: none; display: var(--h)` has nothing to smuggle through.
-pub const ALLOWED_VAR_TOKENS: &[&str] = &[
+/// colour triplets (`--c-*`, wrapped in `rgb(var(--c-*))`) and radii
+/// (`--gp-r-*`). A mod may not define a custom property of its own, so
+/// `--h: none; display: var(--h)` has nothing to smuggle through.
+pub const ALLOWED_COLOR_VAR_TOKENS: &[&str] = &[
     "--c-bg",
     "--c-surface",
     "--c-surface-hover",
@@ -338,11 +339,20 @@ pub const ALLOWED_VAR_TOKENS: &[&str] = &[
     "--c-text",
     "--c-text-muted",
     "--c-text-faint",
-    "--c-danger",
     "--c-ok",
+    "--c-on-ok",
     "--c-warn",
+    "--c-on-warn",
+    "--c-danger",
+    "--c-on-danger",
     "--c-info",
+    "--c-on-info",
     "--c-unknown",
+    "--c-on-unknown",
+];
+
+/// Theme radius/length custom properties allowed in length-accepting properties.
+pub const ALLOWED_LENGTH_VAR_TOKENS: &[&str] = &[
     "--gp-r-xs",
     "--gp-r-sm",
     "--gp-r-md",
@@ -668,16 +678,39 @@ fn split_number(tok: &str) -> Option<(f32, &str)> {
     n.is_finite().then_some((n, &tok[end..]))
 }
 
-/// `var(--token)` or `var(--token, fallback)`: the token's name and the fallback.
-fn parse_var(s: &str) -> Option<(&str, Option<&str>)> {
+/// `var(--token)` or `var(--token, fallback)` where `--token` is in `allowed`.
+fn parse_var_in<'a>(s: &'a str, allowed: &[&str]) -> Option<(&'a str, Option<&'a str>)> {
     let inner = s.strip_prefix("var(")?.strip_suffix(')')?;
     let (name, fallback) = match inner.split_once(',') {
         Some((n, f)) => (n.trim(), Some(f.trim())),
         None => (inner.trim(), None),
     };
-    ALLOWED_VAR_TOKENS
-        .contains(&name)
-        .then_some((name, fallback))
+    allowed.contains(&name).then_some((name, fallback))
+}
+
+/// Parses a numeric (`0..=1`) or percentage (`0%..=100%`) alpha value and
+/// normalizes it into `0.0..=1.0`.
+fn parse_alpha(tok: &str) -> Option<f32> {
+    let (n, unit) = split_number(tok.trim())?;
+    match unit {
+        "" if (0.0..=1.0).contains(&n) => Some(n),
+        "%" if (0.0..=100.0).contains(&n) => Some(n / 100.0),
+        _ => None,
+    }
+}
+
+/// Parses `var(--c-*)` or `var(--c-*) / <alpha>` inside `rgb(...)` / `rgba(...)`.
+/// Returns `Some(alpha)` when valid (`None` when opaque / no alpha modifier),
+/// or `None` when `inner` is not a valid theme-token RGB argument list.
+fn parse_rgb_var_args(inner: &str) -> Option<Option<f32>> {
+    let inner = inner.trim();
+    let (var_part, alpha) = match inner.split_once('/') {
+        Some((v, a)) => (v.trim(), Some(parse_alpha(a)?)),
+        None => (inner, None),
+    };
+    parse_var_in(var_part, ALLOWED_COLOR_VAR_TOKENS)
+        .filter(|(_, fallback)| fallback.is_none())
+        .map(|_| alpha)
 }
 
 fn color_args_ok(inner: &str) -> bool {
@@ -698,11 +731,12 @@ fn color_args_ok(inner: &str) -> bool {
 }
 
 /// The colour grammar: hex, a named colour, rgb()/rgba()/hsl()/hsla()/oklch()
-/// with plain numeric arguments, or a theme token (with an optional colour
-/// fallback). Nothing else, so no calc(), env(), attr() or url().
-fn valid_color(s: &str, depth: usize) -> bool {
+/// with plain numeric arguments, or `rgb(var(--c-*))` / `rgb(var(--c-*) / <alpha>)`
+/// (and `rgba(...)`) wrapping an allowed RGB triplet theme token. Nothing else,
+/// so no bare `var(--c-*)`, calc(), env(), attr() or url().
+fn valid_color(s: &str) -> bool {
     let s = s.trim();
-    if s.is_empty() || depth > MAX_VALUE_DEPTH {
+    if s.is_empty() {
         return false;
     }
     if let Some(hex) = s.strip_prefix('#') {
@@ -718,9 +752,8 @@ fn valid_color(s: &str, depth: usize) -> bool {
         return false;
     };
     match &s[..open] {
-        "var" => parse_var(s)
-            .is_some_and(|(_, fallback)| fallback.is_none_or(|f| valid_color(f, depth + 1))),
-        "rgb" | "rgba" | "hsl" | "hsla" | "oklch" => color_args_ok(inner),
+        "rgb" | "rgba" => parse_rgb_var_args(inner).is_some() || color_args_ok(inner),
+        "hsl" | "hsla" | "oklch" => color_args_ok(inner),
         _ => false,
     }
 }
@@ -742,7 +775,13 @@ fn color_alpha(s: &str) -> Option<f32> {
             _ => None,
         };
     }
-    let inner = s.split_once('(')?.1.strip_suffix(')')?;
+    let (func, rest) = s.split_once('(')?;
+    let inner = rest.strip_suffix(')')?;
+    if matches!(func, "rgb" | "rgba") {
+        if let Some(alpha) = parse_rgb_var_args(inner) {
+            return alpha;
+        }
+    }
     let toks: Vec<&str> = inner
         .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
         .filter(|t| !t.is_empty())
@@ -756,15 +795,16 @@ fn color_alpha(s: &str) -> Option<f32> {
 
 /// Text that is invisible, or nearly so, hides the interface it sits on.
 fn visible_text_color(s: &str) -> bool {
-    valid_color(s, 0) && color_alpha(s).is_none_or(|a| a >= 0.3)
+    valid_color(s) && color_alpha(s).is_none_or(|a| a >= 0.3)
 }
 
 /// A length with a unit (or a bare 0), within a sane bound. The bound is in px;
 /// em, rem and ch get an eighth of it, a percentage is capped at 50 and only
-/// where `allow_pct`. A theme token is accepted as a length too.
+/// where `allow_pct`. An allowed radius theme token is accepted as a length too.
 fn length_ok(tok: &str, signed: bool, max_px: f32, allow_pct: bool) -> bool {
     if tok.starts_with("var(") {
-        return parse_var(tok).is_some_and(|(_, fallback)| fallback.is_none());
+        return parse_var_in(tok, ALLOWED_LENGTH_VAR_TOKENS)
+            .is_some_and(|(_, fallback)| fallback.is_none());
     }
     if tok == "0" {
         return true;
@@ -812,7 +852,7 @@ fn shadow_ok(v: &str, inset_allowed: bool, max_lengths: usize) -> bool {
             for tok in toks {
                 if tok == "inset" {
                     insets += 1;
-                } else if valid_color(tok, 0) {
+                } else if valid_color(tok) {
                     colors += 1;
                 } else if length_ok(tok, lengths < 2, 8.0, false) {
                     // The two offsets may be negative; blur and spread may not.
@@ -829,7 +869,7 @@ fn shadow_ok(v: &str, inset_allowed: bool, max_lengths: usize) -> bool {
 }
 
 fn gradient_token_ok(tok: &str) -> bool {
-    if valid_color(tok, 0) || GRADIENT_WORDS.contains(&tok) {
+    if valid_color(tok) || GRADIENT_WORDS.contains(&tok) {
         return true;
     }
     split_number(tok).is_some_and(|(n, unit)| match unit {
@@ -868,7 +908,7 @@ fn background_ok(v: &str) -> bool {
         layers.len() <= 4
             && layers.iter().all(|layer| {
                 let layer = layer.trim();
-                valid_color(layer, 0) || gradient_ok(layer)
+                valid_color(layer) || gradient_ok(layer)
             })
     })
 }
@@ -937,13 +977,13 @@ fn validate_value(prop: &str, v: &str) -> Option<String> {
     let v = v.split_whitespace().collect::<Vec<_>>().join(" ");
     let colors = |count: std::ops::RangeInclusive<usize>| {
         split_spaces(&v)
-            .is_some_and(|t| count.contains(&t.len()) && t.iter().all(|c| valid_color(c, 0)))
+            .is_some_and(|t| count.contains(&t.len()) && t.iter().all(|c| valid_color(c)))
     };
     let ok = match prop {
         "color" => visible_text_color(&v),
         "background" => background_ok(&v),
-        "background-color" | "outline-color" | "text-decoration-color" => valid_color(&v, 0),
-        "accent-color" | "caret-color" => v == "auto" || valid_color(&v, 0),
+        "background-color" | "outline-color" | "text-decoration-color" => valid_color(&v),
+        "accent-color" | "caret-color" => v == "auto" || valid_color(&v),
         "border-color" => colors(1..=4),
         "border-radius" => lengths_ok(&v, 1..=4, false, 64.0, true),
         "border-width" => split_spaces(&v).is_some_and(|toks| {
@@ -968,7 +1008,7 @@ fn validate_value(prop: &str, v: &str) -> Option<String> {
         "gap" => lengths_ok(&v, 1..=2, false, 24.0, false),
         other if other.starts_with("padding-") => lengths_ok(&v, 1..=1, false, 24.0, false),
         other if other.ends_with("-radius") => lengths_ok(&v, 1..=2, false, 64.0, true),
-        other if other.ends_with("-color") => valid_color(&v, 0),
+        other if other.ends_with("-color") => valid_color(&v),
         other if other.ends_with("-width") => {
             matches!(v.as_str(), "thin" | "medium" | "thick") || length_ok(&v, false, 8.0, false)
         }
@@ -1426,10 +1466,42 @@ mod tests {
         dropped("color: var(--not-a-token)");
         dropped("color: var(--h)");
         dropped("background-color: var(--c-accent, var(--h))");
-        kept("color: var(--c-accent)", "color: var(--c-accent)");
+        // Bare RGB triplet tokens produce invalid CSS colors and must be wrapped in rgb().
+        dropped("color: var(--c-accent)");
+        dropped("background-color: var(--c-surface, #fff)");
+        dropped("color: var(--gp-r-md)");
+        dropped("color: rgb(var(--not-a-token))");
+        dropped("color: rgb(var(--gp-r-md))");
+        dropped("padding: var(--c-accent)");
+        kept("color: rgb(var(--c-accent))", "color: rgb(var(--c-accent))");
+        kept("color: rgb(var(--c-on-ok))", "color: rgb(var(--c-on-ok))");
         kept(
-            "background-color: var(--c-surface, #fff)",
-            "background-color: var(--c-surface, #fff)",
+            "color: rgb(var(--c-on-warn))",
+            "color: rgb(var(--c-on-warn))",
+        );
+        kept(
+            "color: rgb(var(--c-on-danger))",
+            "color: rgb(var(--c-on-danger))",
+        );
+        kept(
+            "color: rgb(var(--c-on-info))",
+            "color: rgb(var(--c-on-info))",
+        );
+        kept(
+            "color: rgb(var(--c-on-unknown))",
+            "color: rgb(var(--c-on-unknown))",
+        );
+        kept(
+            "background-color: rgb(var(--c-surface) / 0.5)",
+            "background-color: rgb(var(--c-surface) / 0.5)",
+        );
+        kept(
+            "background-color: rgb(var(--c-accent) / 25%)",
+            "background-color: rgb(var(--c-accent) / 25%)",
+        );
+        kept(
+            "background-color: rgba(var(--c-accent) / 0.8)",
+            "background-color: rgba(var(--c-accent) / 0.8)",
         );
     }
 
@@ -1454,6 +1526,10 @@ mod tests {
             "background-color: oklch(0.6 0.1 200)",
         );
         kept("border-color: red blue", "border-color: red blue");
+        kept(
+            "border-color: rgb(var(--c-border)) rgb(var(--c-accent) / 50%)",
+            "border-color: rgb(var(--c-border)) rgb(var(--c-accent) / 50%)",
+        );
         for bad in [
             "color: rgb(0 0 0 / none)",
             "background-color: rgb(none 0 0)",
@@ -1462,6 +1538,14 @@ mod tests {
             "color: env(x)",
             "color: attr(x)",
             "background-color: rgb(var(--h), 0, 0)",
+            "background-color: rgb(var(--c-accent) / none)",
+            "background-color: rgb(var(--c-accent) / calc(1))",
+            "background-color: rgb(var(--c-accent), 0.5)",
+            "background-color: rgb(var(--c-accent) 0.5)",
+            "background-color: rgb(var(--c-accent) / 0.5 / 0.5)",
+            "background-color: rgb(var(--c-accent) / 150%)",
+            "background-color: rgb(var(--gp-r-md))",
+            "background-color: hsl(var(--c-accent))",
             "color: rgb(1, 2)",
             "color: rgb(1, 2, 3, 4, 5)",
             "color: #12",
@@ -1482,11 +1566,27 @@ mod tests {
         dropped("color: rgba(0, 0, 0, 0)");
         dropped("color: rgb(0 0 0 / 0%)");
         dropped("color: hsla(0, 0%, 0%, .1)");
+        dropped("color: rgb(var(--c-text) / 0)");
+        dropped("color: rgb(var(--c-text) / 10%)");
+        dropped("color: rgb(var(--c-text) / 0.1)");
+        dropped("color: rgba(var(--c-text) / 0.2)");
         kept("color: rgba(0, 0, 0, 0.9)", "color: rgba(0, 0, 0, 0.9)");
+        kept(
+            "color: rgb(var(--c-text) / 0.8)",
+            "color: rgb(var(--c-text) / 0.8)",
+        );
+        kept(
+            "color: rgb(var(--c-text) / 50%)",
+            "color: rgb(var(--c-text) / 50%)",
+        );
         // A transparent background is just a background.
         kept(
             "background-color: transparent",
             "background-color: transparent",
+        );
+        kept(
+            "background-color: rgb(var(--c-accent) / 0.1)",
+            "background-color: rgb(var(--c-accent) / 0.1)",
         );
     }
 
@@ -1498,10 +1598,11 @@ mod tests {
             "background: linear-gradient(to right, red 0%, blue 100%)",
         );
         kept(
-            "background: linear-gradient(45deg, var(--c-bg), var(--c-surface))",
-            "background: linear-gradient(45deg, var(--c-bg), var(--c-surface))",
+            "background: linear-gradient(45deg, rgb(var(--c-bg)), rgb(var(--c-surface) / 80%))",
+            "background: linear-gradient(45deg, rgb(var(--c-bg)), rgb(var(--c-surface) / 80%))",
         );
         for bad in [
+            "background: linear-gradient(45deg, var(--c-bg), var(--c-surface))",
             "background: image-set(\"a.png\" 1x)",
             "background: linear-gradient(red)",
             "background: linear-gradient(red, calc(1px))",
