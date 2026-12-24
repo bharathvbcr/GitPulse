@@ -446,6 +446,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   An agent's command in a subshell, such as `(echo '{}' > .mcp.json)`, was not
   recognized as writing a protected file, because the closing bracket was read as
   part of the name. Protected branches and protected files are now read the same way.
+  This also holds for a path with a substitution in it, such as
+  `(echo '{}' > $(pwd)/.claude/settings.json)`.
 
 - **Agents' commands and protected files.** Waylode's command guard also refuses
   a copy or move into a folder where it would create a protected hook, check,
