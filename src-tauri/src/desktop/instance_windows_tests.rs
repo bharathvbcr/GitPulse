@@ -206,6 +206,7 @@ fn windows_named_pipe_round_trips_agent_deliver_teardown_and_terminal_orchestrat
         branch: Some("main".into()),
         prompt: Some("run checks".into()),
         task_id: None,
+        caller_token: None,
     };
     let reply = client
         .agent_deliver(&deliver_req, Duration::from_secs(2))
@@ -224,6 +225,7 @@ fn windows_named_pipe_round_trips_agent_deliver_teardown_and_terminal_orchestrat
         branch: None,
         prompt: None,
         task_id: None,
+        caller_token: None,
     };
     let td_reply = client
         .agent_deliver(&teardown_req, Duration::from_secs(2))
