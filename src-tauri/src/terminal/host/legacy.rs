@@ -73,6 +73,8 @@ pub enum LegacyError {
     NoCompat(u32),
     /// Nothing answers at the socket: a file a dead host left, or no file.
     Unreachable(String),
+    /// Whether anything answers at the socket could not be found out.
+    NotReached(String),
     /// The host is there and turned this app away: another window holds it.
     Refused(String),
     /// The host did not answer within the deadline.
@@ -97,6 +99,9 @@ impl std::fmt::Display for LegacyError {
                 "this version has no way to talk to a terminal host of protocol {protocol}"
             ),
             Self::Unreachable(why) => write!(f, "the older terminal host is not reachable: {why}"),
+            Self::NotReached(why) => {
+                write!(f, "the older terminal host could not be reached: {why}")
+            }
             Self::Refused(why) => write!(f, "the older terminal host refused this app: {why}"),
             Self::TimedOut(what) => write!(f, "the older terminal host did not answer: {what}"),
             Self::Protocol(why) => write!(
@@ -240,15 +245,18 @@ pub fn discover_all(dir: &Path) -> LegacyScan {
     discover_in(&[(dir, None)])
 }
 
-/// Scans `primary` (skipping `current`) alongside an optional `legacy` host
-/// directory (such as `GitPulse/pty-host`), every socket of which is looked
-/// at as [`discover_all`] does, so surviving pre-rename `gitpulse-ptyd` hosts
-/// remain discoverable after profile migration.
-pub fn discover_with_legacy(primary: &Path, legacy: Option<&Path>, current: u32) -> LegacyScan {
-    match legacy.filter(|dir| *dir != primary) {
-        Some(legacy_dir) => discover_in(&[(primary, Some(current)), (legacy_dir, None)]),
-        None => discover_in(&[(primary, Some(current))]),
-    }
+/// Scans `primary` (skipping `current`) alongside the host directories of
+/// earlier versions (`super::earlier_dirs`), every socket of which is looked
+/// at as [`discover_all`] does, so their surviving hosts remain discoverable.
+pub fn discover_with_legacy<'a>(
+    primary: &'a Path,
+    legacy: impl IntoIterator<Item = &'a Path>,
+    current: u32,
+) -> LegacyScan {
+    let mut dirs = vec![(primary, Some(current))];
+    let others = legacy.into_iter().filter(|dir| *dir != primary);
+    dirs.extend(others.map(|dir| (dir, None)));
+    discover_in(&dirs)
 }
 
 /// The one scan behind [`discover`], [`discover_all`] and
@@ -290,7 +298,8 @@ pub fn inspect(dir: &Path, protocol: u32) -> LegacyStatus {
     inspect_with(dir, protocol, CALL_DEADLINE)
 }
 
-fn inspect_with(dir: &Path, protocol: u32, deadline: Duration) -> LegacyStatus {
+/// [`inspect`], giving the host `deadline` for each answer.
+pub(super) fn inspect_with(dir: &Path, protocol: u32, deadline: Duration) -> LegacyStatus {
     let listed = LegacyHost::connect_with(dir, protocol, deadline).and_then(|mut host| {
         let sessions = host.list()?;
         Ok(LegacyStatus::Listed {
@@ -345,8 +354,15 @@ impl LegacyHost {
             return Err(LegacyError::NoCompat(protocol));
         }
         let path = dir.join(super::socket_name(protocol));
-        let stream = UnixStream::connect(&path)
-            .map_err(|error| LegacyError::Unreachable(format!("{}: {error}", path.display())))?;
+        let stream = UnixStream::connect(&path).map_err(|error| {
+            let why = format!("{}: {error}", path.display());
+            match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                    LegacyError::Unreachable(why)
+                }
+                _ => LegacyError::NotReached(why),
+            }
+        })?;
         let mut host = Self {
             stream,
             info: LegacyHostInfo {

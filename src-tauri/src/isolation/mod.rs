@@ -13,6 +13,7 @@ pub mod effective;
 pub mod egress_bridge;
 pub mod egress_proxy;
 pub mod git_boundary;
+pub(crate) mod git_guard;
 pub mod git_signing_broker;
 pub mod landlock;
 pub mod os_sandbox;

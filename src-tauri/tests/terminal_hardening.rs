@@ -327,6 +327,10 @@ fn invalid_utf8_and_split_multibyte_sequences_arrive_byte_exact_at_every_alignme
             .recv_timeout(Duration::from_secs(20))
             .expect("session exit");
         assert!(exit["error"].is_null(), "shift {shift}: {exit}");
+        assert!(
+            common::output_arrived(|| output.lock().unwrap().ends_with(b"END")),
+            "shift {shift}: the end of the output never came"
+        );
         let got = output.lock().unwrap().clone();
         let body = &got[got.windows(5).position(|w| w == b"START").expect("START") + 5..];
         let body = &body[..body.len() - 3];
@@ -384,8 +388,12 @@ fn a_resize_storm_with_degenerate_sizes_leaves_the_session_usable() {
     exits
         .recv_timeout(Duration::from_secs(15))
         .expect("session exit");
-    let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-    assert!(text.contains("33 77"), "the last size won: {text:?}");
+    let text = || String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+    assert!(
+        common::output_arrived(|| text().contains("33 77")),
+        "the last size won: {:?}",
+        text()
+    );
 }
 
 /// Typing into a session whose process is gone is an error returned at once,

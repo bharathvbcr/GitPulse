@@ -14,6 +14,14 @@
 //!    and prevents stale compilation artifacts while keeping unchanged crates cached.
 //! 4. `cache-stats --prune --max-bytes` evicts blobs and invalidated manifests cleanly.
 
+/// The test home, set up before `main`: this crate links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
+mod common;
+use common::{allowing_gate, GATE};
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,6 +49,7 @@ fn toolchain_and_profile_env(home: &Path) -> Vec<(&'static str, PathBuf)> {
         ("HOME", home.to_path_buf()),
         ("APPDATA", home.join("AppData")),
         ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_STATE_HOME", home.join(".local").join("state")),
         ("CARGO_HOME", home.join(".cargo-home")),
         ("RUSTUP_HOME", rustup_home),
     ]
@@ -80,9 +89,14 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 fn run_cli(home: &Path, args: &[&str]) -> Output {
+    run_cli_with(home, args, &[])
+}
+
+fn run_cli_with(home: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
     Command::new(worktree_bin())
         .args(args)
         .envs(toolchain_and_profile_env(home))
+        .envs(env.iter().copied())
         // The fixtures assert on `<worktree>/target/debug/<bin>`. An inherited
         // target dir (CI and parallel lanes set one) would send the nested
         // `cargo build` elsewhere, and the binary the test then runs would not
@@ -94,7 +108,11 @@ fn run_cli(home: &Path, args: &[&str]) -> Output {
 }
 
 fn run_cli_json_ok(home: &Path, args: &[&str]) -> Value {
-    let out = run_cli(home, args);
+    run_cli_json_ok_with(home, args, &[])
+}
+
+fn run_cli_json_ok_with(home: &Path, args: &[&str], env: &[(&str, &Path)]) -> Value {
+    let out = run_cli_with(home, args, env);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -280,7 +298,7 @@ fn build_shares_zero_copy_artifacts_across_worktrees_and_enforces_stage2_dep_inv
 
     // 2. Create sibling Worktree B with `--no-cache` (no `target/` cloned, simulating an
     //    active `.cargo-lock` on the anchor checkout) and build via `gitpulse-worktree build`.
-    let wt_b = tmp.path().join("wt-lane-b");
+    let wt_b = tmp.path().join("anchor.agent-lane-b");
     let wt_b_str = wt_b.to_str().unwrap();
     let created_b = run_cli_json_ok(
         &home,
@@ -290,8 +308,6 @@ fn build_shares_zero_copy_artifacts_across_worktrees_and_enforces_stage2_dep_inv
             anchor_str,
             "--branch",
             "agent/lane-b",
-            "--target",
-            wt_b_str,
             "--no-cache",
             "--zero-copy",
             "--json",
@@ -423,9 +439,9 @@ fn build_shares_zero_copy_artifacts_across_worktrees_and_enforces_stage2_dep_inv
 
     // 3c. Concurrent parallel builds across two fresh sibling worktrees (`wt_c` and `wt_d`)
     //     hitting the shared `<git-common-dir>/gitpulse/build-cache` simultaneously.
-    let wt_c = tmp.path().join("wt-lane-c");
-    let wt_d = tmp.path().join("wt-lane-d");
-    for (br, dir) in [("agent/lane-c", &wt_c), ("agent/lane-d", &wt_d)] {
+    let wt_c = tmp.path().join("anchor.agent-lane-c");
+    let wt_d = tmp.path().join("anchor.agent-lane-d");
+    for br in ["agent/lane-c", "agent/lane-d"] {
         run_cli_json_ok(
             &home,
             &[
@@ -434,8 +450,6 @@ fn build_shares_zero_copy_artifacts_across_worktrees_and_enforces_stage2_dep_inv
                 anchor_str,
                 "--branch",
                 br,
-                "--target",
-                dir.to_str().unwrap(),
                 "--no-cache",
                 "--zero-copy",
                 "--json",
@@ -688,8 +702,10 @@ fn build_caches_build_rs_include_out_dir_and_proc_macro_while_invalidating_runti
     fs::remove_dir_all(real_anchor.join("target")).unwrap();
 
     // Create Worktree B (`real-wt-b` accessed via symlink `sym-wt-b`) with `--no-cache`.
+    // Its own place would carry the anchor's name, which the dep-info below must not.
     let real_wt_b = tmp.path().join("real-wt-b");
-    run_cli_json_ok(
+    let gate = allowing_gate(tmp.path());
+    run_cli_json_ok_with(
         &home,
         &[
             "create",
@@ -703,6 +719,7 @@ fn build_caches_build_rs_include_out_dir_and_proc_macro_while_invalidating_runti
             "--zero-copy",
             "--json",
         ],
+        &[(GATE, &gate)],
     );
     #[cfg(unix)]
     let wt_b = {

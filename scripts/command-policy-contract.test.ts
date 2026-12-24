@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { readCommandsSource } from "./commands-source";
 
@@ -88,7 +89,16 @@ describe("native mutation policy contract", () => {
     const start = source.indexOf("fn guard_argv(");
     expect(start).toBeGreaterThanOrEqual(0);
     const body = source.slice(start, source.indexOf("\n}\n", start));
-    expect(body).toContain("guard(repo_path, &argv.full())");
+    expect(body).toContain("app_route().guard(repo_path, argv)");
+    // The route judges the whole line and turns a refusal into an error.
+    const route = readFileSync("src-tauri/src/harness/host_route.rs", "utf8");
+    const at = route.indexOf("pub(crate) fn guard(\n");
+    expect(at).toBeGreaterThanOrEqual(0);
+    const judged = route.slice(at, route.indexOf("\n    }\n", at));
+    expect(judged).toMatch(
+      /let verdict = super::judge_marked\(\s*repo_path,\s*argv\.root\(repo_path\)\?,\s*&argv\.full\(\),/,
+    );
+    expect(judged).toContain("super::gated(verdict)");
   });
 
   it("keeps the background delegate a real gate call", () => {

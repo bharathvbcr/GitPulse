@@ -228,6 +228,7 @@ pub(crate) fn capture_command_with_env(
     home: Option<&std::ffi::OsStr>,
     source: PathSource,
 ) -> Result<CapturedOutput, CommandError> {
+    crate::repository_trust::contained::before_program(program, args, cwd)?;
     let cmd = build_capture_command_in(program, args, cwd, extra_env, path_var, home, source);
 
     let out = run_bounded(cmd, program, timeout, None)?.require_complete(program)?;
@@ -1271,6 +1272,40 @@ pub(crate) fn with_forced_spawn_failure_of<T>(arg: &str, body: impl FnOnce() -> 
         FORCED_FAILURE_ARG.with(|slot| *slot.borrow_mut() = previous);
     });
     body()
+}
+
+/// The refusals a test forced on this thread, for a worker that spawns on its
+/// behalf ([`super::read_cancel::CallerScope`] carries them). Without this a
+/// test that refuses a spawn would see the pool run it.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(super) struct ForcedFailures {
+    all: bool,
+    deferral: bool,
+    arg: Option<String>,
+}
+
+#[cfg(test)]
+impl ForcedFailures {
+    pub(super) fn capture() -> Self {
+        Self {
+            all: FORCE_SPAWN_FAILURE.get(),
+            deferral: FORCE_DEFERRAL.get(),
+            arg: FORCED_FAILURE_ARG.with(|slot| slot.borrow().clone()),
+        }
+    }
+
+    fn install(&self) {
+        FORCE_SPAWN_FAILURE.set(self.all);
+        FORCE_DEFERRAL.set(self.deferral);
+        FORCED_FAILURE_ARG.with(|slot| slot.borrow_mut().clone_from(&self.arg));
+    }
+
+    pub(super) fn run<T>(&self, body: impl FnOnce() -> T) -> T {
+        let _restore = std::mem::DropGuard::new(Self::capture(), |previous| previous.install());
+        self.install();
+        body()
+    }
 }
 
 /// True while this thread is inside [`with_forced_spawn_failure`] or

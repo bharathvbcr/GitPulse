@@ -406,6 +406,15 @@ function markerAlive(marker: BufferMarker | null): marker is BufferMarker {
   return Boolean(marker && !marker.isDisposed && marker.line >= 0);
 }
 
+/** The row above `marker`, wherever that goes. */
+function rowAbove(marker: BufferMarker): BufferMarker {
+  return {
+    get line() { return Math.max(-1, marker.line - 1); },
+    get isDisposed() { return marker.isDisposed; },
+    dispose: () => marker.dispose(),
+  };
+}
+
 function disposeBlock(block: InternalBlock): void {
   block.promptMarker.dispose();
   block.outputStartMarker?.dispose();
@@ -512,7 +521,10 @@ export function createCommandBlockTracker(maxBlocks = MAX_COMMAND_BLOCKS): Comma
           target = pushPrompt(promptCopy);
         }
         target.outputStartMarker?.dispose();
-        target.outputStartMarker = marker;
+        // The block's `outputStartLine` is the command's last row. zsh, bash and fish print this mark after
+        // Enter, on the row below it, which is the output's first; taken as it is, that row would be read,
+        // and run again, as part of the command.
+        target.outputStartMarker = marker.line > target.promptMarker.line ? rowAbove(marker) : marker;
         target.startedAtMs = Number.isFinite(nowMs) ? nowMs : null;
         target.durationMs = null;
         target.running = true;
@@ -680,15 +692,38 @@ export function formatCommandDuration(durationMs: number): string {
   return `${mins}m ${secs}s`;
 }
 
+/** Characters that act, show nothing, or look like a plain space and are none. */
+const UNSEEN_RE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]|(?! )\p{Zs}/u;
+
+/**
+ * Whether text read from the screen may stand on a new shell's command line, for the person to read and
+ * send. The screen does not say what of it was the command: a prompt of two lines looks like a command of
+ * two, and a `>` like the shell's own. So more than one line is refused, never cut.
+ */
+export function planCommandInsert(text: string, cut = false): { text: string } | { refused: string } {
+  const command = text.trim();
+  if (!command) return { refused: "Select a command or run a shell command first." };
+  if (/[\r\n\u2028\u2029]/.test(command)) return { refused: "This is more than one line, and it can't be told from the screen which of it is the command. Nothing was inserted; use Copy instead." };
+  if (UNSEEN_RE.test(command)) return { refused: "This holds characters that can't be seen. Nothing was inserted; use Copy instead." };
+  if (cut || command.length >= MAX_COMMAND_LINE_CHARS) return { refused: "This is too long to be read back whole from the screen. Nothing was inserted; use Copy instead." };
+  return { text: command };
+}
+
+/** {@link readBlockCommand} without the word whether it is whole. */
+export function extractBlockCommand(...from: Parameters<typeof readBlockCommand>): string {
+  return readBlockCommand(...from).command;
+}
+
 /**
  * Extracts the executed command string from the prompt block (`promptLine..outputStartLine`),
- * stripping standard shell prompt prefixes when present.
+ * stripping standard shell prompt prefixes when present. `cut`: some of it is missing.
  */
-export function extractBlockCommand(
+export function readBlockCommand(
   buffer: ReadableTerminalBuffer,
   block: { promptLine: number; outputStartLine: number | null },
-): string {
-  if (block.promptLine < 0 || block.promptLine >= buffer.length) return "";
+): { command: string; cut: boolean } {
+  if (block.promptLine < 0 || block.promptLine >= buffer.length) return { command: "", cut: false };
+  let cut = false;
   const end = Math.min(
     buffer.length - 1,
     block.outputStartLine !== null && block.outputStartLine >= block.promptLine
@@ -698,7 +733,7 @@ export function extractBlockCommand(
   const parts: string[] = [];
   for (let y = block.promptLine; y <= end; y++) {
     const row = buffer.getLine(y);
-    if (!row) continue;
+    if (!row) { cut = true; continue; }
     const nextRow = y + 1 <= end ? buffer.getLine(y + 1) : undefined;
     const text = row.translateToString(!nextRow?.isWrapped);
     if (row.isWrapped && parts.length > 0) {
@@ -706,11 +741,11 @@ export function extractBlockCommand(
     } else {
       parts.push(text);
     }
-    if (parts.join("\n").length >= MAX_COMMAND_LINE_CHARS) break;
+    if (parts.join("\n").length >= MAX_COMMAND_LINE_CHARS) { cut = true; break; }
   }
-  if (parts.length === 0) return "";
+  if (parts.length === 0) return { command: "", cut };
   parts[0] = parts[0].replace(SHELL_PROMPT_PREFIX_RE, "");
-  return parts.join("\n").trim().slice(0, MAX_COMMAND_LINE_CHARS);
+  return { command: parts.join("\n").trim().slice(0, MAX_COMMAND_LINE_CHARS), cut };
 }
 
 export interface FailedCommandAgentContext {

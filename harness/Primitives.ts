@@ -5,6 +5,7 @@ import "../src/app.css";
 import { mount, tick } from "svelte";
 import PrimitivesHost from "./PrimitivesHost.svelte";
 import { createChecks } from "./checks";
+import { checkRaceConsent } from "./raceConsentChecks";
 
 /**
  * The shared primitives (Toggle, Slider, Dialog) as real DOM. Vitest never runs
@@ -292,6 +293,8 @@ export async function checkPrimitives() {
     const lockedOutro = await closeBy(() => q("#locked-finish").click());
     check("locked: only its own footer button closes it, with both outros, and focus returns", () =>
       !dialog() && lockedOutro.scrim && lockedOutro.card && active() === locked.opener);
+
+    await checkRaceConsent({ check, waitFor, q });
 
     check("no animation is left running when the page is done", () => finiteAnimations().length === 0);
   } catch (error) {

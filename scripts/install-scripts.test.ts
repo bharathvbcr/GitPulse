@@ -178,11 +178,35 @@ fi
   return { root, binDir, serverDir, prefixDir, cfgDir, verifierLog, manifestLog };
 }
 
-describe("distribution/install.sh (lockfile suite meta-installer)", () => {
-  it("passes POSIX sh syntax check and prints suite-lock.json + Sigstore bundle URLs on --dry-run", () => {
+describe("distribution/install.sh on any host with sh", () => {
+  it("passes POSIX sh syntax check", () => {
     const syntax = spawnSync("sh", ["-n", installShPath], { encoding: "utf8" });
     expect(syntax.status, syntax.stderr).toBe(0);
+  });
 
+  it("refuses Git Bash on Windows and names install.ps1 instead", () => {
+    const fakeBin = mkdtempSync(path.join(tmpdir(), "waylode-fake-uname-"));
+    try {
+      const env = { ...process.env };
+      if (process.platform !== "win32") {
+        // Git Bash on Windows answers this itself; elsewhere a stand-in does.
+        writeFileSync(path.join(fakeBin, "uname"), "#!/bin/sh\necho MINGW64_NT-10.0-26100\n", { mode: 0o755 });
+        env.PATH = `${fakeBin}${path.delimiter}${process.env.PATH}`;
+      }
+      const res = spawnSync("sh", [installShPath, "--version", "v1.2.3", "--dry-run"], { encoding: "utf8", env });
+      expect(res.status, res.stdout + res.stderr).toBe(1);
+      expect(res.stderr).toContain("unsupported OS 'MINGW");
+      expect(res.stderr).toContain("distribution/install.ps1");
+    } finally {
+      rmSync(fakeBin, { recursive: true, force: true });
+    }
+  });
+});
+
+// install.sh refuses Windows (tested above), where install.ps1 installs the
+// suite, so nothing past its OS check can run there.
+describe.skipIf(process.platform === "win32")("distribution/install.sh (lockfile suite meta-installer)", () => {
+  it("prints suite-lock.json + Sigstore bundle URLs on --dry-run", () => {
     const dryRun = spawnSync("sh", [installShPath, "--version", "v1.2.3", "--dry-run"], { encoding: "utf8" });
     expect(dryRun.status, dryRun.stderr).toBe(0);
     expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/GitPulse/releases/download/v1.2.3/suite-lock.json");
@@ -245,6 +269,61 @@ describe("distribution/install.sh (lockfile suite meta-installer)", () => {
       rmSync(env.root, { recursive: true, force: true });
     }
   });
+
+  it("saves the channel where Waylode reads it, and a reinstall that names none keeps the choice", () => {
+    const env = makeFakeEnv({ version: "v1.5.0-beta.2", verifier: "cosign-ok" });
+    try {
+      const install = (...channel: string[]) =>
+        spawnSync("/bin/sh", [installShPath, ...channel, "--version", "v1.5.0-beta.2", "--prefix", env.prefixDir], {
+          encoding: "utf8",
+          // No WAYLODE_CONFIG_DIR: this is about the folder a real install picks.
+          env: { PATH: env.binDir, HOME: env.root, TMPDIR: env.root },
+        });
+      // The same folders as config_dir() in src-tauri/src/path_layout.rs.
+      const configDir =
+        process.platform === "darwin"
+          ? path.join(env.root, "Library", "Application Support", "Waylode")
+          : path.join(env.root, ".config", "waylode");
+      const saved = () => JSON.parse(readFileSync(path.join(configDir, "channel.json"), "utf8")) as unknown;
+
+      const first = install("--channel", "preview");
+      expect(first.status, first.stdout + first.stderr).toBe(0);
+      expect(saved()).toEqual({ channel: "oss-beta" });
+
+      const again = install();
+      expect(again.status, again.stdout + again.stderr).toBe(0);
+      expect(saved()).toEqual({ channel: "oss-beta" });
+
+      const switched = install("--channel", "stable");
+      expect(switched.status, switched.stdout + switched.stderr).toBe(0);
+      expect(saved()).toEqual({ channel: "oss-stable" });
+    } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("never moves a Labs install off its channel, and honours WAYLODE_HOME", () => {
+    const env = makeFakeEnv({ version: "v1.5.0-beta.2", verifier: "cosign-ok" });
+    try {
+      const home = path.join(env.root, "waylode-home");
+      const file = path.join(home, "config", "channel.json");
+      mkdirSync(path.dirname(file), { recursive: true });
+      for (const labs of ["labs-beta", "labs", "preview"]) {
+        const before = JSON.stringify({ channel: labs });
+        writeFileSync(file, before);
+        const res = spawnSync(
+          "/bin/sh",
+          [installShPath, "--channel", "stable", "--version", "v1.5.0-beta.2", "--prefix", env.prefixDir],
+          { encoding: "utf8", env: { PATH: env.binDir, HOME: env.root, WAYLODE_HOME: home, TMPDIR: env.root } },
+        );
+        expect(res.status, res.stdout + res.stderr).toBe(0);
+        expect(readFileSync(file, "utf8")).toBe(before);
+        expect(res.stdout).toContain("Kept the Labs update channel");
+      }
+    } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("resolves the latest stable release from update-channels/stable.json when --version is omitted", () => {
     const env = makeFakeEnv({
@@ -597,5 +676,10 @@ describe("distribution/install.ps1 (lockfile suite meta-installer)", () => {
     expect(ps1).toContain('"bharathvbcr/waylode-releases"');
     expect(ps1).toContain('$PersistedChannel = if ($Channel -eq "preview") { "oss-beta" } else { "oss-stable" }');
     expect(ps1).toContain('$ChannelJson = "{`"channel`":`"$PersistedChannel`"}`n"');
+    // Where Waylode reads it on Windows, and without the mark 5.1's UTF8 adds.
+    expect(ps1).toContain('Join-Path $env:APPDATA "Waylode"');
+    expect(ps1).toContain('Join-Path $env:WAYLODE_HOME "config"');
+    expect(ps1).toContain('if ($SavedChannel -match "labs|preview")');
+    expect(ps1).toContain("[System.IO.File]::WriteAllText($ChannelFile, $ChannelJson)");
   });
 });

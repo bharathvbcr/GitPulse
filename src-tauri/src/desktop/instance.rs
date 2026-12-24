@@ -677,13 +677,24 @@ impl Ack {
 pub struct Paths {
     pub lock: PathBuf,
     pub socket: PathBuf,
+    /// Folders where an earlier build of this profile's app keeps its lock,
+    /// and its mailbox beside it.
+    pub earlier: Vec<PathBuf>,
 }
 
 impl Paths {
+    /// The mailbox is in `dir`; so is the lock, except in the person's own
+    /// profile on Linux (`path_layout::lock_dir`).
     pub fn in_dir(dir: &Path) -> Self {
+        let own = crate::path_layout::runtime_dir();
+        let mut locks = crate::path_layout::owner_lock_dirs(dir, own, "").into_iter();
         Self {
-            lock: dir.join(LOCK_FILE),
+            lock: locks
+                .next()
+                .unwrap_or_else(|| dir.to_path_buf())
+                .join(LOCK_FILE),
             socket: dir.join(SOCKET_FILE),
+            earlier: locks.collect(),
         }
     }
 
@@ -691,6 +702,38 @@ impl Paths {
     /// lock still decides ownership; only forwarding is lost.
     fn socket_fits(&self) -> bool {
         self.socket.as_os_str().len() <= crate::local_socket::max_path_bytes()
+    }
+
+    /// The answer when a build that locks in one of [`Self::earlier`] is
+    /// running: it owns the profile although the lock of this one was free.
+    fn earlier_owner(&self) -> Option<Claim> {
+        self.earlier.iter().find_map(|dir| {
+            let owner = match crate::daemon_lock::running_named(dir, LOCK_FILE) {
+                Ok(None) => return None,
+                Ok(Some(owner)) => owner,
+                Err(reason) => return Some(Claim::Unavailable(reason)),
+            };
+            let there = Self {
+                lock: dir.join(LOCK_FILE),
+                socket: dir.join(SOCKET_FILE),
+                earlier: Vec::new(),
+            };
+            let reason = if there.socket_fits() {
+                match Secondary::connect(&there.socket) {
+                    Ok(secondary) => return Some(Claim::Secondary(secondary)),
+                    Err(Reach::Incompatible { reason, .. } | Reach::Unreachable(reason)) => reason,
+                }
+            } else {
+                "its mailbox path is too long to reach".to_string()
+            };
+            Some(Claim::Blocked {
+                pid: owner.pid,
+                reason: format!(
+                    "an earlier version holds {}: {reason}",
+                    there.lock.display()
+                ),
+            })
+        })
     }
 }
 
@@ -730,6 +773,12 @@ pub fn claim(dir: &Path, deadline: Duration) -> Claim {
         }
     };
     let paths = Paths::in_dir(&dir);
+    if let Some(Err(error)) = paths.lock.parent().map(std::fs::create_dir_all) {
+        return Claim::Unavailable(format!(
+            "cannot create the folder of {}: {error}",
+            paths.lock.display()
+        ));
+    }
     let started = Instant::now();
     loop {
         let file = match open_lock(&paths.lock) {
@@ -766,7 +815,12 @@ pub fn claim(dir: &Path, deadline: Duration) -> Claim {
                         Err(Reach::Unreachable(_)) => {}
                     }
                 }
-                return Claim::Primary(Primary::start(file, paths));
+                match paths.earlier_owner() {
+                    None => return Claim::Primary(Primary::start(file, paths)),
+                    // It may be starting or quitting, as below.
+                    Some(Claim::Blocked { .. }) if started.elapsed() < deadline => {}
+                    Some(claim) => return claim,
+                }
             }
             Ok(false) => {
                 if !paths.socket_fits() {

@@ -511,7 +511,9 @@ jobs:
               fi
               curl -fsSL -o "$zip_path" "https://msedgedriver.microsoft.com/${latest_ver}/edgedriver_win64.zip"
             fi
-            unzip -oq "$zip_path" msedgedriver.exe -d "$driver_dir"
+            # Git Bash on the runner has no unzip, and its GNU tar cannot read
+            # zip. Windows' own bsdtar can, by full path and with Win32 paths.
+            "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$zip_path")" -C "$(cygpath -w "$driver_dir")" msedgedriver.exe
             rm -f "$zip_path"
             matched_ver="$("$driver_dir/msedgedriver.exe" --version | grep -Eo '[0-9]+(\.[0-9]+){3}' | head -n 1 || true)"
             matched_major="${matched_ver%%.*}"

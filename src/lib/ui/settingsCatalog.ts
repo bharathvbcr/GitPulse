@@ -381,6 +381,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "terminal gpu webgl hardware acceleration renderer rendering draw cpu performance glitch shell console",
   },
   {
+    id: "terminal-rust-engine",
+    section: "appearance",
+    label: "Rust terminal engine",
+    keywords: "terminal rust engine xterm renderer worker thread smooth scrolling fast memory performance shell console",
+  },
+  {
     id: "terminal-smooth-wheel",
     section: "appearance",
     label: "Smooth mouse-wheel scrolling",
@@ -827,6 +833,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Check now",
     keywords: "update manual check release version now",
   },
+  {
+    id: "licences",
+    section: "updates",
+    label: "Open-source licences",
+    keywords: "about notice notices credits third-party licence licenses license mit apache tern xterm tauri copyright",
+  },
 ];
 
 export const SECTION_RESET_FIELDS: Partial<
@@ -885,6 +897,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalAgentComposer",
     "terminalSmoothWheel",
     "terminalGpu",
+    "terminalRustEngine",
     "terminalScreenReader",
   ],
   graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
@@ -916,7 +929,7 @@ export function isSectionModified(
         !prefs.statusBarWidgets.manvi
       );
     case "terminal":
-      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu;
+      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu || !prefs.terminalRustEngine;
     case "appearance":
       return (
         prefs.accent !== "blue" ||

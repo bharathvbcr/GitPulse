@@ -29,6 +29,16 @@ use waylode_lib::procguard::LockedSpawn;
 pub mod env;
 use std::process::Command;
 
+/// Waits until a session's output, as `terminal-output` events brought it, is `done`.
+///
+/// Call it after the session's exit, before looking at the output. Tauri hands an
+/// event that is emitted while another one is being handled to the listeners later,
+/// so with `OutputSink::events` the last output can come right after the exit. A view
+/// is sent its output through a channel, where the exit is always last.
+pub fn output_arrived(done: impl FnMut() -> bool) -> bool {
+    env::wait_until(std::time::Duration::from_secs(20), done)
+}
+
 /// Lifts the spawn rate cap for this test process, so a fixture that reaches
 /// the library's git gate is not deferred by it.
 ///

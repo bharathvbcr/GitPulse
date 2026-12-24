@@ -107,18 +107,19 @@ fn parse(argv: &[String]) -> Parsed {
 }
 
 fn main() {
+    // From the per-user spawn budget every GitPulse process shares, before any
+    // spawn builds the gate. It only records the choice: the budget file is
+    // opened by the first gated spawn, which the egress bridge never makes.
+    waylode_lib::engine::process::run_process_with_shared_spawn_budget();
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    // Run the in-sandbox egress bridge BEFORE touching host logs, spawn budget
-    // state, or daemon signal handlers so it executes cleanly inside a
-    // read-only `bwrap --unshare-net` sandbox.
+    // Run the in-sandbox egress bridge BEFORE touching host logs or daemon
+    // signal handlers so it executes cleanly inside a read-only
+    // `bwrap --unshare-net` sandbox.
     if argv.first().map(String::as_str)
         == Some(waylode_lib::isolation::egress_bridge::EGRESS_BRIDGE_SUBCOMMAND)
     {
         std::process::exit(waylode_lib::isolation::egress_bridge::run_cli(&argv[1..]));
     }
-    // From the per-user spawn budget every GitPulse process shares, before any
-    // spawn builds the gate.
-    waylode_lib::engine::process::run_process_with_shared_spawn_budget();
     waylode_lib::logging::init();
     waylode_lib::logging::install_panic_hook();
     // Two descriptors per terminal, for every terminal the user has open.
@@ -183,6 +184,12 @@ fn run_connect(_dir: Option<std::path::PathBuf>, _idle_exit: Option<Duration>) -
     eprintln!("waylode-ptyd: this platform has no terminal host; terminals stay in the app");
     2
 }
+
+/// The test home, set up before `main`: this target links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[cfg(test)]
+#[path = "../test_support/env.rs"]
+mod hermetic_env;
 
 #[cfg(test)]
 mod tests {

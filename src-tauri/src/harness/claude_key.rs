@@ -100,7 +100,7 @@ const SETUP_TOKEN: Item<'static> = Item {
     validate: validate_setup_token,
 };
 /// `security`'s exit status for "no such item".
-const NOT_FOUND: i32 = 44;
+const NOT_FOUND: i32 = super::absence_memo::SECURITY_NOT_FOUND;
 /// Long enough for a person to answer a Keychain unlock prompt; a locked
 /// keychain otherwise blocks the call until someone does.
 const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -258,8 +258,9 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     Ok(token)
 }
 
-/// The program and item store of the login Keychain (macOS) or the headless
-/// Linux FD / sealed-file store, or `None` when unavailable.
+/// The program and item store of the login Keychain (macOS) or the headless FD /
+/// sealed-file store, or `None` when unavailable. Windows has neither: its FD and
+/// sealed-file readers refuse, so no headless source is ever found there.
 fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)> {
     #[cfg(target_os = "macos")]
     {
@@ -278,7 +279,7 @@ fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>
             Arc::new(crate::secitem::SecItems),
         ))
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = cap;
         if crate::headless_credentials::has_headless_claude_source() {
@@ -289,11 +290,6 @@ fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>
         } else {
             None
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = cap;
-        None
     }
 }
 
@@ -339,6 +335,11 @@ pub(crate) struct Keychain {
     program: Option<PathBuf>,
     items: Arc<dyn GenericPasswords>,
     broker: Option<crate::cred_broker::BrokerClient>,
+    /// Legacy items `security` recently said are not there, so presence
+    /// checks do not spawn it again for each one
+    /// ([`super::absence_memo::AbsenceMemo`]). The system Keychain shares the
+    /// process-wide memo; a test Keychain has none unless it asks for one.
+    absent: Option<Arc<super::absence_memo::AbsenceMemo>>,
 }
 
 impl Keychain {
@@ -350,7 +351,6 @@ impl Keychain {
     /// also authorized for read-only broker lookups without relaxing desktop
     /// `KEY_OWNER` gating.
     pub(crate) fn system() -> Result<Self, String> {
-        #[cfg(unix)]
         if crate::cred_broker::is_configured() {
             return Self::system_broker(
                 crate::cred_broker::is_authorized_reader(),
@@ -358,7 +358,9 @@ impl Keychain {
             );
         }
         let cap = key_owner_capability();
-        Self::system_as(cap != OWNER_NONE, || system_backend(cap))
+        let mut keychain = Self::system_as(cap, || system_backend(cap))?;
+        keychain.absent = Some(super::absence_memo::AbsenceMemo::shared());
+        Ok(keychain)
     }
 
     fn system_broker(
@@ -372,6 +374,7 @@ impl Keychain {
             program: None,
             items: Arc::new(BrokerPlaceholderItems),
             broker: Some(client),
+            absent: None,
         })
     }
 
@@ -379,14 +382,14 @@ impl Keychain {
     /// test can ask as a non-owner or as the owner without the process-wide
     /// flag. `backend` is not called for a refusal.
     fn system_as(
-        owner: bool,
+        cap: u8,
         backend: impl FnOnce() -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)>,
     ) -> Result<Self, String> {
-        if !owner {
+        if cap == OWNER_NONE {
             return Err(NOT_OWNER.into());
         }
         #[cfg(target_os = "macos")]
-        if key_owner_capability() != OWNER_HEADLESS {
+        if cap != OWNER_HEADLESS {
             if let Some(why) = super::login_keychain::refusal() {
                 return Err(format!(
                     "The Claude API key cannot use the login Keychain: {why}"
@@ -400,6 +403,7 @@ impl Keychain {
             program,
             items,
             broker: None,
+            absent: None,
         })
     }
 
@@ -411,13 +415,15 @@ impl Keychain {
         program: PathBuf,
         items: Arc<dyn GenericPasswords>,
     ) -> Result<Self, String> {
-        Self::system_as(owner, || Some((Some(program), items)))
+        let cap = if owner { OWNER_DESKTOP } else { OWNER_NONE };
+        Self::system_as(cap, || Some((Some(program), items)))
     }
 
     /// Headless system Keychain constructor for tests (no legacy `security` binary).
     #[cfg(all(test, unix))]
     pub(crate) fn system_headless_for_test(owner: bool) -> Result<Self, String> {
-        Self::system_as(owner, || {
+        let cap = if owner { OWNER_HEADLESS } else { OWNER_NONE };
+        Self::system_as(cap, || {
             if crate::headless_credentials::has_headless_claude_source() {
                 Some((
                     None,
@@ -435,6 +441,38 @@ impl Keychain {
             program: Some(program),
             items,
             broker: None,
+            absent: None,
+        }
+    }
+
+    /// [`Self::at`] sharing `memo`, as the system Keychain shares the
+    /// process-wide one.
+    #[cfg(all(test, unix))]
+    pub(crate) fn at_with_memo(
+        program: PathBuf,
+        items: Arc<dyn GenericPasswords>,
+        memo: Arc<super::absence_memo::AbsenceMemo>,
+    ) -> Self {
+        Self {
+            absent: Some(memo),
+            ..Self::at(program, items)
+        }
+    }
+
+    /// Whether `security` recently said `service`'s item is not there.
+    fn known_absent(&self, item: Item<'_>, service: &str) -> bool {
+        match (&self.absent, &self.program) {
+            (Some(memo), Some(program)) => {
+                memo.is_absent(program, service, item.account, std::time::Instant::now())
+            }
+            _ => false,
+        }
+    }
+
+    /// Remembers that `security` said `service`'s item is not there.
+    fn note_absent(&self, item: Item<'_>, service: &str) {
+        if let (Some(memo), Some(program)) = (&self.absent, &self.program) {
+            memo.record_absent(program, service, item.account, std::time::Instant::now());
         }
     }
 
@@ -569,6 +607,9 @@ impl Keychain {
                     None => return Ok(None),
                 }
             } else {
+                if self.known_absent(item, service) {
+                    return Ok(None);
+                }
                 let (ok, stdout, stderr, code) = self.run_with_code(
                     &[
                         "find-generic-password",
@@ -582,6 +623,7 @@ impl Keychain {
                     "",
                 )?;
                 if code == NOT_FOUND {
+                    self.note_absent(item, service);
                     return Ok(None);
                 }
                 if !ok {
@@ -648,12 +690,16 @@ impl Keychain {
                 format!("Could not check the {} in the Keychain: {e}", item.what).into()
             });
         }
+        if self.known_absent(item, service) {
+            return Ok(false);
+        }
         let (ok, _, stderr, code) = self.run_with_code(
             &["find-generic-password", "-s", service, "-a", item.account],
             None,
             "",
         )?;
         if code == NOT_FOUND {
+            self.note_absent(item, service);
             return Ok(false);
         }
         if !ok {
@@ -703,12 +749,15 @@ impl Keychain {
                 format!("Could not remove the {} from the Keychain: {e}", item.what).into()
             });
         }
+        // A remove always asks `security`, whatever the memo says: a person
+        // removing their key must not have an old item come back.
         let (ok, _, stderr, code) = self.run_with_code(
             &["delete-generic-password", "-s", service, "-a", item.account],
             None,
             "",
         )?;
         if ok || code == NOT_FOUND {
+            self.note_absent(item, service);
             Ok(())
         } else {
             Err(format!(
@@ -1020,7 +1069,7 @@ exit 2
     #[cfg(target_os = "macos")]
     #[test]
     fn the_system_keychain_is_refused_under_a_home_that_is_not_the_accounts() {
-        let error = Keychain::system_as(true, || panic!("the backend must not be built"))
+        let error = Keychain::system_as(OWNER_DESKTOP, || panic!("the backend must not be built"))
             .err()
             .expect("the login Keychain must not be asked under a foreign HOME");
         assert!(error.contains("not the account's home"), "{error}");
@@ -1518,14 +1567,33 @@ exit 2
             "only lib.rs's run() may declare the owner"
         );
 
+        // `run()` is the app's entry point and hands over to
+        // `run_with_extension`, the same start for an edition with its own
+        // extension. The declaration sits there, once.
         let lib = std::fs::read_to_string(src.join("lib.rs")).unwrap();
-        let run = lib.find("pub fn run()").expect("lib.rs defines run()");
-        let end = lib[run..].find("\n}\n").expect("run() ends") + run;
-        let at = lib.find(&call).unwrap();
+        let body = |start: &str| {
+            let from = lib
+                .find(start)
+                .unwrap_or_else(|| panic!("lib.rs defines {start}"));
+            let end = lib[from..].find("\n}\n").expect("the function ends") + from;
+            &lib[from..end]
+        };
+        let entry = ["run_with_", "extension"].concat();
+        assert!(body("pub fn run()").contains(&format!("{entry}(")));
+        assert_eq!(lib.matches(&call).count(), 1);
         assert!(
-            run < at && at < end,
-            "the declaration must sit inside run()"
+            body(&format!("pub fn {entry}")).contains(&call),
+            "the declaration must sit inside the app's start"
         );
+        // So nothing but the app may start it either: a headless binary that
+        // called it would become the owner.
+        let starters: Vec<String> = files
+            .iter()
+            .filter(|path| path.file_name().is_some_and(|n| n != "claude_key.rs"))
+            .filter(|path| std::fs::read_to_string(path).unwrap().contains(&entry))
+            .map(|path| path.strip_prefix(&src).unwrap().display().to_string())
+            .collect();
+        assert_eq!(starters, ["lib.rs"], "only run() may start the app");
     }
 
     /// A non-owner is refused before the item store or `security` is touched,
@@ -1621,7 +1689,7 @@ exit 2
     /// while refusing non-owners with `NOT_OWNER`.
     #[test]
     fn headless_provider_loads_claude_key_and_setup_token_from_fd_and_sealed_file() {
-        let _guard = crate::test_support::env::env_serial();
+        let serial = crate::test_support::env::env_serial();
         crate::headless_credentials::reset_fd_secrets_for_test();
 
         // Non-owner is refused even when FD secrets are seeded.
@@ -1661,7 +1729,8 @@ exit 2
         )
         .unwrap();
         std::fs::set_permissions(&keyfile, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::env::set_var(crate::headless_credentials::CREDENTIALS_FILE_ENV, &keyfile);
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::headless_credentials::CREDENTIALS_FILE_ENV, &keyfile);
         let kc2 =
             Keychain::system_headless_for_test(true).expect("0600 sealed file should succeed");
         assert_eq!(kc2.load(), Ok(Some(KEY.to_string())));
@@ -1669,7 +1738,96 @@ exit 2
             kc2.load_setup_token(None).unwrap().map(|s| s.to_string()),
             Some(SETUP_TOKEN_VALUE.to_string())
         );
-        std::env::remove_var(crate::headless_credentials::CREDENTIALS_FILE_ENV);
         crate::headless_credentials::reset_fd_secrets_for_test();
+    }
+
+    fn memo(ttl: Duration) -> Arc<crate::harness::absence_memo::AbsenceMemo> {
+        Arc::new(crate::harness::absence_memo::AbsenceMemo::new(ttl))
+    }
+
+    /// With no key saved anywhere every legacy name answers "not found", and
+    /// each presence check used to spawn `security` once per name: 26k spawns
+    /// in one session drained the spawn budget git shares. The system Keychain
+    /// is rebuilt on every call, so the memo must hold across instances.
+    #[test]
+    fn repeated_presence_checks_ask_security_once_per_legacy_item() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let program = dir.path().join("security");
+        let (_, mem) = fake_security(dir.path());
+        let shared = memo(Duration::from_secs(300));
+        for _ in 0..10 {
+            let keychain = Keychain::at_with_memo(program.clone(), mem.clone(), shared.clone());
+            assert_eq!(keychain.item_exists(), Ok(false));
+            assert_eq!(keychain.present(), Ok(false));
+            assert_eq!(keychain.load(), Ok(None));
+            assert_eq!(keychain.setup_token_present(None), Ok(false));
+            assert!(keychain.load_setup_token(None).unwrap().is_none());
+        }
+        let asked = argv(dir.path());
+        assert_eq!(
+            asked.lines().count(),
+            LEGACY_SERVICES.len() + LEGACY_SETUP_TOKEN_SERVICES.len(),
+            "each legacy item must be asked about once, not once per check:\n{asked}"
+        );
+    }
+
+    /// Only "not found" is remembered. A failure (a locked keychain, a refused
+    /// spawn) is an error every time it happens, never a remembered "no key".
+    #[test]
+    fn a_failed_lookup_is_not_remembered_as_absent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let argv_path = dir.path().join("argv");
+        let program = dir.path().join("security");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho locked >&2\nexit 51\n",
+                argv_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shared = memo(Duration::from_secs(300));
+        let keychain =
+            Keychain::at_with_memo(program, Arc::new(MemItems::default()), shared.clone());
+        assert!(keychain.item_exists().is_err());
+        assert!(keychain.item_exists().is_err());
+        assert!(keychain.setup_token_present(None).is_err());
+        assert_eq!(argv(dir.path()).lines().count(), 3);
+        assert_eq!(shared.len(), 0, "a failure must not be stored as absence");
+    }
+
+    /// An item `security` makes after the app found none is seen once the
+    /// remembered answer is older than the TTL (zero here).
+    #[test]
+    fn an_item_that_appears_is_found_once_the_answer_expires() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_, mem) = fake_security(dir.path());
+        let keychain =
+            Keychain::at_with_memo(dir.path().join("security"), mem, memo(Duration::ZERO));
+        assert_eq!(keychain.item_exists(), Ok(false));
+        std::fs::write(dir.path().join("item-v2"), KEY).unwrap();
+        assert_eq!(keychain.item_exists(), Ok(true));
+        assert_eq!(keychain.load(), Ok(Some(KEY.to_string())));
+    }
+
+    /// Removing a key always asks `security`, whatever was remembered: an old
+    /// item must not survive Remove because an earlier check found none.
+    #[test]
+    fn remove_never_trusts_a_remembered_absence() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_, mem) = fake_security(dir.path());
+        let keychain = Keychain::at_with_memo(
+            dir.path().join("security"),
+            mem,
+            memo(Duration::from_secs(300)),
+        );
+        assert_eq!(keychain.item_exists(), Ok(false));
+        std::fs::write(dir.path().join("item-v2"), KEY).unwrap();
+        keychain.delete().unwrap();
+        assert!(
+            !dir.path().join("item-v2").exists(),
+            "the old item must be removed"
+        );
     }
 }

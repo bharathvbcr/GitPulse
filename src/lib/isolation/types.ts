@@ -161,6 +161,6 @@ export interface HostResignPushResult {
   previous_sha: string;
   resigned_sha: string;
   commits_resigned: number;
-  pushed_remote?: string;
-  pushed_ref?: string;
+  pushed_remote: string | null;
+  pushed_ref: string | null;
 }

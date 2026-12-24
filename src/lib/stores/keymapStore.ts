@@ -575,6 +575,34 @@ function mergeMissingDefaults(keys: UserKeysConfig, preset: KeymapPresetId): Use
   return next;
 }
 
+/**
+ * Defaults an earlier build shipped and a later one moved, as [action, old, new].
+ * The keymap is saved as a whole table, so a stored copy of an old default is
+ * not a choice. Kept, this one would push and jump on a single press.
+ */
+const MOVED_GLOBAL_DEFAULTS: readonly (readonly [string, string, string])[] = [
+  ["agent.next_urgent", "CmdOrCtrl+Shift+U", "CmdOrCtrl+Shift+J"],
+];
+
+/** `keys` with every stored old default moved to its new chord, unless that chord or action is already in use. */
+export function retireMovedDefaults(keys: UserKeysConfig): UserKeysConfig {
+  const next = cloneKeysConfig(keys);
+  for (const [action, oldChord, newChord] of MOVED_GLOBAL_DEFAULTS) {
+    const old = normalizeChord(oldChord, true);
+    const stored = Object.keys(next.global).filter(
+      (chord) => canonicalAction(next.global[chord]) === action && normalizeChord(chord, true) === old,
+    );
+    if (stored.length === 0) continue;
+    for (const chord of stored) delete next.global[chord];
+    const moved = normalizeChord(newChord, true);
+    const inUse = Object.entries(next.global).some(
+      ([chord, act]) => canonicalAction(act) === action || normalizeChord(chord, true) === moved,
+    );
+    if (!inUse) next.global[newChord] = action;
+  }
+  return next;
+}
+
 function resolvePlatformId(mac: boolean, os?: HostOS): KeymapPlatformId {
   if (os === "macos" || os === "windows" || os === "linux") return os;
   return mac ? "macos" : "linux";
@@ -791,7 +819,7 @@ export function sanitizeUserKeysConfig(raw: unknown): UserKeysConfig {
         ? obj.leaderKey.trim()
         : undefined;
   const platform = sanitizePlatformOverrides(obj.platform);
-  return {
+  return retireMovedDefaults({
     version: typeof obj.version === "number" && Number.isFinite(obj.version) ? obj.version : 2,
     ...(preset ? { preset } : {}),
     ...(leaderKey !== undefined ? { leader_key: leaderKey } : {}),
@@ -802,7 +830,7 @@ export function sanitizeUserKeysConfig(raw: unknown): UserKeysConfig {
     views,
     leader: sanitizeRecord(obj.leader),
     ...(platform ? { platform } : {}),
-  };
+  });
 }
 
 /** Produces a canonical `keybindings.json` document from a `KeymapState`. */
@@ -1265,7 +1293,7 @@ function createKeymapStore() {
         {
           ...state,
           preset: snapPreset,
-          keys: snap.keys ?? cloneDefaultKeys(snapPreset),
+          keys: snap.keys ? retireMovedDefaults(snap.keys) : cloneDefaultKeys(snapPreset),
           leaderKey: leaderRaw.trim(),
           errors: snap.errors ?? [],
           revision: snap.revision ?? state.revision + 1,

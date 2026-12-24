@@ -13,6 +13,7 @@ import {
   DEFAULT_LIB_RS,
   DEFAULT_SRC_DIR,
   ORPHAN_ALLOWLIST,
+  UNREACHABLE_WRAPPER_ALLOWLIST,
   allowPermissionFor,
   formatReport,
   parseHostWorkbenchMethods,
@@ -70,6 +71,8 @@ describe("check:ipc contract", { timeout: 30_000 }, () => {
     expect(count("missing commands")).toBe(0);
     expect(count("orphaned handlers")).toBe(0);
     expect(count("allowed Rust-only")).toBe(Object.keys(ORPHAN_ALLOWLIST).length);
+    expect(count("unreachable invoked")).toBe(0);
+    expect(count("allowed unreachable")).toBe(Object.keys(UNREACHABLE_WRAPPER_ALLOWLIST).length);
     expect(stdout).toMatch(/OK: IPC contract holds/);
   });
 
@@ -278,6 +281,15 @@ describe("report alignment (A3)", () => {
       missing: [] as string[],
       allowedOrphans: [] as string[],
       staleAllowlist: [] as string[],
+      unreachable: [] as { command: string; file: string; line: number; reason: string }[],
+      allowedUnreachable: [] as {
+        command: string;
+        file: string;
+        line: number;
+        reason: string;
+        justification: string;
+      }[],
+      staleUnreachableAllowlist: [] as { command: string; reason: string }[],
       manualReviews: [] as { file: string; line: number; detail: string }[],
       violations: [] as string[],
       unregistered: [] as string[],
@@ -434,14 +446,21 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_github_pr_cluster, cmd_github_pr_plan_dry_run, and
     // cmd_github_pr_execute_plan.
     // 524 with cmd_resolve_repo_paths_batch (the boot coordinator's one-call path resolution).
-    // 525 with cmd_research_runtime_status (unified research runtime status snapshot).
-    // 525 with cmd_set_task_planned_symbols (structured dc-store planned_symbols write endpoint).
-    // 535 on main when next counted (this pin had been left at 526);
+    // 533 with branch force-move and orphan creation (cmd_force_move_branch,
+    // cmd_create_orphan_branch) and the repository config panel (cmd_list_repo_config,
+    // cmd_set_repo_config, cmd_unset_repo_config, cmd_read_git_exclude, cmd_write_git_exclude).
+    // 535 with cmd_fetch_prune_tags_preview (which tags a pruning fetch would delete)
+    // and cmd_host_load_history.
+    // 540 with cmd_land_queue_status, cmd_post_land_restacks, cmd_undo_post_land_restack,
+    // cmd_acknowledge_post_land_restack and cmd_set_post_land_restack.
+    // 542 with cmd_plan_restack and cmd_restack_unavailable, asked before a restack by hand.
+    // 535 after pruning 7 commands nothing in the UI reached (cmd_research_runtime_status,
+    // cmd_docs_rename, cmd_docs_status, cmd_non_standard_ref_inventory,
+    // cmd_isolation_resign_and_push_lane, cmd_best_of_n_record_run, cmd_ledger_status).
     // 537 with cmd_browser_settings and cmd_browser_settings_save (whether Browser
     // sessions open any website or local addresses only).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(538);
-    expect(found.has("cmd_research_runtime_status")).toBe(true);
+    expect(found.size).toBe(537);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
@@ -470,7 +489,6 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_best_of_n_verify")).toBe(true);
     expect(found.has("cmd_best_of_n_compare")).toBe(true);
     expect(found.has("cmd_best_of_n_cancel")).toBe(true);
-    expect(found.has("cmd_best_of_n_record_run")).toBe(true);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
@@ -687,11 +705,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     await mkdir(workbenchDir, { recursive: true });
     await writeFile(
       path.join(srcDir, "lib.rs"),
-      "fn main() {\n  tauri::generate_handler![commands::cmd_workbench_request, commands::cmd_ledger_status];\n}\n",
+      "fn main() {\n  tauri::generate_handler![commands::cmd_workbench_request];\n}\n",
     );
     await writeFile(
       path.join(srcDir, "workbench.rs"),
-      '#[tauri::command]\npub fn cmd_workbench_request() {}\n#[tauri::command]\npub fn cmd_ledger_status() {}\nfn dispatch(m: &str) { if m == "dead.method" {} }\n',
+      '#[tauri::command]\npub fn cmd_workbench_request() {}\nfn dispatch(m: &str) { if m == "dead.method" {} }\n',
     );
     await writeFile(
       path.join(workbenchDir, "hostRequest.ts"),
@@ -726,9 +744,165 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     const wired = runContractCheck({
       libPath: path.join(srcDir, "lib.rs"),
       srcDirs: [path.join(dir, "src")],
+      unreachableAllowlist: {},
     });
     expect(wired.ok).toBe(true);
     expect(wired.hostWorkbench?.unwiredConsumerMethods).toEqual([]);
     expect(wired.hostWorkbench?.unwiredConsumerModules).toEqual([]);
+  });
+});
+
+describe("invoke call-graph reachability", () => {
+  async function makeSyntheticProject(prefix: string, commands: string[]) {
+    const dir = await makeTempDir(prefix);
+    const rustSrc = path.join(dir, "src-tauri", "src");
+    const feSrc = path.join(dir, "src");
+    await mkdir(rustSrc, { recursive: true });
+    await mkdir(path.join(feSrc, "lib"), { recursive: true });
+    await writeFile(
+      path.join(rustSrc, "lib.rs"),
+      `fn main() {\n  tauri::generate_handler![${commands.map((c) => `commands::${c}`).join(", ")}];\n}\n`,
+    );
+    await writeFile(
+      path.join(rustSrc, "commands.rs"),
+      commands.map((c) => `#[tauri::command]\npub fn ${c}() {}\n`).join("\n"),
+    );
+    return { dir, libPath: path.join(rustSrc, "lib.rs"), feSrc };
+  }
+
+  it("fails when an invoke() sits in an unimported wrapper module", async () => {
+    const { libPath, feSrc } = await makeSyntheticProject("reach-unimported", ["cmd_dead_mod"]);
+    await writeFile(
+      path.join(feSrc, "lib", "deadClient.ts"),
+      [
+        'import { invoke } from "@tauri-apps/api/core";',
+        'export function callDead() { return invoke("cmd_dead_mod"); }',
+      ].join("\n"),
+    );
+
+    const res = runContractCheck({ libPath, srcDirs: [feSrc], unreachableAllowlist: {} });
+    expect(res.ok).toBe(false);
+    expect(res.unreachable).toHaveLength(1);
+    expect(res.unreachable[0]?.command).toBe("cmd_dead_mod");
+    expect(res.unreachable[0]?.reason).toContain("0 production importers");
+    expect(res.violations.some((v) => v.startsWith('unreachable: "cmd_dead_mod"'))).toBe(true);
+    expect(formatReport(res, "lib.rs")).toContain("unreachable invoked commands:");
+  });
+
+  it("fails when an exported wrapper in a shared client module has zero production callers", async () => {
+    const { libPath, feSrc } = await makeSyntheticProject("reach-unused-export", [
+      "cmd_live_op",
+      "cmd_dead_op",
+    ]);
+    await writeFile(
+      path.join(feSrc, "lib", "client.ts"),
+      [
+        'import { invoke } from "@tauri-apps/api/core";',
+        'export function liveOp(): Promise<{ ok: boolean }> {',
+        '  return invoke("cmd_live_op");',
+        "}",
+        'export function deadOp(): Promise<{ ok: boolean }> {',
+        '  return invoke("cmd_dead_op");',
+        "}",
+      ].join("\n"),
+    );
+    await writeFile(
+      path.join(feSrc, "App.svelte"),
+      '<script lang="ts">\nimport { liveOp } from "./lib/client";\nvoid liveOp();\n</script>\n',
+    );
+
+    const res = runContractCheck({ libPath, srcDirs: [feSrc], unreachableAllowlist: {} });
+    expect(res.ok).toBe(false);
+    expect(res.unreachable.map((u) => u.command)).toEqual(["cmd_dead_op"]);
+    expect(res.unreachable[0]?.reason).toContain('exported wrapper "deadOp"');
+    expect(res.violations.some((v) => v.startsWith('unreachable: "cmd_dead_op"'))).toBe(true);
+  });
+
+  it("passes for wired wrappers imported directly, via barrel index.ts, or in Svelte scripts", async () => {
+    const { libPath, feSrc } = await makeSyntheticProject("reach-wired", [
+      "cmd_direct",
+      "cmd_barrel",
+      "cmd_svelte",
+    ]);
+    await mkdir(path.join(feSrc, "lib", "pkg"), { recursive: true });
+    await writeFile(
+      path.join(feSrc, "lib", "direct.ts"),
+      'import { invoke } from "@tauri-apps/api/core";\nexport const callDirect = () => invoke("cmd_direct");\n',
+    );
+    await writeFile(
+      path.join(feSrc, "lib", "pkg", "impl.ts"),
+      'import { invoke } from "@tauri-apps/api/core";\nexport function callBarrel() { return invoke("cmd_barrel"); }\n',
+    );
+    await writeFile(path.join(feSrc, "lib", "pkg", "index.ts"), 'export * from "./impl";\n');
+    await writeFile(
+      path.join(feSrc, "lib", "Widget.svelte"),
+      '<script lang="ts">\nimport { invoke } from "@tauri-apps/api/core";\nvoid invoke("cmd_svelte");\n</script>\n',
+    );
+    await writeFile(
+      path.join(feSrc, "App.svelte"),
+      [
+        '<script lang="ts">',
+        'import { callDirect } from "./lib/direct";',
+        'import { callBarrel } from "./lib/pkg";',
+        'import Widget from "./lib/Widget.svelte";',
+        "void callDirect; void callBarrel; void Widget;",
+        "</script>",
+      ].join("\n"),
+    );
+
+    const res = runContractCheck({ libPath, srcDirs: [feSrc], unreachableAllowlist: {} });
+    expect(res.ok).toBe(true);
+    expect(res.unreachable).toEqual([]);
+    expect(res.allowedUnreachable).toEqual([]);
+  });
+
+  it("fails loudly on stale or empty UNREACHABLE_WRAPPER_ALLOWLIST entries", async () => {
+    const { libPath, feSrc } = await makeSyntheticProject("reach-stale-allowlist", [
+      "cmd_now_wired",
+      "cmd_still_staged",
+    ]);
+    await writeFile(
+      path.join(feSrc, "lib", "wired.ts"),
+      'import { invoke } from "@tauri-apps/api/core";\nexport function runWired() { return invoke("cmd_now_wired"); }\n',
+    );
+    await writeFile(
+      path.join(feSrc, "lib", "staged.ts"),
+      'import { invoke } from "@tauri-apps/api/core";\nexport function runStaged() { return invoke("cmd_still_staged"); }\n',
+    );
+    await writeFile(
+      path.join(feSrc, "App.svelte"),
+      '<script lang="ts">\nimport { runWired } from "./lib/wired";\nvoid runWired();\n</script>\n',
+    );
+
+    // Valid allowlist entry passes while the wrapper remains unreachable.
+    const valid = runContractCheck({
+      libPath,
+      srcDirs: [feSrc],
+      unreachableAllowlist: { cmd_still_staged: "Tracked under staged feature X." },
+    });
+    expect(valid.ok).toBe(true);
+    expect(valid.allowedUnreachable.map((a) => a.command)).toEqual(["cmd_still_staged"]);
+
+    // Entry for a now-reachable command or a deleted command fails as stale.
+    const stale = runContractCheck({
+      libPath,
+      srcDirs: [feSrc],
+      unreachableAllowlist: {
+        cmd_still_staged: "Tracked under staged feature X.",
+        cmd_now_wired: "Stale: now wired.",
+        cmd_deleted_cmd: "Stale: deleted.",
+      },
+    });
+    expect(stale.ok).toBe(false);
+    expect(stale.staleUnreachableAllowlist.map((s) => s.command)).toEqual([
+      "cmd_deleted_cmd",
+      "cmd_now_wired",
+    ]);
+    expect(stale.violations.some((v) => v.includes('unreachable-allowlist: "cmd_now_wired"'))).toBe(
+      true,
+    );
+    expect(
+      stale.violations.some((v) => v.includes('unreachable-allowlist: "cmd_deleted_cmd"')),
+    ).toBe(true);
   });
 });

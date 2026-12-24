@@ -20,7 +20,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use waylode_lib::engine::land_queue::{LandQueueConfig, LandQueueRegistry, LandRequest};
+use waylode_lib::engine::land_queue::{LandError, LandQueueConfig, LandQueueRegistry, LandRequest};
 use waylode_lib::procguard::LockedSpawn;
 
 struct BenchStats {
@@ -262,7 +262,6 @@ fn run_trial(branches: usize, speculative_enabled: bool, verify_sleep_ms: u64) -
     let mut lost_or_conflicted = 0usize;
     let mut train_hits = 0usize;
     let mut train_invalidations = 0usize;
-    let mut first_err: Option<String> = None;
     for outcome in outcomes {
         match outcome {
             Ok(ok) => {
@@ -270,16 +269,14 @@ fn run_trial(branches: usize, speculative_enabled: bool, verify_sleep_ms: u64) -
                 train_hits += ok.telemetry.speculative_train_hits;
                 train_invalidations += ok.telemetry.train_invalidations;
             }
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(format!("{e:?}"));
-                }
-                lost_or_conflicted += 1;
-            }
+            Err(LandError::Conflict { .. }) => lost_or_conflicted += 1,
+            // Not a result of the train: a gate that refuses the landing, say.
+            // Counting it would report a trial that measured nothing.
+            Err(e) => panic!(
+                "branches={branches} spec={speculative_enabled}: this trial measured nothing, \
+                 a landing did not run: {e}"
+            ),
         }
-    }
-    if let Some(err) = first_err {
-        eprintln!("[bench] branches={branches} spec={speculative_enabled} first_err={err}");
     }
 
     TrialOutcome {

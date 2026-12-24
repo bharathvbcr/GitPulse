@@ -112,6 +112,12 @@ const { results, check, stopped } = createChecks();
 const wait = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (test, label) => { const end = Date.now() + 8000; while (!test() && Date.now() < end) await wait(); if (!test()) throw new Error("Timed out: " + label); };
 const host = document.getElementById("host");
+/** Sets the pane's width and waits until the viewer has laid itself out for it. */
+const setPaneWidth = async width => {
+  host.style.width = width; await tick();
+  await until(() => (host.querySelector("[data-pane-layout]")?.dataset.paneLayout === "compact") === (width !== ""), `the layout for a pane width of ${width || "the whole window"}`);
+  await wait(120);
+};
 // A label matches a button whose text starts with it as a whole word: "Edit" (and "Edit ⌘E")
 // but not the header's "Editor", which hands the file to an external editor.
 const button = label => [...host.querySelectorAll("button")].find(el => { const text = el.textContent.trim(); return text.startsWith(label) && !/^[\p{L}\p{N}]/u.test(text.slice(label.length)); });
@@ -515,7 +521,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
   check("and focuses the box", () => document.activeElement === searchBox());
   check("and the request is spent, so a later remount does not steal focus", () => get(lens.explorerLens).searchFocusPending === false);
 
-  host.style.width = "600px"; await wait(120);
+  await setPaneWidth("600px");
   check("(setup) a 600px pane is the compact layout", () => host.querySelector("[data-pane-layout]")?.dataset.paneLayout === "compact");
   hideToggle()?.click(); await tick(); await wait();
   await remountWithSearchRequested();
@@ -533,7 +539,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
   // The column leaves through the panel slide outro, which ends on a later frame.
   await until(() => !rail(), "the search column has left");
   check("a hit in the selected file brings the editor forward on a compact layout", () => editorShown() && !rail());
-  host.style.width = ""; await wait(120);
+  await setPaneWidth("");
   lens.resetExplorerLens();
 
   // --- Docked left Sidebar Explorer suppresses duplicate inner ExplorerRail ---
@@ -611,7 +617,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
     // On a compact layout the toolbar opens Live pulse as a transient peek.
     // The card's own Hide is still an explicit choice: widening the window
     // afterwards must not bring it back.
-    host.style.width = "600px"; await wait(160);
+    await setPaneWidth("600px");
     check("(setup) a 600px pane is the compact layout with no side card", () =>
       host.querySelector("[data-pane-layout]")?.dataset.paneLayout === "compact" && !card());
     pulseToggle().click(); await tick();
@@ -620,7 +626,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
     await until(() => !card(), "the compact Live pulse leaves");
     await wait(60);
     const focusAfterHide = document.activeElement;
-    host.style.width = ""; await wait(160);
+    await setPaneWidth("");
     check("a Live pulse hidden from its card on a compact layout stays hidden once there is room", () =>
       !card() && JSON.parse(localStorage.getItem("gitpulse.explorer.livePulse") ?? "{}").visible === false);
     check("Hide hands focus to the toolbar toggle that brings it back", () => focusAfterHide === pulseToggle());
@@ -684,7 +690,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
     await doubleClick(row("third.ts"));
     app = mount(Viewer, { target: host });
     await until(() => Boolean(tabFor(third)), "the remounted Explorer shows the tab");
-    await wait(80);
+    await until(() => !isPreview(third), "the pin asked for earlier lands");
     check("a pin asked for before the Explorer page mounted lands once it does", () => !isPreview(third) && Boolean(tabFor(other)));
 
     await unmount(sidebar); side.remove();
@@ -732,7 +738,9 @@ const type = async value => { const area = textarea(); area.value = value; area.
     [...menu().querySelectorAll("button")].find(b => b.textContent.trim() === "Try again").click(); await tick();
     await until(() => items().length > 0, "Try again reads it");
     check("and Try again reads it again", () => items().length === 2);
-    menu().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await tick(); await wait(120);
+    menu().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await tick();
+    // Through its exit transition again, see above.
+    await until(() => !menu(), "Escape closes the history menu");
     check("Escape closes the menu", () => !menu());
   }
 

@@ -22,9 +22,9 @@ use std::path::{Path, PathBuf};
 pub mod blast;
 pub use blast::{
     blast_report, blast_since, change_context_impact, ChangeImpactSummary, CodeintelBlastFile,
-    CodeintelBlastImpactedSymbol, CodeintelBlastModule, CodeintelBlastOwner, CodeintelBlastPayload,
-    CodeintelBlastScope, CodeintelBlastSeed, CodeintelBlastTest, CodeintelBlastUnattributed,
-    MAX_BLAST_DEPTH,
+    CodeintelBlastFreshness, CodeintelBlastImpactedSymbol, CodeintelBlastModule,
+    CodeintelBlastOwner, CodeintelBlastPayload, CodeintelBlastScope, CodeintelBlastSeed,
+    CodeintelBlastTest, CodeintelBlastUnattributed, MAX_BLAST_DEPTH,
 };
 pub mod suspects;
 pub use suspects::{
@@ -288,6 +288,60 @@ fn devmap_csr_path(repo_path: &str) -> PathBuf {
 
 fn map_path(repo: &Path) -> PathBuf {
     devmap_query::paths::store_path(repo)
+}
+
+/// Parses unified-0 worktree diff hunks relative to `base_head_sha` (or `HEAD`)
+/// via [`dc_regress::change::parse_diff`], bounded by
+/// [`dc_regress::change::DIFF_OUTPUT_CAP`].
+///
+/// Shared between the worktree CSR overlay (`worktree_overlay.rs`) and
+/// `waylode_change_context`'s bounded blast probe (`blast.rs`) so modified
+/// dirty files seed only changed line ranges instead of whole files.
+pub(crate) fn collect_worktree_diff_changes(
+    repo: &Path,
+    base_head_sha: Option<&str>,
+) -> Result<std::collections::BTreeMap<String, dc_regress::change::FileChange>, String> {
+    collect_worktree_diff_changes_with_cap(repo, base_head_sha, dc_regress::change::DIFF_OUTPUT_CAP)
+}
+
+pub(crate) fn collect_worktree_diff_changes_with_cap(
+    repo: &Path,
+    base_head_sha: Option<&str>,
+    output_cap: usize,
+) -> Result<std::collections::BTreeMap<String, dc_regress::change::FileChange>, String> {
+    let base_ref = base_head_sha.filter(|s| !s.is_empty()).unwrap_or("HEAD");
+    let (stdout, incomplete) = crate::engine::git_cli::git_bytes_capped(
+        repo,
+        &[
+            "diff",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            base_ref,
+            "--",
+        ],
+        output_cap,
+    )
+    .map_err(|err| format!("working-tree diff failed ({})", err.into_message()))?;
+    if incomplete.is_some() {
+        return Err(format!(
+            "working-tree diff exceeded {output_cap} byte cap; fell back to whole-file seeding"
+        ));
+    }
+    let diff_text = std::str::from_utf8(&stdout).map_err(|_| {
+        "working-tree diff was not valid UTF-8; fell back to whole-file seeding".to_string()
+    })?;
+    let change_set = dc_regress::change::parse_diff(diff_text).map_err(|err| {
+        format!(
+            "working-tree diff could not be parsed ({}); fell back to whole-file seeding",
+            err.describe()
+        )
+    })?;
+    let mut by_path = std::collections::BTreeMap::new();
+    for fc in change_set.files {
+        by_path.insert(fc.path.clone(), fc);
+    }
+    Ok(by_path)
 }
 
 /// Resolves `repo_path` through the same gate every other repository-scoped

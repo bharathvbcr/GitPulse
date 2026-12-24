@@ -52,7 +52,7 @@ describe("GraphRenderer supernode pills", () => {
       row({ id: "c15", lane: 0, is_root: true }),
     ];
 
-    renderer.render(ctx, rows, 0, rows.length, 0, 400);
+    renderer.render(ctx, rows, 0, rows.length, 0, undefined, { viewportHeight: 400 });
 
     const textCall = calls.find((c) => c.op === "fillText" && c.text === "+14");
     expect(textCall).toBeDefined();

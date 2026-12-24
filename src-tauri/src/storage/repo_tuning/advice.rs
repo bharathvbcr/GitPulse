@@ -10,12 +10,15 @@
 //! # Owner decision, 2026-11-06
 //!
 //! GitPulse may apply recommended git tuning, but only through a user-clicked,
-//! previewed, gated action. This is the single exception to the 2026-10-12
-//! "GitPulse never writes repo config" rule (ft-7450105d), and it is as narrow
+//! previewed, gated action. This was the first exception to the 2026-10-12
+//! "GitPulse never writes repo config" rule (ft-7450105d; the later ones are
+//! listed in `tests/git_config_posture.rs`), and it is as narrow
 //! as the code can make it: three changes, each one argv of a fixed shape
 //! ([`change_argv`]), accepted back only through [`is_apply_argv`]. The only
 //! config keys written are [`CONFIG_WRITE_KEYS`]; `tests/git_config_posture.rs`
-//! pins that, and that this file is the only one that builds such an argv.
+//! pins that, and that this file is the only one that builds such an argv. (Two
+//! `extensions.*` keys git sets by itself when it makes a worktree are listed in
+//! that test; GitPulse builds no argv for them.)
 //!
 //! # Thresholds
 //!
@@ -25,6 +28,7 @@
 //! [`plan_apply`] refuses a change that is not currently offered.
 
 use super::{config_true, IndexReadState, RepoTuningReport};
+use crate::harness::HostCommand;
 use serde::{Deserialize, Serialize};
 
 /// `core.fsmonitor` slowed `git status` 1.29-1.73x below ~10k tracked files and
@@ -432,13 +436,28 @@ pub(super) fn strings(parts: &[&str]) -> Vec<String> {
 /// The one argv a change runs. The only builder of a config-writing argv in
 /// the application.
 pub fn change_argv(change: TuningChange) -> Vec<String> {
+    change_command(change).to_vec()
+}
+
+/// [`change_argv`] as the gate is handed it.
+fn change_command(change: TuningChange) -> HostCommand {
     match change {
         TuningChange::UntrackedCache => {
-            strings(&["git", "config", "--local", "core.untrackedCache", "true"])
+            HostCommand::git(["config", "--local", "core.untrackedCache", "true"])
         }
-        TuningChange::Fsmonitor => strings(&["git", "config", "--local", "core.fsmonitor", "true"]),
-        TuningChange::Maintenance => strings(&["git", "maintenance", "start"]),
+        TuningChange::Fsmonitor => {
+            HostCommand::git(["config", "--local", "core.fsmonitor", "true"])
+        }
+        TuningChange::Maintenance => HostCommand::git(["maintenance", "start"]),
     }
+}
+
+/// The change whose line `argv` is, as a command. `None` for any other line.
+pub(crate) fn command_for(argv: &[String]) -> Option<HostCommand> {
+    TuningChange::ALL
+        .iter()
+        .map(|change| change_command(*change))
+        .find(|command| **command == *argv)
 }
 
 /// Whether `argv` is exactly one of the lines [`change_argv`] builds.

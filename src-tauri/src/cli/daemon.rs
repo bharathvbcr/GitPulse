@@ -27,11 +27,16 @@ fn validate_startup_repo(raw: &str) -> Result<PathBuf, String> {
     validate_repo(&s).map_err(|e| e.into_message())
 }
 
-pub fn run(serve_stdio_flag: bool, repo: Option<&str>) -> i32 {
-    if !serve_stdio_flag {
+pub fn run(
+    serve_stdio_flag: bool,
+    listen_flag: bool,
+    socket: Option<&str>,
+    repo: Option<&str>,
+) -> i32 {
+    if !serve_stdio_flag && !listen_flag {
         let _ = writeln!(
             std::io::stderr().lock(),
-            "waylode daemon: `--serve-stdio` is required"
+            "waylode daemon: `--serve-stdio` or `--listen` is required"
         );
         return 2;
     }
@@ -48,9 +53,36 @@ pub fn run(serve_stdio_flag: bool, repo: Option<&str>) -> i32 {
     };
 
     let config = DaemonConfig::new(default_repo);
-    if let Err(err) = serve_stdio(config) {
-        let _ = writeln!(std::io::stderr().lock(), "waylode daemon: {err}");
-        return 1;
+    if serve_stdio_flag {
+        if let Err(err) = serve_stdio(config) {
+            let _ = writeln!(std::io::stderr().lock(), "waylode daemon: {err}");
+            return 1;
+        }
+        return 0;
     }
-    0
+
+    #[cfg(unix)]
+    {
+        let socket_path = match crate::daemon::resolve_socket_path(socket.map(Path::new)) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = writeln!(std::io::stderr().lock(), "waylode daemon: {err}");
+                return 1;
+            }
+        };
+        if let Err(err) = crate::daemon::serve_unix_socket(&socket_path, config) {
+            let _ = writeln!(std::io::stderr().lock(), "waylode daemon: {err}");
+            return 1;
+        }
+        0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "waylode daemon: `--listen` over Unix domain sockets is not supported on this platform"
+        );
+        1
+    }
 }

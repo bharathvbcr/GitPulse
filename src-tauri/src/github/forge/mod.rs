@@ -212,6 +212,18 @@ pub trait ForgeProvider: Send + Sync {
     ) -> Result<ForgeNoteReceipt, CommandError>;
 }
 
+/// Whether a GitLab token from the environment may be sent to `host`: gitlab.com,
+/// or a host the person listed. A remote's host name is written by whoever wrote
+/// the repository, so a name that merely starts with `gitlab.` proves nothing.
+pub(crate) fn is_trusted_gitlab_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "gitlab.com"
+        || h.ends_with(".gitlab.com")
+        || self_hosted_gitlab_hosts
+            .iter()
+            .any(|configured| configured.trim().eq_ignore_ascii_case(&h))
+}
+
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
 /// `gitlab.*` and explicitly configured self-hosted GitLab domains), and Bitbucket.
 pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeKind> {
@@ -222,13 +234,7 @@ pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> O
     if is_github_host(&h) {
         return Some(ForgeKind::GitHub);
     }
-    if h == "gitlab.com"
-        || h.ends_with(".gitlab.com")
-        || h.starts_with("gitlab.")
-        || self_hosted_gitlab_hosts
-            .iter()
-            .any(|configured| configured.trim().eq_ignore_ascii_case(&h))
-    {
+    if h.starts_with("gitlab.") || is_trusted_gitlab_host(&h, self_hosted_gitlab_hosts) {
         return Some(ForgeKind::GitLab);
     }
     if h == "bitbucket.org" || h.ends_with(".bitbucket.org") {
@@ -499,52 +505,101 @@ pub fn validate_https_api_base(raw_url: &str) -> Result<Url, CommandError> {
     Ok(parsed)
 }
 
+/// Returns `true` when `host` is lexically a loopback, local, or metadata domain,
+/// empty after stripping trailing dots, or a disallowed IP literal.
 fn is_disallowed_ssrf_host(host: &str) -> bool {
-    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if lower == "localhost"
+    let lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
+        // Not every `.internal` name: a company's own GitLab may live under one.
         || (lower.ends_with(".internal") && lower.contains("metadata"))
-        || lower == "metadata.google.internal"
     {
         return true;
     }
-    if let Ok(ip) = lower.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-            IpAddr::V6(v6) => is_disallowed_ipv6(v6),
-        };
+    lower.parse::<IpAddr>().is_ok_and(is_disallowed_ip)
+}
+
+/// Returns `true` when `ip` falls in any loopback, private, link-local, metadata,
+/// reserved, or IPv6 transition range that outbound forge/tracker requests must never reach.
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
     }
-    false
 }
 
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_broadcast()
         || ip.is_unspecified()
         || ip.is_multicast()
-        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 0b0100_0000)
+        || octets[0] == 0
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || octets[0] >= 240
 }
 
 fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_disallowed_ipv4(v4);
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    // Deprecated IPv4-compatible `::/96` (also covers `::` and `::1`).
+    if segs[..6] == [0, 0, 0, 0, 0, 0] {
+        return true;
+    }
+    // SIIT IPv4-translated `::ffff:0:0/96`.
+    if segs[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
+    // 6to4 `2002::/16`.
+    if segs[0] == 0x2002 {
+        return true;
+    }
+    // Teredo `2001::/32`.
+    if segs[0] == 0x2001 && segs[1] == 0 {
+        return true;
+    }
+    // NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`.
+    if (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 1)
+    {
+        return true;
+    }
+    // Documentation `2001:db8::/32` and discard-only `100::/64`.
+    if (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+    {
+        return true;
+    }
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
-        || (seg0 & 0xfe00) == 0xfc00
-        || (seg0 & 0xffc0) == 0xfe80
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
 }
 
 fn is_valid_forge_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= MAX_COMPONENT_LEN
         && !host.starts_with('-')
+        && !host.ends_with('-')
         && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
         && !host.contains(':')
         && host
             .bytes()
@@ -766,6 +821,23 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_https_api_base("https://10.0.0.5/api/v4").is_err());
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
+        for refused in [
+            "https://localhost.:443/api/v4",
+            "https://metadata.google.internal./latest",
+            "https://[::ffff:127.0.0.1]/api/v4",
+            "https://[64:ff9b::127.0.0.1]/api/v4",
+            "https://[2002:7f00:1::]/api/v4",
+            "https://[2001::1]/api/v4",
+            "https://0.1.2.3/api/v4",
+        ] {
+            assert!(validate_https_api_base(refused).is_err(), "{refused}");
+        }
+        for allowed in [
+            "https://[2606:4700:4700::1111]/api/v4",
+            "https://gitlab.corp.internal/api/v4",
+        ] {
+            assert!(validate_https_api_base(allowed).is_ok(), "{allowed}");
+        }
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
     }

@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import fixture from "../../graph/__tests__/fixtures/binary-graph-parity.fixture.json";
+import { IpcError } from "../../ipc/invoke";
 import { getLaneSegmentTable } from "../../graph/binaryGraph";
 import {
   createGraphStore,
@@ -313,7 +314,8 @@ describe("graphStore server-side viewport windowing", () => {
         const handle = String(args?.handle);
         sliceHandles.push(handle);
         if (handle === "h-1") {
-          throw new Error("Graph session handle expired or evicted");
+          // What cmd_get_commit_graph_slice sends: the kind decides, not the text.
+          throw new IpcError("graph_session_evicted", "graph session evicted: handle h-1 not found");
         }
         return makeSlice(handle, Number(args?.startRow), Number(args?.count), 5000) as never;
       }

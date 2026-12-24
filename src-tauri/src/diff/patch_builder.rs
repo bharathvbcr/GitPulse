@@ -153,10 +153,13 @@ impl PatchBuilder {
         patch_buffer.push_str(&unified_path_header("---", "a", &file_patch.old_path));
         patch_buffer.push_str(&unified_path_header("+++", "b", &file_patch.new_path));
 
+        // Lines the hunks written so far add to the text being changed, less those they remove.
+        let mut shift = 0i64;
+
         for hunk in &file_patch.hunks {
             let mut rows: Vec<(char, &UnifiedDiffLine)> = Vec::new();
-            let mut old_count = 0;
-            let mut new_count = 0;
+            let mut old_count = 0i64;
+            let mut new_count = 0i64;
 
             for line in &hunk.lines {
                 match line.line_type {
@@ -207,8 +210,26 @@ impl PatchBuilder {
             }
 
             if !rows.is_empty() {
-                let start_old = hunk.old_start;
-                let start_new = hunk.new_start;
+                // Git looks for a hunk first at its "+" start and takes any copy of
+                // its lines it meets. The diff's own "+" start counts every earlier
+                // hunk, the unselected ones too, so it would point at the wrong copy
+                // of a repeated block. Both starts come from the side this patch is
+                // applied to: the diff's old side when staging, its new side when
+                // unstaging.
+                let start = i64::from(if is_staging {
+                    hunk.old_start
+                } else {
+                    hunk.new_start
+                });
+                let lines_before = if old_count > 0 {
+                    (start - 1).max(0)
+                } else {
+                    start
+                };
+                let start_of = |before: i64, count: i64| before + i64::from(count > 0);
+                let start_old = start_of(lines_before, old_count);
+                let start_new = start_of(lines_before + shift, new_count);
+                shift += new_count - old_count;
                 patch_buffer.push_str(&format!(
                     "@@ -{},{} +{},{} @@\n",
                     start_old, old_count, start_new, new_count
@@ -853,5 +874,113 @@ mod tests {
         );
         let blob = git_in(p, &["show", ":ctx.txt"], None).stdout;
         assert_eq!(blob, b"ONE\ntwo\nthree");
+    }
+
+    /// The TypeScript twin (`src/lib/diff/patchBuilder.ts`) records these cases
+    /// after judging its patches against real git; its test reads them too.
+    #[test]
+    fn builds_the_same_patch_as_the_typescript_twin() {
+        #[derive(Deserialize)]
+        struct Case {
+            is_staging: bool,
+            file_patch: FilePatch,
+            patch: String,
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("fixtures/selective_patches.json")).unwrap();
+        assert_eq!(cases.len(), 16);
+        for case in cases {
+            let built = PatchBuilder::build_selective_patch(&case.file_patch, case.is_staging);
+            assert_eq!(built, case.patch);
+        }
+    }
+
+    /// Real git: with an earlier hunk left out, a hunk goes to its own copy of
+    /// a repeated block, and with an earlier hunk taken it still does.
+    #[test]
+    fn a_hunk_lands_on_its_own_copy_of_a_repeated_block() {
+        let numbered = |name: &str, count: usize| -> Vec<String> {
+            (0..count).map(|i| format!("{name} {i}")).collect()
+        };
+        let block =
+            |value: &str| ["{", "a", "b", "c", value, "d", "e", "f", "}"].map(str::to_string);
+        let text = |lines: &[String]| lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+        let context = |content: &str| line(DiffLineType::Context, content, false);
+        // The second block reads "old" when staging and "new" when unstaging, as the
+        // first one does in the index at that moment.
+        for (staging, taken) in [(true, false), (true, true), (false, true)] {
+            let head: Vec<String> = block("old")
+                .into_iter()
+                .chain(numbered("mid", 91))
+                .chain(block(if staging { "old" } else { "new" }))
+                .collect();
+            let mut changed = head.clone();
+            changed[4] = "new".to_string();
+            let mut full = numbered("added", 100);
+            full.extend(changed.iter().cloned());
+
+            let mut added: Vec<UnifiedDiffLine> = numbered("added", 100)
+                .iter()
+                .map(|l| line(DiffLineType::Addition, l, taken))
+                .collect();
+            added.push(context("{"));
+            let hunk = |old_start, new_start, lines| UnifiedDiffHunk {
+                old_start,
+                old_lines: 0,
+                new_start,
+                new_lines: 0,
+                header: String::new(),
+                lines,
+            };
+            let patch = PatchBuilder::build_selective_patch(
+                &FilePatch {
+                    old_path: "f.txt".to_string(),
+                    new_path: "f.txt".to_string(),
+                    hunks: vec![
+                        hunk(1, 1, added),
+                        hunk(
+                            2,
+                            102,
+                            vec![
+                                context("a"),
+                                context("b"),
+                                context("c"),
+                                line(DiffLineType::Deletion, "old", true),
+                                line(DiffLineType::Addition, "new", true),
+                                context("d"),
+                                context("e"),
+                                context("f"),
+                            ],
+                        ),
+                    ],
+                },
+                staging,
+            );
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let p = dir.path();
+            git_in(p, &["init", "-q", "-b", "main"], None);
+            git_in(p, &["config", "core.autocrlf", "false"], None);
+            std::fs::write(p.join("f.txt"), text(if staging { &head } else { &full })).unwrap();
+            git_in(p, &["add", "--", "f.txt"], None);
+            let apply = ["apply", "--cached", "--unidiff-zero", "--recount", "-"];
+            let out = git_in(p, &apply, Some(&patch));
+            assert!(
+                out.status.success(),
+                "{patch}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let wanted = match (staging, taken) {
+                (true, false) => &changed,
+                (true, true) => &full,
+                _ => &head,
+            };
+            let staged = git_in(p, &["show", ":f.txt"], None).stdout;
+            assert_eq!(
+                String::from_utf8_lossy(&staged),
+                text(wanted),
+                "staging: {staging}, earlier hunk taken: {taken}"
+            );
+        }
     }
 }

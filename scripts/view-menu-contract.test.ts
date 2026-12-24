@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { nativeTabMenuId, REGISTERED_VIEWS } from "../src/lib/views/viewRegistry";
+import { UNIFIED_ACTION_CATALOG } from "../src/lib/keyboard/keymap";
 
 /**
  * Every registered view that belongs in a menu must be reachable from the
@@ -225,6 +226,12 @@ function declaredAccelerators(): Accelerator[] {
     if (!/^(CmdOrCtrl|Cmd|Ctrl|Alt|Shift|F\d)/.test(value)) continue;
     found.push({ value, bucket: bucketAt(match.index) });
   }
+  // Push goes through `macos_only_accel(CONST, …)`, which binds it on macOS
+  // only, so the `Some(…)` scan never names it.
+  for (const match of source.matchAll(/macos_only_accel\(\s*([A-Z][A-Z0-9_]+)\s*,/g)) {
+    const value = constants.get(match[1]);
+    if (value) found.push({ value, bucket: "macos" });
+  }
   // Table rows — `(actions::ID, "Title", "ACCEL")` — carry the repository-tab
   // and view digits. The `Some(…)` scan above never saw them, so the view
   // digits were outside this collision check until the tables were added here.
@@ -255,6 +262,19 @@ describe("no two native menu items claim the same accelerator", () => {
     expect(values, "a constant-declared accelerator was not resolved").toContain(
       "CmdOrCtrl+Shift+W",
     );
+  });
+
+  it("gives Push ⌘⇧U on macOS only, and Next urgent agent ⌘⇧J", () => {
+    // The owner's assignment (2026-12-07). Both held ⌘⇧U, so one press could
+    // push; a swap back by accident would do the same.
+    expect(accelerators.filter((a) => a.value === "CmdOrCtrl+Shift+U")).toEqual([
+      { value: "CmdOrCtrl+Shift+U", bucket: "macos" },
+    ]);
+    expect(menuProduction()).toMatch(/let push_accel = macos_only_accel\(PUSH_ACCEL, cfg!\(target_os = "macos"\)\);/);
+    expect(menuProduction()).toMatch(/actions::PUSH, "Push", push_accel\)/);
+    const urgent = UNIFIED_ACTION_CATALOG.find((spec) => spec.id === "agent.next_urgent");
+    expect(urgent).toMatchObject({ defaultMac: "⌘⇧J", defaultOther: "Ctrl+Shift+J", defaultConfig: "CmdOrCtrl+Shift+J" });
+    expect(UNIFIED_ACTION_CATALOG.filter((spec) => spec.defaultConfig === "CmdOrCtrl+Shift+U")).toEqual([]);
   });
 
   it("sees both sides of the deliberate platform split", () => {

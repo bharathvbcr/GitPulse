@@ -14,6 +14,7 @@ use waylode_lib::startup::{run_deferred_startup, PreWebViewCounters, StartupPhas
 
 #[test]
 fn bridge_receipt_writes_0600_preserves_config_is_replay_safe_and_refuses_symlinks() {
+    common::unmetered_spawns();
     let dir = tempfile::tempdir().unwrap();
     let config_dir = dir.path();
 
@@ -62,6 +63,7 @@ fn bridge_receipt_writes_0600_preserves_config_is_replay_safe_and_refuses_symlin
     );
 
     let receipt_path = config_dir.join(MIGRATION_STATE_FILE);
+    assert!(receipt_path.is_file(), "the receipt must be on disk");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -95,6 +97,7 @@ fn bridge_receipt_writes_0600_preserves_config_is_replay_safe_and_refuses_symlin
 
 #[test]
 fn classifies_codesign_authority_for_adhoc_vs_developer_id() {
+    common::unmetered_spawns();
     assert_eq!(
         classify_codesign_authority("Signature=adhoc\nTeamIdentifier=not set\n"),
         "ad-hoc"
@@ -110,6 +113,7 @@ fn classifies_codesign_authority_for_adhoc_vs_developer_id() {
 
 #[test]
 fn warm_launch_skips_detect_signing_mode_when_receipt_exists() {
+    common::unmetered_spawns();
     let dir = tempfile::tempdir().unwrap();
     let config_dir = dir.path();
     fs::write(config_dir.join("ui.json"), r#"{"theme":"midnight"}"#).unwrap();
@@ -161,6 +165,7 @@ fn warm_launch_skips_detect_signing_mode_when_receipt_exists() {
 
 #[test]
 fn deferred_startup_defers_bridge_handoff_after_window_creation() {
+    common::unmetered_spawns();
     let bridge_ran = Arc::new(AtomicUsize::new(0));
     let window_built = Arc::new(AtomicBool::new(false));
     let done = Arc::new((Mutex::new(0usize), Condvar::new()));

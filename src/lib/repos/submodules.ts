@@ -11,6 +11,8 @@
  * fixes them.
  */
 
+import { invoke } from "../ipc/invoke";
+
 /** Mirrors the Rust `SubmoduleState`. */
 export type SubmoduleState =
   | "Uninitialized"
@@ -245,4 +247,16 @@ export function sortSubmodules(subs: readonly SubmoduleInfo[]): SubmoduleInfo[] 
     const byState = STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state);
     return byState !== 0 ? byState : a.path.localeCompare(b.path);
   });
+}
+
+/**
+ * What a forced removal of the worktree at `path` deletes besides the files it
+ * counts, for its confirmation. Null only when the submodules were listed and
+ * there are none: Git fails to list a repository that was committed without
+ * being set up as a submodule, so a failed read is not "none".
+ */
+export async function submoduleLossNote(path: string): Promise<string | null> {
+  const listed = await invoke<unknown>("cmd_list_submodules", { repoPath: path }).then(parseSubmoduleList, () => null);
+  if (listed && !listed.failed && !listed.truncated && listed.submodules.length === 0) return null;
+  return "Commits in its submodules are deleted too, so push the ones you need first.";
 }

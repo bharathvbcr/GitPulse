@@ -127,3 +127,44 @@ describe("native repository commands", () => {
     expect(h.deps.error).toHaveBeenCalledWith("Repository missing");
   });
 });
+
+describe("commands that only forward to the repository", () => {
+  it("quick commit runs the prompt flow and reports success", async () => {
+    const h = harness();
+    await h.commands.quickCommit();
+    expect(h.deps.quickCommit).toHaveBeenCalledTimes(1);
+    expect(h.deps.success).toHaveBeenCalledExactlyOnceWith("Committed changes");
+  });
+  it("renames the current branch to the name entered", async () => {
+    const h = harness();
+    await h.commands.renameBranch();
+    expect(h.deps.repo.renameBranch).toHaveBeenCalledExactlyOnceWith("main", "new-name");
+    expect(h.deps.success).toHaveBeenCalledExactlyOnceWith("Renamed branch to new-name");
+  });
+  it.each([
+    ["copyRepoPath", "/repo/a", "Repository path copied"],
+    ["copyBranch", "main", "Branch name copied"],
+  ] as const)("%s puts %s on the clipboard", async (command, text, message) => {
+    const h = harness();
+    await h.commands[command]();
+    expect(h.deps.copy).toHaveBeenCalledExactlyOnceWith(text);
+    expect(h.deps.success).toHaveBeenCalledExactlyOnceWith(message);
+  });
+  it("clears the recent repositories", () => {
+    const h = harness();
+    h.commands.clearRecents();
+    expect(h.deps.repo.clearRecents).toHaveBeenCalledTimes(1);
+  });
+  it("activates the tab holding the picked path, and reports a refusal", async () => {
+    const h = harness();
+    const tab = { ...get(createRepoStore({ storage: null })).openTabs[0]!, id: "t2", path: "/repo/b" };
+    h.change({ openTabs: [tab] });
+    await h.commands.activateRepo("/repo/none");
+    expect(h.deps.repo.activateTab).not.toHaveBeenCalled();
+    await h.commands.activateRepo("/repo/b");
+    expect(h.deps.repo.activateTab).toHaveBeenCalledExactlyOnceWith("t2");
+    vi.mocked(h.deps.repo.activateTab).mockRejectedValueOnce(new Error("tab gone"));
+    await h.commands.activateRepo("/repo/b");
+    expect(h.deps.error).toHaveBeenCalledExactlyOnceWith("tab gone");
+  });
+});

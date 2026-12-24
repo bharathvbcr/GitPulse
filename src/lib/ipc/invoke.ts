@@ -29,6 +29,8 @@ export const IPC_ERROR_KINDS = [
   "secret_scan_blocked",
   "editor_not_found",
   "preflight_blocked",
+  "graph_session_evicted",
+  "restore_would_overwrite",
 ] as const;
 
 export type IpcErrorKind = (typeof IPC_ERROR_KINDS)[number];

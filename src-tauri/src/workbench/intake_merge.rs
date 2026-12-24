@@ -258,7 +258,11 @@ fn plan(
         out
     };
     let criteria = union("acceptance_criteria", str::to_owned);
-    let labels = union("labels", str::to_lowercase);
+    // A source's wave label belongs to the wave's record in that source's logs,
+    // which stay behind. The target keeps its own.
+    let own = strings(target, "labels");
+    let mut labels = union("labels", str::to_lowercase);
+    labels.retain(|label| !is_wave_label(label) || own.contains(label));
     if criteria.len() > file_tasks::MAX_TASK_CRITERIA || labels.len() > file_tasks::MAX_TASK_LABELS
     {
         return Err(WorkbenchError::new(
@@ -269,7 +273,7 @@ fn plan(
     if criteria != strings(target, "acceptance_criteria") {
         fields.insert("acceptance_criteria".into(), json!(criteria));
     }
-    if labels != strings(target, "labels") {
+    if labels != own {
         fields.insert("labels".into(), json!(labels));
     }
 

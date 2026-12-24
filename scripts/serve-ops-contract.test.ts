@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { verifyManifest } from "../packages/shared-contracts/index.mjs";
 import { verifyLocalChecksums, verifyPinnedConsumer } from "./contracts-package.mjs";
+import { withoutTestItems } from "./rust-source";
 
 /**
  * GitPulse is a *consumer* of Manvi's serve seam; Manvi owns it.
@@ -47,120 +48,6 @@ const sidecarRs = read("src-tauri", "src", "harness", "sidecar.rs");
 const gateRs = read("src-tauri", "src", "workbench", "verification_gate.rs");
 const proposalsRs = read("src-tauri", "src", "workbench", "intake_proposals.rs");
 const workbenchRs = read("src-tauri", "src", "workbench.rs");
-
-/**
- * Where the Rust literal, comment or char starting at `i` ends, or `i` when
- * none starts there. Braces and semicolons inside these do not count when a
- * test item's extent is measured. (A lifetime such as `'a` is not a literal.)
- */
-function literalEnd(text: string, i: number): number {
-  const c = text[i];
-  if (c === "/" && text[i + 1] === "/") {
-    const nl = text.indexOf("\n", i);
-    return nl < 0 ? text.length : nl;
-  }
-  if (c === "/" && text[i + 1] === "*") {
-    let depth = 0;
-    for (let j = i; j < text.length - 1; j++) {
-      const pair = text.slice(j, j + 2);
-      if (pair === "/*") (depth++, j++);
-      else if (pair === "*/") {
-        j++;
-        if (--depth === 0) return j + 1;
-      }
-    }
-    return text.length;
-  }
-  if (c === "r") {
-    const raw = /r(#*)"/y;
-    raw.lastIndex = i;
-    const open = raw.exec(text);
-    if (open) {
-      const close = text.indexOf(`"${open[1]}`, i + open[0].length);
-      return close < 0 ? text.length : close + 1 + open[1].length;
-    }
-    return i;
-  }
-  if (c === '"') {
-    for (let j = i + 1; j < text.length; j++) {
-      if (text[j] === "\\") j++;
-      else if (text[j] === '"') return j + 1;
-    }
-    return text.length;
-  }
-  if (c === "'") {
-    const ch = /'(?:\\u\{[0-9a-fA-F_]+\}|\\x[0-9a-fA-F]{2}|\\.|[^\\'\n])'/y;
-    ch.lastIndex = i;
-    const m = ch.exec(text);
-    return m ? i + m[0].length : i;
-  }
-  return i;
-}
-
-/** The index just past the `}` that closes the `{` at `open`. */
-function blockEnd(text: string, open: number): number {
-  let depth = 0;
-  for (let i = open; i < text.length; ) {
-    const lit = literalEnd(text, i);
-    if (lit > i) {
-      i = lit;
-      continue;
-    }
-    if (text[i] === "{") depth++;
-    else if (text[i] === "}" && --depth === 0) return i + 1;
-    i++;
-  }
-  return text.length;
-}
-
-/** The index just past the item starting at `from`: up to its `;`, or through its `{ .. }` body. */
-function itemEnd(text: string, from: number): number {
-  let parens = 0;
-  for (let i = from; i < text.length; ) {
-    const lit = literalEnd(text, i);
-    if (lit > i) {
-      i = lit;
-      continue;
-    }
-    const c = text[i];
-    if (c === "(" || c === "[") parens++;
-    else if (c === ")" || c === "]") parens--;
-    else if (c === ";" && parens <= 0) return i + 1;
-    else if (c === "{" && parens <= 0) return blockEnd(text, i);
-    i++;
-  }
-  return text.length;
-}
-
-/**
- * `text` without the items a `#[cfg(test)]` / `#[cfg(all(test, ..))]`
- * attribute puts out of the production build: a `mod x;` declaration (its body
- * is another file), an inline `mod x { .. }` (to its closing brace), a test-only
- * `fn`, `const` or statement. Everything around them is kept, so code after a
- * test module is still scanned. Line breaks are kept so positions stay put.
- */
-function withoutTestItems(text: string): string {
-  const attr = /#\[cfg\((?:all\()?test\b[^\n]*\]/y;
-  let out = "";
-  for (let i = 0; i < text.length; ) {
-    const lit = literalEnd(text, i);
-    if (lit > i) {
-      out += text.slice(i, lit);
-      i = lit;
-      continue;
-    }
-    attr.lastIndex = i;
-    const found = text[i] === "#" ? attr.exec(text) : null;
-    if (!found) {
-      out += text[i++];
-      continue;
-    }
-    const end = itemEnd(text, i + found[0].length);
-    out += text.slice(i, end).replace(/[^\n]/g, "");
-    i = end;
-  }
-  return out;
-}
 
 /**
  * The production text of every `src-tauri/src/harness/*.rs` file, by file name.
@@ -268,10 +155,14 @@ describe("what GitPulse sends is declared by the contract", () => {
   });
 
   it("policy.check.command params are declared and complete", () => {
-    // `check_command_allowing` delegates to `check_command_on`, which builds
-    // the params for every lane; that is the function that sends them.
-    const keys = paramKeys(block(policyRs, /pub\(crate\) fn check_command_on\(/));
-    expect(keys).toEqual(expect.arrayContaining(["command", "root", "scope"]));
+    // Both ways to ask delegate to `ask_command`, which builds the params for
+    // every lane; that is the function that sends them. Only one can mark.
+    const asks = (fn: RegExp) => block(policyRs, fn);
+    expect(asks(/pub\(crate\) fn check_command_on\(/)).toMatch(/\{\s*ask_command\([^)]*, None\)$/);
+    expect(asks(/pub\(super\) fn check_own_command\(/)).toMatch(/\{\s*ask_command\([^)]*, mark\)$/);
+    expect(policyRs.match(/OP_POLICY_CHECK_COMMAND, params/g)).toHaveLength(1);
+    const keys = paramKeys(asks(/\nfn ask_command\(/));
+    expect(keys).toEqual(expect.arrayContaining(["command", "root", "scope", "host_argv"]));
     expect(undeclared(keys, "CommandCheckParams")).toEqual([]);
     expect(missingRequired(keys, "CommandCheckParams")).toEqual([]);
   });
@@ -494,7 +385,7 @@ describe("every op the harness sends is a named, contract-checked constant", () 
   it("the stripper leaves the production items after the test modules of the real harness files", () => {
     const files = harnessProduction();
     // Items that follow a `#[cfg(test)] mod` in their file; the old cut-at-first-test-module dropped them.
-    expect(files.get("mod.rs")).toMatch(/\npub(?:\(crate\))? fn guard_files\b/);
+    expect(files.get("mod.rs")).toMatch(/\npub(?:\(crate\))? fn guard_file\b/);
     expect(files.get("mod.rs")).not.toMatch(/guard_files_with_workers_for_bench/);
     expect(files.get("protocol.rs")).toMatch(/pub struct ScanResult\b/);
     expect(files.get("policy.rs")).toMatch(/pub fn check_file\(/);

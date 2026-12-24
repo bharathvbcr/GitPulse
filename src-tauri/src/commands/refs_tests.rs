@@ -36,9 +36,9 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         .to_string();
     crate::test_support::git_in(repo, &["update-ref", "refs/backup/save-1", &head_oid]);
 
-    // Inventory command sees both refs/gitpulse and refs/backup without mutating them.
-    let inv = tauri::async_runtime::block_on(cmd_non_standard_ref_inventory(repo_str.clone()))
-        .expect("cmd_non_standard_ref_inventory");
+    // Internal inventory helper sees both refs/gitpulse and refs/backup without mutating them.
+    let inv =
+        crate::ops::non_standard_ref_inventory(&repo_str).expect("non_standard_ref_inventory");
     assert!(inv.total_refs >= 2);
     assert!(inv
         .namespaces
@@ -123,4 +123,51 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         )
         .expect("query turn.checkpoint.restore event");
     assert!(count >= 1, "expected turn.checkpoint.restore ledger event");
+}
+
+/// A branch moved since a snapshot, and what an undo of that may change.
+#[cfg(unix)]
+fn operation_to_undo() -> (tempfile::TempDir, String, crate::engine::OpUndoPlan) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    crate::test_support::git_in(repo, &["init", "-q", "-b", "main", "."]);
+    crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+    crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+    crate::test_support::git_in(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    crate::test_support::trust_repo(repo);
+    std::fs::write(repo.join(".git/info/exclude"), ".devcouncil/\n").unwrap();
+    let text = repo.to_str().unwrap().to_string();
+    let snapshot = GitWriter::record_op_snapshot(
+        &text,
+        "git rebase",
+        None,
+        None,
+        &crate::engine::git_writer::OpAsk::default(),
+    )
+    .unwrap();
+    crate::test_support::git_in(repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    crate::test_support::git_in(repo, &["branch", "made-since"]);
+    let plan = GitWriter::prepare_op_undo(&text, snapshot.seq).unwrap();
+    (dir, text, plan)
+}
+
+/// A click undoes it, and each line it runs was asked about as Waylode's own.
+#[cfg(unix)]
+#[test]
+fn undoing_an_operation_in_the_app_asks_about_every_step_first() {
+    use crate::harness::host_route::tests::sent::{recorder, requests, HOST_ACTION};
+    let serial = crate::harness::sidecar::test_serial();
+    let (dir, repo, plan) = operation_to_undo();
+    let harness = tempfile::tempdir().unwrap();
+    let _binary =
+        crate::harness::sidecar::bind_test_binary(&serial, recorder(harness.path(), HOST_ACTION));
+    let undone = tauri::async_runtime::block_on(cmd_undo_op_snapshot(repo, plan)).unwrap();
+    assert_eq!(undone.output.kept, Vec::<String>::new());
+    let log = crate::engine::git_cli::git_text(dir.path(), &["log", "--format=%s"]).unwrap();
+    assert_eq!(log.trim(), "one");
+    let sent = requests(harness.path());
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert!(sent
+        .iter()
+        .all(|request| request.get("host_argv").is_some()));
 }

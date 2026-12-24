@@ -1136,10 +1136,17 @@ impl RepoFileWatcher {
         };
         let mux_slot = match root {
             Some(wt_root) => {
-                let key = mux.register_tab_worktree(
+                let canonical_key = wt_root
+                    .canonicalize()
+                    .unwrap_or_else(|_| wt_root.to_path_buf())
+                    .to_string_lossy()
+                    .into_owned();
+                let tier = mux.controller().tier_for_tab(&canonical_key);
+                let key = mux.register_tab_worktree_with_tier(
                     wt_root,
                     Arc::clone(&filter),
                     Arc::downgrade(&forwarder),
+                    tier,
                 )?;
                 Some((Arc::clone(mux), key))
             }

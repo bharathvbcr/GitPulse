@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, afterEach } from "vitest";
 import {
   MAX_MAVI_ATTACHMENTS,
   MAX_MAVI_IMAGE_BYTES,
@@ -302,5 +302,37 @@ describe("formatBytes", () => {
     expect(formatBytes(20 * 1024)).toBe("20 KiB");
     expect(formatBytes(2.5 * 1024 * 1024)).toBe("2.5 MiB");
     expect(formatBytes(3 * 1024 * 1024 * 1024)).toBe("3.0 GiB");
+  });
+});
+
+describe("readBrowserFiles without Blob.arrayBuffer", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const file = { name: "shot.png", type: "image/png", size: 3 } as unknown as File;
+
+  function reader(finish: (self: { result: unknown; error: Error | null; onload: () => void; onerror: () => void }) => void) {
+    vi.stubGlobal("FileReader", class {
+      result: unknown = null;
+      error: Error | null = null;
+      onload: () => void = () => {};
+      onerror: () => void = () => {};
+      readAsDataURL() { queueMicrotask(() => finish(this)); }
+    });
+  }
+
+  it("takes the bytes from the FileReader data URL", async () => {
+    reader((self) => { self.result = "data:image/png;base64,QUJD"; self.onload(); });
+    const [draft] = await readBrowserFiles([file]);
+    expect(draft).toMatchObject({ name: "shot.png", dataBase64: "QUJD", previewDataUrl: "data:image/png;base64,QUJD" });
+  });
+
+  it.each([
+    ["errors", (self: { onerror: () => void }) => self.onerror()],
+    ["answers something that is not text", (self: { result: unknown; onload: () => void }) => { self.result = new ArrayBuffer(1); self.onload(); }],
+  ])("keeps the file as a warned draft with no data when the reader %s", async (_name, finish) => {
+    reader(finish as never);
+    const [draft] = await readBrowserFiles([file]);
+    expect(draft).toMatchObject({ name: "shot.png" });
+    expect(draft!.dataBase64).toBeUndefined();
+    expect(draft!.warning).toBeTruthy();
   });
 });

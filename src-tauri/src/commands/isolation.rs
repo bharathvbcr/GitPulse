@@ -28,19 +28,28 @@ pub async fn cmd_isolation_probe_backends() -> Result<Vec<BackendProbe>, IpcErro
     off_thread(|| Ok(probe_all_backends())).await
 }
 
+fn audit_devcontainer_for_repo(
+    repo_path: &str,
+    strict: Option<bool>,
+    policy: &IsolationPolicy,
+) -> Result<DevcontainerAudit, CommandError> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::plain("repo_path must not be empty"));
+    }
+    let repo = validate_repo(trimmed)?;
+    let strict_mode = strict.unwrap_or(!policy.break_glass_devcontainer);
+    audit_devcontainer_in_repo(&repo, strict_mode).map_err(CommandError::plain)
+}
+
 #[tauri::command(async)]
 pub async fn cmd_isolation_audit_devcontainer(
     repo_path: String,
     strict: Option<bool>,
 ) -> Result<DevcontainerAudit, IpcError> {
     off_thread(move || {
-        let trimmed = repo_path.trim();
-        if trimmed.is_empty() {
-            return Err(CommandError::plain("repo_path must not be empty"));
-        }
         let policy = effective_isolation_policy().map_err(CommandError::plain)?;
-        let strict_mode = strict.unwrap_or(!policy.break_glass_devcontainer);
-        audit_devcontainer_in_repo(Path::new(trimmed), strict_mode).map_err(CommandError::plain)
+        audit_devcontainer_for_repo(&repo_path, strict, &policy)
     })
     .await
 }
@@ -386,30 +395,6 @@ pub async fn cmd_isolation_egress_log(
     limit: Option<usize>,
 ) -> Result<Vec<EgressAuditEntry>, IpcError> {
     off_thread(move || Ok(egress_audit_snapshot(global_egress_audit_log(), limit))).await
-}
-
-#[tauri::command(async)]
-pub async fn cmd_isolation_resign_and_push_lane(
-    repo_path: String,
-    lane_branch: String,
-    base_commit: Option<String>,
-    remote: Option<String>,
-    remote_branch: Option<String>,
-    sign_commits: Option<bool>,
-) -> Result<crate::isolation::HostResignPushResult, IpcError> {
-    off_thread(move || {
-        let host_repo_root = crate::engine::git_cli::validate_repo(&repo_path)?;
-        let req = crate::isolation::HostResignPushRequest {
-            host_repo_root,
-            lane_branch,
-            base_commit,
-            remote,
-            remote_branch,
-            sign_commits: sign_commits.unwrap_or(true),
-        };
-        crate::isolation::resign_and_push_lane_on_host(&req).map_err(CommandError::plain)
-    })
-    .await
 }
 
 #[cfg(test)]
