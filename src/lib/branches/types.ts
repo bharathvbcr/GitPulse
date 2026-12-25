@@ -258,7 +258,11 @@ export interface WorktreeInfo {
   is_detached: boolean;
   is_main: boolean;
   is_locked: boolean;
+  /** Why it is locked, in the words of whoever locked it, bounded by the backend. */
+  lock_reason?: string;
   is_prunable: boolean;
+  /** Why git would prune it. */
+  prunable_reason?: string;
   dirty_files: number | null;
   diff_stat: WorktreeDiffStat | null;
   main_divergence: WorktreeDivergence | null;

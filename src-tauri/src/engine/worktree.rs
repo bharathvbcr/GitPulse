@@ -707,7 +707,14 @@ pub struct WorktreeInfo {
     /// True for the repository's primary worktree (listed first by git).
     pub is_main: bool,
     pub is_locked: bool,
+    /// Why it is locked, when whoever locked it said: their words, on one line,
+    /// bounded and without hidden characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_reason: Option<String>,
     pub is_prunable: bool,
+    /// Why git would prune it, in git's words, bounded the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prunable_reason: Option<String>,
     /// Working-tree change count from `git status`; `None` when not
     /// scanned — `scan_note` says why.
     pub dirty_files: Option<usize>,
@@ -810,7 +817,39 @@ pub(crate) struct ParsedWorktree {
     pub(crate) is_bare: bool,
     pub(crate) is_detached: bool,
     pub(crate) is_locked: bool,
+    pub(crate) lock_reason: Option<String>,
     pub(crate) is_prunable: bool,
+    pub(crate) prunable_reason: Option<String>,
+}
+
+/// Git's reason for the one prunable state the in-process reader reports; it
+/// leaves the others to git.
+const PRUNABLE_GITDIR_GONE: &str = "gitdir file points to non-existent location";
+
+/// The most of a worktree's `locked` file that is read for its reason.
+const MAX_LOCK_REASON_BYTES: u64 = 4096;
+
+/// A lock or prune reason as it may be shown. A lock's is free text from
+/// whoever locked the worktree.
+fn shown_reason(raw: &str) -> Option<String> {
+    Some(crate::alerts::text::sanitize(raw)).filter(|reason| !reason.is_empty())
+}
+
+/// The reason in a worktree's `locked` file, `None` when it is empty or cannot
+/// be read.
+fn read_lock_reason(locked: &Path) -> Option<String> {
+    use std::io::Read;
+    // Opening a pipe would wait for a writer.
+    if !locked.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut raw = Vec::new();
+    std::fs::File::open(locked)
+        .ok()?
+        .take(MAX_LOCK_REASON_BYTES)
+        .read_to_end(&mut raw)
+        .ok()?;
+    shown_reason(&String::from_utf8_lossy(&raw))
 }
 
 /// Every worktree of `repo`, read in-process from `gix_pool` and
@@ -981,8 +1020,7 @@ fn read_worktree_entries_in_process(
             branch,
             is_bare: false,
             is_detached,
-            is_locked: false,
-            is_prunable: false,
+            ..ParsedWorktree::default()
         });
     }
 
@@ -1038,7 +1076,8 @@ fn read_worktree_entries_in_process(
             return Ok(None);
         }
 
-        let is_locked = admin_dir.join("locked").symlink_metadata().is_ok();
+        let locked = admin_dir.join("locked");
+        let is_locked = locked.symlink_metadata().is_ok();
         let gitdir_exists = resolved_gitdir.exists();
         let is_prunable = !is_locked && !gitdir_exists;
 
@@ -1062,7 +1101,9 @@ fn read_worktree_entries_in_process(
             is_bare: false,
             is_detached,
             is_locked,
+            lock_reason: is_locked.then(|| read_lock_reason(&locked)).flatten(),
             is_prunable,
+            prunable_reason: is_prunable.then(|| PRUNABLE_GITDIR_GONE.to_string()),
         });
     }
 
@@ -1168,13 +1209,41 @@ fn parse_worktree_porcelain_z(raw: &str) -> Vec<ParsedWorktree> {
             "branch" => entry.branch = Some(value.trim_prefix("refs/heads/").to_string()),
             "detached" => entry.is_detached = true,
             "bare" => entry.is_bare = true,
-            "locked" => entry.is_locked = true,
-            "prunable" => entry.is_prunable = true,
+            "locked" => {
+                entry.is_locked = true;
+                entry.lock_reason = shown_reason(value);
+            }
+            "prunable" => {
+                entry.is_prunable = true;
+                entry.prunable_reason = shown_reason(value);
+            }
             _ => {}
         }
     }
     flush(&mut current, &mut out);
     out
+}
+
+/// Says where `branch` is checked out, when a new worktree cannot have it for
+/// that. Only the words are at stake: git refuses the same add itself, so a
+/// list that cannot be read is no reason to stop here.
+fn refuse_branch_in_use(repo: &Path, branch: &str) -> Result<(), CommandError> {
+    let entries = read_worktree_entries(repo).unwrap_or_default();
+    let Some((idx, holder)) = entries
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| entry.branch.as_deref() == Some(branch))
+    else {
+        return Ok(());
+    };
+    let path = &holder.path;
+    Err(CommandError::plain(if idx == 0 {
+        format!("Branch {branch} is already checked out in the main checkout, {path}. A branch can be checked out in one worktree at a time.")
+    } else if holder.is_prunable {
+        format!("Branch {branch} still belongs to the worktree at {path}, whose folder is gone. Prune stale worktrees, then try again.")
+    } else {
+        format!("Branch {branch} is already checked out in the worktree at {path}. A branch can be checked out in one worktree at a time.")
+    }))
 }
 
 /// Counts entries in `git status --porcelain -z` output.
@@ -3563,7 +3632,9 @@ fn info_from(idx: usize, entry: ParsedWorktree, scan: WorktreeScan) -> WorktreeI
         is_bare: entry.is_bare,
         is_detached: entry.is_detached,
         is_locked: entry.is_locked,
+        lock_reason: entry.lock_reason,
         is_prunable: entry.is_prunable,
+        prunable_reason: entry.prunable_reason,
     }
 }
 
@@ -4557,6 +4628,9 @@ fn add_worktree_noting(
     }
     if let Some(start) = start_point {
         validate_oid_or_revision(start)?;
+        if new_branch.is_none() && !detach {
+            refuse_branch_in_use(&repo, start)?;
+        }
     }
 
     // The spelling the gate judged ([`add_worktree_argv`]): a verbatim
@@ -11529,6 +11603,9 @@ fn add_sparse_worktree_zero_copy_optional_branch(
     }
     if let Some(start) = base {
         validate_oid_or_revision(start)?;
+        if new_branch.is_none() && !detach {
+            refuse_branch_in_use(&repo, start)?;
+        }
     }
     if allow_lane_target {
         ensure_gitpulse_lane_excluded(&repo)?;
@@ -13088,7 +13165,9 @@ mod tests {
                 locked_ok.to_str().unwrap(),
             ],
         );
-        crate::test_support::git_in(&main, &["worktree", "lock", locked_ok.to_str().unwrap()]);
+        let reason = "  held by\nan agent\u{202e} ";
+        let lock_ok = locked_ok.to_str().unwrap();
+        crate::test_support::git_in(&main, &["worktree", "lock", "--reason", reason, lock_ok]);
         crate::test_support::git_in(
             &main,
             &[
@@ -13154,6 +13233,19 @@ mod tests {
             .expect("inproc entries")
             .expect("should use in-process path");
         assert_eq!(inproc_entries, cli_entries, "full matrix parity from main");
+        let reasons = |branch: &str| {
+            let entry = inproc_entries
+                .iter()
+                .find(|entry| entry.branch.as_deref() == Some(branch))
+                .expect(branch);
+            (
+                entry.lock_reason.as_deref(),
+                entry.prunable_reason.as_deref(),
+            )
+        };
+        assert_eq!(reasons("lock-ok"), (Some("held by an agent"), None));
+        assert_eq!(reasons("lock-gone"), (None, None));
+        assert_eq!(reasons("gone"), (None, Some(PRUNABLE_GITDIR_GONE)));
 
         // Also query from a linked worktree.
         let cli_from_linked = read_worktree_entries_cli(&detached).expect("cli linked");
@@ -13296,7 +13388,9 @@ some-future-field whatever
         assert!(parsed[0].is_bare);
         assert!(!parsed[0].is_detached);
         assert!(parsed[1].is_locked);
+        assert_eq!(parsed[1].lock_reason.as_deref(), Some("reason why"));
         assert!(parsed[1].is_prunable);
+        assert_eq!(parsed[1].prunable_reason, None, "git gave none");
         assert_eq!(parsed[1].branch.as_deref(), Some("wip"));
     }
 
@@ -13427,6 +13521,78 @@ some-future-field whatever
         assert_eq!(listed.len(), 1);
     }
 
+    /// Whoever can lock a worktree writes the reason, so what is shown of it is
+    /// short, and a file that is not one is not read.
+    #[test]
+    fn a_lock_reason_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::write(&locked, "x".repeat(100_000)).unwrap();
+        let shown = read_lock_reason(&locked).expect("a reason");
+        assert!(shown.chars().count() < 300, "{}", shown.len());
+        std::fs::write(&locked, "\n").unwrap();
+        assert_eq!(read_lock_reason(&locked), None, "locked without a reason");
+        assert_eq!(read_lock_reason(dir.path()), None, "not a file");
+    }
+
+    /// Git says "already used by worktree at", which named neither the main
+    /// checkout nor what to do about a folder that is gone.
+    #[test]
+    fn an_existing_branch_is_checked_out_unless_another_worktree_has_it() {
+        let main = crate::test_support::git_repo();
+        let repo = main.path().to_str().unwrap();
+        git_in(main.path(), &["commit", "--allow-empty", "-m", "init"]);
+        git_in(main.path(), &["branch", "feature"]);
+        let current = read_worktree_entries(main.path()).unwrap()[0]
+            .branch
+            .clone()
+            .expect("a branch is checked out");
+        let holder = tempfile::TempDir::new().unwrap();
+        let (first, second) = (holder.path().join("one"), holder.path().join("two"));
+        let refusal = |branch: &str| {
+            let target = second.to_str().unwrap();
+            let plain_add = add_worktree(repo, target, None, Some(branch), false)
+                .expect_err("in use")
+                .into_message();
+            let sparse_add = add_worktree_configured(
+                repo,
+                target,
+                None,
+                Some(branch),
+                false,
+                false,
+                false,
+                DevmapMode::None,
+                Some(&["src".to_string()]),
+                &mut |_| Ok(()),
+            )
+            .expect_err("in use")
+            .into_message();
+            assert_eq!(plain_add, sparse_add);
+            assert!(!second.exists());
+            plain_add
+        };
+
+        add_worktree(repo, first.to_str().unwrap(), None, Some("feature"), false).expect("add");
+        let listed = read_worktree_entries(main.path()).unwrap();
+        assert_eq!(listed[1].branch.as_deref(), Some("feature"));
+
+        let said = refusal(&current);
+        assert!(
+            said.contains("already checked out in the main checkout"),
+            "{said}"
+        );
+        let said = refusal("feature");
+        assert!(
+            said.contains("already checked out in the worktree at")
+                && said.contains(&listed[1].path),
+            "{said}"
+        );
+        std::fs::remove_dir_all(&first).unwrap();
+        let said = refusal("feature");
+        assert!(said.contains("Prune stale worktrees"), "{said}");
+    }
+
     #[test]
     fn test_lock_unlock_and_prune_roundtrip() {
         let main = tempfile::TempDir::new().unwrap();
@@ -13461,7 +13627,9 @@ some-future-field whatever
                 let listed_canon = Path::new(&w.path)
                     .canonicalize()
                     .unwrap_or_else(|_| PathBuf::from(&w.path));
-                listed_canon == created_canon && w.is_locked
+                listed_canon == created_canon
+                    && w.is_locked
+                    && w.lock_reason.as_deref() == Some("agent hold")
             }),
             "locked worktree missing: created={created}, listed={listed:?}"
         );
@@ -13740,7 +13908,9 @@ some-future-field whatever
                 is_detached: false,
                 is_main: i == 0,
                 is_locked: false,
+                lock_reason: None,
                 is_prunable: false,
+                prunable_reason: None,
                 dirty_files: None,
                 diff_stat: None,
                 main_divergence: None,

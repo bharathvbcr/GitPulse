@@ -261,8 +261,8 @@ describe("WorktreesPanel removal safety", () => {
     expect(call, "the create call").toBeGreaterThan(-1);
     for (const declaration of [
       "const targetPath = newPath.trim();",
-      "const branch = newBranch.trim();",
-      "const base = startPoint.trim();",
+      'const branch = useExisting ? "" : newBranch.trim();',
+      "const base = useExisting ? existingBranch : startPoint.trim();",
     ]) {
       const index = body.indexOf(declaration);
       expect(index, declaration).toBeGreaterThan(-1);
@@ -394,6 +394,31 @@ describe("a task state that could not be read is not an unbound worktree", () =>
     const reset = source.slice(source.indexOf("const tabScope = repoScope("), source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")));
     expect(reset).toContain("bindingErrors = {};");
     expect(reset).toContain("taskStateError = null;");
+  });
+});
+
+describe("WorktreesPanel checking out an existing branch", () => {
+  const create = source.slice(source.indexOf("async function create()"), source.indexOf("function removeArmTitle"));
+
+  it("sends the chosen branch as the start point, and neither a new branch nor a detach", () => {
+    expect(create).toContain('const branch = useExisting ? "" : newBranch.trim();');
+    expect(create).toContain("const base = useExisting ? existingBranch : startPoint.trim();");
+    expect(create).toContain("detach: !useExisting && !branch,");
+    expect(create).toContain("(useExisting && !base)) return;");
+  });
+
+  it("starts from the new-branch form, and goes back to it after a create and on a tab switch", () => {
+    expect(source).toContain("let useExisting = $state(false);");
+    const reset = source.slice(source.indexOf("const tabScope = repoScope("), source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")));
+    for (const code of [create, reset]) {
+      expect(code).toContain("useExisting = false;");
+      expect(code).toContain('existingBranch = "";');
+    }
+  });
+
+  it("does not offer a branch another worktree holds, and says which one", () => {
+    expect(source).toContain("<option value={choice.name} disabled={choice.heldBy !== null}>");
+    expect(source).toContain("(checked out in ${choice.heldBy})");
   });
 });
 

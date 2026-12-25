@@ -94,6 +94,7 @@
   import { listAllLiveRuns, type TaskRun } from "../workbench/client";
   import { liveRunIn } from "../workbench/liveRun";
   import { squashesByDefault } from "../workbench/attemptBranch";
+  import { existingBranches, worktreeRowTitle } from "../branches/worktreeRow";
   import { MERGE_MODES } from "../branches/mergeSelection";
   import { runStateLabel } from "../workbench/taskHandoff";
   import { hostedClaude, resolveClaudeForkSource, resolveTranscriptAnswer } from "../terminal/hostedClaude";
@@ -133,6 +134,10 @@
   let newPath = $state("");
   let newBranch = $state("");
   let startPoint = $state("");
+  /** Check out a branch that exists, instead of making one or detaching. */
+  let useExisting = $state(false);
+  let existingBranch = $state("");
+  const branchChoices = $derived(useExisting ? existingBranches($repoStore.branches, worktrees) : []);
   let cowCaches = $state(true);
   // The new worktree's DevMap index: a copy-on-write clone of the main
   // checkout's, then built for this worktree's own tree. The zero-copy pointer
@@ -331,6 +336,8 @@
       newPath = "";
       newBranch = "";
       startPoint = "";
+      useExisting = false;
+      existingBranch = "";
       cowCaches = true;
       seedDevmap = true;
       zeroCopyDevmap = false;
@@ -716,13 +723,13 @@
   async function create() {
     const target = repoStore.captureTarget();
     const targetPath = newPath.trim();
-    const branch = newBranch.trim();
-    const base = startPoint.trim();
+    const branch = useExisting ? "" : newBranch.trim();
+    const base = useExisting ? existingBranch : startPoint.trim();
     const sparsePaths = sparsePathsInput
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    if (!target || !targetPath) return;
+    if (!target || !targetPath || (useExisting && !base)) return;
     const epoch = tabScope.epoch;
     isCreating = true;
     error = null;
@@ -732,7 +739,7 @@
           targetPath,
           newBranch: branch || null,
           startPoint: base || null,
-          detach: !branch,
+          detach: !useExisting && !branch,
           cowCaches,
           runHooks,
           seedDevmap,
@@ -750,6 +757,8 @@
       newPath = "";
       newBranch = "";
       startPoint = "";
+      useExisting = false;
+      existingBranch = "";
       sparsePathsInput = "";
       showAddForm = false;
       await load();
@@ -1473,23 +1482,61 @@
         required
         class="gp-field w-full font-mono"
       />
-      <div class="flex gap-1.5">
-        <input
-          bind:value={newBranch}
-          placeholder="new branch (optional)"
-          class="gp-field flex-1 min-w-0 font-mono"
-        />
-        <input
-          bind:value={startPoint}
-          placeholder="start point"
-          class="gp-field flex-1 min-w-0 font-mono"
-        />
+      <div class="gp-segmented p-0.5! inline-flex" role="group" aria-label="What the worktree checks out">
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5! text-micro"
+          aria-pressed={!useExisting}
+          data-active={!useExisting ? "true" : "false"}
+          onclick={() => (useExisting = false)}
+        >
+          New branch
+        </button>
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5! text-micro"
+          aria-pressed={useExisting}
+          data-active={useExisting ? "true" : "false"}
+          onclick={() => (useExisting = true)}
+        >
+          Existing branch
+        </button>
       </div>
-      <LazyView
-        load={loadBranchNameSuggestion}
-        name="branch name suggestions"
-        props={{ onUse: (name: string) => (newBranch = name) }}
-      />
+      {#if useExisting}
+        <select
+          class="gp-select w-full font-mono"
+          data-size="sm"
+          bind:value={existingBranch}
+          aria-label="Branch to check out"
+          data-testid="worktree-existing-branch"
+          required
+        >
+          <option value="" disabled>Choose a branch…</option>
+          {#each branchChoices as choice (choice.name)}
+            <option value={choice.name} disabled={choice.heldBy !== null}>
+              {choice.name}{choice.heldBy === null ? "" : ` (checked out in ${choice.heldBy})`}
+            </option>
+          {/each}
+        </select>
+      {:else}
+        <div class="flex gap-1.5">
+          <input
+            bind:value={newBranch}
+            placeholder="new branch (optional)"
+            class="gp-field flex-1 min-w-0 font-mono"
+          />
+          <input
+            bind:value={startPoint}
+            placeholder="start point"
+            class="gp-field flex-1 min-w-0 font-mono"
+          />
+        </div>
+        <LazyView
+          load={loadBranchNameSuggestion}
+          name="branch name suggestions"
+          props={{ onUse: (name: string) => (newBranch = name) }}
+        />
+      {/if}
       <input
         bind:value={sparsePathsInput}
         placeholder="sparse paths, comma-separated (optional, e.g. src/auth)"
@@ -1537,8 +1584,10 @@
         </div>
       {/if}
       <div class="flex items-center justify-between">
-        <span class="text-micro text-textMuted">No branch name creates a detached checkout.</span>
-        <button type="submit" disabled={isCreating || !newPath.trim()} class="gp-btn" data-variant="primary" data-size="sm">
+        <span class="text-micro text-textMuted">
+          {useExisting ? "A branch can be checked out in one worktree at a time." : "No branch name creates a detached checkout."}
+        </span>
+        <button type="submit" disabled={isCreating || !newPath.trim() || (useExisting && !existingBranch)} class="gp-btn" data-variant="primary" data-size="sm">
           {isCreating ? "Adding…" : "Add"}
         </button>
       </div>
@@ -1952,7 +2001,7 @@
           <button
             class="flex items-center gap-1.5 min-w-0 flex-1 text-left"
             onclick={() => open(wt)}
-            title="{wt.path}\n{wt.branch ?? 'detached'} · {wt.dirty_files === null ? (wt.scan_note ?? 'not scanned') : wt.dirty_files + ' change(s)'}{wt.dirty_files !== null && wt.scan_note ? '\n' + wt.scan_note : ''}"
+            title={worktreeRowTitle(wt)}
           >
             <span class="truncate text-meta font-medium text-textPrimary">{wt.name}</span>
             <!-- Glyphs only, never text: the two marks small enough to share
