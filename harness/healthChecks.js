@@ -587,6 +587,8 @@ export async function runHealthChecks(ctx) {
       check("a failed audit is reported", () => has(root, "Fixture health scan failed"));
       check("the failure says automatic scanning is paused and that a click retries", () =>
         has(root, "Automatic scanning is paused after this failure") && has(root, "Rescan tries now."));
+      check("a failed audit leaves terminal incidents and host load on the page", () =>
+        [section("terminal-incidents"), section("host-load")].every(el => !!el && el.getBoundingClientRect().height > 0) && !section("summary"));
       const failedOnce = scanCalls("/fixture/Failing");
       const realNow = Date.now;
       await remount(); await pastSettle();

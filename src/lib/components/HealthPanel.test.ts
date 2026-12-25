@@ -27,6 +27,13 @@ describe("HealthPanel rendering", () => {
     expect(body).toContain("Open a repository to scan dependency health");
   });
 
+  it("keeps the machine-wide sections when there is no scan report to show", () => {
+    const { body } = render(HealthPanel);
+    expect(body).not.toContain('data-health-section="vulnerabilities"');
+    expect(body).toContain('data-health-section="terminal-incidents"');
+    expect(body).toContain('data-health-section="host-load"');
+  });
+
   it("gives a Dependabot result an unambiguous machine timestamp and a local label", () => {
     const freshness = dependabotFreshness(Date.UTC(2026, 8, 3, 12, 34, 56));
     expect(freshness.iso).toBe("2026-09-03T12:34:56.000Z");

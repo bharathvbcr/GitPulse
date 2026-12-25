@@ -2065,18 +2065,20 @@
           </div>
         {/if}
       </HealthSection>
-
-      <TerminalIncidentsSection />
-
-      <!-- Machine-wide, not this repository's: the same readings under every
-           repository's Health. Last, because it is context for the findings
-           above rather than one of them. -->
-      <HealthSection id="host-load">
-        <HostLoadSection />
-        <HostReliefSection />
-      </HealthSection>
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />
     {/if}
+
+    <!-- About this machine, not this repository's scan, so both sit outside the
+         state chain: a scan that is loading or failed, or no open repository,
+         must not take host load, its relief controls or terminal recovery off
+         the page. Last, because they are context for the findings above rather
+         than part of them. -->
+    <TerminalIncidentsSection />
+
+    <HealthSection id="host-load">
+      <HostLoadSection />
+      <HostReliefSection />
+    </HealthSection>
   </PageBody>
 </div>
