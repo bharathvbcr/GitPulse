@@ -764,8 +764,12 @@
     }
   }
 
-  /** The rendered text behind both "Copy report" and "Fix with MANVI". */
-  function renderedReport(): string | null {
+  /**
+   * The rendered text behind both "Copy report" and "Fix with MANVI". Pass
+   * `null` as `secrets` when no scan has been shown; leave it out for text
+   * that is only about dependencies.
+   */
+  function renderedReport(secrets?: SecretsReport | null): string | null {
     const current = report;
     const repoPath = $repoStore.currentPath;
     if (!current || !repoPath) return null;
@@ -780,7 +784,7 @@
             walk_incomplete: deadSymbolsIncomplete,
           }
         : null;
-    const text = formatHealthReport(current, repoPath, dependabot, codeScanning, deadCode);
+    const text = formatHealthReport(current, repoPath, dependabot, codeScanning, deadCode, secrets);
     const stamps: string[] = [];
     if (dependabot && dependabotCheckedAt !== null) {
       stamps.push(
@@ -792,6 +796,12 @@
         `Code scanning checked at: ${dependabotFreshness(codeScanningCheckedAt).iso} (result may be cached)`,
       );
     }
+    // A rescan that failed keeps the last result on screen, beside its age.
+    if (secrets && secrets.scanned_at_ms > 0) {
+      stamps.push(
+        `Working-tree secrets scanned at: ${new Date(secrets.scanned_at_ms).toISOString()} (result may be cached)`,
+      );
+    }
     if (stamps.length === 0) return text;
     return `${text}\n${stamps.join("\n")}`;
   }
@@ -800,7 +810,7 @@
   const planCopyFlash = createCopyFlash((value) => (planCopied = value));
 
   async function copyReport() {
-    const text = renderedReport();
+    const text = renderedReport(secretsReport);
     if (!text) return;
     await copyFlash.copy(text);
   }
@@ -811,7 +821,7 @@
    */
   async function fixWithManvi() {
     const repoPath = $repoStore.currentPath;
-    const text = renderedReport();
+    const text = renderedReport(secretsReport);
     if (!repoPath || !text || fixing) return;
     fixInflight?.cancel();
     const guard = createAsyncGuard();

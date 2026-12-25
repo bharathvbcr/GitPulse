@@ -481,6 +481,15 @@ export async function runHealthChecks(ctx) {
     await wait();
     check("secret findings raise the Health verdict and name the facet", () =>
       has(section("summary"), "Secrets 12 found"));
+    const copiesBefore = copied.length;
+    // The button reads "Copied" for a moment after the copy above.
+    await until(() => !!button("Copy report"));
+    button("Copy report").click();
+    await until(() => copied.length > copiesBefore);
+    check("the copied report lists every secret finding on screen by rule, path and line, and dates the scan", () =>
+      copied.at(-1).includes("Working-tree secrets: 12 findings.")
+        && copied.at(-1).includes("- [Tracked] src/secret-11.env:12 — github-pat (betterleaks.github-pat), high confidence")
+        && /Working-tree secrets scanned at: \d{4}-\d\d-\d\dT/.test(copied.at(-1)));
     check("secret findings open on the first 5 rows", () =>
       section("secrets").querySelectorAll("tbody tr").length === 5 && has(section("secrets"), "Show all 12 findings"));
     section("secrets").querySelector("[data-list-preview-toggle]").click(); await tick();

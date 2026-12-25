@@ -12,6 +12,7 @@ import type {
   DependabotReport,
   DepsHealthReport,
 } from "./types";
+import type { SecretFinding, SecretsReport } from "../secrets/types";
 
 function emptyReport(): DepsHealthReport {
   return {
@@ -864,5 +865,91 @@ describe("formatHealthReport producer-owned fields", () => {
       deadCodeReport({ available: false, reason: evil("dead") }, []),
     );
     assertContained(text);
+  });
+});
+
+describe("formatHealthReport working-tree secrets", () => {
+  const ALL_CLEAR = "No issues, vulnerabilities or outdated packages were reported.";
+
+  function secretsScan(overrides: Partial<SecretsReport> = {}): SecretsReport {
+    return {
+      ok: true, engine: "in-process", error: null, diagnostic: null,
+      kingfisher_present: true, kingfisher_version: "2.7.0", kingfisher_version_rejected: false,
+      nested_repos_scanned: true, excluded_paths: [], completeness: "complete",
+      findings: [], findings_total: 0, findings_unreadable: 0, findings_truncated: false,
+      git_status_known: true, max_file_size_mb: 256, scanned_at_ms: 1, duration_ms: 1,
+      skipped_total: 0, skipped: [], history_scanned: false, commits_scanned: 0,
+      second_opinion: {
+        state: "ran", completeness: "complete", version: "2.7.0",
+        findings_total: 0, confirmed: 0, added: 0,
+      },
+      ...overrides,
+    };
+  }
+
+  function finding(overrides: Partial<SecretFinding> = {}): SecretFinding {
+    return {
+      rule_id: "github-pat", rule_name: "GitHub token", path: "src/app.env", line: 3,
+      confidence: "high", location: "tracked", secret_group: 1, ...overrides,
+    };
+  }
+
+  const render = (secrets?: SecretsReport | null) =>
+    formatHealthReport(emptyReport(), "/repo", null, null, null, secrets);
+
+  it("lists findings by rule, path and line, and never closes with a clean result", () => {
+    const text = render(secretsScan({ findings: [finding()], findings_total: 1 }));
+    expect(text).toContain("Working-tree secrets: 1 finding.");
+    expect(text).toContain("## Working-tree secrets\nVerdict: 1 finding");
+    expect(text).toContain("- [Tracked] src/app.env:3 — GitHub token (github-pat), high confidence");
+    expect(text).not.toContain("were reported");
+  });
+
+  it("does not close with a clean result when findings were lost or the scan failed partway", () => {
+    expect(render(secretsScan({ findings_unreadable: 2 }))).not.toContain("were reported");
+    expect(render(secretsScan({ ok: false, error: "stopped", findings: [finding()], findings_total: 1 }))).not.toContain(
+      "were reported",
+    );
+  });
+
+  it("does not blame an incomplete audit alone when secrets were found", () => {
+    const report = { ...emptyReport(), audit_complete: false };
+    const secrets = secretsScan({ findings: [finding()], findings_total: 1 });
+    expect(formatHealthReport(report, "/repo")).toContain("No reportable findings were collected");
+    expect(formatHealthReport(report, "/repo", null, null, null, secrets)).not.toContain(
+      "No reportable findings were collected",
+    );
+  });
+
+  it("says a missing, failed or partial scan is not a clean one", () => {
+    const missing = render(null);
+    expect(missing).toContain("there is no working-tree secrets scan result; this is not an all-clear.");
+    expect(missing).not.toContain("## Working-tree secrets");
+    for (const text of [
+      missing,
+      render(secretsScan({ ok: false, error: "scanner stopped" })),
+      render(secretsScan({ completeness: "partial" })),
+    ]) {
+      expect(text).toContain("; working-tree secrets were not fully checked.");
+      expect(text).not.toContain(ALL_CLEAR);
+    }
+  });
+
+  it("keeps the all-clear for a scan that read everything and found nothing", () => {
+    const text = render(secretsScan());
+    expect(text).toContain("Working-tree secrets: No secrets reported.");
+    expect(text).toContain(ALL_CLEAR);
+  });
+
+  it("leaves secrets out of a dependency-only report", () => {
+    const text = render();
+    expect(text.toLowerCase()).not.toContain("secret");
+    expect(text).toContain(ALL_CLEAR);
+  });
+
+  it("keeps a crafted path on its own row", () => {
+    const text = render(secretsScan({ findings: [finding({ path: "a\nINJECTED" })], findings_total: 1 }));
+    expect(text).toContain("a\\nINJECTED:3");
+    expect(text).not.toMatch(/^INJECTED/m);
   });
 });

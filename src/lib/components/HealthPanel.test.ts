@@ -187,3 +187,26 @@ describe("HealthPanel missing-code-map notice", () => {
     expect(source).toContain("onBuilt={() => void scan()}");
   });
 });
+
+describe("HealthPanel report text", () => {
+  const body = (name: string) => {
+    const start = source.indexOf(`async function ${name}() {`);
+    expect(start).toBeGreaterThan(-1);
+    return source.slice(start, source.indexOf("\n  }", start));
+  };
+
+  it("puts the secrets scan on screen in the copied report and the one Manvi is sent", () => {
+    expect(body("copyReport")).toContain("renderedReport(secretsReport)");
+    expect(body("fixWithManvi")).toContain("renderedReport(secretsReport)");
+  });
+
+  it("dates the secrets scan, which can be an earlier one kept after a failed rescan", () => {
+    const start = source.indexOf("function renderedReport(");
+    const rendered = source.slice(start, source.indexOf("\n  }", start));
+    expect(rendered).toContain("Working-tree secrets scanned at: ${new Date(secrets.scanned_at_ms).toISOString()}");
+  });
+
+  it("keeps the dependency task's prompt to dependencies", () => {
+    expect(source).toContain('agentAction === "deps" ? renderedReport() : null');
+  });
+});
