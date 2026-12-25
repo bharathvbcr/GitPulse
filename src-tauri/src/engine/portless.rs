@@ -1056,8 +1056,7 @@ mod tests {
 
     /// A port nothing listens on: bound, then released.
     fn closed_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
+        crate::test_support::listener_on_a_port_of_its_own()
             .local_addr()
             .unwrap()
             .port()
@@ -1855,7 +1854,7 @@ mod tests {
         let (_env, _state) = state_with(None);
         clear_probe_cache();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_support::listener_on_a_port_of_its_own();
         let port = listener.local_addr().unwrap().port();
 
         // Populate global probe cache while port is listening.

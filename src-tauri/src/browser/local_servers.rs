@@ -467,14 +467,14 @@ mod tests {
 
     /// A port nothing listens on: bound, read, and released.
     fn closed_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_support::listener_on_a_port_of_its_own();
         listener.local_addr().unwrap().port()
     }
 
     #[test]
     fn a_site_check_reports_what_it_finds_and_says_nothing_when_it_cannot_finish() {
         use std::time::Duration;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = crate::test_support::listener_on_a_port_of_its_own();
         let port = listener.local_addr().unwrap().port();
         assert!(site_answers("127.0.0.1", port));
         drop(listener);

@@ -91,8 +91,12 @@ impl EarlierHost {
 impl Drop for EarlierHost {
     fn drop(&mut self) {
         self.gone.store(true, Ordering::Release);
-        let _ = UnixStream::connect(&self.socket);
-        let _ = self.thread.take().map(std::thread::JoinHandle::join);
+        // A child another test is starting holds a copy of the listener until it
+        // execs, and the socket still accepts connections while it does.
+        crate::procguard::with_inheritance_lock(|| {
+            let _ = UnixStream::connect(&self.socket);
+            let _ = self.thread.take().map(std::thread::JoinHandle::join);
+        });
     }
 }
 
