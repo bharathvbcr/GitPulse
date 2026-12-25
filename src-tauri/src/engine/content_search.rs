@@ -29,6 +29,9 @@ pub const MAX_SEARCH_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_LINE_CHARS: usize = 400;
 /// The longest pattern accepted.
 pub const MAX_PATTERN_BYTES: usize = 1024;
+/// The most path filters one search takes in each list, and the longest one.
+const MAX_PATH_FILTERS: usize = 64;
+const MAX_PATH_FILTER_BYTES: usize = 256;
 /// Below the shared cancel registry's 30 s auto-trip, so a slow search ends
 /// at the child's deadline and is reported as `deadline`, not as `cancelled`.
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
@@ -69,6 +72,16 @@ pub struct ContentSearchOptions {
     pub fixed_strings: bool,
     #[serde(default)]
     pub ignore_case: bool,
+    /// Match whole words only (`git grep -w`).
+    #[serde(default)]
+    pub word_regexp: bool,
+    /// Search only paths one of these names; empty searches every path. See
+    /// [`path_filter_specs`] for what a filter names.
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    /// Leave out paths one of these names, also when `include_globs` has them.
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
     /// Search this revision's tree instead of the working tree.
     #[serde(default)]
     pub revision: Option<String>,
@@ -76,6 +89,14 @@ pub struct ContentSearchOptions {
     /// clamped to [`MAX_MATCHES_CEILING`].
     #[serde(default)]
     pub max_matches: Option<usize>,
+}
+
+impl ContentSearchOptions {
+    /// Whether only `git grep` can answer: dcgrep's request has no word or
+    /// path options, and dropping one would answer a different question.
+    pub(crate) fn needs_git_grep(&self) -> bool {
+        self.word_regexp || !self.include_globs.is_empty() || !self.exclude_globs.is_empty()
+    }
 }
 
 /// Counts complete records as they stream and stops git one past the limit,
@@ -128,9 +149,63 @@ fn validate_pattern(pattern: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// The pathspecs for the path filters of `options`.
+///
+/// A filter reads as a `.gitignore` line does: one without a slash (`*.ts`,
+/// `tests`) names a file or folder anywhere, one with a slash (`src/lib`,
+/// `/tests`) is from the repository root, and a folder stands for everything in
+/// it. A `[` is taken as itself as well as a character class, since route
+/// folders are named `[id]`.
+fn path_filter_specs(options: &ContentSearchOptions) -> Result<Vec<String>, CommandError> {
+    let mut specs = Vec::new();
+    for (filters, magic) in [
+        (&options.include_globs, "glob"),
+        (&options.exclude_globs, "exclude,glob"),
+    ] {
+        if filters.len() > MAX_PATH_FILTERS {
+            return Err(format!("A search takes at most {MAX_PATH_FILTERS} path filters").into());
+        }
+        for filter in filters {
+            let filter = filter.trim();
+            if filter.len() > MAX_PATH_FILTER_BYTES {
+                return Err(format!("A path filter exceeds {MAX_PATH_FILTER_BYTES} bytes").into());
+            }
+            if filter.contains(['\0', '\n', '\r']) {
+                return Err("A path filter must be a single line".into());
+            }
+            let filter = if cfg!(windows) {
+                filter.replace('\\', "/")
+            } else {
+                filter.to_string()
+            };
+            let from_root = filter.trim_start_matches("./").trim_start_matches('/');
+            let path = from_root.trim_end_matches('/');
+            if path.is_empty() || path == "." {
+                continue;
+            }
+            if path.split('/').any(|part| part == "..") {
+                return Err("A path filter cannot leave the repository with '..'".into());
+            }
+            let anywhere = from_root == filter && !path.contains('/');
+            let prefix = if anywhere { "**/" } else { "" };
+            let mut readings = vec![path.to_string()];
+            if path.contains('[') {
+                readings.push(path.replace('[', "\\["));
+            }
+            for path in readings {
+                specs.push(format!(":({magic}){prefix}{path}/**"));
+                if !filter.ends_with('/') {
+                    specs.push(format!(":({magic}){prefix}{path}"));
+                }
+            }
+        }
+    }
+    Ok(specs)
+}
+
 /// The `git grep` argv after `git`. `-e` always introduces the pattern, so a
 /// pattern beginning with `-` is a pattern, never an option; `--` closes the
-/// options before the (absent) pathspec.
+/// options before the pathspecs the caller adds.
 fn grep_args<'a>(
     pattern: &'a str,
     options: &ContentSearchOptions,
@@ -150,6 +225,9 @@ fn grep_args<'a>(
     args.push(if options.fixed_strings { "-F" } else { "-E" });
     if options.ignore_case {
         args.push("-i");
+    }
+    if options.word_regexp {
+        args.push("-w");
     }
     if revision.is_none() {
         args.push("--untracked");
@@ -264,6 +342,9 @@ fn grep_tracked_args<'a>(pattern: &'a str, options: &ContentSearchOptions) -> Ve
     if options.ignore_case {
         args.push("-i");
     }
+    if options.word_regexp {
+        args.push("-w");
+    }
     args.extend(["-e", pattern, "--"]);
     args
 }
@@ -316,23 +397,27 @@ fn has_devcouncil_dcgrep_segment(path: &str) -> bool {
 
 fn list_tracked_ignored_paths(
     repo: &Path,
+    path_specs: &[String],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Result<Vec<String>, ContentSearchReport>, CommandError> {
     let mut observer = CancelOnlyObserver {
         user_cancel: cancelled,
         user_cancelled: false,
     };
+    let mut args = vec![
+        "-c",
+        "core.quotepath=off",
+        "ls-files",
+        "-c",
+        "-i",
+        "--exclude-standard",
+        "-z",
+        "--",
+    ];
+    args.extend(path_specs.iter().map(String::as_str));
     let run = match git_cli::git_observed(
         repo,
-        &[
-            "-c",
-            "core.quotepath=off",
-            "ls-files",
-            "-c",
-            "-i",
-            "--exclude-standard",
-            "-z",
-        ],
+        &args,
         SEARCH_TIMEOUT,
         MAX_SEARCH_OUTPUT_BYTES,
         &mut observer,
@@ -421,6 +506,7 @@ pub fn search(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ContentSearchReport, CommandError> {
     validate_pattern(pattern)?;
+    let path_specs = path_filter_specs(options)?;
     let repo = validate_repo(repo_path)?;
     let limit = options
         .max_matches
@@ -455,6 +541,7 @@ pub fn search(
     if revision.is_none() {
         args.extend_from_slice(EXCLUDED_DCGREP_PATHSPECS);
     }
+    args.extend(path_specs.iter().map(String::as_str));
     let mut report = run_git_grep(&repo, &args, limit, revision.clone(), cancelled)?;
     if revision.is_some()
         || cancelled()
@@ -469,7 +556,7 @@ pub fn search(
     // ignored paths via `git ls-files -c -i --exclude-standard -z` and search
     // them through the tracked index view so File Explorer and Content Search
     // cover the exact same working-tree files.
-    let tracked_ignored = match list_tracked_ignored_paths(&repo, cancelled)? {
+    let tracked_ignored = match list_tracked_ignored_paths(&repo, &path_specs, cancelled)? {
         Ok(paths) => paths,
         Err(early_report) => {
             if early_report.truncated_reason.as_deref() == Some("cancelled") || cancelled() {
@@ -517,6 +604,7 @@ pub fn search(
     } else {
         let mut tracked_args = grep_tracked_args(pattern, options);
         tracked_args.extend_from_slice(EXCLUDED_DCGREP_PATHSPECS);
+        tracked_args.extend(path_specs.iter().map(String::as_str));
         let extra = run_git_grep(&repo, &tracked_args, limit, None, cancelled)?;
         if extra.truncated_reason.as_deref() == Some("cancelled") || cancelled() {
             return Ok(cancelled_report(None));
@@ -725,6 +813,43 @@ mod tests {
         assert_eq!(&args[args.len() - 2..], ["abc", "--"]);
     }
 
+    #[test]
+    fn a_path_filter_reads_as_a_gitignore_line_does() {
+        let specs = |include: &[&str], exclude: &[&str]| {
+            path_filter_specs(&ContentSearchOptions {
+                include_globs: include.iter().map(|s| s.to_string()).collect(),
+                exclude_globs: exclude.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            specs(&["*.ts"], &["src/lib"]).unwrap(),
+            [
+                ":(glob)**/*.ts/**",
+                ":(glob)**/*.ts",
+                ":(exclude,glob)src/lib/**",
+                ":(exclude,glob)src/lib",
+            ]
+        );
+        assert_eq!(specs(&["tests/"], &[]).unwrap(), [":(glob)**/tests/**"]);
+        for from_root in ["/tests/", "./tests/"] {
+            assert_eq!(specs(&[from_root], &[]).unwrap(), [":(glob)tests/**"]);
+        }
+        assert!(specs(&["r/[id]"], &[])
+            .unwrap()
+            .contains(&":(glob)r/\\[id]/**".to_string()));
+        // The whole repository, or nothing typed, is no filter.
+        assert!(specs(&["", "  ", "/", "./", "."], &[]).unwrap().is_empty());
+        // A leading ':' stays inside the glob and cannot be pathspec magic.
+        assert_eq!(specs(&[":(top)x/"], &[]).unwrap(), [":(glob)**/:(top)x/**"]);
+        for refused in ["../x", "a/../b", "a\nb", "a\0b"] {
+            assert!(specs(&[refused], &[]).is_err(), "{refused:?}");
+            assert!(specs(&[], &[refused]).is_err(), "{refused:?}");
+        }
+        assert!(specs(&["x"; MAX_PATH_FILTERS + 1], &[]).is_err());
+        assert!(specs(&["x".repeat(MAX_PATH_FILTER_BYTES + 1).as_str()], &[]).is_err());
+    }
+
     /// The cancel registry this shares trips its flag on a timer; git's own
     /// deadline must come first or a slow search would read as cancelled.
     #[test]
@@ -865,7 +990,7 @@ mod tests {
         git(&["add", "-f", "ign", "sub/.devcouncil/dcgrep/idx.txt"]);
         git(&["commit", "-q", "-m", "init"]);
 
-        let tracked = list_tracked_ignored_paths(root, &|| false)
+        let tracked = list_tracked_ignored_paths(root, &[], &|| false)
             .unwrap()
             .expect("tracked paths ok");
         assert_eq!(tracked.len(), 215);

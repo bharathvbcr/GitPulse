@@ -15,11 +15,15 @@
     pattern: string;
     fixedStrings: boolean;
     ignoreCase: boolean;
+    wholeWord: boolean;
+    includePaths: string;
+    excludePaths: string;
     revision: string;
     report: RememberedReport | null;
     executedPattern: string;
     executedFixedStrings: boolean;
     executedIgnoreCase: boolean;
+    executedWholeWord: boolean;
   }
   const searchMemo = createRepoPanelCache<SearchMemo>();
 </script>
@@ -43,7 +47,7 @@
   import { formatError } from "../ui/formatError";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
-  import { describeSearchReport, groupByFile } from "../search/contentSearch";
+  import { describeSearchReport, groupByFile, splitPathFilters } from "../search/contentSearch";
   import { requestReveal } from "../files/revealRequests";
   import { setEditorLens } from "../files/explorerLens";
   import {
@@ -83,12 +87,16 @@
 
   let fixedStrings = $state(true);
   let ignoreCase = $state(true);
+  let wholeWord = $state(false);
+  let includePaths = $state("");
+  let excludePaths = $state("");
   let revision = $state("");
   // Replaced wholesale by each answer, never edited in place.
   let report = $state.raw<ContentSearchReport | null>(null);
   let executedPattern = $state("");
   let executedFixedStrings = $state(true);
   let executedIgnoreCase = $state(true);
+  let executedWholeWord = $state(false);
   let error = $state<string | null>(null);
   let running = $state(false);
   let inflight: AsyncGuard | null = null;
@@ -100,6 +108,7 @@
       ? buildMatcher(executedPattern, {
           regex: !executedFixedStrings,
           caseSensitive: !executedIgnoreCase,
+          wholeWord: executedWholeWord,
         })
       : null,
   );
@@ -138,9 +147,13 @@
     const submittedPattern = pattern;
     const submittedFixed = fixedStrings;
     const submittedIgnoreCase = ignoreCase;
+    const submittedWholeWord = wholeWord;
     const options: ContentSearchOptions = {
       fixed_strings: submittedFixed,
       ignore_case: submittedIgnoreCase,
+      word_regexp: submittedWholeWord,
+      include_globs: splitPathFilters(includePaths),
+      exclude_globs: splitPathFilters(excludePaths),
       revision: revision.trim() || null,
     };
     try {
@@ -155,6 +168,7 @@
         executedPattern = submittedPattern;
         executedFixedStrings = submittedFixed;
         executedIgnoreCase = submittedIgnoreCase;
+        executedWholeWord = submittedWholeWord;
       }
     } catch (err) {
       if (guard.isLive()) {
@@ -211,11 +225,15 @@
       pattern = memo?.pattern ?? "";
       fixedStrings = memo?.fixedStrings ?? true;
       ignoreCase = memo?.ignoreCase ?? true;
+      wholeWord = memo?.wholeWord ?? false;
+      includePaths = memo?.includePaths ?? "";
+      excludePaths = memo?.excludePaths ?? "";
       revision = memo?.revision ?? "";
       report = memo?.report ?? null;
       executedPattern = memo?.executedPattern ?? "";
       executedFixedStrings = memo?.executedFixedStrings ?? true;
       executedIgnoreCase = memo?.executedIgnoreCase ?? true;
+      executedWholeWord = memo?.executedWholeWord ?? false;
     });
   });
 
@@ -225,11 +243,15 @@
       pattern,
       fixedStrings,
       ignoreCase,
+      wholeWord,
+      includePaths,
+      excludePaths,
       revision,
       report,
       executedPattern,
       executedFixedStrings,
       executedIgnoreCase,
+      executedWholeWord,
     };
     if (repo) untrack(() => searchMemo.set(repo, memo));
   });
@@ -249,6 +271,8 @@
       <input class="gp-field flex-1 min-w-0 font-mono" placeholder="Revision (optional)" aria-label="Revision to search" bind:value={revision} />
       {#if running}
         <button type="button" class="gp-btn shrink-0 px-2.5! text-meta! flex items-center gap-1" data-size="sm" onclick={cancel}><X size={12} /> Cancel</button>
+        <!-- Enter submits a form of several fields only through a submit button. -->
+        <input type="submit" hidden />
       {:else}
         <button type="submit" class="gp-btn shrink-0 px-2.5! text-meta!" data-size="sm" disabled={!pattern}>Search</button>
       {/if}
@@ -256,6 +280,11 @@
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 px-0.5">
       <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Regex" checked={!fixedStrings} onchange={(next) => (fixedStrings = !next)} /> regex</label>
       <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Match case" checked={!ignoreCase} onchange={(next) => (ignoreCase = !next)} /> match case</label>
+      <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Whole word" checked={wholeWord} onchange={(next) => (wholeWord = next)} /> whole word</label>
+    </div>
+    <div class="flex items-center gap-1.5 min-w-0">
+      <input class="gp-field flex-1 min-w-0 font-mono" placeholder="Only in (src, *.ts)" aria-label="Paths to include" title="Separate with commas. A name matches anywhere; a path with a slash starts at the repository root." bind:value={includePaths} />
+      <input class="gp-field flex-1 min-w-0 font-mono" placeholder="Not in" aria-label="Paths to exclude" title="Separate with commas. A name matches anywhere; a path with a slash starts at the repository root." bind:value={excludePaths} />
     </div>
   </form>
 

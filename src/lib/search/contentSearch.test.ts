@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { describeSearchReport, groupByFile } from "./contentSearch";
+import { describeSearchReport, groupByFile, splitPathFilters } from "./contentSearch";
 import type { ContentMatch, ContentSearchReport } from "./types";
 
 const m = (path: string, line: number): ContentMatch => ({ path, line, column: 1, text: "x", text_clipped: false });
@@ -20,6 +20,13 @@ describe("groupByFile", () => {
     const groups = groupByFile([m("b.ts", 1), m("a.ts", 3), m("b.ts", 9)]);
     expect(groups.map((g) => g.path)).toEqual(["b.ts", "a.ts"]);
     expect(groups[0].matches.map((x) => x.line)).toEqual([1, 9]);
+  });
+});
+
+describe("splitPathFilters", () => {
+  it("splits at commas, keeps inner spaces and drops blanks", () => {
+    expect(splitPathFilters(" *.ts, my docs/ ,,")).toEqual(["*.ts", "my docs/"]);
+    expect(splitPathFilters("  ")).toEqual([]);
   });
 });
 

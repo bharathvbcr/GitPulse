@@ -75,6 +75,7 @@
       const text = () => document.body.textContent;
       const input = () => document.querySelector('input[aria-label="Search file contents"]');
       const revisionInput = () => document.querySelector('input[aria-label="Revision to search"]');
+      const pathsInput = kind => document.querySelector(`input[aria-label="Paths to ${kind}"]`);
       const button = name => [...document.querySelectorAll("button")].find(node => node.textContent.trim() === name);
       const toggle = label => [...document.querySelectorAll("label")].find(node => node.textContent.trim() === label).querySelector("input");
       const summary = () => document.querySelector("[data-search-summary]");
@@ -99,6 +100,8 @@
           check("the pattern is sent as typed", () => last().pattern === "needle");
           check("literal and case-insensitive by default", () =>
             last().options.fixed_strings === true && last().options.ignore_case === true);
+          check("no whole-word or path limit by default", () => last().options.word_regexp === false &&
+            last().options.include_globs.length === 0 && last().options.exclude_globs.length === 0);
           check("the working tree by default", () => last().options.revision === null);
           check("every search carries a cancel token", () => typeof last().cancelToken === "string" && last().cancelToken.length > 0);
           check("a complete answer is stated without hedging", () =>
@@ -121,6 +124,19 @@
           check("the revision is sent trimmed", () => last().options.revision === "v1.2.0");
           check("and the answer names the commit searched", () => summary().textContent.includes("at eeeeeee"));
           await set(revisionInput(), "");
+          toggle("whole word").click();
+          await set(pathsInput("include"), "src/lib, *.ts,");
+          await set(pathsInput("exclude"), "tests");
+          mode = "complete";
+          await submit();
+          await until(() => summary()?.textContent.includes("working tree"));
+          check("whole word is sent", () => last().options.word_regexp === true);
+          check("path filters are sent split at their commas", () =>
+            last().options.include_globs.join("|") === "src/lib|*.ts" && last().options.exclude_globs.join("|") === "tests");
+          check("the path fields fit a narrow rail", () => {
+            const form = document.querySelector("form");
+            return form.scrollWidth <= form.clientWidth;
+          });
 
           // --- a partial answer -------------------------------------------------
           mode = "capped";
@@ -136,6 +152,7 @@
           await until(() => !!button("Cancel"));
           const heldToken = last().cancelToken;
           check("a running search offers Cancel instead of Search", () => !button("Search"));
+          check("and Enter in a field still starts a newer one", () => !!document.querySelector('form [type="submit"]:not(:disabled)'));
           button("Cancel").click();
           await until(() => cancels.length === 1);
           check("Cancel reaches the backend with the search's own token", () => cancels[0] === heldToken);
@@ -227,6 +244,8 @@
           await until(() => !!input());
           check("coming back keeps the pattern", () => input().value === "needle");
           check("and the options", () => toggle("regex").checked && toggle("match case").checked);
+          check("and whole word and the path filters", () => toggle("whole word").checked &&
+            pathsInput("include").value === "src/lib, *.ts," && pathsInput("exclude").value === "tests");
           check("and the answer, without searching again", () => matches().length === 3 && summary()?.textContent.includes("3 matches") && searches.length === searchesBeforeLeaving);
 
           // --- a repository switch is a different subject and a different memory ----
@@ -235,7 +254,8 @@
           await until(() => get(repoStore).currentPath === "/fixture/Other");
           await until(() => input().value === "");
           check("another repository starts with an empty box and no answer", () => input().value === "" && !summary() && matches().length === 0);
-          check("and does not inherit the first repository's options", () => !toggle("regex").checked && !toggle("match case").checked);
+          check("and does not inherit the first repository's options", () => !toggle("regex").checked && !toggle("match case").checked &&
+            !toggle("whole word").checked && pathsInput("include").value === "" && pathsInput("exclude").value === "");
           await set(input(), "other-pattern");
           await repoStore.activateTab(get(repoStore).openTabs.find(tab => tab.path === homeRepo).id);
           await until(() => get(repoStore).currentPath === homeRepo && input().value === "needle");
