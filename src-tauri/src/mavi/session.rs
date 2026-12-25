@@ -277,6 +277,8 @@ pub(crate) struct Session {
     descendants: Arc<Mutex<Descendants>>,
     /// How many [`AtWork`] there are.
     at_work: Arc<std::sync::atomic::AtomicUsize>,
+    /// What was copied to an SSH thread's host for its attachments.
+    uploads: Mutex<super::ssh::Uploads>,
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
@@ -832,6 +834,7 @@ impl Session {
             groups: Arc::new(Mutex::new(vec![group])),
             descendants: Arc::default(),
             at_work: Arc::default(),
+            uploads: Mutex::default(),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
@@ -983,6 +986,7 @@ impl Session {
             groups: Arc::new(Mutex::new(Vec::new())),
             descendants: Arc::default(),
             at_work: Arc::default(),
+            uploads: Mutex::default(),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
@@ -1399,6 +1403,43 @@ impl Session {
         }
     }
 
+    /// Refuses a turn the thread cannot take now, in one sentence.
+    fn may_start_turn(core: &Core) -> Result<(), String> {
+        match core.phase {
+            MaviPhase::Ended => Err("The agent has ended. Start or resume the thread.".into()),
+            MaviPhase::Working | MaviPhase::Approval => {
+                Err("A turn is still running; send this when it ends.".into())
+            }
+            MaviPhase::Ready | MaviPhase::Idle if core.reconnecting => {
+                Err("Reconnecting SSH session; try again in a moment.".into())
+            }
+            MaviPhase::Ready | MaviPhase::Idle => Ok(()),
+        }
+    }
+
+    /// Removes what was copied to the host for this thread, once it has ended.
+    /// Its own thread: the host may be slow to answer, or gone.
+    fn remove_uploads(self: &Arc<Self>) {
+        let MaviTarget::Ssh { host, .. } = &self.target else {
+            return;
+        };
+        // A copy still on its way holds the lock; the thread below waits for it.
+        let nothing_copied = self
+            .uploads
+            .try_lock()
+            .is_ok_and(|mut uploads| uploads.close_if_unused());
+        if nothing_copied {
+            return;
+        }
+        let (me, host) = (Arc::clone(self), host.clone());
+        let _ = crate::supervisor::spawn_one_of_many("mavi-uploads", SUBSYSTEM, move || {
+            let dir = me.uploads.lock().unwrap_or_else(|p| p.into_inner()).close();
+            if let Some(Err(err)) = dir.map(|dir| super::ssh::remove_uploads(&host, &dir)) {
+                log::warn!(target: "mavi", "attachments copied to an ssh host were not removed: {err}");
+            }
+        });
+    }
+
     /// Sends one user turn. The turn's baseline fingerprint is taken first, so
     /// it describes the worktree before the agent could touch it.
     #[allow(dead_code)]
@@ -1420,28 +1461,30 @@ impl Session {
                     .into(),
             );
         }
-        let local_root = match &self.target {
-            MaviTarget::Local { root } => Some(root.as_str()),
-            MaviTarget::Ssh { .. } => None,
+        let (line, timeline_attachments) = match &self.target {
+            MaviTarget::Local { root } => {
+                wire::user_message_with_attachments(text, attachments, Some(root.as_str()))?
+            }
+            MaviTarget::Ssh { host, .. } => {
+                if !attachments.is_empty() {
+                    // Before anything is copied for a turn that cannot start.
+                    Self::may_start_turn(&self.core.lock().unwrap_or_else(|p| p.into_inner()))?;
+                }
+                let mut sent = 0;
+                wire::user_message_for_host(text, attachments, &mut |att| {
+                    self.uploads.lock().unwrap_or_else(|p| p.into_inner()).copy(
+                        host,
+                        att.path.as_deref(),
+                        &att.name,
+                        &mut sent,
+                    )
+                })?
+            }
         };
-        let (line, timeline_attachments) =
-            wire::user_message_with_attachments(text, attachments, local_root)?;
         let started = std::time::Instant::now();
         loop {
             let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            match core.phase {
-                MaviPhase::Ended => {
-                    return Err("The agent has ended. Start or resume the thread.".into())
-                }
-                MaviPhase::Working | MaviPhase::Approval => {
-                    return Err("A turn is still running; send this when it ends.".into())
-                }
-                MaviPhase::Ready | MaviPhase::Idle => {
-                    if core.reconnecting {
-                        return Err("Reconnecting SSH session; try again in a moment.".into());
-                    }
-                }
-            }
+            Self::may_start_turn(&core)?;
             // The last turn's closing fingerprint first, so this turn's edits
             // are never counted in it.
             if !core.finishing || started.elapsed() > FINISH_WAIT {
@@ -2076,6 +2119,7 @@ impl Session {
                     // turn's files) are pushed and emitted by their sender.
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
                     self.flush(&mut batch, &mut status_dirty);
+                    self.remove_uploads();
                     break;
                 }
                 Some(Msg::Group(group)) => {
@@ -4117,6 +4161,60 @@ read never
         assert!(!user_raw.contains("iVBOR"));
 
         session.stop();
+    }
+
+    /// Nothing is copied to a host for a thread that has ended: there is no
+    /// turn for it, and nobody left to remove it.
+    #[cfg(unix)]
+    #[test]
+    fn an_ended_ssh_thread_copies_no_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "x").unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]).current_dir(dir.path());
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "ssh-ended".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || !session.is_live()
+        ));
+        let attached = wire::MaviAttachmentInput {
+            path: Some(file.to_string_lossy().into_owned()),
+            name: "note.txt".into(),
+            kind: "file".into(),
+            mime_type: None,
+            data_base64: None,
+            size_bytes: None,
+        };
+        let refused = session
+            .send_with_attachments("read it", std::slice::from_ref(&attached))
+            .unwrap_err();
+        assert!(refused.contains("has ended"), "{refused}");
+        // A copy that had already passed that check is refused as well.
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || {
+                session
+                    .uploads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .copy("devbox", attached.path.as_deref(), "note.txt", &mut 0)
+                    .is_err_and(|why| why.contains("has ended"))
+            }
+        ));
     }
 
     #[cfg(unix)]

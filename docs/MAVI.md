@@ -293,6 +293,16 @@ in that config and in the files it `Include`s.
   unknown or changed, unreachable, no such directory, Claude Code missing, not a
   Git repository, or timed out.
 
+**Attachments on an SSH host.** Images go inline, as they do locally. Any other
+file, and an image too large to go inline, is copied over ssh to a directory
+`mktemp` makes on the host for that thread, readable by your account only, and
+the agent is told the path it has there. A file may be 20 MiB and one message
+copies at most 50 MiB. A folder, a larger file or one that cannot be read is not
+copied: the agent is told its name and that it is not there, and the message
+shows why. If the copy itself fails, the message is not sent. The directory is
+removed when the thread ends (not when Waylode quits first, or the host cannot
+be reached), so a resumed thread needs its files attached again.
+
 **Other changes on an SSH host.** A remote thread is fingerprinted over ssh at
 each turn boundary: one read runs the same `git status` the local fingerprint
 runs, from the repository's top level (a thread may start in a subdirectory),

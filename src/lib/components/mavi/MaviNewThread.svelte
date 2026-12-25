@@ -1426,9 +1426,14 @@
 
   {#if where === "ssh" && agent === "claude"}
     <div class="mavi-ssh w-full flex flex-col gap-2.5 px-1">
-      {#if attachments.some((a) => a.kind !== "image")}
+      {#if attachments.some((a) => a.kind === "directory")}
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
-          Local file paths cannot be read directly on the remote SSH host; inline images still work.
+          Folders are not copied to the host, so the agent there can't read them. Attach the files it needs instead.
+        </p>
+      {/if}
+      {#if attachments.some((a) => a.kind === "file")}
+        <p class="text-meta text-textMuted">
+          Attached files are copied to a private temporary directory on the host and removed when the thread ends.
         </p>
       {/if}
       <div class="mavi-ssh-fields grid gap-2.5">

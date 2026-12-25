@@ -575,11 +575,25 @@ fn display_attachment_path(att: &MaviAttachmentInput, local_root: Option<&str>) 
     }
 }
 
+/// Where an attachment ended up for an agent on another machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostFile {
+    /// Copied to this path on the host.
+    At(String),
+    /// Not on the host, and why.
+    NotCopied(String),
+}
+
+/// Puts one attachment where an agent on another machine can read it. An error
+/// stops the turn.
+pub(crate) type CopyToHost<'a> = dyn FnMut(&MaviAttachmentInput) -> Result<HostFile, String> + 'a;
+
 // Each argument is one independent field of the reference line and its timeline
 // entry, set differently at every call site; a params struct would only move
-// the same eight names into a literal built beside each call.
+// the same names into a literal built beside each call.
 #[allow(clippy::too_many_arguments)]
 fn push_file_reference(
+    copy: &mut Option<&mut CopyToHost<'_>>,
     ref_lines: &mut Vec<String>,
     timeline: &mut Vec<MaviAttachmentInfo>,
     att: &MaviAttachmentInput,
@@ -587,18 +601,35 @@ fn push_file_reference(
     kind: &str,
     mime_type: Option<String>,
     size_bytes: Option<u64>,
-    warning: Option<String>,
-) {
-    let shown = display_attachment_path(att, local_root);
-    if kind == "directory" {
-        let clean = shown.trim_end_matches(['/', '\\']);
-        if clean.is_empty() {
-            ref_lines.push("- / (directory)".into());
-        } else {
+    mut warning: Option<String>,
+) -> Result<(), String> {
+    let shown = match copy.as_mut() {
+        None => Some(display_attachment_path(att, local_root)),
+        Some(copy) => match copy(att)? {
+            HostFile::At(path) => Some(path),
+            HostFile::NotCopied(why) => {
+                warning = Some(why);
+                None
+            }
+        },
+    };
+    let what = if kind == "directory" {
+        "directory"
+    } else {
+        "file"
+    };
+    match shown {
+        // A path on this computer means nothing to that agent, so it reads the
+        // name and that there is no file behind it.
+        None => ref_lines.push(format!(
+            "- {} ({what}, not available on this machine)",
+            att.name
+        )),
+        Some(shown) if kind == "directory" => {
+            let clean = shown.trim_end_matches(['/', '\\']);
             ref_lines.push(format!("- {clean}/ (directory)"));
         }
-    } else {
-        ref_lines.push(format!("- {shown} (file)"));
+        Some(shown) => ref_lines.push(format!("- {shown} (file)")),
     }
     timeline.push(MaviAttachmentInfo {
         path: att.path.clone(),
@@ -609,6 +640,7 @@ fn push_file_reference(
         preview_data_url: None,
         warning,
     });
+    Ok(())
 }
 
 /// A user turn with optional file/image attachments.
@@ -620,6 +652,26 @@ pub(crate) fn user_message_with_attachments(
     text: &str,
     attachments: &[MaviAttachmentInput],
     local_root: Option<&str>,
+) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+    build_user_message(text, attachments, local_root, None)
+}
+
+/// [`user_message_with_attachments`] for an agent on another machine: every
+/// attachment that is not sent inline goes through `copy`, and the prompt names
+/// the path it has there, never one on this computer.
+pub(crate) fn user_message_for_host(
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+    copy: &mut CopyToHost<'_>,
+) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+    build_user_message(text, attachments, None, Some(copy))
+}
+
+fn build_user_message(
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+    local_root: Option<&str>,
+    mut copy: Option<&mut CopyToHost<'_>>,
 ) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
     let text = text.trim_end();
     if text.trim().is_empty() && attachments.is_empty() {
@@ -634,6 +686,15 @@ pub(crate) fn user_message_with_attachments(
         ));
     }
 
+    let on_host = copy.is_some();
+    // The path of an image sent inline: another machine has no file there.
+    let shown_inline = |att: &MaviAttachmentInput| {
+        if on_host {
+            att.name.clone()
+        } else {
+            display_attachment_path(att, local_root)
+        }
+    };
     let mut image_blocks: Vec<Value> = Vec::new();
     let mut ref_lines: Vec<String> = Vec::new();
     let mut timeline: Vec<MaviAttachmentInfo> = Vec::with_capacity(attachments.len());
@@ -649,6 +710,7 @@ pub(crate) fn user_message_with_attachments(
         match att.kind.as_str() {
             "directory" => {
                 push_file_reference(
+                    &mut copy,
                     &mut ref_lines,
                     &mut timeline,
                     att,
@@ -657,7 +719,7 @@ pub(crate) fn user_message_with_attachments(
                     None,
                     None,
                     None,
-                );
+                )?;
             }
             "file" => {
                 let missing_warning = att
@@ -667,6 +729,7 @@ pub(crate) fn user_message_with_attachments(
                     .and_then(|p| std::fs::metadata(p).err())
                     .map(|_| "File not found or unreadable.".to_owned());
                 push_file_reference(
+                    &mut copy,
                     &mut ref_lines,
                     &mut timeline,
                     att,
@@ -675,7 +738,7 @@ pub(crate) fn user_message_with_attachments(
                     att.mime_type.clone(),
                     att.size_bytes,
                     missing_warning,
-                );
+                )?;
             }
             "image" => {
                 if let Some(raw_b64) = att.data_base64.as_deref() {
@@ -686,6 +749,7 @@ pub(crate) fn user_message_with_attachments(
                     if raw_b64.len() > max_b64_len {
                         if att.path.is_some() {
                             push_file_reference(
+                                &mut copy,
                                 &mut ref_lines,
                                 &mut timeline,
                                 att,
@@ -697,7 +761,7 @@ pub(crate) fn user_message_with_attachments(
                                     "Image exceeds 5 MiB limit and was sent as a file path reference."
                                         .into(),
                                 ),
-                            );
+                            )?;
                             continue;
                         }
                         return Err(format!("Image {} exceeds the 5 MiB limit.", att.name));
@@ -708,6 +772,7 @@ pub(crate) fn user_message_with_attachments(
                     if bytes.len() > MAX_IMAGE_BYTES {
                         if att.path.is_some() {
                             push_file_reference(
+                                &mut copy,
                                 &mut ref_lines,
                                 &mut timeline,
                                 att,
@@ -719,7 +784,7 @@ pub(crate) fn user_message_with_attachments(
                                     "Image exceeds 5 MiB limit and was sent as a file path reference."
                                         .into(),
                                 ),
-                            );
+                            )?;
                             continue;
                         }
                         return Err(format!("Image {} exceeds the 5 MiB limit.", att.name));
@@ -727,6 +792,7 @@ pub(crate) fn user_message_with_attachments(
                     let Some(mime) = detect_image_mime(&bytes) else {
                         if att.path.is_some() {
                             push_file_reference(
+                                &mut copy,
                                 &mut ref_lines,
                                 &mut timeline,
                                 att,
@@ -738,7 +804,7 @@ pub(crate) fn user_message_with_attachments(
                                     "Image format is not supported for inline preview; sent as a file path reference."
                                         .into(),
                                 ),
-                            );
+                            )?;
                             continue;
                         }
                         return Err(format!(
@@ -749,6 +815,7 @@ pub(crate) fn user_message_with_attachments(
                     if total_image_bytes + bytes.len() > MAX_TOTAL_IMAGE_BYTES {
                         if att.path.is_some() {
                             push_file_reference(
+                                &mut copy,
                                 &mut ref_lines,
                                 &mut timeline,
                                 att,
@@ -760,7 +827,7 @@ pub(crate) fn user_message_with_attachments(
                                     "Total inline image size exceeds 20 MiB; sent as a file path reference."
                                         .into(),
                                 ),
-                            );
+                            )?;
                             continue;
                         }
                         return Err(
@@ -778,7 +845,7 @@ pub(crate) fn user_message_with_attachments(
                         }
                     }));
                     if att.path.is_some() {
-                        let shown = display_attachment_path(att, local_root);
+                        let shown = shown_inline(att);
                         ref_lines.push(format!("- {shown} (image, attached inline)"));
                     }
                     timeline.push(MaviAttachmentInfo {
@@ -809,6 +876,7 @@ pub(crate) fn user_message_with_attachments(
                             .map(str::to_owned)
                             .or_else(|| att.mime_type.clone());
                         push_file_reference(
+                            &mut copy,
                             &mut ref_lines,
                             &mut timeline,
                             att,
@@ -820,7 +888,7 @@ pub(crate) fn user_message_with_attachments(
                                 "Image exceeds 5 MiB limit and was sent as a file path reference."
                                     .into(),
                             ),
-                        );
+                        )?;
                         continue;
                     }
                     let cap = usize::try_from(meta.len())
@@ -835,6 +903,7 @@ pub(crate) fn user_message_with_attachments(
                             .map(str::to_owned)
                             .or_else(|| att.mime_type.clone());
                         push_file_reference(
+                            &mut copy,
                             &mut ref_lines,
                             &mut timeline,
                             att,
@@ -846,11 +915,12 @@ pub(crate) fn user_message_with_attachments(
                                 "Image exceeds 5 MiB limit and was sent as a file path reference."
                                     .into(),
                             ),
-                        );
+                        )?;
                         continue;
                     }
                     let Some(mime) = detect_image_mime(&buf) else {
                         push_file_reference(
+                            &mut copy,
                             &mut ref_lines,
                             &mut timeline,
                             att,
@@ -862,11 +932,12 @@ pub(crate) fn user_message_with_attachments(
                                 "Image format couldn't be verified; sent as a file path reference."
                                     .into(),
                             ),
-                        );
+                        )?;
                         continue;
                     };
                     if total_image_bytes + buf.len() > MAX_TOTAL_IMAGE_BYTES {
                         push_file_reference(
+                            &mut copy,
                             &mut ref_lines,
                             &mut timeline,
                             att,
@@ -878,7 +949,7 @@ pub(crate) fn user_message_with_attachments(
                                 "Total inline image size exceeds 20 MiB; sent as a file path reference."
                                     .into(),
                             ),
-                        );
+                        )?;
                         continue;
                     }
                     total_image_bytes += buf.len();
@@ -891,7 +962,7 @@ pub(crate) fn user_message_with_attachments(
                             "data": b64,
                         }
                     }));
-                    let shown = display_attachment_path(att, local_root);
+                    let shown = shown_inline(att);
                     ref_lines.push(format!("- {shown} (image, attached inline)"));
                     timeline.push(MaviAttachmentInfo {
                         path: att.path.clone(),
@@ -1946,6 +2017,67 @@ mod tests {
             size_bytes: None,
         }];
         assert!(user_message_with_attachments("hi", &bad_path, None).is_err());
+    }
+
+    /// An agent on another machine is told the path a file has there, and only
+    /// the name of what is not there: never a path on this computer.
+    #[test]
+    fn a_message_for_a_host_names_only_what_is_on_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().to_string_lossy().into_owned();
+        let shot = dir.path().join("shot.png");
+        std::fs::write(&shot, TINY_PNG).unwrap();
+        let big = dir.path().join("big.png");
+        let mut big_bytes = TINY_PNG.to_vec();
+        big_bytes.resize(MAX_IMAGE_BYTES + 1, 0);
+        std::fs::write(&big, &big_bytes).unwrap();
+        let input = |name: &str, kind: &str| MaviAttachmentInput {
+            path: Some(dir.path().join(name).to_string_lossy().into_owned()),
+            name: name.into(),
+            kind: kind.into(),
+            mime_type: None,
+            data_base64: None,
+            size_bytes: None,
+        };
+        let attachments = vec![
+            input("shot.png", "image"),
+            input("trace.log", "file"),
+            input("big.png", "image"),
+            input("docs", "directory"),
+        ];
+        let mut asked: Vec<String> = Vec::new();
+        let (line, timeline) =
+            user_message_for_host("Look", &attachments, &mut |att: &MaviAttachmentInput| {
+                asked.push(att.name.clone());
+                Ok(if att.kind == "directory" {
+                    HostFile::NotCopied("Folders are not copied.".into())
+                } else {
+                    HostFile::At(format!("/tmp/up/{}", att.name))
+                })
+            })
+            .unwrap();
+        assert_eq!(asked, vec!["trace.log", "big.png", "docs"]);
+        let val: Value = serde_json::from_str(&line).unwrap();
+        let content = val["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(
+            content[1]["text"],
+            "Look\n\nAttached files:\n- shot.png (image, attached inline)\n- /tmp/up/trace.log (file)\n- /tmp/up/big.png (file)\n- docs (directory, not available on this machine)"
+        );
+        assert!(!line.contains(&local), "{line}");
+        assert_eq!(timeline[1].warning, None);
+        assert_eq!(
+            timeline[3].warning.as_deref(),
+            Some("Folders are not copied.")
+        );
+
+        // A copy that failed stops the turn.
+        let refused =
+            user_message_for_host("Look", &attachments, &mut |_: &MaviAttachmentInput| {
+                Err("The host did not answer.".to_string())
+            });
+        assert_eq!(refused.unwrap_err(), "The host did not answer.");
     }
 
     #[test]
