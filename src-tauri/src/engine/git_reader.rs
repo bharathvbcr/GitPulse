@@ -216,6 +216,42 @@ pub struct BlameLine {
     pub previous_path: Option<String>,
 }
 
+/// What a blame looks past, beyond git's defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlameOptions {
+    /// `-w`: a line whose whitespace alone changed keeps its earlier commit.
+    pub ignore_whitespace: bool,
+    /// Look past the commits listed in [`IGNORE_REVS_FILE`].
+    pub ignore_revs: bool,
+}
+
+/// The file at the repository root that lists commits blame should look past.
+/// The name is the convention GitHub and other tools read.
+pub const IGNORE_REVS_FILE: &str = ".git-blame-ignore-revs";
+
+/// One commit that changed a file, from [`GitReader::get_file_history`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileHistoryEntry {
+    pub id: String,
+    pub author_name: String,
+    /// Commit time, in seconds.
+    pub timestamp: i64,
+    pub summary: String,
+    /// The file's path in this commit: an earlier name before a rename.
+    pub path: String,
+    /// The name this commit renamed the file from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
+}
+
+/// The newest commits that changed a file, newest first.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileHistoryPage {
+    pub entries: Vec<FileHistoryEntry>,
+    /// Older commits changed the file too, past the limit asked for.
+    pub has_more: bool,
+}
+
 /// Diff text plus whether it was cut at [`budget::MAX_DIFF_BYTES`].
 ///
 /// A bare `String` could not say that what it carries is a prefix, so a
@@ -1686,9 +1722,20 @@ impl GitReader {
         file_path: &str,
         revision: Option<&str>,
     ) -> Result<Vec<BlameLine>, CommandError> {
+        Self::get_file_blame_with(repo_path, file_path, revision, BlameOptions::default())
+    }
+
+    /// [`GitReader::get_file_blame`] looking past what `options` name.
+    pub fn get_file_blame_with(
+        repo_path: &str,
+        file_path: &str,
+        revision: Option<&str>,
+        options: BlameOptions,
+    ) -> Result<Vec<BlameLine>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        let mut args: Vec<&str> = blame_args(&repo, options)?;
         if let Some(revision) = revision {
-            return blame_at_revision(&repo, file_path, revision);
+            return blame_at_revision(&repo, file_path, revision, args);
         }
         // Canonical join resolves existing prefixes through symlinks so a
         // symlinked directory cannot redirect the read outside the repository;
@@ -1711,11 +1758,8 @@ impl GitReader {
         // for every line). This Vec-only API cannot label a prefix as
         // incomplete, so hitting the cap must fail visibly instead of
         // returning partial data.
-        let result = git_text_capped(
-            &repo,
-            &["blame", "--porcelain", "--", file_path],
-            budget::MAX_BLAME_BYTES,
-        );
+        args.extend(["--", file_path]);
+        let result = git_text_capped(&repo, &args, budget::MAX_BLAME_BYTES);
         let (stdout, incomplete) = match result {
             Ok(result) => result,
             Err(error) => {
@@ -1756,6 +1800,59 @@ impl GitReader {
             return Err(format!("Blame unavailable: {}", reason.describe()).into());
         }
         bound_blame_payload(parse_blame_porcelain(&stdout, false)?)
+    }
+
+    /// The newest `limit` commits in HEAD's history that changed `file_path`,
+    /// followed back through its renames (`git log --follow`).
+    ///
+    /// Not the graph's history walk: `--follow` takes one path and rewrites it
+    /// as it goes, so it can share neither that walk nor its pages. It also
+    /// lists no merges, and a merge that settled a conflict in the file did
+    /// change it, so those are read beside it, for the file's present name.
+    pub fn get_file_history(
+        repo_path: &str,
+        file_path: &str,
+        limit: usize,
+    ) -> Result<FileHistoryPage, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        sandbox_join(&repo, file_path)?;
+        let limit = limit.clamp(1, MAX_FILE_HISTORY);
+        // One past the limit, to tell a full answer from a cut one.
+        let count = format!("-n{}", limit + 1);
+        let spec = literal_pathspec(file_path);
+        let mut args = vec!["log", "--follow", "--name-status"];
+        args.extend([
+            "-z",
+            count.as_str(),
+            FILE_HISTORY_FORMAT,
+            "--",
+            spec.as_str(),
+        ]);
+        // No revision named: git then reports a branch without commits in the
+        // words `head_is_unborn` knows.
+        let stdout = match git_text(&repo, &args) {
+            Ok(stdout) => stdout,
+            Err(error) if head_is_unborn(&repo, error.message()) => {
+                return Ok(FileHistoryPage {
+                    entries: Vec::new(),
+                    has_more: false,
+                })
+            }
+            Err(error) => return Err(error),
+        };
+        let unreadable = "git printed a history record this reader cannot trust";
+        let mut entries = parse_file_history(&stdout).ok_or(unreadable)?;
+        // Nothing older than the oldest commit found can make the list.
+        let oldest = entries.last().map(|entry| format!("^{}", entry.id));
+        let mut args = vec!["log", "--merges", "-z", count.as_str(), FILE_HISTORY_FORMAT];
+        args.push("HEAD");
+        args.extend(oldest.as_deref());
+        args.extend(["--", spec.as_str()]);
+        let merges = parse_file_merges(&git_text(&repo, &args)?, file_path).ok_or(unreadable)?;
+        add_file_merges(&mut entries, merges, file_path);
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        Ok(FileHistoryPage { entries, has_more })
     }
 
     /// Lists every path the file explorer may show: tracked files plus
@@ -7404,12 +7501,111 @@ pub(crate) fn parse_status_records(bytes: &[u8]) -> Vec<RawStatusRecord> {
     records
 }
 
-/// [`GitReader::get_file_blame`] at a revision: peel to a commit oid, then
-/// blame the path as recorded in that commit.
+/// Most commits [`GitReader::get_file_history`] returns.
+const MAX_FILE_HISTORY: usize = 200;
+
+/// The four fields [`file_history_commit`] reads. NUL-separated, and taken by
+/// position: a name or subject cannot hold a NUL, but can hold anything else.
+const FILE_HISTORY_FORMAT: &str = "--format=%H%x00%ct%x00%an%x00%s";
+
+/// One commit's [`FILE_HISTORY_FORMAT`] fields after its `id`, as an entry for
+/// `path`. `None` when they are not that.
+fn file_history_commit<'a>(
+    id: &str,
+    fields: &mut impl Iterator<Item = &'a str>,
+    path: &str,
+) -> Option<FileHistoryEntry> {
+    validate_oid(id).ok()?;
+    Some(FileHistoryEntry {
+        id: id.to_string(),
+        timestamp: fields.next()?.parse().ok()?,
+        author_name: fields.next()?.to_string(),
+        summary: fields.next()?.to_string(),
+        path: path.to_string(),
+        renamed_from: None,
+    })
+}
+
+/// Parses `git log --follow --name-status -z`: after each commit's fields comes
+/// its one change, a status on a new line and the path (two for a rename or
+/// copy, old then new). `None` when the output has any other shape.
+///
+/// `--follow` goes on through a copy as well. The source of one is another file
+/// that still exists, so the history ends at the commit that made the copy.
+fn parse_file_history(stdout: &str) -> Option<Vec<FileHistoryEntry>> {
+    let mut fields = stdout.split_terminator('\0');
+    let mut entries = Vec::new();
+    while let Some(id) = fields.next() {
+        let mut entry = file_history_commit(id, &mut fields, "")?;
+        let status = fields.next()?.strip_prefix('\n')?;
+        entry.path = fields.next()?.to_string();
+        let copied = status.starts_with('C');
+        if copied || status.starts_with('R') {
+            let source = std::mem::replace(&mut entry.path, fields.next()?.to_string());
+            entry.renamed_from = (!copied).then_some(source);
+        }
+        entries.push(entry);
+        if copied {
+            break;
+        }
+    }
+    Some(entries)
+}
+
+/// Parses `git log --merges -z` for one path, which prints no change.
+fn parse_file_merges(stdout: &str, path: &str) -> Option<Vec<FileHistoryEntry>> {
+    let mut fields = stdout.split_terminator('\0');
+    let mut entries = Vec::new();
+    while let Some(id) = fields.next() {
+        entries.push(file_history_commit(id, &mut fields, path)?);
+    }
+    Some(entries)
+}
+
+/// Puts `merges` of `path` among `entries`, both newest first, by commit time.
+/// One that falls where the file had an earlier name changed some other file
+/// that `path` named then, and is dropped.
+fn add_file_merges(entries: &mut Vec<FileHistoryEntry>, merges: Vec<FileHistoryEntry>, path: &str) {
+    for merge in merges.into_iter().rev() {
+        let at = entries
+            .iter()
+            .position(|entry| entry.timestamp <= merge.timestamp)
+            .unwrap_or(entries.len());
+        let newer = at.checked_sub(1).map(|index| &entries[index]);
+        if newer.is_none_or(|entry| entry.path == path && entry.renamed_from.is_none()) {
+            entries.insert(at, merge);
+        }
+    }
+}
+
+/// The start of the `git blame` command line for `options`, up to the revision
+/// and path. git reads [`IGNORE_REVS_FILE`] relative to the repository root,
+/// where it runs. The file is checked first, so a repository without one is
+/// told so rather than shown git's words about a file nobody named.
+fn blame_args(repo: &Path, options: BlameOptions) -> Result<Vec<&'static str>, CommandError> {
+    let mut args = vec!["blame", "--porcelain"];
+    if options.ignore_whitespace {
+        args.push("-w");
+    }
+    if options.ignore_revs {
+        if !sandbox_join_canonical(repo, IGNORE_REVS_FILE)?.is_file() {
+            return Err(format!(
+                "Blame unavailable: this repository has no {IGNORE_REVS_FILE} file listing commits to ignore"
+            )
+            .into());
+        }
+        args.extend(["--ignore-revs-file", IGNORE_REVS_FILE]);
+    }
+    Ok(args)
+}
+
+/// [`GitReader::get_file_blame_with`] at a revision: peel to a commit oid, then
+/// blame the path as recorded in that commit. `args` is [`blame_args`]'s.
 fn blame_at_revision(
     repo: &Path,
     file_path: &str,
     revision: &str,
+    args: Vec<&str>,
 ) -> Result<Vec<BlameLine>, CommandError> {
     crate::engine::git_writer::validate_oid_or_revision(revision)?;
     // Lexical containment only: the path is read from a tree object, never
@@ -7423,11 +7619,9 @@ fn blame_at_revision(
         .map_err(|_| format!("Blame unavailable: '{revision}' does not name a commit"))?;
     // Same literal-path note as the working-tree form: `git blame` takes a
     // path, not a pathspec, and rejects `:(literal)` magic.
-    let (stdout, incomplete) = git_text_capped(
-        repo,
-        &["blame", "--porcelain", oid, "--", file_path],
-        budget::MAX_BLAME_BYTES,
-    )?;
+    let mut args: Vec<&str> = args;
+    args.extend([oid, "--", file_path]);
+    let (stdout, incomplete) = git_text_capped(repo, &args, budget::MAX_BLAME_BYTES)?;
     if let Some(reason) = incomplete {
         return Err(format!("Blame unavailable: {}", reason.describe()).into());
     }
@@ -21933,5 +22127,198 @@ mod relocated_cli_cycle_tests {
             "unexpected error: {}",
             err.message()
         );
+    }
+
+    #[test]
+    fn file_history_follows_a_rename_and_reads_a_name_with_spaces_and_magic() {
+        let dir = init_pushdown_repo();
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        let commit = |name: &str, text: &str, message: &str| {
+            std::fs::write(root.join(name), text).unwrap();
+            git_in(root, &["add", "-A"]);
+            git_in(root, &["commit", "-q", "-m", message]);
+        };
+        // A branch with no commits yet has no history, which is no failure.
+        assert_eq!(
+            GitReader::get_file_history(path, "new [n].txt", 5).unwrap(),
+            FileHistoryPage {
+                entries: Vec::new(),
+                has_more: false
+            }
+        );
+        commit("old name.txt", "a\nb\nc\nd\ne\n", "create");
+        // Git for Windows expands `[` even in a literal pathspec.
+        if cfg!(not(windows)) {
+            commit(
+                "new n.txt",
+                "x\n",
+                "a file the name would match as a pattern",
+            );
+        }
+        git_in(root, &["mv", "old name.txt", "new [n].txt"]);
+        git_in(root, &["commit", "-q", "-m", "rename"]);
+        commit("new [n].txt", "a\nB\nc\nd\ne\n", "edit");
+
+        let page = GitReader::get_file_history(path, "new [n].txt", 5).unwrap();
+        let seen: Vec<_> = page
+            .entries
+            .iter()
+            .map(|e| {
+                (
+                    e.summary.as_str(),
+                    e.path.as_str(),
+                    e.renamed_from.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("edit", "new [n].txt", None),
+                ("rename", "new [n].txt", Some("old name.txt")),
+                ("create", "old name.txt", None),
+            ]
+        );
+        assert!(!page.has_more);
+        assert_eq!(page.entries[0].author_name, "Test User");
+        assert!(page.entries[0].timestamp > 0);
+
+        let cut = GitReader::get_file_history(path, "new [n].txt", 2).unwrap();
+        assert_eq!(cut.entries, page.entries[..2]);
+        assert!(cut.has_more);
+
+        // A copy begins with the commit that made it: what came before is the
+        // history of the file it was copied from.
+        commit("copy.txt", "a\nB\nc\nd\ne\n", "copy");
+        let copy = GitReader::get_file_history(path, "copy.txt", 5).unwrap();
+        assert_eq!(copy.entries.len(), 1, "{copy:?}");
+        assert_eq!(copy.entries[0].summary, "copy");
+        assert_eq!(copy.entries[0].path, "copy.txt");
+        assert_eq!(copy.entries[0].renamed_from, None);
+
+        assert!(GitReader::get_file_history(path, "../x", 5).is_err());
+        assert!(GitReader::get_file_history(path, "", 5).is_err());
+    }
+
+    /// `--follow` prints no merges, and one that combined two sides' changes to
+    /// the file did change it.
+    #[test]
+    fn file_history_lists_a_merge_that_combined_changes_to_the_file() {
+        let dir = init_pushdown_repo();
+        let root = dir.path();
+        let body = |first: &str, last: &str| format!("{first}\nb\nc\nd\ne\nf\ng\n{last}\n");
+        let commit = |text: String, message: &str| {
+            std::fs::write(root.join("f.txt"), text).unwrap();
+            git_in(root, &["add", "-A"]);
+            git_in(root, &["commit", "-q", "-m", message]);
+        };
+        commit(body("a", "h"), "create");
+        git_in(root, &["checkout", "-q", "-b", "side"]);
+        commit(body("A", "h"), "side edit");
+        git_in(root, &["checkout", "-q", "main"]);
+        commit(body("a", "H"), "main edit");
+        git_in(root, &["merge", "-q", "--no-ff", "-m", "combine", "side"]);
+
+        let page = GitReader::get_file_history(root.to_str().unwrap(), "f.txt", 10).unwrap();
+        let seen: Vec<&str> = page.entries.iter().map(|e| e.summary.as_str()).collect();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!((seen[0], seen[3]), ("combine", "create"));
+    }
+
+    #[test]
+    fn a_merge_under_an_earlier_name_is_not_this_files_history() {
+        let entry = |id: &str, timestamp, path: &str, from: Option<&str>| FileHistoryEntry {
+            id: id.to_string(),
+            author_name: String::new(),
+            timestamp,
+            summary: String::new(),
+            path: path.to_string(),
+            renamed_from: from.map(String::from),
+        };
+        let mut entries = vec![
+            entry("edit", 50, "new", None),
+            entry("rename", 30, "new", Some("old")),
+            entry("create", 10, "old", None),
+        ];
+        let merges = vec![
+            entry("latest", 60, "new", None),
+            entry("between", 40, "new", None),
+            entry("other file", 20, "new", None),
+        ];
+        add_file_merges(&mut entries, merges, "new");
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["latest", "edit", "between", "rename", "create"]);
+    }
+
+    #[test]
+    fn a_history_record_of_another_shape_is_refused_not_guessed() {
+        let whole = "abc1\x005\0Ann\0one\0\nM\0f\0abc2\x004\0Ann\0two\0\nR100\0g\0f\0";
+        assert_eq!(parse_file_history(whole).map(|e| e.len()), Some(2));
+        assert_eq!(parse_file_history(""), Some(Vec::new()));
+        let copied = "abc1\x005\0Ann\0one\0\nC100\0g\0f\0abc2\x004\0Ann\0two\0\nM\0g\0";
+        let entries = parse_file_history(copied).expect("a copy is readable");
+        assert_eq!(entries.len(), 1, "the source's history is not the copy's");
+        assert_eq!(
+            (entries[0].path.as_str(), &entries[0].renamed_from),
+            ("f", &None)
+        );
+        for broken in [
+            "abc1\x005\0Ann\0one\0",
+            "abc1\x005\0Ann\0one\0abc2\x004\0Ann\0two\0\nM\0f\0",
+            "abc1\x005\0Ann\0one\0\nR100\0g\0",
+            "nothex\x005\0Ann\0one\0\nM\0f\0",
+        ] {
+            assert_eq!(parse_file_history(broken), None, "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn blame_looks_past_whitespace_and_the_listed_commits_only_when_asked() {
+        let dir = init_pushdown_repo();
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        let commit = |text: &str, message: &str| {
+            std::fs::write(root.join("f.txt"), text).unwrap();
+            git_in(root, &["add", "-A"]);
+            git_in(root, &["commit", "-q", "-m", message]);
+            git_text(root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let first = commit("one\ntwo\n", "create");
+        let indent = commit("one\n    two\n", "indent");
+        let whitespace = BlameOptions {
+            ignore_whitespace: true,
+            ..BlameOptions::default()
+        };
+        let revs = BlameOptions {
+            ignore_revs: true,
+            ..BlameOptions::default()
+        };
+        for revision in [None, Some("HEAD")] {
+            let second_line = |options| {
+                GitReader::get_file_blame_with(path, "f.txt", revision, options)
+                    .map(|lines| lines[1].commit_id.clone())
+            };
+            std::fs::write(
+                root.join(IGNORE_REVS_FILE),
+                format!("# formatting\n{indent}\n"),
+            )
+            .unwrap();
+            assert_eq!(second_line(BlameOptions::default()).unwrap(), indent);
+            assert_eq!(second_line(whitespace).unwrap(), first);
+            assert_eq!(second_line(revs).unwrap(), first);
+
+            // Asked for and absent is an answer, not a plain blame.
+            std::fs::remove_file(root.join(IGNORE_REVS_FILE)).unwrap();
+            let error = second_line(revs).expect_err("no list to read");
+            assert!(
+                error.message().contains(IGNORE_REVS_FILE),
+                "{}",
+                error.message()
+            );
+        }
     }
 }

@@ -25,6 +25,26 @@ export interface BlameLine {
   previous_path?: string;
 }
 
+/** One commit that changed a file (Rust `git_reader::FileHistoryEntry`). */
+export interface FileHistoryEntry {
+  id: string;
+  author_name: string;
+  /** Commit time in seconds. */
+  timestamp: number;
+  summary: string;
+  /** The file's path in this commit: an earlier name before a rename. */
+  path: string;
+  /** The name this commit renamed the file from. */
+  renamed_from?: string;
+}
+
+/** The newest commits that changed a file (Rust `git_reader::FileHistoryPage`). */
+export interface FileHistoryPage {
+  entries: FileHistoryEntry[];
+  /** Older commits changed the file too, past the limit asked for. */
+  has_more: boolean;
+}
+
 /** What a file-tree delete removed (Rust `git_writer::DeleteOutcome`). */
 export interface DeleteOutcome {
   path: string;

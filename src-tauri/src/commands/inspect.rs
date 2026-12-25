@@ -450,8 +450,27 @@ pub async fn cmd_get_file_blame(
     repo_path: String,
     file_path: String,
     revision: Option<String>,
+    ignore_whitespace: Option<bool>,
+    ignore_revs: Option<bool>,
 ) -> Result<Vec<BlameLine>, IpcError> {
-    off_thread(move || GitReader::get_file_blame(&repo_path, &file_path, revision.as_deref())).await
+    let options = BlameOptions {
+        ignore_whitespace: ignore_whitespace.unwrap_or(false),
+        ignore_revs: ignore_revs.unwrap_or(false),
+    };
+    off_thread(move || {
+        GitReader::get_file_blame_with(&repo_path, &file_path, revision.as_deref(), options)
+    })
+    .await
+}
+
+/// The newest commits that changed one file, followed through its renames.
+#[tauri::command(async)]
+pub async fn cmd_get_file_history(
+    repo_path: String,
+    file_path: String,
+    limit: usize,
+) -> Result<FileHistoryPage, IpcError> {
+    off_thread(move || GitReader::get_file_history(&repo_path, &file_path, limit)).await
 }
 
 #[tauri::command(async)]

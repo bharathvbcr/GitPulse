@@ -13,8 +13,9 @@
    * filtering History by path by hand.
    *
    * Placed and dismissed by the shared popover owner. The read is
-   * `loadFileHistory`, which keeps a failed or unsupported read distinct from
-   * a file with no commits, and says when the list is only the newest N.
+   * `loadFileHistory`, which keeps a failed read distinct from a file with no
+   * commits, and says when the list is only the newest N. The list goes back
+   * through renames; a commit is opened at the name the file had in it.
    */
   import History from "@lucide/svelte/icons/history";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
@@ -109,9 +110,9 @@
     void load();
   }
 
-  function openChange(commitId: string) {
+  function openChange(commitId: string, pathThen: string) {
     close(false);
-    void repoStore.selectCommitFileDiff(commitId, path);
+    void repoStore.selectCommitFileDiff(commitId, pathThen);
   }
 
   function restoreAt(commitId: string) {
@@ -169,8 +170,6 @@
       {:else if history.status === "error"}
         <p class="note failed" role="alert">Couldn't read this file's history: {history.message}</p>
         <button type="button" class="gp-btn self-start ml-1.5 mt-1" data-size="sm" onclick={() => void load()}>Try again</button>
-      {:else if history.status === "unsupported"}
-        <p class="note" role="status">{history.reason}</p>
       {:else if history.commits.length === 0}
         <p class="note" role="status">No commits have changed this file yet.</p>
       {:else}
@@ -180,7 +179,7 @@
               type="button"
               class="change flex-1 min-w-0"
               data-file-history-commit={c.id}
-              onclick={() => openChange(c.id)}
+              onclick={() => openChange(c.id, c.path)}
               title="Show {c.id.slice(0, 7)}'s change to {name} on the Diff page"
             >
               <span class="meta">
@@ -189,18 +188,25 @@
               </span>
               <span class="subject">{c.message || "(no message)"}</span>
               <span class="author">{c.author}</span>
+              {#if c.renamedFrom}
+                <span class="author" data-file-history-renamed title={c.renamedFrom}>Renamed from {c.renamedFrom}</span>
+              {/if}
             </button>
-            <button
-              type="button"
-              class="gp-btn px-1.5! py-1! shrink-0 text-micro text-textMuted hover:text-textPrimary opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100 focus-visible:opacity-100 transition-opacity"
-              data-size="sm"
-              data-file-history-restore={c.id}
-              aria-label="Restore {name} at {c.id.slice(0, 7)}"
-              title="Restore file at this commit"
-              onclick={() => restoreAt(c.id)}
-            >
-              <RotateCcw size={11} />
-            </button>
+            <!-- Restoring writes the file under its name in that commit, so a
+                 commit from before a rename would bring back a second file. -->
+            {#if c.path === path}
+              <button
+                type="button"
+                class="gp-btn px-1.5! py-1! shrink-0 text-micro text-textMuted hover:text-textPrimary opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100 focus-visible:opacity-100 transition-opacity"
+                data-size="sm"
+                data-file-history-restore={c.id}
+                aria-label="Restore {name} at {c.id.slice(0, 7)}"
+                title="Restore file at this commit"
+                onclick={() => restoreAt(c.id)}
+              >
+                <RotateCcw size={11} />
+              </button>
+            {/if}
           </div>
         {/each}
         {#if history.hasMore}

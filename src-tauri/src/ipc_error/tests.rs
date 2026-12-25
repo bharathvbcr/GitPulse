@@ -428,6 +428,7 @@ fn replay_safe_reads_are_exactly_the_reviewed_list() {
             "cmd_get_file_blob",
             "cmd_get_file_content",
             "cmd_get_file_diff",
+            "cmd_get_file_history",
             "cmd_get_head_id",
             "cmd_get_range_diff",
             "cmd_get_range_files",

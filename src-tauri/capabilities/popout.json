@@ -173,6 +173,7 @@
     "allow-cmd-get-file-content",
     "allow-cmd-get-file-coverage",
     "allow-cmd-get-file-diff",
+    "allow-cmd-get-file-history",
     "allow-cmd-get-folder-file-blob",
     "allow-cmd-get-head-id",
     "allow-cmd-get-knowledge-report",
