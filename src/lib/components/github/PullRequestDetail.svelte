@@ -69,6 +69,9 @@
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
+  import { repoStore } from "../../stores/repoStore";
+  import { openReviewThreads } from "../../github/failureText";
+  import { addPullRequestTask, type PullRequestTaskSubject } from "../../workbench/githubTask";
   import { untrack } from "svelte";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
@@ -683,6 +686,7 @@
   let threadsGuard: AsyncGuard | null = null;
   let loadedThreadsKey = $state("");
   const unresolvedThreads = $derived((threads?.threads ?? []).filter((t) => !t.is_resolved).length);
+  const openThreads = $derived(openReviewThreads(threads?.threads ?? []));
   let sendingComments = $state(false);
   let showFilesReviewForm = $state(false);
   let filesReviewVerdict = $state<PrReviewVerdict>("comment");
@@ -759,6 +763,28 @@
       if (outcome) toastStore[outcome.kind](outcome.message);
     } finally {
       sendingComments = false;
+    }
+  }
+
+  /** Writing one failure or thread list to the board; one at a time, so two clicks can't make two tasks. */
+  let addingTask = $state(false);
+
+  async function addToTasks(subject: PullRequestTaskSubject) {
+    if (!detail || addingTask) return;
+    addingTask = true;
+    actionError = null;
+    const target = { number, title: detail.title, url: detail.url, headRef: detail.head_ref, headOid: detail.head_oid };
+    try {
+      const { created } = await addPullRequestTask(repoPath, target, subject);
+      toastStore.add({
+        kind: created ? "success" : "info",
+        message: created ? `Added a task for #${target.number}.` : `#${target.number} already has a task for this.`,
+        action: { label: "Open tasks", onClick: () => repoStore.setViewSection("work", "tasks") },
+      });
+    } catch (error) {
+      actionError = failure("create", "the task", error);
+    } finally {
+      addingTask = false;
     }
   }
 
@@ -1248,6 +1274,19 @@
             Showing {threads.threads.length} of {threads.total_count} review threads; the rest are on GitHub.
           </div>
         {/if}
+        {#if threads && openThreads.length > 0}
+          <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted" data-testid="pr-open-threads-bar">
+            <span>{openThreads.length} open review {openThreads.length === 1 ? "thread" : "threads"}</span>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-threads-add-task"
+              disabled={addingTask}
+              onclick={() => threads && void addToTasks({ kind: "threads", threads: threads.threads, truncated: threads.truncated })}
+            >Add to tasks</button>
+          </div>
+        {/if}
         {#if prComments.length > 0}
           <div class="rounded-lg border border-accent/35 bg-accent/10 overflow-hidden text-micro" data-testid="pr-review-comments-bar">
             <div class="flex flex-wrap items-center gap-2 px-2.5 py-1.5">
@@ -1480,6 +1519,16 @@
               </div>
               {#if isExpanded}
                 <div class="pt-1.5 space-y-2 text-micro" data-testid="pr-check-annotations">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="pr-check-add-task"
+                      disabled={addingTask || !logReport}
+                      onclick={() => void addToTasks({ kind: "check", check, logs: logReport ?? null })}
+                    >Add to tasks</button>
+                  </div>
                   {#if annotationsLoadingKey === rowKey}
                     <div class="text-textMuted">Loading annotations…</div>
                   {:else if annReport && !annReport.available}

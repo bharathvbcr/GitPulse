@@ -61,7 +61,7 @@ export function takesPageText(launcher: string | undefined): boolean {
 }
 
 /** `@` and its full-width and small forms: what makes an agent CLI attach a file. */
-const MENTION_SIGNS = /[@\uFF20\uFE6B]/g;
+export const MENTION_SIGNS = /[@\uFF20\uFE6B]/g;
 
 /**
  * One line of text a web page wrote, safe to put into an agent's input line.
