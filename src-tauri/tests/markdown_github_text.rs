@@ -4,6 +4,8 @@
 //! Text written on GitHub: hidden comments and fold tags are taken out, code
 //! and everything else stay as written.
 
+mod common;
+
 use waylode_lib::markdown::{render, render_github};
 
 fn html(source: &str) -> String {

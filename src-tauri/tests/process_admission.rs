@@ -312,6 +312,8 @@ const UNMETERED_ALLOWLIST: &[(&str, &str)] = &[
     ("language_classification_integration.rs", "no git spawn: analyzer::LanguageDetector and LocCounter classify text"),
     ("local_ai_live.rs", "no git spawn: ai against a local model server"),
     ("logging_process.rs", "subprocess-only: the logging module in processes of their own"),
+    ("markdown_github_text.rs", "no git spawn: markdown::render and render_github turn text into HTML"),
+    ("markdown_not_a_file.rs", "no git spawn: markdown::render turns text into HTML"),
     ("mcp_background_wait.rs", "measures the metered gate: background spawns waiting for budget"),
     ("mcp_stdio.rs", "subprocess-only: drives gitpulse-mcp over stdio"),
     ("mcp_transport_stress.rs", "subprocess-only, measured: drives gitpulse-mcp; its in-process calls are repository_trust::inspect/grant (filesystem) and ledger::record, and with the gate instrumented the suite made 0 metered spawns"),

@@ -4,6 +4,8 @@
 //! Markdown that is not a file: a commit message, a pull request, a comment.
 //! `---` and `+++` are separators there, never frontmatter.
 
+mod common;
+
 use waylode_lib::markdown::{render, RenderedMarkdown};
 
 fn page(source: &str) -> RenderedMarkdown {
