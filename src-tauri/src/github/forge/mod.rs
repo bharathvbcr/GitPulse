@@ -14,7 +14,7 @@ pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    bounded_pr_page_size, is_github_host, outcome, GitHubContext, IssueInfo, PrState,
+    bounded_pr_page_size, is_github_host, outcome, ssh_alias, GitHubContext, IssueInfo, PrState,
     PullRequestInfo, PullRequestPage, WorkflowRunInfo, PR_PAGE_DEFAULT_SIZE,
 };
 use crate::ipc_error::CommandError;
@@ -258,8 +258,17 @@ pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> O
 }
 
 /// Parses and classifies a Git remote URL (SSH scp-style, `ssh://`, `git://`, `https://`, `http://`)
-/// into a [`ForgeRepoRef`]. Strips embedded credentials and `.git` suffix safely.
+/// into a [`ForgeRepoRef`]. Strips embedded credentials and `.git` suffix safely, and follows
+/// an SSH host alias to the host it names in the person's own ssh configuration.
 pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeRepoRef> {
+    classify_remote_url_with(url, self_hosted_gitlab_hosts, &ssh_alias::resolve_ssh_host)
+}
+
+fn classify_remote_url_with(
+    url: &str,
+    self_hosted_gitlab_hosts: &[String],
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> Option<ForgeRepoRef> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
@@ -304,6 +313,19 @@ pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Op
             }
         }
     }
+
+    let classified = |candidate: &str| {
+        is_valid_forge_host(candidate)
+            && classify_forge_host(candidate, self_hosted_gitlab_hosts).is_some()
+    };
+    let aliased = if ssh_alias::is_ssh_remote_url(trimmed) && !ssh_alias::is_hosted_forge(host) {
+        // A host already recognized as written keeps its name unless the alias
+        // says it is a hosted service itself (`Host gitlab.com-work`).
+        resolve(host).filter(|to| ssh_alias::is_hosted_forge(to) || !classified(host))
+    } else {
+        None
+    };
+    let host = aliased.as_deref().unwrap_or(host);
 
     if !is_valid_forge_host(host) {
         return None;
@@ -643,7 +665,7 @@ fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfec0
 }
 
-fn is_valid_forge_host(host: &str) -> bool {
+pub(crate) fn is_valid_forge_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= MAX_COMPONENT_LEN
         && !host.starts_with('-')
@@ -869,6 +891,52 @@ mod tests {
         assert_eq!(bb.host, "bitbucket.org");
         assert_eq!(bb.slug(), "acme/web");
         assert!(!bb.html_url().contains("secret"));
+    }
+
+    #[test]
+    fn an_ssh_host_alias_is_classified_by_the_host_it_names() {
+        let resolve = |host: &str| match host {
+            "github_work" => Some("github.com".to_string()),
+            "gitlab.com-work" | "gl" => Some("gitlab.com".to_string()),
+            "bb" => Some("bitbucket.org".to_string()),
+            "gitlab.acme.org" => Some("gitlab.other.example".to_string()),
+            _ => None,
+        };
+        let classify = |url: &str| {
+            classify_remote_url_with(url, &[], &resolve).map(|repo| (repo.kind, repo.html_url()))
+        };
+        for (url, kind, web) in [
+            (
+                "git@github_work:acme/x.git",
+                ForgeKind::GitHub,
+                "https://github.com/acme/x",
+            ),
+            (
+                "git@gitlab.com-work:acme/team/x.git",
+                ForgeKind::GitLab,
+                "https://gitlab.com/acme/team/x",
+            ),
+            (
+                "ssh://git@gl:22/acme/x",
+                ForgeKind::GitLab,
+                "https://gitlab.com/acme/x",
+            ),
+            (
+                "git@bb:acme/x.git",
+                ForgeKind::Bitbucket,
+                "https://bitbucket.org/acme/x",
+            ),
+            // Recognized as written, and the alias does not name a hosted service.
+            (
+                "git@gitlab.acme.org:acme/x.git",
+                ForgeKind::GitLab,
+                "https://gitlab.acme.org/acme/x",
+            ),
+        ] {
+            assert_eq!(classify(url), Some((kind, web.to_string())), "{url}");
+        }
+        assert_eq!(classify("https://gl/acme/x.git"), None);
+        assert_eq!(classify("git@unknown:acme/x.git"), None);
     }
 
     #[test]

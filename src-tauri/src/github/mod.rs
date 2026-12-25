@@ -19,6 +19,7 @@ pub mod pr_coordinator;
 pub mod pr_order;
 pub mod pr_preflight;
 pub mod pr_worktree;
+mod ssh_alias;
 pub use pr_coordinator::{
     fetch_check_run_logs_cached, CheckRunLogsReport, FailedCheckStep, PrCoordinator, PrGatePolicy,
 };
@@ -746,7 +747,36 @@ pub struct NamedGitHubRemote {
 /// (`--repo`, Dependabot endpoints, checkout, issue creation) at a
 /// repository the user never pulls from. Origin wins over other remotes;
 /// among the rest, the first listed fetch URL is used.
+///
+/// An SSH remote is judged by the host its alias names in the person's own ssh
+/// configuration (`git@github-work:o/r` with `HostName github.com`).
 pub fn pick_named_github_remote(remote_v_output: &str) -> Option<NamedGitHubRemote> {
+    pick_named_github_remote_with(remote_v_output, &ssh_alias::resolve_ssh_host)
+}
+
+/// The GitHub repository a fetch URL names, once an SSH host alias is followed
+/// through `resolve`. A host the alias lookup cannot place is judged as written.
+fn trusted_github_remote(
+    url: &str,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> Option<GitHubRepoRef> {
+    let mut parsed = parse_github_remote_url(url)?;
+    if ssh_alias::is_ssh_remote_url(url) && !ssh_alias::is_hosted_forge(&parsed.host) {
+        if let Some(host) = resolve(&parsed.host) {
+            // A recognized host keeps its name unless the alias says it is
+            // github.com itself (`Host work.github.com`).
+            if ssh_alias::is_hosted_forge(&host) || !is_github_host(&parsed.host) {
+                parsed.host = host;
+            }
+        }
+    }
+    is_github_host(&parsed.host).then_some(parsed)
+}
+
+fn pick_named_github_remote_with(
+    remote_v_output: &str,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> Option<NamedGitHubRemote> {
     let mut origin: Option<NamedGitHubRemote> = None;
     let mut first: Option<NamedGitHubRemote> = None;
     for line in remote_v_output.lines() {
@@ -762,19 +792,17 @@ pub fn pick_named_github_remote(remote_v_output: &str) -> Option<NamedGitHubRemo
         if matches!(parts.next(), Some("(push)")) {
             continue;
         }
-        if let Some(parsed) = parse_github_remote_url(url) {
-            if is_github_host(&parsed.host) {
-                let named = NamedGitHubRemote {
-                    name: name.to_string(),
-                    github: parsed,
-                };
-                if name == "origin" {
-                    origin = Some(named);
-                    break;
-                }
-                if first.is_none() {
-                    first = Some(named);
-                }
+        if let Some(github) = trusted_github_remote(url, resolve) {
+            let named = NamedGitHubRemote {
+                name: name.to_string(),
+                github,
+            };
+            if name == "origin" {
+                origin = Some(named);
+                break;
+            }
+            if first.is_none() {
+                first = Some(named);
             }
         }
     }
@@ -797,7 +825,8 @@ pub fn discover_github_remote(repo_path: &str) -> Result<Option<GitHubRepoRef>, 
 }
 
 /// Read-only variant of [`discover_github_remote`] that accepts inert
-/// repositories (such as fresh CI checkouts) because it only runs `git remote -v`.
+/// repositories (such as fresh CI checkouts) because it only runs `git remote -v`,
+/// and for an SSH host alias `ssh -G` with the person's own configuration.
 pub fn discover_github_remote_git_safe(
     repo_path: &str,
 ) -> Result<Option<GitHubRepoRef>, CommandError> {
@@ -6696,6 +6725,48 @@ mod tests {
         assert_eq!((github.owner.as_str(), github.name.as_str()), ("acme", "x"));
         let named = pick_named_github_remote(remote_v).expect("named selection");
         assert_eq!(named.name, "team/upstream");
+    }
+
+    /// A second GitHub account is usually an alias in `~/.ssh/config`. Git
+    /// follows it, so the selection must too, without ever following it for a
+    /// URL that ssh does not carry.
+    #[test]
+    fn an_ssh_host_alias_resolves_to_the_github_host_it_names() {
+        let resolve = |host: &str| match host {
+            "github-work" | "github.com_work" | "work.github.com" => Some("github.com".to_string()),
+            "ghes" => Some("git.corp.example".to_string()),
+            "github.com" => panic!("github.com is never looked up"),
+            _ => None,
+        };
+        let pick = |url: &str| {
+            pick_named_github_remote_with(&format!("origin\t{url} (fetch)\n"), &resolve)
+                .map(|named| named.github.html_url())
+        };
+        for url in [
+            "git@github-work:acme/x.git",
+            "git@github.com_work:acme/x.git",
+            "git@work.github.com:acme/x.git",
+            "ssh://git@github-work:22/acme/x",
+            "git@github.com:acme/x.git",
+        ] {
+            assert_eq!(
+                pick(url).as_deref(),
+                Some("https://github.com/acme/x"),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://github-work/acme/x.git",
+            "git://github-work/acme/x.git",
+            "git@ghes:acme/x.git",
+            "git@unknown:acme/x.git",
+        ] {
+            assert_eq!(pick(url), None, "{url}");
+        }
+        assert_eq!(
+            pick("git@acme.ghe.com:o/r.git").as_deref(),
+            Some("https://acme.ghe.com/o/r")
+        );
     }
 
     /// Regression: `git remote -v` lists every remote twice — fetch and push
