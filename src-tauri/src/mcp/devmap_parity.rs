@@ -2334,13 +2334,12 @@ mod tests {
 
         let nowhere = groups(json!({ "path": "lib/absent" }));
         assert_eq!(nowhere["available"], false, "{nowhere}");
+        // An unknown kind is refused, not answered unfiltered.
+        let unknown = groups(json!({ "kind": "similar" }));
+        assert_eq!(unknown["available"], false, "{unknown}");
         assert!(
-            handle(
-                "devmap_clones",
-                &json!({ "repo_path": root, "kind": "similar" })
-            )
-            .is_err(),
-            "an unknown kind is refused, not answered unfiltered"
+            unknown["reason"].as_str().unwrap().contains("similar"),
+            "{unknown}"
         );
     }
 
