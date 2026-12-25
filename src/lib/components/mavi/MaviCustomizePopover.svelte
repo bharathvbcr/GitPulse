@@ -6,7 +6,8 @@
    * Anchored popover for Mavi's appearance, defaults, and behavior preferences.
    * Mounts in the header on both the start page and active threads.
    */
-  import { RotateCcw, SlidersHorizontal } from "@lucide/svelte";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";

@@ -14,29 +14,27 @@
    * Also provides thread-level messaging, ask withdrawal, and status rollups.
    */
   import { onMount, untrack } from "svelte";
-  import {
-    Bot,
-    Check,
-    CheckCircle2,
-    GitBranch,
-    HelpCircle,
-    Inbox,
-    Layers,
-    ListTodo,
-    MessageSquare,
-    Plus,
-    RefreshCw,
-    Search,
-    Send,
-    User,
-    Vote,
-    FileCode,
-    X,
-    XCircle,
-    AlertCircle,
-    ChevronRight,
-    Users,
-  } from "@lucide/svelte";
+  import Bot from "@lucide/svelte/icons/bot";
+  import Check from "@lucide/svelte/icons/check";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import HelpCircle from "@lucide/svelte/icons/help-circle";
+  import Inbox from "@lucide/svelte/icons/inbox";
+  import Layers from "@lucide/svelte/icons/layers";
+  import ListTodo from "@lucide/svelte/icons/list-todo";
+  import MessageSquare from "@lucide/svelte/icons/message-square";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Search from "@lucide/svelte/icons/search";
+  import Send from "@lucide/svelte/icons/send";
+  import User from "@lucide/svelte/icons/user";
+  import Vote from "@lucide/svelte/icons/vote";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import X from "@lucide/svelte/icons/x";
+  import XCircle from "@lucide/svelte/icons/x-circle";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Users from "@lucide/svelte/icons/users";
   import type {
     AgentInboxThread,
     AgentLaneClaim,

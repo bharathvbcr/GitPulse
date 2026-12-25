@@ -1381,8 +1381,18 @@ pub(crate) fn list_trusted_repositories_in(
         .collect())
 }
 
-#[cfg_attr(feature = "gui", tauri::command(async))]
-pub fn cmd_list_trusted_repositories() -> Result<Vec<TrustedRepositoryEntry>, String> {
+/// Reads the trust store and stats every entry, so it runs on the blocking
+/// pool rather than as sync code on an async runtime worker.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_list_trusted_repositories() -> Result<Vec<TrustedRepositoryEntry>, String> {
+    tauri::async_runtime::spawn_blocking(list_trusted_repositories)
+        .await
+        .map_err(|error| format!("The trusted repository list stopped unexpectedly: {error}"))?
+}
+
+/// What `cmd_list_trusted_repositories` answers, read on the calling thread.
+pub fn list_trusted_repositories() -> Result<Vec<TrustedRepositoryEntry>, String> {
     let root = persistent_root().map_err(|e| e.message().to_string())?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     list_trusted_repositories_in(&root, cfg!(not(test)), home.as_deref())

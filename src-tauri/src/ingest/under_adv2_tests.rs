@@ -470,6 +470,11 @@ fn adv2_directory_key_collapses_links_and_separates_siblings() {
 #[cfg(unix)]
 #[test]
 fn adv2_unreadable_directory_key_errors_instead_of_colliding() {
+    if !crate::test_support::mode_000_denies(
+        "adv2_unreadable_directory_key_errors_instead_of_colliding",
+    ) {
+        return;
+    }
     use crate::repository_trust::directory_key;
     use std::os::unix::fs::PermissionsExt;
     let tmp = canon_tmp();

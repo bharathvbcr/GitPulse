@@ -24,7 +24,16 @@
     adoptionOffered,
     createRepositoryRefreshTimer,
   } from "../harness/policyPresentation";
-  import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import History from "@lucide/svelte/icons/history";
+  import Play from "@lucide/svelte/icons/play";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Shield from "@lucide/svelte/icons/shield";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import X from "@lucide/svelte/icons/x";
   import {
     createCapabilityGrant,
     listCapabilityGrants,

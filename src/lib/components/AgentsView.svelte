@@ -20,32 +20,30 @@
    * and an attempt's task by `openTaskForRun`.
    */
   import { get } from "svelte/store";
-  import {
-    AlertCircle,
-    Bell,
-    Bot,
-    Check,
-    CheckCircle2,
-    ChevronDown,
-    ChevronRight,
-    CircleAlert,
-    CircleHelp,
-    Columns3,
-    FileDiff,
-    FolderGit2,
-    FolderOpen,
-    Inbox,
-    LayoutList,
-    ListChecks,
-    Loader2,
-    Play,
-    RefreshCw,
-    Rows3,
-    Search,
-    ShieldAlert,
-    SquareTerminal,
-    X,
-  } from "@lucide/svelte";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import Bell from "@lucide/svelte/icons/bell";
+  import Bot from "@lucide/svelte/icons/bot";
+  import Check from "@lucide/svelte/icons/check";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import CircleHelp from "@lucide/svelte/icons/circle-help";
+  import Columns3 from "@lucide/svelte/icons/columns-3";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import Inbox from "@lucide/svelte/icons/inbox";
+  import LayoutList from "@lucide/svelte/icons/layout-list";
+  import ListChecks from "@lucide/svelte/icons/list-checks";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
+  import Play from "@lucide/svelte/icons/play";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Rows3 from "@lucide/svelte/icons/rows-3";
+  import Search from "@lucide/svelte/icons/search";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import X from "@lucide/svelte/icons/x";
   import { agentRowActions, type AgentRowAction } from "../agents/rowActions";
   import { fetchAgentPeers, partitionPeersByLiveness } from "../agents/collaboration";
   import { terminalLaunchRequests } from "../terminal/launchRequests";

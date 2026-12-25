@@ -425,8 +425,8 @@ function parseArgs(argv) {
   const opts = {
     runs: DEFAULT_RUNS,
     windowMs: DEFAULT_WINDOW_MS,
-    jsonOut: null,
-    mdOut: null,
+    jsonOut: /** @type {string | null} */ (null),
+    mdOut: /** @type {string | null} */ (null),
     runRustProbes: false,
   };
   for (let i = 0; i < argv.length; i += 1) {

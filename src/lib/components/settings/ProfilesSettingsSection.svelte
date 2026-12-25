@@ -2,7 +2,9 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { Download, Upload, Check } from "@lucide/svelte";
+  import Download from "@lucide/svelte/icons/download";
+  import Upload from "@lucide/svelte/icons/upload";
+  import Check from "@lucide/svelte/icons/check";
   import { interfaceStore } from "../../stores/interfaceStore";
   import { keymapStore } from "../../stores/keymapStore";
   import { featureStore } from "../../features/featureStore";

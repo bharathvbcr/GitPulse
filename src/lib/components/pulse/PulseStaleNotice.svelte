@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { AlertCircle } from "@lucide/svelte";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
   import { formatRelativeTime, withoutTrailingPeriod } from "../../format";
   import { describeFailure } from "../../ui/copy/describeFailure";
 

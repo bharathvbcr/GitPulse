@@ -136,7 +136,11 @@ describe("tag standing on graph chips", () => {
     // The graph reloads on every repo switch; a second command here would be a
     // per-load cost for a chip. repoStore.tags already carries the comparison.
     // How the standing attaches is graph/graphDecorations' (tested there).
-    expect(source).toContain("buildRefsByCommit($graphStore.refs, $repoStore.tags)");
+    // Both inputs are strictly-equal deriveds: the map is rebuilt when the
+    // refs or tags change, not on every commit-message keystroke.
+    expect(source).toContain("const graphRefs = $derived($graphStore.refs);");
+    expect(source).toContain("const repoTags = $derived($repoStore.tags);");
+    expect(source).toContain("buildRefsByCommit(graphRefs, repoTags)");
     expect(source).not.toContain("cmd_tag_cleanup_plan");
     expect(source).not.toContain("cmd_list_tags");
   });
@@ -307,5 +311,61 @@ describe("CommitTable multi-commit selection and batch replay", () => {
     expect(source).toContain('event.key === "Escape" && selectedCommitIds.size > 1');
     expect(source).toContain("clearMultiSelection()");
     expect(source).toContain("path !== selectionRepoPath || signature !== selectionFilterSignature");
+  });
+});
+
+describe("CommitTable store publishes", () => {
+  // graphStore, repoStore and interfaceStore publish a fresh object per
+  // emission; repoStore does so on every commit-message keystroke and status
+  // poll. A bare `$store.field` inside an effect tracks the whole store.
+  function effectAround(marker: string): string {
+    const at = source.indexOf(marker);
+    expect(at).toBeGreaterThan(-1);
+    const start = source.lastIndexOf("$effect(() => {", at);
+    return source.slice(start, source.indexOf("\n  });\n", at));
+  }
+
+  it("repaints the canvas only when a painted input changes", () => {
+    const effect = effectAround("    graphCrossingEdges;\n");
+    expect(effect).toContain("schedulePaint();");
+    expect(effect).not.toMatch(/\$(graphStore|interfaceStore|repoStore)\b/);
+    expect(effect).toContain("renderer.setGlobalDensity(uiDensity);");
+  });
+
+  it("asks for a viewport slice only when the handle, repository or window moves", () => {
+    const effect = effectAround("void graphStore.requestViewportRange(");
+    expect(effect).toContain("const handle = graphHandle;");
+    expect(effect).not.toMatch(/\$(graphStore|interfaceStore|repoStore)\b/);
+    expect(source).toContain("const graphHandle = $derived($graphStore.graphHandle);");
+    // A same-handle reload resets the window to slice 0: the rows' identity
+    // keeps that re-request, which the whole-store read used to do by accident.
+    expect(effect).toContain("void filteredRows;");
+    // A load aborts the slice in flight, and an unchanged reload keeps every
+    // row identity: the load settling is what re-asks for the aborted range.
+    expect(effect).toContain("void graphLoading;");
+  });
+
+  it("re-measures the lane gutter and scroll landing from strictly-equal inputs", () => {
+    expect(source).toContain("renderer.measureWidth(filteredRows, graphMaxLane)");
+    expect(source).toContain("widthMode: graphWidthMode,");
+    const landing = effectAround("const loading = graphLoading;");
+    expect(landing).not.toMatch(/\$(graphStore|interfaceStore|repoStore)\b/);
+  });
+
+  it("hands every row a strictly-equal timestamp style", () => {
+    expect(source).toContain("const timestampStyle = $derived($interfaceStore.timestampStyle);");
+    expect(source).not.toContain("timestampStyle={$interfaceStore.timestampStyle}");
+  });
+});
+
+describe("CommitTable keyboard stepping", () => {
+  it("scrolls and scopes the shortcut through the bound list container", () => {
+    // `scrollEl` was never declared: stepping kept the selection but never
+    // scrolled the row into view, and the shortcut guard saw no surface.
+    expect(source).not.toMatch(/\bscrollEl\b/);
+    const step = source.slice(source.indexOf("function stepCommitSelection"), source.indexOf("return true;\n  }", source.indexOf("function stepCommitSelection")));
+    expect(step).toContain("scrollTop: container.scrollTop,");
+    expect(step).toContain("container.scrollTop = nextScrollTop;");
+    expect(source).toContain("!isSurfaceShortcutVisible(container)");
   });
 });

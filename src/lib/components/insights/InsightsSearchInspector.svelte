@@ -3,7 +3,10 @@
 
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Activity, FileCode, RefreshCw, Search } from "@lucide/svelte";
+  import Activity from "@lucide/svelte/icons/activity";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Search from "@lucide/svelte/icons/search";
   import {
     formatPayloadBytes,
     getMcpInspectorRecent,

@@ -1037,7 +1037,7 @@ describe("a popover of a page that is hidden", () => {
 
   it("has every page of the app marked that is hidden while another shows", () => {
     const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
-    const hidden = app.match(/<div[^>]*class:hidden=\{(?:\$interfaceStore\.globalSurface !== |!fleetOpen)[^\n]*/g) ?? [];
+    const hidden = app.match(/<div[^>]*class:hidden=\{(?:(?:\$interfaceStore\.)?globalSurface !== |!fleetOpen)[^\n]*/g) ?? [];
     expect(hidden).toHaveLength(4);
     for (const root of hidden) expect(root).toContain(POPOVER_PAGE);
   });

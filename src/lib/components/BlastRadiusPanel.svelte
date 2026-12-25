@@ -26,7 +26,9 @@
   import { boundedJoin, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   import { blastGlance, confidenceLabel } from "../codeintel/blastGlance";
   import { nodeLabel } from "../codeintel/codeMap";
-  import { ChevronDown, ChevronRight, Loader2 } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
   import { currentRepoPath } from "../stores/repoStore";
   import MissingToolNotice from "./MissingToolNotice.svelte";
 

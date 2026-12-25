@@ -6,7 +6,10 @@
    * Periodic Manvi system steward configuration (`src-tauri/src/harness/steward.rs`),
    * combining host-wide defaults with per-repository overrides in Settings -> Agents.
    */
-  import { RefreshCw, ShieldAlert, ShieldCheck, Gauge } from "@lucide/svelte";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Gauge from "@lucide/svelte/icons/gauge";
   import { explainError } from "../workbench/client";
   import { redactDiagnosticText } from "../diagnostics/diagnostics";
   import { manviFocusHint, manviSectionId } from "../ui/manviFocus";

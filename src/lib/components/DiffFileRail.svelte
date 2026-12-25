@@ -24,22 +24,20 @@
    * holds two scrollers competing for one wheel event.
    */
   import type { Snippet } from "svelte";
-  import {
-    Check,
-    ChevronDown,
-    ChevronRight,
-    EyeOff,
-    FileCode,
-    Filter,
-    GitBranch,
-    GitCommitHorizontal,
-    GitCompareArrows,
-    ListTree,
-    MessageSquare,
-    PanelLeftClose,
-    Rows3,
-    X,
-  } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import Filter from "@lucide/svelte/icons/filter";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitCommitHorizontal from "@lucide/svelte/icons/git-commit-horizontal";
+  import GitCompareArrows from "@lucide/svelte/icons/git-compare-arrows";
+  import ListTree from "@lucide/svelte/icons/list-tree";
+  import MessageSquare from "@lucide/svelte/icons/message-square";
+  import PanelLeftClose from "@lucide/svelte/icons/panel-left-close";
+  import Rows3 from "@lucide/svelte/icons/rows-3";
+  import X from "@lucide/svelte/icons/x";
   import { churnLabel, truncationNote, type FileRail, type RailEntry } from "../diff/fileRail";
   import {
     activeRowIndex,

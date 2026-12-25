@@ -182,6 +182,7 @@ export interface HostResignPushResult {
   previous_sha: string;
   resigned_sha: string;
   commits_resigned: number;
+  /** `null` when the re-signed branch was not pushed. */
   pushed_remote: string | null;
   pushed_ref: string | null;
 }

@@ -181,6 +181,16 @@ export function liquidGlassRequirement(os: HostOS): string {
 }
 
 /**
+ * Where automatic turn checkpoint capture runs. The hook-driven capture is
+ * built for macOS only (the backend's `supported` flag is false elsewhere), so
+ * the note shown off macOS names the host the reader is actually on.
+ */
+export function turnCheckpointCaptureAvailability(os: HostOS): string {
+  const base = "Automatic turn checkpoint capture is currently available on macOS only";
+  return os === "macos" || os === "unknown" ? `${base}.` : `${base}, not on ${osDisplayName(os)}.`;
+}
+
+/**
  * What the watch-scope setting does on this host. The narrowing applies to the
  * macOS file-event stream only, so elsewhere this says the choice changes
  * nothing rather than describing a saving the host never gets.
@@ -281,10 +291,6 @@ export function platformChord(macChord: string, otherChord: string, os: HostOS):
 export function shortcutKeyLabels(keys: readonly string[], os: HostOS): string[] {
   return keys.map((key) => shortcutKeyLabel(key, os));
 }
-
-/** Why turn checkpoints cannot be captured automatically on this host. */
-export const TURN_CHECKPOINT_CAPTURE_UNSUPPORTED =
-  "Automatic turn checkpoint capture is currently available on macOS only.";
 
 /** Folder access guidance is descriptive; it never claims an OS permission probe. */
 export function repositoryAccessGuidance(os: HostOS): string {

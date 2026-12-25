@@ -220,7 +220,33 @@ describe("CommitDetails single current commit", () => {
     const start = source.indexOf("let selectedCommit = $derived(");
     const block = source.slice(start, source.indexOf("let details = $state"));
     expect(block).toContain("currentCommitId === null");
-    expect(block).toContain("$graphStore.selectedCommit?.id === currentCommitId");
+    expect(block).toContain("graphSelectedCommit?.id === currentCommitId");
+  });
+
+  it("reads the store fields it keys on through strictly-equal deriveds declared before their readers", () => {
+    // graphStore and repoStore publish a fresh object per emission; a bare
+    // `$graphStore.rows` here re-walked every loaded row per keystroke.
+    const fields = [
+      "const repoSelectedId = $derived($repoStore.selectedCommitId);",
+      "const graphSelectedCommit = $derived($graphStore.selectedCommit);",
+      "const graphRows = $derived($graphStore.rows);",
+      "const graphDetails = $derived($graphStore.selectedCommitDetails);",
+    ];
+    const resolver = source.indexOf("let currentCommitId = $derived(");
+    for (const field of fields) {
+      expect(source.indexOf(field), field).toBeGreaterThan(-1);
+      expect(source.indexOf(field), field).toBeLessThan(resolver);
+    }
+    const block = source.slice(resolver, source.indexOf("let details = $state"));
+    expect(block).not.toMatch(/\$(graphStore|repoStore)\b/);
+  });
+
+  it("mirrors the store's details without tracking the whole graph store, into raw state", () => {
+    expect(source).toContain("let details = $state.raw<CommitDetailsPayload | null>(null);");
+    const at = source.indexOf("const cached = graphDetails;");
+    expect(at).toBeGreaterThan(-1);
+    const effect = source.slice(source.lastIndexOf("$effect(() => {", at), source.indexOf("\n  });\n", at));
+    expect(effect).not.toMatch(/\$(graphStore|repoStore|interfaceStore)\b/);
   });
 
   it("renders merge parent switcher only when details.parent_ids.length > 1 and wires setCommitParentIndex", () => {

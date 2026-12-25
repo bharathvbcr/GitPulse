@@ -2,12 +2,19 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, RotateCcw, Settings, ShieldAlert } from "@lucide/svelte";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import Filter from "@lucide/svelte/icons/filter";
+  import History from "@lucide/svelte/icons/history";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Settings from "@lucide/svelte/icons/settings";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
+  import { hostPlatform } from "../stores/platformStore";
+  import { turnCheckpointCaptureAvailability } from "../ui/platformCopy";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
-  import { TURN_CHECKPOINT_CAPTURE_UNSUPPORTED } from "../ui/platformCopy";
   import {
     diffTurnCheckpoint,
     filterTurnCheckpoints,
@@ -477,7 +484,7 @@
               {#if checkpointSettings.supported}
                 Enable capture to snapshot the working tree under <code>refs/gitpulse/turns/</code> at agent turn boundaries.
               {:else}
-                {TURN_CHECKPOINT_CAPTURE_UNSUPPORTED} Existing checkpoints still appear here when present.
+                {turnCheckpointCaptureAvailability($hostPlatform.os)} Existing checkpoints still appear here when present.
               {/if}
             </span>
             <div class="flex flex-wrap items-center justify-center gap-1.5 pt-1">

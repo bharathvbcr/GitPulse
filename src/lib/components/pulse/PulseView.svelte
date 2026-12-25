@@ -26,16 +26,14 @@
   import { computeCommitWindow, computeHygiene } from "../../pulse/metrics";
   import { coverageMetric, locMetric, totalCodeLines } from "../../metrics/repoMetrics";
   import type { MetricSnapshot } from "../../metrics/freshness";
-  import {
-    AlertCircle,
-    Download,
-    Flame,
-    GitCommit,
-    Mail,
-    RefreshCw,
-    Rocket,
-    Users,
-  } from "@lucide/svelte";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import Download from "@lucide/svelte/icons/download";
+  import Flame from "@lucide/svelte/icons/flame";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
+  import Mail from "@lucide/svelte/icons/mail";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Rocket from "@lucide/svelte/icons/rocket";
+  import Users from "@lucide/svelte/icons/users";
 
   type LocState =
     | { status: "idle" | "loading" }

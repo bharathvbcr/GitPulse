@@ -4,7 +4,14 @@
 <script lang="ts">
   import { openConflicts } from "../ui/workConflicts";
   import { onMount, tick, untrack } from "svelte";
-  import { AlertTriangle, ArrowRight, Check, Cloud, GitBranch, GitMerge, Search, X } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import ArrowRight from "@lucide/svelte/icons/arrow-right";
+  import Check from "@lucide/svelte/icons/check";
+  import Cloud from "@lucide/svelte/icons/cloud";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import Search from "@lucide/svelte/icons/search";
+  import X from "@lucide/svelte/icons/x";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
   import { MERGE_MODES, mergeBlockedReason, mergeCandidates, mergeRef, type MergeRequest } from "../branches/mergeSelection";

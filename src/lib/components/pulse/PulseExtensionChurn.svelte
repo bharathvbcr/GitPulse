@@ -3,7 +3,7 @@
 
 <script lang="ts">
   import type { PulseExtensionChurn } from "../../pulse/types";
-  import { Layers } from "@lucide/svelte";
+  import Layers from "@lucide/svelte/icons/layers";
 
   let {
     extensions = [],

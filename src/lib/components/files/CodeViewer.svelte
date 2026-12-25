@@ -25,22 +25,20 @@
   import { describeError } from "../../ui/copy/describeFailure";
   import { askConfirm } from "../../stores/modalStore";
   import { createAsyncGuard } from "../../async/guard";
-  import {
-    WrapText,
-    Copy,
-    Check,
-    Edit3,
-    Save,
-    RotateCcw,
-    Loader2,
-    Send,
-    ChevronDown,
-    ListPlus,
-    ListTree,
-    ArrowUpRight,
-    ArrowDownLeft,
-    X,
-  } from "@lucide/svelte";
+  import WrapText from "@lucide/svelte/icons/wrap-text";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Check from "@lucide/svelte/icons/check";
+  import Edit3 from "@lucide/svelte/icons/edit-3";
+  import Save from "@lucide/svelte/icons/save";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
+  import Send from "@lucide/svelte/icons/send";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ListPlus from "@lucide/svelte/icons/list-plus";
+  import ListTree from "@lucide/svelte/icons/list-tree";
+  import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
+  import ArrowDownLeft from "@lucide/svelte/icons/arrow-down-left";
+  import X from "@lucide/svelte/icons/x";
   import {
     extractIdentifierAt,
     loadFileSymbolIntelligence,

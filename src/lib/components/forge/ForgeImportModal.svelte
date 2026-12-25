@@ -3,7 +3,14 @@
 
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
-  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import GitPullRequest from "@lucide/svelte/icons/git-pull-request";
+  import Import from "@lucide/svelte/icons/import";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import MessageSquarePlus from "@lucide/svelte/icons/message-square-plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import X from "@lucide/svelte/icons/x";
   import {
     discoverForgeRemote,
     forgeKindLabel,

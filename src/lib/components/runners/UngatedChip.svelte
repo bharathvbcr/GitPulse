@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { ShieldAlert } from "@lucide/svelte";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
   import { UNGATED_BADGE, UNGATED_EXPLANATION } from "../../runners/client";
 </script>
 

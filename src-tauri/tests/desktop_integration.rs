@@ -13,8 +13,13 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
-use waylode_lib::desktop::cmd_resolve_git_root;
 use waylode_lib::procguard::LockedSpawn;
+
+/// The command is `async` (its filesystem walk runs on the blocking pool);
+/// these tests drive it to completion on the calling thread.
+fn cmd_resolve_git_root(path: String) -> Result<String, String> {
+    tauri::async_runtime::block_on(waylode_lib::desktop::cmd_resolve_git_root(path))
+}
 
 fn run_git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")

@@ -52,6 +52,9 @@ describe("Windows installer upgrade continuity", () => {
     expect(tauriConf.mainBinaryName).toBe("waylode");
     expect(tauriConf.identifier).toBe("dev.vbcr.waylode");
     expect(tauriConf.bundle.longDescription).toMatch(/^Waylode is\b/);
+    // The plugin package, and the shared-contracts manifest that
+    // tool_install::expected_contract_manifest reads from the bundle's
+    // `contracts/manifest.json` (check:contracts requires the entry).
     expect(tauriConf.bundle.resources).toEqual({
       "../plugins/waylode/": "plugin/",
       "../packages/shared-contracts/manifest.json": "contracts/manifest.json",

@@ -7,7 +7,10 @@
   import { saveExport } from "../../desktop/saveFile";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Dialog from "../Dialog.svelte";
-  import { Copy, Download, Check, TriangleAlert } from "@lucide/svelte";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Download from "@lucide/svelte/icons/download";
+  import Check from "@lucide/svelte/icons/check";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
 
   let {
     open = false,

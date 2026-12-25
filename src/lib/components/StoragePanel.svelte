@@ -10,18 +10,16 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { manviFocusHint } from "../ui/manviFocus";
   import { openManviFocus } from "../ui/openManviFocus";
-  import {
-    HardDrive,
-    RefreshCw,
-    Clipboard,
-    AlertTriangle,
-    Trash2,
-    GitBranch,
-    Boxes,
-    Clock,
-    Sparkles,
-    FolderTree,
-  } from "@lucide/svelte";
+  import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import Boxes from "@lucide/svelte/icons/boxes";
+  import Clock from "@lucide/svelte/icons/clock";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
   import type { StorageReport } from "../storage/types";
   import { storageMetric } from "../metrics/repoMetrics";
   import { describeStaleness, type MetricSnapshot } from "../metrics/freshness";

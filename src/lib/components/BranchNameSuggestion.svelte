@@ -13,7 +13,7 @@
    * Create button makes the branch in the repository the suggestion was drawn
    * from, which is captured when the suggestion is asked for.
    */
-  import { GitBranch } from "@lucide/svelte";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
   import { harnessStore, aiReadiness } from "../stores/harnessStore";
   import { repoStore, type MutationTarget } from "../stores/repoStore";
   import { describeFailure } from "../ui/copy/describeFailure";
