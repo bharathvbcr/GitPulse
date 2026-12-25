@@ -5351,13 +5351,36 @@ pub(crate) fn list_against(
 ) -> Result<AheadBehindListing, CommandError> {
     let fields = query.fields.split("%00").count();
     if query.command == ["for-each-ref"] && query.fields == BRANCH_LIST_FORMAT {
-        if let crate::engine::gix_refs::GixRead::Value((text, measured)) =
-            crate::engine::gix_refs::list_branches_payload(repo, base_oid)?
-        {
+        // Kept under the git route's own argv and namespaces, as the ref
+        // decorations are (68f765f2): whichever route answered, a refresh
+        // over refs that stand still walks no ahead/behind again. Either
+        // route may serve the other's entry. For one stamped state the
+        // in-process route answers every time or falls back every time,
+        // apart from a transient read error, so in practice each entry is
+        // served to the route that wrote it.
+        let format_arg = match base_oid {
+            Some(base) => format!("--format={}%00%(ahead-behind:{base})", query.fields),
+            None => format!("--format={}", query.fields),
+        };
+        let mut args: Vec<&str> = query.command.to_vec();
+        args.push(format_arg.as_str());
+        args.extend_from_slice(query.patterns);
+        let mut in_process = true;
+        let text = ref_cache::through(repo, query.namespaces, &args, || {
+            match crate::engine::gix_refs::list_branches_payload(repo, base_oid)? {
+                crate::engine::gix_refs::GixRead::Value((text, _)) => Ok((text, true)),
+                // Not kept: the git route below answers, and keeps, instead.
+                crate::engine::gix_refs::GixRead::Fallback(_) => {
+                    in_process = false;
+                    Ok((String::new(), false))
+                }
+            }
+        })?;
+        if in_process {
             return Ok(AheadBehindListing {
                 text,
                 fields,
-                measured,
+                measured: base_oid.is_some(),
             });
         }
     } else if query.command == ["for-each-ref"] && query.fields == "%(objectname)" {
