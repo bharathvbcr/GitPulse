@@ -5,7 +5,7 @@ import {
   SETTINGS_SECTIONS,
   type SettingsSectionId,
 } from "./settingsSections";
-import type { InterfacePrefs } from "../stores/interfaceStore";
+import { DEFAULT_INTERFACE_PREFS, type InterfacePrefs } from "../stores/interfaceStore";
 
 /**
  * A host capability a setting cannot work without.
@@ -908,42 +908,28 @@ export const SECTION_RESET_FIELDS: Partial<
   updates: ["checkForUpdates", "includeBetaUpdates"],
 };
 
+/** Whether two preference values are the same, looking inside lists and records. */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && sameValue(left[key], right[key]))
+  );
+}
+
+/** Whether "Reset section" would change anything: any field it resets is off its default. */
 export function isSectionModified(
   section: SettingsSectionId,
   prefs: InterfacePrefs,
 ): boolean {
-  switch (section) {
-    case "views":
-      return (
-        prefs.hiddenViews.length > 0 ||
-        prefs.hiddenSections.length > 0 ||
-        prefs.hiddenSurfaces.length > 0 ||
-        prefs.viewOrder.join(",") !== "work,mavi,code,history,insights"
-      );
-    case "layout":
-      return (
-        prefs.sidebarSide !== "left" ||
-        prefs.zenMode ||
-        prefs.statusBarMode !== "full" ||
-        !prefs.statusBarWidgets.language ||
-        !prefs.statusBarWidgets.cadence ||
-        !prefs.statusBarWidgets.host_load ||
-        !prefs.statusBarWidgets.manvi
-      );
-    case "terminal":
-      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu || !prefs.terminalRustEngine;
-    case "appearance":
-      return (
-        prefs.accent !== "blue" ||
-        prefs.customAccent !== "" ||
-        prefs.uiFontScale !== 1 ||
-        prefs.density !== "comfortable" ||
-        prefs.backdrop !== "none" ||
-        prefs.customTheme !== null
-      );
-    default:
-      return false;
-  }
+  return (SECTION_RESET_FIELDS[section] ?? []).some(
+    (field) => !sameValue(prefs[field], DEFAULT_INTERFACE_PREFS[field]),
+  );
 }
 
 /**
