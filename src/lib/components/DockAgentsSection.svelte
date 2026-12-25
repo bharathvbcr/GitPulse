@@ -6,20 +6,18 @@
 </script>
 
 <script lang="ts">
-  import {
-    AlertCircle,
-    ArrowRight,
-    ArrowUpRight,
-    CheckCircle2,
-    ChevronDown,
-    ChevronRight,
-    Eye,
-    Layers,
-    Loader2,
-    Search,
-    ShieldAlert,
-    X,
-  } from "@lucide/svelte";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import ArrowRight from "@lucide/svelte/icons/arrow-right";
+  import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Eye from "@lucide/svelte/icons/eye";
+  import Layers from "@lucide/svelte/icons/layers";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
+  import Search from "@lucide/svelte/icons/search";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import X from "@lucide/svelte/icons/x";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
   import { formatAge } from "../storage/format";

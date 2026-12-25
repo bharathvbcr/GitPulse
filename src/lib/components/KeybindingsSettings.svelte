@@ -2,15 +2,13 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import {
-    AlertTriangle,
-    Check,
-    Copy,
-    Download,
-    Keyboard,
-    RotateCcw,
-    Upload,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Check from "@lucide/svelte/icons/check";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Download from "@lucide/svelte/icons/download";
+  import Keyboard from "@lucide/svelte/icons/keyboard";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Upload from "@lucide/svelte/icons/upload";
   import { hostPlatform } from "../stores/platformStore";
   import { isMacOS } from "../platform";
   import {

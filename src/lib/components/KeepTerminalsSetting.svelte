@@ -17,7 +17,7 @@
    * reported by the terminal host.
    */
   import { onMount } from "svelte";
-  import { AlertTriangle } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
   import { hostPlatform } from "../stores/platformStore";
   import { keepsTerminalsRunning, withKeepTerminalsRunning } from "../terminal/agentDefaults";

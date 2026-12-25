@@ -229,41 +229,62 @@ fn prepare_open(
     Ok(target)
 }
 
+/// Runs a shell hand-off on the blocking pool. Each of them resolves paths on
+/// disk, may wait on a native confirmation dialog, and hands the path to the
+/// OS (a process launch or a D-Bus call): none of that belongs on an async
+/// runtime worker, where these bodies used to run as plain sync code.
+async fn on_blocking_pool<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("The request stopped unexpectedly: {error}"))?
+}
+
 /// Opens a repo-relative path with the OS default application.
 #[tauri::command(async)]
-pub fn cmd_open_worktree_path(
+pub async fn cmd_open_worktree_path(
     app: AppHandle,
     repo: String,
     relative: String,
 ) -> Result<(), String> {
-    // This command answers in plain text, as it always has: no kind to keep.
-    let target = prepare_open(&repo, &relative, &super::confirm::native)
-        .map_err(CommandError::into_message)?;
-    app.opener()
-        .open_path(target.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|e| format!("Could not open {relative}: {e}"))
+    on_blocking_pool(move || {
+        // This command answers in plain text, as it always has: no kind to keep.
+        let target = prepare_open(&repo, &relative, &super::confirm::native)
+            .map_err(CommandError::into_message)?;
+        app.opener()
+            .open_path(target.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|e| format!("Could not open {relative}: {e}"))
+    })
+    .await
 }
 
 /// Reveals a repo-relative path in the OS file manager.
 #[tauri::command(async)]
-pub fn cmd_reveal_worktree_path(
+pub async fn cmd_reveal_worktree_path(
     app: AppHandle,
     repo: String,
     relative: String,
 ) -> Result<(), String> {
-    let target = resolve_worktree_path(&repo, &relative)?;
-    app.opener()
-        .reveal_item_in_dir(&target)
-        .map_err(|e| format!("Could not reveal {relative}: {e}"))
+    on_blocking_pool(move || {
+        let target = resolve_worktree_path(&repo, &relative)?;
+        app.opener()
+            .reveal_item_in_dir(&target)
+            .map_err(|e| format!("Could not reveal {relative}: {e}"))
+    })
+    .await
 }
 
 /// Reveal the canonical repository root, including linked worktrees and bare repositories.
 #[tauri::command(async)]
-pub fn cmd_reveal_repository(app: AppHandle, repo: String) -> Result<(), String> {
-    let resolved = crate::engine::resolve_repo(&repo).map_err(CommandError::into_message)?;
-    app.opener()
-        .reveal_item_in_dir(std::path::Path::new(&resolved.path))
-        .map_err(|error| format!("Could not reveal repository: {error}"))
+pub async fn cmd_reveal_repository(app: AppHandle, repo: String) -> Result<(), String> {
+    on_blocking_pool(move || {
+        let resolved = crate::engine::resolve_repo(&repo).map_err(CommandError::into_message)?;
+        app.opener()
+            .reveal_item_in_dir(std::path::Path::new(&resolved.path))
+            .map_err(|error| format!("Could not reveal repository: {error}"))
+    })
+    .await
 }
 
 /// A directory this app owns, as something safe to hand to the file manager:

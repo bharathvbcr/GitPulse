@@ -2,27 +2,25 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import {
-    AlertTriangle,
-    BatteryCharging,
-    Check,
-    Clock,
-    Copy,
-    Cpu,
-    Globe,
-    Lock,
-    Moon,
-    Play,
-    Plus,
-    RefreshCw,
-    ShieldAlert,
-    ShieldCheck,
-    Square,
-    Thermometer,
-    Trash2,
-    VolumeX,
-    Wifi,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import BatteryCharging from "@lucide/svelte/icons/battery-charging";
+  import Check from "@lucide/svelte/icons/check";
+  import Clock from "@lucide/svelte/icons/clock";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Cpu from "@lucide/svelte/icons/cpu";
+  import Globe from "@lucide/svelte/icons/globe";
+  import Lock from "@lucide/svelte/icons/lock";
+  import Moon from "@lucide/svelte/icons/moon";
+  import Play from "@lucide/svelte/icons/play";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Square from "@lucide/svelte/icons/square";
+  import Thermometer from "@lucide/svelte/icons/thermometer";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import VolumeX from "@lucide/svelte/icons/volume-x";
+  import Wifi from "@lucide/svelte/icons/wifi";
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import Checkbox from "./Checkbox.svelte";

@@ -9,21 +9,19 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
   import { invoke } from "../../ipc/invoke";
-  import {
-    Activity,
-    RefreshCw,
-    Check,
-    Undo2,
-    Layers,
-    GitCommit,
-    FileText,
-    Clock,
-    CheckCircle2,
-    Flame,
-    PanelRightClose,
-    MessagesSquare,
-    Trash2,
-  } from "@lucide/svelte";
+  import Activity from "@lucide/svelte/icons/activity";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Check from "@lucide/svelte/icons/check";
+  import Undo2 from "@lucide/svelte/icons/undo-2";
+  import Layers from "@lucide/svelte/icons/layers";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import Clock from "@lucide/svelte/icons/clock";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import Flame from "@lucide/svelte/icons/flame";
+  import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
+  import MessagesSquare from "@lucide/svelte/icons/messages-square";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
   import { maviStore } from "../../mavi/store.svelte";
   import { formatAge } from "../../storage/format";
   import { askConfirm } from "../../stores/modalStore";
@@ -39,6 +37,8 @@
     statusBadgeLabel,
     statusLiveKey,
     summarizeStatuses,
+    understatedChurnTitle,
+    understatedTotalTitle,
   } from "../../files/fileStatus";
   import { formatPathParts } from "../../files/formatPath";
   import LanguageLogo from "../LanguageLogo.svelte";
@@ -129,6 +129,7 @@
 
   let totalAdditions = $derived(dash.additions);
   let totalDeletions = $derived(dash.deletions);
+  let totalTitle = $derived(understatedTotalTitle(dash));
   let isDirty = $derived(dash.dirty > 0);
 
   let activeFileStatus = $derived.by(() => {
@@ -312,10 +313,12 @@
           <Activity size={12} class="text-accent" />
           <span>Uncommitted status</span>
         </div>
-        {#if totalAdditions > 0 || totalDeletions > 0}
-          <div class="flex items-center gap-1.5 font-mono text-micro">
-            <span class="text-ok font-semibold">+{totalAdditions}</span>
-            <span class="text-danger font-semibold">-{totalDeletions}</span>
+        {#if totalAdditions > 0 || totalDeletions > 0 || totalTitle}
+          <!-- Amber with a tilde when any row's count was flagged: the total
+               is then a lower bound, not a measurement. -->
+          <div class="flex items-center gap-1.5 font-mono text-micro" title={totalTitle}>
+            <span class="{totalTitle ? 'text-warn' : 'text-ok'} font-semibold">{totalTitle ? "~" : ""}+{totalAdditions}</span>
+            <span class="{totalTitle ? 'text-warn' : 'text-danger'} font-semibold">-{totalDeletions}</span>
           </div>
         {/if}
       </div>
@@ -436,6 +439,7 @@
       {:else}
         <div class="space-y-1.5 pr-0.5">
           {#each statuses as s}
+            {@const churnTitle = understatedChurnTitle(s)}
             {@const isSelected = selectedFile === s.path}
             {@const kind = classifyFileChange(s)}
             <div
@@ -470,9 +474,11 @@
               </button>
 
               <div class="flex items-center gap-1 shrink-0">
-                {#if s.additions > 0 || s.deletions > 0}
-                  <span class="text-micro font-mono text-ok">+{s.additions}</span>
-                  <span class="text-micro font-mono text-danger">-{s.deletions}</span>
+                <!-- Same rule as the file tree: a flagged count shows amber
+                     with a tilde, even at 0/0 (an uncounted file). -->
+                {#if s.additions > 0 || s.deletions > 0 || churnTitle}
+                  <span class="text-micro font-mono {churnTitle ? 'text-warn' : 'text-ok'}" title={churnTitle}>{churnTitle ? "~" : ""}+{s.additions}</span>
+                  <span class="text-micro font-mono {churnTitle ? 'text-warn' : 'text-danger'}">-{s.deletions}</span>
                 {/if}
 
                 {#if s.is_staged}

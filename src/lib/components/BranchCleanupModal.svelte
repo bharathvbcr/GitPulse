@@ -37,20 +37,18 @@
     DeadbranchBackupInfo,
     DeadbranchScanResult,
   } from "../branches/types";
-  import {
-    AlertCircle,
-    Archive,
-    Check,
-    Clock,
-    GitBranch,
-    GitMerge,
-    RefreshCw,
-    RotateCcw,
-    Search,
-    Shield,
-    Trash2,
-    X,
-  } from "@lucide/svelte";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import Archive from "@lucide/svelte/icons/archive";
+  import Check from "@lucide/svelte/icons/check";
+  import Clock from "@lucide/svelte/icons/clock";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Search from "@lucide/svelte/icons/search";
+  import Shield from "@lucide/svelte/icons/shield";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import X from "@lucide/svelte/icons/x";
 
   let {
     isOpen = false,

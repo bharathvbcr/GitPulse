@@ -3,23 +3,21 @@
 
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import {
-    X,
-    ArrowRight,
-    Bell,
-    Download,
-    FolderOpen,
-    Compass,
-    Check,
-    Circle,
-    ShieldCheck,
-    Sparkles,
-    Terminal,
-    Bot,
-    ListChecks,
-    Keyboard,
-    Search,
-  } from "@lucide/svelte";
+  import X from "@lucide/svelte/icons/x";
+  import ArrowRight from "@lucide/svelte/icons/arrow-right";
+  import Bell from "@lucide/svelte/icons/bell";
+  import Download from "@lucide/svelte/icons/download";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import Compass from "@lucide/svelte/icons/compass";
+  import Check from "@lucide/svelte/icons/check";
+  import Circle from "@lucide/svelte/icons/circle";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import Bot from "@lucide/svelte/icons/bot";
+  import ListChecks from "@lucide/svelte/icons/list-checks";
+  import Keyboard from "@lucide/svelte/icons/keyboard";
+  import Search from "@lucide/svelte/icons/search";
   import { isTauri } from "../../platform";
   import { productTour, TOUR_STEPS, type ProductTourStore } from "../../tools/productTour";
   import {
@@ -231,12 +229,16 @@
   ]);
 
   onMount(() => tour.initialize());
+  // Compared by value: App hands `repositoryPath` down as a store member, and
+  // a prop getter of that shape reads the whole store, so a bare read here
+  // re-ran this effect (and re-added the focus listener) on every publish.
+  const hasRepository = $derived(!!repositoryPath);
   $effect(() => {
     if (!$tour.open) {
       wasSettingsOpen = settingsOpen;
       return;
     }
-    if (step === "views" && repositoryPath && repositoryVisible) viewsVisited = true;
+    if (step === "views" && hasRepository && repositoryVisible) viewsVisited = true;
     if (fleetOpen || agentsOpen || terminalOpen) workspaceVisited = true;
     if (tasksOpen) tasksVisited = true;
     if (step === "permissions" && settingsOpen) settingsVisited = true;

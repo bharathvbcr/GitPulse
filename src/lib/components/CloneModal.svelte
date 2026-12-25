@@ -17,7 +17,9 @@
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
-  import { Download, FolderOpen, Check } from "@lucide/svelte";
+  import Download from "@lucide/svelte/icons/download";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import Check from "@lucide/svelte/icons/check";
 
   let {
     isOpen = false,

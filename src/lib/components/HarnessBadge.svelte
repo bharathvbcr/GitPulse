@@ -15,7 +15,13 @@
   } from "../harness/availability";
   import { MANVI_FOCUS_TARGETS, manviFocusHint, type ManviFocusId } from "../ui/manviFocus";
   import { openManviFocus } from "../ui/openManviFocus";
-  import { ShieldCheck, ShieldAlert, ShieldQuestion, Sparkles, RefreshCw, CircleAlert, Cloud } from "@lucide/svelte";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import ShieldQuestion from "@lucide/svelte/icons/shield-question";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import Cloud from "@lucide/svelte/icons/cloud";
   import {
     claudeCredentialProblem,
     claudeModelLabel,

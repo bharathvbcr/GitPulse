@@ -9,7 +9,7 @@
    * shrink the terminal above it on every new line, and each refit is a resize
    * signal the agent redraws for.
    */
-  import { Send } from "@lucide/svelte";
+  import Send from "@lucide/svelte/icons/send";
   import { composerKeyAction, composerLabel, composerProblem, type ComposerOutcome } from "../terminal/agentComposer";
 
   let {

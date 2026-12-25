@@ -2,7 +2,9 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { Check, ImagePlus, Trash2 } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import ImagePlus from "@lucide/svelte/icons/image-plus";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
   import { interfaceStore } from "../stores/interfaceStore";
   import { WALLPAPER_INTENSITY_RANGE, appearanceNotes } from "../ui/appearance/apply";
   import { BUILTIN_BACKDROPS, builtinBackdropUrl, type BackdropId } from "../ui/appearance/backdrops";

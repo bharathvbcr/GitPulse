@@ -9,7 +9,38 @@
   import { createResizeObservation } from "../dom/observeResize";
   import { onMount, tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { AlertTriangle, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash2, Undo2, X } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Archive from "@lucide/svelte/icons/archive";
+  import ArrowDownWideNarrow from "@lucide/svelte/icons/arrow-down-wide-narrow";
+  import ArrowUpDown from "@lucide/svelte/icons/arrow-up-down";
+  import Bot from "@lucide/svelte/icons/bot";
+  import Check from "@lucide/svelte/icons/check";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import CircleQuestionMark from "@lucide/svelte/icons/circle-question-mark";
+  import ListFilter from "@lucide/svelte/icons/list-filter";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import CornerDownRight from "@lucide/svelte/icons/corner-down-right";
+  import Ellipsis from "@lucide/svelte/icons/ellipsis";
+  import Eye from "@lucide/svelte/icons/eye";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import FolderSync from "@lucide/svelte/icons/folder-sync";
+  import Import from "@lucide/svelte/icons/import";
+  import Inbox from "@lucide/svelte/icons/inbox";
+  import LayoutGrid from "@lucide/svelte/icons/layout-grid";
+  import List from "@lucide/svelte/icons/list";
+  import Merge from "@lucide/svelte/icons/merge";
+  import PanelLeft from "@lucide/svelte/icons/panel-left";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Search from "@lucide/svelte/icons/search";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import SquarePen from "@lucide/svelte/icons/square-pen";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Undo2 from "@lucide/svelte/icons/undo-2";
+  import X from "@lucide/svelte/icons/x";
   import { isMacOS } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { createSurfaceActivity } from "../runtime/surfaceActivity";
@@ -1275,7 +1306,10 @@
     if (notBroughtOver) await retryBringingOver().catch(() => {});
     await initialize();
   }
-  $effect(() => { const path = repositoryPath; untrack(() => { void initialize(path); }); });
+  // Keyed on a strictly-equal copy of the prop: a parent that passes a store
+  // member hands down a whole-store read, and each re-run restarts the board.
+  const repositoryKey = $derived(repositoryPath);
+  $effect(() => { const path = repositoryKey; untrack(() => { void initialize(path); }); });
   // The back link from a terminal session (see `taskOpen.ts`). Waits for the
   // board to finish starting — its restore of the last open tab would
   // otherwise replace the task asked for — and for any edit in progress,

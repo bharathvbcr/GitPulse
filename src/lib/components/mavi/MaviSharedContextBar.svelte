@@ -7,7 +7,9 @@
    * Each share can be opened to read exactly what the agent will get, and
    * removed; whatever is left goes with the next message delivered.
    */
-  import { ChevronRight, Share2, X } from "@lucide/svelte";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Share2 from "@lucide/svelte/icons/share-2";
+  import X from "@lucide/svelte/icons/x";
   import { maviStore } from "../../mavi/store.svelte";
   import { sharedContextLabel } from "../../mavi/sharedContext";
 

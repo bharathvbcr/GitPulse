@@ -13,7 +13,8 @@
    * than one that may be offered again at the next launch, and says so.
    */
   import { onMount } from "svelte";
-  import { AlertTriangle, X } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import X from "@lucide/svelte/icons/x";
   import { interfaceStore } from "../stores/interfaceStore";
   import { toastStore } from "../stores/toastStore";
   import { modStore } from "../mods/modStore";

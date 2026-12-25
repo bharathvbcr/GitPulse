@@ -16,7 +16,8 @@
    * `loadFileHistory`, which keeps a failed or unsupported read distinct from
    * a file with no commits, and says when the list is only the newest N.
    */
-  import { History, RotateCcw } from "@lucide/svelte";
+  import History from "@lucide/svelte/icons/history";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import { tick, untrack } from "svelte";
   import { invoke } from "../../ipc/invoke";
   import { portal } from "../../dom/portal";

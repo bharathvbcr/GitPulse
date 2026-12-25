@@ -17,7 +17,8 @@
    * why, and that running the same merge again finishes it.
    */
   import { onMount, tick, untrack } from "svelte";
-  import { Merge, X } from "@lucide/svelte";
+  import Merge from "@lucide/svelte/icons/merge";
+  import X from "@lucide/svelte/icons/x";
   import { portal } from "../dom/portal";
   import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";

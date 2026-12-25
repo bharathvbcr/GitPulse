@@ -3,28 +3,26 @@
 
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
-  import {
-    ArrowDown,
-    ArrowLeft,
-    ArrowRight,
-    ArrowUp,
-    ArrowUpDown,
-    Box,
-    Check,
-    ChevronLeft,
-    ChevronRight,
-    Copy,
-    Image,
-    Layers,
-    LoaderCircle,
-    Maximize2,
-    Minimize2,
-    Plus,
-    RefreshCw,
-    Search,
-    Send,
-    X,
-  } from "@lucide/svelte";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import ArrowRight from "@lucide/svelte/icons/arrow-right";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import ArrowUpDown from "@lucide/svelte/icons/arrow-up-down";
+  import Box from "@lucide/svelte/icons/box";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Image from "@lucide/svelte/icons/image";
+  import Layers from "@lucide/svelte/icons/layers";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
+  import Minimize2 from "@lucide/svelte/icons/minimize-2";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Search from "@lucide/svelte/icons/search";
+  import Send from "@lucide/svelte/icons/send";
+  import X from "@lucide/svelte/icons/x";
   import type {
     BrowserElementNode,
     BrowserElementPick,

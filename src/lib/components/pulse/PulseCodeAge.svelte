@@ -6,7 +6,9 @@
   import PulseStaleNotice from "./PulseStaleNotice.svelte";
   import Skeleton from "../Skeleton.svelte";
   import { describeFailure } from "../../ui/copy/describeFailure";
-  import { Hourglass, Sparkles, TriangleAlert } from "@lucide/svelte";
+  import Hourglass from "@lucide/svelte/icons/hourglass";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
 
   let {
     knowledge = null,

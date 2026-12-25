@@ -11,7 +11,7 @@
    * one in the scheduled cleaner below it used to carry the same words and
    * govern different things.
    */
-  import { Clock } from "@lucide/svelte";
+  import Clock from "@lucide/svelte/icons/clock";
   import SettingToggle from "./SettingToggle.svelte";
   import {
     DEFAULT_HYGIENE_DEFAULTS,

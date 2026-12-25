@@ -12,7 +12,7 @@
    * completion, Escape closes the list, then clears the text, then leaves the
    * box. Nothing here fetches: the board decides what a search loads.
    */
-  import { Search } from "@lucide/svelte";
+  import Search from "@lucide/svelte/icons/search";
   import { LAYERS } from "../ui/layers";
   import { MAX_QUERY_TEXT, replaceToken, suggest, tokenAtCaret, type QuerySuggestion, type SuggestionSources } from "../workbench/taskQuery";
 
