@@ -24,8 +24,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MAX_CHANGED: usize = 200;
 /// Affected tests listed.
 const MAX_TESTS: usize = 50;
-/// How many of a delegation's files are looked up in the index for overlaps.
+/// How many of a delegation's files are looked up in the index for overlaps, and how
+/// many of the names in its task.
 const MAX_LOOKUPS: usize = 6;
+/// Ends a symbol that only looks like one ([`Judged::symbols`]). No symbol has it.
+const GUESSED: char = '?';
+/// The kinds of the index that declare something code can name.
+const DECLARED: [&str; 9] = [
+    "Class",
+    "Struct",
+    "Enum",
+    "Interface",
+    "Trait",
+    "Function",
+    "Method",
+    "Variable",
+    "Macro",
+];
 const BRIEF_TOKENS: u32 = 1500;
 const MAX_BRIEF_BYTES: usize = 6_000;
 /// How much of the task the index is asked about.
@@ -65,7 +80,9 @@ pub(crate) struct Sibling {
 pub(crate) struct Judged {
     pub scope: DelegationScope,
     /// The symbols its task names, where nothing names a file. They are all that is
-    /// known of what it will touch, so they are claimed in place of files.
+    /// known of what it will touch, so they are claimed in place of files. One that is
+    /// only a word of the task that looks like code, as "TypeScript" does, ends in
+    /// [`GUESSED`]: it is compared with the siblings', and never claimed.
     pub symbols: Vec<String>,
 }
 
@@ -77,7 +94,8 @@ pub(crate) struct Lane {
     pub branch: String,
     pub files: Vec<String>,
     /// Claimed only where no file is known: beside a file they would narrow its claim
-    /// to these symbols, and they are read from prose.
+    /// to these symbols, and they are read from prose. Those only [`GUESSED`] are not
+    /// claimed at all.
     pub symbols: Vec<String>,
 }
 
@@ -226,6 +244,18 @@ impl Council for DevCouncil {
     }
 
     fn claim(&self, lane: &Lane) -> Result<(), String> {
+        let symbols: Vec<String> = match lane.files.is_empty() {
+            true => lane
+                .symbols
+                .iter()
+                .filter(|symbol| !symbol.ends_with(GUESSED))
+                .cloned()
+                .collect(),
+            false => Vec::new(),
+        };
+        if lane.files.is_empty() && symbols.is_empty() {
+            return Ok(());
+        }
         let worktree = Path::new(&lane.worktree);
         // An untrusted repository gets no claim files under its `.git`.
         if !crate::insights::claims::admitted(worktree)? {
@@ -240,10 +270,6 @@ impl Council for DevCouncil {
             &lane.files,
             crate::insights::claims::now_ms(),
         )?;
-        let symbols: &[String] = match lane.files.is_empty() {
-            true => &lane.symbols,
-            false => &[],
-        };
         // Owned by this app's process, so that nothing holds the files once it is gone,
         // however it ended.
         crate::engine::agent_bus::register_or_update_lane_with_owner(
@@ -253,7 +279,7 @@ impl Council for DevCouncil {
             Some(&lane.worktree),
             &[],
             &lane.files,
-            symbols,
+            &symbols,
             Some(std::process::id()),
             None,
             None,
@@ -420,9 +446,46 @@ fn pass_gate(ask: &ScopeAsk, scope: &mut DelegationScope) -> Result<Vec<String>,
     }
     scope.warnings.extend(passed.policy.warnings);
     Ok(match scope.files.is_empty() {
-        true => passed.inferred_scope.symbols,
+        true => mark_guesses(ask, passed.inferred_scope.symbols),
         false => Vec::new(),
     })
+}
+
+/// Marks as [`GUESSED`] each symbol the task neither writes as code nor the index
+/// knows. A claim on a mere word would refuse every other launch that uses it.
+fn mark_guesses(ask: &ScopeAsk, symbols: Vec<String>) -> Vec<String> {
+    let mut lookups = 0;
+    symbols
+        .into_iter()
+        .map(|symbol| {
+            if symbol.contains("::") || [&ask.title, &ask.task].iter().any(|t| quotes(t, &symbol)) {
+                return symbol;
+            }
+            lookups += 1;
+            match lookups <= MAX_LOOKUPS && declared(&ask.repo_root, &symbol) {
+                true => symbol,
+                false => format!("{symbol}{GUESSED}"),
+            }
+        })
+        .collect()
+}
+
+/// Whether `text` has `symbol` in backticks, alone or as a call.
+fn quotes(text: &str, symbol: &str) -> bool {
+    text.split('`').skip(1).step_by(2).any(|span| {
+        span.split('(')
+            .next()
+            .is_some_and(|name| name.trim() == symbol)
+    })
+}
+
+/// Whether the code index has a declaration of exactly this name. The kinds are not
+/// asked for: the index refuses one the repository has none of.
+fn declared(repo_root: &str, symbol: &str) -> bool {
+    crate::codeintel::search(repo_root, symbol, Some(2_000))
+        .items
+        .iter()
+        .any(|hit| hit.symbol_name == symbol && DECLARED.contains(&hit.kind.as_str()))
 }
 
 /// The gate's refusal, with the kind and the detail that tell the page whether
@@ -484,12 +547,16 @@ pub(super) fn compare(
 ) {
     scope.overlaps = overlaps(&scope.files, siblings);
     let mut said = Vec::new();
+    // A guess is enough to warn.
+    fn name(symbol: &str) -> &str {
+        symbol.trim_end_matches(GUESSED)
+    }
     for sibling in siblings {
         let shared: Vec<&str> = sibling
             .symbols
             .iter()
-            .filter(|theirs| symbols.contains(theirs))
-            .map(String::as_str)
+            .map(|theirs| name(theirs))
+            .filter(|theirs| symbols.iter().any(|ours| name(ours) == *theirs))
             .collect();
         if !shared.is_empty() {
             said.push(format!(

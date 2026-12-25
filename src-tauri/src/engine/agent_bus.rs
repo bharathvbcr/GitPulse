@@ -9071,6 +9071,12 @@ struct DirtyPaths {
     truncated: bool,
 }
 
+impl DirtyPaths {
+    fn is_clean(&self) -> bool {
+        self.tracked.is_empty() && self.untracked.is_empty() && !self.truncated
+    }
+}
+
 /// Whether gix could take `core.excludesFile` or another setting from config a
 /// git child would not, and so leave out a file git lists. Git children do not
 /// see this process's `GIT_CONFIG_*`, and the pooled gix repository is not
@@ -9149,12 +9155,15 @@ fn unanswered_pair(
 /// the one a launch starts from. So once the graph is older than HEAD, every checkout
 /// of HEAD counts as work under way, with nothing in it. One is left out only where that
 /// is certain: it has no uncommitted path, and the launch starts from a commit that has
-/// its own. Whatever cannot be read keeps its overlay.
+/// its own. Whatever cannot be read keeps its overlay. `clean` says of the checkouts
+/// already read whether they have no uncommitted path: reading one twice would spend
+/// the time the comparison itself needs.
 fn overlays_beyond_launch(
     req: &LaunchPreflightRequest,
     checkout_ref: &str,
     worktrees: &[&WorktreeInfo],
     overlays: Vec<(String, Option<String>, RoaringBitmap)>,
+    clean: &HashMap<&str, bool>,
     deadline: Instant,
 ) -> Vec<(String, Option<String>, RoaringBitmap)> {
     let repo = Path::new(&req.repo_path);
@@ -9186,10 +9195,10 @@ fn overlays_beyond_launch(
         return overlays;
     };
     let holds_nothing = |path: &str| {
+        let known = clean.get(path).copied();
         let path = Path::new(path);
-        let clean = read_worktree_dirty_paths(path).is_ok_and(|dirty| {
-            dirty.tracked.is_empty() && dirty.untracked.is_empty() && !dirty.truncated
-        });
+        let clean = known
+            .unwrap_or_else(|| read_worktree_dirty_paths(path).is_ok_and(|dirty| dirty.is_clean()));
         // Read after the paths: a commit made between the two moves it.
         clean
             && crate::engine::handoff::head_oid(path).is_ok_and(|head| {
@@ -9216,6 +9225,15 @@ fn overlays_beyond_launch(
 pub fn evaluate_launch_preflight(
     req: &LaunchPreflightRequest,
 ) -> Result<LaunchPreflightVerdict, CommandError> {
+    let scan = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
+    judge_launch(req, scan)
+}
+
+/// What a finished radar scan means for the launch `req`.
+fn judge_launch(
+    req: &LaunchPreflightRequest,
+    scan: RadarScanInternal,
+) -> Result<LaunchPreflightVerdict, CommandError> {
     let RadarScanInternal {
         mut report,
         anchor_path,
@@ -9225,7 +9243,7 @@ pub fn evaluate_launch_preflight(
         csr_opt,
         truncated_elsewhere,
         deadline,
-    } = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
+    } = scan;
     // Whether the pairs were cut is judged below, once it is known which count.
     let mut pairs_cut = report.truncated;
     report.truncated = truncated_elsewhere;
@@ -9386,6 +9404,7 @@ pub fn evaluate_launch_preflight(
     }
 
     // Dirty worktree check (within remaining radar budget).
+    let mut clean: HashMap<&str, bool> = HashMap::new();
     for wt in &non_bare {
         if Instant::now() >= deadline {
             report.truncated = true;
@@ -9403,7 +9422,9 @@ pub fn evaluate_launch_preflight(
         {
             continue;
         }
-        match read_worktree_dirty_paths(Path::new(&wt.path)) {
+        let dirty = read_worktree_dirty_paths(Path::new(&wt.path));
+        clean.insert(&wt.path, dirty.as_ref().is_ok_and(DirtyPaths::is_clean));
+        match dirty {
             Ok(DirtyPaths {
                 tracked,
                 untracked,
@@ -9459,7 +9480,7 @@ pub fn evaluate_launch_preflight(
     // A new worktree meets only work its commit does not have.
     if let (true, Some((csr, _))) = (req.isolate_worktree, &csr_opt) {
         let before = overlays.len();
-        overlays = overlays_beyond_launch(req, checkout_ref, &non_bare, overlays, deadline);
+        overlays = overlays_beyond_launch(req, checkout_ref, &non_bare, overlays, &clean, deadline);
         if overlays.len() < before {
             report.semantic_conflicts = compute_semantic_conflicts(&overlays, csr);
             pairs_cut = report.semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER;
@@ -9472,9 +9493,15 @@ pub fn evaluate_launch_preflight(
 
     // Layer 2: 1-hop DevMap CSR semantic collisions (gracefully skipped if no `.devmap`).
     if let Some((ref csr, _)) = csr_opt {
-        if (!candidate_files.is_empty() || !candidate_symbols.is_empty())
-            && Instant::now() < deadline
-        {
+        let scoped = !candidate_files.is_empty() || !candidate_symbols.is_empty();
+        if scoped && Instant::now() >= deadline {
+            // Not compared is not free of conflicts.
+            report.truncated = true;
+            report.scan_errors.push(RadarScanError {
+                worktree: anchor_path.to_string_lossy().into_owned(),
+                error: "semantic check skipped: radar budget exhausted".to_string(),
+            });
+        } else if scoped {
             if let Some(cand_bits) =
                 map_candidate_scope_to_csr_nodes(&anchor_path, &candidate_files, &candidate_symbols)
             {
@@ -10962,6 +10989,67 @@ mod tests {
         // A file Git does not know yet is work too.
         fan.write(&works, "src/new.rs", "pub fn fresh() {}");
         refused_by(&fan, "leased");
+    }
+
+    /// Time that runs out just before the semantic comparison leaves the launch undecided.
+    #[test]
+    fn a_semantic_check_out_of_time_degrades_the_verdict() {
+        let _devmap = crate::test_support::bind_real_devmap();
+        let fan = FanOut::new();
+        let works = fan.follow();
+        fan.write(&works, "src/callee.rs", "pub fn probe_callee(c: u8) {}");
+        let repo = fan.anchor.to_str().unwrap().to_string();
+        let judged = |deadline: Instant| {
+            let mut scan = scan_parallel_agent_radar_internal(&repo, &[]).unwrap();
+            scan.deadline = deadline;
+            // Nothing before the comparison may notice the time, nor stand in for it.
+            scan.worktrees.clear();
+            scan.report.semantic_conflicts.clear();
+            judge_launch(
+                &LaunchPreflightRequest {
+                    repo_path: repo.clone(),
+                    candidate_files: vec!["src/caller.rs".into()],
+                    isolate_worktree: true,
+                    ..Default::default()
+                },
+                scan,
+            )
+            .unwrap()
+        };
+        let in_time = judged(Instant::now() + Duration::from_secs(600));
+        assert!(!in_time.semantic_hits.is_empty(), "{in_time:?}");
+        assert!(!in_time.degraded, "{in_time:?}");
+        let late = judged(Instant::now());
+        assert!(late.semantic_hits.is_empty(), "{late:?}");
+        assert!(!late.ok && late.degraded && late.truncated, "{late:?}");
+        assert!(
+            late.scan_errors
+                .iter()
+                .any(|e| e.error.starts_with("semantic check skipped")),
+            "{late:?}"
+        );
+    }
+
+    /// The status of each worktree is read once for a launch, whatever asks for it.
+    #[test]
+    fn an_isolated_launch_reads_the_status_of_a_worktree_once() {
+        let _devmap = crate::test_support::bind_real_devmap();
+        let fan = FanOut::new();
+        let idle = fan.lane("idle");
+        // Makes the read a git process, which is counted.
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GIT_CONFIG_GLOBAL", fan.lanes.join("no-config"));
+        let reads = || {
+            crate::engine::process::spawn_log::spawns_in(&idle)
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == "--untracked-files=normal"))
+                .count()
+        };
+        let before = reads();
+        let next = fan.launch(true, "next", "src/caller.rs");
+        assert!(next.ok, "{next:?}");
+        assert_eq!(reads() - before, 1);
     }
 
     /// Not knowing whether a worktree's commits are merged is not that they are.

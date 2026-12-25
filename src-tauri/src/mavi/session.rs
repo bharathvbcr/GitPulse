@@ -19,7 +19,7 @@
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
 use crate::campaigns::runner::ReplyCollector;
-use crate::delegation::{bounded, DelegateBackend, MAX_RESULT_BYTES};
+use crate::delegation::{allows_more, bounded, DelegateBackend, MAX_RESULT_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -209,6 +209,15 @@ struct Core {
     interrupts: u64,
     mode_requests: u64,
     pending_mode_switch: Option<PendingModeSwitch>,
+    /// `(request id, mode)` of changes nobody waits for any more. The agent may
+    /// still make them.
+    late_modes: Vec<(String, String)>,
+    /// The mode the person chose last, until the threads delegated from here
+    /// are held to it ([`Session::take_lowering`]). A mode the agent goes into
+    /// by itself, as it does to plan, is not one.
+    chosen_mode: Option<String>,
+    /// The widest mode since those threads were last held to one.
+    widest_mode: String,
     /// `stop` was called: a signal exit is then the one this host sent.
     stopped: bool,
     exit_ok: bool,
@@ -960,6 +969,7 @@ impl Session {
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
             backend_ctrl: Mutex::new(None),
             core: Mutex::new(Core {
+                widest_mode: mode.clone(),
                 mode,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
@@ -979,6 +989,8 @@ impl Session {
                 interrupts: 0,
                 mode_requests: 0,
                 pending_mode_switch: None,
+                late_modes: Vec::new(),
+                chosen_mode: None,
                 stopped: false,
                 exit_ok: false,
                 interrupting: false,
@@ -1117,6 +1129,7 @@ impl Session {
             stdin: Arc::new(Mutex::new(None)),
             backend_ctrl: Mutex::new(Some(ctrl_tx)),
             core: Mutex::new(Core {
+                widest_mode: mode.clone(),
                 mode,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
@@ -1136,6 +1149,8 @@ impl Session {
                 interrupts: 0,
                 mode_requests: 0,
                 pending_mode_switch: None,
+                late_modes: Vec::new(),
+                chosen_mode: None,
                 stopped: false,
                 exit_ok: false,
                 interrupting: false,
@@ -1831,6 +1846,8 @@ impl Session {
                 return Err("A permission mode change is already in progress.".into());
             }
             if core.mode == mavi_mode {
+                // The agent may have gone there by itself; now it is chosen.
+                core.chosen_mode = Some(mavi_mode);
                 return Ok(self.summary_of(&core));
             }
             core.mode_requests += 1;
@@ -1861,7 +1878,13 @@ impl Session {
         match rx.recv_timeout(timeout) {
             Ok(outcome) => outcome,
             Err(RecvTimeoutError::Timeout) => {
-                clear_if_matching();
+                let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                let late = core
+                    .pending_mode_switch
+                    .take_if(|pending| pending.request_id == request_id);
+                if let Some(late) = late {
+                    core.late_modes.push((request_id, late.requested_mode));
+                }
                 Err("The agent did not confirm the permission mode change in time.".into())
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -1869,6 +1892,45 @@ impl Session {
                 Err("The agent ended before confirming the permission mode change.".into())
             }
         }
+    }
+
+    /// The widest mode since the threads delegated from here were last held to
+    /// one: none that this thread gave its mode may do more.
+    pub(super) fn widest_mode(&self) -> String {
+        let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        core.widest_mode.clone()
+    }
+
+    /// The person started this in the place of a session that had allowed up to
+    /// `widest`. Threads delegated from that one may still do as much.
+    pub(super) fn continues(&self, widest: &str) {
+        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        if core.chosen_mode.is_none() {
+            core.chosen_mode = Some(core.widest_mode.clone());
+        }
+        if allows_more(widest, &core.widest_mode) {
+            core.widest_mode = widest.to_owned();
+        }
+    }
+
+    /// Whether the person chose a mode that the threads delegated from here
+    /// have not been held to yet.
+    pub(super) fn mode_chosen(&self) -> bool {
+        let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        core.chosen_mode.is_some()
+    }
+
+    /// The widest mode there was and the one the person chose, if that allows
+    /// less. Answered once: the caller holds the delegated threads to it.
+    pub(super) fn take_lowering(&self) -> Option<(String, String)> {
+        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        let mut now = core.chosen_mode.take()?;
+        // The agent was let out of it meanwhile.
+        if allows_more(&core.mode, &now) {
+            now.clone_from(&core.mode);
+        }
+        let before = std::mem::replace(&mut core.widest_mode, now.clone());
+        allows_more(&before, &now).then_some((before, now))
     }
 
     /// Ends the agent: closes its input, asks its process group to stop,
@@ -2245,6 +2307,9 @@ impl Session {
         }
         let now = now_ms();
         core.mode = mavi_mode.to_owned();
+        if allows_more(mavi_mode, &core.widest_mode) {
+            core.widest_mode = mavi_mode.to_owned();
+        }
         core.last_activity_ms = now;
         Some(Self::push(
             core,
@@ -2264,6 +2329,8 @@ impl Session {
         let mut dirty = false;
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
+        // The confirmed mode, when it is the one that was asked for.
+        let mut chosen_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
         match &prepared.signal {
@@ -2350,6 +2417,15 @@ impl Session {
                 } else {
                     None
                 };
+                let late = core
+                    .late_modes
+                    .iter()
+                    .position(|(id, _)| id == request_id)
+                    .map(|at| core.late_modes.remove(at).1);
+                let asked = waiter
+                    .as_ref()
+                    .map(|pending| pending.requested_mode.clone())
+                    .or(late);
                 if *ok {
                     match mode.as_deref() {
                         Some(raw_wire) => {
@@ -2359,6 +2435,7 @@ impl Session {
                                 )
                             {
                                 confirmed_mode = Some(mapped.to_owned());
+                                chosen_mode = asked.filter(|asked| asked == mapped);
                                 if let Some(pending) = waiter {
                                     let outcome = if mapped != pending.requested_mode {
                                         Err(format!(
@@ -2381,8 +2458,9 @@ impl Session {
                             }
                         }
                         None => {
+                            confirmed_mode.clone_from(&asked);
+                            chosen_mode = asked;
                             if let Some(pending) = waiter {
-                                confirmed_mode = Some(pending.requested_mode);
                                 pending_reply = Some((pending.tx, Ok(())));
                             }
                         }
@@ -2421,6 +2499,12 @@ impl Session {
             .as_deref()
             .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode));
         if mode_entry.is_some() {
+            dirty = true;
+        }
+        if chosen_mode.is_some() && core.phase != MaviPhase::Ended {
+            core.chosen_mode = chosen_mode;
+            // Also when the agent had reported the mode already: the status is
+            // what makes the delegations look.
             dirty = true;
         }
         if let Some((tx, outcome)) = pending_reply {
@@ -4316,6 +4400,84 @@ read never
             "repeated system/status must not duplicate mavi_mode"
         );
 
+        session.stop();
+    }
+
+    /// What a thread's delegated threads are held to is what the person chose,
+    /// however late the agent confirms it, and never a mode it went into itself.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_mode_the_person_chose_lowers_the_delegated_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "while read -r line; do :; done"])
+            .current_dir(dir.path());
+        let session = Session::spawn(
+            "chosen-mode".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "edit".into(),
+            None,
+            command,
+            collector().0,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        let reports = |wire: &str| {
+            session.take_line(format!(
+                r#"{{"type":"system","subtype":"status","status":null,"permissionMode":"{wire}"}}"#
+            ));
+        };
+        let too_late = |mode: &str, wire: &'static str| {
+            session
+                .set_mode_with_timeout(mode.into(), wire, Duration::from_millis(1))
+                .unwrap_err()
+        };
+        let answers = |request: u32, response: &str| {
+            session
+                .take_line(format!(
+                    r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"mavi-mode-{request}"{response}}}}}"#
+                ))
+                .dirty
+        };
+        let lowered = |before: &str, now: &str| Some((before.to_owned(), now.to_owned()));
+
+        // Into plan mode and out again, by itself.
+        reports("plan");
+        assert_eq!(session.summary().mode, "inspect");
+        assert!(!session.mode_chosen());
+        assert_eq!(session.take_lowering(), None);
+        reports("acceptEdits");
+        assert_eq!(session.take_lowering(), None);
+
+        // Confirmed after nobody waits any more, without naming the mode.
+        assert!(too_late("ask", "default").contains("in time"));
+        assert!(!session.mode_chosen(), "not confirmed yet");
+        assert!(answers(1, ""));
+        assert_eq!(session.summary().mode, "ask");
+        assert_eq!(session.take_lowering(), lowered("edit", "ask"));
+        assert_eq!(session.take_lowering(), None, "answered once");
+
+        // The agent was let out of it, and said the new mode before the answer.
+        reports("acceptEdits");
+        too_late("inspect", "plan");
+        reports("plan");
+        assert!(!session.mode_chosen());
+        assert!(answers(2, r#","response":{"mode":"plan"}"#), "looked at");
+        assert_eq!(session.take_lowering(), lowered("edit", "inspect"));
+
+        // It kept another mode than the one asked for.
+        reports("acceptEdits");
+        too_late("ask", "default");
+        answers(3, r#","response":{"mode":"plan"}"#);
+        assert_eq!(session.summary().mode, "inspect");
+        assert_eq!(session.take_lowering(), None);
+
+        // The person chooses the mode it is in by itself.
+        session.set_mode("inspect".into(), "plan").unwrap();
+        assert_eq!(session.take_lowering(), lowered("edit", "inspect"));
         session.stop();
     }
 

@@ -278,6 +278,78 @@ fn work_known_only_by_its_symbols_meets_other_work_on_them() {
         .is_err());
 }
 
+/// A word that only looks like code is in nobody's way: it is no claim, and no more
+/// than a warning between siblings.
+#[test]
+fn a_word_that_looks_like_code_is_not_claimed() {
+    let place = place();
+    let council = council(None);
+    let first = council
+        .scope(&ask(&place, "Port the config loader to TypeScript", &[]))
+        .unwrap();
+    let lane = Lane {
+        id: "dlg-1".into(),
+        worktree: place.lane.to_string_lossy().into_owned(),
+        branch: "mavi/x-000000".into(),
+        files: first.scope.files.clone(),
+        symbols: first.symbols.clone(),
+    };
+    council.claim(&lane).unwrap();
+    council
+        .scope(&ask(
+            &place,
+            "Fix the TypeScript examples in the docs",
+            &["src/b.rs"],
+        ))
+        .unwrap();
+    let mut second = ask(&place, "Check the TypeScript examples", &[]);
+    let mut other = sibling(&[], &[]);
+    other.symbols = first.symbols;
+    second.siblings = vec![other];
+    let warnings = council.scope(&second).unwrap().scope.warnings;
+    assert_eq!(warnings, ["\"First\" is also about TypeScript."]);
+    let lanes = crate::engine::agent_bus::list_lanes(&place.repo.to_string_lossy()).unwrap();
+    assert!(lanes.is_empty(), "{lanes:?}");
+    // Nothing was claimed, and letting go of it is no error.
+    council.release(&lane);
+}
+
+/// Code is what the task writes as code, or the index has a declaration of.
+#[test]
+fn only_symbols_known_to_be_code_are_claimed() {
+    let _devmap = crate::test_support::bind_real_devmap();
+    let place = indexed();
+    let council = council(None);
+    let judged = council
+        .scope(&ask(
+            &place,
+            "Make testBeta and testbetA use `otherThing`, `run_all(x)` and Config::load, not load_it, in TypeScript",
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(judged.scope.files, [""; 0]);
+    let known = ["Config::load", "otherThing", "run_all", "testBeta"];
+    let mut all = known.to_vec();
+    all.extend(["TypeScript?", "load_it?", "testbetA?"]);
+    all.sort_unstable();
+    let mut found = judged.symbols.clone();
+    found.sort_unstable();
+    assert_eq!(found, all);
+    council
+        .claim(&Lane {
+            id: "dlg-1".into(),
+            worktree: place.lane.to_string_lossy().into_owned(),
+            branch: "mavi/x-000000".into(),
+            files: Vec::new(),
+            symbols: judged.symbols,
+        })
+        .unwrap();
+    let lanes = crate::engine::agent_bus::list_lanes(&place.repo.to_string_lossy()).unwrap();
+    let mut claimed = lanes[0].claimed_symbols.clone();
+    claimed.sort_unstable();
+    assert_eq!(claimed, known);
+}
+
 #[test]
 fn a_sibling_whose_files_are_unknown_is_named_once() {
     let mut scope = DelegationScope {

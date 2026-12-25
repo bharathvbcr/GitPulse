@@ -207,12 +207,17 @@ impl MaviState {
     /// The session of the thread the page knows as `thread_key`: the live one,
     /// or else the one that started last.
     pub(crate) fn summary_for_thread(&self, thread_key: &str) -> Option<MaviSummary> {
+        Some(self.session_for_thread(thread_key)?.0)
+    }
+
+    /// [`summary_for_thread`](Self::summary_for_thread), with its session.
+    fn session_for_thread(&self, thread_key: &str) -> Option<(MaviSummary, Arc<Session>)> {
         let wanted = canonical_thread_key(thread_key);
         self.all()
-            .iter()
+            .into_iter()
             .filter(|s| s.ties.thread_key.as_deref() == Some(wanted.as_str()))
-            .map(|s| s.summary())
-            .max_by_key(|s| (s.phase != session::MaviPhase::Ended, s.started_at_ms))
+            .map(|s| (s.summary(), s))
+            .max_by_key(|(s, _)| (s.phase != session::MaviPhase::Ended, s.started_at_ms))
     }
 
     /// Asks the agent to end its running turn.
@@ -268,12 +273,15 @@ impl MaviState {
     }
 }
 
+/// How long the exit waits for what delegated threads held to be let go of.
+const RELEASE_WAIT: Duration = Duration::from_secs(2);
+
 /// Stops every agent. Called when the app exits, so no agent outlives it:
 /// the grace period is waited here (a detached thread would not outlive the
 /// app), then whatever is left is killed.
 pub fn stop_all(state: &MaviState) {
     // First, so no delegated thread starts behind this.
-    state.delegates.close();
+    let held = state.delegates.close();
     // Nor any other. A start that holds its claim by now is waited for below.
     {
         let _claims = state.starting.lock().unwrap_or_else(|p| p.into_inner());
@@ -305,6 +313,9 @@ pub fn stop_all(state: &MaviState) {
     for session in &live {
         session.kill_now();
     }
+    // Last: it waits for files other processes may hold, and until the agents
+    // are gone they still work on what is claimed.
+    state.delegates.let_go(held, RELEASE_WAIT);
 }
 
 #[derive(Clone, Deserialize)]
@@ -684,12 +695,29 @@ fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
     Ok(root.to_path_buf())
 }
 
-fn start(
+/// The person starts a thread, or resumes one: threads it delegated before and
+/// that still run are then held to the mode it has now.
+fn person_starts(
     state: &MaviState,
     request: StartRequest,
     emit: session::Emit,
+    program_override: Option<String>,
+    policy_override: Option<&crate::isolation::policy::IsolationPolicy>,
 ) -> Result<MaviSummary, CommandError> {
-    start_inner(state, request, emit, None, None)
+    let request = state.delegates.reopened(request);
+    // Read first: afterwards the new session is the one that is found. One that
+    // is no longer remembered may have allowed anything.
+    let widest = request.thread_key.as_deref().map(|key| {
+        state
+            .session_for_thread(key)
+            .map_or_else(|| "bypass".to_owned(), |(_, last)| last.widest_mode())
+    });
+    let started = start_inner(state, request, emit, program_override, policy_override)?;
+    if let (Some(widest), Ok(session)) = (widest, state.get(&started.id)) {
+        session.continues(&widest);
+        state.delegates.poke();
+    }
+    Ok(started)
 }
 
 fn start_inner(
@@ -1107,11 +1135,7 @@ pub async fn cmd_mavi_start(
     let state = state.inner().clone();
     delegate::attach(&app, &state);
     let emit = tauri_emit(app, &state);
-    off_thread(move || {
-        let request = state.delegates.reopened(request);
-        start(&state, request, emit)
-    })
-    .await
+    off_thread(move || person_starts(&state, request, emit, None, None)).await
 }
 
 /// Sends one user turn; returns the sequence number of its timeline line.
@@ -1246,11 +1270,10 @@ fn person_sets_mode(
     refuse_delegate_bypass(session.ties.parent_key.as_deref(), &mode)?;
     let wire_mode =
         crate::workbench::terminal_command::claude_control_permission_mode(&mode, acknowledged)?;
-    let before = session.summary().mode;
+    // One the agent confirms after this gave up is seen by the thread that
+    // watches the delegations.
     let now = session.set_mode(mode, wire_mode)?;
-    if let Some(key) = &now.thread_key {
-        delegate::parent_mode_changed(state, key, &before, &now.mode);
-    }
+    delegate::parent_mode_changed(state, id);
     Ok(now)
 }
 
@@ -1671,7 +1694,7 @@ mod tests {
                 let mut req = request(mode, acknowledged);
                 req.host = Some("devbox".into());
                 req.dir = Some("~/repo".into());
-                let err = start(&state, req, emit.clone()).expect_err(mode);
+                let err = person_starts(&state, req, emit.clone(), None, None).expect_err(mode);
                 assert_eq!(
                     err.message(),
                     SSH_UNGATED_REFUSAL,

@@ -3,25 +3,30 @@
 
 /**
  * What only a live document can show about delegating from a Mavi thread:
- * where the keyboard is after `/delegate`, which buttons are there, and which
- * agents can be chosen. `mavi.html?check=1` runs these over its "delegations"
- * scenario. The page is not in BROWSER_HARNESSES, so run it with
+ * where the keyboard is after `/delegate`, which buttons are there, which
+ * agents can be chosen, and what is asked before other threads end too.
+ * `mavi.html?check=1` runs these over its "delegations" scenario:
  *
- *   node harness/runPage.mjs chrome /harness/mavi.html
+ *   node scripts/browser-regressions.mjs --harness mavi
  */
+import { mount, unmount } from "svelte";
+import MaviAgentsTable from "../src/lib/components/mavi/MaviAgentsTable.svelte";
 import { createChecks } from "./checks.ts";
 import { maviStore } from "../src/lib/mavi/store.svelte.ts";
 import { repoStore } from "../src/lib/stores/repoStore.ts";
-import { ROOT } from "./maviFixture.ts";
+import { maviAgentRows } from "../src/lib/mavi/agentsRows.ts";
+import { DONE_SESSION, MAIN_SESSION, ROOT } from "./maviFixture.ts";
 
 interface Fixture {
-  calls: { sends: string[]; delegates: Record<string, unknown>[]; starts: Record<string, unknown>[]; errors: string[] };
+  calls: { sends: string[]; delegates: Record<string, unknown>[]; starts: Record<string, unknown>[]; stops: string[]; order: ("stop" | "start")[]; delegationCalls: unknown[]; errors: string[] };
   /** What the simulated host does next; the page reads it on every call. */
   host: { refuseScope: boolean; listFails: boolean };
   report: string | null;
 }
 
 const OTHER_REPO = "/Users/me/code/ledger";
+const MAIN_TITLE = "Back off retries when the gateway times out";
+const DONE_TITLE = "Why is the nightly build slow?";
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function until<T>(read: () => T | null | undefined | false, what: string): Promise<T> {
@@ -73,6 +78,30 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     await until(() => document.querySelector('[role="listbox"]'), "the command menu");
     press("Enter");
   };
+  /** The app's own confirmation, once it is on screen. */
+  const asked = (title: string) => until(() => byLabel<HTMLElement>(title), `the question “${title}”`);
+  /** Answers it with one of its buttons and waits for it to go. */
+  const answer = async (title: string, name: string) => {
+    button(await asked(title), name)!.click();
+    await until(() => !byLabel(title), `“${title}” to close`);
+  };
+  /** Presses End on a thread's row of the Agents window, over the threads as they are now. */
+  const endFromAgents = async (key: string, title: string, then: () => Promise<void>) => {
+    const target = document.body.appendChild(document.createElement("div"));
+    const rows = maviAgentRows(maviStore.records, (r) => maviStore.summaryOf(r), (r) => maviStore.status(r), { filter: "all", scope: null, sameRepo: (a, b) => a === b });
+    const table = mount(MaviAgentsTable, { target, props: { rows, columnVisible: () => true } });
+    try {
+      button(await until(() => target.querySelector(`[data-thread="${key}"]`), `the row of “${title}”`), `End Mavi thread ${title}`)!.click();
+      await then();
+    } finally {
+      await unmount(table);
+      target.remove();
+    }
+  };
+  const showThread = async (key: string) => {
+    document.querySelector<HTMLButtonElement>(`[data-thread-key="${key}"]`)!.click();
+    await until(() => maviStore.openKey === key && composer(), `the thread ${key}`);
+  };
   const closed = (id: string) => until(() => !document.getElementById(id), `${id} to close`);
 
   try {
@@ -119,7 +148,16 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     const go = await until(() => document.getElementById("mavi-continue-form"), "the continue dialog");
     await sleep(100);
     check("/continue puts the keyboard in its dialog", () => !!go.closest('[role="dialog"]')?.contains(document.activeElement));
+    check("The keyboard is on the agent it selected, not on the first one listed", () => document.activeElement === agent(go, "Codex") && agent(go, "Codex").checked, () => document.activeElement?.closest("label")?.textContent?.trim());
+    check("It does not hand over while delegated threads run, and says why", () => byId("mavi-continue-submit")!.disabled && go.textContent!.includes("Threads this one delegated are still running"));
     check("It names the result this thread's agent has not been given", () => !!byId("mavi-continue-undelivered")?.textContent?.includes("List every transport timeout code undici raises"));
+    agent(go, "Goose").click();
+    press("Escape");
+    await closed("mavi-continue-form");
+    await run("/continue");
+    const again = await until(() => document.getElementById("mavi-continue-form"), "the continue dialog again");
+    await sleep(100);
+    check("Opened again, it starts over from the agent it selects, with the keyboard there", () => document.activeElement === agent(again, "Codex") && agent(again, "Codex").checked, () => document.activeElement?.closest("label")?.textContent?.trim());
     press("Escape");
     await closed("mavi-continue-form");
     await run("/end");
@@ -139,6 +177,14 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     press("Escape");
     await closed("mavi-delegate-form");
 
+    // ---- removing a thread that delegated work ------------------------------------
+    const REMOVE = "Remove this thread";
+    const removeFromRail = (title: string) => byLabel<HTMLButtonElement>(`Remove ${title} from the list`)!.click();
+    removeFromRail(MAIN_TITLE);
+    const removal = await asked(REMOVE);
+    check("Remove says how many delegated threads end too", () => removal.textContent!.includes("3 threads it delegated are still running and end too"), () => removal.textContent);
+    await answer(REMOVE, "Cancel");
+
     // ---- a list that cannot be read ---------------------------------------------
     host.listFails = true;
     await maviStore.refreshDelegations();
@@ -149,10 +195,50 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     check("Ending the thread then says that what it delegated is not known", () => !!byId("mavi-end-confirm")!.closest('[role="dialog"]')?.textContent?.includes("has not been read. Any still running end too"));
     press("Escape");
     await until(() => !byId("mavi-end-confirm"), "the end dialog to close");
+    await run("/continue");
+    const unsure = await until(() => document.getElementById("mavi-continue-form"), "the continue dialog");
+    check("So does the Continue dialog", () => unsure.textContent!.includes("has not been read. Any still running end too"));
+    press("Escape");
+    await closed("mavi-continue-form");
+    // Nothing is known to be delegated by this one, so only the unread list says to ask.
+    removeFromRail(DONE_TITLE);
+    const unsureRemoval = await asked(REMOVE);
+    check("So does Remove, for a thread not known to have delegated anything", () => unsureRemoval.textContent!.includes("has not been read. Any still running end too"));
+    await answer(REMOVE, "Cancel");
+    const END = "End this thread's agent";
+    await endFromAgents("k-done", DONE_TITLE, async () => {
+      const question = await asked(END);
+      check("End in the Agents window asks first, and says so too", () => question.textContent!.includes("has not been read. Any still running end too") && calls.stops.length === 0);
+      await answer(END, "Cancel");
+    });
+    await sleep(50);
+    check("Cancel ends and removes nothing", () => calls.stops.length === 0 && calls.delegationCalls.length === 0 && ["k-main", "k-done"].every((key) => !!maviStore.record(key)));
     host.listFails = false;
     button(unread, "Try again")!.click();
     await until(() => !byId("mavi-delegates-unread"), "the list to be read again");
     check("“Try again” reads it again", () => maviStore.delegationsState === "ready");
+
+    // ---- another agent takes a thread over ------------------------------------------
+    await showThread("k-done");
+    await run("/continue");
+    const over = await until(() => document.getElementById("mavi-continue-form"), "the continue dialog");
+    choose(field<HTMLSelectElement>(over, "Permission mode"), "bypass");
+    await sleep(50);
+    check("Handing over without permission checks needs its own yes", () => byId("mavi-continue-submit")!.disabled && over.textContent!.includes("without asking"));
+    choose(field<HTMLSelectElement>(over, "Permission mode"), "ask");
+    await sleep(50);
+    const sendsBefore = calls.sends.length;
+    byId("mavi-continue-submit")!.click();
+    await until(() => calls.starts.length > 0, "the other agent to start");
+    check("Continue ends this agent, then starts the selected one in the same worktree", () => calls.stops.join() === DONE_SESSION && calls.order.join() === "stop,start" && calls.starts[0]!.backend === "codex" && calls.starts[0]!.repoPath === ROOT && calls.starts[0]!.mode === "ask", () => JSON.stringify([calls.order, calls.stops, calls.starts]));
+    await closed("mavi-continue-form");
+    const nextKey = String(calls.starts[0]!.threadKey);
+    await until(() => maviStore.openKey === nextKey, "the new thread to be shown");
+    check("The recap waits beside its composer and is not sent", () => maviStore.sharedContext[nextKey]?.some((c) => c.fromKey === "k-done") && calls.sends.length === sendsBefore);
+    await endFromAgents(nextKey, DONE_TITLE, async () => {
+      await until(() => calls.stops.length === 2, "the agent to end");
+      check("With the list read, a thread that delegated nothing ends without a question", () => !byLabel(END) && !calls.stops.includes(MAIN_SESSION));
+    });
 
     // ---- the new-thread form keeps each repository's agent and model together ----
     const first = () => byLabel<HTMLTextAreaElement>("First message");

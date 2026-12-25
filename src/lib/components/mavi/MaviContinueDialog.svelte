@@ -59,7 +59,8 @@
   );
   let ready = $derived(allowed.ok && !!choice && !busy && (mode !== "bypass" || acknowledged));
 
-  $effect(() => {
+  // Before the dialog renders: it focuses the checked agent as it mounts, so the choice has to be made by then.
+  $effect.pre(() => {
     if (!open || !threadKey) return;
     untrack(() => {
       void acpLaunchers.load();

@@ -17,6 +17,7 @@
   import "../src/app.css";
   import { mount } from "svelte";
   import MaviView from "../src/lib/components/mavi/MaviView.svelte";
+  import PromptModal from "../src/lib/components/PromptModal.svelte";
   import { mainLines, doneLines, summary, MAIN_SESSION, DONE_SESSION, SNAPSHOT_PATCH, ROOT, delegationList, childWaitingLines, deliveredResultsLine } from "./maviFixture.ts";
   import historyText from "../src/lib/mavi/__fixtures__/history-allow-edit.jsonl?raw";
 
@@ -29,7 +30,7 @@
     document.documentElement.classList.remove("dark");
     document.documentElement.classList.add("light");
   }
-  const calls = { answers: [], sends: [], setModes: [], diffs: [], stops: [], summarizes: [], starts: [], delegates: [], delegationCalls: [], errors: [] };
+  const calls = { answers: [], sends: [], setModes: [], diffs: [], stops: [], summarizes: [], starts: [], order: [], delegates: [], delegationCalls: [], errors: [] };
   let liveSeq = 1000;
   const show = () => { const el = document.getElementById("result"); el.textContent = JSON.stringify(calls); };
   addEventListener("error", e => { calls.errors.push(e.message); show(); });
@@ -77,7 +78,7 @@
 
   const entries = lines => lines.map((line, i) => ({ seq: i + 1, line }));
   // `check=1` runs harness/maviChecks.ts over the "delegations" scenario and reports a verdict:
-  //   node harness/runPage.mjs chrome /harness/mavi.html
+  //   node scripts/browser-regressions.mjs --harness mavi
   const checking = params.has("check");
   const scenario = params.get("scenario") ?? (checking ? "delegations" : "approval");
   const isLong = params.get("long") === "1" || scenario === "long";
@@ -239,7 +240,7 @@
         return scenario === "empty" ? [] : [...sessionStates.keys()].map(sessionSummary);
       case "cmd_mavi_start": {
         const request = args.request;
-        calls.starts.push(request); show();
+        calls.starts.push(request); calls.order.push("start"); show();
         await new Promise(resolve => setTimeout(resolve, 120));
         const id = `s-started-${calls.starts.length}`;
         sessionStates.set(id, { phase: "ready", extra: { backend: request.backend ?? "claude", launcher_id: request.launcherId ?? null, thread_key: request.threadKey, mode: request.mode, model: request.model ?? null, target: request.host ? { kind: "ssh", host: request.host, dir: request.dir } : { kind: "local", root: request.repoPath }, touched: [], turns: 0, cost_usd: 0, last_turn: null, conversation_id: null } });
@@ -298,6 +299,7 @@
       case "cmd_mavi_stop": {
         const id = args?.id;
         calls.stops.push(id);
+        calls.order.push("stop");
         show();
         if (id) {
           const prev = sessionStates.get(id) ?? { phase: "idle", extra: {} };
@@ -450,6 +452,8 @@
   }
 
   mount(MaviView, { target: document.getElementById("app") });
+  // The app shell mounts this once; without it a question such as Remove's is never shown.
+  mount(PromptModal, { target: document.body });
   if (scenario !== "empty" && scenario !== "new") {
     const { maviStore } = await import("../src/lib/mavi/store.svelte.ts");
     await maviStore.init();

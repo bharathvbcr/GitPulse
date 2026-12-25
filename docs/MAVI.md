@@ -245,9 +245,11 @@ MCP server. See [the agents guide](AGENTS_GUIDE.md#delegating-to-other-mavi-thre
   the delegation says so. Waylode never deletes work it made.
 - **No more permission than the parent.** It takes the parent's mode or a
   narrower one, never Bypass, and it cannot delegate further. When you lower the
-  parent's mode, running Claude Code children are lowered with it. Codex and
-  custom ACP children cannot change mode while they run, so they are stopped,
-  with the reason in the list; their worktrees stay. A child you had let do more
+  parent's mode, or resume the parent in a lower one, running Claude Code
+  children are lowered with it. Codex and custom ACP children cannot change mode
+  while they run, so they are stopped, with the reason in the list; their
+  worktrees stay. When the parent's agent goes into plan mode by itself, its
+  running children keep their mode. A child you had let do more
   than its parent stays as you set it. A child you lowered stays lowered when it
   is sent more.
 - **A custom ACP agent needs a mode that may edit.** Waylode cannot hold one to
@@ -274,10 +276,12 @@ After five such messages without one from you, after you interrupt the parent,
 when the parent is not running, or when its agent refused the message, results
 are held until you send them.
 
-When you message a finished child whose result the parent has not had, that result
-goes to the parent together with the next one. A message of the parent agent that
-is still waiting is dropped, and the child's end says so, when you let the child
-do more than the parent may, or when the parent's agent has ended.
+When you message a finished child whose result the parent has not had, or whose
+result the parent's agent then refuses, that result goes to the parent together
+with the next one. A message of the parent agent that is still waiting is dropped,
+and the child's end says so, when the child may do more than the parent by then,
+or when the parent's agent has ended. The first happens when you let the child do
+more, and when the parent's agent goes into plan mode by itself.
 
 **A review** gives the reviewer the finished child's commit, read-only. The child
 must have committed its work and left nothing uncommitted. The reviewer ends with

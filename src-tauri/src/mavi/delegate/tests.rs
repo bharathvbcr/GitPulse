@@ -40,6 +40,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"subtype":"interrupt"'*) echo '{"type":"result","subtype":"error_during_execution","is_error":true}'; continue ;;
     *'"subtype":"set_permission_mode"'*)
+      while [ -e "$dir/late" ]; do sleep 0.02; done
       id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
       mode=$(printf '%s' "$line" | sed -n 's/.*"mode":"\([^"]*\)".*/\1/p')
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"mode":"'"$mode"'"}}}'
@@ -68,6 +69,9 @@ while IFS= read -r line; do
         echo '{"type":"system","subtype":"init","session_id":"'"$conv"'"}'
         await release2; say "It passed."; end ) & ;;
     *COMMITIT*) commit "made.txt"; say "Committed."; end ;;
+    *PLANIT*)
+      echo '{"type":"system","subtype":"status","status":null,"permissionMode":"plan"}'
+      say "Planned."; end ;;
     *DIRTYIT*) echo x > loose.txt; say "Left a file."; end ;;
     *DIEIT*) say "About to go."; exit 3 ;;
     *LONGIT*) say "Token @SECRET@ $(head -c 30000 /dev/zero | tr '\0' a) end"; end ;;
@@ -78,7 +82,7 @@ done
 "#;
 
 /// A Codex app-server that takes a turn and never ends it, or refuses each one
-/// while there is a file `refuse`.
+/// while there is a file `refuse`, and while there is a file `slow` not at once.
 const CODEX: &str = r#"#!/bin/sh
 dir="$(dirname "$0")"
 n=0
@@ -89,6 +93,7 @@ while IFS= read -r line; do
     *'"method":"thread/start"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"threadId":"thr-1"}}' ;;
     *'"method":"turn/start"'*)
       if [ -e "$dir/refuse" ]; then
+        while [ -e "$dir/slow" ]; do sleep 0.02; done
         echo '{"jsonrpc":"2.0","id":'$n',"error":{"code":-32000,"message":"not now"}}'
       else
         echo '{"jsonrpc":"2.0","id":'$n',"result":{"turnId":"turn-'$n'"}}'
@@ -106,6 +111,10 @@ struct FakeCouncil {
     /// While it is set, making a brief does not return.
     slow_brief: Mutex<bool>,
     briefing: Mutex<bool>,
+    /// Whoever locks it is another process that holds the claims.
+    claims: Mutex<()>,
+    /// How many threads ran each time files were let go of.
+    ran_at_release: Mutex<Vec<usize>>,
     state: OnceLock<MaviState>,
 }
 
@@ -154,6 +163,9 @@ impl Council for FakeCouncil {
         Ok(())
     }
     fn release(&self, lane: &Lane) {
+        let _mine = lock(&self.claims);
+        let free = self.state.get().unwrap().available_slots();
+        lock(&self.ran_at_release).push(super::super::MAX_LIVE - free);
         self.note(format!("release {}", lane.id));
     }
     fn outcome(&self, worktree: &Path, base: &str) -> DelegationOutcome {
@@ -311,22 +323,20 @@ impl Bench {
     }
 
     fn open_with(&self, repo: &Path, key: &str, mode: &str, backend: &str) -> String {
-        let request = self.state.delegates.reopened(
-            serde_json::from_value(json!({
-                "repoPath": repo, "mode": mode, "threadKey": key,
-                "acknowledged": mode == "bypass", "backend": backend,
-            }))
-            .unwrap(),
-        );
-        self.state
-            .start_with_options(
-                request,
-                watching(&self.state, Arc::new(|_, _| {})),
-                self.host.program.clone(),
-                Some(&native()),
-            )
-            .unwrap()
-            .id
+        let request = serde_json::from_value(json!({
+            "repoPath": repo, "mode": mode, "threadKey": key,
+            "acknowledged": mode == "bypass", "backend": backend,
+        }))
+        .unwrap();
+        super::super::person_starts(
+            &self.state,
+            request,
+            watching(&self.state, Arc::new(|_, _| {})),
+            self.host.program.clone(),
+            Some(&native()),
+        )
+        .unwrap()
+        .id
     }
 
     /// `cmd_mavi_send`.
@@ -629,6 +639,108 @@ fn a_running_child_that_cannot_be_lowered_is_stopped_and_says_why() {
     assert!(Path::new(&d.worktree.unwrap()).join("a.txt").exists());
     // The person did it, so the parent is told.
     bench.until(&id, |d| d.delivery == DelegationDelivery::Delivered);
+}
+
+/// Its agent goes into plan mode by itself, and comes out of it again. What it
+/// delegated goes on, but takes no more from it until then.
+#[test]
+fn a_parent_that_plans_lowers_nobody_and_a_waiting_message_is_dropped_truthfully() {
+    let bench = Bench::with(quick(), "edit");
+    let id = bench.delegate("HOLDIT");
+    let session = bench.working(&id).session_id.unwrap();
+    let send = json!({"op": "message", "delegation_id": id, "message": "From its parent"});
+    bench.call(send.clone()).unwrap();
+    bench.person_sends(&bench.parent, "PLANIT");
+    assert!(wait_until(LIMIT, || bench.mode(&bench.parent) == "inspect"));
+    bench.pause();
+    assert_eq!(bench.mode(&session), "edit");
+    assert_eq!(bench.now(&id).status, DelegationStatus::Working);
+    let refused = bench.call(send).unwrap_err();
+    assert!(
+        refused.contains("may do more (edit) than this one may now (inspect)"),
+        "{refused}"
+    );
+    bench.release();
+    let d = bench.settled(&id);
+    assert_eq!(d.status, DelegationStatus::Completed);
+    let why = d.error.unwrap();
+    assert_eq!(why, AGENT_MESSAGE_DROPPED);
+    assert!(!why.contains("person"), "nobody let it do more: {why}");
+}
+
+/// A parent whose agent died leaves its threads running. Resumed in a lower mode,
+/// it takes them down as if it had been lowered while it ran.
+#[test]
+fn resuming_the_parent_in_a_lower_mode_lowers_its_running_children() {
+    let bench = Bench::with(quick(), "edit");
+    let ids: Vec<String> = [json!({}), json!({}), json!({"backend": "codex"})]
+        .into_iter()
+        .map(|more| bench.ask("HOLDIT", more).unwrap().id)
+        .collect();
+    let sessions: Vec<String> = ids
+        .iter()
+        .map(|id| bench.working(id).session_id.unwrap())
+        .collect();
+    bench.person_sets(&sessions[1], "preapproved");
+    // What its agent was in last is not what its threads were held to.
+    bench.person_sends(&bench.parent, "PLANIT");
+    assert!(wait_until(LIMIT, || bench.mode(&bench.parent) == "inspect"));
+    let parent = bench.state.get(&bench.parent).unwrap();
+    parent.stop();
+    assert!(wait_until(LIMIT, || parent.has_exited()));
+    let modes = || sessions.iter().map(|s| bench.mode(s)).collect::<Vec<_>>();
+    assert_eq!(modes(), ["edit", "preapproved", "edit"]);
+
+    bench.open(&bench.repo, PARENT, "ask");
+    bench.until(&ids[0], |d| d.mode == "ask");
+    assert_eq!(bench.now(&ids[0]).status, DelegationStatus::Working);
+    let stopped = bench.settled(&ids[2]);
+    assert_eq!(stopped.status, DelegationStatus::Stopped);
+    assert_eq!(stopped.error.as_deref(), Some(PARENT_LOWERED));
+    // The person had let it do more than its parent before.
+    assert_eq!(modes()[1], "preapproved");
+    assert_eq!(bench.now(&ids[1]).status, DelegationStatus::Working);
+}
+
+/// The lower mode met no running thread. One the person opens wider afterwards is
+/// theirs to widen, also when it works for its parent again.
+#[test]
+fn a_lower_mode_chosen_while_nothing_ran_is_not_held_against_a_thread_opened_later() {
+    let bench = Bench::with(quick(), "edit");
+    let id = bench.delegate("Look");
+    let d = bench.settled(&id);
+    let parent = bench.state.get(&bench.parent).unwrap();
+    parent.stop();
+    assert!(wait_until(LIMIT, || parent.has_exited()));
+    bench.open(&bench.repo, PARENT, "ask");
+    bench.pause();
+
+    let theirs = bench.open(Path::new(&d.worktree.unwrap()), &d.child_key, "edit");
+    message(&bench.host, &Asker::Person, &id, "HOLDIT", false).unwrap();
+    bench.working(&id);
+    bench.pause();
+    assert_eq!(bench.mode(&theirs), "edit");
+    assert_eq!(bench.now(&id).status, DelegationStatus::Working);
+}
+
+/// The person was told that the change was not confirmed. It is made all the same.
+#[test]
+fn a_lower_mode_the_parent_confirms_late_lowers_its_children() {
+    let bench = Bench::with(quick(), "edit");
+    let id = bench.delegate("HOLDIT");
+    let session = bench.working(&id).session_id.unwrap();
+    let late = bench.root.join("late");
+    std::fs::write(&late, "").unwrap();
+    let parent = bench.state.get(&bench.parent).unwrap();
+    let gave_up = parent
+        .set_mode_with_timeout("ask".into(), "default", Duration::from_millis(100))
+        .unwrap_err();
+    assert!(gave_up.contains("in time"), "{gave_up}");
+    assert_eq!(bench.mode(&session), "edit");
+    std::fs::remove_file(&late).unwrap();
+    bench.until(&id, |d| d.mode == "ask");
+    assert_eq!(bench.mode(&bench.parent), "ask");
+    assert_eq!(bench.now(&id).status, DelegationStatus::Working);
 }
 
 /// It was given less by the person. A message starts it again no wider.
@@ -1148,6 +1260,7 @@ fn an_answer_fits_the_mailbox_and_what_it_leaves_out_stays_unread() {
             symbols: Vec::new(),
             queue: Vec::new(),
             earlier: None,
+            on_its_way: None,
             sent_turn: None,
             busy: None,
             idle_since: None,
@@ -1286,6 +1399,65 @@ fn results_a_codex_parent_refuses_are_held_for_the_person() {
     std::fs::remove_file(&refuse).unwrap();
     assert!(wait_until(LIMIT, || deliver(&bench.host, &id).is_ok()));
     assert_eq!(bench.now(&id).delivery, DelegationDelivery::Delivered);
+}
+
+/// The person sends a child more while its result is on its way, and only then
+/// the parent's agent refuses that. The parent gets it with the next result,
+/// whether that is there by then or not.
+#[test]
+fn a_result_refused_after_the_child_was_sent_more_comes_with_the_next() {
+    for finished_again in [false, true] {
+        let bench = Bench::new();
+        let slow = bench.root.join("slow");
+        std::fs::write(&slow, "").unwrap();
+        std::fs::write(bench.root.join("refuse"), "").unwrap();
+        let id = bench.delegate("HOLDIT");
+        bench.working(&id);
+        let parent = bench.state.get(&bench.parent).unwrap();
+        parent.stop();
+        assert!(wait_until(LIMIT, || parent.has_exited()));
+        let codex = bench.open_with(&bench.repo, PARENT, "ask", "codex");
+        assert!(wait_until(LIMIT, || bench
+            .state
+            .summary(&codex)
+            .unwrap()
+            .conversation_id
+            .is_some()));
+        bench.release();
+        bench.until(&id, |d| d.delivery == DelegationDelivery::Delivered);
+        let more = if finished_again { "Look" } else { "ASKIT" };
+        message(&bench.host, &Asker::Person, &id, more, false).unwrap();
+        let d = match finished_again {
+            true => bench.settled(&id),
+            false => bench.until(&id, |d| d.status == DelegationStatus::NeedsYou),
+        };
+        assert!(!d.result.unwrap_or_default().contains("Released."));
+        std::fs::remove_file(&slow).unwrap();
+        assert!(wait_until(LIMIT, || {
+            let inner = lock(&bench.state.delegates.inner);
+            !inner.parents[PARENT].delivering
+        }));
+        let next = match finished_again {
+            true => "Did it.",
+            false => {
+                bench
+                    .state
+                    .get(&d.session_id.unwrap())
+                    .unwrap()
+                    .answer("r1", super::super::wire::Decision::Allow, None)
+                    .unwrap();
+                "Answered."
+            }
+        };
+        let d = bench.settled(&id);
+        let result = d.result.unwrap();
+        assert!(
+            result.contains("Released.") && result.ends_with(next),
+            "{finished_again}: {result}"
+        );
+        // Both are refused now, so they wait for the person.
+        bench.until(&id, |d| d.delivery == DelegationDelivery::Held);
+    }
 }
 
 // --- 7. Waking the parent ------------------------------------------------------
@@ -1885,6 +2057,8 @@ fn closing_the_app_starts_nothing_more() {
     super::super::stop_all(&bench.state);
     // Its files are free, and the board knows that it ended.
     assert_eq!((has("release"), has("end")), (1, 1));
+    // Not before the agents were stopped, which work on them until then.
+    assert_eq!(*lock(&bench.council.ran_at_release), [0]);
     assert_eq!(bench.live(), 0);
     bench.pause();
     assert_eq!(bench.live(), 0);
@@ -1900,6 +2074,34 @@ fn closing_the_app_starts_nothing_more() {
         .start_with_options(late, emit, bench.host.program.clone(), Some(&native()))
         .unwrap_err();
     assert_eq!(refused.message(), "Waylode is closing.");
+}
+
+/// Another process holds the claims when the app closes.
+#[test]
+fn claims_that_cannot_be_released_do_not_hold_up_the_exit() {
+    let bench = Bench::new();
+    let id = bench.ask("HOLDIT", json!({"files": ["a.txt"]})).unwrap().id;
+    bench.working(&id);
+    assert!(wait_until(LIMIT, || {
+        lock(&bench.state.delegates.inner).entries[0].busy.is_none()
+    }));
+    let theirs = lock(&bench.council.claims);
+    let (closed, closes) = std::sync::mpsc::channel();
+    let state = bench.state.clone();
+    let closing = std::thread::spawn(move || {
+        super::super::stop_all(&state);
+        let _ = closed.send(());
+    });
+    let limit = super::super::session::STOP_GRACE + super::super::RELEASE_WAIT;
+    let in_time = closes.recv_timeout(limit + Duration::from_secs(10));
+    let running = bench.live();
+    let released = bench.council.count("release");
+    drop(theirs);
+    assert!(in_time.is_ok(), "the exit waits for another process");
+    assert_eq!((running, released), (0, 0));
+    closing.join().unwrap();
+    // It still goes on for as long as there is a process.
+    assert!(wait_until(LIMIT, || bench.council.count("end") == 1));
 }
 
 // --- Who may touch what -------------------------------------------------------------
