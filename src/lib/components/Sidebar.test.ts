@@ -371,7 +371,7 @@ describe("Sidebar quick actions", () => {
 
 describe("Sidebar pull and push options", () => {
   it("opens the lazily loaded menu for the checked-out branch and closes it on a repository switch", () => {
-    expect(source).toContain("let isDiverged = $derived(aheadCount > 0 && behindCount > 0);");
+    expect(source).toContain("{#if currentBranchInfo}");
     expect(source).toContain("load={loadSidebarPushMenu}");
     expect(source).toContain("branch: currentBranchInfo,");
     const scope = source.slice(source.indexOf("repoScope(\n"));

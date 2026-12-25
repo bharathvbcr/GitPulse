@@ -309,12 +309,19 @@ pub async fn cmd_pull(
     remote: Option<String>,
     branch: Option<String>,
     rebase: Option<bool>,
+    ff_only: Option<bool>,
+    autostash: Option<bool>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // A pull merges or rebases into the working tree, which is what the
         // write gate exists to protect. Judged argv is the executed argv:
         // GitWriter::plan_pull is the single planner.
-        let args = GitWriter::plan_pull(&repo_path, remote.as_deref(), branch.as_deref(), rebase)?;
+        let options = PullOptions {
+            rebase,
+            ff_only: ff_only.unwrap_or(false),
+            autostash: autostash.unwrap_or(false),
+        };
+        let args = GitWriter::plan_pull(&repo_path, remote.as_deref(), branch.as_deref(), options)?;
         let argv: Vec<&str> = std::iter::once("git")
             .chain(args.iter().map(String::as_str))
             .collect();

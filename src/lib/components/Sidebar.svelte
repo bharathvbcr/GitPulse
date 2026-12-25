@@ -440,8 +440,6 @@
   );
   let aheadCount = $derived(currentBranchInfo?.ahead_count ?? 0);
   let behindCount = $derived(currentBranchInfo?.behind_count ?? 0);
-  /** Neither side contains the other, so a plain push is refused: after an amend, rebase or restack. */
-  let isDiverged = $derived(aheadCount > 0 && behindCount > 0);
 
   // A second press would not be refused, only queued behind the first and run
   // again, so each button is off while its own operation runs here.
@@ -828,7 +826,7 @@
             <ArrowUpFromLine size={13} class="shrink-0" />
             <span class="@max-[279px]/actions:hidden">Push</span>
           </button>
-          {#if isDiverged}
+          {#if currentBranchInfo}
             <button
               bind:this={pushMenuTrigger}
               type="button"

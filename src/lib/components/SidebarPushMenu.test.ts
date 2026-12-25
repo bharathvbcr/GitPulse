@@ -34,6 +34,27 @@ describe("SidebarPushMenu", () => {
     expect(compile(source, { generate: "client", filename: "SidebarPushMenu.svelte" }).warnings).toEqual([]);
   });
 
+  it("offers each pull by what it does", () => {
+    for (const [label, call] of [
+      ["Pull (fast-forward only)", "pull(undefined, { ffOnly: true })"],
+      ["Pull (rebase)", "pull(true)"],
+      ["Pull (autostash)", "pull(undefined, { autostash: true })"],
+    ]) {
+      row(branch(), label);
+      expect(source.slice(0, source.indexOf(`<span>${label}</span>`)).lastIndexOf(call)).toBeGreaterThan(
+        source.slice(0, source.indexOf(`<span>${label}</span>`)).lastIndexOf("<button"),
+      );
+    }
+  });
+
+  it("offers a push to each remote only when there is more than one, and names the branch with it", () => {
+    expect(source).toContain("list.remotes.length > 1");
+    expect(source).toContain("{#each remotes as remote (remote)}");
+    expect(source).toContain("await repoStore.push(remote, name)");
+    // A list that could not be read is said, not shown as "one remote".
+    expect(source).toContain("Couldn't list the remotes.");
+  });
+
   it("offers the force push for a diverged branch and says what it replaces", () => {
     const html = row(branch(), "Force push…");
     expect(html).not.toMatch(/\sdisabled(=|\s|>)/);

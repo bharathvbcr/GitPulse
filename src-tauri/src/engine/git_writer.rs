@@ -601,6 +601,25 @@ fn first_few(paths: &[&str]) -> String {
     text
 }
 
+/// How a pull joins the two histories. The default leaves it all to git's own
+/// settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PullOptions {
+    /// `Some(true)` rebases local commits onto the upstream, `Some(false)`
+    /// merges, `None` leaves it to `pull.rebase`.
+    pub rebase: Option<bool>,
+    /// Moves the branch forward or refuses; never merges or rebases.
+    pub ff_only: bool,
+    /// Sets uncommitted changes aside for the pull and puts them back after it.
+    pub autostash: bool,
+}
+
+/// Ends the output of a pull that could not put the changes it set aside back.
+/// Git says so only on stderr and still exits with success. The interface shows
+/// this sentence (`AUTOSTASH_KEPT` in `src/lib/repos/pullOptions.ts`).
+const AUTOSTASH_KEPT: &str = "Pulled, but your uncommitted changes conflict with what came in. \
+     They are kept in the Stash list.";
+
 /// The command an autostash setting is read for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Autostash {
@@ -4484,20 +4503,24 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     /// Git's arguments (no program) for a pull. Shared by the gate and
-    /// [`Self::pull`]. `rebase`: `Some(true)` rebases local commits onto the
-    /// upstream, `Some(false)` merges, `None` leaves it to `pull.rebase`.
-    /// A branch is only named after a remote; git reads a lone word as the
-    /// remote, so a branch without one is dropped rather than misread.
+    /// [`Self::pull`]. A branch is only named after a remote; git reads a lone
+    /// word as the remote, so a branch without one is dropped rather than misread.
     pub fn pull_argv<'a>(
         remote: Option<&'a str>,
         branch: Option<&'a str>,
-        rebase: Option<bool>,
+        options: PullOptions,
     ) -> Vec<&'a str> {
         let mut argv = vec!["pull"];
-        match rebase {
+        if options.ff_only {
+            argv.push("--ff-only");
+        }
+        match options.rebase {
             Some(true) => argv.push("--rebase"),
             Some(false) => argv.push("--no-rebase"),
             None => {}
+        }
+        if options.autostash {
+            argv.push("--autostash");
         }
         if let Some(remote) = remote {
             argv.push(remote);
@@ -4517,8 +4540,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         remote: Option<&str>,
         branch: Option<&str>,
-        rebase: Option<bool>,
+        options: PullOptions,
     ) -> Result<Vec<String>, CommandError> {
+        if options.ff_only && options.rebase.is_some() {
+            return Err(
+                "A fast-forward only pull neither rebases nor merges, so it can't be combined \
+                 with either."
+                    .into(),
+            );
+        }
         let repo = validate_repo(repo_path)?;
         if let Some(remote) = remote {
             crate::engine::remotes::require_configured(&repo, remote)?;
@@ -4531,7 +4561,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 return plan_branch_fast_forward(&repo, name);
             }
         }
-        Ok(Self::pull_argv(remote, branch, rebase)
+        Ok(Self::pull_argv(remote, branch, options)
             .into_iter()
             .map(String::from)
             .collect())
@@ -4541,11 +4571,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         remote: Option<&str>,
         branch: Option<&str>,
-        rebase: Option<bool>,
+        options: PullOptions,
     ) -> Result<String, CommandError> {
         Self::pull_planned(
             repo_path,
-            &Self::plan_pull(repo_path, remote, branch, rebase)?,
+            &Self::plan_pull(repo_path, remote, branch, options)?,
         )
     }
 
@@ -4560,6 +4590,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !autostash_is_on(repo, how)? {
             return Ok(());
         }
+        Self::refuse_stash_loss(repo, nothing)
+    }
+
+    /// [`Self::refuse_autostash_loss`] where a stash is made whatever is set.
+    fn refuse_stash_loss(repo: &Path, nothing: &str) -> Result<(), CommandError> {
         // A stash made on the way lands on what a symbolic list points at.
         crate::engine::stash::refuse_symbolic_list(repo)
             .map_err(|e| e.wrap(|why| format!("{nothing}. Autostash is on. {why}")))?;
@@ -4576,7 +4611,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock.lock()?;
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        if args.first() == Some(&"pull") {
+        let pulls = args.first() == Some(&"pull");
+        let autostash = pulls && args.contains(&"--autostash");
+        if pulls {
             // A pull that does not fast-forward records a merge or replays local
             // commits, and either one writes the configured identity.
             Self::refuse_fixture_identity(&repo, false)?;
@@ -4585,9 +4622,30 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 "--no-rebase" => Some(false),
                 _ => None,
             });
-            Self::refuse_autostash_loss(&repo, Autostash::Pull { rebase }, "Nothing was pulled")?;
+            if autostash {
+                Self::refuse_stash_loss(&repo, "Nothing was pulled")?;
+            } else {
+                Self::refuse_autostash_loss(
+                    &repo,
+                    Autostash::Pull { rebase },
+                    "Nothing was pulled",
+                )?;
+            }
         }
-        git_text_network(&repo, &args).map_err(explain_remote_failure)
+        let stashed_before = if autostash {
+            crate::engine::stash::tip(&repo)?
+        } else {
+            None
+        };
+        let mut output = git_text_network(&repo, &args).map_err(explain_remote_failure)?;
+        // An autostash that applied cleanly leaves no entry behind.
+        if autostash && crate::engine::stash::tip(&repo).is_ok_and(|now| now != stashed_before) {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(AUTOSTASH_KEPT);
+        }
+        Ok(output)
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -9796,7 +9854,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some("origin"),
             Some("main"),
-            None,
+            PullOptions::default(),
         )
         .expect_err("pull must refuse the fixture identity");
         assert!(
@@ -12964,7 +13022,7 @@ mod tests {
                 (
                     "pull",
                     forced("pull", &|| {
-                        GitWriter::pull(&path, Some(target), Some("main"), None)
+                        GitWriter::pull(&path, Some(target), Some("main"), PullOptions::default())
                     }),
                 ),
                 (
@@ -14430,22 +14488,117 @@ mod tests {
         assert_eq!(refused, "policy: no");
     }
 
+    fn rebase(yes: bool) -> PullOptions {
+        PullOptions {
+            rebase: Some(yes),
+            ..PullOptions::default()
+        }
+    }
+
     #[test]
     fn pull_argv_names_the_rebase_choice_and_never_a_branch_without_a_remote() {
-        assert_eq!(GitWriter::pull_argv(None, None, None), ["pull"]);
         assert_eq!(
-            GitWriter::pull_argv(None, None, Some(true)),
+            GitWriter::pull_argv(None, None, PullOptions::default()),
+            ["pull"]
+        );
+        assert_eq!(
+            GitWriter::pull_argv(None, None, rebase(true)),
             ["pull", "--rebase"]
         );
         assert_eq!(
-            GitWriter::pull_argv(Some("origin"), Some("main"), Some(false)),
+            GitWriter::pull_argv(Some("origin"), Some("main"), rebase(false)),
             ["pull", "--no-rebase", "origin", "main"]
         );
         assert_eq!(
-            GitWriter::pull_argv(None, Some("main"), None),
+            GitWriter::pull_argv(None, Some("main"), PullOptions::default()),
             ["pull"],
             "git would read a lone branch as a remote"
         );
+    }
+
+    #[test]
+    fn a_pull_plan_carries_ff_only_and_autostash_and_refuses_ff_only_with_a_strategy() {
+        let dir = init_repo_with_commit();
+        git_ok(dir.path(), &["remote", "add", "origin", "/nonexistent/o"]);
+        let path = repo_path(&dir);
+        let ff_only = PullOptions {
+            ff_only: true,
+            autostash: true,
+            ..PullOptions::default()
+        };
+        assert_eq!(
+            GitWriter::plan_pull(&path, Some("origin"), Some("main"), ff_only).unwrap(),
+            ["pull", "--ff-only", "--autostash", "origin", "main"]
+        );
+        let autostash = PullOptions {
+            autostash: true,
+            ..rebase(true)
+        };
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, None, autostash).unwrap(),
+            ["pull", "--rebase", "--autostash"]
+        );
+        for yes in [true, false] {
+            let both = PullOptions {
+                ff_only: true,
+                ..rebase(yes)
+            };
+            let err = GitWriter::plan_pull(&path, None, None, both).unwrap_err();
+            assert!(
+                err.message().contains("fast-forward only"),
+                "{}",
+                err.message()
+            );
+        }
+    }
+
+    #[test]
+    fn a_fast_forward_only_pull_refuses_a_diverged_branch_and_moves_a_plain_one() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+        // It holds whatever the person's own settings say.
+        git_ok(local.path(), &["config", "pull.rebase", "true"]);
+        let ff_only = PullOptions {
+            ff_only: true,
+            ..PullOptions::default()
+        };
+        let head = || git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
+        let mine = head();
+        assert!(GitWriter::pull(&path, None, None, ff_only).is_err());
+        assert_eq!(head(), mine, "a diverged branch must not move");
+
+        git_ok(local.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+        GitWriter::pull(&path, None, None, ff_only).unwrap();
+        assert!(local.path().join("theirs.txt").exists());
+        assert_eq!(parents_of_head(&local), 1);
+    }
+
+    /// Git exits with success when the changes it set aside do not go back.
+    #[test]
+    fn an_autostash_pull_puts_changes_back_or_says_that_they_are_in_the_stash() {
+        for conflicting in [false, true] {
+            let (local, _origin) = diverged_clone();
+            let path = repo_path(&local);
+            git_ok(local.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+            let name = if conflicting { "theirs.txt" } else { "own.txt" };
+            std::fs::write(local.path().join(name), "not committed\n").unwrap();
+            git_ok(local.path(), &["add", name]);
+
+            let options = PullOptions {
+                ff_only: true,
+                autostash: true,
+                ..PullOptions::default()
+            };
+            let output = GitWriter::pull(&path, None, None, options).unwrap();
+            assert_eq!(output.ends_with(AUTOSTASH_KEPT), conflicting, "{output}");
+            let stashes = git_text(local.path(), &["stash", "list"]).unwrap();
+            assert_eq!(stashes.lines().count(), usize::from(conflicting));
+            assert_eq!(parents_of_head(&local), 1);
+            if !conflicting {
+                let text = std::fs::read_to_string(local.path().join(name)).unwrap();
+                assert_eq!(text.trim_end(), "not committed");
+            }
+        }
     }
 
     /// `local` is a clone of a bare `origin`; `other` pushed one commit there.
@@ -14493,14 +14646,14 @@ mod tests {
         let head = git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
 
         assert_eq!(
-            GitWriter::plan_pull(&path, None, Some(trunk), None).unwrap(),
+            GitWriter::plan_pull(&path, None, Some(trunk), PullOptions::default()).unwrap(),
             [
                 "fetch".to_string(),
                 "origin".to_string(),
                 format!("refs/heads/{trunk}:refs/heads/{trunk}"),
             ]
         );
-        GitWriter::pull(&path, None, Some(trunk), None).unwrap();
+        GitWriter::pull(&path, None, Some(trunk), PullOptions::default()).unwrap();
         let rev = |name: &str| git_text(local.path(), &["rev-parse", name]).unwrap();
         assert_eq!(rev(trunk), rev(&format!("refs/remotes/origin/{trunk}")));
         assert_eq!(rev("HEAD"), head, "HEAD must not move");
@@ -14508,14 +14661,15 @@ mod tests {
 
         // Diverged: refused, not forced. No upstream: refused, not guessed.
         git_ok(local.path(), &["branch", "-f", trunk, "mine-kept"]);
-        assert!(GitWriter::pull(&path, None, Some(trunk), None).is_err());
+        assert!(GitWriter::pull(&path, None, Some(trunk), PullOptions::default()).is_err());
         assert_eq!(rev(trunk), rev("mine-kept"));
-        let err = GitWriter::plan_pull(&path, None, Some("mine-kept"), None).unwrap_err();
+        let err = GitWriter::plan_pull(&path, None, Some("mine-kept"), PullOptions::default())
+            .unwrap_err();
         assert!(err.message().contains("no upstream"), "{}", err.message());
 
         // The checked-out branch still takes git's own pull.
         assert_eq!(
-            GitWriter::plan_pull(&path, None, Some("work"), None).unwrap(),
+            GitWriter::plan_pull(&path, None, Some("work"), PullOptions::default()).unwrap(),
             ["pull"]
         );
     }
@@ -14538,13 +14692,19 @@ mod tests {
         );
         let before = git_text(&other, &["rev-parse", "HEAD"]).unwrap();
 
-        let err = GitWriter::pull(&path, None, Some(trunk), None).unwrap_err();
+        let err = GitWriter::pull(&path, None, Some(trunk), PullOptions::default()).unwrap_err();
         assert!(err.message().contains("checked out"), "{}", err.message());
         assert_eq!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
         assert_eq!(git_text(&other, &["status", "--porcelain"]).unwrap(), "");
 
         // There it is an ordinary pull.
-        GitWriter::pull(other.to_str().unwrap(), None, Some(trunk), None).unwrap();
+        GitWriter::pull(
+            other.to_str().unwrap(),
+            None,
+            Some(trunk),
+            PullOptions::default(),
+        )
+        .unwrap();
         assert_ne!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
     }
 
@@ -14558,7 +14718,7 @@ mod tests {
             GitWriter::pull_rebase_config(&repo_path(&local)).unwrap(),
             None
         );
-        GitWriter::pull(&repo_path(&local), None, None, Some(true)).unwrap();
+        GitWriter::pull(&repo_path(&local), None, None, rebase(true)).unwrap();
         assert_eq!(parents_of_head(&local), 1, "rebased, not merged");
         let log = git_text(local.path(), &["log", "--format=%s", "-3"]).unwrap();
         assert_eq!(log.lines().collect::<Vec<_>>(), ["mine", "theirs", "init"]);

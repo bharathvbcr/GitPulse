@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { AUTOSTASH_KEPT } from "../../repos/pullOptions";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { get, writable } from "svelte/store";
 import { IpcError } from "../../ipc/invoke";
@@ -6406,6 +6407,44 @@ describe("a push the secret scan refused", () => {
     const offer = source.slice(source.indexOf("function offerPushPastSecretScan"), source.indexOf("function repoFacts"));
     expect(offer).toContain('label: "Push anyway"');
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
+  });
+});
+
+describe("repoStore.pull options", () => {
+  afterEach(() => toastStore.clear());
+
+  it("sends only the flags that were asked for", async () => {
+    const calls: unknown[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_pull: async (_cmd, args) => {
+          calls.push(args);
+          return { policy: null, output: "" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.pull();
+    await store.pull(undefined, undefined, undefined, undefined, { ffOnly: true });
+    await store.pull(undefined, undefined, true, undefined, { autostash: true });
+    expect(calls).toEqual([
+      { repoPath: "/r/a" },
+      { repoPath: "/r/a", ffOnly: true },
+      { repoPath: "/r/a", rebase: true, autostash: true },
+    ]);
+  });
+
+  it("says so when the changes an autostash set aside did not go back", async () => {
+    let output = "Fast-forward\n";
+    const { store } = makeStore(makeInvoke({ cmd_pull: async () => ({ policy: null, output }) as never }));
+    await store.openRepo("/r/a");
+    const pull = () => store.pull(undefined, undefined, undefined, undefined, { autostash: true });
+    expect((await pull()).ok).toBe(true);
+    expect(get(toastStore)).toEqual([]);
+
+    output += AUTOSTASH_KEPT;
+    expect((await pull()).ok).toBe(true);
+    expect(get(toastStore).map((t) => [t.kind, t.message])).toEqual([["warning", AUTOSTASH_KEPT]]);
   });
 });
 

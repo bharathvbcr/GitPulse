@@ -2,11 +2,13 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import ArrowDownToLine from "@lucide/svelte/icons/arrow-down-to-line";
+  import ArrowUpFromLine from "@lucide/svelte/icons/arrow-up-from-line";
   import { confirmForcePush, planForcePush, type ForcePushBranch } from "../branches/forcePush";
   import { portal } from "../dom/portal";
+  import type { PullOptions } from "../repos/pullOptions";
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { LAYERS } from "../ui/layers";
@@ -26,9 +28,25 @@
 
   const plan = $derived(planForcePush(branch));
 
+  /** Offered only where there is a choice: with one remote the plain Push already goes to it. */
+  let remotes = $state<string[]>([]);
+  let remotesFailed = $state(false);
+
+  onMount(() => {
+    repoStore.listRemotes().then(
+      (list) => {
+        remotes = list.remotes.length > 1 ? list.remotes.map((remote) => remote.name) : [];
+      },
+      () => {
+        remotesFailed = true;
+      },
+    );
+  });
+
   const dismissal = $derived<PopoverOptions>({
     anchor: { kind: "element", element: anchor, gap: 4, align: "end" },
     inset: 8,
+    revision: `${remotes.length}:${remotesFailed}`,
     dismiss: {
       inside: "[data-sidebar-push-menu], [data-sidebar-push-trigger]",
       scroll: true,
@@ -38,7 +56,7 @@
     onDismiss: () => onClose(),
   });
 
-  // Its trigger can go away under it (the branch stops diverging, the sidebar
+  // Its trigger can go away under it (HEAD is detached, the sidebar
   // collapses); left open, the menu would come back with the trigger.
   onDestroy(() => onClose());
 
@@ -49,9 +67,14 @@
     if (outcome) reportFailure(outcome, "Couldn't force push the branch");
   }
 
-  async function pullRebase() {
+  async function pull(rebase?: boolean, options?: PullOptions) {
     onClose();
-    reportFailure(await repoStore.pull(undefined, undefined, true), "Couldn't pull");
+    reportFailure(await repoStore.pull(undefined, undefined, rebase, undefined, options), "Couldn't pull");
+  }
+
+  async function pushTo(remote: string, name: string) {
+    onClose();
+    reportFailure(await repoStore.push(remote, name), `Couldn't push to ${remote}`);
   }
 </script>
 
@@ -66,11 +89,55 @@
   aria-label="Pull and push options"
   tabindex="-1"
 >
-  <button type="button" role="menuitem" class="gp-menu-item" onclick={() => void pullRebase()}>
+  <button
+    type="button"
+    role="menuitem"
+    class="gp-menu-item"
+    title="Move the branch forward, or stop if it has diverged from its upstream"
+    onclick={() => void pull(undefined, { ffOnly: true })}
+  >
+    <ArrowDownToLine size={13} />
+    <span>Pull (fast-forward only)</span>
+  </button>
+  <button
+    type="button"
+    role="menuitem"
+    class="gp-menu-item"
+    title="Replay your unpushed commits on top of the upstream"
+    onclick={() => void pull(true)}
+  >
     <ArrowDownToLine size={13} />
     <span>Pull (rebase)</span>
   </button>
+  <button
+    type="button"
+    role="menuitem"
+    class="gp-menu-item"
+    title="Set uncommitted changes aside, pull, then put them back"
+    onclick={() => void pull(undefined, { autostash: true })}
+  >
+    <ArrowDownToLine size={13} />
+    <span>Pull (autostash)</span>
+  </button>
   <div class="gp-menu-sep" role="separator"></div>
+  {#if branch}
+    {@const name = branch.name}
+    {#each remotes as remote (remote)}
+      <button
+        type="button"
+        role="menuitem"
+        class="gp-menu-item"
+        title={`Push ${name} to ${remote}`}
+        onclick={() => void pushTo(remote, name)}
+      >
+        <ArrowUpFromLine size={13} />
+        <span class="min-w-0 truncate">Push to {remote}</span>
+      </button>
+    {/each}
+  {/if}
+  {#if remotesFailed}
+    <p class="px-2.5 py-1.5 text-meta text-textMuted">Couldn't list the remotes.</p>
+  {/if}
   <button
     type="button"
     role="menuitem"

@@ -82,6 +82,7 @@ import {
 import { shallowRecordListEqual } from "../repos/statusPoll";
 import { readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence } from "../runtime/loadCadence";
+import { AUTOSTASH_KEPT, type PullOptions } from "../repos/pullOptions";
 import { parsePruneTagsPreview, parseRemoteList, type FetchOptions, type PruneTagsPreview, type RemoteChange, type RemoteInfo } from "../repos/remotes";
 export type { FetchOptions };
 import { parseConfigEntries, type ConfigEntry, type ConfigScope } from "../repos/repoConfig";
@@ -787,7 +788,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   /** A person stopped the fetch, pull or push: a notice, never a fault. */
   const remoteCancelled = (err: unknown) => ipcErrorKind(err) === "remote_cancelled";
 
-  function noteRemoteCancelled(what: string, outcome: MutationOutcome): MutationOutcome {
+  function noteRemoteCancelled<T>(what: string, outcome: MutationOutcome<T>): MutationOutcome<T> {
     if (outcome.ok || !remoteCancelled(outcome.cause)) return outcome;
     toastStore.info(`${what} cancelled.`);
     return { ...outcome, surfaced: true };
@@ -1731,14 +1732,20 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       branch?: string,
       rebase?: boolean,
       target?: MutationTarget | null,
-    ) =>
-      noteRemoteCancelled("Pull", await runMutating(
+      options: PullOptions = {},
+    ): Promise<MutationOutcome<string>> => {
+      const outcome = await runMutating<string>(
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
         (path) =>
-          invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }).then(dropGitHubContext(path)),
+          invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase, ...options }).then(dropGitHubContext(path)),
         { target, expected: remoteCancelled },
-      )),
+      );
+      if (outcome.ok && options.autostash && outcome.output?.endsWith(AUTOSTASH_KEPT)) {
+        toastStore.warning(AUTOSTASH_KEPT, undefined, 0);
+      }
+      return noteRemoteCancelled("Pull", outcome);
+    },
     pullRebaseConfig: async (): Promise<string | null> => {
       const session = activeSession();
       if (!session) return null;

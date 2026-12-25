@@ -71,6 +71,23 @@ describe("palette commands that hand off to the stores and views", () => {
     expect(pull).toHaveBeenCalledWith(undefined, undefined, true, { tabId: "tab-1", path: "/repo" });
   });
 
+  it("calls a pull fast-forward only when it is one", async () => {
+    const pull = vi.spyOn(repoStore, "pull").mockResolvedValue(undefined as never);
+    const target = { tabId: "tab-1", path: "/repo" };
+    const plain = find(ready(), "pull");
+    expect(plain.label).toBe("Pull");
+    await plain.action();
+    expect(pull).toHaveBeenLastCalledWith(undefined, undefined, undefined, target);
+
+    const ffOnly = find(ready(), "pull-ff-only");
+    expect(ffOnly.label).toBe("Pull (fast-forward only)");
+    await ffOnly.action();
+    expect(pull).toHaveBeenLastCalledWith(undefined, undefined, undefined, target, { ffOnly: true });
+
+    await find(ready(), "pull-autostash").action();
+    expect(pull).toHaveBeenLastCalledWith(undefined, undefined, undefined, target, { autostash: true });
+  });
+
   it("force pushes only a diverged branch, after a confirmation, naming its remote and branch", async () => {
     const push = vi.spyOn(repoStore, "push").mockResolvedValue({ ok: true });
     const on = (name: string, behind_count: number, is_default = false) =>
