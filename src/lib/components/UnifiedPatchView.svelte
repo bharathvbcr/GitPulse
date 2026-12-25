@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
@@ -44,6 +45,8 @@
     side: ReviewCommentSide;
     snippet: string;
     rowKey: string;
+    /** `draftScopeKey` when it was opened: its line number means nothing in another. */
+    scopeKey: string | undefined;
   }
 
   let draftAnchor = $state<DraftAnchor | null>(null);
@@ -51,9 +54,9 @@
   let hydratedDraftKey: string | null = null;
 
   function anchorDraftKey(anchor: DraftAnchor | null): string | null {
-    if (!anchor || !draftScopeKey) return null;
+    if (!anchor?.scopeKey) return null;
     return diffCommentDraftKey(
-      draftScopeKey,
+      anchor.scopeKey,
       anchor.filePath,
       anchor.side,
       anchor.lineNumber,
@@ -73,7 +76,8 @@
     }
   });
 
-  async function openDraftAnchor(next: DraftAnchor): Promise<void> {
+  async function openDraftAnchor(opened: Omit<DraftAnchor, "scopeKey">): Promise<void> {
+    const next: DraftAnchor = { ...opened, scopeKey: draftScopeKey };
     if (draftAnchor?.rowKey === next.rowKey) return;
     if (draftAnchor && draftNote.trim().length > 0) {
       const ok = await confirmDiscardDraft({
@@ -82,7 +86,7 @@
         message: "Discard your unsaved comment on the current line to comment on another line?",
         confirmLabel: "Discard and switch",
       });
-      if (!ok) return;
+      if (!ok || next.scopeKey !== draftScopeKey) return;
       const prevKey = anchorDraftKey(draftAnchor);
       if (prevKey) composerDraftStore.delete(prevKey);
     }
@@ -91,6 +95,17 @@
     draftAnchor = next;
     draftNote = nextKey ? (composerDraftStore.get<DiffCommentDraft>(nextKey)?.note ?? "") : "";
   }
+
+  $effect(() => {
+    const scope = draftScopeKey;
+    untrack(() => {
+      if (!draftAnchor || draftAnchor.scopeKey === scope) return;
+      // The note itself stays in the draft store, under the scope it was written in.
+      hydratedDraftKey = null;
+      draftAnchor = null;
+      draftNote = "";
+    });
+  });
 
   async function closeDraftAnchor(): Promise<void> {
     const ok = await confirmDiscardDraft({

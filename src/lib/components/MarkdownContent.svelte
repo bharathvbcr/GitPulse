@@ -15,6 +15,8 @@
   import { openExternal } from "../desktop/openExternal";
   import { copyText } from "../desktop/clipboard";
   import { openLinkFromNote } from "../files/openNoteFile";
+  import type { KnownPullRequests } from "../github/pullRequestRefs";
+  import { formatError } from "../ui/formatError";
   import type { NoteFileHost } from "../files/pendingAnchor";
   import {
     findFragmentTarget,
@@ -27,12 +29,15 @@
   let {
     html,
     note = null,
+    pullRequests = null,
     class: className = "",
     onOpenFile = undefined,
   }: {
     html: string;
     /** Where the note lives; `null` for text that is not a file. */
     note?: MarkdownNote | null;
+    /** The pull requests the text may name; `null` leaves `#12` as text. */
+    pullRequests?: KnownPullRequests | null;
     class?: string;
     /**
      * Opens another file of the note's checkout in the pane showing the note;
@@ -44,7 +49,7 @@
 
   let container: HTMLDivElement | undefined = $state();
   let notice = $state<string | null>(null);
-  const prepared = $derived(prepareRenderedMarkdown(html, note));
+  const prepared = $derived(prepareRenderedMarkdown(html, note, pullRequests));
 
   /** Counts link clicks and documents, so a late answer cannot open a file or speak for an earlier one. */
   let opening = 0;
@@ -78,6 +83,18 @@
     if (refusal && wanted()) notice = refusal;
   }
 
+  async function openPullRequest(number: number, target: { repoPath: string; url: string }) {
+    const ticket = ++opening;
+    try {
+      // Loaded on the click: it brings the repository's navigation, which text
+      // that names no pull request never needs.
+      const door = await import("../github/openPullRequest");
+      if (ticket === opening) await door.openPullRequest(number, target);
+    } catch (error) {
+      if (ticket === opening) notice = `Couldn't open pull request #${number}. ${formatError(error)}`;
+    }
+  }
+
   function onActivate(event: MouseEvent) {
     // Middle click would open a link in a new webview window; claim it too.
     if (event.type === "auxclick" && event.button !== 1) return;
@@ -88,6 +105,7 @@
       note,
       openExternal,
       openFile: (path, fragment, at) => void openFile(path, fragment, at),
+      openPullRequest: (number, target) => void openPullRequest(number, target),
       copy: copyText,
       report: (message) => (notice = message),
     });

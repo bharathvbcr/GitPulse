@@ -6,6 +6,8 @@
   import { get } from "svelte/store";
   import { graphStore } from "../stores/graphStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { commitPullRequest, commitPullRequestLine } from "../github/commitPullRequest";
+  import { currentPullRequests } from "../github/currentPullRequests";
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
   import { filterStore } from "../stores/filterStore";
   import { themeStore } from "../stores/themeStore";
@@ -304,6 +306,8 @@
         `${which} outside the loaded history${$graphStore.hasMore ? "; load older history to follow it" : ""}.`,
       );
     }
+    const pullRequest = commitPullRequest($currentPullRequests.read, row.id, row.summary);
+    if (pullRequest) parts.push(`${commitPullRequestLine(pullRequest).replace(/\.$/, "")}.`);
     const count = authorCountFor(row);
     if (count !== null && count > 0) {
       parts.push(`${count} ${count === 1 ? "commit" : "commits"} by this author in the loaded history.`);
@@ -1296,6 +1300,7 @@
         authorCommitCount={authorCountFor(tooltipRow)}
         mainlineName={$graphStore.mainlineName}
         hasMore={$graphStore.hasMore}
+        pullRequest={commitPullRequest($currentPullRequests.read, tooltipRow.id, tooltipRow.summary)}
       />
     </div>
   {/if}

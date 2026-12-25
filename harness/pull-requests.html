@@ -24,14 +24,79 @@
 
       const HEAD = "c".repeat(40);
       const LONG_BODY = "word ".repeat(40);
+      const PUSHED = "d".repeat(40);
+      /** Heads that moved: what the next read of the number answers. */
+      const heads = {};
+      const checkRun = (id, name, bucket) => ({
+        name, status: "COMPLETED", conclusion: bucket === "pass" ? "SUCCESS" : "FAILURE", check_run_id: id,
+        details_url: `https://github.com/acme/gitpulse/runs/${id}`, workflow_name: "CI", bucket,
+      });
       const detail = number => ({
         number, title: number === 7 ? "Add search" : `PR ${number}`, state: number === 9 ? "CLOSED" : "OPEN",
         url: `https://github.com/acme/gitpulse/pull/${number}`, is_draft: number === 8, author: "ada",
-        head_ref: "feat/search", base_ref: "main", head_oid: HEAD,
-        body: number === 8 ? LONG_BODY : number === 9 ? "" : "Adds repository search.", body_truncated: number === 8,
+        head_ref: "feat/search", base_ref: "main", head_oid: heads[number] ?? HEAD,
+        body: number === 8 ? LONG_BODY : number === 9 ? "" : number === 11 ? "Line.\n\n".repeat(60) : "Adds **repository search.**", body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
         review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
+        created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-02T00:00:00Z",
+        checks: number === 7 ? [checkRun(1, "lint", "pass"), checkRun(2, "test", "fail"), checkRun(3, "build", "fail"), checkRun(4, "docs", "pass")] : [],
       });
+      const say = (id, author, body, created_at, more = {}) => ({
+        id, author, author_association: "MEMBER", body, body_truncated: false, created_at, edited: false,
+        minimized_reason: "", url: `https://github.com/acme/gitpulse/pull/7#issuecomment-${id}`, ...more,
+      });
+      const judge = (id, author, state, body, submitted_at) => ({
+        id, author, state, body, body_truncated: false, submitted_at, commit_oid: HEAD, url: `https://github.com/acme/gitpulse/pull/7#review-${id}`,
+      });
+      const reply = (id, author, body) => ({ id, author, body, body_truncated: false, created_at: "2026-12-03T00:00:00Z", url: "" });
+      const thread = (id, line, more = {}) => ({
+        id, path: "src/search.ts", line, start_line: null, resolved: false, outdated: false, resolved_by: "",
+        diff_hunk: "@@ -1,2 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 3;",
+        comments: [reply(`${id}-1`, "bea", `Why ${id}?`)], comments_total: 1, ...more,
+      });
+      const talk = (number, more = {}) => {
+        const it = { available: true, number, comments: [], reviews: [], threads: [], truncated: false, partial_sections: [], error: null, ...more };
+        return {
+          comments_total: it.comments.length, reviews_total: it.reviews.length, threads_total: it.threads.length,
+          unresolved_threads: it.threads.filter(row => !row.resolved).length, ...it,
+        };
+      };
+      const FULL_TALK = () => talk(7, {
+        comments: [
+          ...Array.from({ length: 24 }, (_, i) => say(`old${i}`, "bot", `Early note ${i}`, `2026-11-01T00:${String(i).padStart(2, "0")}:00Z`)),
+          say("c1", "cleo", "Looks **good** to me", "2026-12-04T00:00:00Z"),
+          say("c2", "troll", "Buy my things", "2026-12-05T00:00:00Z", { minimized_reason: "SPAM" }),
+        ],
+        reviews: [
+          judge("r1", "bea", "COMMENTED", "", "2026-12-03T00:00:00Z"),
+          judge("r2", "bea", "CHANGES_REQUESTED", "Please handle empty input", "2026-12-03T12:00:00Z"),
+        ],
+        threads: [thread("open", 12), thread("done", 3, { resolved: true, resolved_by: "ada" })],
+        comments_total: 90,
+      });
+      /** Conversation reads by number, in order; the last answer repeats. */
+      const talks = {
+        7: [FULL_TALK],
+        8: [() => talk(8, { partial_sections: ["threads"], error: "GitHub refused the threads" })],
+        9: [() => talk(9)],
+        10: [
+          () => { throw new Error("gh: HTTP 502 from api.github.com"); },
+          () => talk(10, { available: false, error: "Bad credentials" }),
+          () => talk(10),
+        ],
+        11: [() => talk(11, { comments: [say("p1", "ada", "Only on eleven", "2026-12-04T00:00:00Z")] })],
+        12: [() => talk(12)],
+      };
+      const talkReads = {};
+      const diffReads = {};
+      let ipcCalls = 0;
+      const opened = [];
+      let annotationReads = 0;
+      /** Keeps the next action unanswered until it resolves. */
+      let holdAction = null;
+      const busyCalls = [];
+      let failNextView = false;
+      let failPreflight = false;
       const sent = [];
       let views = 0;
       /** The next action gh refuses, with gh's own words. */
@@ -39,12 +104,43 @@
       /** #10's first read fails, with gh's words; the read after Try again succeeds. */
       let failView10 = true;
       mockIPC((cmd, args) => {
+        ipcCalls += 1;
         switch (cmd) {
           case "cmd_github_pr_view":
             views += 1;
+            if (failNextView) { failNextView = false; throw new Error("gh: connection reset"); }
             if (args.number === 10 && failView10) { failView10 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
             return detail(args.number);
+          case "cmd_github_pr_conversation": {
+            const read = talkReads[args.number] = (talkReads[args.number] ?? 0) + 1;
+            const answers = talks[args.number];
+            return answers[Math.min(read, answers.length) - 1]();
+          }
+          case "cmd_github_pr_diff":
+            // #12: a push landed after its detail was read.
+            if (args.number === 12) heads[12] = PUSHED;
+            diffReads[args.number] = (diffReads[args.number] ?? 0) + 1;
+            return {
+              number: args.number, truncated: false, total_bytes: 90, head_oid: heads[args.number] ?? HEAD,
+              patch: "diff --git a/src/search.ts b/src/search.ts\n--- a/src/search.ts\n+++ b/src/search.ts\n@@ -1,1 +1,2 @@\n const a = 1;\n+const b = 3;\n"
+                // The push came between gh's patch and its head: an old patch under the new name.
+                .replace("b = 3", args.number === 12 && diffReads[12] === 1 ? "b = 999" : "b = 3"),
+            };
+          case "cmd_github_pr_check_annotations":
+            annotationReads += 1;
+            if (annotationReads === 1) throw new Error("gh: HTTP 500");
+            return { available: true, check_run_id: args.checkRunId, truncated: false, error: null,
+              annotations: [{ path: "src/search.ts", start_line: 4, end_line: 4, annotation_level: "failure", title: "", message: "Expected 3" }] };
+          case "cmd_markdown_render":
+            return {
+              html: args.text.split("\n\n").map(p => `<p>${p.replace(/[<>&]/g, c => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c])).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")}</p>`).join(""),
+              headings: [], frontmatter: [], omittedBytes: 0,
+            };
+          case "plugin:opener|open_url":
+            opened.push(args.url);
+            return null;
           case "cmd_github_pr_action":
+            if (holdAction) return holdAction.then(() => ({ policy: null, output: "held" }));
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
             return { policy: null, output: `done ${args.action.kind}` };
@@ -68,6 +164,7 @@
             sent.push({ kind: "checkout", number: args.number });
             return { policy: null, output: `Switched to pr/${args.number}` };
           case "cmd_github_pr_preflight":
+            if (failPreflight) throw new Error("git: object store unreadable");
             return {
               verdict: "ready",
               number: args.number ?? null,
@@ -92,13 +189,17 @@
               ok: true,
               available: true,
               error: null,
-              prs_total: 0,
+              prs_total: 2,
               prs_analyzed: 0,
               pairs_total: 0,
               pairs_checked: 0,
               truncated: false,
               devmap_available: false,
-              order: [],
+              order: [7, 5].map((number, at) => ({
+                number, title: `PR ${number}`, head_ref: "x", base_ref: "main", head_oid: HEAD, url: `https://github.com/acme/gitpulse/pull/${number}`,
+                is_draft: false, rank: 2 - at, depends_on: number === 7 ? [5] : [], conflicts_with: [], changed_files_count: 1,
+                unindexed_files_count: 0, in_cycle: false, fetch_error: null,
+              })),
               conflicts: [],
               dependencies: [],
               cycles: [],
@@ -142,12 +243,25 @@
       const changedMessages = [];
       const checkedOut = [];
       let created = null;
-      mount(Host, {
+      const { notePullRequests } = await import("../src/lib/github/pullRequestReads.ts");
+      const listed = {
+        number: 7, title: "Add search", state: "OPEN", head_ref: "feat/search", base_ref: "main",
+        url: "https://github.com/acme/gitpulse/pull/7", is_draft: false, ci_status: "failure",
+        created_at: "2026-12-01T00:00:00Z", updated_at: "", review_decision: "CHANGES_REQUESTED", first_review_at: "",
+        author: "ada", additions: 12, deletions: 3, changed_files: 2,
+      };
+      notePullRequests("/fixture/GitPulse", {
+        available: true, cli_present: true, host: "github.com", owner: "acme", repo: "gitpulse", html_url: "",
+        pull_requests: [listed], issues: [], issues_truncated: false, workflow_runs: [], releases: [],
+      });
+      const host = mount(Host, {
         target: document.querySelector("#app"),
         props: {
+          listed,
           onChanged: message => { changed += 1; changedMessages.push(message); },
           onCreated: message => { created = message; },
           onCheckedOut: message => { checkedOut.push(message); },
+          onBusyChange: busy => { busyCalls.push(busy); },
         },
       });
 
@@ -182,12 +296,191 @@
           check("a cut description says so", () => pane(8).textContent.includes("longer than shown here"));
           check("a whole description does not", () => !open.textContent.includes("longer than shown here"));
           check("a closed pull request offers no review or merge", () =>
-            !button(pane(9), "Merge…") && !button(pane(9), "Approve…") && pane(9).textContent.includes("closed"));
+            !button(pane(9), "Merge…") && !button(pane(9), "Approve…") && pane(9).textContent.includes("Closed"));
           check("a closed pull request can still be opened in a worktree or checked out in place", () =>
             !!button(pane(9), "Open in new worktree") && !!button(pane(9), "Checkout in place"));
           check("a draft cannot be merged", () => button(pane(8), "Merge…").disabled);
           check("comment and request-changes wait for review text", () =>
             button(open, "Comment…").disabled && button(open, "Request changes…").disabled && !button(open, "Approve…").disabled);
+
+          // --- a detail that cannot be read can be read again -----------------
+          check("a failed detail read says why and offers Try again", () =>
+            pane(10).textContent.includes("Couldn't load #10. gh: HTTP 502") && !!button(pane(10), "Try again"));
+          button(pane(10), "Try again").click();
+          await until(() => pane(10).textContent.includes("by ada"));
+          check("and Try again reads it again and draws it", () => !pane(10).textContent.includes("Couldn't load"));
+
+          // --- the detail ------------------------------------------------------
+          await until(() => !!open.querySelector("strong"));
+          check("the description is rendered Markdown", () => open.querySelector("strong").textContent === "repository search.");
+          check("facts are toned chips, not raw enum words", () =>
+            [...open.querySelectorAll('[data-testid="pr-detail-header"] .gp-chip')].map(node => node.textContent.trim()).join("|") === "Open|Checks passed|Ready to merge" &&
+            !open.textContent.includes("mergeable · clean"));
+          const checkNames = () => [...open.querySelectorAll('[data-testid="pr-check-row"]')].map(node => node.textContent);
+          check("failing checks are listed and passing ones folded", () =>
+            checkNames().length === 2 && checkNames()[0].includes("test") && open.textContent.includes("2 failing, 2 passed"));
+          button(open, "Show 2 passed").click(); await tick();
+          check("and one press shows them", () => checkNames().length === 4);
+          await until(() => !!open.querySelector('[data-testid="pr-order-panel"] a.gp-pr-ref'));
+          check("a pull request named in the merge order is a reference, not plain text", () => {
+            const link = open.querySelector('[data-testid="pr-order-panel"] a.gp-pr-ref');
+            return link.textContent === "#5" && link.dataset.tipPr === "5" && link.dataset.tipPrRepo === "/fixture/GitPulse";
+          });
+
+          const diagnostics = () => open.querySelectorAll('[data-testid="pr-check-annotations-toggle"]');
+          diagnostics()[0].click();
+          await until(() => open.textContent.includes("Couldn't load annotations"));
+          const againFor = () => button(open.querySelector('[data-testid="pr-check-annotations"]'), "Try again");
+          check("diagnostics that failed offer Try again", () => !!againFor());
+          againFor().click();
+          await until(() => open.textContent.includes("Expected 3"));
+          check("and it reads them again", () => annotationReads === 2);
+          diagnostics()[0].click(); await tick();
+
+          button(open, "Open on GitHub").click(); await wait();
+          check("Open on GitHub goes through the system browser", () => opened.at(-1) === "https://github.com/acme/gitpulse/pull/7");
+
+          failNextView = true;
+          open.querySelector('[data-testid="pr-detail-refresh"]').click();
+          await until(() => !!open.querySelector('[role="alert"]'));
+          check("a failed refresh keeps the detail and says it is the last read", () =>
+            open.textContent.includes("What is shown is from the last read") && open.textContent.includes("by ada") && !!button(open, "Merge…"));
+          button(open.querySelector('[role="alert"]'), "Try again").click();
+          await until(() => !open.querySelector('[role="alert"]'));
+
+          // --- tabs and the conversation ---------------------------------------
+          const tabs = root => [...root.querySelectorAll('[role="tab"]')];
+          const panel = root => root.querySelector('[role="tabpanel"]:not([hidden])');
+          const talkOf = root => root.querySelector('[data-testid="pr-conversation"]');
+          const openTalk = async number => { tabs(pane(number))[1].click(); await tick(); };
+          check("the conversation is not read before its tab is opened", () => Object.keys(talkReads).length === 0);
+          check("only the selected tab is in the tab order, and it names its panel", () =>
+            tabs(open).map(node => node.tabIndex).join() === "0,-1,-1" && panel(open).id === tabs(open)[0].getAttribute("aria-controls"));
+          tabs(open)[0].focus();
+          tabs(open)[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })); await tick(); await tick();
+          check("an arrow key moves the selection and the focus", () =>
+            document.activeElement === tabs(open)[1] && tabs(open)[1].getAttribute("aria-selected") === "true");
+          await until(() => talkOf(open)?.textContent.includes("Looks good to me"));
+          check("the tab counts unresolved threads", () => tabs(open)[1].textContent.includes("1 unresolved"));
+          check("a cut list says how much of it is here", () => talkOf(open).textContent.includes("Showing the latest 26 of 90 comments."));
+          check("comments and reviews are in the order they were written", () => {
+            const text = talkOf(open).textContent;
+            return text.indexOf("Please handle empty input") < text.indexOf("Looks good to me") && text.includes("Changes requested");
+          });
+          const bodies = () => [...talkOf(open).querySelectorAll('[data-pr-entry="comment"]')].length;
+          check("only the newest bodies are drawn at first", () => !talkOf(open).textContent.includes("Early note 0") && bodies() < 24);
+          button(talkOf(open), [...talkOf(open).querySelectorAll("button")].find(node => node.textContent.includes("earlier")).textContent.trim()).click(); await tick();
+          check("Show more brings the earlier ones", () => talkOf(open).textContent.includes("Early note 0") && bodies() === 26);
+          check("a hidden comment stays folded with its reason", () =>
+            talkOf(open).textContent.includes("Hidden on GitHub as spam") && !talkOf(open).textContent.includes("Buy my things"));
+          button(talkOf(open), "Show comment").click(); await tick();
+          check("until it is asked for", () => talkOf(open).textContent.includes("Buy my things"));
+          check("a review that only wraps inline comments is one folded line", () =>
+            [...talkOf(open).querySelectorAll('[data-pr-entry="envelopes"]')].length === 1 && talkOf(open).textContent.includes("A review without a summary, by bea"));
+          const threads = () => [...talkOf(open).querySelectorAll("[data-pr-thread]")];
+          check("inline threads sit under their file with the end of their diff", () =>
+            talkOf(open).querySelector("[data-pr-thread-file]").dataset.prThreadFile === "src/search.ts" &&
+            threads()[1].textContent.includes("Line 12") && threads()[1].querySelector("pre").textContent.includes("+const b = 3;"));
+          check("a resolved thread is folded and says who resolved it", () =>
+            threads()[0].textContent.includes("Resolved by ada") && !threads()[0].querySelector("pre"));
+          check("no control sits inside another", () => !talkOf(open).querySelector("button button, a button, button a"));
+          tabs(open)[0].click(); await tick(); tabs(open)[1].click(); await tick();
+          check("coming back to the tab reads nothing again", () => talkReads[7] === 1);
+          tabs(open)[0].click(); await tick();
+
+          await openTalk(8);
+          await until(() => talkOf(pane(8))?.textContent.includes("Inline threads couldn't be read"));
+          check("a section that failed is never shown as no comments", () =>
+            talkOf(pane(8)).textContent.includes("GitHub refused the threads") && !pane(8).querySelector('[data-testid="pr-conversation-empty"]'));
+          await openTalk(9);
+          await until(() => !!pane(9).querySelector('[data-testid="pr-conversation-empty"]'));
+          check("a complete, empty conversation says there is none", () => !pane(9).querySelector('[data-testid="pr-conversation-notice"]'));
+          tabs(pane(9))[0].click(); tabs(pane(8))[0].click(); await tick();
+
+          await openTalk(10);
+          await until(() => talkOf(pane(10))?.textContent.includes("HTTP 502"));
+          check("a conversation that failed to load offers Try again and claims nothing", () =>
+            !!button(talkOf(pane(10)), "Try again") && !pane(10).querySelector('[data-testid="pr-conversation-empty"]'));
+          button(talkOf(pane(10)), "Try again").click();
+          await until(() => talkOf(pane(10)).textContent.includes("Bad credentials"));
+          check("an answer that says it is unavailable is a failure too", () => !pane(10).querySelector('[data-testid="pr-conversation-empty"]'));
+          button(talkOf(pane(10)), "Try again").click();
+          await until(() => !!pane(10).querySelector('[data-testid="pr-conversation-empty"]'));
+          tabs(pane(10))[0].click(); await tick();
+
+          // --- a push between two reads ------------------------------------------
+          host.pin({ number: 12, listHeadOid: HEAD });
+          await until(() => pane(12)?.textContent.includes("by ada"));
+          const files12 = () => pane(12).querySelector('[data-testid="unified-line-comment-btn"]');
+          const viewsBefore = views;
+          tabs(pane(12))[2].click();
+          await until(() => pane(12).textContent.includes("@ ddddddd") && diffReads[12] === 2 && !!files12());
+          check("and the patch too: the first one was older than the head it was named with", () =>
+            pane(12).textContent.includes("b = 3") && !pane(12).textContent.includes("b = 999"));
+          check("a patch newer than the detail reads the detail again before a comment can be written", () =>
+            views === viewsBefore + 1 && !pane(12).querySelector('[data-testid="pr-patch-head"]'));
+          check("and the list's older head is not announced as new commits", () => !pane(12).querySelector('[data-testid="pr-new-commits"]'));
+
+          // --- one instance, another number -----------------------------------------
+          host.pin({ number: 11, listHeadOid: HEAD });
+          await tick();
+          check("another number does not show the pull request before it", () => !pane(11).textContent.includes("PR 12"));
+          await until(() => pane(11).textContent.includes("Only on eleven"));
+          check("it opens on the tab it was asked for, under its own title", () =>
+            tabs(pane(11))[1].getAttribute("aria-selected") === "true" && pane(11).textContent.includes("PR 11"));
+          tabs(pane(11))[2].click();
+          const line = () => pane(11).querySelector('[data-testid="unified-line-comment-btn"]');
+          await until(() => !!line());
+          line().click(); await tick();
+          const note = pane(11).querySelector('[data-testid="unified-comment-composer"] textarea');
+          note.value = "Half a thought"; note.dispatchEvent(new Event("input", { bubbles: true })); await tick();
+          tabs(pane(11))[0].click(); await tick();
+          const viewsAtEleven = views;
+          heads[11] = PUSHED;
+          host.pin({ number: 11, listHeadOid: PUSHED });
+          await until(() => !!pane(11).querySelector('[data-testid="pr-new-commits"]'));
+          check("a push the list saw is announced, not swapped in", () => views === viewsAtEleven && pane(11).textContent.includes("@ ccccccc"));
+          button(pane(11).querySelector('[data-testid="pr-new-commits"]'), "Refresh").click();
+          await until(() => pane(11).textContent.includes("@ ddddddd") && talkReads[11] === 2);
+          check("and Refresh reads the new head and the conversation", () => !pane(11).querySelector('[data-testid="pr-new-commits"]'));
+          tabs(pane(11))[2].click();
+          await until(() => !!line() && !!pane(11).querySelector('[data-testid="pr-earlier-comments"]'));
+          check("a note being written stays with the commit it was written on", () =>
+            !pane(11).querySelector('[data-testid="unified-comment-composer"]') &&
+            !pane(11).querySelector('[data-testid="unified-inline-comment"]') &&
+            pane(11).querySelector('[data-testid="pr-earlier-comments"]').textContent.includes("1 inline comment was") &&
+            pane(11).querySelector('[data-testid="pr-earlier-comments-list"]').textContent.includes("Half a thought"));
+          tabs(pane(11))[0].click();
+          await until(() => !!button(panel(pane(11)), "Show more"));
+          const body = () => panel(pane(11)).querySelector(".gp-prose").parentElement;
+          const collapsed = body().clientHeight;
+          button(panel(pane(11)), "Show more").click(); await tick();
+          check("a long description opens in full, with no box that scrolls", () =>
+            body().clientHeight > collapsed && body().clientHeight === body().scrollHeight);
+
+          // --- merge when preflight has no answer ------------------------------------
+          failPreflight = true;
+          host.pin({ number: 12 });
+          await until(() => pane(12)?.textContent.includes("Couldn't run preflight"));
+          tabs(pane(12))[0].click(); await tick();
+          button(pane(12), "Merge…").click();
+          await until(() => pane(12).textContent.includes("Preflight couldn't be read, so nothing says"));
+          check("a merge preflight could not judge is not confirmed", () => !prompt() && sent.length === 0);
+          check("and offers the explicit override", () => !!pane(12).querySelector('[aria-label="Override preflight"]'));
+          failPreflight = false;
+
+          let release;
+          holdAction = new Promise(resolve => { release = resolve; });
+          const changedBefore = changed;
+          button(pane(12), "Approve…").click();
+          await until(() => !!prompt());
+          completePrompt(true); await wait();
+          host.pin(null); await tick();
+          check("closing a detail mid-action does not unlock the list", () => busyCalls.at(-1) === true);
+          release(); holdAction = null;
+          await until(() => busyCalls.at(-1) === false);
+          check("the action settling does", () => changed === changedBefore + 1);
+          changed = 0; changedMessages.length = 0;
 
           // --- merge: asked first, cancel sends nothing ---------------------
           button(open, "Merge…").click();
@@ -215,13 +508,6 @@
             changedMessages[0] === "done merge");
           check("the row keeps no second copy of it", () => !open.textContent.includes("done merge") && !open.querySelector('[role="status"]'));
 
-          // --- a detail that cannot be read can be read again -----------------
-          check("a failed detail read says why and offers Try again", () =>
-            pane(10).textContent.includes("Couldn't load #10. gh: HTTP 502") && !!button(pane(10), "Try again"));
-          button(pane(10), "Try again").click();
-          await until(() => pane(10).textContent.includes("by ada"));
-          check("and Try again reads it again and draws it", () => !pane(10).textContent.includes("Couldn't load"));
-
           // --- review --------------------------------------------------------
           button(open, "Approve…").click();
           await until(() => !!prompt());
@@ -237,6 +523,8 @@
             prompt().options.message.includes("Please add tests") && sent.length === 2);
           completePrompt(true);
           await until(() => sent.length === 3);
+          await until(() => talkReads[7] >= 4);
+          check("a submitted review reads the conversation again", () => talkReads[7] >= 4);
           check("and sends the verdict and body it quoted", () =>
             sent[2].kind === "review" && sent[2].verdict === "request_changes" && sent[2].body === "Please add tests");
 
@@ -281,6 +569,37 @@
             sent.at(-1).kind === "worktree" && sent.at(-1).number === 9 &&
             sent.at(-1).cowCaches === true && sent.at(-1).runHooks === false &&
             sent.filter(action => action.kind === "checkout").length === 1);
+
+          // --- to an agent -------------------------------------------------------
+          tabs(open)[1].click(); await tick();
+          const { toastStore } = await import("../src/lib/stores/toastStore");
+          button(threads()[1], "Send to agent").click();
+          await until(() => get(toastStore).length > 0);
+          check("a thread nothing received is not reported as sent", () => !get(toastStore).some(toast => toast.kind === "success"));
+          const { maviStore } = await import("../src/lib/mavi/store.svelte.ts");
+          button(open, "Discuss in Mavi").click();
+          await until(() => !!maviStore.composeRequest);
+          check("Discuss in Mavi leaves a draft that fences the description", () =>
+            maviStore.composeRequest.message.startsWith("Let's discuss pull request #7 of acme/gitpulse") &&
+            /```text\nTitle: Add search[^]*Adds \*\*repository search/.test(maviStore.composeRequest.message));
+
+          // --- the hover card ------------------------------------------------------
+          const card = () => document.querySelector("[role='tooltip'] [data-pr-hover-card='7']");
+          const references = document.querySelector("[data-references]");
+          const [chip, link] = [references.querySelector("[data-pr-chip]"), references.querySelector("a")];
+          const askedBefore = ipcCalls;
+          for (const [what, anchor] of [["a chip", chip], ["#7 in text", link]]) {
+            anchor.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+            await until(() => !!card());
+            check(`resting on ${what} shows its card`, () =>
+              ["Add search", "Checks failing", "Changes requested", "by ada", "as of"].every(text => card().textContent.includes(text)));
+            anchor.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body }));
+            await until(() => !card());
+            check(`leaving ${what} puts it away`, () => !card());
+          }
+          check("a card asks the backend for nothing", () => ipcCalls === askedBefore);
+          check("a number the read does not list stays plain text", () =>
+            references.querySelectorAll("a").length === 1 && references.textContent.includes("not #99."));
 
           check("no unhandled runtime errors", () => errors.length === 0);
           report();

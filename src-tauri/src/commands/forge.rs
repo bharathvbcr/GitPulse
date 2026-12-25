@@ -22,6 +22,7 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             owner: String::new(),
             repo: String::new(),
             html_url: String::new(),
+            remote_name: String::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
             prs_error: None,
@@ -200,6 +201,27 @@ pub async fn cmd_github_pr_diff(
     number: u64,
 ) -> Result<crate::github::PullRequestDiff, IpcError> {
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+}
+
+/// What people wrote on one pull request: comments, reviews and inline threads,
+/// through one GraphQL read. Read-only and ungated like [`cmd_github_pr_view`],
+/// with an explicit `available: false` when nothing was read.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_conversation(
+    repo_path: String,
+    number: u64,
+) -> crate::github::pr_conversation::PullRequestConversation {
+    off_thread(move || {
+        Ok::<_, String>(
+            crate::github::pr_conversation::load_pull_request_conversation(&repo_path, number),
+        )
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| {
+        crate::github::pr_conversation::PullRequestConversation::unavailable(number, e)
+    })
 }
 
 /// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.

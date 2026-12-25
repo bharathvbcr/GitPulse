@@ -242,6 +242,8 @@ class MaviStore {
   viewing = $state(false);
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<MaviComposeRequest | null>(null);
+  /** Counts requests apart from the current one, which goes once it is taken. */
+  #composeId = 0;
   errors = $state<Record<string, string>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
@@ -1104,12 +1106,23 @@ class MaviStore {
   }
 
   requestCompose(message: string, options: ComposeOptions = {}): void {
+    this.#composeId += 1;
     this.composeRequest = {
-      id: (this.composeRequest?.id ?? 0) + 1,
+      id: this.#composeId,
       message,
       newWorktree: options.newWorktree === true,
       onSent: options.onSent,
     };
+  }
+
+  /**
+   * Ends a compose request once a form has it. The request outlives the page,
+   * which unmounts whenever another view shows: left here, it was handed to
+   * the form again on every return, over whatever thread should show. A newer
+   * request that replaced it meanwhile is kept.
+   */
+  takeCompose(id: number): void {
+    if (this.composeRequest?.id === id) this.composeRequest = null;
   }
 
   /** How many threads need the reader, for the header badge and the dock pill. */

@@ -23,9 +23,10 @@
   import { agentPlaneStore } from "../agents/store";
   import { probeFor } from "../agents/repoAttention";
   import { isCaseInsensitiveFs } from "../repos/paths";
-  import { pullRequestReads } from "../github/pullRequestReads";
+  import { openPullRequest } from "../github/openPullRequest";
+  import { branchNames, pullRequestForBranch, pullRequestsByHead } from "../github/pullRequestMatch";
+  import { pullRequestReads, readForCheckout } from "../github/pullRequestReads";
   import {
-    branchPullRequest,
     fetchGlance,
     overlapGlance,
     pullRequestGlance,
@@ -52,11 +53,20 @@
       now,
     ),
   );
-  const pullRequest = $derived.by(() => {
-    const read = repoPath ? $pullRequestReads.get(repoPath) : undefined;
-    if (!read) return null;
-    return pullRequestGlance(branchPullRequest(read.prs, $repoStore.currentBranch), read.at, now);
+  const { openTabs, branches } = repoStore;
+  const read = $derived(readForCheckout($pullRequestReads, repoPath, $openTabs, pathOpts));
+  const byHead = $derived(pullRequestsByHead(read?.prs ?? []));
+  const branchPr = $derived.by(() => {
+    const name = $repoStore.currentBranch;
+    if (!name) return null;
+    const branch = $branches.find((item) => item.is_current && item.name === name);
+    return pullRequestForBranch(byHead, branch ?? { name }, {
+      defaultBranch: $repoStore.defaultBranch,
+      remote: read?.remote,
+      branchNames: branchNames($branches),
+    });
   });
+  const pullRequest = $derived(read ? pullRequestGlance(branchPr, read.at, now) : null);
   // Before a repository's metadata is read its stash is empty and its fetch
   // null (repos/projection.ts), so neither chip shows until there is a read.
   const fetched = $derived(fetchGlance($repoStore.fetchedAt, now));
@@ -132,15 +142,16 @@
     </button>
   {/if}
 
-  {#if pullRequest}
+  {#if pullRequest && branchPr}
     <button
       type="button"
       class="gp-chip shrink-0 cursor-pointer"
       data-tone={pullRequest.tone}
       data-glance="pull-request"
+      data-tip-pr={branchPr.number}
+      data-tip-pr-repo={repoPath}
       aria-label="{pullRequest.label}. Open in Work"
-      title={pullRequest.label}
-      onclick={() => repoStore.setActiveTab("work", "remote")}
+      onclick={() => void openPullRequest(branchPr.number, { repoPath, url: branchPr.url })}
     >
       <GitPullRequest size={12} aria-hidden="true" />
       <span class="font-mono tabular-nums" aria-hidden="true">{pullRequest.text}</span>

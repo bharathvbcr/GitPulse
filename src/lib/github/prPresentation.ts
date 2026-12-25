@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/**
+ * What a pull request's state is called and how it is toned, decided once.
+ *
+ * The list row, the detail, the hover card, the header glance and the branch
+ * chips all show the same four facts: open or not, checks, review, mergeable.
+ * Each used to keep its own table, so a pull request with changes requested
+ * was red in one place and green ("reviewed") in another.
+ *
+ * A value no table names is `unknown`, never a pass.
+ */
+
+import type { PullRequestInfo } from "./types";
+
+export type PrTone = "neutral" | "ok" | "warn" | "danger" | "unknown";
+
+export interface PrFact {
+  readonly label: string;
+  readonly tone: PrTone;
+}
+
+const CI: Readonly<Record<string, PrFact>> = {
+  success: { label: "Checks passed", tone: "ok" },
+  failure: { label: "Checks failing", tone: "danger" },
+  pending: { label: "Checks running", tone: "warn" },
+  none: { label: "No checks", tone: "neutral" },
+};
+
+/** The rolled-up check state (`ci_status`). */
+export function ciFact(status: string | null | undefined): PrFact {
+  return CI[(status ?? "").trim().toLowerCase()] ?? { label: "Checks unknown", tone: "unknown" };
+}
+
+/** A login as people read it: `gh` writes an app's as `app/renovate`. */
+export function authorName(login: string | null | undefined): string {
+  return (login ?? "").replace(/^app\//, "");
+}
+
+/** Open, draft, merged or closed. */
+export function stateFact(state: string | null | undefined, isDraft = false): PrFact {
+  switch ((state ?? "").trim().toUpperCase()) {
+    case "OPEN":
+      return isDraft ? { label: "Draft", tone: "neutral" } : { label: "Open", tone: "ok" };
+    case "MERGED":
+      return { label: "Merged", tone: "neutral" };
+    case "CLOSED":
+      return { label: "Closed", tone: "neutral" };
+    default:
+      return { label: "State unknown", tone: "unknown" };
+  }
+}
+
+/**
+ * The review decision. GitHub leaves it empty where no review is required, so
+ * an empty decision says only whether anyone has reviewed.
+ */
+export function reviewFact(pr: {
+  readonly review_decision: string;
+  readonly first_review_at?: string;
+  readonly is_draft?: boolean;
+}): PrFact | null {
+  switch (pr.review_decision.trim().toUpperCase()) {
+    case "APPROVED":
+      return { label: "Approved", tone: "ok" };
+    case "CHANGES_REQUESTED":
+      return { label: "Changes requested", tone: "danger" };
+    case "REVIEW_REQUIRED":
+      return { label: "Review required", tone: pr.is_draft ? "neutral" : "warn" };
+    case "":
+      if (pr.first_review_at) return { label: "Reviewed", tone: "neutral" };
+      return null;
+    default:
+      return { label: "Review state unknown", tone: "unknown" };
+  }
+}
+
+/** Whether GitHub would merge it, from `mergeable` and `mergeStateStatus`. */
+export function mergeFact(mergeable: string, mergeState: string): PrFact {
+  if (mergeable.trim().toUpperCase() === "CONFLICTING") return { label: "Has conflicts", tone: "danger" };
+  switch (mergeState.trim().toUpperCase()) {
+    case "CLEAN":
+      return { label: "Ready to merge", tone: "ok" };
+    case "HAS_HOOKS":
+      return { label: "Ready to merge", tone: "ok" };
+    case "DIRTY":
+      return { label: "Has conflicts", tone: "danger" };
+    case "BLOCKED":
+      return { label: "Merge blocked", tone: "warn" };
+    case "BEHIND":
+      return { label: "Behind its base", tone: "warn" };
+    case "UNSTABLE":
+      return { label: "Mergeable, checks not passing", tone: "warn" };
+    case "DRAFT":
+      return { label: "Draft", tone: "neutral" };
+    default:
+      return { label: "Merge state unknown", tone: "unknown" };
+  }
+}
+
+/** One plain line for screen readers and text tooltips. */
+export function pullRequestLine(pr: PullRequestInfo): string {
+  const review = reviewFact(pr);
+  return [
+    `${pr.is_draft ? "Draft pull request" : "Pull request"} #${pr.number}`,
+    ciFact(pr.ci_status).label.toLowerCase(),
+    ...(review ? [review.label.toLowerCase()] : []),
+  ].join(", ");
+}

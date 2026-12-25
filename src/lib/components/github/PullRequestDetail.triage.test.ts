@@ -16,8 +16,9 @@ describe("PullRequestDetail local triage integration", () => {
     expect(source).toContain("headOid: detail.head_oid");
   });
 
-  it("re-runs triage after loadDiff succeeds when prior diff source was empty", () => {
-    expect(source).toContain('(!triage || triage.diff.source === "empty") && next.patch');
+  it("re-runs triage after loadDiff succeeds when it had no diff, or only the paths of an earlier patch", () => {
+    expect(source).toContain('(!triage || triage.diff.source === "empty" || triage.diff.source === "pr_paths") && next.patch');
+    expect(source).toContain('diff?.patch && patchCurrent && patchHead !== "other" ? extractPatchPaths(diff.patch) : null');
   });
 
   it("maps unknown risk to a neutral tone rather than ok", () => {

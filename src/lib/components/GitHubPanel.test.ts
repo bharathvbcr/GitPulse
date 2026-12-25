@@ -122,6 +122,31 @@ describe("GitHubPanel silent background refresh", () => {
   });
 });
 
+describe("GitHubPanel's pull requests", () => {
+  // The rules themselves are tested where they live (mergeOrderLoader,
+  // contextMerge, pullRequestPlacement) and on screen in the harness.
+  it("schedules the merge order in the loader, with no teardown that cancels a read", () => {
+    const at = source.indexOf("orderLoader.sync(repoPath, prs)");
+    expect(at).toBeGreaterThan(0);
+    expect(source.slice(at, source.indexOf("});", at))).not.toContain("return");
+  });
+
+  it("drops a background read that a newer asked-for read overtook", () => {
+    const body = source.slice(source.indexOf("async function refreshQuietly"), source.indexOf("/** \"Couldn't <verb>"));
+    expect(body.indexOf("if (asked !== askedReads) return;")).toBeGreaterThan(0);
+    expect(body.indexOf("if (asked !== askedReads) return;")).toBeLessThan(body.indexOf("showContext(repo, next)"));
+  });
+
+  it("takes a requested pull request only after the effect that hydrates the list", () => {
+    expect(source.indexOf("takePullRequestFocus(repo)")).toBeGreaterThan(source.indexOf("void loadFor(repo, false);"));
+  });
+
+  it("offers one New pull request, and names the browser one for what it does", () => {
+    expect(source.match(/New pull request\s*</g)).toHaveLength(1);
+    expect(source).toContain("Compare on GitHub");
+  });
+});
+
 describe("GitHubPanel's issue, outgoing and release additions", () => {
   it("adds no whole-store array read of its own", () => {
     // repoStoreEffects.contract budgets GitHubPanel at two; these were already there.

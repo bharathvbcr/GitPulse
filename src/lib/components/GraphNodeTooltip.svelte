@@ -9,6 +9,7 @@
     GitBranch,
     GitCommit,
     GitMerge,
+    GitPullRequest,
     Tag,
   } from "@lucide/svelte";
   import type { Snippet } from "svelte";
@@ -19,6 +20,7 @@
   import { getBranchColor } from "../canvas/Palette";
   import { themeStore } from "../stores/themeStore";
   import { formatRelativeTime } from "../format";
+  import { commitPullRequestLine, type CommitPullRequest } from "../github/commitPullRequest";
 
   let {
     row,
@@ -30,6 +32,7 @@
     authorCommitCount = null,
     mainlineName = null,
     hasMore = false,
+    pullRequest = null,
     children,
   }: {
     row: VisualCommitRow;
@@ -58,6 +61,8 @@
      * branch, so the strip names the parent and, when true, how to reach it.
      */
     hasMore?: boolean;
+    /** The pull request this commit heads or names. A line of text: the card takes no pointer. */
+    pullRequest?: CommitPullRequest | null;
     /**
      * More about the commit than the graph row carries (its message body,
      * notes, provenance), drawn under the facts above. The Diff view's history
@@ -228,6 +233,13 @@
           +{hiddenRefCount} more
         </span>
       {/if}
+    </div>
+  {/if}
+
+  {#if pullRequest}
+    <div class="flex items-center gap-2 bg-background px-3 py-2 text-meta" data-testid="commit-pull-request-line">
+      <GitPullRequest size={11} class="shrink-0 {pullRequest.pr ? 'text-accent' : 'text-textMuted'}" />
+      <span class="line-clamp-2 min-w-0 text-textPrimary [overflow-wrap:anywhere]">{commitPullRequestLine(pullRequest)}</span>
     </div>
   {/if}
 

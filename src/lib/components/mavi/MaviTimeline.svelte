@@ -27,6 +27,7 @@
     TriangleAlert,
   } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
+  import PullRequestText from "../github/PullRequestText.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviToolGroup from "./MaviToolGroup.svelte";
   import MaviApproval from "./MaviApproval.svelte";
@@ -370,7 +371,7 @@
               {/if}
               {@render sharedFrom()}
               {#if parts.body}
-                <div class="whitespace-pre-wrap select-text">{parts.body}</div>
+                <div class="whitespace-pre-wrap select-text"><PullRequestText text={parts.body} repoPath={root} /></div>
               {/if}
             </div>
           {:else}
@@ -381,7 +382,7 @@
                 {/if}
                 {@render sharedFrom()}
                 {#if parts.body}
-                  <div class="whitespace-pre-wrap select-text">{parts.body}</div>
+                  <div class="whitespace-pre-wrap select-text"><PullRequestText text={parts.body} repoPath={root} /></div>
                 {/if}
               </div>
             </div>
@@ -389,7 +390,7 @@
         {:else if row.item.kind === "assistant"}
           <div class="mavi-row {textClass} text-textPrimary">
             {#if row.item.final && !row.item.streaming}
-              <MarkdownBody source={row.item.text} class="{textClass} text-textPrimary select-text" />
+              <MarkdownBody source={row.item.text} repoPath={root} class="{textClass} text-textPrimary select-text" />
             {:else}
               <div class="whitespace-pre-wrap select-text">{row.item.text}<span class="mavi-caret animate-pulse" aria-hidden="true"></span></div>
             {/if}
@@ -415,7 +416,7 @@
               </button>
               {#if thoughtOpen}
                 <div class="mavi-thinking-body text-meta text-textMuted whitespace-pre-wrap select-text mt-1">
-                  {row.item.text}
+                  <PullRequestText text={row.item.text} repoPath={root} />
                 </div>
               {/if}
             </div>
@@ -428,7 +429,7 @@
           >
             <span class="inline-flex items-start gap-1.5">
               {#if row.item.tone === "info"}<Info size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{:else}<TriangleAlert size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{/if}
-              <span>{row.item.text}</span>
+              <span><PullRequestText text={row.item.text} repoPath={root} /></span>
             </span>
           </div>
         {:else if row.item.kind === "turn_end"}
@@ -458,7 +459,7 @@
             {#if end.summary?.needsAction}
               <div class="mavi-next w-full flex items-start gap-1.5 text-meta">
                 <ArrowRight size={12} class="text-accent shrink-0 mt-0.5" aria-hidden="true" />
-                <span class="text-textPrimary"><span class="font-medium text-accent">Next:</span> {end.summary.needsAction}</span>
+                <span class="text-textPrimary"><span class="font-medium text-accent">Next:</span> <PullRequestText text={end.summary.needsAction} repoPath={root} /></span>
               </div>
             {/if}
           </div>
@@ -476,6 +477,7 @@
         <div class="mavi-row">
           <MaviSessionSummary
             summary={workSummary}
+            {root}
             loading={summarizing}
             error={summaryError}
             onRegenerate={() => onRegenerateSummary?.()}

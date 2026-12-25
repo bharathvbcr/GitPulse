@@ -56,17 +56,21 @@
   import {
     buildStackNavigationTable,
     planStackPrChain,
+    stackReadNote,
     upsertStackNavigationBody,
     type StackPrPlan,
   } from "../stack/submitStack";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import type { GitHubContext, PrAction } from "../github/types";
+  import { localBranchPullRequests } from "../github/branchPullRequests";
+  import { currentPullRequests } from "../github/currentPullRequests";
+  import PullRequestChip from "./github/PullRequestChip.svelte";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { reportPanelError } from "../diagnostics/report";
   import { timestampFormat } from "../ui/timestampFormat";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeError, describeFailure } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import PageBody from "./PageBody.svelte";
@@ -116,6 +120,13 @@
     rootlessBranches(stackNodes, $repoStore.branches, stackDefaultBranch ?? ""),
   );
 
+  const pullRequestOf = $derived(
+    localBranchPullRequests($currentPullRequests.byHead, $repoStore.branches, {
+      defaultBranch: $repoStore.defaultBranch,
+      remote: $currentPullRequests.read?.remote,
+    }),
+  );
+
   /**
    * Branches whose base has moved under them.
    *
@@ -138,6 +149,8 @@
   let submitError = $state<string | null>(null);
   let submitProgress = $state<string | null>(null);
   let submitNotice = $state<string | null>(null);
+  /** What the plan on screen could not see of GitHub; stands as long as the plan does. */
+  let submitReadNote = $state<string | null>(null);
   let stackPrPlan = $state<StackPrPlan | null>(null);
   let stackPrTitles = $state<Record<string, string>>({});
   let stackPrDraft = $state(false);
@@ -154,14 +167,15 @@
     submitLoading = true;
     submitError = null;
     submitNotice = null;
+    submitReadNote = null;
     try {
       let existingPrs: GitHubContext["pull_requests"] = [];
       try {
         const ctx = await readGitHubContext<GitHubContext>(repoPath);
         existingPrs = ctx.pull_requests ?? [];
-        if (ctx.prs_error) submitNotice = `GitHub PR lookup partial: ${ctx.prs_error}`;
-      } catch {
-        submitNotice = "Could not fetch open GitHub PRs; preview assumes no PRs exist yet.";
+        submitReadNote = stackReadNote(ctx);
+      } catch (error) {
+        submitReadNote = stackReadNote(null, describeError(error, "stack"));
       }
       const plan = planStackPrChain(
         stackNodes,
@@ -582,6 +596,7 @@
         {#each rows as row, i (`${i}:${row.node.branch_name}`)}
           {@const node = row.node}
           {@const facts = stackBranchFacts(node.branch_name, $repoStore.branches)}
+          {@const pr = pullRequestOf(node.branch_name)}
           {@const isCurrent = node.branch_name === $repoStore.currentBranch}
           {@const isRoot = node.parent_branch_name === null && node.branch_name === stackDefaultBranch}
           <li style="padding-left: {row.depth * 20}px">
@@ -613,6 +628,7 @@
                     {#if isRoot}
                       <span class="gp-chip font-mono" data-tone="neutral">ROOT</span>
                     {/if}
+                    {#if pr}<PullRequestChip {pr} repoPath={$currentRepoPath ?? ""} />{/if}
                     <!-- A base that has moved is the reason to press the
                          button, so it is a chip and not a footnote. -->
                     {#if facts && facts.behindBase > 0}
@@ -755,6 +771,10 @@
           Chain: {stackPrPlan.rootBranch} ← {stackPrPlan.items.map((i) => i.branch).join(" ← ")}
         </div>
 
+        {#if submitReadNote}
+          <div class="gp-notice" data-tone="unknown" role="status" data-testid="stack-submit-read-note">{submitReadNote}</div>
+        {/if}
+
         <div class="space-y-2">
           {#each stackPrPlan.items as item (item.branch)}
             <div class="rounded-lg bg-background p-2.5 space-y-1.5">
@@ -766,15 +786,18 @@
                   {#if item.needsPush}
                     <span class="gp-chip font-mono" data-tone="warn">push</span>
                   {/if}
+                  {#if item.existingPr}
+                    <PullRequestChip pr={item.existingPr} repoPath={$currentRepoPath ?? ""} />
+                  {/if}
                   {#if item.action === "create"}
                     <span class="gp-chip font-mono" data-tone="accent">create PR</span>
                   {:else if item.action === "update_base"}
                     <span class="gp-chip font-mono" data-tone="warn">
-                      retarget #{item.existingPr?.number} ({item.existingPr?.base_ref} → {item.baseBranch})
+                      retarget {item.existingPr?.base_ref} → {item.baseBranch}
                     </span>
                   {:else}
                     <span class="gp-chip font-mono" data-tone="ok">
-                      <Check size={10} /> #{item.existingPr?.number} in sync
+                      <Check size={10} /> in sync
                     </span>
                   {/if}
                 </div>

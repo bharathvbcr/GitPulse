@@ -15,13 +15,19 @@
 //! and refuses active URL schemes; reads are confined to the repository by
 //! [`FileAccess::Vault`], through the same validation as `cmd_get_file_blob`.
 
+mod github_html;
+
+pub(crate) use github_html::without_cut_comment;
+
 use crate::ipc_error::CommandError;
+use std::borrow::Cow;
 use std::path::Path;
 
 use markdev_html::{
     render_fragment, DialectPolicy, ExportOptions, FileAccess, Fragment, HTMLExportError,
     SyntaxExtensions,
 };
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::git_cli::{sandbox_join_entry, validate_repo};
@@ -62,7 +68,8 @@ pub struct RenderedMarkdown {
     /// entry can never name an id the page lacks.
     pub headings: Vec<MarkdownHeading>,
     /// `key: value` (or TOML `key = value`) lines of the frontmatter block,
-    /// which is not part of `html`.
+    /// which is not part of `html`. Always empty for text that is not a file:
+    /// frontmatter belongs to a note, and there the same lines are content.
     pub frontmatter: Vec<FrontmatterField>,
     /// UTF-8 bytes of the source past [`MAX_RENDER_BYTES`] that were not
     /// rendered; 0 when the whole note was.
@@ -100,10 +107,25 @@ pub fn render(text: &str, note: Option<(&str, &str)>) -> Result<RenderedMarkdown
             let folder = entry.parent().unwrap_or(&root).to_path_buf();
             render_with(slice, Some((&root, &folder)))
         }
-        None => render_with(slice, None),
+        None => render_with(&without_metadata_blocks(slice), None),
     }
     .map_err(describe_render_error)?;
-    Ok(RenderedMarkdown {
+    Ok(rendered(fragment, omitted_bytes))
+}
+
+/// Renders text written for GitHub's own renderer: a pull request's
+/// description, a comment, a review. Like [`render`] without a note, with the
+/// HTML people write there made readable (see [`github_html`]).
+pub fn render_github(text: &str) -> Result<RenderedMarkdown, CommandError> {
+    let slice = cap(text);
+    let readable = github_html::readable(slice);
+    let fragment =
+        render_with(&without_metadata_blocks(&readable), None).map_err(describe_render_error)?;
+    Ok(rendered(fragment, text.len() - slice.len()))
+}
+
+fn rendered(fragment: Fragment, omitted_bytes: usize) -> RenderedMarkdown {
+    RenderedMarkdown {
         html: fragment.html,
         headings: fragment
             .headings
@@ -120,7 +142,65 @@ pub fn render(text: &str, note: Option<(&str, &str)>) -> Result<RenderedMarkdown
             .map(frontmatter_fields)
             .unwrap_or_default(),
         omitted_bytes,
-    })
+    }
+}
+
+/// What `markdev_md::parse::options_for(strict_gfm)` turns on, less the two
+/// metadata options.
+const PARSER_OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_FOOTNOTES)
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_MATH)
+    .union(Options::ENABLE_GFM)
+    .union(Options::ENABLE_DEFINITION_LIST);
+
+/// `text` with every rule respelled so none can open a metadata block.
+///
+/// MarkDev's parser reads `---` or `+++` on a line of its own as the start of
+/// frontmatter wherever a block may start, not only at the top, and the
+/// renderer prints nothing for frontmatter. In a commit message or a comment,
+/// where people and bots use those lines as separators, everything between two
+/// of them disappeared.
+///
+/// The parser itself, with metadata blocks off, says which lines those are, so
+/// code (fenced, indented or inline) and `---` heading underlines are untouched.
+/// A `---` rule becomes `***`, the same rule; `+++` is plain text and only needs
+/// its first sign escaped.
+fn without_metadata_blocks(text: &str) -> Cow<'_, str> {
+    if !text.contains("---") && !text.contains("+++") {
+        return Cow::Borrowed(text);
+    }
+    let mut edits: Vec<(usize, &str, &str)> = Vec::new();
+    let mut in_code = false;
+    for (event, range) in Parser::new_ext(text, PARSER_OPTIONS).into_offset_iter() {
+        let line = text[range.start..].lines().next().unwrap_or("").trim_end();
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => in_code = true,
+            Event::End(TagEnd::CodeBlock) => in_code = false,
+            Event::Rule if line == "---" => edits.push((range.start, "---", "***")),
+            // One that is escaped already opens nothing.
+            Event::Text(_) if !in_code && line == "+++" && !text[..range.start].ends_with('\\') => {
+                edits.push((range.start, "+++", "\\+++"));
+            }
+            _ => {}
+        }
+    }
+    if edits.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    // Footnote definitions can be walked out of source order.
+    edits.sort_unstable();
+    edits.dedup();
+    let mut out = String::with_capacity(text.len() + edits.len());
+    let mut copied = 0;
+    for (at, from, to) in edits {
+        out.push_str(&text[copied..at]);
+        out.push_str(to);
+        copied = at + from.len();
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
 }
 
 fn resolve_note_root(repo_path: &str) -> Result<std::path::PathBuf, CommandError> {
@@ -309,7 +389,7 @@ mod tests {
 
     #[test]
     fn frontmatter_is_returned_as_fields_not_rendered() {
-        let rendered = render("---\ntitle: \"Hello\"\ntags: [a, b]\n---\n# Body", None).unwrap();
+        let rendered = in_vault("---\ntitle: \"Hello\"\ntags: [a, b]\n---\n# Body");
         assert_eq!(
             rendered.frontmatter,
             [
@@ -324,7 +404,7 @@ mod tests {
             ]
         );
         assert!(!rendered.html.contains("title"), "{}", rendered.html);
-        let toml = render("+++\ntitle = \"T\"\n+++\nx", None).unwrap();
+        let toml = in_vault("+++\ntitle = \"T\"\n+++\nx");
         assert_eq!(
             toml.frontmatter,
             [FrontmatterField {

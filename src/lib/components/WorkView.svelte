@@ -67,6 +67,8 @@
     Plug,
     Layers,
   } from "@lucide/svelte";
+  import { openPullRequest } from "../github/openPullRequest";
+  import { ciFact, reviewFact } from "../github/prPresentation";
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -1292,16 +1294,34 @@
               {#if row.pullRequests.length > 0}
                 <ul class="space-y-1">
                   {#each row.pullRequests as pr (pr.number)}
+                    {@const checks = ciFact(pr.ci_status)}
+                    {@const review = reviewFact(pr)}
                     <li class="flex items-center gap-1.5 text-meta">
                       <GitPullRequest size={11} class="shrink-0 text-accent" />
                       <span class="min-w-0 flex-1">
-                        <span class="block truncate" title={pr.title}>#{pr.number} {pr.title}</span>
-                        <span class="text-micro text-textMuted">{pr.is_draft ? "Draft · " : ""}CI {pr.ci_status || "unknown"} · {pr.review_decision ? pr.review_decision.toLowerCase().replaceAll("_", " ") : "Review not reported"}</span>
+                        <button
+                          type="button"
+                          class="block max-w-full truncate rounded text-left hover:text-accent hover:underline"
+                          data-tip-pr={pr.number}
+                          data-tip-pr-repo={$currentRepoPath}
+                          title={pr.title}
+                          onclick={() => void openPullRequest(pr.number, { repoPath: $currentRepoPath, url: pr.url })}
+                        >#{pr.number} {pr.title}</button>
+                        <span class="flex flex-wrap gap-1">
+                          {#if pr.is_draft}<span class="gp-chip" data-size="inline" data-tone="neutral">Draft</span>{/if}
+                          <span class="gp-chip" data-size="inline" data-tone={checks.tone}>{checks.label}</span>
+                          {#if review}
+                            <span class="gp-chip" data-size="inline" data-tone={review.tone}>{review.label}</span>
+                          {:else}
+                            <span class="gp-chip" data-size="inline" data-tone="neutral">Review not reported</span>
+                          {/if}
+                        </span>
                       </span>
                       <button
                         type="button"
                         class="shrink-0 text-textMuted hover:text-accent"
                         aria-label={`Open PR #${pr.number} on GitHub`}
+                        title="Open on GitHub"
                         onclick={() => void openGithub(pr.url)}
                       >
                         <ExternalLink size={11} />
