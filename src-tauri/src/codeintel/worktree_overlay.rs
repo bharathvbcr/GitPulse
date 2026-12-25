@@ -633,6 +633,44 @@ pub fn provision_worktree_devmap(
     })
 }
 
+/// Logs what a provision's collection of old bases did. A collection that
+/// failed has cost disk, not the lane, so it is not the provision's error.
+fn report_collected_bases<E: std::fmt::Display>(
+    anchor: &Path,
+    collected: Option<Result<devmap_query::stacked::GcBasesReport, E>>,
+) {
+    match collected {
+        Some(Ok(report)) => {
+            if report.reclaimed_bytes > 0 {
+                log::info!(
+                    target: "codeintel",
+                    "removed {} old DevMap base(s) and {} abandoned stage(s) of {}: {} bytes",
+                    report.removed_generations.len(),
+                    report.removed_stale_stages,
+                    anchor.display(),
+                    report.reclaimed_bytes,
+                );
+            }
+            if let Some(first) = report.failures.first() {
+                log::warn!(
+                    target: "codeintel",
+                    "{} old DevMap base problem(s) in {}, the first: {first}",
+                    report.failures.len(),
+                    anchor.display()
+                );
+            }
+        }
+        Some(Err(e)) => {
+            log::warn!(
+                target: "codeintel",
+                "old DevMap bases of {} were not collected: {e:#}",
+                anchor.display()
+            );
+        }
+        None => {}
+    }
+}
+
 /// Provisions a canonical zero-copy `StackedStore` lease (`stack_lease.json` +
 /// sealed `0444` `base.sqlite` snapshot under `<common_git_dir>/devmap/bases/`)
 /// inside `worktree_repo` WITHOUT copying `devmap.sqlite` or writing any legacy
@@ -781,8 +819,16 @@ pub fn provision_worktree_devmap_zero_copy(
         ))
     })?;
 
-    let stack_lease = devmap_query::stacked::provision_stacked_worktree(&anchor, &worktree)
-        .map_err(|e| CommandError::from(format!("failed to acquire DevMap stack lease: {e}")))?;
+    // Each DevMap generation publishes a base of its own, so this is where the
+    // ones nothing leases any more are collected. The automatic policy bounds
+    // the pass and keeps every base a lane still reads.
+    let (stack_lease, collected) = devmap_query::stacked::provision_stacked_worktree_with_gc(
+        &anchor,
+        &worktree,
+        Some(&devmap_query::stacked::GcBasesPolicy::automatic()),
+    )
+    .map_err(|e| CommandError::from(format!("failed to acquire DevMap stack lease: {e}")))?;
+    report_collected_bases(&anchor, collected);
     let base_csr_candidate =
         devmap_extract::paths::csr_path_for_store(stack_lease.base_sqlite_path());
 
@@ -3680,6 +3726,51 @@ mod tests {
             dirty_caller.source_span.is_empty() && dirty_caller.source_unavailable_reason.is_some(),
             "dirty zero-copy worktree must NOT return anchor's stale source_span: {dirty_caller:?}"
         );
+    }
+
+    /// A base is published per DevMap generation, and nothing removed the old
+    /// ones.
+    #[test]
+    fn provisioning_a_stacked_lane_collects_superseded_bases() {
+        let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
+        let anchor = anchor_dir.path();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let provision = |name: &str| {
+            let wt = wt_parent.path().join(name);
+            git(
+                anchor,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &format!("lane/{name}"),
+                    wt.to_str().unwrap(),
+                ],
+            );
+            crate::test_support::trust_repo(&wt);
+            provision_worktree_devmap_zero_copy(anchor, &wt).expect("zero-copy provision");
+            wt
+        };
+        let first = provision("first");
+
+        // Two generations another checkout published: the newer supersedes the
+        // older, which no lane leases.
+        let bases = anchor.join(".git/devmap/bases");
+        assert!(bases.is_dir(), "bases moved from {}", bases.display());
+        let base = |generation: u32| bases.join(format!("gen-{generation}-0123456789ab-89abcdef"));
+        for generation in [1, 2] {
+            fs::create_dir_all(base(generation)).unwrap();
+            fs::write(base(generation).join("base.sqlite"), [0u8; 64]).unwrap();
+        }
+
+        let second = provision("second");
+        assert!(!base(1).exists(), "the superseded base is still there");
+        assert!(base(2).exists(), "a checkout's newest base is kept");
+        for lane in [&first, &second] {
+            let hits = crate::codeintel::search(lane.to_str().unwrap(), "probe_caller", None);
+            assert!(hits.available, "{} lost its base: {hits:?}", lane.display());
+            assert!(!hits.items.is_empty(), "{hits:?}");
+        }
     }
 
     #[test]
