@@ -667,6 +667,7 @@
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
             {#if thread?.model}<span>· {thread.model}</span>{/if}
+            {#if record.effort}<span>· {record.effort} effort</span>{/if}
             {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
           </div>
         </div>

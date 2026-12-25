@@ -239,6 +239,9 @@ pub struct StartRequest {
     acknowledged: bool,
     #[serde(default)]
     model: Option<String>,
+    /// How hard the agent thinks (`--effort`); its own default when absent.
+    #[serde(default)]
+    effort: Option<String>,
     /// A conversation to continue.
     #[serde(default)]
     resume: Option<String>,
@@ -279,6 +282,7 @@ impl StartRequest {
             mode: "preapproved".to_owned(),
             acknowledged: false,
             model,
+            effort: None,
             resume: None,
             thread_key: None,
             backend,
@@ -308,6 +312,7 @@ impl StartRequest {
             mode: "preapproved".to_owned(),
             acknowledged: false,
             model,
+            effort: None,
             resume: None,
             thread_key: None,
             backend,
@@ -459,6 +464,22 @@ pub(crate) fn claude_args(request: &StartRequest) -> Result<Vec<String>, String>
         args.push("--model".into());
         args.push(model.to_owned());
     }
+    if let Some(effort) = request
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let levels = crate::workbench::terminal_command::EFFORT_LEVELS;
+        if !levels.contains(&effort) {
+            return Err(format!(
+                "{effort:?} is not an effort level ({}).",
+                levels.join(", ")
+            ));
+        }
+        args.push("--effort".into());
+        args.push(effort.to_owned());
+    }
     let expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
         Some(mode),
@@ -589,6 +610,18 @@ fn start_inner(
     if request.backend != MaviBackend::Claude && request.host.is_some() {
         return Err(CommandError::plain(
             "Codex and ACP Mavi threads currently run only in a local worktree.",
+        ));
+    }
+    // Refused rather than dropped: the thread would run at another effort than
+    // the one asked for.
+    if request.backend != MaviBackend::Claude
+        && request
+            .effort
+            .as_deref()
+            .is_some_and(|e| !e.trim().is_empty())
+    {
+        return Err(CommandError::plain(
+            "Only Claude Code threads take a reasoning effort.",
         ));
     }
     if request.host.is_some() {
@@ -1368,6 +1401,7 @@ mod tests {
             mode: mode.into(),
             acknowledged,
             model: None,
+            effort: None,
             resume: None,
             thread_key: None,
             backend: MaviBackend::Claude,
@@ -1823,6 +1857,50 @@ mod tests {
         let mut m = request("edit", false);
         m.model = Some("--settings".into());
         assert!(claude_args(&m).is_err());
+    }
+
+    #[test]
+    fn effort_is_one_of_the_known_levels_and_survives_a_reconnect() {
+        let effort_of = |args: &[String]| {
+            args.iter()
+                .position(|a| a == "--effort")
+                .map(|at| args[at + 1].clone())
+        };
+        // Unasked, the agent keeps its own default.
+        let mut r = request("ask", false);
+        assert_eq!(effort_of(&claude_args(&r).unwrap()), None);
+        r.effort = Some("  ".into());
+        assert_eq!(effort_of(&claude_args(&r).unwrap()), None);
+        for level in crate::workbench::terminal_command::EFFORT_LEVELS {
+            r.effort = Some(level.into());
+            assert_eq!(effort_of(&claude_args(&r).unwrap()).as_deref(), Some(level));
+        }
+        for bad in ["turbo", "HIGH", "--model"] {
+            r.effort = Some(bad.into());
+            assert!(claude_args(&r).is_err(), "{bad}");
+        }
+
+        let mut remote: StartRequest = serde_json::from_value(serde_json::json!({
+            "host": "devbox",
+            "dir": "/srv/app",
+            "mode": "edit",
+            "effort": "xhigh"
+        }))
+        .unwrap();
+        let again =
+            reconnect_args(&remote, Some("0d235a3d-03cf-44a9-ad04-effb59321456"), "ask").unwrap();
+        assert_eq!(effort_of(&again).as_deref(), Some("xhigh"));
+
+        // An agent that takes none is not started without it.
+        remote.host = None;
+        remote.dir = None;
+        remote.repo_path = Some("/nonexistent/waylode-mavi".into());
+        remote.backend = MaviBackend::Codex;
+        let refused = start(&MaviState::default(), remote, Arc::new(|_, _| {})).unwrap_err();
+        assert!(
+            refused.into_message().contains("reasoning effort"),
+            "an effort Codex cannot take is refused by name"
+        );
     }
 
     #[test]

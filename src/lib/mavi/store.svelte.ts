@@ -23,6 +23,7 @@ import {
   type SharedContext,
   type SharedContextKind,
 } from "./sharedContext";
+import type { EffortLevel } from "../terminal/agentDefaults";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
@@ -246,6 +247,8 @@ export interface NewThreadOptions {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  /** Claude Code threads only. */
+  effort?: EffortLevel;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
@@ -860,6 +863,7 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.effort) request.effort = options.effort;
     const backend = options.backend && options.backend !== "claude" ? options.backend : undefined;
     const launcherId = backend === "acp" ? options.launcherId : undefined;
     if (backend) request.backend = backend;
@@ -879,6 +883,7 @@ class MaviStore {
       ...(launcherId ? { launcherId } : {}),
       mode: options.mode,
       model: options.model ?? null,
+      ...(options.effort ? { effort: options.effort } : {}),
       conversationId: null,
       createdAt: now,
       lastActivityAt: now,
@@ -918,6 +923,7 @@ class MaviStore {
     // An ACP agent has no conversation to continue: it always starts anew.
     if (record.conversationId && record.backend !== "acp") base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.effort) base.effort = record.effort;
     if (record.backend) base.backend = record.backend;
     if (record.launcherId) base.launcherId = record.launcherId;
     if (acknowledged) base.acknowledged = true;

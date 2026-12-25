@@ -60,7 +60,7 @@
     type MaviNewThreadDraft,
   } from "../../stores/composerDraftStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
-  import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
+  import { EFFORT_LEVELS, effectiveMode, modelChoiceOf, type EffortLevel } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
   import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
@@ -217,6 +217,8 @@
         seededModelFor(initialAgent ?? initialDraft?.agent ?? maviPrefs.defaultAgent),
     ),
   );
+  /** Empty means the agent's own default. Only Claude Code threads take one. */
+  let effort = $state<EffortLevel | "">(initialDraft?.effort ?? "");
   let applyAgyModelAsDefault = $state(true);
   let message = $state(untrack(() => (prefill.length > 0 ? prefill : (initialDraft?.message ?? ""))));
   let attachments = $state<MaviAttachmentDraft[]>(
@@ -451,6 +453,7 @@
         agent = saved.agent;
       }
       if (saved.model !== undefined) model = saved.model;
+      effort = saved.effort ?? "";
       if (saved.mode) mode = saved.mode;
       caret = saved.message.length;
     } else {
@@ -498,6 +501,7 @@
         // (and its model) is made again when the draft is picked up.
         agent: agent === "claude" || agent === "agy" ? agent : undefined,
         model: agent === "claude" || agent === "agy" ? model : undefined,
+        effort: agent === "claude" && effort ? effort : undefined,
         mode,
         attachments: [...attachments],
       });
@@ -891,6 +895,7 @@
         mode: startMode,
         acknowledged: startMode === "bypass" ? acknowledged : false,
         model: agent === "acp" ? undefined : model.trim() || undefined,
+        effort: agent === "claude" && effort ? effort : undefined,
         firstMessage: finalMessage,
         onFirstMessageSent: () => onSent?.(finalMessage),
         attachments: attachments.length > 0 ? [...attachments] : undefined,
@@ -1082,6 +1087,9 @@
             {#if agent !== "acp"}
               <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
             {/if}
+            {#if agent === "claude" && effort}
+              <span class="text-textMuted shrink-0">· {effort} effort</span>
+            {/if}
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
 
@@ -1242,6 +1250,18 @@
                       </button>
                     {/if}
                   </div>
+                {/if}
+
+                {#if agent === "claude"}
+                  <label class="flex items-center justify-between gap-2 px-1">
+                    <span class="gp-label">Reasoning effort</span>
+                    <select class="gp-select text-meta min-w-0" data-size="sm" data-testid="mavi-start-effort" bind:value={effort}>
+                      <option value="">Default</option>
+                      {#each EFFORT_LEVELS as level (level)}
+                        <option value={level}>{level}</option>
+                      {/each}
+                    </select>
+                  </label>
                 {/if}
               </div>
             </div>

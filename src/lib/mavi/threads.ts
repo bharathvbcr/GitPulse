@@ -11,7 +11,7 @@
  * agent's view of the person's files, and Claude Code keeps the real
  * transcript. A resumed thread says so instead of pretending to remember.
  */
-import { isPermissionMode } from "../terminal/agentDefaults";
+import { isEffortLevel, isPermissionMode, type EffortLevel } from "../terminal/agentDefaults";
 import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
@@ -29,6 +29,8 @@ export interface ThreadRecord {
   launcherId?: string;
   mode: string;
   model: string | null;
+  /** The reasoning effort it starts with; absent for the agent's own default. */
+  effort?: EffortLevel;
   conversationId: string | null;
   readonly createdAt: number;
   lastActivityAt: number;
@@ -100,6 +102,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         ...(r.backend === "acp" && typeof r.launcherId === "string" && r.launcherId ? { launcherId: r.launcherId.slice(0, 64) } : {}),
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
+        ...(isEffortLevel(r.effort) ? { effort: r.effort } : {}),
         conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,

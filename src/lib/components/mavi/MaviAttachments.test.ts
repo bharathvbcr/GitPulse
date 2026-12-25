@@ -10,6 +10,7 @@ import MaviComposer from "./MaviComposer.svelte";
 import MaviNewThread from "./MaviNewThread.svelte";
 import MaviTimeline from "./MaviTimeline.svelte";
 import { emptyThread } from "../../mavi/reduce";
+import { composerDraftStore, maviNewThreadDraftKey, type MaviNewThreadDraft } from "../../stores/composerDraftStore";
 import type { MaviAttachmentDraft, MaviAttachmentInfo, ThreadState } from "../../mavi/types";
 
 const attachmentBarSource = readFileSync(new URL("./MaviAttachmentBar.svelte", import.meta.url), "utf8");
@@ -226,6 +227,35 @@ describe("MaviNewThread attachments", () => {
     expect(newThreadSource).toContain("Folders are not copied to the host, so the agent there can't read them.");
     expect(newThreadSource).toContain("Attached files are copied to a private temporary directory on the host");
     expect(newThreadSource).toContain("Clipboard images without a file path can't be sent directly to Antigravity; save the image to a file first.");
+  });
+});
+
+describe("MaviNewThread reasoning effort", () => {
+  it("names a chosen effort beside the model, and only for Claude Code", () => {
+    const key = maviNewThreadDraftKey(null);
+    const draft: MaviNewThreadDraft = {
+      kind: "mavi-new-thread",
+      message: "think",
+      where: "local",
+      host: "",
+      dir: "~/",
+      newWorktree: false,
+      agent: "claude",
+      effort: "high",
+      attachments: [],
+    };
+    const pill = () => render(MaviNewThread, { props: { onStarted: vi.fn() } }).body;
+    try {
+      composerDraftStore.set(key, draft);
+      expect(pill()).toContain("high effort");
+      composerDraftStore.set(key, { ...draft, agent: "agy" });
+      expect(pill()).not.toContain("high effort");
+    } finally {
+      composerDraftStore.delete(key);
+    }
+    // Unset by default.
+    expect(pill()).not.toContain(" effort</span>");
+    expect(newThreadSource).toContain('effort: agent === "claude" && effort ? effort : undefined,');
   });
 });
 

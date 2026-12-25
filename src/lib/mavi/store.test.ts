@@ -916,6 +916,19 @@ describe("maviStore Codex and ACP threads", () => {
     expect(store.record(key)).not.toHaveProperty("backend");
   });
 
+  it("starts a thread at a chosen effort and resumes it at the same one", async () => {
+    const store = await freshStore();
+    const plain = await store.create({ target: local, mode: "ask", firstMessage: "go" });
+    expect(host.started.at(-1)).not.toHaveProperty("effort");
+    expect(store.record(plain)).not.toHaveProperty("effort");
+
+    const key = await store.create({ target: local, mode: "ask", effort: "xhigh", firstMessage: "think" });
+    expect(host.started.at(-1)).toMatchObject({ effort: "xhigh" });
+    const reloaded = await freshStore();
+    await reloaded.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ effort: "xhigh", threadKey: key });
+  });
+
   it("starts a Codex thread and resumes its conversation, keeping what the page showed", async () => {
     const store = await freshStore();
     host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "run codex", turn: 1 }) }] });

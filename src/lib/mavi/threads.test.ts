@@ -69,6 +69,17 @@ describe("thread records in storage", () => {
     ]);
   });
 
+  it("keeps a known effort level and drops any other", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("known", { effort: "xhigh", lastActivityAt: 2 }),
+      record("other", { effort: "turbo" as never, lastActivityAt: 1 }),
+    ]);
+    const [known, other] = readThreadRecords(storage);
+    expect(known).toMatchObject({ key: "known", effort: "xhigh" });
+    expect(other).not.toHaveProperty("effort");
+  });
+
   it("keeps a Codex or ACP thread's backend, and a launcher only on an ACP thread", () => {
     const storage = new MemoryStorage();
     writeThreadRecords(storage, [
