@@ -143,6 +143,7 @@ async fn reads_lappi_collect_forced_off_and_saves_both_switches_to_disk(cx: &mut
         read_lappi_from_disk(&tools_json),
         LappiSettings {
             ask_on_ambiguous_commit_type: true,
+            ask_on_pr_triage: false,
             record_caller_data: false,
         }
     );
@@ -162,6 +163,7 @@ async fn reads_lappi_collect_forced_off_and_saves_both_switches_to_disk(cx: &mut
         read_lappi_from_disk(&tools_json),
         LappiSettings {
             ask_on_ambiguous_commit_type: true,
+            ask_on_pr_triage: false,
             record_caller_data: true,
         }
     );
@@ -187,6 +189,7 @@ async fn reads_lappi_collect_forced_off_and_saves_both_switches_to_disk(cx: &mut
         reloaded.settings,
         LappiSettings {
             ask_on_ambiguous_commit_type: true,
+            ask_on_pr_triage: false,
             record_caller_data: true,
         }
     );
@@ -236,6 +239,8 @@ async fn surfaces_load_and_save_persistence_errors_through_retry_flow(cx: &mut T
     waylode_lib::tool_config::invalidate_cache();
 
     vcx.update(|window, cx| {
+        // Past Record and PR triage.
+        focus.dispatch_action(&FocusNext, window, cx);
         focus.dispatch_action(&FocusNext, window, cx);
         focus.dispatch_action(&FocusNext, window, cx);
     });
@@ -297,6 +302,7 @@ async fn surfaces_load_and_save_persistence_errors_through_retry_flow(cx: &mut T
         read_lappi_from_disk(&tools_json),
         LappiSettings {
             ask_on_ambiguous_commit_type: true,
+            ask_on_pr_triage: false,
             record_caller_data: true,
         }
     );
@@ -307,10 +313,13 @@ fn conversions_preserve_store_status_and_lappi_view_fields() {
     let lib_view = waylode_lib::lappi::LappiView {
         settings: waylode_lib::tool_config::LappiSettings {
             ask_on_ambiguous_commit_type: true,
+            ask_on_pr_triage: true,
             record_caller_data: true,
+            extra: Default::default(),
         },
         collect_forced_off: true,
         socket: Some("/tmp/waylode-lappi.sock".to_string()),
+        socket_available: true,
         store: Some(waylode_lib::lappi::record::StoreStatus {
             dir: "/tmp/heldout/caller-records/gitpulse".to_string(),
             written: 9,
@@ -326,10 +335,12 @@ fn conversions_preserve_store_status_and_lappi_view_fields() {
         view_state.settings,
         LappiSettings {
             ask_on_ambiguous_commit_type: true,
+            ask_on_pr_triage: true,
             record_caller_data: true,
         }
     );
     assert!(view_state.collect_forced_off);
+    assert!(view_state.socket_available);
     assert_eq!(
         view_state.socket.as_deref(),
         Some("/tmp/waylode-lappi.sock")
@@ -348,5 +359,32 @@ fn conversions_preserve_store_status_and_lappi_view_fields() {
 
     let roundtripped: waylode_lib::tool_config::LappiSettings = view_state.settings.into();
     assert!(roundtripped.ask_on_ambiguous_commit_type);
+    assert!(roundtripped.ask_on_pr_triage);
     assert!(roundtripped.record_caller_data);
+}
+
+/// A switch this build does not know belongs to a newer one; saving a switch
+/// it does know must not delete it.
+#[test]
+fn saving_keeps_settings_written_by_a_newer_build() {
+    let tmp = TempDir::new().expect("tempdir");
+    let tools_json = tmp.path().join("tools.json");
+    fs::write(
+        &tools_json,
+        r#"{"version":1,"lappi":{"ask_on_everything":true}}"#,
+    )
+    .expect("seed tools.json");
+    let _env = EnvGuard::new(&tools_json, None);
+
+    let state = WaylodeLappiBackend::new()
+        .save(LappiSettings {
+            record_caller_data: true,
+            ..Default::default()
+        })
+        .expect("save");
+    assert!(state.settings.record_caller_data);
+    let raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&tools_json).expect("read")).expect("json");
+    assert_eq!(raw["lappi"]["ask_on_everything"], true);
+    assert_eq!(raw["lappi"]["record_caller_data"], true);
 }

@@ -51,7 +51,7 @@ describe("handleTablistKeydown", () => {
 describe("every tablist in the app implements the pattern it announces", () => {
   const TABLISTS: Array<[string, string]> = [
     ["ViewSectionTabs.svelte", "section switcher"],
-    ["FileViewer.svelte", "open-file strip"],
+    ["files/EditorGroup.svelte", "open-file strip"],
     ["TaskBoard.svelte", "open-task strip"],
   ];
 
@@ -75,7 +75,7 @@ describe("every tablist in the app implements the pattern it announces", () => {
     // The defect: three tablists declared `role="tab"` and `aria-controls`
     // while no element in the app carried `role="tabpanel"` at all.
     expect(read("ViewSectionPanel.svelte")).toContain('role="tabpanel"');
-    expect(read("FileViewer.svelte")).toContain('role="tabpanel"');
+    expect(read("files/EditorGroup.svelte")).toContain('role="tabpanel"');
     expect(read("TaskBoard.svelte")).toContain('role="tabpanel"');
   });
 

@@ -29,12 +29,18 @@ gpui = { version = "=0.3.0", default-features = false, features = ["test-support
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 waylode = { path = "../../src-tauri", default-features = false, optional = true }
+# Headless explorer model shared with the Tauri app (std + serde only).
+waylode-explorer = { path = "../../src-tauri/crates/waylode-explorer" }
 
 [dev-dependencies]
 tempfile = "3.27"
 
 [[test]]
 name = "waylode_backend_integration"
+required-features = ["waylode-backend"]
+
+[[test]]
+name = "waylode_explorer_integration"
 required-features = ["waylode-backend"]
 
 [target.'cfg(unix)'.dependencies]

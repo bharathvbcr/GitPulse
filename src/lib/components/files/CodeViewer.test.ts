@@ -69,8 +69,10 @@ describe("CodeViewer", () => {
     expect(source).toContain("startEdit");
     expect(source).toContain("saveChanges");
     expect(source).toContain('"cmd_write_file_content"');
-    // The standalone fallback save still names the version it was handed.
-    expect(source).toContain("expectedBase: diskBase");
+    // The standalone fallback save still names a version: the one
+    // the text was made from, not the one on hand by the time it is saved.
+    expect(source).toContain("expectedBase: draftBase");
+    expect(source).not.toContain("expectedBase: diskBase");
   });
 
   it("publishes every edit to the canonical parent draft owner", () => {
@@ -236,5 +238,76 @@ describe("CodeViewer", () => {
     expect(source).toContain('data-testid="code-symbol-pills"');
     expect(source).toContain('e.key === "F12"');
     expect(source).toContain("pendingGdPrefix");
+  });
+});
+
+describe("CodeViewer while editing", () => {
+  it("offers the editing commands and the Tab switch only while editing", () => {
+    const reading = render(CodeViewer, { props: { filePath: "a.ts", content: "a" } }).body;
+    for (const id of ["code-editor-commands", "code-tab-mode", "code-replace", "code-editor"]) {
+      expect(source.includes(id) || id === "code-editor").toBe(true);
+      expect(reading).not.toContain(`data-testid="${id}"`);
+    }
+  });
+
+  it("keeps the caret where it is when only the number of matches changed under a draft", () => {
+    const effect = source.slice(source.indexOf("const sameSearch = "), source.indexOf("firstMatchFrom(", source.indexOf("const sameSearch = ")));
+    expect(effect).toMatch(/if \(sameSearch && untrack\(\(\) => isEditing\)[\s\S]*?return;/);
+  });
+
+  it("reads the indent style from the file", () => {
+    const bar = (content: string) => render(CodeViewer, { props: { filePath: "src/a.ts", content } }).body;
+    expect(bar("a {\n\tb\n\tc\n}")).toContain("<span>Tabs</span>");
+    expect(bar("a {\n   b\n   c\n}")).toContain("<span>Spaces: 3</span>");
+  });
+});
+
+describe("CodeViewer folding", () => {
+  const body = (content: string) => render(CodeViewer, { props: { filePath: "a.ts", content } }).body;
+
+  it("puts a named fold control on the lines that open a block, and on no other", () => {
+    const html = body("function a() {\n  b();\n  c();\n}\nd();\n");
+    expect(html.match(/data-testid="code-fold"/g)).toHaveLength(1);
+    expect(html).toContain('aria-label="Fold lines 2 to 3"');
+  });
+
+  it("opens the folds hiding a line before scrolling to it", () => {
+    const scroll = source.slice(source.indexOf("unfoldTo(lineIdx);"));
+    expect(scroll.slice(0, 200)).toContain("rowOfLine(visibleRows, lineIdx)");
+  });
+});
+
+describe("CodeViewer asking an agent for an edit", () => {
+  it("hands over the selected lines through the existing callback and submits nothing", () => {
+    const handler = source.slice(source.indexOf("function askAgentToEdit()"), source.indexOf("function addSelectionToTray()"));
+    expect(handler).toContain("composeEditRequest({");
+    expect(handler).toContain("onSendSelectionToAgent(request.text, sendCheckout || undefined);");
+    expect(handler).toContain("request.omittedLines > 0");
+  });
+});
+
+describe("CodeViewer language guards and margin", () => {
+  const go = "package main\n\nfunc main() {\n}\n";
+  const body = (props: Record<string, unknown>) => render(CodeViewer, { props: { filePath: "a.txt", content: go, ...props } }).body;
+
+  it("checks a guarded file only while it is being edited", () => {
+    expect(body({ filePath: "main.go" })).not.toContain('data-testid="language-guards"');
+    expect(source).toMatch(/\{#if isEditing\}[\s\S]*<LanguageGuards[\s\S]*text=\{editDraft\}[\s\S]*\{:else\}\s*<!-- Read-Only/);
+  });
+
+  it("makes a fix through the editor's undoable route, never into a save", () => {
+    const fix = source.slice(source.indexOf("function applyGuardFix"), source.indexOf("function clampColumnForLine"));
+    expect(fix).toContain("if (!isSaving) editorSurface?.apply(edit);");
+    expect(fix).not.toContain("editDraft =");
+  });
+
+  it("offers the margin's choices in the status bar and makes an old version read-only", () => {
+    expect(body({})).toContain('data-testid="code-margin-menu"');
+    expect(body({})).toContain("<span>Edit</span>");
+    expect(body({ repoPath: "/r", revision: "c1", previousRevision: null })).not.toContain("<span>Edit</span>");
+  });
+
+  it("compares a read-only file of an unnamed folder with nothing", () => {
+    expect(source).toContain("repoPath !== undefined ? repoPath : readOnlyProp && revision === null ? null :");
   });
 });

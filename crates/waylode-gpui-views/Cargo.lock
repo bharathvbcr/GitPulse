@@ -6371,6 +6371,7 @@ dependencies = [
  "url",
  "vt100",
  "waylode-core-lib",
+ "waylode-explorer",
  "waylode-protocol",
  "windows-sys 0.61.2",
  "zeroize",
@@ -6384,6 +6385,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "waylode-explorer"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "waylode-gpui-views"
 version = "0.2.0-beta.2"
 dependencies = [
@@ -6393,6 +6403,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "waylode",
+ "waylode-explorer",
 ]
 
 [[package]]

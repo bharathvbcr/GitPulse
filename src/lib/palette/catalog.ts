@@ -41,6 +41,7 @@ import { featureReasonForItem } from "../features/clamp";
 import { disabledFeatures } from "../features/featureStore";
 import { openSuspectsFor } from "../codeintel/openSuspects";
 import { setEditorLens, showExplorerRail } from "../files/explorerLens";
+import { MARGIN_SIDES, marginPref } from "../files/margin/marginPref";
 import { requestTreeReveal } from "../files/revealRequests";
 import { displayName, isCaseInsensitiveFs, isPathAmong, sameRepo } from "../repos/paths";
 import { openSetupWizard } from "../tools/onboardingStore";
@@ -322,6 +323,16 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       repoStore.setActiveTab("code", "explorer");
       setEditorLens("blame");
     } },
+    // The slim form of the same answers, in the editor itself. Its other door
+    // is the Margin menu in the editor's status bar.
+    ...MARGIN_SIDES.map(({ id, label }): PaletteItem => ({
+      id: `code:margin:${id}`, label: `Beside the code: ${label.toLowerCase()}`, description: "Code → Explorer · What stands on the left of the open file: its changed lines, who last changed each line, or nothing.", keywords: "Code Explorer margin gutter strip minimal at a glance blame authorship age diff changes line", category: "Views", icon: icons.code, disabledReason: unavailable, action: () => {
+        interfaceStore.setGlobalSurface("repository");
+        repoStore.setActiveTab("code", "explorer");
+        setEditorLens("edit");
+        marginPref.change({ side: id });
+      },
+    })),
   ];
   return withFeatureReasons([
     { id: "open_repo", label: "Open repository…", description: "Choose a local Git repository", category: "Repositories", icon: FolderOpen, shortcut: "⌘T", closeBefore: true, action: () => repoStore.pickAndOpenRepo() },

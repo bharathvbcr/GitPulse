@@ -434,10 +434,11 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
 
-      # src-tauri/crates is a workspace of its own (waylode-core-lib and
+      # src-tauri/crates is a workspace of its own (waylode-core-lib,
+      # waylode-explorer, the file explorer's readers and models, and
       # waylode-protocol, the crypto and wire protocol crates) with its own
-      # Cargo.lock; nothing else builds it, so its known-answer tests never
-      # ran. Pure Rust with no platform code, so one OS is enough.
+      # Cargo.lock; the app builds these crates but never runs their tests.
+      # Pure Rust with no platform code, so one OS is enough.
       - name: Protocol Workspace Format Check
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo fmt --manifest-path src-tauri/crates/Cargo.toml --all -- --check

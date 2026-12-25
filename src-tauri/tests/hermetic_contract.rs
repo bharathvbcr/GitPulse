@@ -393,6 +393,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "opt-in benchmark driver: the repository an ignored test only reads",
     ),
     (
+        "FILE_HISTORY_BENCH",
+        "opt-in measurement input: the repository and file an ignored test only reads (src/engine/file_commits_tests.rs)",
+    ),
+    (
         "MERGE_FUZZ_SEED",
         "opt-in: replays one seed of the merge matrix fuzz test, no state location",
     ),

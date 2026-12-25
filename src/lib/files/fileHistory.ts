@@ -6,7 +6,8 @@ import { formatError } from "../ui/formatError";
 
 /**
  * The commits that changed one file, newest first: the read behind Live
- * pulse's "Recent file history" and the open file's History menu.
+ * pulse's "Recent file history". The open file's History panel follows renames
+ * and pages instead (`history/client.ts`).
  *
  * It is the commit graph limited to the file (`path:` in the graph query),
  * walked from HEAD. Without a revision the graph walks HEAD plus every branch,

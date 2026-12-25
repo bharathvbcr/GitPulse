@@ -7,6 +7,9 @@ const refresh = vi.fn(() => Promise.resolve());
 const followFeatures = vi.fn(() => () => undefined);
 const setSafeMode = vi.fn();
 const listen = vi.fn();
+const startExtensions = vi.fn();
+const refreshExtensions = vi.fn();
+let modsChanged: (mods: { safeMode: boolean }) => void = () => {};
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: (...args: unknown[]) => listen(...args) }));
 vi.mock("./modStore", () => ({
@@ -14,7 +17,18 @@ vi.mock("./modStore", () => ({
     refresh: () => refresh(),
     followFeatures: () => followFeatures(),
     setSafeMode: (...args: unknown[]) => setSafeMode(...args),
+    subscribe: (run: typeof modsChanged) => {
+      modsChanged = run;
+      run({ safeMode: false });
+      return () => undefined;
+    },
   },
+}));
+
+// Its own behaviour is tested beside it (vscode/extensionStore.test.ts).
+vi.mock("../vscode/extensionStore", () => ({
+  extensionStore: { refresh: () => refreshExtensions() },
+  startExtensions: (...args: unknown[]) => startExtensions(...args),
 }));
 
 import { enterSafeMode, startMods } from "./boot";
@@ -53,6 +67,24 @@ describe("mods boot", () => {
     startMods(track, report);
     await vi.waitFor(() => expect(track).toHaveBeenCalledWith(unlisten));
     expect(report).not.toHaveBeenCalled();
+  });
+
+  it("starts the VS Code extensions with the same clean-up and report", () => {
+    listen.mockResolvedValue(vi.fn());
+    const report = vi.fn();
+    const track = vi.fn();
+    startMods(track, report);
+    expect(startExtensions).toHaveBeenLastCalledWith(track, report);
+  });
+
+  it("reads the extensions again when Safe Mode changes, and not for other mod changes", () => {
+    listen.mockResolvedValue(vi.fn());
+    refreshExtensions.mockClear();
+    startMods(vi.fn(), vi.fn());
+    modsChanged({ safeMode: false });
+    expect(refreshExtensions).not.toHaveBeenCalled();
+    modsChanged({ safeMode: true });
+    expect(refreshExtensions).toHaveBeenCalledTimes(1);
   });
 
   it("reports a failed Safe Mode request", async () => {

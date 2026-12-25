@@ -18,10 +18,15 @@ impl From<waylode_lib::tool_config::LappiSettings> for LappiSettings {
     fn from(src: waylode_lib::tool_config::LappiSettings) -> Self {
         let waylode_lib::tool_config::LappiSettings {
             ask_on_ambiguous_commit_type,
+            ask_on_pr_triage,
             record_caller_data,
+            // Keys from a newer build. The view cannot show them, and
+            // `WaylodeLappiBackend::save` carries them over from disk.
+            extra: _,
         } = src;
         Self {
             ask_on_ambiguous_commit_type,
+            ask_on_pr_triage,
             record_caller_data,
         }
     }
@@ -31,11 +36,14 @@ impl From<LappiSettings> for waylode_lib::tool_config::LappiSettings {
     fn from(src: LappiSettings) -> Self {
         let LappiSettings {
             ask_on_ambiguous_commit_type,
+            ask_on_pr_triage,
             record_caller_data,
         } = src;
         Self {
             ask_on_ambiguous_commit_type,
+            ask_on_pr_triage,
             record_caller_data,
+            extra: Default::default(),
         }
     }
 }
@@ -65,6 +73,7 @@ impl From<waylode_lib::lappi::LappiView> for LappiViewState {
             settings,
             collect_forced_off,
             socket,
+            socket_available,
             store,
             transport_supported,
         } = src;
@@ -72,6 +81,7 @@ impl From<waylode_lib::lappi::LappiView> for LappiViewState {
             settings: settings.into(),
             collect_forced_off,
             socket,
+            socket_available,
             store: store.map(Into::into),
             transport_supported,
         }
@@ -103,7 +113,9 @@ impl LappiBackend for WaylodeLappiBackend {
     }
 
     fn save(&self, settings: LappiSettings) -> Result<LappiViewState, String> {
-        waylode_lib::tool_config::set_lappi_settings(settings.into())?;
+        let mut next = waylode_lib::tool_config::LappiSettings::from(settings);
+        next.extra = waylode_lib::tool_config::load()?.lappi.extra;
+        waylode_lib::tool_config::set_lappi_settings(next)?;
         Ok(LappiViewState::from(waylode_lib::lappi::view()))
     }
 }

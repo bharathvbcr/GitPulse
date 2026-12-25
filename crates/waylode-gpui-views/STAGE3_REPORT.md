@@ -72,3 +72,75 @@ Full per-run samples are recorded in `docs/perf-data/stage3-gpui-view-bench.json
 - **Remaining sign-off blockers**:
   - Explicit owner sign-off on **Stage 1** (`crates/waylode-gpui-term` macOS Metal live-window A/B against WebKit/WebGL) and **Stage 2** (`crates/waylode-gpui-shell` GPUI + `wry` shell evaluation) is still required before enabling GPUI in the default shipping `src-tauri` desktop build. Until then, the production GPUI Lappi mount remains opt-in and non-shipping in `crates/waylode-gpui-shell` / `crates/waylode-gpui-views --features waylode-backend`.
 
+## 7. File Explorer (`ExplorerView`)
+
+The file explorer is the second native view. The Svelte explorer still ships; nothing was removed from it, and `gpui` is still absent from `src-tauri/Cargo.toml`.
+
+### What is ported
+
+The tree, tab groups, text buffer, diff rows and structured previews come from `src-tauri/crates/waylode-explorer`, the headless crate the app itself uses. `src/explorer/` draws them and turns input into calls on that model.
+
+- **Tree**: virtualized rows, folding, substring and fuzzy filter with a count, status colours and letters, arrow keys, Home, End, Enter and Space, `Tree`/`TreeItem` roles with level, state and active descendant. Paths the model refuses are counted under the tree.
+- **Tabs**: up to three side-by-side groups, preview tabs, dirty dot, close, middle-click close, reopen, drag to reorder or move, split, resizable dividers. Closing unsaved work asks first.
+- **Editor**: virtualized lines, pinned line numbers, highlighting that follows edits, selection by mouse and keyboard, clipboard, undo, auto indent, comment toggle, moving and duplicating lines, and platform input methods with marked text. Two halves of a split share one draft and keep their own cursors.
+- **Saving**: every save names the version it was made from. If the file changed on disk, nothing is written and the pane offers Reload or Overwrite; Overwrite covers only the version that was shown.
+- **Language checks**: the rules of `waylode_explorer::guards` run about a third of a second after typing stops. Findings are marked in the gutter with a sign as well as a colour, and listed under the editor with a jump to each line and a fix that can be undone in one step. Marks and fixes work only while the text is the one that was checked. Checks can be turned off; a check that was skipped, cut short or broke says so. Previews, old versions and read-only files are not checked.
+- **Margin and overview**: left of the code, nothing, the changes since the last commit, or blame as a colour strip or with author and age; right of it, the whole file at a glance with its changes and findings. A card names the change and shows the lines it replaced, or the commit behind a line. Alt+F5 and Alt+Shift+F5 step through changes. The comparison is in `waylode_explorer::margin`, bounded to 80,000 lines and to 1,200 differing lines per stretch, and says when it stops at either. Marks follow the typing at once up to 2,000 lines and at most every 200 ms above that.
+- **History**: a list of the commits that changed the file, across renames, with Older and Newer (Alt+Shift+[ and Alt+Shift+]). An old version opens read-only in the editor's place under a banner that names its commit, near the line that was being read. The current file's draft, undo and cursor are left alone.
+- **Changes**: side-by-side staged and unstaged patches with changed words, next and previous change, and a banner when a patch is cut short.
+- **Previews**: tables, archives, notebooks with their pictures, and images. A table or notebook can be switched to its text.
+- **Agents**: the selection is sent with its path and lines, to the session chosen from a list. Nothing is sent without that choice.
+
+Host work runs on background tasks. An answer for a file that was closed or read again is dropped.
+
+### Host: `WaylodeExplorerBackend`
+
+Behind `waylode-backend`, it reads through `GitReader`, `file_commits`, `syntax::highlight` and `agent_bus`. **It saves through `engine::file_save::save_file`**, the same guarded save the app uses: it asks the write gate, records the write and refuses to replace bytes the draft was not made from. The adapter also refuses a save that names no version, which the engine would accept. In a repository the person has not approved, the gate refuses the save, the reason is shown and the draft is kept. The window has no way to approve one. When no gate was available to ask, the save goes ahead as it does in the app, and the window says it was not checked. The integration tests save, meet a file that changed on disk, overwrite an agreed version, and read history, blame and old versions in temporary repositories.
+
+Messages to agents are posted as `MessageOrigin::Person`, because the view sends only from a person's click. `agent_bus` documents that origin as reserved for the app's own commands, so this needs the owner's agreement before the view ships.
+
+### Benchmark (`--bench-explorer --runs 7`)
+
+100,000 files in 1,100 folders, release build, `linux-x86_64`, on a shared 4-core machine with other builds running:
+
+| Metric | median | p95 | max |
+| --- | ---: | ---: | ---: |
+| Build the tree model (ms) | 16.45 | 18.23 | 18.82 |
+| Open the window, first tree (ms) | 21.88 | 24.06 | 24.83 |
+| Scroll frame, all folders open (ms) | 0.64 | 0.77 | 4.24 |
+| Fold or open a folder of 1,000 files (ms) | 0.66 | 0.75 | 0.79 |
+| Filter keystroke (ms) | 4.55 | 5.00 | 7.21 |
+| Refresh with one new file (ms) | 25.40 | 27.76 | 28.39 |
+| Keystroke in a file of 2,000 lines (ms) | 1.12 | 1.23 | 1.43 |
+| Keystroke in a file of 50,000 lines (ms) | 1.35 | 1.55 | 1.71 |
+| Editor scroll frame, 50,000 lines (ms) | 1.09 | 1.27 | 1.68 |
+| Background work after a pause, 50,000 lines (ms) | 37.59 | 41.94 | 43.35 |
+| Resident memory (MiB) | 87.37 | 88.79 | 88.79 |
+
+The editor's rows are new. They use Go files with every tenth line changed since the last commit, and the margin, overview and language checks on. The work after a pause (colours, checks and lining the file up with the commit) runs off the main thread apart from copying the text, and no keystroke figure includes it. Memory is not comparable with the earlier 54 MiB: each run now also opens the two files.
+
+The harness runs the real view, layout and scene, but its text system does not shape or rasterise text, no GPU draws anything and files come from memory. These are not frame times on a display, they exclude Git and disk time, and there is no matching measurement of the Svelte explorer, so they do not show that this view is faster. The full spread is in `docs/perf-data/stage3-gpui-explorer-bench.md`, and every sample in the `.json` beside it.
+
+### Mounting
+
+- `waylode-gpui-shell --headless-explorer [REPO]` mounts the view over a real repository without a display, opens its first text file and that file's changes.
+- `waylode-gpui-shell --explorer REPO [--open PATH]...` opens a window. On Linux this needs the new non-default feature `native-window`, which adds X11 and Wayland but no WebKit. The default Linux build is unchanged.
+- The window was opened under Xvfb with software Vulkan (lavapipe) and checked by screenshot: tree, highlighted editor, selection, split, changes, table, image, filter and the agent bar; and later the language findings with a fix, the margin as changes and as blame with its cards, the overview, and the history with an old version open. It has not been run on a real display, on macOS or Windows, or with a screen reader or a real input method.
+
+### Missing compared with the Svelte explorer
+
+- Creating, renaming, moving or deleting files.
+- Git actions and context menus on rows, and revealing a file in other parts of the app.
+- Find in file, glob, regex, `is:` and `ext:` filters, and multiple cursors.
+- Coverage marks, and comparing any two versions of a file.
+- In the history: a filter, day headings, a commit's own changes, and actions on a commit. Dates are in UTC, not local time.
+- The margin and language check choices are not kept between runs.
+- Colours, icons and themes from VS Code extensions.
+- Rendered Markdown, PDF, audio, video and hex views. Markdown opens as text, and binary files show their type and size.
+- Syntax colours in the changes view, and staging from it.
+- Watching the disk: Refresh or F5 reads it again. A commit made elsewhere shows in the margin and the history only then. Open tabs and sizes are not kept between runs.
+- Keyboard resizing of the dividers, and keyboard scrolling of tables, archives and notebooks.
+
+### Gate
+
+The sign-off gate in section 6 applies to this view unchanged: it stays in these two crates until Stages 1 and 2 are signed off.
