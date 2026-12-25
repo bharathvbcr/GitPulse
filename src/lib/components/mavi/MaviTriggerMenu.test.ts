@@ -184,4 +184,15 @@ describe("MaviTriggerMenu", () => {
       expect(source).toContain("onRetryModels=");
     }
   });
+
+  it("leaves every key of an IME composition alone before the trigger menu reads it", () => {
+    for (const source of [composerSource, newThreadSource]) {
+      const start = source.indexOf("function onKeydown(event: KeyboardEvent) {");
+      const handler = source.slice(start, source.indexOf("\n  }\n", start));
+      const guard = handler.indexOf("if (event.isComposing || event.keyCode === 229) return;");
+      expect(guard).toBeGreaterThan(-1);
+      expect(guard).toBeLessThan(handler.indexOf("event.key"));
+      expect(guard).toBeLessThan(handler.indexOf("if (activeTrigger)"));
+    }
+  });
 });

@@ -941,6 +941,9 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
+    // keyCode 229 is the Enter that confirms an IME composition in WebKit.
+    if (event.isComposing || event.keyCode === 229) return;
+
     if (activeTrigger) {
       if (event.key === "ArrowDown" && menuCount > 0) {
         event.preventDefault();
@@ -973,8 +976,6 @@
       }
     }
 
-    // keyCode 229 is the Enter that confirms an IME composition in WebKit.
-    if (event.isComposing || event.keyCode === 229) return;
     if (maviPrefs.sendKey === "enter") {
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
