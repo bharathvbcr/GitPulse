@@ -974,6 +974,12 @@ fn bounded_deltas(mut map: HashMap<String, DeltaKind>) -> (Vec<(String, DeltaKin
     (sorted, truncated)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whole-graph lookups built on this thread.
+    pub(crate) static CSR_LOOKUPS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct CsrDigestLookup {
     by_name_hash: HashMap<u64, Vec<u32>>,
     by_file_hash: HashMap<u64, Vec<u32>>,
@@ -982,6 +988,8 @@ struct CsrDigestLookup {
 
 impl CsrDigestLookup {
     fn from_reader(reader: &devmap_store::CsrGraphReader) -> Self {
+        #[cfg(test)]
+        CSR_LOOKUPS_BUILT.with(|built| built.set(built.get() + 1));
         let mut by_name_hash: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut by_file_hash: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut file_hash_by_node: HashMap<u32, u64> = HashMap::new();
@@ -1046,6 +1054,51 @@ impl CsrDigestLookup {
             }
         }
         ids
+    }
+}
+
+/// A call graph and its digest lookup, which reads every node and so is built when first used.
+struct CsrGraph {
+    reader: devmap_store::CsrGraphReader,
+    lookup: std::cell::OnceCell<CsrDigestLookup>,
+}
+
+impl CsrGraph {
+    fn new(reader: devmap_store::CsrGraphReader) -> Self {
+        Self {
+            reader,
+            lookup: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn lookup(&self) -> &CsrDigestLookup {
+        self.lookup
+            .get_or_init(|| CsrDigestLookup::from_reader(&self.reader))
+    }
+}
+
+/// The main checkout's own index, opened once for a scan over several worktrees and refs and
+/// shared by every one of them that has no index of its own.
+pub(crate) struct AnchorIndex {
+    path: PathBuf,
+    store: Store,
+    graph: CsrGraph,
+}
+
+impl AnchorIndex {
+    pub(crate) fn open(anchor: &Path) -> Result<Self, CommandError> {
+        let store = super::open_local_indexed_store(anchor)?;
+        let Some(reader) = store.open_latest_csr_sidecar().ok().flatten() else {
+            return Err(CommandError::from(
+                "the index has no call graph to compare with",
+            ));
+        };
+        Ok(Self {
+            path: crate::engine::process::canonicalize_plain(anchor)
+                .unwrap_or_else(|_| anchor.to_path_buf()),
+            store,
+            graph: CsrGraph::new(reader),
+        })
     }
 }
 
@@ -1523,12 +1576,10 @@ fn file_scoped_symbol_id(rel_path: &str, sym: &str) -> String {
 fn enrich_stacked_overlay_with_csr(
     overlay: &mut WorktreeOverlay,
     base_store: &Store,
-    csr_reader: Option<&devmap_store::CsrGraphReader>,
+    graph: Option<&CsrGraph>,
 ) {
     overlay.dirty_nodes = devmap_query::RoaringBitmap::new();
-    let csr_lookup = csr_reader
-        .filter(|r| r.generation() == overlay.generation)
-        .map(CsrDigestLookup::from_reader);
+    let graph = graph.filter(|g| g.reader.generation() == overlay.generation);
 
     let modified_paths: Vec<String> = overlay
         .modified_files
@@ -1562,8 +1613,8 @@ fn enrich_stacked_overlay_with_csr(
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
-            for nid in lookup.matching_nodes(rel_path, &qnames) {
+        if let Some(graph) = graph {
+            for nid in graph.lookup().matching_nodes(rel_path, &qnames) {
                 overlay.dirty_nodes.insert(nid);
             }
         }
@@ -1607,8 +1658,8 @@ fn enrich_stacked_overlay_with_csr(
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
-            for nid in lookup.matching_nodes(rel_path, &qnames) {
+        if let Some(graph) = graph {
+            for nid in graph.lookup().matching_nodes(rel_path, &qnames) {
                 overlay.dirty_nodes.insert(nid);
             }
         }
@@ -2123,8 +2174,8 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
         let (reopened_base, reopened_meta, reopened_stacked) = open_verified_stacked_store(&repo)?
             .ok_or_else(|| CommandError::from("stacked store missing after sync"))?;
         let mut ov = reopened_stacked.overlay().clone();
-        let csr_opt = open_worktree_or_anchor_csr(&repo);
-        enrich_stacked_overlay_with_csr(&mut ov, &reopened_base, csr_opt.as_ref().map(|(r, _)| r));
+        let graph = open_worktree_or_anchor_csr(&repo).map(|(reader, _)| CsrGraph::new(reader));
+        enrich_stacked_overlay_with_csr(&mut ov, &reopened_base, graph.as_ref());
 
         return Ok(WorktreeOverlayReport {
             overlay_path: delta_path.to_string_lossy().into_owned(),
@@ -2248,8 +2299,8 @@ pub fn load_worktree_overlay(repo_path: &str) -> Result<Option<WorktreeOverlay>,
         return Ok(None);
     }
     let mut ov = stacked.overlay().clone();
-    let csr_opt = open_worktree_or_anchor_csr(&repo);
-    enrich_stacked_overlay_with_csr(&mut ov, &base_store, csr_opt.as_ref().map(|(r, _)| r));
+    let graph = open_worktree_or_anchor_csr(&repo).map(|(reader, _)| CsrGraph::new(reader));
+    enrich_stacked_overlay_with_csr(&mut ov, &base_store, graph.as_ref());
     Ok(Some(ov))
 }
 
@@ -2273,6 +2324,16 @@ pub fn compute_worktree_dirty_nodes_readonly(
     repo_path: &str,
     fallback_anchor: Option<&Path>,
 ) -> Result<DirtyNodeScan, CommandError> {
+    let anchor = fallback_anchor.and_then(|path| AnchorIndex::open(path).ok());
+    compute_worktree_dirty_nodes_with(repo_path, anchor.as_ref())
+}
+
+/// [`compute_worktree_dirty_nodes_readonly`] against an index the caller already opened. A
+/// worktree with an index of its own is still read with that one.
+pub(crate) fn compute_worktree_dirty_nodes_with(
+    repo_path: &str,
+    anchor: Option<&AnchorIndex>,
+) -> Result<DirtyNodeScan, CommandError> {
     let repo = crate::engine::validate_repo_git_safe(repo_path)?;
     refuse_legacy_base_store_ref(&repo)?;
 
@@ -2282,47 +2343,52 @@ pub fn compute_worktree_dirty_nodes_readonly(
     } else {
         None
     };
-    let local_store = if stacked_open.is_none() {
+    // For the anchor itself, `anchor` is its local index, already open.
+    let is_anchor = anchor.is_some_and(|a| a.path == repo);
+    let local_store = if stacked_open.is_none() && !is_anchor {
         super::open_local_indexed_store(&repo).ok()
     } else {
         None
     };
     let stacked_open = match stacked_open {
         Some(st) => Some(st),
-        None if local_store.is_none() => open_verified_stacked_store(&repo)?,
+        None if local_store.is_none() && !is_anchor => open_verified_stacked_store(&repo)?,
         None => None,
     };
-    let fallback_store = if local_store.is_none() && stacked_open.is_none() {
-        fallback_anchor.and_then(|a| super::open_local_indexed_store(a).ok())
-    } else {
-        None
-    };
+    let shared = anchor.filter(|_| local_store.is_none() && stacked_open.is_none());
 
     let active_store: Option<&Store> = stacked_open
         .as_ref()
         .map(|(s, _, _)| s)
         .or(local_store.as_ref())
-        .or(fallback_store.as_ref());
+        .or(shared.map(|a| &a.store));
 
     let Some(store) = active_store else {
         return Ok(DirtyNodeScan::default());
     };
-    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
-        return Ok(DirtyNodeScan::default());
+    let own_graph;
+    let graph = match shared {
+        Some(anchor) => &anchor.graph,
+        None => {
+            let Some(reader) = store.open_latest_csr_sidecar().ok().flatten() else {
+                return Ok(DirtyNodeScan::default());
+            };
+            own_graph = CsrGraph::new(reader);
+            &own_graph
+        }
     };
 
     let mut overlay_nodes = Vec::new();
     if let Some((ref base_store, _, ref stacked)) = stacked_open {
         if stacked.delta_present() {
             let mut ov = stacked.overlay().clone();
-            enrich_stacked_overlay_with_csr(&mut ov, base_store, Some(&csr_reader));
-            if ov.generation == csr_reader.generation() {
+            enrich_stacked_overlay_with_csr(&mut ov, base_store, Some(graph));
+            if ov.generation == graph.reader.generation() {
                 overlay_nodes = ov.dirty_nodes.to_vec();
             }
         }
     }
 
-    let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
     let base_head_sha = store
         .latest_generation_head_sha()
         .ok()
@@ -2345,7 +2411,7 @@ pub fn compute_worktree_dirty_nodes_readonly(
         deltas,
         diff_changes.as_ref(),
         store,
-        &csr_lookup,
+        graph,
         |rel_path| {
             read_bounded_file(&repo.join(rel_path), MAX_OVERLAY_FILE_BYTES)
                 .ok()
@@ -2387,7 +2453,7 @@ fn seed_dirty_nodes(
     deltas: Vec<(String, DeltaKind)>,
     diff_changes: Option<&std::collections::BTreeMap<String, dc_regress::change::FileChange>>,
     store: &Store,
-    csr_lookup: &CsrDigestLookup,
+    graph: &CsrGraph,
     mut read: impl FnMut(&str) -> Option<Vec<u8>>,
 ) -> DirtySeeds {
     let mut seeds = DirtySeeds::default();
@@ -2448,7 +2514,10 @@ fn seed_dirty_nodes(
                 // by, so a declaration that is gone counts wherever the edit seemed to land,
                 // and one that cannot be compared speaks for every function it shares a node
                 // with.
-                for nid in csr_lookup.matching_symbol_nodes(&rel_path, &graph_names(row)) {
+                for nid in graph
+                    .lookup()
+                    .matching_symbol_nodes(&rel_path, &graph_names(row))
+                {
                     if is_touched || kept == Some(false) {
                         seeds.dirty.insert(nid);
                     }
@@ -2461,7 +2530,7 @@ fn seed_dirty_nodes(
             }
         } else {
             let all_symbols: Vec<String> = indexed_rows.iter().flat_map(graph_names).collect();
-            for nid in csr_lookup.matching_nodes(&rel_path, &all_symbols) {
+            for nid in graph.lookup().matching_nodes(&rel_path, &all_symbols) {
                 seeds.dirty.insert(nid);
                 seeds.signature_changed.insert(nid);
             }
@@ -2475,10 +2544,11 @@ fn seed_dirty_nodes(
 /// `commit` that has no index of its own, made from the object store alone.
 ///
 /// An error where nothing can be compared (the index records no commit), so
-/// that it is not read as a commit that touches nothing.
+/// that it is not read as a commit that touches nothing. `index` is `anchor`'s.
 pub(crate) fn compute_ref_dirty_nodes(
     anchor: &Path,
     commit: &str,
+    index: &AnchorIndex,
 ) -> Result<DirtyNodeScan, CommandError> {
     if !crate::engine::git_writer::is_full_oid(commit) {
         return Err(CommandError::from(format!("not a commit id: {commit:?}")));
@@ -2487,13 +2557,8 @@ pub(crate) fn compute_ref_dirty_nodes(
     refuse_legacy_base_store_ref(&repo)?;
     // This reads local objects only, so a partial clone is refused.
     crate::engine::object_quarantine::refuse_partial_clone(&repo)?;
-    let store = super::open_local_indexed_store(&repo)?;
-    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
-        return Err(CommandError::from(
-            "the index has no call graph to compare with",
-        ));
-    };
-    let Some(base) = store
+    let Some(base) = index
+        .store
         .latest_generation_head_sha()
         .ok()
         .flatten()
@@ -2523,14 +2588,13 @@ pub(crate) fn compute_ref_dirty_nodes(
         super::collect_commit_diff_changes(&repo, &base, commit).ok()
     };
 
-    let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
     let seeds = seed_dirty_nodes(
         &repo,
         Some(&base),
         deltas,
         diff_changes.as_ref(),
-        &store,
-        &csr_lookup,
+        &index.store,
+        &index.graph,
         |rel_path| {
             let spec = format!("{commit}:{rel_path}");
             let cap = usize::try_from(MAX_OVERLAY_FILE_BYTES).unwrap_or(usize::MAX);

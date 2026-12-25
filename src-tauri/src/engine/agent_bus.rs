@@ -22,8 +22,8 @@
 //!    merge conflicts across worktree `HEAD`s in an isolated scratch object store.
 
 use crate::codeintel::worktree_overlay::{
-    compute_ref_dirty_nodes, compute_worktree_dirty_nodes_readonly,
-    map_candidate_scope_to_csr_nodes, open_worktree_or_anchor_csr, DirtyNodeScan,
+    compute_ref_dirty_nodes, compute_worktree_dirty_nodes_with, map_candidate_scope_to_csr_nodes,
+    open_worktree_or_anchor_csr, AnchorIndex, DirtyNodeScan,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::object_quarantine::{MergeCandidate, UNRELATED_HISTORIES};
@@ -8227,6 +8227,7 @@ fn scan_parallel_agent_radar_internal(
     let csr_generation = csr_opt.as_ref().map(|(_, g)| *g);
     let peer_lanes = resolve_peer_ref_lanes(&anchor_path, peer_refs, &mut scan_errors);
 
+    let anchor_index = AnchorIndex::open(&anchor_path);
     let OverlayScan {
         scanned: mut worktrees_scanned,
         unscanned: mut worktrees_unscanned,
@@ -8235,7 +8236,7 @@ fn scan_parallel_agent_radar_internal(
         mut overlays,
         mut signature_changed,
     } = scan_worktree_overlays_within(&non_bare, Some(overlay_deadline), |wt| {
-        compute_worktree_dirty_nodes_readonly(&wt.path, Some(&anchor_path))
+        compute_worktree_dirty_nodes_with(&wt.path, anchor_index.as_ref().ok())
     });
     scan_errors.extend(overlay_errors);
     truncated |= overlays_truncated;
@@ -8252,7 +8253,11 @@ fn scan_parallel_agent_radar_internal(
                 });
                 break;
             }
-            match compute_ref_dirty_nodes(&anchor_path, &peer.head) {
+            let scanned = match &anchor_index {
+                Ok(index) => compute_ref_dirty_nodes(&anchor_path, &peer.head, index),
+                Err(err) => Err(err.clone()),
+            };
+            match scanned {
                 Ok(found) => {
                     worktrees_scanned += 1;
                     truncated |= found.truncated;
@@ -10435,6 +10440,7 @@ fn select_best_independent_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codeintel::worktree_overlay::CSR_LOOKUPS_BUILT;
     use crate::codeintel::{provision_worktree_devmap_zero_copy, sync_worktree_overlay};
     use crate::engine::worktree::list_worktrees;
     use crate::procguard::LockedSpawn;
@@ -10842,6 +10848,48 @@ mod tests {
     }
 
     #[test]
+    fn a_radar_scan_builds_the_anchor_lookup_once_and_only_for_a_change() {
+        let anchor_dir = seed_clean_indexed_anchor_with_csr();
+        let anchor = anchor_dir.path();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let lanes: Vec<PathBuf> = (0..3)
+            .map(|n| {
+                let wt = wt_parent.path().join(format!("shared-{n}"));
+                let branch = format!("shared/{n}");
+                git(
+                    anchor,
+                    &["worktree", "add", "-b", &branch, wt.to_str().unwrap()],
+                );
+                crate::test_support::trust_repo(&wt);
+                wt
+            })
+            .collect();
+        let scan = || {
+            CSR_LOOKUPS_BUILT.with(|built| built.set(0));
+            let radar = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+            assert_eq!(radar.worktrees_scanned, 4, "{radar:?}");
+            assert!(radar.csr_graph_available, "{radar:?}");
+            let conflicts = radar.semantic_conflicts.len();
+            (CSR_LOOKUPS_BUILT.with(std::cell::Cell::get), conflicts)
+        };
+        assert_eq!(scan(), (0, 0), "every worktree is clean");
+
+        fs::write(
+            lanes[0].join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(1); }\n",
+        )
+        .unwrap();
+        for lane in &lanes[1..] {
+            fs::write(
+                lane.join("src/callee.rs"),
+                "pub fn probe_callee(x: u8) {}\n",
+            )
+            .unwrap();
+        }
+        assert_eq!(scan(), (1, 3), "one lookup serves three changed lanes");
+    }
+
+    #[test]
     fn a_lane_with_unknown_declarations_still_conflicts_with_its_callers() {
         let anchor_dir = seed_clean_indexed_anchor_with_csr();
         let (csr, _) = open_worktree_or_anchor_csr(anchor_dir.path()).expect("graph");
@@ -10927,7 +10975,7 @@ mod tests {
         crate::test_support::trust_repo(&wt_b);
         provision_worktree_devmap_zero_copy(anchor, &wt_a).unwrap();
         // Leave `wt_b` completely unprovisioned (no `.devmap` directory at all) to also
-        // exercise `fallback_anchor` resolution in `compute_worktree_dirty_nodes_readonly`.
+        // exercise `anchor` resolution in `compute_worktree_dirty_nodes_with`.
 
         fs::write(
             wt_a.join("src/caller.rs"),
