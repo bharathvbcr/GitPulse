@@ -94,159 +94,141 @@ pub struct ModelPricing {
     pub input_per_m_usd: f64,
     pub output_per_m_usd: f64,
     pub cache_read_per_m_usd: f64,
+    /// Five-minute cache writes; see [`ONE_HOUR_CACHE_WRITE_MULTIPLE`].
+    pub cache_write_per_m_usd: f64,
+    /// The rates of a response whose prompt was long, for a model that has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_prompt: Option<LongPromptPricing>,
+    /// USD for one web search the provider ran.
+    #[serde(default)]
+    pub web_search_usd: f64,
+}
+
+/// The rates for every token of a response whose whole prompt, cached tokens
+/// included, is over `above_tokens`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LongPromptPricing {
+    pub above_tokens: u64,
+    pub input_per_m_usd: f64,
+    pub output_per_m_usd: f64,
+    pub cache_read_per_m_usd: f64,
     pub cache_write_per_m_usd: f64,
 }
 
+/// A one-hour cache write costs this many times the model's input rate, on
+/// every Claude model (the only ones whose transcripts report such writes).
+const ONE_HOUR_CACHE_WRITE_MULTIPLE: f64 = 2.0;
+
+fn listed(id: &str, provider: &str, [input, output, read, write]: [f64; 4]) -> ModelPricing {
+    ModelPricing {
+        model_id: id.into(),
+        provider: provider.into(),
+        input_per_m_usd: input,
+        output_per_m_usd: output,
+        cache_read_per_m_usd: read,
+        cache_write_per_m_usd: write,
+        long_prompt: None,
+        web_search_usd: 0.0,
+    }
+}
+
+/// Every Claude model writes the five-minute cache at 1.25 times its input rate
+/// and is charged $10 per 1,000 web searches.
+fn claude(id: &str, input: f64, output: f64, cache_read: f64) -> ModelPricing {
+    ModelPricing {
+        web_search_usd: 0.01,
+        ..listed(id, "anthropic", [input, output, cache_read, input * 1.25])
+    }
+}
+
+/// An OpenAI model charged at its long-context rates over 272,000 input tokens:
+/// 1.5 times the output rate and twice the others.
+fn openai_long(id: &str, rates: [f64; 4]) -> ModelPricing {
+    let [input, output, read, write] = rates;
+    ModelPricing {
+        long_prompt: Some(LongPromptPricing {
+            above_tokens: 272_000,
+            input_per_m_usd: input * 2.0,
+            output_per_m_usd: output * 1.5,
+            cache_read_per_m_usd: read * 2.0,
+            cache_write_per_m_usd: write * 2.0,
+        }),
+        ..listed(id, "openai", rates)
+    }
+}
+
 /// Embedded baseline `models.dev` pricing catalog (Claude / OpenAI / Gemini / Mavi).
+///
+/// A model's dated and suffixed names resolve to its entry by prefix, so a new
+/// version needs its own entry or it is priced as the one its name begins with.
 pub fn baseline_pricing_catalog() -> Vec<ModelPricing> {
     vec![
-        // Anthropic Claude
+        // Anthropic Claude (platform.claude.com/docs/en/about-claude/pricing)
+        claude("claude-fable-5-2", 8.0, 40.0, 0.2),
+        claude("claude-fable-5-1", 10.0, 50.0, 0.25),
+        claude("claude-fable-5", 10.0, 50.0, 1.0),
+        claude("claude-mythos-5-2", 8.0, 40.0, 0.2),
+        claude("claude-mythos-5-1", 10.0, 50.0, 0.25),
+        claude("claude-mythos-5", 10.0, 50.0, 1.0),
+        claude("claude-opus-5-6", 4.0, 20.0, 0.2),
+        claude("claude-opus-5-5", 4.0, 20.0, 0.2),
+        claude("claude-opus-5", 5.0, 25.0, 0.5),
+        claude("claude-opus-4-8", 5.0, 25.0, 0.5),
+        claude("claude-opus-4-7", 5.0, 25.0, 0.5),
+        claude("claude-opus-4-6", 5.0, 25.0, 0.5),
+        claude("claude-opus-4-5", 5.0, 25.0, 0.5),
+        claude("claude-opus-4", 15.0, 75.0, 1.5),
+        claude("claude-sonnet-5-6", 2.0, 10.0, 0.1),
+        claude("claude-sonnet-5-5", 2.0, 10.0, 0.1),
+        claude("claude-sonnet-5", 2.0, 10.0, 0.2),
+        claude("claude-sonnet-4-6", 3.0, 15.0, 0.3),
+        claude("claude-sonnet-4", 3.0, 15.0, 0.3),
+        claude("claude-3-7-sonnet", 3.0, 15.0, 0.3),
+        claude("claude-3-5-sonnet", 3.0, 15.0, 0.3),
         ModelPricing {
-            model_id: "claude-opus-4-6".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 15.0,
-            output_per_m_usd: 75.0,
-            cache_read_per_m_usd: 1.5,
-            cache_write_per_m_usd: 18.75,
+            long_prompt: Some(LongPromptPricing {
+                above_tokens: 100_000,
+                input_per_m_usd: 0.5,
+                output_per_m_usd: 2.5,
+                cache_read_per_m_usd: 0.05,
+                cache_write_per_m_usd: 0.625,
+            }),
+            ..claude("claude-haiku-5-5", 0.1, 0.5, 0.01)
         },
-        ModelPricing {
-            model_id: "claude-opus-4".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 15.0,
-            output_per_m_usd: 75.0,
-            cache_read_per_m_usd: 1.5,
-            cache_write_per_m_usd: 18.75,
-        },
-        ModelPricing {
-            model_id: "claude-sonnet-4-6".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-sonnet-4".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-3-7-sonnet".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-3-5-sonnet".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-haiku-4-5".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 0.8,
-            output_per_m_usd: 4.0,
-            cache_read_per_m_usd: 0.08,
-            cache_write_per_m_usd: 1.0,
-        },
-        ModelPricing {
-            model_id: "claude-3-5-haiku".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 0.8,
-            output_per_m_usd: 4.0,
-            cache_read_per_m_usd: 0.08,
-            cache_write_per_m_usd: 1.0,
-        },
-        // OpenAI / Codex
-        ModelPricing {
-            model_id: "gpt-5".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.0,
-            output_per_m_usd: 8.0,
-            cache_read_per_m_usd: 0.5,
-            cache_write_per_m_usd: 2.0,
-        },
-        ModelPricing {
-            model_id: "gpt-4.1".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.0,
-            output_per_m_usd: 8.0,
-            cache_read_per_m_usd: 0.5,
-            cache_write_per_m_usd: 2.0,
-        },
-        ModelPricing {
-            model_id: "gpt-4.1-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 0.4,
-            output_per_m_usd: 1.6,
-            cache_read_per_m_usd: 0.1,
-            cache_write_per_m_usd: 0.4,
-        },
-        ModelPricing {
-            model_id: "gpt-4o".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.5,
-            output_per_m_usd: 10.0,
-            cache_read_per_m_usd: 1.25,
-            cache_write_per_m_usd: 2.5,
-        },
-        ModelPricing {
-            model_id: "gpt-4o-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 0.15,
-            output_per_m_usd: 0.6,
-            cache_read_per_m_usd: 0.075,
-            cache_write_per_m_usd: 0.15,
-        },
-        ModelPricing {
-            model_id: "o3".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.0,
-            output_per_m_usd: 8.0,
-            cache_read_per_m_usd: 0.5,
-            cache_write_per_m_usd: 2.0,
-        },
-        ModelPricing {
-            model_id: "o4-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 1.1,
-            output_per_m_usd: 4.4,
-            cache_read_per_m_usd: 0.275,
-            cache_write_per_m_usd: 1.1,
-        },
-        ModelPricing {
-            model_id: "codex-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 1.5,
-            output_per_m_usd: 6.0,
-            cache_read_per_m_usd: 0.375,
-            cache_write_per_m_usd: 1.5,
-        },
+        claude("claude-haiku-4-5", 1.0, 5.0, 0.1),
+        claude("claude-3-5-haiku", 0.8, 4.0, 0.08),
+        // OpenAI / Codex (developers.openai.com/api/docs/pricing)
+        openai_long("gpt-6.3-astra", [8.0, 40.0, 0.4, 10.0]),
+        openai_long("gpt-6.2-astra", [8.0, 40.0, 0.4, 10.0]),
+        openai_long("gpt-6.2-sol", [2.0, 10.0, 0.1, 2.5]),
+        openai_long("gpt-6.1-sol", [2.0, 10.0, 0.1, 2.5]),
+        openai_long("gpt-6.1-terra", [1.0, 5.0, 0.05, 1.25]),
+        openai_long("gpt-6-astra", [10.0, 50.0, 1.0, 12.5]),
+        openai_long("gpt-6-sol", [2.0, 10.0, 0.2, 2.5]),
+        openai_long("gpt-6-luna", [0.1, 0.5, 0.01, 0.125]),
+        // `gpt-5.6` is an alias of `gpt-5.6-sol`.
+        openai_long("gpt-5.6", [5.0, 30.0, 0.5, 6.25]),
+        openai_long("gpt-5.6-terra", [2.0, 12.0, 0.2, 2.5]),
+        openai_long("gpt-5.6-luna", [0.2, 1.2, 0.02, 0.25]),
+        openai_long("gpt-5.5", [5.0, 30.0, 0.5, 5.0]),
+        openai_long("gpt-5.4", [2.5, 15.0, 0.25, 2.5]),
+        listed("gpt-5.4-mini", "openai", [0.75, 4.5, 0.075, 0.75]),
+        listed("gpt-5.4-nano", "openai", [0.2, 1.25, 0.02, 0.2]),
+        listed("gpt-5.3-codex", "openai", [1.75, 14.0, 0.175, 1.75]),
+        listed("gpt-5.2", "openai", [1.75, 14.0, 0.175, 1.75]),
+        listed("gpt-5.1", "openai", [1.25, 10.0, 0.125, 1.25]),
+        listed("gpt-5", "openai", [1.25, 10.0, 0.125, 1.25]),
+        listed("gpt-5-mini", "openai", [0.25, 2.0, 0.025, 0.25]),
+        listed("gpt-4.1", "openai", [2.0, 8.0, 0.5, 2.0]),
+        listed("gpt-4.1-mini", "openai", [0.4, 1.6, 0.1, 0.4]),
+        listed("gpt-4o", "openai", [2.5, 10.0, 1.25, 2.5]),
+        listed("gpt-4o-mini", "openai", [0.15, 0.6, 0.075, 0.15]),
+        listed("o3", "openai", [2.0, 8.0, 0.5, 2.0]),
+        listed("o4-mini", "openai", [1.1, 4.4, 0.275, 1.1]),
+        listed("codex-mini", "openai", [1.5, 6.0, 0.375, 1.5]),
         // Google Gemini
-        ModelPricing {
-            model_id: "gemini-2.5-pro".into(),
-            provider: "google".into(),
-            input_per_m_usd: 1.25,
-            output_per_m_usd: 10.0,
-            cache_read_per_m_usd: 0.31,
-            cache_write_per_m_usd: 1.25,
-        },
-        ModelPricing {
-            model_id: "gemini-2.5-flash".into(),
-            provider: "google".into(),
-            input_per_m_usd: 0.15,
-            output_per_m_usd: 0.6,
-            cache_read_per_m_usd: 0.0375,
-            cache_write_per_m_usd: 0.15,
-        },
+        listed("gemini-2.5-pro", "google", [1.25, 10.0, 0.31, 1.25]),
+        listed("gemini-2.5-flash", "google", [0.15, 0.6, 0.0375, 0.15]),
     ]
 }
 
@@ -305,6 +287,18 @@ pub fn load_pricing_catalog(config_dir: Option<&Path>) -> (Vec<ModelPricing>, St
                 && m.cache_read_per_m_usd >= 0.0
                 && m.cache_write_per_m_usd.is_finite()
                 && m.cache_write_per_m_usd >= 0.0
+                && m.web_search_usd.is_finite()
+                && m.web_search_usd >= 0.0
+                && m.long_prompt.as_ref().is_none_or(|long| {
+                    [
+                        (long.input_per_m_usd, min_rate),
+                        (long.output_per_m_usd, min_rate),
+                        (long.cache_read_per_m_usd, 0.0),
+                        (long.cache_write_per_m_usd, 0.0),
+                    ]
+                    .iter()
+                    .all(|(rate, min)| rate.is_finite() && rate >= min)
+                })
         })
         .collect();
     if valid.is_empty() {
@@ -392,14 +386,43 @@ pub struct TokenUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_creation: u64,
+    /// The part of `cache_creation` written to the one-hour cache.
+    #[serde(default)]
+    pub cache_creation_1h: u64,
+    #[serde(default)]
+    pub web_search_requests: u64,
 }
 
-/// Computes exact cost in nanodollars (`USD * 1e9`) from token usage and `models.dev` pricing.
+/// Computes exact cost in nanodollars (`USD * 1e9`) of one response from its
+/// token usage and `models.dev` pricing. Never pass a sum of responses: which
+/// rates apply depends on the length of each one's prompt.
 pub fn compute_cost_nano_usd(usage: TokenUsage, pricing: &ModelPricing) -> u64 {
-    let usd = (usage.input as f64 / 1_000_000.0) * pricing.input_per_m_usd
-        + (usage.output as f64 / 1_000_000.0) * pricing.output_per_m_usd
-        + (usage.cache_read as f64 / 1_000_000.0) * pricing.cache_read_per_m_usd
-        + (usage.cache_creation as f64 / 1_000_000.0) * pricing.cache_write_per_m_usd;
+    let prompt = usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_creation);
+    let [input, output, cache_read, cache_write] = match &pricing.long_prompt {
+        Some(long) if prompt > long.above_tokens => [
+            long.input_per_m_usd,
+            long.output_per_m_usd,
+            long.cache_read_per_m_usd,
+            long.cache_write_per_m_usd,
+        ],
+        _ => [
+            pricing.input_per_m_usd,
+            pricing.output_per_m_usd,
+            pricing.cache_read_per_m_usd,
+            pricing.cache_write_per_m_usd,
+        ],
+    };
+    let write_1h = usage.cache_creation_1h.min(usage.cache_creation);
+    let write_5m = usage.cache_creation - write_1h;
+    let usd = (usage.input as f64 / 1_000_000.0) * input
+        + (usage.output as f64 / 1_000_000.0) * output
+        + (usage.cache_read as f64 / 1_000_000.0) * cache_read
+        + (write_5m as f64 / 1_000_000.0) * cache_write
+        + (write_1h as f64 / 1_000_000.0) * input * ONE_HOUR_CACHE_WRITE_MULTIPLE
+        + usage.web_search_requests as f64 * pricing.web_search_usd;
     if !usd.is_finite() || usd <= 0.0 {
         return 0;
     }
@@ -610,6 +633,11 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
         output: u.get("output").map(json_token_u64).unwrap_or(0),
         cache_read: u.get("cache_read").map(json_token_u64).unwrap_or(0),
         cache_creation: u.get("cache_creation").map(json_token_u64).unwrap_or(0),
+        cache_creation_1h: u.get("cache_creation_1h").map(json_token_u64).unwrap_or(0),
+        web_search_requests: u
+            .get("web_search_requests")
+            .map(json_token_u64)
+            .unwrap_or(0),
     };
     if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 && usage.cache_creation == 0 {
         return None;
@@ -1019,7 +1047,7 @@ mod tests {
                 input: 1_000_000,
                 output: 1_000_000,
                 cache_read: 1_000_000,
-                cache_creation: 0,
+                ..TokenUsage::default()
             },
             sonnet,
         );
@@ -1078,6 +1106,154 @@ mod tests {
         assert_eq!(src, "models.dev_cache");
         let updated = resolve_model_pricing(&cached, Some("claude-sonnet-4-6"), "claude");
         assert_eq!(updated.input_per_m_usd, 2.0);
+    }
+
+    #[test]
+    fn a_response_costs_what_claude_code_reported_for_it() {
+        // Two results of one recorded session: Claude Code's own `costUSD`
+        // beside the counts it was worked out from.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/lib/mavi/__fixtures__/deny-interrupt.jsonl");
+        let raw = std::fs::read_to_string(fixture).unwrap();
+        let catalog = baseline_pricing_catalog();
+        let mut checked = 0;
+        for line in raw.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            let Some(models) = record["modelUsage"].as_object() else {
+                continue;
+            };
+            for (model, counts) in models {
+                let count = |key: &str| counts[key].as_u64().unwrap();
+                let usage = TokenUsage {
+                    input: count("inputTokens"),
+                    output: count("outputTokens"),
+                    cache_read: count("cacheReadInputTokens"),
+                    cache_creation: count("cacheCreationInputTokens"),
+                    cache_creation_1h: count("cacheCreationEphemeral1hInputTokens"),
+                    web_search_requests: count("webSearchRequests"),
+                };
+                let pricing = resolve_model_pricing(&catalog, Some(model), "claude");
+                assert_eq!(&pricing.model_id, model);
+                let cost = nano_to_usd(compute_cost_nano_usd(usage, pricing));
+                let billed = counts["costUSD"].as_f64().unwrap();
+                assert!((cost - billed).abs() < 1e-8, "{cost} for {billed}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 2);
+    }
+
+    #[test]
+    fn long_prompts_web_searches_and_model_names_are_priced_from_the_list() {
+        let catalog = baseline_pricing_catalog();
+        let cost = |model: &str, usage: TokenUsage| {
+            compute_cost_nano_usd(
+                usage,
+                resolve_model_pricing(&catalog, Some(model), "claude"),
+            )
+        };
+        // The threshold counts the whole prompt, cached tokens included, and
+        // moves every rate.
+        let prompt = |input: u64| TokenUsage {
+            input,
+            output: 10_000,
+            cache_read: 50_000,
+            ..TokenUsage::default()
+        };
+        assert_eq!(cost("claude-haiku-5-5", prompt(50_000)), 10_500_000);
+        assert_eq!(cost("claude-haiku-5-5", prompt(50_001)), 52_500_500);
+        let sol = |input| TokenUsage {
+            input,
+            output: 1_000,
+            ..TokenUsage::default()
+        };
+        assert_eq!(cost("gpt-5.6-sol", sol(272_000)), 1_390_000_000);
+        assert_eq!(cost("gpt-5.6-sol", sol(272_001)), 2_765_010_000);
+
+        let searches = TokenUsage {
+            web_search_requests: 3,
+            ..TokenUsage::default()
+        };
+        assert_eq!(cost("claude-opus-5-5", searches), 30_000_000);
+
+        // A newer version must not be priced as the older one its name begins with.
+        for (name, id) in [
+            ("claude-opus-5-6", "claude-opus-5-6"),
+            ("claude-opus-4-5-20251101", "claude-opus-4-5"),
+            ("claude-opus-4-1-20250805", "claude-opus-4"),
+            ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
+            ("gpt-5.6-sol", "gpt-5.6"),
+            ("gpt-5.6-luna", "gpt-5.6-luna"),
+            ("gpt-5.2-codex", "gpt-5.2"),
+            ("gpt-5", "gpt-5"),
+            ("gpt-5-codex", "gpt-5"),
+            ("gpt-5-mini", "gpt-5-mini"),
+        ] {
+            assert_eq!(
+                resolve_model_pricing(&catalog, Some(name), "claude").model_id,
+                id
+            );
+        }
+    }
+
+    #[test]
+    fn a_pricing_override_may_leave_out_or_must_validate_the_newer_rates() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |extra: serde_json::Value| {
+            let mut model = serde_json::json!({
+                "model_id": "custom", "provider": "x",
+                "input_per_m_usd": 4.0, "output_per_m_usd": 20.0,
+                "cache_read_per_m_usd": 0.4, "cache_write_per_m_usd": 5.0,
+            });
+            model
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            std::fs::write(
+                dir.path().join(MODELS_PRICING_CACHE_FILE),
+                serde_json::json!({ "models": [model] }).to_string(),
+            )
+            .unwrap();
+            load_pricing_catalog(Some(dir.path()))
+        };
+        // A file written before these rates existed still loads.
+        let (catalog, source) = load(serde_json::json!({}));
+        assert_eq!(source, "models.dev_cache");
+        let custom = resolve_model_pricing(&catalog, Some("custom"), "claude");
+        assert_eq!(custom.long_prompt, None);
+        let hour = TokenUsage {
+            cache_creation: 1_000_000,
+            cache_creation_1h: 1_000_000,
+            ..TokenUsage::default()
+        };
+        assert_eq!(compute_cost_nano_usd(hour, custom), 8_000_000_000);
+
+        for bad in [
+            serde_json::json!({ "web_search_usd": -1.0 }),
+            serde_json::json!({ "long_prompt": {
+                "above_tokens": 1, "input_per_m_usd": -1.0, "output_per_m_usd": 1.0,
+                "cache_read_per_m_usd": 1.0, "cache_write_per_m_usd": 1.0,
+            }}),
+        ] {
+            assert_eq!(load(bad).1, "models.dev_baseline");
+        }
+    }
+
+    #[test]
+    fn a_recorded_model_prices_its_row_instead_of_the_agents_fallback() {
+        let detail = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "usage": {
+                "input": 8, "output": 706, "cache_read": 134_014, "cache_creation": 24_259,
+                "cache_creation_1h": 24_259, "web_search_requests": 1,
+            }
+        })
+        .to_string();
+        let (usage, model) = parse_usage_detail(Some(&detail)).unwrap();
+        let catalog = baseline_pricing_catalog();
+        let pricing = resolve_model_pricing(&catalog, model.as_deref(), "claude");
+        // $0.2350268 of tokens and $0.01 for the search.
+        assert_eq!(compute_cost_nano_usd(usage, pricing), 245_026_800);
     }
 
     #[test]

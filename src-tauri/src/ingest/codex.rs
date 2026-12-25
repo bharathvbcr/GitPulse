@@ -177,6 +177,8 @@ struct CodexParser {
     thread: String,
     cwd: String,
     version: String,
+    /// The model of the turn being read, as the last context line named it.
+    model: Option<String>,
     /// A resume could not recover the context it needs (the rollout's start was
     /// not read in full), so no call after it can be placed.
     lost: bool,
@@ -777,6 +779,9 @@ impl CodexParser {
         if let Some(cwd) = payload["cwd"].as_str() {
             self.cwd = cwd.to_string();
         }
+        if let Some(model) = payload["model"].as_str().filter(|m| !m.is_empty()) {
+            self.model = Some(model.to_string());
+        }
     }
 
     /// One model response's token counts, from a `token_usage_record` envelope.
@@ -813,11 +818,13 @@ impl CodexParser {
                 cwd: self.cwd.clone(),
                 tool: super::transcript::USAGE_TOOL.to_string(),
                 message_id: Some(response.to_string()),
+                model: self.model.clone(),
                 usage: Some(super::transcript::TokenUsage {
                     input: input.saturating_sub(cached),
                     output,
                     cache_read: cached,
                     cache_creation: count("cache_write_input_tokens").unwrap_or(0),
+                    ..super::transcript::TokenUsage::default()
                 }),
                 ..ToolCall::default()
             }],
@@ -1305,8 +1312,27 @@ mod tests {
                 output: 1259,
                 cache_read: 5888,
                 cache_creation: 3,
+                ..super::super::transcript::TokenUsage::default()
             })
         );
+    }
+
+    #[test]
+    fn a_usage_row_names_the_model_of_its_turn() {
+        let mut parser = started();
+        let turn = |model: &str| {
+            format!(
+                r#"{{"timestamp":"2026-09-01T12:00:01.000Z","type":"turn_context","payload":{{"cwd":"/repo","model":"{model}"}}}}"#
+            )
+        };
+        // Nothing has named a model yet: absent, not guessed.
+        let unnamed = parser.parse(&token_record("resp_1", USAGE));
+        assert_eq!(unnamed.calls[0].model, None);
+        for (response, model) in [("resp_2", "gpt-5.6-sol"), ("resp_3", "gpt-5.6-luna")] {
+            assert!(parser.parse(&turn(model)).calls.is_empty());
+            let parsed = parser.parse(&token_record(response, USAGE));
+            assert_eq!(parsed.calls[0].model.as_deref(), Some(model));
+        }
     }
 
     #[test]
