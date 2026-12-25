@@ -27,6 +27,8 @@
 | [Codex app (ChatGPT desktop app)](#codex-app) | 26.1209 (2026-12-10) | 2026-12-25 | 33 / 63 |
 | [Vibe Kanban](#vibe-kanban) | 0.1.48 (5 December 2026); community maintained since the company behind it closed | 2026-12-25 | 33 / 63 |
 | [Warp](#warp) | v0.2026.12.16.08.18 (2026-12-17) | 2026-12-25 | 40 / 63 |
+| [VS Code](#vscode) | 1.151.1 (1.151 released 2026-12-15) | 2026-12-25 | 52 / 63 |
+| [Zed](#zed) | 1.33.0 (2026-12-16) | 2026-12-25 | 41 / 63 |
 
 ## Git clients
 
@@ -267,6 +269,126 @@
 | Works without an account | ✅ | ✅ | ? | ? | ❌ | ◐ | ◐ | ✅ | ✅ |
 | Open source | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ? | ✅ | ✅ |
 | Telemetry off by default or can be turned off | ✅ | ✅ | ✅ | ? | ◐ | ◐ | ◐ | ✅ | ✅ |
+
+## Code editors
+
+### Git workflows: code editors
+
+| Capability | Waylode | VS Code | Zed |
+| --- | :---: | :---: | :---: |
+| Stage hunks and lines | ✅ | ✅ | ◐ |
+| Interactive rebase | ✅ | ? | ? |
+| Built-in conflict editor | ✅ | ✅ | ✅ |
+| Undo Git operations | ◐ | ◐ | ◐ |
+| Worktree management | ✅ | ✅ | ✅ |
+| Stacked branches | ✅ | ◐ | ? |
+| Blame and file history | ✅ | ✅ | ✅ |
+| Submodules and Git LFS | ✅† | ◐ | ? |
+
+### Commit graph: code editors
+
+| Capability | Waylode | VS Code | Zed |
+| --- | :---: | :---: | :---: |
+| Multi-branch commit graph | ✅ | ✅ | ✅ |
+| Search or filter commits | ✅ | ◐ | ✅ |
+| Act from the graph | ✅ | ✅ | ◐ |
+| Compare two commits | ✅ | ◐ | ◐ |
+
+### Pull request review: code editors
+
+| Capability | Waylode | VS Code | Zed |
+| --- | :---: | :---: | :---: |
+| Create a pull request | ✅ | ✅ | ◐ |
+| Review in the app | ✅ | ✅ | ? |
+| Show CI checks | ✅ | ✅ | ? |
+| Merge a pull request | ✅ | ✅ | ? |
+| More than one host | ◐† | ? | ◐ |
+
+### Parallel agents: code editors
+
+| Capability | Waylode | VS Code | Zed |
+| --- | :---: | :---: | :---: |
+| Run agents in parallel | ✅ | ✅ | ✅ |
+| Isolated checkout per agent | ✅ | ✅ | ✅ |
+| Agents from several vendors | ✅ | ✅ | ✅ |
+| Agents message each other | ✅ | ✅ | ? |
+| Warn before edits collide | ✅ | ? | ? |
+| Task board | ✅ | ◐ | ? |
+| Run with the computer off | ◐† | ✅ | ? |
+| Launch gate on machine load | ✅ | ◐ | ? |
+| Land several branches together | ✅† | ? | ? |
+
+### Agent chat and session experience: code editors
+
+| Capability | Waylode | VS Code | Zed |
+| --- | :---: | :---: | :---: |
+| Structured timeline | ✅† | ✅ | ✅ |
+| Approve actions in the app | ✅† | ✅ | ✅ |
+| Queue or steer while running | ✅† | ✅ | ✅ |
+| Resume past sessions | ✅† | ✅ | ✅ |
+| Attach images | ✅† | ✅ | ✅ |
+| Rewind to an earlier turn | ✅† | ✅ | ✅ |
+| Choose model per session | ✅† | ✅ | ✅ |
+| Review the agent's changes | ✅† | ✅ | ◐ |
+| Follow from a phone or browser | ❌ | ✅ | ? |
+
+### Terminal: code editors
+
+| Capability | Waylode | VS Code | Zed |
+| --- | :---: | :---: | :---: |
+| Built-in terminal | ✅ | ✅ | ✅ |
+| Tabs and split panes | ✅ | ✅ | ✅ |
+| Survives an app restart | ✅ | ◐ | ◐ |
+| Browser pane | ✅ | ✅ | ? |
+
+### Code intelligence: code editors
+
+| Capability | Waylode | VS Code | Zed |
+| --- | :---: | :---: | :---: |
+| Call graph or impact queries | ✅ | ✅ | ✅ |
+| Search the repository | ✅ | ✅ | ✅ |
+| Edit files | ✅ | ✅ | ✅ |
+| Serves its data over MCP | ✅ | ? | ? |
+
+### Performance (reproduced runs only): code editors
+
+| Capability | Waylode | VS Code | Zed |
+| --- | :---: | :---: | :---: |
+| Cold start | ? | ? | ? |
+| Graph first paint | ? | ? | ? |
+| Scroll frame rate | ? | ? | ? |
+| Status refresh | ? | ? | ? |
+| Memory | ? | ? | ? |
+| Time to merged result | ? | ? | ? |
+
+### Accessibility and keyboard: code editors
+
+| Capability | Waylode | VS Code | Zed |
+| --- | :---: | :---: | :---: |
+| Screen reader support | ◐ | ✅ | ✅ |
+| Command palette | ✅ | ✅ | ✅ |
+| Rebind shortcuts | ◐† | ✅ | ✅ |
+| Contrast, colour or motion options | ✅ | ✅ | ✅ |
+
+### Platforms and moving in: code editors
+
+| Capability | Waylode | VS Code | Zed |
+| --- | :---: | :---: | :---: |
+| macOS | ✅ | ✅ | ✅ |
+| Windows | ❌ | ✅ | ✅ |
+| Linux | ❌ | ✅ | ✅ |
+| Settings sync | ◐† | ✅ | ? |
+| Import from other tools | ◐† | ✅ | ✅ |
+
+### Pricing, licensing and privacy: code editors
+
+| Capability | Waylode | VS Code | Zed |
+| --- | :---: | :---: | :---: |
+| Usable at no cost | ✅ | ✅ | ✅ |
+| Free for commercial and private repositories | ✅ | ✅ | ✅ |
+| Works without an account | ✅ | ✅ | ✅ |
+| Open source | ✅ | ◐ | ✅ |
+| Telemetry off by default or can be turned off | ✅ | ◐ | ✅ |
 
 ## Evidence
 
@@ -942,3 +1064,114 @@ One table per product. Unverified cells are listed by name under it.
 | Telemetry off by default or can be turned off | ✅ | A setting turns off analytics and content collection, unless an organisation enforces it. | [Privacy and data control](https://docs.warp.dev/support-and-community/privacy-and-security/privacy.md) 2026-12-25 |
 
 **Unverified:** Stage hunks and lines (The Code Review panel reverts hunks; staging a hunk was not found.); Interactive rebase (Only an agent driving the Git command in the terminal is described.); Built-in conflict editor; Undo Git operations (Reverting and discarding file changes is documented; undo of Git operations was not found.); Stacked branches (Only comparing against another branch for stacked pull requests is described.); Blame and file history; Submodules and Git LFS; Multi-branch commit graph (No commit graph found in the docs or changelog.); Search or filter commits; Act from the graph; Review in the app (Review comments in the app go to the agent; submitting a review to a pull request was not found.); Show CI checks (Pull request badges are mentioned; check status was not found.); Merge a pull request; Warn before edits collide (The docs advise separate worktrees; a warning was not found.); Task board (Run lists and status views were found, not a task board that agents are started from.); Land several branches together; Browser pane (Not found in the docs or changelog.); Cold start; Graph first paint; Scroll frame rate; Status refresh; Memory; Time to merged result.
+
+<a id="vscode"></a>
+
+### VS Code
+
+| Capability | | Evidence | Source, date checked |
+| --- | :---: | --- | --- |
+| Stage hunks and lines | ✅ | Blocks or selected lines are staged from the diff editor. | [Staging, commits and undo](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/staging-commits.md) 2026-12-25 |
+| Built-in conflict editor | ✅ | A three-way merge editor shows the incoming, current and result panels, and the result can be edited. | [Resolve merge conflicts](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/merge-conflicts.md) 2026-12-25 |
+| Undo Git operations | ◐ | A command undoes the last commit only; reverting an older commit is documented as a terminal command. | [Staging, commits and undo](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/staging-commits.md) 2026-12-25 |
+| Worktree management | ✅ | Worktrees are created, opened and deleted from the Source Control view and commands. | [Git branches and worktrees](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/branches-worktrees.md) 2026-12-25 |
+| Stacked branches | ◐ | Stacked pull requests are shown and updated only with the separately installed GitHub Pull Requests and Issues extension. | [VS Code 1.142 release notes](https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_142.md) 2026-12-25 |
+| Blame and file history | ✅ | Line blame appears in the editor and Status Bar, and the Timeline view lists the commits of a file. | [View source control history](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/history.md) 2026-12-25 |
+| Submodules and Git LFS | ◐ | Submodules are listed in the Repositories view; Git LFS handling is documented only for virtual repositories opened with the separately installed GitHub Repositories extension. | [VS Code 1.103 release notes](https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_103.md) 2026-12-25<br>[Work with GitHub in VS Code](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/github.md) 2026-12-25 |
+| Multi-branch commit graph | ✅ | The Source Control Graph draws commits and how branches relate. | [View source control history](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/history.md) 2026-12-25 |
+| Search or filter commits | ◐ | The Source Control Graph can be filtered to chosen branches; a search by message, author or file was not found. | [VS Code 1.94 release notes](https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_94.md) 2026-12-25 |
+| Act from the graph | ✅ | The context menu of a commit offers cherry-pick and checkout, among other actions. | [View source control history](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/history.md) 2026-12-25 |
+| Compare two commits | ◐ | A commit can be compared with a chosen branch or tag; two chosen commits can be compared only for one file, in the Timeline view. | [View source control history](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/history.md) 2026-12-25 |
+| Create a pull request | ✅ | The built-in Agents window creates a pull request from an agent session; for other work the separately installed GitHub Pull Requests and Issues extension is needed. Needs a GitHub account. | [Use the Agents window](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/agents-window.md) 2026-12-25 |
+| Review in the app | ✅ | The Agents window opens a GitHub pull request in a session, shows its diff and publishes line comments through an experimental setting that is off by default; approving or submitting a full review needs the separately installed GitHub Pull Requests and Issues extension. | [Review AI-generated code edits](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/review-code-edits.md) 2026-12-25<br>[Use the Agents window](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/agents-window.md) 2026-12-25<br>[Work with GitHub in VS Code](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/github.md) 2026-12-25 |
+| Show CI checks | ✅ | A banner in an agent session counts failed checks and opens them in the Changes view; for other pull requests the separately installed GitHub Pull Requests and Issues extension is needed. | [VS Code 1.127 release notes](https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_127.md) 2026-12-25 |
+| Merge a pull request | ✅ | The Agents window merges a session's pull request from the experimental Inbox mode, which is off by default; the separately installed GitHub Pull Requests and Issues extension also merges. | [Organize and triage agent sessions](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/sessions/organize-sessions.md) 2026-12-25<br>[Work with GitHub in VS Code](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/github.md) 2026-12-25 |
+| Run agents in parallel | ✅ | The Agents window runs several sessions at once and lists them together. | [Use the Agents window](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/agents-window.md) 2026-12-25 |
+| Isolated checkout per agent | ✅ | A session can be started in a new Git worktree made by the app. | [Use the Agents window](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/agents-window.md) 2026-12-25 |
+| Agents from several vendors | ✅ | Copilot, Claude and Codex agents can be chosen; each needs a Copilot plan or access from its own provider. | [Choose an agent harness](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/agent-harnesses.md) 2026-12-25 |
+| Agents message each other | ✅ | An agent can send follow-up messages to other sessions, subject to approval rules. | [Use tools with agents](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/tools.md) 2026-12-25 |
+| Task board | ◐ | Issues listed by the separately installed GitHub Pull Requests and Issues extension can be assigned to GitHub's hosted Copilot agent; a built-in board that starts agents was not found. | [VS Code 1.101 release notes](https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_101.md) 2026-12-25 |
+| Run with the computer off | ✅ | Cloud sessions run the Copilot agent on hosted machines; they are experimental and need a GitHub account with access to the service and a repository. | [Run agent sessions in the cloud](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/cloud-sandbox-sessions.md) 2026-12-25 |
+| Launch gate on machine load | ◐ | An experimental setting, on by default, limits how many sessions and chats agents may create, over an hourly window and by nesting depth; sessions a person starts are not described as limited, and no check of memory or CPU was found. | [Use tools with agents](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/tools.md) 2026-12-25 |
+| Structured timeline | ✅ | Tool calls appear as items that collapse in groups, and changed files open as diffs. | [Use chat in VS Code](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/chat/chat-overview.md) 2026-12-25 |
+| Approve actions in the app | ✅ | Permission prompts are answered in the chat. | [Manage approvals and permissions](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/approvals.md) 2026-12-25 |
+| Queue or steer while running | ✅ | A message can be queued, or sent to redirect the running request. | [Use chat in VS Code](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/chat/chat-overview.md) 2026-12-25 |
+| Resume past sessions | ✅ | Active Copilot sessions continue after the app restarts itself, and earlier sessions can be reopened from the list. | [Manage agent sessions](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/sessions/manage-sessions.md) 2026-12-25 |
+| Attach images | ✅ | Images can be attached, pasted or dropped into the prompt. | [Add context to prompts](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/chat/copilot-chat-context.md) 2026-12-25 |
+| Rewind to an earlier turn | ✅ | Restoring a checkpoint returns both the affected files and the conversation to an earlier request. | [Review AI-generated code edits](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/review-code-edits.md) 2026-12-25 |
+| Choose model per session | ✅ | A picker in the chat input sets the model, and some models have a thinking effort setting. | [Change and configure models](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agent-customization/language-models.md) 2026-12-25 |
+| Review the agent's changes | ✅ | Comments on ranges of the diff are sent to the agent together. | [Review AI-generated code edits](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/review-code-edits.md) 2026-12-25 |
+| Follow from a phone or browser | ✅ | A local session can be continued in a browser or in GitHub Mobile; the direct handoff is experimental and off by default, needs a GitHub account, and the computer must stay on. | [Manage agent sessions](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/sessions/manage-sessions.md) 2026-12-25 |
+| Built-in terminal | ✅ | Terminals run in a panel inside the app. | [Terminal basics](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/terminal/basics.md) 2026-12-25 |
+| Tabs and split panes | ✅ | Terminals have a list of tabs and can be split into groups. | [Terminal basics](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/terminal/basics.md) 2026-12-25 |
+| Survives an app restart | ◐ | After a restart the text is restored and the process is started again; the running process is kept only across a window reload. | [Terminal advanced](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/terminal/advanced.md) 2026-12-25 |
+| Browser pane | ✅ | An integrated browser opens local server links in the app. | [Integrated browser](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/debugtest/integrated-browser.md) 2026-12-25 |
+| Call graph or impact queries | ✅ | A call hierarchy view shows the callers and callees of a function, built in for JavaScript and TypeScript; other languages depend on their extensions. | [VS Code 1.43 release notes](https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_43.md) 2026-12-25 |
+| Search the repository | ✅ | The Search view searches all files in the open folder. | [Basic editing](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/editing/codebasics.md) 2026-12-25 |
+| Edit files | ✅ | The product is a code editor. | [Basic editing](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/editing/codebasics.md) 2026-12-25 |
+| Screen reader support | ✅ | NVDA, JAWS, VoiceOver and Orca are listed as tested, and there is a screen reader mode. | [Accessibility](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/configure/accessibility/accessibility.md) 2026-12-25 |
+| Command palette | ✅ | The Command Palette opens from the keyboard and searches commands. | [User interface](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/editing/getting-started/userinterface.md) 2026-12-25 |
+| Rebind shortcuts | ✅ | The Keyboard Shortcuts editor changes, removes or resets shortcuts. | [Keyboard shortcuts](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/configure/keybindings.md) 2026-12-25 |
+| Contrast, colour or motion options | ✅ | A high-contrast theme is included. | [Accessibility](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/configure/accessibility/accessibility.md) 2026-12-25 |
+| macOS | ✅ | Universal, Intel and Apple silicon builds are released. | [VS Code on macOS](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/setup/mac.md) 2026-12-25 |
+| Windows | ✅ | Windows user and system installers are released. | [VS Code on Windows](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/setup/windows.md) 2026-12-25 |
+| Linux | ✅ | Linux packages are released, including a .deb file. | [VS Code on Linux](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/setup/linux.md) 2026-12-25 |
+| Settings sync | ✅ | Settings, shortcuts and other data sync between machines after signing in with a Microsoft or GitHub account. | [Settings Sync](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/configure/settings-sync.md) 2026-12-25 |
+| Import from other tools | ✅ | Local sessions from Claude Code, Codex and Copilot CLI can be opened and continued; importing settings from another editor was not found. | [Manage agent sessions](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/sessions/manage-sessions.md) 2026-12-25 |
+| Usable at no cost | ✅ | The app is free ($0); Copilot has a free tier with a monthly allowance and paid plans, billed separately. | [VS Code FAQ](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/supporting/faq.md) 2026-12-25 |
+| Free for commercial and private repositories | ✅ | The free app may be used for private and commercial work. | [VS Code FAQ](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/supporting/faq.md) 2026-12-25 |
+| Works without an account | ✅ | The core editor needs no account, and chat can run on the user's own model key; features that rely on the GitHub Copilot service need a GitHub account. | [VS Code FAQ](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/supporting/faq.md) 2026-12-25 |
+| Open source | ◐ | The source repository is under the MIT licence, but Microsoft's distributed build adds its own customizations and is under a proprietary Microsoft licence. | [Microsoft software license terms, Visual Studio Code](https://code.visualstudio.com/license) 2026-12-25<br>[VS Code FAQ](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/supporting/faq.md) 2026-12-25 |
+| Telemetry off by default or can be turned off | ◐ | Telemetry is on by default. The docs say one setting turns all of it off, while the licence says some data collection cannot be opted out of. | [Telemetry](https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/configure/telemetry.md) 2026-12-25<br>[Microsoft software license terms, Visual Studio Code](https://code.visualstudio.com/license) 2026-12-25 |
+
+**Unverified:** Interactive rebase (The source control pages describe merge, pull with rebase and aborting a rebase; reordering, squashing or rewording commits was not found.); More than one host (Pull request features are described only for GitHub, including GitHub Enterprise; another host was not found.); Warn before edits collide (The docs say sessions in one folder can edit the same files and advise worktrees; a warning was not found.); Land several branches together (The parallel tasks guide merges worktree branches one at a time and has the user rerun the tests afterwards.); Serves its data over MCP (The docs describe the app as an MCP client; a server for its own data was not found.); Cold start; Graph first paint; Scroll frame rate; Status refresh; Memory; Time to merged result.
+
+<a id="zed"></a>
+
+### Zed
+
+| Capability | | Evidence | Source, date checked |
+| --- | :---: | --- | --- |
+| Stage hunks and lines | ◐ | Hunks and whole files can be staged; staging single lines is listed as planned on the vendor's roadmap. | [Git, Zed docs](https://zed.dev/docs/git) 2026-12-25<br>[Zed roadmap](https://zed.dev/roadmap) 2026-12-25 |
+| Built-in conflict editor | ✅ | Both sides of each conflict are highlighted in the editor, with buttons to keep either or both, and the text can be edited by hand; a side-by-side view is listed as planned on the roadmap. | [Git, Zed docs](https://zed.dev/docs/git) 2026-12-25<br>[Zed roadmap](https://zed.dev/roadmap) 2026-12-25 |
+| Undo Git operations | ◐ | An Uncommit button undoes the last commit only. | [Git, Zed docs](https://zed.dev/docs/git) 2026-12-25 |
+| Worktree management | ✅ | A picker creates, opens, switches to and deletes linked worktrees. | [Git, Zed docs](https://zed.dev/docs/git) 2026-12-25 |
+| Blame and file history | ✅ | Blame is shown inline on the current line, and File History lists the commits for one file. | [Git, Zed docs](https://zed.dev/docs/git) 2026-12-25 |
+| Multi-branch commit graph | ✅ | The Git Graph draws commits on coloured lanes with connecting lines, next to branch and tag labels. | [Zed 1.33.0 source: git_graph.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_ui/src/git_graph.rs) 2026-12-25<br>[Zed 1.24.2 release notes](https://zed.dev/releases/stable/1.24.2) 2026-12-25 |
+| Search or filter commits | ✅ | The Git Graph search matches commit messages and hashes; searching by author or changed text was not found. | [Zed 1.9.0 release notes](https://zed.dev/releases/stable/1.9.0) 2026-12-25<br>[Zed 1.33.0 source: repository.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git/src/repository.rs) 2026-12-25 |
+| Act from the graph | ◐ | The commit menu can create a tag; other Git actions, such as checking out a branch, are there only as custom commands the user has defined. | [Tasks, Zed docs](https://zed.dev/docs/tasks) 2026-12-25<br>[Zed 1.24.2 release notes](https://zed.dev/releases/stable/1.24.2) 2026-12-25 |
+| Compare two commits | ◐ | The current branch can be compared with any other branch; comparing two chosen commits was not found. | [Zed 1.6.3 release notes](https://zed.dev/releases/stable/1.6.3) 2026-12-25 |
+| Create a pull request | ◐ | The command builds the host's new pull request address and opens it in the browser. | [Zed 1.33.0 source: git_panel.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_ui/src/git_panel.rs) 2026-12-25 |
+| More than one host | ◐ | For GitLab, Bitbucket, Azure DevOps and Forgejo, including Codeberg, as for GitHub, the app only opens the host's page for creating the request. | [Zed 1.28.1 release notes](https://zed.dev/releases/stable/1.28.1) 2026-12-25<br>[Zed 1.33.0 source: gitlab.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_hosting_providers/src/providers/gitlab.rs) 2026-12-25<br>[Zed 1.33.0 source: bitbucket.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_hosting_providers/src/providers/bitbucket.rs) 2026-12-25<br>[Zed 1.33.0 source: azure.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/git_hosting_providers/src/providers/azure.rs) 2026-12-25 |
+| Run agents in parallel | ✅ | Agent threads and terminal threads run at once and are listed in the Threads Sidebar. | [Parallel Agents, Zed docs](https://zed.dev/docs/ai/parallel-agents) 2026-12-25 |
+| Isolated checkout per agent | ✅ | A thread can run in a new Git worktree that the user makes from the app's worktree picker; it is not made automatically. | [Parallel Agents, Zed docs](https://zed.dev/docs/ai/parallel-agents) 2026-12-25 |
+| Agents from several vendors | ✅ | Claude, Codex, OpenCode, Copilot, Cursor and other agents run through the Agent Client Protocol, next to the built-in agent. | [Parallel Agents, Zed docs](https://zed.dev/docs/ai/parallel-agents) 2026-12-25<br>[External Agents, Zed docs](https://zed.dev/docs/ai/external-agents) 2026-12-25 |
+| Structured timeline | ✅ | Messages, tool calls and edits appear as separate items in the thread; terminal threads show the raw command-line tool instead. | [Tool Permissions, Zed docs](https://zed.dev/docs/ai/tool-permissions) 2026-12-25<br>[Agent Panel, Zed docs](https://zed.dev/docs/ai/agent-panel) 2026-12-25 |
+| Approve actions in the app | ✅ | A tool card in the thread offers allow and deny, once or always; edits inside the project do not prompt by default. | [Tool Permissions, Zed docs](https://zed.dev/docs/ai/tool-permissions) 2026-12-25 |
+| Queue or steer while running | ✅ | Messages sent while an agent works are queued; steering the running turn works with the built-in agent only. | [Agent Panel, Zed docs](https://zed.dev/docs/ai/agent-panel) 2026-12-25 |
+| Resume past sessions | ✅ | Threads are kept in Thread History and can be reopened; for external agents this depends on the agent. | [Parallel Agents, Zed docs](https://zed.dev/docs/ai/parallel-agents) 2026-12-25<br>[Agent Panel, Zed docs](https://zed.dev/docs/ai/agent-panel) 2026-12-25 |
+| Attach images | ✅ | Images can be dragged, pasted or mentioned in a message, for models that support vision. | [Agent Panel, Zed docs](https://zed.dev/docs/ai/agent-panel) 2026-12-25 |
+| Rewind to an earlier turn | ✅ | Editing and resending an earlier message rewinds the conversation to it, where the agent supports that, and rejects agent edits still under review; restoring files from checkpoints was removed in 1.27.0. | [Agent Panel, Zed docs](https://zed.dev/docs/ai/agent-panel) 2026-12-25<br>[Zed 1.33.0 source: thread_view.rs](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/crates/agent_ui/src/conversation_view/thread_view.rs) 2026-12-25<br>[Zed 1.27.0 release notes](https://zed.dev/releases/stable/1.27.0) 2026-12-25 |
+| Choose model per session | ✅ | The model is picked in the message editor and can be set for one thread only; external agents show their own choices when they offer them. | [Agent Panel, Zed docs](https://zed.dev/docs/ai/agent-panel) 2026-12-25<br>[External Agents, Zed docs](https://zed.dev/docs/ai/external-agents) 2026-12-25 |
+| Review the agent's changes | ◐ | Changes open in one diff where each hunk is accepted or rejected; comments on the diff that go to the agent are an open request on the roadmap. | [Agent Panel, Zed docs](https://zed.dev/docs/ai/agent-panel) 2026-12-25<br>[Zed roadmap](https://zed.dev/roadmap) 2026-12-25 |
+| Built-in terminal | ✅ | A terminal opens in a panel or as an editor tab. | [Terminal, Zed docs](https://zed.dev/docs/terminal) 2026-12-25 |
+| Tabs and split panes | ✅ | Terminals open as tabs and can be split. | [Terminal, Zed docs](https://zed.dev/docs/terminal) 2026-12-25 |
+| Survives an app restart | ◐ | A saved terminal thread is created again with a new shell when the project is reopened; the running process is not described as surviving. | [Terminal Threads, Zed docs](https://zed.dev/docs/ai/terminal-threads) 2026-12-25 |
+| Call graph or impact queries | ✅ | Call Hierarchy lists the callers and callees of a function, one level at a time, when the language server supports it; the full effect of a change is not computed. | [Finding and Navigating, Zed docs](https://zed.dev/docs/finding-navigating) 2026-12-25 |
+| Search the repository | ✅ | Project search covers all files and shows editable results. | [Finding and Navigating, Zed docs](https://zed.dev/docs/finding-navigating) 2026-12-25 |
+| Edit files | ✅ | The product is itself a code editor. | [Getting Started, Zed docs](https://zed.dev/docs/getting-started) 2026-12-25 |
+| Screen reader support | ✅ | An experimental and incomplete mode, off by default, adapts the interface for screen readers; no screen reader is named. | [Zed 1.33.0 default settings](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/assets/settings/default.json) 2026-12-25<br>[All Settings, Zed docs](https://zed.dev/docs/reference/all-settings) 2026-12-25 |
+| Command palette | ✅ | A searchable list of actions opens from the keyboard. | [Command Palette, Zed docs](https://zed.dev/docs/command-palette) 2026-12-25 |
+| Rebind shortcuts | ✅ | Any action can be rebound in the keymap editor or a file. | [Key bindings, Zed docs](https://zed.dev/docs/key-bindings) 2026-12-25 |
+| Contrast, colour or motion options | ✅ | A reduce-motion setting stills spinners and similar animation; no high-contrast or colour-blind theme was found in the docs. | [All Settings, Zed docs](https://zed.dev/docs/reference/all-settings) 2026-12-25 |
+| macOS | ✅ | Released for macOS 12 or later. | [Install Zed, Zed docs](https://zed.dev/docs/installation) 2026-12-25 |
+| Windows | ✅ | Stable builds are offered by download and through winget. | [Install Zed, Zed docs](https://zed.dev/docs/installation) 2026-12-25 |
+| Linux | ✅ | Stable builds are installed with a script on x86_64 and AArch64. | [Install Zed, Zed docs](https://zed.dev/docs/installation) 2026-12-25 |
+| Import from other tools | ✅ | Imports key settings from VS Code, and existing threads from some external agents. | [Migrate from VS Code, Zed docs](https://zed.dev/docs/migrate/vs-code) 2026-12-25<br>[External Agents, Zed docs](https://zed.dev/docs/ai/external-agents) 2026-12-25 |
+| Usable at no cost | ✅ | The Personal plan is $0; Pro is $10 a month and Business $30 per seat per month. | [Zed pricing](https://zed.dev/pricing) 2026-12-25 |
+| Free for commercial and private repositories | ✅ | The GPL lets anyone run the software without conditions, and the vendor's terms allow internal business use; neither limits private repositories. | [Zed 1.33.0 LICENSE-GPL](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/LICENSE-GPL) 2026-12-25<br>[Zed terms](https://zed.dev/terms) 2026-12-25 |
+| Works without an account | ✅ | The editor, external agents and models with the user's own keys need no sign-in; collaboration and Zed-hosted models do. | [Authenticate, Zed docs](https://zed.dev/docs/authentication) 2026-12-25 |
+| Open source | ✅ | Mainly GPL-3.0-or-later, with some Apache-2.0 parts. | [Zed 1.33.0 README](https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/README.md) 2026-12-25 |
+| Telemetry off by default or can be turned off | ✅ | Usage metrics and crash reports are on by default and can be turned off in settings; hosted services still collect usage data. | [Telemetry, Zed docs](https://zed.dev/docs/telemetry) 2026-12-25 |
+
+**Unverified:** Interactive rebase (Pull with rebase is offered; reordering, squashing or dropping commits was not found in the docs, release notes or Git actions.); Stacked branches (Not found in the Git docs, release notes or roadmap.); Submodules and Git LFS (A release note mentions commits that update submodules in the Git Graph; handling submodules or LFS in the app was not found.); Review in the app (The docs describe links to pull requests, not reading or reviewing one in the app.); Show CI checks (Not found in the Git docs or release notes.); Merge a pull request (Not found in the Git docs or release notes; merging branches in the app is listed as planned on the roadmap.); Agents message each other (The built-in agent can start subagents and read their results; messages between separate threads were not found.); Warn before edits collide (The docs advise a separate worktree when two threads might edit the same files; a warning was not found.); Task board (The Threads Sidebar lists threads by project; a task board that agents are started from was not found.); Run with the computer off (Hosted models and remote projects on the user's own server are described; agents running on hosted machines were not found.); Launch gate on machine load (No launch hold or limit on the number of agents was found in the agent docs or settings reference.); Land several branches together (The docs say to merge an agent's changes through the normal Git workflow.); Follow from a phone or browser (Following a session from a phone or browser was not found; opening projects on the web is listed as coming next on the roadmap.); Browser pane (Not found in the docs or release notes; web views through extensions are an open request on the roadmap.); Serves its data over MCP (The docs describe Zed connecting to MCP servers and passing them to agents, not serving its own data.); Cold start; Graph first paint; Scroll frame rate; Status refresh; Memory; Time to merged result; Settings sync (The roadmap tracks open requests for built-in settings sync as in progress; no page read says that sync is missing or that part of it ships.).

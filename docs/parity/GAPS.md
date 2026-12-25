@@ -46,11 +46,12 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
   - `docs/WHY_WAYLODE.md` had its own comparison tables, kept by hand since November. They are now drawn from this matrix, and always show every row where Waylode is behind.
 - **Done when:** met when the pull request with these changes is merged.
 
-### P6. The matrix leaves out two products and five things it used to compare
+### P6. The matrix leaves out four things the old tables compared
 
-- **Evidence:** the hand-kept tables in `docs/WHY_WAYLODE.md` also covered VS Code and Zed, and compared: several repositories in one window, finding agents the app did not start, a command or policy guard, agents filing follow-up tasks, and the app runtime. They were not carried over, because no dated source with a quote stands behind those cells.
-- **Spec:** add both products and the first four rows, each filled from sources by the same rules as the rest. The runtime is a fact about a product, not a capability, so it stays in the text.
-- **Done when:** both have a data file, the four rows are filled or marked unverified for every product, and VS Code and Zed appear in the Why Waylode tables.
+- **Status:** VS Code and Zed were added on 2026-12-25. The four rows are open.
+- **Evidence:** the hand-kept tables in `docs/WHY_WAYLODE.md` also compared: several repositories in one window, finding agents the app did not start, a command or policy guard, agents filing follow-up tasks, and the app runtime. They were not carried over, because no dated source with a quote stands behind those cells.
+- **Spec:** add the first four as rows, each filled from sources by the same rules as the rest. The runtime is a fact about a product, not a capability, so it stays in the text.
+- **Done when:** the four rows are filled or marked unverified for every product.
 
 ## Agent sessions
 

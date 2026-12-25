@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Features](FEATURES.md) · [Agents guide](AGENTS_GUIDE.md) · [Migrating from Conductor](launch/MIGRATING_FROM_CONDUCTOR.md)
 
-The two [comparison tables](#comparison-agent-workbenches) are drawn from the [parity matrix](parity/README.md), which cites a dated source for every claim. The rest of this page was checked by hand on `2026-11-27` and `2026-11-28` against `main` at `03c546fdc` and each product's official documentation, changelog or public repository (see [Sources](#sources-verified-2026-11-27) and the [Whale field guide](launch/WHALE_FIELD_GUIDE.md)). That is ahead of the [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) pre-release, which still uses the pre-rename names for the app and binaries. Where the text and the tables disagree, trust the tables.
+The three [comparison tables](#comparison-agent-workbenches) are drawn from the [parity matrix](parity/README.md), which cites a dated source for every claim. The rest of this page was checked by hand on `2026-11-27` and `2026-11-28` against `main` at `03c546fdc` and each product's official documentation, changelog or public repository (see [Sources](#sources-verified-2026-11-27) and the [Whale field guide](launch/WHALE_FIELD_GUIDE.md)). That is ahead of the [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) pre-release, which still uses the pre-rename names for the app and binaries. Where the text and the tables disagree, trust the tables.
 
 ## A workspace, not a chat window
 
@@ -71,7 +71,7 @@ Chat-first and single-vendor ADEs work well for one agent in one checkout, and b
 
 ## Comparison: agent workbenches
 
-These two tables are drawn from the [parity matrix](parity/README.md), where every claim has a source and the date it was read. Follow a product's name for its evidence.
+These three tables are drawn from the [parity matrix](parity/README.md), where every claim has a source and the date it was read. Follow a product's name for its evidence.
 
 ✅ yes · ◐ partial · ❌ the source rules it out · **?** not found in the pages read, which is not a no · **†** on Waylode's `main` branch but in no published release, so not available to you yet.
 
@@ -163,7 +163,59 @@ The tables are shorter than the matrix, but they always include every row where 
 |  | Open source | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ |
 <!-- END GENERATED: parity-git-clients -->
 
-VS Code and Zed are not in the matrix yet. What we found about them in November is in the sections below.
+## Comparison: code editors
+
+<!-- BEGIN GENERATED: parity-editors -->
+| Area | Capability | [Waylode](parity/MATRIX.md#waylode) | [VS Code](parity/MATRIX.md#vscode) | [Zed](parity/MATRIX.md#zed) |
+| --- | --- | :---: | :---: | :---: |
+| **Git workflows** | Stage hunks and lines | ✅ | ✅ | ◐ |
+|  | Interactive rebase | ✅ | ? | ? |
+|  | Built-in conflict editor | ✅ | ✅ | ✅ |
+|  | Worktree management | ✅ | ✅ | ✅ |
+|  | Stacked branches | ✅ | ◐ | ? |
+|  | Blame and file history | ✅ | ✅ | ✅ |
+| **Commit graph** | Multi-branch commit graph | ✅ | ✅ | ✅ |
+| **Pull request review** | Create a pull request | ✅ | ✅ | ◐ |
+|  | Review in the app | ✅ | ✅ | ? |
+|  | Show CI checks | ✅ | ✅ | ? |
+|  | Merge a pull request | ✅ | ✅ | ? |
+|  | More than one host | ◐† | ? | ◐ |
+| **Parallel agents** | Run agents in parallel | ✅ | ✅ | ✅ |
+|  | Isolated checkout per agent | ✅ | ✅ | ✅ |
+|  | Agents from several vendors | ✅ | ✅ | ✅ |
+|  | Agents message each other | ✅ | ✅ | ? |
+|  | Warn before edits collide | ✅ | ? | ? |
+|  | Task board | ✅ | ◐ | ? |
+|  | Run with the computer off | ◐† | ✅ | ? |
+|  | Launch gate on machine load | ✅ | ◐ | ? |
+|  | Land several branches together | ✅† | ? | ? |
+| **Agent chat and session experience** | Structured timeline | ✅† | ✅ | ✅ |
+|  | Approve actions in the app | ✅† | ✅ | ✅ |
+|  | Queue or steer while running | ✅† | ✅ | ✅ |
+|  | Resume past sessions | ✅† | ✅ | ✅ |
+|  | Attach images | ✅† | ✅ | ✅ |
+|  | Rewind to an earlier turn | ✅† | ✅ | ✅ |
+|  | Choose model per session | ✅† | ✅ | ✅ |
+|  | Review the agent's changes | ✅† | ✅ | ◐ |
+|  | Follow from a phone or browser | ❌ | ✅ | ? |
+| **Terminal** | Survives an app restart | ✅ | ◐ | ◐ |
+|  | Browser pane | ✅ | ✅ | ? |
+| **Code intelligence** | Call graph or impact queries | ✅ | ✅ | ✅ |
+|  | Search the repository | ✅ | ✅ | ✅ |
+|  | Edit files | ✅ | ✅ | ✅ |
+|  | Serves its data over MCP | ✅ | ? | ? |
+| **Accessibility and keyboard** | Screen reader support | ◐ | ✅ | ✅ |
+|  | Rebind shortcuts | ◐† | ✅ | ✅ |
+| **Platforms and moving in** | macOS | ✅ | ✅ | ✅ |
+|  | Windows | ❌ | ✅ | ✅ |
+|  | Linux | ❌ | ✅ | ✅ |
+|  | Settings sync | ◐† | ✅ | ? |
+|  | Import from other tools | ◐† | ✅ | ✅ |
+| **Pricing, licensing and privacy** | Usable at no cost | ✅ | ✅ | ✅ |
+|  | Works without an account | ✅ | ✅ | ✅ |
+|  | Open source | ✅ | ◐ | ✅ |
+|  | Telemetry off by default or can be turned off | ✅ | ◐ | ✅ |
+<!-- END GENERATED: parity-editors -->
 
 ### Additional 2026 ADEs & Specialists Checked (`2026-11-27`)
 
@@ -185,7 +237,7 @@ VS Code and Zed are not in the matrix yet. What we found about them in November 
 
 ### What the November check found
 
-- Waylode is not the only app with agent guards (Zed, GitKraken, Claude Code, Kiro), with worktree agents (Zed, GitKraken, Cursor, VS Code, Claude Code, Windsurf, Worktrunk), or with an MCP server (T3 Code and Conductor; for GitKraken and Claude Code it comes with the command-line tool, not the desktop app). Conductor also has cross-vendor agent chats, an iOS app and a cloud, Warp has parent and child agent messaging, and Cursor Projects has a coordinator with a shared board.
+- Waylode is not the only app with agent guards (Zed, GitKraken, Claude Code, Kiro), with worktree agents (Zed, GitKraken, Cursor, VS Code, Claude Code, Windsurf, Worktrunk), or with an MCP server (T3 Code and Conductor; for GitKraken and Claude Code it comes with the command-line tool, not the desktop app). Conductor also has cross-vendor agent chats, an iOS app and a cloud, Warp has parent and child agent messaging, VS Code agents can send follow-up messages to other sessions, and Cursor Projects has a coordinator with a shared board.
 - No product we checked, including the `2026-11-28` additions, showed these: collision warnings that check the call graph, one code index shared across worktrees with uncommitted edits layered on top, local pre-push batch landing of agent branches, documented load-based admission with a human override before an agent starts, and a built-in `done` gate on passed verification. That means "not found in the products we checked", not "no other product has it".
 - The case for Waylode is all of it in one native app, alongside a full Git client and a pure-ODB batch lander (Worktrees panel, CLI and `waylode_worktree_merge_batch` MCP tool on `main`).
 
@@ -201,7 +253,7 @@ Each line names a limit the product's own documentation states. None is an opini
 | Cursor | Cloud environments span up to 300 repos; no MCP server mode found | cursor.com/docs/configuration/worktrees, cursor.com/changelog |
 | Conductor | Announced it is joining Meta, then withdrew its shutdown notice (v0.94.2, `2026-11-13`); PostHog analytics; multi-repo workspaces are experimental; warns agents in one workspace can edit the same files | conductor.build/changelog, conductor.build/docs/concepts/parallel-agents (same-file warning) |
 | Codex app | OpenAI agents only; MCP client only (`codex mcp-server` removed); threads capped by `agents.max_concurrent_threads_per_session` | openai.com/index/introducing-the-codex-app, developers.openai.com/codex, learn.chatgpt.com/docs/changelog |
-| Zed | An editor with a Git Graph (1.28.1); PR and CI only as links; hosted AI and collaboration send server-side data | zed.dev/releases/stable/1.28.1, zed.dev/docs/git, /telemetry |
+| Zed | An editor with a Git Graph; PR and CI only as links; hosted AI and collaboration send server-side data | zed.dev/docs/git, /telemetry |
 | Warp | A terminal; a Code Review panel but no commit graph found; telemetry opt-out | docs.warp.dev/agents/, /platform/harnesses/ |
 | GitKraken | Electron; Conflict Prevention warns about overlap with the target branch or teammates' commits, and a warning between two agents' worktrees was not found | help.gitkraken.com/gitkraken-desktop/ |
 | Tower | No agent launching, task board or guards found; no GitHub Actions UI | git-tower.com/features/all-features |
@@ -248,7 +300,7 @@ Each line names a limit the product's own documentation states. None is an opini
 
 - **Antigravity:** [hooks](https://antigravity.google/docs/hooks) (Antigravity supports a `PreToolUse` hook that can deny a tool call; Waylode's Antigravity plugin registers none)
 - **Cursor:** [Projects](https://cursor.com/docs/agent/projects) (coordinator, shared task list and board, coordinator-to-coordinator messaging; 3.26.13+)
-- **Zed:** [1.28.1 release notes](https://zed.dev/releases/stable/1.28.1) (Git Graph, 2026-11-11)
+- **Zed:** [1.28.1 release notes](https://zed.dev/releases/stable/1.28.1) (Git Graph "Refs" column, 2026-11-11; the graph itself is older)
 - **Warp:** [multi-agent runs](https://docs.warp.dev/agent-platform/cloud-agents/orchestration/multi-agent-runs/), [2026 changelog](https://docs.warp.dev/changelog/2026/) (third-party agents can wait for messages, 2026.11.19), [agent profiles and permissions](https://docs.warp.dev/agents/capabilities/agent-profiles-permissions/)
 - **Conductor:** [parallel agents](https://conductor.build/docs/concepts/parallel-agents) (same-file warning), [changelog](https://www.conductor.build/changelog) (v0.85.0 routines, v0.92.0 iOS remote control, v0.96.0 memory-pressure fix note, v0.99.0 auto-resume)
 - **Claude Code:** [cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) (`/list-agents`), [routines](https://code.claude.com/docs/en/routines)

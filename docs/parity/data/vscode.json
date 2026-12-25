@@ -1,0 +1,687 @@
+{
+  "schema": 1,
+  "id": "vscode",
+  "name": "VS Code",
+  "version": "1.151.1 (1.151 released 2026-12-15)",
+  "checked": "2026-12-25",
+  "sources": {
+    "stage": {
+      "kind": "web",
+      "title": "Staging, commits and undo",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/staging-commits.md",
+      "checked": "2026-12-25"
+    },
+    "conf": {
+      "kind": "web",
+      "title": "Resolve merge conflicts",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/merge-conflicts.md",
+      "checked": "2026-12-25"
+    },
+    "wtgit": {
+      "kind": "web",
+      "title": "Git branches and worktrees",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/branches-worktrees.md",
+      "checked": "2026-12-25"
+    },
+    "hist": {
+      "kind": "web",
+      "title": "View source control history",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/history.md",
+      "checked": "2026-12-25"
+    },
+    "gh": {
+      "kind": "web",
+      "title": "Work with GitHub in VS Code",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/sourcecontrol/github.md",
+      "checked": "2026-12-25"
+    },
+    "r142": {
+      "kind": "web",
+      "title": "VS Code 1.142 release notes",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_142.md",
+      "checked": "2026-12-25"
+    },
+    "r103": {
+      "kind": "web",
+      "title": "VS Code 1.103 release notes",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_103.md",
+      "checked": "2026-12-25"
+    },
+    "r127": {
+      "kind": "web",
+      "title": "VS Code 1.127 release notes",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_127.md",
+      "checked": "2026-12-25"
+    },
+    "r43": {
+      "kind": "web",
+      "title": "VS Code 1.43 release notes",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_43.md",
+      "checked": "2026-12-25"
+    },
+    "r101": {
+      "kind": "web",
+      "title": "VS Code 1.101 release notes",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_101.md",
+      "checked": "2026-12-25"
+    },
+    "aw": {
+      "kind": "web",
+      "title": "Use the Agents window",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/agents-window.md",
+      "checked": "2026-12-25"
+    },
+    "org": {
+      "kind": "web",
+      "title": "Organize and triage agent sessions",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/sessions/organize-sessions.md",
+      "checked": "2026-12-25"
+    },
+    "rev": {
+      "kind": "web",
+      "title": "Review AI-generated code edits",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/review-code-edits.md",
+      "checked": "2026-12-25"
+    },
+    "harn": {
+      "kind": "web",
+      "title": "Choose an agent harness",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/agent-harnesses.md",
+      "checked": "2026-12-25"
+    },
+    "tools": {
+      "kind": "web",
+      "title": "Use tools with agents",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/tools.md",
+      "checked": "2026-12-25"
+    },
+    "cloud": {
+      "kind": "web",
+      "title": "Run agent sessions in the cloud",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/cloud-sandbox-sessions.md",
+      "checked": "2026-12-25"
+    },
+    "chat": {
+      "kind": "web",
+      "title": "Use chat in VS Code",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/chat/chat-overview.md",
+      "checked": "2026-12-25"
+    },
+    "ctx": {
+      "kind": "web",
+      "title": "Add context to prompts",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/chat/copilot-chat-context.md",
+      "checked": "2026-12-25"
+    },
+    "appr": {
+      "kind": "web",
+      "title": "Manage approvals and permissions",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/approvals.md",
+      "checked": "2026-12-25"
+    },
+    "sess": {
+      "kind": "web",
+      "title": "Manage agent sessions",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/sessions/manage-sessions.md",
+      "checked": "2026-12-25"
+    },
+    "model": {
+      "kind": "web",
+      "title": "Change and configure models",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agent-customization/language-models.md",
+      "checked": "2026-12-25"
+    },
+    "term": {
+      "kind": "web",
+      "title": "Terminal basics",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/terminal/basics.md",
+      "checked": "2026-12-25"
+    },
+    "termadv": {
+      "kind": "web",
+      "title": "Terminal advanced",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/terminal/advanced.md",
+      "checked": "2026-12-25"
+    },
+    "brow": {
+      "kind": "web",
+      "title": "Integrated browser",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/debugtest/integrated-browser.md",
+      "checked": "2026-12-25"
+    },
+    "edit": {
+      "kind": "web",
+      "title": "Basic editing",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/editing/codebasics.md",
+      "checked": "2026-12-25"
+    },
+    "a11y": {
+      "kind": "web",
+      "title": "Accessibility",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/configure/accessibility/accessibility.md",
+      "checked": "2026-12-25"
+    },
+    "ui": {
+      "kind": "web",
+      "title": "User interface",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/editing/getting-started/userinterface.md",
+      "checked": "2026-12-25"
+    },
+    "keys": {
+      "kind": "web",
+      "title": "Keyboard shortcuts",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/configure/keybindings.md",
+      "checked": "2026-12-25"
+    },
+    "mac": {
+      "kind": "web",
+      "title": "VS Code on macOS",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/setup/mac.md",
+      "checked": "2026-12-25"
+    },
+    "win": {
+      "kind": "web",
+      "title": "VS Code on Windows",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/setup/windows.md",
+      "checked": "2026-12-25"
+    },
+    "lin": {
+      "kind": "web",
+      "title": "VS Code on Linux",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/setup/linux.md",
+      "checked": "2026-12-25"
+    },
+    "sync": {
+      "kind": "web",
+      "title": "Settings Sync",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/configure/settings-sync.md",
+      "checked": "2026-12-25"
+    },
+    "faq": {
+      "kind": "web",
+      "title": "VS Code FAQ",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/supporting/faq.md",
+      "checked": "2026-12-25"
+    },
+    "tel": {
+      "kind": "web",
+      "title": "Telemetry",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/configure/telemetry.md",
+      "checked": "2026-12-25"
+    },
+    "lic": {
+      "kind": "web",
+      "title": "Microsoft software license terms, Visual Studio Code",
+      "url": "https://code.visualstudio.com/license",
+      "checked": "2026-12-25"
+    },
+    "r94": {
+      "kind": "web",
+      "title": "VS Code 1.94 release notes",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_94.md",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "yes",
+      "note": "Blocks or selected lines are staged from the diff editor.",
+      "quote": "next to your selection to stage only those lines",
+      "sources": [
+        "stage"
+      ]
+    },
+    "git.interactive_rebase": {
+      "status": "unverified",
+      "note": "The source control pages describe merge, pull with rebase and aborting a rebase; reordering, squashing or rewording commits was not found."
+    },
+    "git.conflict_editor": {
+      "status": "yes",
+      "note": "A three-way merge editor shows the incoming, current and result panels, and the result can be edited.",
+      "quote": "use the 3-way merge editor. This editor provides a comprehensive view with three panels",
+      "sources": [
+        "conf"
+      ]
+    },
+    "git.undo": {
+      "status": "partial",
+      "note": "A command undoes the last commit only; reverting an older commit is documented as a terminal command.",
+      "quote": "The commit is removed from local branch history and its changes remain staged",
+      "sources": [
+        "stage"
+      ]
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "Worktrees are created, opened and deleted from the Source Control view and commands.",
+      "quote": "Select the repository if prompted, then select the worktree to delete",
+      "sources": [
+        "wtgit"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "partial",
+      "note": "Stacked pull requests are shown and updated only with the separately installed GitHub Pull Requests and Issues extension.",
+      "quote": "Stacked pull request support is enabled by default",
+      "sources": [
+        "r142"
+      ]
+    },
+    "git.blame_history": {
+      "status": "yes",
+      "note": "Line blame appears in the editor and Status Bar, and the Timeline view lists the commits of a file.",
+      "quote": "the Timeline view for file history, and Git blame information for individual lines",
+      "sources": [
+        "hist"
+      ]
+    },
+    "git.submodules_lfs": {
+      "status": "partial",
+      "note": "Submodules are listed in the Repositories view; Git LFS handling is documented only for virtual repositories opened with the separately installed GitHub Repositories extension.",
+      "quote": "visually distinguish between repositories, submodules, and worktrees",
+      "sources": [
+        "r103",
+        "gh"
+      ]
+    },
+    "graph.lanes": {
+      "status": "yes",
+      "note": "The Source Control Graph draws commits and how branches relate.",
+      "quote": "shows your commit history and branch relationships",
+      "sources": [
+        "hist"
+      ]
+    },
+    "graph.search": {
+      "status": "partial",
+      "note": "The Source Control Graph can be filtered to chosen branches; a search by message, author or file was not found.",
+      "quote": "use this reference picker to filter the history items shown in the graph to a different branch",
+      "sources": [
+        "r94"
+      ]
+    },
+    "graph.actions": {
+      "status": "yes",
+      "note": "The context menu of a commit offers cherry-pick and checkout, among other actions.",
+      "quote": "To apply a commit's changes to your current branch, right-click the commit",
+      "sources": [
+        "hist"
+      ]
+    },
+    "graph.compare": {
+      "status": "partial",
+      "note": "A commit can be compared with a chosen branch or tag; two chosen commits can be compared only for one file, in the Timeline view.",
+      "quote": "In the reference picker, select a local branch, remote branch, or tag",
+      "sources": [
+        "hist"
+      ]
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "The built-in Agents window creates a pull request from an agent session; for other work the separately installed GitHub Pull Requests and Issues extension is needed. Needs a GitHub account.",
+      "quote": "Any uncommitted changes are committed and the branch is pushed before the pull request is created",
+      "sources": [
+        "aw"
+      ]
+    },
+    "pr.review": {
+      "status": "yes",
+      "note": "The Agents window opens a GitHub pull request in a session, shows its diff and publishes line comments through an experimental setting that is off by default; approving or submitting a full review needs the separately installed GitHub Pull Requests and Issues extension.",
+      "quote": "publish review comments to a session's open",
+      "sources": [
+        "rev",
+        "aw",
+        "gh"
+      ]
+    },
+    "pr.checks": {
+      "status": "yes",
+      "note": "A banner in an agent session counts failed checks and opens them in the Changes view; for other pull requests the separately installed GitHub Pull Requests and Issues extension is needed.",
+      "quote": "a banner shows how many checks failed",
+      "sources": [
+        "r127"
+      ]
+    },
+    "pr.merge": {
+      "status": "yes",
+      "note": "The Agents window merges a session's pull request from the experimental Inbox mode, which is off by default; the separately installed GitHub Pull Requests and Issues extension also merges.",
+      "quote": "For eligible sessions whose provider supports merging, right-click the session and select",
+      "sources": [
+        "org",
+        "gh"
+      ]
+    },
+    "pr.hosts": {
+      "status": "unverified",
+      "note": "Pull request features are described only for GitHub, including GitHub Enterprise; another host was not found."
+    },
+    "agents.parallel": {
+      "status": "yes",
+      "note": "The Agents window runs several sessions at once and lists them together.",
+      "quote": "You can run multiple agent sessions in parallel, either in the same repository or across different projects",
+      "sources": [
+        "aw"
+      ]
+    },
+    "agents.isolation": {
+      "status": "yes",
+      "note": "A session can be started in a new Git worktree made by the app.",
+      "quote": "Work in a separate directory and branch",
+      "sources": [
+        "aw"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "yes",
+      "note": "Copilot, Claude and Codex agents can be chosen; each needs a Copilot plan or access from its own provider.",
+      "quote": "agent workflows and project configuration, rather than only a",
+      "sources": [
+        "harn"
+      ]
+    },
+    "agents.messaging": {
+      "status": "yes",
+      "note": "An agent can send follow-up messages to other sessions, subject to approval rules.",
+      "quote": "agents can create new sessions, inspect their status and recent context, and send follow-up messages",
+      "sources": [
+        "tools"
+      ]
+    },
+    "agents.collision": {
+      "status": "unverified",
+      "note": "The docs say sessions in one folder can edit the same files and advise worktrees; a warning was not found."
+    },
+    "agents.board": {
+      "status": "partial",
+      "note": "Issues listed by the separately installed GitHub Pull Requests and Issues extension can be assigned to GitHub's hosted Copilot agent; a built-in board that starts agents was not found.",
+      "quote": "assign a pull request or issue to Copilot from the issue or PR view",
+      "sources": [
+        "r101"
+      ]
+    },
+    "agents.cloud": {
+      "status": "yes",
+      "note": "Cloud sessions run the Copilot agent on hosted machines; they are experimental and need a GitHub account with access to the service and a repository.",
+      "quote": "so you can work with it without keeping your development machine online",
+      "sources": [
+        "cloud"
+      ]
+    },
+    "agents.load": {
+      "status": "partial",
+      "note": "An experimental setting, on by default, limits how many sessions and chats agents may create, over an hourly window and by nesting depth; sessions a person starts are not described as limited, and no check of memory or CPU was found.",
+      "quote": "It limits session and chat creation, messaging within a sliding one-hour window",
+      "sources": [
+        "tools"
+      ]
+    },
+    "agents.batch_land": {
+      "status": "unverified",
+      "note": "The parallel tasks guide merges worktree branches one at a time and has the user rerun the tests afterwards."
+    },
+    "chat.timeline": {
+      "status": "yes",
+      "note": "Tool calls appear as items that collapse in groups, and changed files open as diffs.",
+      "quote": "previews tool calls as they run and collapses completed groups",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.approvals": {
+      "status": "yes",
+      "note": "Permission prompts are answered in the chat.",
+      "quote": "When a prompt appears, you can approve or decline the requested action",
+      "sources": [
+        "appr"
+      ]
+    },
+    "chat.steer": {
+      "status": "yes",
+      "note": "A message can be queued, or sent to redirect the running request.",
+      "quote": "your message waits and sends automatically after the current response completes",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.resume": {
+      "status": "yes",
+      "note": "Active Copilot sessions continue after the app restarts itself, and earlier sessions can be reopened from the list.",
+      "quote": "Continue active sessions after",
+      "sources": [
+        "sess"
+      ]
+    },
+    "chat.attachments": {
+      "status": "yes",
+      "note": "Images can be attached, pasted or dropped into the prompt.",
+      "quote": "you can attach an image as context to your chat prompt",
+      "sources": [
+        "ctx"
+      ]
+    },
+    "chat.rewind": {
+      "status": "yes",
+      "note": "Restoring a checkpoint returns both the affected files and the conversation to an earlier request.",
+      "quote": "A checkpoint restores affected workspace files and chat history",
+      "sources": [
+        "rev"
+      ]
+    },
+    "chat.model": {
+      "status": "yes",
+      "note": "A picker in the chat input sets the model, and some models have a thinking effort setting.",
+      "quote": "Use the language model picker in the chat input field to change the model",
+      "sources": [
+        "model"
+      ]
+    },
+    "chat.diff": {
+      "status": "yes",
+      "note": "Comments on ranges of the diff are sent to the agent together.",
+      "quote": "to send all comments to the agent",
+      "sources": [
+        "rev"
+      ]
+    },
+    "chat.remote": {
+      "status": "yes",
+      "note": "A local session can be continued in a browser or in GitHub Mobile; the direct handoff is experimental and off by default, needs a GitHub account, and the computer must stay on.",
+      "quote": "so you can keep working away from your desktop",
+      "sources": [
+        "sess"
+      ]
+    },
+    "terminal.builtin": {
+      "status": "yes",
+      "note": "Terminals run in a panel inside the app.",
+      "quote": "Place multiple terminals side-by-side and create a group by splitting a terminal",
+      "sources": [
+        "term"
+      ]
+    },
+    "terminal.splits": {
+      "status": "yes",
+      "note": "Terminals have a list of tabs and can be split into groups.",
+      "quote": "The terminal tabs UI is on the right side of the terminal view",
+      "sources": [
+        "term"
+      ]
+    },
+    "terminal.persist": {
+      "status": "partial",
+      "note": "After a restart the text is restored and the process is started again; the running process is kept only across a window reload.",
+      "quote": "a terminal's content is restored and the process is relaunched using its original environment",
+      "sources": [
+        "termadv"
+      ]
+    },
+    "terminal.browser": {
+      "status": "yes",
+      "note": "An integrated browser opens local server links in the app.",
+      "quote": "open in the integrated browser when you select them in the terminal, chat",
+      "sources": [
+        "brow"
+      ]
+    },
+    "code.graph": {
+      "status": "yes",
+      "note": "A call hierarchy view shows the callers and callees of a function, built in for JavaScript and TypeScript; other languages depend on their extensions.",
+      "quote": "Review all calls to or from a function and drill into callers of callers",
+      "sources": [
+        "r43"
+      ]
+    },
+    "code.search": {
+      "status": "yes",
+      "note": "The Search view searches all files in the open folder.",
+      "quote": "allows you to quickly search over all files in the currently opened folder",
+      "sources": [
+        "edit"
+      ]
+    },
+    "code.editor": {
+      "status": "yes",
+      "note": "The product is a code editor.",
+      "quote": "is an editor first and foremost",
+      "sources": [
+        "edit"
+      ]
+    },
+    "code.mcp_server": {
+      "status": "unverified",
+      "note": "The docs describe the app as an MCP client; a server for its own data was not found."
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "yes",
+      "note": "NVDA, JAWS, VoiceOver and Orca are listed as tested, and there is a screen reader mode.",
+      "quote": "The following screen readers have been tested",
+      "sources": [
+        "a11y"
+      ]
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "The Command Palette opens from the keyboard and searches commands.",
+      "quote": "provides access to many commands",
+      "sources": [
+        "ui"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "yes",
+      "note": "The Keyboard Shortcuts editor changes, removes or resets shortcuts.",
+      "quote": "enables you to change, remove, or reset their keyboard shortcuts",
+      "sources": [
+        "keys"
+      ]
+    },
+    "a11y.vision": {
+      "status": "yes",
+      "note": "A high-contrast theme is included.",
+      "quote": "supports a High Contrast color theme on all platforms",
+      "sources": [
+        "a11y"
+      ]
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "Universal, Intel and Apple silicon builds are released.",
+      "quote": "page also lists Universal, Intel chip, and Apple silicon builds",
+      "sources": [
+        "mac"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "Windows user and system installers are released.",
+      "quote": "provides both Windows user-level and system-level setups",
+      "sources": [
+        "win"
+      ]
+    },
+    "platform.linux": {
+      "status": "yes",
+      "note": "Linux packages are released, including a .deb file.",
+      "quote": "Debian and Ubuntu-based distributions",
+      "sources": [
+        "lin"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "yes",
+      "note": "Settings, shortcuts and other data sync between machines after signing in with a Microsoft or GitHub account.",
+      "quote": "automatically merges your local and cloud data and continues to synchronize changes in the background",
+      "sources": [
+        "sync"
+      ]
+    },
+    "platform.import": {
+      "status": "yes",
+      "note": "Local sessions from Claude Code, Codex and Copilot CLI can be opened and continued; importing settings from another editor was not found.",
+      "quote": "You can open supported local sessions from",
+      "sources": [
+        "sess"
+      ]
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "The app is free ($0); Copilot has a free tier with a monthly allowance and paid plans, billed separately.",
+      "quote": "is free for private or commercial use",
+      "sources": [
+        "faq"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "yes",
+      "note": "The free app may be used for private and commercial work.",
+      "quote": "is free for private or commercial use",
+      "sources": [
+        "faq"
+      ]
+    },
+    "licence.no_account": {
+      "status": "yes",
+      "note": "The core editor needs no account, and chat can run on the user's own model key; features that rely on the GitHub Copilot service need a GitHub account.",
+      "quote": "You don't need an account to install",
+      "sources": [
+        "faq"
+      ]
+    },
+    "licence.open_source": {
+      "status": "partial",
+      "note": "The source repository is under the MIT licence, but Microsoft's distributed build adds its own customizations and is under a proprietary Microsoft licence.",
+      "quote": "Source code for Visual Studio Code is available at https://github.com/Microsoft/vscode under the MIT license agreement",
+      "sources": [
+        "lic",
+        "faq"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "partial",
+      "note": "Telemetry is on by default. The docs say one setting turns all of it off, while the licence says some data collection cannot be opted out of.",
+      "quote": "This will silence all telemetry events from",
+      "sources": [
+        "tel",
+        "lic"
+      ]
+    }
+  }
+}

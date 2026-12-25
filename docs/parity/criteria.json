@@ -28,6 +28,15 @@
         "vibe-kanban",
         "warp"
       ]
+    },
+    {
+      "title": "Code editors",
+      "short": "code editors",
+      "products": [
+        "waylode",
+        "vscode",
+        "zed"
+      ]
     }
   ],
   "areas": [
@@ -480,6 +489,43 @@
         "licence.commercial_free",
         "licence.no_account",
         "licence.open_source"
+      ]
+    },
+    {
+      "file": "docs/WHY_WAYLODE.md",
+      "marker": "parity-editors",
+      "group": "Code editors",
+      "criteria": [
+        "git.hunk_staging",
+        "git.interactive_rebase",
+        "git.conflict_editor",
+        "git.worktrees",
+        "git.stacked_branches",
+        "git.blame_history",
+        "graph.lanes",
+        "pr.create",
+        "pr.review",
+        "pr.checks",
+        "pr.merge",
+        "agents.parallel",
+        "agents.isolation",
+        "agents.multi_vendor",
+        "agents.messaging",
+        "agents.collision",
+        "agents.board",
+        "agents.load",
+        "agents.batch_land",
+        "terminal.persist",
+        "terminal.browser",
+        "code.graph",
+        "code.search",
+        "code.editor",
+        "code.mcp_server",
+        "platform.macos",
+        "licence.free",
+        "licence.no_account",
+        "licence.open_source",
+        "licence.telemetry"
       ]
     }
   ]

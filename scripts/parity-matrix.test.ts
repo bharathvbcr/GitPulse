@@ -71,8 +71,10 @@ describe("parity matrix data", () => {
       "t3-code",
       "tower",
       "vibe-kanban",
+      "vscode",
       "warp",
       "waylode",
+      "zed",
     ]);
   });
 });

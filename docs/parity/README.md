@@ -2,7 +2,7 @@
 
 [Documentation index](../README.md) · [Matrix](MATRIX.md) · [Gaps and owners](GAPS.md) · [What changed](CHANGES.md) · [Why Waylode](../WHY_WAYLODE.md)
 
-This folder records where Waylode stands against the tools a developer would otherwise use: six Git clients and eight agent workbenches. Its job is to be accurate, including where Waylode is behind. [Why Waylode](../WHY_WAYLODE.md) makes the case for the product; this makes no case.
+This folder records where Waylode stands against the tools a developer would otherwise use: six Git clients, eight agent workbenches and two code editors. Its job is to be accurate, including where Waylode is behind. [Why Waylode](../WHY_WAYLODE.md) makes the case for the product; this makes no case.
 
 ## What a cell means
 
@@ -36,7 +36,7 @@ Waylode's cells come from reading the source and tracing each feature to somethi
 | --- | --- |
 | `criteria.json` | Yes. The capabilities, and the test each one applies to every product |
 | `data/<product>.json` | Yes. One product's cells and sources |
-| `MATRIX.md`, and the two tables in [Why Waylode](../WHY_WAYLODE.md) | No. Run `node scripts/parity-matrix.mjs`. `summaries` in `criteria.json` picks the rows of the shorter tables; a row where Waylode is behind is added whether it is picked or not |
+| `MATRIX.md`, and the three tables in [Why Waylode](../WHY_WAYLODE.md) | No. Run `node scripts/parity-matrix.mjs`. `summaries` in `criteria.json` picks the rows of the shorter tables; a row where Waylode is behind is added whether it is picked or not |
 | `GAPS.md` | Yes. What Waylode lacks, the loop that owns it, and what done means |
 | `CHANGES.md` | Yes. What each re-check changed |
 
