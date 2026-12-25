@@ -10,6 +10,8 @@
    *  - CLI not installed: "Set up code map" opens the setup wizard.
    *  - CLI installed, no index: "Build index" runs the same build the Map panel
    *    runs (`buildDevmap`, blocked while the automatic index is running).
+   *  - Map built by an older version: "Rebuild" runs that same build.
+   *  - Map built by a newer version: says to update, with no button.
    *  - Anything else (the graph answers, its status could not be read, or the
    *    read is still out): no install prompt. `otherText` is the surface's own
    *    honest failure text, shown meanwhile too; a surface with none renders
@@ -29,8 +31,12 @@
     buildGraphIndex,
     classifyGraphGap,
     forgetGraphReading,
+    graphReadingOf,
+    rebuildLeftItOlder,
     readGraphReadingShared,
+    STILL_OLDER_AFTER_REBUILD,
     type GraphReading,
+    type GraphStatusRead,
   } from "../tools/graphGap";
   import { ensureToolsStatus, onboardingStore, openSetupWizard } from "../tools/onboardingStore";
 
@@ -49,7 +55,7 @@
     /** What the code map gives this surface, e.g. "impact edges and symbol search". */
     feature: string;
     /** The status the surface already read. Omit to have the notice read it. */
-    graph?: { available: boolean } | null;
+    graph?: GraphStatusRead | null;
     /** The reply's raw reason, kept as a tooltip rather than printed. */
     reason?: string | null;
     /** The surface's own failure text when the cause is neither a missing CLI nor a missing index. */
@@ -75,9 +81,7 @@
   let building = $state(false);
   let buildError = $state<string | null>(null);
 
-  const known = $derived<GraphReading | null>(
-    graph ? (graph.available ? "available" : "unavailable") : null,
-  );
+  const known = $derived<GraphReading | null>(graph ? graphReadingOf(graph) : null);
   const reading = $derived<GraphReading | null>(
     known ?? (probed && probed.repo === repoPath ? probed.reading : null),
   );
@@ -105,7 +109,7 @@
   // is read only when the graph is actually unavailable, and once for every
   // notice (a failed read is not retried from here).
   $effect(() => {
-    if (reading === "unavailable" && $toolsStatus === null) void ensureToolsStatus();
+    if ((reading === "unavailable" || reading === "old_format") && $toolsStatus === null) void ensureToolsStatus();
   });
 
   async function setup() {
@@ -116,6 +120,7 @@
   async function build() {
     const repo = repoPath;
     if (!repo || building) return;
+    const rebuilding = gap === "old_format";
     building = true;
     buildError = null;
     try {
@@ -126,6 +131,11 @@
         return;
       }
       forgetGraphReading(repo);
+      // The build runs the installed tool, which may itself be the older one.
+      if (rebuilding && (await rebuildLeftItOlder(repo))) {
+        if (repo === repoPath) buildError = STILL_OLDER_AFTER_REBUILD;
+        return;
+      }
       if (graph === null) await probe(repo);
       onBuilt?.();
     } finally {
@@ -134,7 +144,7 @@
   }
 </script>
 
-{#if gap === "cli_missing" || gap === "no_index"}
+{#if gap === "cli_missing" || gap === "no_index" || gap === "old_format"}
   <div
     class="gp-notice flex flex-wrap items-center gap-2 {inset ? 'mx-2.5 mt-0 mb-2' : 'mx-0'}"
     data-tone="warn"
@@ -147,10 +157,12 @@
       <p class="text-textPrimary">
         {gap === "cli_missing"
           ? "The code map tool is not installed."
-          : "This repository has no code map yet."}
+          : gap === "old_format"
+            ? "The code map was built by an older version."
+            : "This repository has no code map yet."}
       </p>
       <p class="text-meta text-textMuted">
-        {gap === "cli_missing" ? "Set it up" : "Build the index"} to get {feature}.
+        {gap === "cli_missing" ? "Set it up" : gap === "old_format" ? "Rebuild it" : "Build the index"} to get {feature}.
       </p>
       {#if buildError}
         <p class="text-meta text-danger" role="alert">{buildError}</p>
@@ -165,17 +177,31 @@
         type="button"
         class="gp-btn shrink-0 text-meta px-2 py-0.5"
         disabled={building || !repoPath || blockedReason != null}
-        title={blockedReason ?? "Build the code map index"}
+        title={blockedReason ?? (gap === "old_format" ? "Rebuild the code map index" : "Build the code map index")}
         aria-busy={building}
         onclick={() => void build()}
       >
         {#if building}
           <Loader2 size={12} class="animate-spin inline-block align-[-2px]" aria-hidden="true" /> Building…
+        {:else if gap === "old_format"}
+          Rebuild
         {:else}
           Build index
         {/if}
       </button>
     {/if}
+  </div>
+{:else if gap === "new_format"}
+  <div
+    class="gp-notice {inset ? 'mx-2.5 mt-0 mb-2' : 'mx-0'}"
+    data-tone="warn"
+    data-testid="missing-tool-notice"
+    data-gap={gap}
+    role="status"
+    title={reasonTitle}
+  >
+    <p class="text-textPrimary">The code map was built by a newer version.</p>
+    <p class="text-meta text-textMuted">Update the code map tool or Waylode to get {feature}.</p>
   </div>
 {:else if (gap === "other" || gap === null) && otherText}
   <div class="gp-notice mx-0 mt-0 flex min-w-0 flex-wrap items-center gap-2" data-tone="warn" data-testid="missing-tool-other" role="status" title={reasonTitle}>

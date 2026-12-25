@@ -13,6 +13,7 @@
 mod common;
 
 use common::{interleave, Case, Report, Sample};
+#[cfg(unix)]
 use std::time::Duration;
 use waylode_lib::ai::{self, discovery};
 use waylode_lib::harness::manvi_use::ManviStatus;
@@ -20,6 +21,7 @@ use waylode_lib::harness::HarnessStatus;
 
 const ROUNDS: usize = 9;
 const WARMUP: usize = 2;
+#[cfg(unix)]
 const REPEAT_CALLS: usize = 5;
 
 fn bench_ai_status_ab(rounds: usize, warmup: usize) -> Vec<common::Row> {

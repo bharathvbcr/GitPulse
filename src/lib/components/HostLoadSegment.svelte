@@ -3,6 +3,7 @@
 
 <script lang="ts">
   import { tick } from "svelte";
+  import { get } from "svelte/store";
   import Battery from "@lucide/svelte/icons/battery";
   import Cpu from "@lucide/svelte/icons/cpu";
   import Gauge from "@lucide/svelte/icons/gauge";
@@ -28,6 +29,7 @@
     hostLoadPulse,
     hostLoadStatus,
     retainHostLoadHistory,
+    type HostLoadPulse,
   } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
   import { repoStore } from "../stores/repoStore";
@@ -49,11 +51,22 @@
 
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let openHealthBtnEl = $state<HTMLButtonElement | null>(null);
+  let openHistory = $state<readonly HostLoadPulse[] | null>(null);
+
+  $effect(() => {
+    if (!open) {
+      openHistory = null;
+      return;
+    }
+    return hostLoadHistory.subscribe((items) => {
+      openHistory = items;
+    });
+  });
 
   let bar = $derived(bottomBarMetrics($hostLoadPulse, detail, reliefChipInput($hostRelief)));
   let panelModel = $derived(
     open && bar.visible && $hostLoadPulse
-      ? popoverDetailModel($hostLoadPulse, $hostLoadStatus, $hostLoadHistory)
+      ? popoverDetailModel($hostLoadPulse, $hostLoadStatus, openHistory ?? get(hostLoadHistory))
       : null,
   );
 

@@ -390,6 +390,8 @@ fn advise_only_rows_speak_only_on_a_host_already_under_load_and_never_refuse() {
     assert!(context(&judged("grep -r foo .", &g)).contains("21 GiB"));
 }
 
+/// The harness notice is what an unanswered command gets up to
+/// `UNJUDGED_COMMAND_MAX_BYTES`, as here; above it the gate refuses of itself.
 #[test]
 fn a_load_refusal_survives_the_harness_budget_expiring() {
     let dir = tempfile::tempdir().unwrap();

@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { preflightForMerge } from "./mergePreflight";
   import Checkbox from "../Checkbox.svelte";
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
@@ -29,6 +30,7 @@
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
     describePrWorktree,
+    mapReviewCommentsToGitHub,
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
@@ -46,7 +48,11 @@
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
-    dispatchReviewCommentsToAgent,
+    NO_REVIEW_COMMENT_SEND_PROGRESS,
+    partitionReviewCommentsForAgent,
+    planReviewCommentSend,
+    reviewSendProgressStore,
+    sendReviewQueue,
     reviewCommentsStore,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
@@ -450,11 +456,17 @@
     if (busy) return;
     busy = true;
     actionError = null;
+    const submittedInline = action.kind === "review" && (action.comments?.length ?? 0) > 0;
+    const scopeAtSubmit = reviewScopeKey;
     try {
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return;
       if (action.kind === "review") {
         composerDraftStore.delete(reviewDraftKey);
+        if (submittedInline) {
+          reviewCommentsStore.clearScope(scopeAtSubmit);
+          showFilesReviewForm = false;
+        }
       }
       reviewBody = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
@@ -462,9 +474,14 @@
       // effect's teardown then cancels this read, so it is not wasted work.
       await load();
     } catch (error) {
-      actionError = action.kind === "merge"
+      const baseError = action.kind === "merge"
         ? failure("merge", `#${number}`, error)
         : failure("submit", "the review", error);
+      if (submittedInline) {
+        actionError = `${baseError} Local inline comments were kept. If the pull request has changed, refresh its diff and try again.`;
+      } else {
+        actionError = baseError;
+      }
     } finally {
       busy = false;
     }
@@ -498,28 +515,39 @@
     }
   }
 
-  function review(verdict: PrReviewVerdict) {
-    void run({ kind: "review", number, verdict, body: reviewBody }, "Review submitted.");
+  function review(verdict: PrReviewVerdict, includeInline = includeInlineComments) {
+    const attachInline = includeInline && prComments.length > 0 && Boolean(detail?.head_oid);
+    const comments = attachInline ? mapReviewCommentsToGitHub(prComments) : undefined;
+    void run(
+      {
+        kind: "review",
+        number,
+        verdict,
+        body: reviewBody,
+        ...(attachInline && detail ? { commit_id: detail.head_oid, comments } : {}),
+      },
+      "Review submitted.",
+    );
   }
 
   async function merge() {
     if (!detail || busy) return;
     actionError = null;
-    let latestPreflight = preflight;
-    if (!latestPreflight) {
-      latestPreflight = await loadPreflight();
-      // No report and no error means another read (an in-place reload for a
-      // moved listing) superseded this one: that is "not checked yet", not
-      // "not blocked". Ask once more, and stop if it is superseded again.
-      if (!latestPreflight && !preflightError) latestPreflight = await loadPreflight();
-      if (!latestPreflight && !preflightError) {
-        actionError = "The preflight check was still being refreshed. Try Merge again.";
-        return;
-      }
+    const checked = await preflightForMerge({
+      current: () => (detail ? { repoPath, number, headOid: detail.head_oid } : null),
+      loaded: preflight,
+      load: loadPreflight,
+      failed: () => preflightError !== null,
+    });
+    if (busy) return;
+    if (!checked.ok) {
+      actionError = checked.reason;
+      return;
     }
+    const { target, report: latestPreflight } = checked;
     const hasConflict = latestPreflight?.mergeability.state === "conflict";
     const hasStaleHead =
-      Boolean(latestPreflight?.head_oid) && latestPreflight?.head_oid !== detail.head_oid;
+      Boolean(latestPreflight?.head_oid) && latestPreflight?.head_oid !== target.headOid;
     const isBlocked =
       latestPreflight?.verdict === "blocked" ||
       hasConflict ||
@@ -528,7 +556,7 @@
       latestPreflight?.ci_note.status === "failed";
     if (isBlocked && !overridePreflight) {
       if (hasStaleHead) {
-        actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(detail.head_oid)}). Refresh the PR or check "Override preflight".`;
+        actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(target.headOid)}). Refresh the PR or check "Override preflight".`;
       } else if (latestPreflight?.blockers.length) {
         actionError = `Preflight blocked merge: ${latestPreflight.blockers.join("; ")}. Resolve blockers or check "Override preflight".`;
       } else {
@@ -540,14 +568,14 @@
     void run(
       {
         kind: "merge",
-        number,
+        number: target.number,
         method: mergeMethod,
         delete_branch: deleteBranch,
-        head_oid: detail.head_oid,
+        head_oid: target.headOid,
         override_preflight: overridePreflight,
         ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
       },
-      `Merged #${number}.`,
+      `Merged #${target.number}.`,
     );
   }
   let activeTab = $state<"overview" | "files">("overview");
@@ -555,8 +583,11 @@
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
-  let loadedDiffKey = "";
+  let loadedDiffKey = $state("");
   let sendingComments = $state(false);
+  let showFilesReviewForm = $state(false);
+  let filesReviewVerdict = $state<PrReviewVerdict>("comment");
+  let includeInlineComments = $state(true);
   let triage = $state<PrTriageReport | null>(null);
   let triageLoading = $state(false);
   let triageError = $state<string | null>(null);
@@ -597,6 +628,14 @@
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const hasAttachedInline = $derived(prComments.length > 0 && includeInlineComments && Boolean(detail?.head_oid));
+  // A queue too large for one agent message goes one batch per send. Progress is
+  // kept per comment, not as a batch index, so removing or editing a comment
+  // between sends cannot make another one skip its turn.
+  const prSendPlan = $derived(planReviewCommentSend(prComments, reviewScopeKey, $reviewSendProgressStore[reviewScopeKey] ?? NO_REVIEW_COMMENT_SEND_PROGRESS));
+  const prBatch = $derived(
+    partitionReviewCommentsForAgent(prSendPlan.pending, { prNumber: number, alreadySent: prSendPlan.alreadySent })[0],
+  );
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -610,21 +649,15 @@
     if (prComments.length === 0 || sendingComments) return;
     sendingComments = true;
     try {
-      const res = await dispatchReviewCommentsToAgent(
+      const outcome = await sendReviewQueue(
         prComments,
-        { target, checkout: repoPath, prNumber: number },
+        { scopeKey: reviewScopeKey, target, checkout: repoPath, prNumber: number },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text) => composeMaviThread(text),
+          sendToMavi: (text, onSent) => composeMaviThread(text, { onSent }),
         },
       );
-      if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${prComments.length} review comment${prComments.length === 1 ? "" : "s"}.`
-            : `Sent ${prComments.length} review comment${prComments.length === 1 ? "" : "s"} to agent.`,
-        );
-      }
+      if (outcome) toastStore[outcome.kind](outcome.message);
     } finally {
       sendingComments = false;
     }
@@ -642,7 +675,9 @@
       const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
       if (guard.isLive()) {
         diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        // The head this was asked for. If the detail reloaded onto a newer one
+        // meanwhile, the keys differ and the effect below reads the diff again.
+        loadedDiffKey = key;
         if ((!triage || triage.diff.source === "empty") && next.patch) {
           void refreshTriage();
         }
@@ -664,6 +699,8 @@
     diffGuard?.cancel();
     triageGuard?.cancel();
     activeTab = "overview";
+    showFilesReviewForm = false;
+    includeInlineComments = true;
     diff = null;
     diffLoading = false;
     diffError = null;
@@ -751,40 +788,131 @@
         </div>
       {:else if diff}
         {#if prComments.length > 0}
-          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
-            <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
-            </span>
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="primary"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments"
-              onclick={() => void sendPrCommentsToAgent("terminal")}
-            >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
-            </button>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments-mavi"
-              onclick={() => void sendPrCommentsToAgent("mavi")}
-            >
-              Send to Mavi
-            </button>
-            <button
-              type="button"
-              class="gp-btn ml-auto"
-              data-variant="ghost"
-              data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-            >
-              Clear
-            </button>
+          <div class="rounded-lg border border-accent/35 bg-accent/10 overflow-hidden text-micro" data-testid="pr-review-comments-bar">
+            <div class="flex flex-wrap items-center gap-2 px-2.5 py-1.5">
+              <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
+                {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+              </span>
+              {#if open}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="primary"
+                  data-size="sm"
+                  disabled={busy || locked}
+                  aria-expanded={showFilesReviewForm}
+                  data-testid="pr-open-github-review"
+                  onclick={() => (showFilesReviewForm = !showFilesReviewForm)}
+                >
+                  Submit review to GitHub
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant={open ? undefined : "primary"}
+                data-size="sm"
+                disabled={sendingComments}
+                data-testid="pr-send-review-comments"
+                onclick={() => void sendPrCommentsToAgent("terminal")}
+              >
+                {#if prBatch && prBatch.batchCount > 1}
+                  Send batch {prBatch.batchIndex + 1} of {prBatch.batchCount} ({prBatch.comments.length} of {prSendPlan.pending.length} unsent review comments) to agent
+                {:else}
+                  Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+                {/if}
+              </button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={sendingComments}
+                data-testid="pr-send-review-comments-mavi"
+                onclick={() => void sendPrCommentsToAgent("mavi")}
+              >
+                Send to Mavi
+              </button>
+              <button
+                type="button"
+                class="gp-btn ml-auto"
+                data-variant="ghost"
+                data-size="sm"
+                onclick={() => {
+                  reviewCommentsStore.clearScope(reviewScopeKey);
+                  showFilesReviewForm = false;
+                }}
+              >
+                Clear
+              </button>
+            </div>
+            {#if open && showFilesReviewForm}
+              <div class="bg-surface/60 p-2.5 space-y-2" data-testid="pr-files-review-form">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="gp-segmented inline-flex p-0.5!" role="group" aria-label="Review verdict">
+                    <button
+                      type="button"
+                      class="gp-seg-btn px-2! text-micro"
+                      aria-pressed={filesReviewVerdict === "comment"}
+                      data-active={filesReviewVerdict === "comment" ? "true" : "false"}
+                      onclick={() => (filesReviewVerdict = "comment")}
+                    >
+                      Comment
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-seg-btn px-2! text-micro"
+                      aria-pressed={filesReviewVerdict === "approve"}
+                      data-active={filesReviewVerdict === "approve" ? "true" : "false"}
+                      onclick={() => (filesReviewVerdict = "approve")}
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-seg-btn px-2! text-micro"
+                      aria-pressed={filesReviewVerdict === "request_changes"}
+                      data-active={filesReviewVerdict === "request_changes" ? "true" : "false"}
+                      onclick={() => (filesReviewVerdict = "request_changes")}
+                    >
+                      Request changes
+                    </button>
+                  </div>
+                  <span class="font-mono text-meta text-textMuted">
+                    Pinned to {shortHash(detail.head_oid)}
+                  </span>
+                </div>
+                <textarea
+                  class="gp-field-multi w-full min-h-14 font-sans"
+                  placeholder="Optional review summary…"
+                  aria-label="Review summary for #{number}"
+                  bind:value={reviewBody}
+                  disabled={busy || locked}
+                ></textarea>
+                <div class="flex items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    disabled={busy}
+                    onclick={() => (showFilesReviewForm = false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    disabled={busy || locked}
+                    data-testid="pr-submit-batched-review"
+                    onclick={() => review(filesReviewVerdict, true)}
+                  >
+                    Submit review ({prComments.length} inline comment{prComments.length === 1 ? "" : "s"})
+                  </button>
+                </div>
+              </div>
+            {/if}
           </div>
         {/if}
         <UnifiedPatchView
@@ -1117,17 +1245,36 @@
 
     {#if open}
       <div class="space-y-1.5">
+        {#if prComments.length > 0}
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-overview-inline-notice">
+            <span class="text-textPrimary">
+              <span class="font-medium">{prComments.length} pending inline comment{prComments.length === 1 ? "" : "s"}</span>
+              <span class="font-mono text-textMuted"> on {shortHash(detail.head_oid)}</span>
+            </span>
+            <label class="flex items-center gap-1.5 text-meta text-textPrimary">
+              <Checkbox
+                ariaLabel="Include pending inline comments in review"
+                checked={includeInlineComments}
+                disabled={busy || locked}
+                onchange={(next) => (includeInlineComments = next)}
+              />
+              Include in review
+            </label>
+          </div>
+        {/if}
         <textarea
           class="gp-field-multi w-full min-h-16 font-sans"
-          placeholder="Review comment (required to comment or request changes)"
+          placeholder={hasAttachedInline
+            ? "Review summary (optional when inline comments are attached)"
+            : "Review comment (required to comment or request changes)"}
           aria-label="Review comment for #{number}"
           bind:value={reviewBody}
           disabled={busy || locked}
         ></textarea>
         <div class="flex flex-wrap gap-1.5">
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || (!reviewBody.trim() && !hasAttachedInline)} onclick={() => review("comment")}>Comment…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || (!reviewBody.trim() && !hasAttachedInline)} onclick={() => review("request_changes")}>Request changes…</button>
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-2 pt-3">

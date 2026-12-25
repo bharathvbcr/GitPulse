@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { boardNotBroughtOver, onceBroughtOver, retryBringingOver } from "../workbench/boardAdoption";
   import { createFrameScheduler } from "../motion/frameScheduler";
   import { crossfade, fly } from "svelte/transition";
   import { backdropFade, backdropFadeOut, liquidSelection } from "../ui/transitions";
@@ -73,12 +74,12 @@
   import { linkTaskToIssue, MAX_TASK_ISSUE_BATCH, prepareTaskIssues, runTaskIssues, summarizeTaskIssues, taskIssuesConfirmation, type TaskIssueResult, type TaskIssueTarget } from "../workbench/taskIssue";
   import { askConfirm } from "../stores/modalStore";
   import { openExternal } from "../desktop/openExternal";
-  import { cardMatchesQuery, dueRangeFilter, parseTaskQuery, queryChips, queryControlValue, queryHas, removeQueryTerm, repositoryMatches, setQueryControl, toggleQueryTerm, QUERY_HELP, type QueryContext, type SuggestionSources } from "../workbench/taskQuery";
+  import { cardMatchesQuery, controlFilter, relaxations, dueRangeFilter, facetToQuery, mergeFilters, parseTaskQuery, queryChips, queryControlValue, queryHas, removeQueryTerm, repositoryMatches, setQueryControl, toggleQueryTerm, QUERY_HELP, type QueryContext, type SuggestionSources } from "../workbench/taskQuery";
   import { describeMatch, searchCards, type RankContext, type RankedCard, type SearchOrder } from "../workbench/taskRank";
-  import { CANDIDATE_PAGE, MAX_CANDIDATES, bucketByStatus, canLoadMore, candidatesComplete, describeSearch, nextCandidates, planSearch, readAllCandidates, reloadCandidates, type CandidateRead, type CandidateSet, type SearchPlan } from "../workbench/taskSearchPlan";
+  import { CANDIDATE_PAGE, MAX_CANDIDATES, bucketByStatus, canLoadMore, candidatesComplete, describeSearch, nextCandidates, planSearch, readAllCandidates, reloadCandidates, retextCandidates, textMatched, type CandidateRead, type CandidateSet, type SearchPlan } from "../workbench/taskSearchPlan";
   import PageHeader from "./PageHeader.svelte";
   import TaskSearchField from "./TaskSearchField.svelte";
-  import { applyOrganizedPriority, cardChrome, cardMatchesFacet, collectFacetOptions, emptyFacet, facetActive, allLoadedCards, priorityLabel, priorityOrderNote, reorderPlan, partitionLanes, listRows, sortByPriority, type TaskFacet, type TaskLane } from "../workbench/taskOrganize";
+  import { applyOrganizedPriority, cardChrome, collectFacetOptions, emptyFacet, facetActive, allLoadedCards, priorityLabel, priorityOrderNote, reorderPlan, partitionLanes, listRows, sortByPriority, type TaskLane } from "../workbench/taskOrganize";
   import { plural } from "../format";
   import { archiveAction, archivable, archiveControl, archiveRefusal, archiveSkipped, archiveState } from "../workbench/taskArchive";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -178,6 +179,8 @@
   /** DAG dependency readiness for loaded cards (`items.readiness`). */
   let readiness = $state<ReadonlyMap<string, ReadinessCheck>>(new Map());
   let search = $state(""); let initialized = $state(false); let loading = $state(false);
+  /** The host is copying the board of an earlier version; or it could not. */
+  let bringingOver = $state(false), notBroughtOver = $state(false);
   let error = $state(""); let catalogError = $state(""); let liveNotice = $state(""); let announce = $state("");
   let taskTabs = $state<TaskTabState>(emptyTaskTabs());
   let session = $state<{ tabId: string; pane: string; value: Task | null; status?: TaskStatus; seed?: Partial<TaskDraft> } | null>(null);
@@ -203,6 +206,8 @@
   let loadedKey = $state("");
   /** The scope the loaded columns were read for, whatever the search was. */
   let loadedScope = $state("");
+  /** The read scope the search's candidates hold every loaded task of (`SearchPlan.broadKey`), "" while browsing: a new word on it keeps them. */
+  let loadedBroadKey = "";
   let unreadError = $state("");
   let unreadRevision = 0, initializationRevision = 0, openingRevision = 0, catalogRevision = 0;
   // ---- Search (`taskQuery.ts`, `taskRank.ts`, `taskSearchPlan.ts`) --------
@@ -221,8 +226,37 @@
   const rangeControl = $derived(queryControlValue(parsedQuery, "due-range"));
   const rangeEnds = $derived<[string, string]>(rangeControl ? (rangeControl.split("..") as [string, string]) : ["", ""]);
   const setDueRange = (from: string, to: string) => { search = setQueryControl(search, "due-range", dueRangeFilter(from, to)); };
-  /** The Filters bar's choices: applied with the search's filters by `cardVisible`, kept by saved views. */
-  let facet = $state<TaskFacet>(emptyFacet());
+  /**
+   * The Filters bar's selects, each the search's one term of its key (`""`
+   * none, null several or an exclusion: the select is then disabled and the
+   * search keeps the say). They write through `setControl`; there is no
+   * second filter state for a chip or a saved view to disagree with.
+   */
+  const controls = $derived({
+    priority: queryControlValue(parsedQuery, "priority"),
+    kind: queryControlValue(parsedQuery, "kind"),
+    owner: queryControlValue(parsedQuery, "owner"),
+    label: queryControlValue(parsedQuery, "label"),
+    severity: queryControlValue(parsedQuery, "severity"),
+    due: queryControlValue(parsedQuery, "due"),
+    repo: queryControlValue(parsedQuery, "repo"),
+  });
+  type SelectControl = keyof typeof controls;
+  const SEVERAL = "The search holds several of these, or an exclusion; change them there.";
+  /** A select's value: "all" for no filter, "" for none (`owner:none`), the term's value, or "several". */
+  function selectValue(control: SelectControl): string {
+    const value = controls[control];
+    return value === null ? "several" : value === "" ? "all" : value === "none" && control !== "due" ? "" : value;
+  }
+  function setControl(control: SelectControl, value: string) {
+    const filter = value === "all" || value === "several" ? "" : value === "" ? `${control}:none` : controlFilter(control, value);
+    search = setQueryControl(search, control, filter);
+  }
+  /** A value the search holds that the select's loaded options do not, so it never shows blank. */
+  function heldExtra(control: SelectControl, offered: readonly string[]): string | null {
+    const value = selectValue(control);
+    return value === "all" || value === "several" || value === "" || offered.includes(value) ? null : value;
+  }
   // ---- Hidden repositories (`taskHiddenRepositories.ts`) ------------------
   // A reader preference: the global and workspace boards leave out the tasks
   // whose primary repository is hidden, and say how many they left out.
@@ -240,9 +274,9 @@
    * re-filters what is loaded without a request. Hiding a repository does the
    * same: a column page would count tasks the board cannot show.
    */
-  const plan = $derived(planSearch(scope, parsedQuery, facet, repositories, repositoryCursor === null, hidingRepositories));
+  const plan = $derived(planSearch(scope, parsedQuery, repositories, repositoryCursor === null, hidingRepositories));
   /** A repository the reader narrowed the board to; its tasks show even while it is hidden. */
-  const narrowedTo = $derived(plan.scope.kind === "repository" ? plan.scope.id : facet.repository !== "all" ? facet.repository : null);
+  const narrowedTo = $derived(plan.scope.kind === "repository" ? plan.scope.id : repositories.find((repo) => repo.id.toLowerCase() === controls.repo)?.id ?? null);
   function hiddenHere(card: TaskCard): boolean {
     return hidingRepositories && hiddenByRepository(card, hiddenRepositorySet, narrowedTo);
   }
@@ -286,10 +320,9 @@
   // A deletion waiting out its undo window is already gone from the board:
   // its cards, its counts and anything a selection could act on.
   const displayColumns = $derived(loadedKey === boardKey || provisional ? (pendingDelete ? removeFromColumns(columns, pendingDelete.ids) : columns) : {});
-  // `JSON.stringify(facet)`, not `facet`: the Filters selects write a field in
-  // place, which reading the object alone does not track, so a filter change
-  // used to leave a selection it had hidden — for a bulk Delete to act on.
-  $effect(() => { boardKey; JSON.stringify(facet); search; selected = new Set(); selectionAnchor = null; menu = null; });
+  // Every filter, the Filters selects included, is the search: a change to it
+  // drops a selection it may have hidden, for a bulk Delete to act on.
+  $effect(() => { boardKey; search; selected = new Set(); selectionAnchor = null; menu = null; });
   // An undo offer belongs to the board it was made on. A pending deletion is
   // not withdrawn by a scope change: it is still the reader's to undo.
   $effect(() => { JSON.stringify(scope); untrack(() => offerUndo(null)); });
@@ -557,13 +590,20 @@
   const facetOptions = $derived(collectFacetOptions(loadedCards));
   /**
    * The repository filter's choices, by name; an id the catalog has not
-   * loaded shows as itself. The chosen one stays listed even when no loaded
-   * card links it, so the select never shows a blank for an active filter.
+   * loaded shows as itself. A `repo:` the loaded cards do not link is still
+   * listed (`heldExtra`), so the select never shows a blank for an active filter.
    */
-  const facetRepositories = $derived([...new Set([...facetOptions.repositories, ...(facet.repository === "all" ? [] : [facet.repository])])]
-    .map((id) => ({ id, name: repositoryById.get(id)?.name ?? id }))
+  const facetRepositories = $derived(facetOptions.repositories
+    .map((id) => ({ id, value: id.toLowerCase(), name: repositoryById.get(id)?.name ?? id }))
     .sort((a, b) => a.name.localeCompare(b.name)));
-  const filtering = $derived(facetActive(facet) || search.trim().length > 0);
+  /** The selects' choices from the loaded cards, valued as the search reads them (folded, lower case). */
+  const selectOptions = $derived({
+    kind: facetOptions.kinds.map((name) => ({ value: name.trim().toLowerCase(), name })),
+    owner: facetOptions.owners.map((name) => ({ value: name.trim().toLowerCase(), name })),
+    label: facetOptions.labels.map((name) => ({ value: name.trim().toLowerCase(), name })),
+    severity: facetOptions.severities.map((name) => ({ value: name.trim().toLowerCase(), name })),
+  });
+  const filtering = $derived(search.trim().length > 0);
   // Layout, density, hidden columns and card chips are reader preferences the
   // profile remembers; the header and the View menu write them back.
   const layout = $derived.by(surface.derive(() => $interfaceStore.taskLayout));
@@ -743,7 +783,8 @@
       order: boardSort,
       hiddenColumns: [...hiddenColumns],
       cardFields: [...$interfaceStore.taskCardFields],
-      facet: { ...facet },
+      // The Filters selects are the search; `facet` only carries old views in (`applyView`).
+      facet: emptyFacet(),
       search,
     })),
   );
@@ -758,8 +799,9 @@
   /** Put a saved view back: the layout preferences, then this board's filters. */
   function applyView(view: SavedTaskView) {
     interfaceStore.applyTaskView(view);
-    facet = { ...view.facet };
-    search = view.search;
+    // A view saved while the selects kept their own state brings its choices
+    // back as the filters they always were.
+    search = mergeFilters(view.search, facetToQuery(view.facet));
     if (facetActive(view.facet)) showFilters = true;
     announce = `Showing the saved view ${view.name}`;
   }
@@ -777,7 +819,7 @@
   const queryContext = $derived<QueryContext>({ repository: (id) => repositoryById.get(id), nowSec: now });
   /** The Filters bar and the search box's filters: what the words are ranked over. */
   function filtersHold(card: TaskCard): boolean {
-    return !hiddenHere(card) && cardMatchesFacet(card, facet, now) && cardMatchesQuery(card, parsedQuery, queryContext);
+    return !hiddenHere(card) && cardMatchesQuery(card, parsedQuery, queryContext);
   }
   /** Relevance reorders only a search with words; filters alone keep board order. */
   const order = $derived<SearchOrder>(searching && parsedQuery.words ? sort : "board");
@@ -790,8 +832,8 @@
   // Description hits belong to the word they were read for: never credited
   // to a new word while its own read is in flight.
   const rankContext = $derived.by<RankContext>(() => {
-    const hits = loadedKey === boardKey ? candidates?.textHits : undefined, word = plan.word;
-    return { repoName, storeMatched: (id, typed) => word !== null && hits !== undefined && hits.has(id) && typed.startsWith(word) };
+    const set = loadedKey === boardKey ? candidates : null;
+    return { repoName, storeMatched: (id, typed) => set !== null && textMatched(set, id, typed) };
   });
   /** The words ranked over the loaded cards the filters pass; null without words. */
   const ranking = $derived(searching && parsedQuery.words && (loadedKey === boardKey || provisional)
@@ -827,12 +869,24 @@
     return searching ? visibleIn(status).length : displayColumns[status]?.total ?? 0;
   }
   const total = $derived(searching ? visibleCount : STATUSES.reduce((sum, status) => sum + (displayColumns[status]?.total ?? 0), 0));
+  /**
+   * When filters leave nothing on screen: each filter taken out on its own,
+   * with how many tasks the board would then show — counted the way the
+   * board counts (`filtersHold`, then the words unrelaxed) over what is loaded.
+   */
+  const relaxationsShown = $derived.by(() => {
+    if (!searching || provisional || !candidates || loadedKey !== boardKey || visibleCount > 0) return [];
+    return relaxations(search, (next) => {
+      const passing = loadedCards.filter((card) => !hiddenHere(card) && cardMatchesQuery(card, next, queryContext));
+      return next.words ? searchCards(passing, next.words, rankContext, { order: "board", relax: false }).cards.length : passing.length;
+    });
+  });
   /** The coverage line: what a search read, matched and ranked, and whether it is partial. */
   const searchReport = $derived.by(() => {
     if (!searching) return null;
     if (provisional) return "Searching every task on this board…";
     if (!candidates || loadedKey !== boardKey) return null;
-    return describeSearch({ matched: visibleCount, set: candidates, word: plan.word, relaxed: ranking?.relaxed ?? false, ranked: order === "relevance" });
+    return describeSearch({ matched: visibleCount, set: candidates, words: plan.words, phraseWords: plan.phraseWords, relaxed: ranking?.relaxed ?? false, ranked: order === "relevance" });
   });
   /** The search's own Load more and Load all: offered where the automatic read (`fillBoard`) stopped short, not while it runs. */
   const moreCandidates = $derived(!filling && searching && candidates !== null && loadedKey === boardKey && canLoadMore(candidates));
@@ -843,12 +897,28 @@
     return { tasks, line: hiddenRepositoryNote({ tasks, repositories: hiddenRepositories.length, complete: candidatesComplete(candidates) }, hiddenRepositoryLabels) };
   });
   /** Completions for the search box: the loaded values, and every registered repository. */
+  /** How many loaded tasks hold each value, by key and folded value, for the completions' counts. */
+  const valueCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    const add = (key: string, value: string | null | undefined) => {
+      const folded = value?.trim().toLowerCase();
+      if (folded) counts.set(`${key}\u0000${folded}`, (counts.get(`${key}\u0000${folded}`) ?? 0) + 1);
+    };
+    for (const card of loadedCards) {
+      if (hiddenHere(card)) continue;
+      add("kind", card.kind); add("owner", card.owner); add("severity", card.severity);
+      for (const label of new Set(card.labels.map((entry) => entry.trim().toLowerCase()))) add("label", label);
+      for (const name of new Set(card.repository_ids.map((id) => repositoryById.get(id)?.name.toLowerCase()))) add("repo", name);
+    }
+    return counts;
+  });
   const suggestionSources = $derived.by<SuggestionSources>(() => ({
     kind: facetOptions.kinds,
     owner: facetOptions.owners,
     label: facetOptions.labels,
     severity: [...new Set(loadedCards.map((card) => card.severity?.trim() ?? "").filter(Boolean))].sort((a, b) => a.localeCompare(b)),
     repo: scope.kind === "repository" ? [] : repositories.map((repo) => repo.name),
+    count: (key, value) => valueCounts.get(`${key}\u0000${value.trim().toLowerCase()}`) ?? 0,
   }));
 
   /**
@@ -916,14 +986,19 @@
         // One status-less candidate set, filtered and ranked here, and one
         // full-text read for the word descriptions may hold (`taskSearchPlan.ts`),
         // each re-read as far as the reader had loaded it.
+        // A new word on the same read scope asks only for the word (`retextCandidates`):
+        // the scope's tasks stay as loaded instead of shrinking to one page.
+        const read: CandidateRead = (query, cursor) => listTasks(current.scope, null, query, cursor, CANDIDATE_PAGE, BOARD);
+        const broadKey = JSON.stringify([target, current.broadKey]);
         const kept = candidates !== null && loadedKey === key ? candidates : null;
+        const retext = kept === null && candidates !== null && loadedBroadKey === broadKey ? candidates : null;
         const [set, archive] = await Promise.all([
-          reloadCandidates((query, cursor) => listTasks(current.scope, null, query, cursor, CANDIDATE_PAGE, BOARD), current.word, kept),
+          retext ? retextCandidates(retext, current.words, read) : reloadCandidates(read, current.words, kept),
           archived,
         ]);
         if (stale()) return "gave way";
         const pages = bucketByStatus(set.cards);
-        candidates = set; columns = keepUnchanged(pages); loadedKey = key; loadedScope = JSON.stringify(target); archivedCount = archive.total;
+        candidates = set; columns = keepUnchanged(pages); loadedKey = key; loadedBroadKey = broadKey; loadedScope = JSON.stringify(target); archivedCount = archive.total;
         // A hidden repository's tasks are not this board's work in progress.
         if (candidatesComplete(set) && JSON.stringify(current.scope) === JSON.stringify(target)) inProgressCount = (pages.in_progress?.items ?? []).filter((card) => !hiddenHere(card)).length;
         keepSelected(pages);
@@ -948,7 +1023,7 @@
       ]);
       if (stale()) return "gave way";
       const read = Object.fromEntries(pages);
-      columns = keepUnchanged(read); candidates = null; loadedKey = key; loadedScope = JSON.stringify(target); archivedCount = archive.total;
+      columns = keepUnchanged(read); candidates = null; loadedKey = key; loadedBroadKey = ""; loadedScope = JSON.stringify(target); archivedCount = archive.total;
       inProgressCount = columns.in_progress?.total ?? 0;
       keepSelected(read);
       settled(quiet);
@@ -1015,7 +1090,7 @@
         let shown = candidates;
         if (!shown) return;
         const read: CandidateRead = (query, cursor) => listTasks(current.scope, null, query, cursor, CANDIDATE_PAGE, BOARD);
-        await readAllCandidates(shown, current.word, read, (next) => {
+        await readAllCandidates(shown, current.words, read, (next) => {
           // Only over the set it read from: a reload or a Load more that replaced it wins.
           if (!live() || candidates !== shown) return false;
           candidates = shown = next; columns = bucketByStatus(next.cards);
@@ -1068,12 +1143,13 @@
    * shown, never drawn as "no verdicts": a card that was verified and failed
    * must not look like one nobody checked.
    */
-  async function loadVerdicts(ids: string[], generation: number) {
+  async function loadVerdicts(ids: string[], generation: number, ticket: number) {
+    const current = () => generation === revision && ticket === cardTicket && !disposed;
     try {
       const read = await getBoardVerdicts(ids);
-      if (generation === revision && !disposed) { if (!sameVerdicts(verdicts, read)) verdicts = read; verdictError = ""; verdictGrace.succeeded(); held.verdicts = null; }
+      if (current()) { if (!sameVerdicts(verdicts, read)) verdicts = read; verdictError = ""; verdictGrace.succeeded(); held.verdicts = null; }
     } catch (cause) {
-      if (generation !== revision || disposed) return;
+      if (!current()) return;
       // A busy refusal keeps the chips on screen for a bounded grace (`busyGrace.ts`); anything else clears them and says so.
       const holding = verdictGrace.failed(cause);
       held.verdicts = verdictGrace.held();
@@ -1086,36 +1162,39 @@
    * failure is shown, never drawn as "no subtasks": a parent with open
    * subtasks must not look like a task with none.
    */
-  async function loadLineage(ids: string[], generation: number) {
+  async function loadLineage(ids: string[], generation: number, ticket: number) {
+    const current = () => generation === revision && ticket === cardTicket && !disposed;
     try {
       const read = await getBoardLineage(ids);
-      if (generation === revision && !disposed) { if (!sameLineage(lineage, read)) lineage = read; lineageError = ""; lineageGrace.succeeded(); held.lineage = null; }
+      if (current()) { if (!sameLineage(lineage, read)) lineage = read; lineageError = ""; lineageGrace.succeeded(); held.lineage = null; }
     } catch (cause) {
-      if (generation !== revision || disposed) return;
+      if (!current()) return;
       const holding = lineageGrace.failed(cause);
       held.lineage = lineageGrace.held();
       if (holding) background.schedule();
       else { lineage = new Map(); lineageError = explainError(cause); }
     }
   }
-  async function loadReadiness(ids: string[], generation: number) {
+  async function loadReadiness(ids: string[], generation: number, ticket: number) {
+    const current = () => generation === revision && ticket === cardTicket && !disposed;
     if (ids.length === 0) {
-      if (generation === revision && !disposed) readiness = new Map();
+      if (current()) readiness = new Map();
       return;
     }
     try {
       const read = await checkTasksReadiness(ids);
-      if (generation === revision && !disposed) readiness = new Map(read);
+      if (current()) readiness = new Map(read);
     } catch {
-      if (generation === revision && !disposed) readiness = new Map();
+      if (current()) readiness = new Map();
     }
   }
   /** Everything a card shows that the card list does not carry: its verdict and its place in a task tree. */
   function loadCardReads(ids: string[], generation: number) {
+    const ticket = ++cardTicket;
     cardRun = Promise.all([
-      loadVerdicts(ids, generation),
-      loadLineage(ids, generation),
-      loadReadiness(ids, generation),
+      loadVerdicts(ids, generation, ticket),
+      loadLineage(ids, generation, ticket),
+      loadReadiness(ids, generation, ticket),
     ]).then(() => undefined);
   }
   /**
@@ -1125,6 +1204,8 @@
    * (after a write, Load more, the fill) asks the loader for that read.
    */
   let cardRun: Promise<void> = Promise.resolve();
+  /** Only the newest card reads may draw: an older, slower one covers fewer cards. */
+  let cardTicket = 0;
   /**
    * A task write finished; tell the archive dock to reload.
    *
@@ -1165,7 +1246,7 @@
   /** The Refresh button: disabled until its read lands, which is what tells a caller it finished. */
   async function explicitRefresh() {
     refreshing = true;
-    try { await (initialized ? refresh() : initialize()); } finally { refreshing = false; }
+    try { await (initialized ? refresh() : startAgain()); } finally { refreshing = false; }
   }
   /**
    * Keeping the board current after a change made elsewhere — an agent over
@@ -1209,15 +1290,21 @@
   });
   function scheduleRefresh() { background.schedule(); }
   async function initialize(path: string | null = repositoryPath) {
-    const ticket = ++initializationRevision;
-    revision++; unreadRevision++; initialized = false; loading = true; catalogError = "";
+    const ticket = ++initializationRevision, current = () => !disposed && ticket === initializationRevision;
+    revision++; unreadRevision++; initialized = false; loading = true; catalogError = ""; bringingOver = false; notBroughtOver = false;
     try {
-      const repo = path ? await registerRepository(path) : null;
-      if (disposed || ticket !== initializationRevision) return;
-      scope = repo ? { kind: "repository", id: repo.id } : { kind: "global" };
-      await catalog();
-      if (!disposed && ticket === initializationRevision) initialized = true;
-    } catch (cause) { if (!disposed && ticket === initializationRevision) { catalogError = failure("load", "tasks", cause); loading = false; } }
+      await onceBroughtOver(async () => {
+        const repo = path ? await registerRepository(path) : null;
+        if (!current()) return;
+        scope = repo ? { kind: "repository", id: repo.id } : { kind: "global" };
+        await catalog();
+      }, current, (on) => { bringingOver = on; });
+      if (current()) initialized = true;
+    } catch (cause) { if (current()) { catalogError = failure("load", "tasks", cause); notBroughtOver = boardNotBroughtOver(cause); loading = false; } }
+  }
+  async function startAgain() {
+    if (notBroughtOver) await retryBringingOver().catch(() => {});
+    await initialize();
   }
   // Keyed on a strictly-equal copy of the prop: a parent that passes a store
   // member hands down a whole-store read, and each re-run restarts the board.
@@ -1794,8 +1881,8 @@
       return !stopLoadingAll;
     };
     try {
-      if (all) await readAllCandidates(set, current.word, read, show);
-      else show(await nextCandidates(set, current.word, read));
+      if (all) await readAllCandidates(set, current.words, read, show);
+      else show(await nextCandidates(set, current.words, read));
     } catch (cause) { if (generation === revision && !disposed) error = failure("load", "more tasks", cause); }
     finally { loadingAll = null; paging = false; if (generation === revision && !disposed) loading = false; }
   }
@@ -3163,36 +3250,47 @@
     </PageHeader>
     {#if initialized && (showFilters || filtering)}
       <div class="facets" aria-label="Organize tasks">
-        <select class="gp-select" aria-label="Filter by priority" bind:value={facet.priority}>
+        {#snippet several(control: SelectControl)}{#if controls[control] === null}<option value="several" disabled>Several, set in the search</option>{/if}{/snippet}
+        {#snippet held(control: SelectControl, offered: readonly string[])}{@const extra = heldExtra(control, offered)}{#if extra}<option value={extra}>{extra}</option>{/if}{/snippet}
+        <select class="gp-select" aria-label="Filter by priority" value={selectValue("priority")} disabled={controls.priority === null} title={controls.priority === null ? SEVERAL : undefined} onchange={(event) => setControl("priority", event.currentTarget.value)}>
           <option value="all">All priorities</option>
-          <option value={0}>Urgent</option>
-          <option value={1}>High</option>
-          <option value={2}>Normal</option>
-          <option value={3}>Low</option>
+          <option value="0">Urgent</option>
+          <option value="1">High</option>
+          <option value="2">Normal</option>
+          <option value="3">Low</option>
+          {@render several("priority")}
         </select>
-        <select class="gp-select" aria-label="Filter by type" bind:value={facet.kind}>
+        <select class="gp-select" aria-label="Filter by type" value={selectValue("kind")} disabled={controls.kind === null} title={controls.kind === null ? SEVERAL : undefined} onchange={(event) => setControl("kind", event.currentTarget.value)}>
           <option value="all">All types</option>
-          {#each facetOptions.kinds as kind}<option value={kind}>{kind}</option>{/each}
+          {#each selectOptions.kind as option (option.value)}<option value={option.value}>{option.name}</option>{/each}
+          {@render held("kind", selectOptions.kind.map((option) => option.value))}{@render several("kind")}
         </select>
-        <select class="gp-select" aria-label="Filter by owner" bind:value={facet.owner}>
+        <select class="gp-select" aria-label="Filter by owner" value={selectValue("owner")} disabled={controls.owner === null} title={controls.owner === null ? SEVERAL : undefined} onchange={(event) => setControl("owner", event.currentTarget.value)}>
           <option value="all">All owners</option>
           <option value="">Unassigned</option>
-          {#each facetOptions.owners as owner}<option value={owner}>{owner}</option>{/each}
+          {#each selectOptions.owner as option (option.value)}<option value={option.value}>{option.name}</option>{/each}
+          {@render held("owner", selectOptions.owner.map((option) => option.value))}{@render several("owner")}
         </select>
-        <select class="gp-select" aria-label="Filter by label" bind:value={facet.label}>
+        <select class="gp-select" aria-label="Filter by label" value={selectValue("label")} disabled={controls.label === null} title={controls.label === null ? SEVERAL : undefined} onchange={(event) => setControl("label", event.currentTarget.value)}>
           <option value="all">All labels</option>
-          {#each facetOptions.labels as label}<option value={label}>{label}</option>{/each}
+          <option value="">No labels</option>
+          {#each selectOptions.label as option (option.value)}<option value={option.value}>{option.name}</option>{/each}
+          {@render held("label", selectOptions.label.map((option) => option.value))}{@render several("label")}
         </select>
-        <select class="gp-select" aria-label="Filter by severity" bind:value={facet.severity}>
+        <select class="gp-select" aria-label="Filter by severity" value={selectValue("severity")} disabled={controls.severity === null} title={controls.severity === null ? SEVERAL : undefined} onchange={(event) => setControl("severity", event.currentTarget.value)}>
           <option value="all">Any severity</option>
           <option value="">No severity</option>
-          {#each facetOptions.severities as severity}<option value={severity}>{severity}</option>{/each}
+          {#each selectOptions.severity as option (option.value)}<option value={option.value}>{option.name}</option>{/each}
+          {@render held("severity", selectOptions.severity.map((option) => option.value))}{@render several("severity")}
         </select>
-        <select class="gp-select" aria-label="Filter by due date" bind:value={facet.due}>
+        <select class="gp-select" aria-label="Filter by due date" value={selectValue("due")} disabled={controls.due === null} title={controls.due === null ? SEVERAL : undefined} onchange={(event) => setControl("due", event.currentTarget.value)}>
           <option value="all">Any due date</option>
           <option value="overdue">Overdue</option>
           <option value="soon">Due soon</option>
+          <option value="later">Due later</option>
+          <option value="any">Has a due date</option>
           <option value="none">No due date</option>
+          {@render several("due")}
         </select>
         <select class="gp-select" aria-label="Filter by status" data-testid="task-filter-status" value={statusControl ?? "several"} disabled={statusControl === null}
           title={statusControl === null ? "The search holds several statuses or an exclusion; change them there." : undefined}
@@ -3212,13 +3310,14 @@
         <!-- A repository's own board already shows only its tasks, so the
              select is offered there only while a filter carried over from
              another board is still on — never as an invisible constraint. -->
-        {#if (scope.kind !== "repository" && facetRepositories.length) || facet.repository !== "all"}
-          <select class="gp-select" aria-label="Filter by repository" data-testid="task-filter-repository" bind:value={facet.repository}>
+        {#if (scope.kind !== "repository" && facetRepositories.length) || controls.repo !== ""}
+          <select class="gp-select" aria-label="Filter by repository" data-testid="task-filter-repository" value={selectValue("repo")} disabled={controls.repo === null} title={controls.repo === null ? SEVERAL : undefined} onchange={(event) => setControl("repo", event.currentTarget.value)}>
             <option value="all">All repositories</option>
-            {#each facetRepositories as repo (repo.id)}<option value={repo.id}>{repo.name}</option>{/each}
+            {#each facetRepositories as repo (repo.id)}<option value={repo.value}>{repo.name}</option>{/each}
+            {@render held("repo", facetRepositories.map((repo) => repo.value))}{@render several("repo")}
           </select>
         {/if}
-        {#if filtering}<button type="button" class="gp-btn" onclick={() => { facet = emptyFacet(); search = ""; }}>Clear filters</button>{/if}
+        {#if filtering}<button type="button" class="gp-btn" onclick={() => { search = ""; }}>Clear filters</button>{/if}
       </div>
     {/if}
     {#if initialized && showSuggest}
@@ -3418,7 +3517,8 @@
       />
     {/if}
     {#if relinkPending}<div class="banner error gp-notice gp-notice-error" role="alert" data-testid="repository-relink-uncertain"><span>{relinkPending.message}</span><button type="button" class="gp-btn" disabled={relinking} onclick={() => void retryRelink()}>Try again</button></div>{/if}
-    {#if catalogError}<div class="banner error gp-notice gp-notice-error" role="alert">{catalogError}<button type="button" class="gp-btn" onclick={() => initialized ? refresh() : initialize()}>Try again</button></div>{/if}
+    {#if bringingOver}<div class="banner gp-notice" role="status" data-testid="board-bringing-over">Bringing over your tasks…</div>{/if}
+    {#if catalogError}<div class="banner error gp-notice gp-notice-error" role="alert">{catalogError}<button type="button" class="gp-btn" onclick={() => initialized ? refresh() : startAgain()}>Try again</button></div>{/if}
     {#if issueProgress}<div class="banner gp-notice" data-testid="task-issue-progress"><span>Filing issue {issueProgress.index} of {issueProgress.total}: {issueProgress.title}</span>{#if issueProgress.total > 1}<button type="button" class="gp-btn" disabled={issueStop} onclick={() => { issueStop = true; }}>{issueStop ? "Stopping…" : "Stop"}</button>{/if}</div>{/if}
     {#if liveNotice}<div class="banner gp-notice" role="status" data-testid="task-live-unavailable">{liveNotice}</div>{/if}
     {#if error}<div class="banner error gp-notice gp-notice-error" role="alert">{error}</div>{/if}
@@ -3461,7 +3561,14 @@
            saved, because nothing had linked a repository. -->
       <EmptyState icon={Inbox} title="No tasks yet" hint={creation.blocked ?? creation.caveat ?? "Create a task in this scope. Cards stay on this board until you delete them."} action={creation.allowed ? { label: "New task", onClick: () => void createTask(), variant: "primary" } : undefined} />
     {:else if initialized && !blank && listCards.length === 0 && filtering}
-      <EmptyState icon={Search} title="No tasks match" hint={candidates && !candidatesComplete(candidates) ? `Only ${candidates.broad.loaded} of ${candidates.broad.total} tasks on this board were searched. Load more tasks to search the rest, or clear the search.` : "Nothing on this board matches every word and filter. Clear the search or remove a filter to see the rest."} action={moreCandidates ? { label: "Load more tasks", onClick: () => void loadMoreCandidates(), variant: "secondary" } : { label: "Clear filters", onClick: () => { facet = emptyFacet(); search = ""; }, variant: "secondary" }} />
+      <EmptyState icon={Search} title="No tasks match" hint={candidates && !candidatesComplete(candidates) ? `Only ${candidates.broad.loaded} of ${candidates.broad.total} tasks on this board were searched. Load more tasks to search the rest, or clear the search.` : "Nothing on this board matches every word and filter. Clear the search or remove a filter to see the rest."} action={moreCandidates ? { label: "Load more tasks", onClick: () => void loadMoreCandidates(), variant: "secondary" } : { label: "Clear filters", onClick: () => { search = ""; }, variant: "secondary" }} />
+      {#if relaxationsShown.length}
+        <ul class="relaxations" aria-label="Filters to remove" data-testid="task-relaxations">
+          {#each relaxationsShown as way (`${way.term.start}:${way.term.raw}`)}
+            <li><button type="button" class="gp-btn" data-size="sm" onclick={() => { search = way.search; }}>Remove <span class="query-term">{way.term.raw}</span> · {plural(way.matches, "task")}</button></li>
+          {/each}
+        </ul>
+      {/if}
     {:else if layout === "list"}
       <div class="list" role="group" data-testid="task-columns" data-task-list aria-busy={blank || moving} aria-label="Task list">
         {#if laneList}
@@ -3787,6 +3894,7 @@
   .quick-filters{display:flex;flex-wrap:wrap;gap:4px}
   .quick[data-active="true"]{background:rgb(var(--c-accent) / .18);border-color:rgb(var(--c-accent) / .65)}
   .query-chips{display:flex;flex-wrap:wrap;gap:4px;margin:0;padding:0;list-style:none}
+  .relaxations{display:flex;flex-wrap:wrap;justify-content:center;gap:6px;margin:0 0 16px;padding:0;list-style:none}
   .query-term{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
   .query-term.negated span{text-decoration:line-through}
   .query-coverage{font-size:var(--text-meta);color:rgb(var(--c-text-muted))}

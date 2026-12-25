@@ -810,8 +810,9 @@
    * remediation plan.
    */
   async function fixWithManvi() {
+    const repoPath = $repoStore.currentPath;
     const text = renderedReport();
-    if (!text || fixing) return;
+    if (!repoPath || !text || fixing) return;
     fixInflight?.cancel();
     const guard = createAsyncGuard();
     fixInflight = guard;
@@ -820,7 +821,7 @@
     plan = null;
     stepResults = {};
     try {
-      const next = await harnessStore.fixHealth($repoStore.currentPath!, text);
+      const next = await harnessStore.fixHealth(repoPath, text);
       if (!guard.isLive()) return;
       plan = next;
     } catch (err) {
@@ -831,8 +832,11 @@
     }
   }
 
-  async function runStep(step: RunnablePlanStep, guard: AsyncGuard): Promise<boolean> {
-    const repoPath = $repoStore.currentPath;
+  async function runStep(
+    step: RunnablePlanStep,
+    guard: AsyncGuard,
+    repoPath: string,
+  ): Promise<boolean> {
     if (!step.argv || step.argv.length === 0 || !repoPath) return false;
     const actionLabel = step.command ?? step.text;
     stepResults[step.id] = { running: true };
@@ -873,14 +877,15 @@
   }
 
   async function runAllSteps() {
-    if (runningAll) return;
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath || runningAll) return;
     runningAll = true;
     const guard = beginSteps();
     try {
       for (const step of planSteps) {
         if (!guard.isLive()) break;
         if (step.argv && step.argv.length > 0) {
-          const ok = await runStep(step, guard);
+          const ok = await runStep(step, guard, repoPath);
           if (!ok) {
             // Stop sequential execution on failure
             break;
@@ -888,7 +893,7 @@
         }
       }
     } finally {
-      runningAll = false;
+      if (guard.isLive()) runningAll = false;
     }
   }
 
@@ -1045,12 +1050,24 @@
         codeScanning = null;
         codeScanningCheckedAt = null;
         codeScanningRequestFailed = false;
+        deadSymbols = [];
+        deadSymbolsAvailable = false;
+        deadSymbolsReason = null;
+        deadSymbolsTotal = 0;
+        deadSymbolsTruncated = false;
+        deadSymbolsIncomplete = null;
+        codegraph = null;
+        codegraphReadError = null;
         errorMsg = null;
+        held = null;
         actionError = null;
         loading = false;
         checkingGithub = false;
+        fixing = false;
         plan = null;
         planError = null;
+        stepResults = {};
+        runningAll = false;
       });
       return;
     }
@@ -1061,6 +1078,8 @@
     // not lost: it caches itself when it finishes (see `scan`).
     inflight?.cancel();
     dependabotInflight?.cancel();
+    fixInflight?.cancel();
+    stepsInflight?.cancel();
     cancelHealthAgentLaunch();
     untrack(() => {
       agentNotice = null;
@@ -1078,6 +1097,20 @@
       // Nothing said about the repository just left belongs on this one.
       errorMsg = null;
       held = null;
+      actionError = null;
+      fixing = false;
+      plan = null;
+      planError = null;
+      stepResults = {};
+      runningAll = false;
+      deadSymbols = [];
+      deadSymbolsAvailable = false;
+      deadSymbolsReason = null;
+      deadSymbolsTotal = 0;
+      deadSymbolsTruncated = false;
+      deadSymbolsIncomplete = null;
+      codegraph = null;
+      codegraphReadError = null;
       if (cached) {
         report = cached.deps;
         reportPath = path;
@@ -1096,14 +1129,6 @@
         codeScanning = null;
         codeScanningCheckedAt = null;
         codeScanningRequestFailed = false;
-        deadSymbols = [];
-        deadSymbolsAvailable = false;
-        deadSymbolsReason = null;
-        deadSymbolsTotal = 0;
-        deadSymbolsTruncated = false;
-        deadSymbolsIncomplete = null;
-        codegraph = null;
-        codegraphReadError = null;
       }
       if (github) {
         dependabot = github.dependabot;
@@ -1615,7 +1640,10 @@
                         {#if step.argv}
                           <button
                             type="button"
-                            onclick={() => void runStep(step, beginSteps())}
+                            onclick={() => {
+                              const repoPath = $repoStore.currentPath;
+                              if (repoPath) void runStep(step, beginSteps(), repoPath);
+                            }}
                             disabled={res?.running || runningAll}
                             class="gp-btn shrink-0"
                             data-size="sm"

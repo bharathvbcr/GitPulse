@@ -270,8 +270,12 @@ pub(crate) const MERGE_TREE_WRITE_TREE: (u32, u32, u32) = (2, 38, 0);
 
 /// `git worktree add/repair --relative-paths`: writes relative `gitdir:`
 /// pointers so linked worktrees survive moving a workspace volume to a new
-/// mount path without mutating shared `.git/config`. An optional row: below
-/// 2.48, worktree creation omits the flag and falls back cleanly.
+/// mount path. Git records it in the shared `.git/config`: it sets
+/// `extensions.relativeWorktrees = true` and `core.repositoryformatversion = 1`,
+/// both stay after the worktree is removed, and Git older than 2.48 then refuses
+/// the repository. The owner accepted that on 2026-12-21; the undo is in
+/// docs/ZERO_COPY_AGENTIC_WORKTREES.md. An optional row: below 2.48, worktree
+/// creation omits the flag and the config is left alone.
 pub(crate) const WORKTREE_RELATIVE_PATHS: (u32, u32, u32) = (2, 48, 0);
 
 /// `git hook list <event>`: what git would run for a hook event, config-defined
@@ -280,6 +284,10 @@ pub(crate) const WORKTREE_RELATIVE_PATHS: (u32, u32, u32) = (2, 48, 0);
 /// 2.54 release notes announce hooks defined in configuration. An optional row:
 /// below it no config hook exists, so the hooks directory is the whole answer.
 pub(crate) const HOOK_LIST: (u32, u32, u32) = (2, 54, 0);
+
+/// `git stash push --staged`, for stashing only what is staged. Below the floor,
+/// but looked at before the command all the same.
+pub(crate) const STASH_STAGED: (u32, u32, u32) = (2, 35, 0);
 
 /// The one per-feature capability table. Every feature minimum the engine
 /// checks, or that sets the app's floor, is a row here; callers hold the
@@ -304,6 +312,11 @@ pub(crate) const GIT_FEATURES: &[GitFeature] = &[
         name: "git worktree list -z",
         min: WORKTREE_LIST_Z,
         hard: true,
+    },
+    GitFeature {
+        name: "stash push --staged",
+        min: STASH_STAGED,
+        hard: false,
     },
     GitFeature {
         name: "--since-as-filter",

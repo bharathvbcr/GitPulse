@@ -87,8 +87,7 @@ fn session_ended(socket_env: Option<&Path>, home: &Path) -> Ran {
     command
         .args(["notify", "session_ended"])
         .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .envs(common::env::profile_vars(home))
         .env(SESSION_ENV, "term-4-1")
         .env_remove(SOCKET_ENV)
         .stdin(Stdio::piped())
@@ -188,25 +187,19 @@ fn adv_w3c_an_unwritable_record_changes_neither_exit_code_stdout_nor_the_stderr_
 }
 
 /// With `GITPULSE_NOTIFY_SOCKET` unset the hook resolves the default socket in
-/// the configuration directory the same way the app does, and the record lands
+/// the runtime folder the same way the app does, and the record lands
 /// beside it: the file the app's unbound `status()` reads.
 #[test]
-fn adv_w3c_the_default_socket_gets_its_record_beside_it_in_the_config_directory() {
+fn adv_w3c_the_default_socket_gets_its_record_beside_it() {
     let home = short_dir("w3d");
-    let config = if cfg!(target_os = "macos") {
-        home.path()
-            .join("Library")
-            .join("Application Support")
-            .join("Waylode")
-    } else {
-        home.path().join(".config").join("waylode")
-    };
-    std::fs::create_dir_all(&config).unwrap();
-    let socket = config.join("agent-notify.sock");
+    let runtime = common::env::in_profile(home.path(), waylode_lib::path_layout::runtime_dir)
+        .expect("a runtime folder");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let socket = runtime.join("agent-notify.sock");
     let _listener = SilentSocket::bind(&socket);
     let ran = session_ended(None, home.path());
     assert!(ran.stderr.contains("got no reply"), "{}", ran.stderr);
-    let record = config.join("agent-notify.sock.drops");
+    let record = runtime.join("agent-notify.sock.drops");
     let text = std::fs::read_to_string(&record).expect("the record is beside the default socket");
     assert_eq!(text.lines().count(), 1, "{text:?}");
 }

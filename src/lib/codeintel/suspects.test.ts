@@ -98,8 +98,24 @@ describe("parseSuspectsPayload", () => {
       since: "",
       cone_size: 0,
       blamed_symbols: 0,
+      resolved_targets: [],
       refusals: [],
     });
+  });
+
+  it("carries the resolved targets through and drops non-strings", () => {
+    const parsed = parseSuspectsPayload({
+      response: envelope(),
+      scope: {
+        indexed_head: "abc",
+        since: "base",
+        cone_size: 7,
+        blamed_symbols: 5,
+        resolved_targets: ["src/a.rs::Thing.method", 42],
+        refusals: [],
+      },
+    });
+    expect(parsed.scope?.resolved_targets).toEqual(["src/a.rs::Thing.method"]);
   });
 
   it("keeps a suspect's three-state body_changed intact", () => {

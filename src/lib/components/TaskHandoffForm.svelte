@@ -791,6 +791,10 @@
     </div>
   {/if}
 
+  {#if preflightVerdict?.semantic_unchecked}
+    <p role="status" class="meta" data-testid="handoff-preflight-unchecked">{preflightVerdict.semantic_unchecked}</p>
+  {/if}
+
   {#if pending}
     <p role="status" class="warn">
       The preparation result is uncertain. Try this exact run again before creating another.

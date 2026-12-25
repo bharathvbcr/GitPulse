@@ -33,6 +33,9 @@ pub struct CollisionRiskUpdatedPayload {
     pub risk: CollisionRisk,
 }
 
+/// The worker's thread, and its name in Diagnostics.
+const WORKER: &str = "collision-push-worker";
+
 #[derive(Debug, Clone, Copy)]
 struct PendingEntry {
     first_seen: Instant,
@@ -61,9 +64,11 @@ impl CollisionPushScheduler {
     {
         let state = Arc::new((Mutex::new(SchedulerState::default()), Condvar::new()));
         let worker_state = Arc::clone(&state);
-        let _ = std::thread::Builder::new()
-            .name("collision-push-worker".to_string())
-            .spawn(move || Self::worker_loop(worker_state, emit));
+        if let Err(error) = crate::supervisor::spawn_service(WORKER, move || {
+            Self::worker_loop(&worker_state, &emit);
+        }) {
+            crate::supervisor::note_degraded(WORKER, &error.to_string());
+        }
         Self {
             state,
             debounce,
@@ -71,11 +76,8 @@ impl CollisionPushScheduler {
         }
     }
 
-    fn worker_loop<F>(shared: Arc<(Mutex<SchedulerState>, Condvar)>, emit: F)
-    where
-        F: Fn(&str) + Send + 'static,
-    {
-        let (lock, cvar) = &*shared;
+    fn worker_loop(shared: &(Mutex<SchedulerState>, Condvar), emit: &dyn Fn(&str)) {
+        let (lock, cvar) = shared;
         loop {
             let due_repos: Vec<String> = {
                 let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -342,28 +344,54 @@ pub use gui_hub::{
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    /// Longer than any stall of a busy machine: only a push that never comes
+    /// runs into it.
+    const PUSH_LIMIT: Duration = Duration::from_secs(30);
+
+    /// A scheduler whose pushes arrive on the returned channel.
+    fn scheduler_with_pushes(
+        debounce: Duration,
+        max_wait: Duration,
+    ) -> (CollisionPushScheduler, mpsc::Receiver<String>) {
+        let (sent, pushes) = mpsc::channel();
+        let scheduler = CollisionPushScheduler::start(debounce, max_wait, move |repo| {
+            let _ = sent.send(repo.to_string());
+        });
+        (scheduler, pushes)
+    }
+
+    fn lock_state(scheduler: &CollisionPushScheduler) -> std::sync::MutexGuard<'_, SchedulerState> {
+        let (lock, _) = &*scheduler.state;
+        lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     #[test]
     fn coalesces_rapid_burst_into_single_emission_per_repo() {
-        let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
-        let emitted_clone = Arc::clone(&emitted);
-        let scheduler = CollisionPushScheduler::start(
-            Duration::from_millis(60),
-            Duration::from_millis(300),
-            move |repo| {
-                emitted_clone
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(repo.to_string());
-            },
-        );
+        // Nothing falls due by itself, however long the burst takes.
+        let debounce = Duration::from_secs(3_600);
+        let (scheduler, pushes) = scheduler_with_pushes(debounce, debounce * 2);
 
         for _ in 0..25 {
             scheduler.schedule("/tmp/repo-a");
         }
-        std::thread::sleep(Duration::from_millis(160));
-        let count = emitted.lock().unwrap_or_else(PoisonError::into_inner).len();
-        assert_eq!(count, 1, "25 rapid events should coalesce into 1 emission");
+        {
+            let mut state = lock_state(&scheduler);
+            assert_eq!(state.pending.len(), 1, "25 rapid events are one push");
+            let entry = state.pending.get_mut("/tmp/repo-a").expect("the burst");
+            assert!(entry.due >= entry.first_seen + debounce, "{entry:?}");
+            entry.due = Instant::now();
+        }
+        scheduler.state.1.notify_one();
+
+        assert_eq!(
+            pushes.recv_timeout(PUSH_LIMIT).as_deref(),
+            Ok("/tmp/repo-a")
+        );
+        // The worker takes a push out before it sends it, so none is left.
+        assert!(lock_state(&scheduler).pending.is_empty());
+        assert!(pushes.try_recv().is_err(), "one push for the whole burst");
     }
 
     #[test]
@@ -394,26 +422,16 @@ mod tests {
 
     #[test]
     fn schedule_for_cwd_matches_watched_repo_prefix() {
-        let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
-        let emitted_clone = Arc::clone(&emitted);
-        let scheduler = CollisionPushScheduler::start(
-            Duration::from_millis(40),
-            Duration::from_millis(200),
-            move |repo| {
-                emitted_clone
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(repo.to_string());
-            },
-        );
+        let (scheduler, pushes) =
+            scheduler_with_pushes(Duration::from_millis(40), Duration::from_millis(200));
 
         scheduler.register_watch("/tmp/repo-x");
         scheduler.schedule_for_cwd("/tmp/repo-x/src/nested");
-        std::thread::sleep(Duration::from_millis(120));
-        let got = emitted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        assert_eq!(got, vec!["/tmp/repo-x".to_string()]);
+        assert_eq!(
+            pushes.recv_timeout(PUSH_LIMIT).as_deref(),
+            Ok("/tmp/repo-x")
+        );
+        assert!(lock_state(&scheduler).pending.is_empty());
+        assert!(pushes.try_recv().is_err(), "one push for one event");
     }
 }

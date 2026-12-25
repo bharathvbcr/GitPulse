@@ -65,6 +65,26 @@ export interface ResourceLimits {
   pids_limit: number;
 }
 
+export type SigningFormat = "ssh" | "openpgp";
+
+export interface HostSigningProfile {
+  format: SigningFormat;
+  signing_key: string;
+  program?: string;
+  /** Digest of the program as confirmed; set by the app, never typed. */
+  program_sha256?: string;
+}
+
+/** What the person's global git settings say about signing. */
+export interface GitSigningSettings {
+  /** `openpgp`, `ssh`, or a format sandboxed sessions cannot use, such as `x509`. */
+  format: string;
+  signing_key: string;
+  program: string;
+  /** Why these cannot be confirmed as they stand, when they cannot. */
+  problem: string | null;
+}
+
 export interface IsolationPolicy {
   posture: IsolationPosture;
   runtime: ContainerRuntimeKind;
@@ -76,6 +96,7 @@ export interface IsolationPolicy {
   allow_devcontainer: boolean;
   break_glass_devcontainer: boolean;
   scoped_git_signing?: boolean;
+  host_signing_profile?: HostSigningProfile;
 }
 
 /**

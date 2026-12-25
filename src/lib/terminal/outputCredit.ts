@@ -33,6 +33,8 @@ export interface OutputView {
   /** An emulator exists and has not been disposed. */
   terminal: boolean;
   disposed: boolean;
+  /** The bytes are from before this view. */
+  replay?: boolean;
 }
 
 export interface PaintToken {
@@ -40,6 +42,8 @@ export interface PaintToken {
   bytes: Uint8Array;
   /** Bytes to acknowledge. Zero when this chunk was already released. */
   release: () => number;
+  /** Printed before this view: shown, but what it asks for was done back then. */
+  replay: boolean;
 }
 
 export interface OutputAck {
@@ -56,6 +60,7 @@ export type CreditDecision =
 interface Held {
   sessionId: string;
   bytes: Uint8Array;
+  replay: boolean;
 }
 
 /**
@@ -123,11 +128,11 @@ export function createOutputCredit() {
           else owed.push({ sessionId, bytes: bytes.length });
           return { action: "overflow", owed };
         }
-        held.push({ sessionId, bytes });
+        held.push({ sessionId, bytes, replay: view.replay ?? false });
         heldBytes += bytes.length;
         return { action: "held" };
       }
-      return { action: "paint", token: { sessionId, bytes, release: track(sessionId, bytes.length) } };
+      return { action: "paint", token: { sessionId, bytes, release: track(sessionId, bytes.length), replay: view.replay ?? false } };
     },
     /** Hand held bytes to the emulator. Empty when nothing was waiting. */
     flush(): PaintToken[] {
@@ -137,6 +142,7 @@ export function createOutputCredit() {
         sessionId: item.sessionId,
         bytes: item.bytes,
         release: track(item.sessionId, item.bytes.length),
+        replay: item.replay,
       }));
     },
     releaseAll(): OutputAck[] {

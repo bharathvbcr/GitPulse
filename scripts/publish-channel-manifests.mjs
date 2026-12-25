@@ -423,7 +423,7 @@ export function listReleases(gh, repo, sleep) {
  *   readAnnotation: (tag: string) => { rollout: number | null },
  * }} Context
  * @typedef {{
- *   tag: string, version: string, kind: "stable" | "labs" | "beta" | "nightly", publishedAt: string, notes: string,
+ *   tag: string, version: string, kind: "stable" | "beta" | "labs" | "nightly", publishedAt: string, notes: string,
  *   metaText: string, metaSig: string, channels: string[], signatures: Record<string, string>, defaultPercent: number,
  * }} LoadedRelease
  */

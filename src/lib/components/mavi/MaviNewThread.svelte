@@ -84,6 +84,7 @@
 
   let {
     onStarted,
+    onSent,
     onCancel,
     onOpenCustomize,
     prefill = "",
@@ -94,6 +95,8 @@
     dropActive = false,
   }: {
     onStarted: (key: string) => void;
+    /** Called with the message once an agent has been given it. */
+    onSent?: (message: string) => void;
     onCancel?: () => void;
     onOpenCustomize?: () => void;
     /** The start of the first message, from a request elsewhere in the app. */
@@ -774,6 +777,7 @@
         const opened = terminalLaunchRequests.request(repoPath, "agy", launchPrompt);
         repoStore.setTerminalOpen(true);
         await opened;
+        onSent?.(finalMessage);
         clearDraft();
         message = "";
         attachments = [];
@@ -796,6 +800,7 @@
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
         firstMessage: finalMessage,
+        onFirstMessageSent: () => onSent?.(finalMessage),
         attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
       clearDraft();

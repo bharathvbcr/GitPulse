@@ -100,7 +100,9 @@ describe("GitHubPanel silent background refresh", () => {
     // effect (or in the `isActive` the timer calls) restarted it per publish.
     expect(guard).not.toContain("$interfaceStore");
     expect(source).toContain("const globalSurface = $derived($interfaceStore.globalSurface);");
-    expect(source).toContain('createSurfaceActivity(() => globalSurface === "repository")');
+    expect(source).toContain('const panelActive = $derived(active && globalSurface === "repository");');
+    expect(source).toContain("createSurfaceActivity(() => panelActive)");
+    expect(source).not.toMatch(/createSurfaceActivity\(\(\) => [^)]*\$interfaceStore/);
   });
 
   it("claims neither loading nor the action banner, and yields to a read a person asked for", () => {

@@ -32,11 +32,8 @@
 //! never answers is reported as [`Claim::Blocked`] and the launch gives up.
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -44,7 +41,25 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::local_socket::Wake;
+#[cfg(unix)]
+#[path = "instance_unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "instance_windows.rs"]
+mod platform;
+
+#[cfg(all(test, unix))]
+use platform::{open_lock, try_lock};
+use platform::{PrimaryTransport, TransportStream};
+
+/// Platform-specific byte stream carried by [`Secondary`] and server handlers.
+trait PlatformStream: Read + Write + Sized + Send + 'static {
+    fn try_clone_stream(&self) -> std::io::Result<Self>;
+    fn set_read_timeout_stream(&self, dur: Option<Duration>) -> std::io::Result<()>;
+    fn set_write_timeout_stream(&self, dur: Option<Duration>) -> std::io::Result<()>;
+    fn peer_hung_up_silently(&self) -> bool;
+    fn setup_server(&mut self, own_uid: u32) -> Result<(), Ended>;
+}
 
 pub const LOCK_FILE: &str = "instance.lock";
 pub const SOCKET_FILE: &str = "instance.sock";
@@ -227,6 +242,12 @@ pub enum Request {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
+        /// The capability token of the terminal session a `teardown:*` request
+        /// names as its caller (in `branch`); the owner checks the pair before
+        /// acting. Absent on every other request, and when the teardown caller
+        /// names no session, so those keep the frame older owners accept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_token: Option<String>,
     },
     /// Asks the app owner to snapshot `refs/heads`, `refs/tags`, and
     /// `git stash create` under `refs/gitpulse/ops/<n>` before a gated agent
@@ -372,7 +393,8 @@ impl Request {
                 if url.len() > crate::browser::MAX_URL_CHARS {
                     return Err("browse URL is too long".into());
                 }
-                crate::browser::policy::check_loopback(url)
+                // Only agents send this, so the person's own setting is not read.
+                crate::browser::policy::check_agent_url(url)
                     .map(|_| ())
                     .map_err(|why| format!("browse URL refused: {why}"))
             }
@@ -463,6 +485,7 @@ impl Request {
                 branch,
                 prompt,
                 task_id,
+                caller_token,
             } => {
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("deliver request id is empty, too long or not printable".into());
@@ -515,6 +538,19 @@ impl Request {
                         || tid.chars().any(char::is_control)
                     {
                         return Err("deliver task_id is empty, too long or not printable".into());
+                    }
+                }
+                if let Some(tok) = caller_token.as_deref() {
+                    if !peer_id.starts_with("teardown:") {
+                        return Err("deliver caller_token is for a teardown request only".into());
+                    }
+                    if tok.is_empty()
+                        || tok.len() > MAX_NATIVE_ID
+                        || tok.chars().any(char::is_control)
+                    {
+                        return Err(
+                            "deliver caller_token is empty, too long or not printable".into()
+                        );
                     }
                 }
                 Ok(())
@@ -677,20 +713,65 @@ impl Ack {
 pub struct Paths {
     pub lock: PathBuf,
     pub socket: PathBuf,
+    /// Folders where an earlier build of this profile's app keeps its lock,
+    /// and its mailbox beside it.
+    pub earlier: Vec<PathBuf>,
 }
 
 impl Paths {
+    /// The mailbox is in `dir`; so is the lock, except in the person's own
+    /// profile on Linux (`path_layout::lock_dir`).
     pub fn in_dir(dir: &Path) -> Self {
+        let own = crate::path_layout::runtime_dir();
+        let mut locks = crate::path_layout::owner_lock_dirs(dir, own, "").into_iter();
         Self {
-            lock: dir.join(LOCK_FILE),
+            lock: locks
+                .next()
+                .unwrap_or_else(|| dir.to_path_buf())
+                .join(LOCK_FILE),
             socket: dir.join(SOCKET_FILE),
+            earlier: locks.collect(),
         }
     }
 
     /// A socket path the kernel would truncate cannot be bound or reached. The
     /// lock still decides ownership; only forwarding is lost.
+    #[cfg(unix)]
     fn socket_fits(&self) -> bool {
-        self.socket.as_os_str().len() <= crate::local_socket::max_path_bytes()
+        platform::socket_fits(self)
+    }
+}
+
+/// The named pipe Windows uses for the profile at `dir`, given canonical.
+#[cfg(any(windows, test))]
+fn pipe_name_for_dir(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    // Windows paths are case-insensitive; normalize to lowercase after
+    // canonicalization so equivalent spellings map to the same pipe.
+    let normalized = dir.to_string_lossy().to_ascii_lowercase();
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    // Always 58 characters, far under the 256 Windows allows: the path, and
+    // with it the user's name, only goes into the hash.
+    format!(r"\\.\pipe\waylode-instance-{hex}")
+}
+
+#[cfg(test)]
+mod pipe_name_tests {
+    #[test]
+    fn a_pipe_name_has_one_length_whatever_the_profile_path_is() {
+        for dir in [
+            String::from("C:"),
+            format!(r"C:\Users\{}\AppData\Roaming\Waylode", "\u{e9}".repeat(300)),
+            format!(r"C:\{}", r"deep\".repeat(2000)),
+        ] {
+            let name = super::pipe_name_for_dir(std::path::Path::new(&dir));
+            assert_eq!(name.encode_utf16().count(), 58, "{name}");
+        }
     }
 }
 
@@ -717,127 +798,7 @@ pub enum Claim {
 ///
 /// Returns within `deadline` plus one handshake in every case.
 pub fn claim(dir: &Path, deadline: Duration) -> Claim {
-    if let Err(error) = std::fs::create_dir_all(dir) {
-        return Claim::Unavailable(format!("cannot create {}: {error}", dir.display()));
-    }
-    // Every launch must name the same socket, and the socket is bound only on
-    // a path with no symlink in it (`local_socket`). Resolving the directory
-    // once gives both, even when `$HOME` itself passes through a symlink.
-    let dir = match dir.canonicalize() {
-        Ok(dir) => dir,
-        Err(error) => {
-            return Claim::Unavailable(format!("cannot resolve {}: {error}", dir.display()))
-        }
-    };
-    let paths = Paths::in_dir(&dir);
-    let started = Instant::now();
-    loop {
-        let file = match open_lock(&paths.lock) {
-            Ok(file) => file,
-            Err(error) => {
-                return Claim::Unavailable(format!("cannot open {}: {error}", paths.lock.display()))
-            }
-        };
-        match try_lock(&file) {
-            Ok(true) => {
-                // The path may have been replaced between our open and our
-                // lock; a lock on an inode nobody else can find decides nothing.
-                if !same_file(&file, &paths.lock) {
-                    if started.elapsed() >= deadline {
-                        return Claim::Unavailable(format!(
-                            "{} kept being replaced while it was locked",
-                            paths.lock.display()
-                        ));
-                    }
-                    continue;
-                }
-                // Holding the lock is one signal. A live answer on the mailbox
-                // is the other, and it wins: it means the owner's lock file was
-                // deleted from under it and we locked a fresh one.
-                if paths.socket_fits() {
-                    match Secondary::connect(&paths.socket) {
-                        Ok(secondary) => return Claim::Secondary(secondary),
-                        Err(Reach::Incompatible { pid, reason }) => {
-                            return Claim::Blocked {
-                                pid: Some(pid),
-                                reason,
-                            }
-                        }
-                        Err(Reach::Unreachable(_)) => {}
-                    }
-                }
-                return Claim::Primary(Primary::start(file, paths));
-            }
-            Ok(false) => {
-                if !paths.socket_fits() {
-                    return Claim::Blocked {
-                        pid: read_pid(&paths.lock),
-                        reason: format!(
-                            "the mailbox path {} is too long to reach",
-                            paths.socket.display()
-                        ),
-                    };
-                }
-                match Secondary::connect(&paths.socket) {
-                    Ok(secondary) => return Claim::Secondary(secondary),
-                    Err(Reach::Incompatible { pid, reason }) => {
-                        return Claim::Blocked {
-                            pid: Some(pid),
-                            reason,
-                        }
-                    }
-                    Err(Reach::Unreachable(reason)) => {
-                        if started.elapsed() >= deadline {
-                            return Claim::Blocked {
-                                pid: read_pid(&paths.lock),
-                                reason,
-                            };
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                return Claim::Unavailable(format!("cannot lock {}: {error}", paths.lock.display()))
-            }
-        }
-        std::thread::sleep(RETRY);
-    }
-}
-
-fn open_lock(path: &Path) -> std::io::Result<File> {
-    // `std` opens with O_CLOEXEC, so the lock never leaks into a git child
-    // that could outlive this process and keep the profile "owned".
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-}
-
-/// `Ok(true)` locked, `Ok(false)` held elsewhere.
-fn try_lock(file: &File) -> std::io::Result<bool> {
-    loop {
-        // SAFETY: a valid descriptor owned by `file` for the whole call.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let error = std::io::Error::last_os_error();
-        match error.kind() {
-            ErrorKind::WouldBlock => return Ok(false),
-            ErrorKind::Interrupted => continue,
-            _ => return Err(error),
-        }
-    }
-}
-
-fn same_file(file: &File, path: &Path) -> bool {
-    match (file.metadata(), std::fs::metadata(path)) {
-        (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
-        _ => false,
-    }
+    platform::claim(dir, deadline)
 }
 
 fn read_pid(lock: &Path) -> Option<u32> {
@@ -873,7 +834,7 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<String>, String> {
         .map_err(|_| "frame is not UTF-8".into())
 }
 
-fn write_frame(stream: &mut UnixStream, value: &impl Serialize) -> Result<(), String> {
+fn write_frame(stream: &mut TransportStream, value: &impl Serialize) -> Result<(), String> {
     let mut bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
     stream
@@ -906,39 +867,26 @@ enum Reach {
 
 /// A launch that found an owner answering, with the connection still open.
 pub struct Secondary {
-    stream: UnixStream,
-    reader: BufReader<UnixStream>,
+    stream: TransportStream,
+    reader: BufReader<TransportStream>,
     pid: u32,
 }
 
 impl Secondary {
+    #[cfg(all(test, unix))]
     fn connect(socket: &Path) -> Result<Self, Reach> {
-        Self::connect_within(socket, HELLO_TIMEOUT)
+        platform::connect_within(socket, HELLO_TIMEOUT)
     }
 
-    /// [`Self::connect`] with a greeting deadline of the caller's choosing. A
-    /// peer that is not this user is not an owner: the profile directory is
-    /// private, so one that answers there is an impostor or a misconfiguration,
-    /// and either way nothing may be handed to it.
-    fn connect_within(socket: &Path, hello: Duration) -> Result<Self, Reach> {
+    fn from_stream(stream: TransportStream, hello: Duration) -> Result<Self, Reach> {
         let unreachable = |error: String| Reach::Unreachable(error);
-        let stream = UnixStream::connect(socket)
-            .map_err(|error| unreachable(format!("connect: {error}")))?;
-        // SAFETY: `getuid` reads this process's real user id and cannot fail.
-        let own_uid = unsafe { libc::getuid() };
-        let peer = crate::local_socket::peer_uid(&stream);
-        if !peer_allowed(peer, own_uid) {
-            return Err(unreachable(format!(
-                "the owner is uid {peer:?}, not this user"
-            )));
-        }
         stream
-            .set_read_timeout(Some(hello))
-            .and_then(|()| stream.set_write_timeout(Some(hello)))
+            .set_read_timeout_stream(Some(hello))
+            .and_then(|()| stream.set_write_timeout_stream(Some(hello)))
             .map_err(|error| unreachable(format!("timeouts: {error}")))?;
         let mut reader = BufReader::new(
             stream
-                .try_clone()
+                .try_clone_stream()
                 .map_err(|error| unreachable(error.to_string()))?,
         );
         let line = read_frame(&mut reader)
@@ -1135,8 +1083,8 @@ impl Secondary {
     ) -> Result<Ack, AskFailure> {
         request.validate().map_err(AskFailure::not_sent)?;
         self.stream
-            .set_read_timeout(Some(within))
-            .and_then(|()| self.stream.set_write_timeout(Some(within)))
+            .set_read_timeout_stream(Some(within))
+            .and_then(|()| self.stream.set_write_timeout_stream(Some(within)))
             .map_err(|error| AskFailure::not_sent(format!("timeouts: {error}")))?;
         let envelope = Envelope {
             v: PROTOCOL,
@@ -1214,11 +1162,7 @@ impl AskFailure {
 /// owner claimed. `None` when there is no owner to ask — the ordinary case when
 /// GitPulse is closed, which is why this never claims anything.
 pub fn reach_owner(dir: &Path, hello: Duration) -> Option<Secondary> {
-    let paths = Paths::in_dir(&dir.canonicalize().ok()?);
-    if !paths.socket_fits() {
-        return None;
-    }
-    Secondary::connect_within(&paths.socket, hello).ok()
+    platform::reach_owner(dir, hello)
 }
 
 /// Judges one command for a hook: `(cwd, command)` to the verdict's JSON.
@@ -1326,69 +1270,27 @@ impl Shared {
 
 /// The profile's owner. Holds the lock for as long as it lives.
 pub struct Primary {
-    _lock: File,
-    paths: Paths,
-    /// The bound socket's identity, so shutdown removes only our own.
-    socket_identity: Option<(u64, u64)>,
     shared: Arc<Shared>,
     mailbox_error: Option<String>,
-    /// What [`Self::shutdown`] writes to so the accept thread, which waits
-    /// with no timeout, looks at `closing`.
-    wake: Option<Arc<Wake>>,
+    transport: PrimaryTransport,
 }
 
 impl Primary {
-    fn start(mut lock: File, paths: Paths) -> Self {
-        // The pid is read by the log of a launch that could not reach us, and
-        // by profile migration: `tool_config::check_target_locks` exempts a
-        // target lock whose owner pid is this process, so a migration run after
-        // this claim relies on the pid being written here first. A failed write
-        // leaves the lock held but unnamed, and the migration then refuses (the
-        // lock looks foreign) rather than moving a profile another instance owns.
-        let _ = lock
-            .set_len(0)
-            .and_then(|()| write!(lock, "{}", std::process::id()))
-            .and_then(|()| lock.flush());
-        let shared = Arc::new(Shared::new(
-            // SAFETY: `getuid` reads this process's real user id and cannot
-            // fail — the same id the hook bridge compares peers against.
-            unsafe { libc::getuid() },
-        ));
-        let mut primary = Self {
-            _lock: lock,
-            paths,
-            socket_identity: None,
+    fn new(
+        shared: Arc<Shared>,
+        mailbox_error: Option<String>,
+        transport: PrimaryTransport,
+    ) -> Self {
+        Self {
             shared,
-            mailbox_error: None,
-            wake: None,
-        };
-        if let Err(error) = primary.open_mailbox() {
-            primary.mailbox_error = Some(error);
+            mailbox_error,
+            transport,
         }
-        primary
     }
 
-    fn open_mailbox(&mut self) -> Result<(), String> {
-        // Before the socket, so a mailbox is never bound that cannot be told
-        // to stop.
-        let wake = Arc::new(
-            Wake::new().map_err(|error| format!("cannot create the mailbox wake pipe: {error}"))?,
-        );
-        // We hold the lock, so a socket at this path is a dead owner's, which
-        // this replaces; anything else there is left alone and reported.
-        let listener =
-            crate::local_socket::bind_private(&self.paths.socket, "single-instance mailbox")?;
-        let meta = std::fs::metadata(&self.paths.socket)
-            .map_err(|error| format!("mailbox vanished: {error}"))?;
-        self.socket_identity = Some((meta.dev(), meta.ino()));
-        let shared = self.shared.clone();
-        let accept_wake = wake.clone();
-        crate::supervisor::spawn_once("instance-mailbox", "single-instance mailbox", move || {
-            accept_loop(listener, shared, &accept_wake)
-        })
-        .map_err(|error| format!("cannot start the mailbox: {error}"))?;
-        self.wake = Some(wake);
-        Ok(())
+    #[cfg(all(test, unix))]
+    fn start(lock: File, paths: Paths) -> Self {
+        platform::start_primary(lock, paths)
     }
 
     /// Why launches cannot reach this owner, when they cannot. The lock still
@@ -1515,15 +1417,7 @@ impl Primary {
         if self.shared.closing.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(wake) = &self.wake {
-            wake.notify();
-        }
-        let ours = std::fs::symlink_metadata(&self.paths.socket)
-            .ok()
-            .map(|meta| (meta.dev(), meta.ino()));
-        if ours.is_some() && ours == self.socket_identity {
-            let _ = std::fs::remove_file(&self.paths.socket);
-        }
+        self.transport.shutdown();
     }
 }
 
@@ -1649,59 +1543,6 @@ impl HandlerPool {
     }
 }
 
-fn accept_loop(listener: UnixListener, shared: Arc<Shared>, wake: &Wake) {
-    let pool = HandlerPool::new(shared.clone());
-    let _exited = std::mem::DropGuard::new((shared.clone(), pool.clone()), |(shared, pool)| {
-        pool.close();
-        shared.accept_exited.store(true, Ordering::Release);
-    });
-    while !shared.closing.load(Ordering::Acquire) {
-        // No timeout: nothing here needs to run unless a connection arrives or
-        // `Primary::shutdown` writes to the wake pipe.
-        let ready =
-            crate::local_socket::wait_readable_or_woken(listener.as_raw_fd(), wake.reader_fd());
-        shared.accept_wakes.fetch_add(1, Ordering::Relaxed);
-        if ready.woken {
-            wake.drain();
-        }
-        if !ready.listener {
-            continue;
-        }
-        // Accepting creates a descriptor that is made close-on-exec only
-        // afterwards; the inheritance lock keeps a concurrent git spawn from
-        // copying it in between. The listener is non-blocking, so the lock is
-        // held for one syscall, never across a wait.
-        let accepted = crate::procguard::with_inheritance_lock(|| listener.accept());
-        let stream = match accepted {
-            Ok((stream, _)) => stream,
-            Err(error)
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-            {
-                continue
-            }
-            Err(error) => {
-                log::warn!(target: "desktop", "instance mailbox accept failed: {error}");
-                std::thread::sleep(RETRY);
-                continue;
-            }
-        };
-        if shared.active.fetch_add(1, Ordering::AcqRel) >= HandlerPool::MAX_WORKERS {
-            shared.active.fetch_sub(1, Ordering::AcqRel);
-            continue;
-        }
-        // The slot is released by the guard's drop, so a handler that panics
-        // gives it back like one that returns. Eight panics would otherwise
-        // fill MAX_HANDLERS and silently drop every later relaunch.
-        let slot = HandlerSlot(shared.clone());
-        let submitted = pool.submit(Box::new(move || handle(stream, &slot.0)));
-        if let Err(error) = submitted {
-            // The job, and the slot it owned, were dropped by the failed
-            // start, which released the count already.
-            log::warn!(target: "desktop", "instance mailbox could not answer a launch: {error}");
-        }
-    }
-}
-
 /// One of the [`MAX_HANDLERS`] mailbox slots, released on drop.
 struct HandlerSlot(Arc<Shared>);
 
@@ -1711,7 +1552,7 @@ impl Drop for HandlerSlot {
     }
 }
 
-fn handle(mut stream: UnixStream, shared: &Shared) {
+fn handle(mut stream: TransportStream, shared: &Shared) {
     if let Err(ended) = answer(&mut stream, shared) {
         let (level, line) = ended.log_line();
         log::log!(target: "desktop", level, "{line}");
@@ -1760,14 +1601,14 @@ impl Ended {
     ///
     /// [`Unheard`]: Ended::Unheard
     fn after_ask(
-        stream: &UnixStream,
+        stream: &TransportStream,
         what: &str,
         read_only: bool,
         started: Instant,
         reason: String,
     ) -> Self {
         let ms = started.elapsed().as_millis();
-        if read_only && crate::local_socket::peer_hung_up_silently(stream) {
+        if read_only && stream.peer_hung_up_silently() {
             Self::Unheard(format!(
                 "the asker of {what} left before its answer, {ms} ms after asking: {reason}"
             ))
@@ -1790,9 +1631,9 @@ impl Ended {
     /// error on a peer that is still connected stays a refusal.
     ///
     /// [`Unheard`]: Ended::Unheard
-    fn after_op_record(stream: &UnixStream, started: Instant, reason: String) -> Self {
+    fn after_op_record(stream: &TransportStream, started: Instant, reason: String) -> Self {
         let ms = started.elapsed().as_millis();
-        if write_says_peer_left(&reason) && crate::local_socket::peer_hung_up_silently(stream) {
+        if write_says_peer_left(&reason) && stream.peer_hung_up_silently() {
             Self::Unheard(format!(
                 "the asker of the op log left before its answer, {ms} ms after asking: {reason}"
             ))
@@ -1806,8 +1647,8 @@ impl Ended {
     /// established it is a refusal, so an unexplained failure stays loud.
     ///
     /// [`Probe`]: Ended::Probe
-    fn before_first_frame(stream: &UnixStream, reason: String) -> Self {
-        if crate::local_socket::peer_hung_up_silently(stream) {
+    fn before_first_frame(stream: &TransportStream, reason: String) -> Self {
+        if stream.peer_hung_up_silently() {
             Self::Probe(reason)
         } else {
             Self::Refused(reason)
@@ -1818,14 +1659,10 @@ impl Ended {
 /// Whether a failed write's `reason` (as [`write_frame`] words it) is one a
 /// peer that closed its end causes: a broken pipe, a reset, or a socket that is
 /// no longer connected. Read from the `os error` number rather than the text,
-/// which differs between macOS and Linux. A timeout is a peer that is still
+/// which differs between platforms. A timeout is a peer that is still
 /// there and slow, and anything else is ours, so those are not this.
 fn write_says_peer_left(reason: &str) -> bool {
-    let code = reason
-        .strip_suffix(')')
-        .and_then(|rest| rest.rsplit_once("(os error "))
-        .and_then(|(_, number)| number.parse::<i32>().ok());
-    matches!(code, Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN))
+    platform::write_says_peer_left(reason)
 }
 
 impl From<String> for Ended {
@@ -1834,22 +1671,8 @@ impl From<String> for Ended {
     }
 }
 
-fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
-    // Inherited from the non-blocking listener on the BSDs.
-    if let Err(error) = stream
-        .set_nonblocking(false)
-        .and_then(|()| stream.set_read_timeout(Some(HANDLER_TIMEOUT)))
-        .and_then(|()| stream.set_write_timeout(Some(HANDLER_TIMEOUT)))
-    {
-        return Err(Ended::before_first_frame(
-            stream,
-            format!("socket setup: {error}"),
-        ));
-    }
-    let uid = crate::local_socket::peer_uid(stream);
-    if !peer_allowed(uid, shared.own_uid) {
-        return Err(Ended::Refused(format!("connection from uid {uid:?}")));
-    }
+fn answer(stream: &mut TransportStream, shared: &Shared) -> Result<(), Ended> {
+    stream.setup_server(shared.own_uid)?;
     if shared.closing.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -1868,7 +1691,11 @@ fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
         },
     )
     .map_err(|reason| Ended::before_first_frame(stream, reason))?;
-    let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
+    let mut reader = BufReader::new(
+        stream
+            .try_clone_stream()
+            .map_err(|error| error.to_string())?,
+    );
     // A launch that only wanted to know whether we are alive closes here. An
     // error with nothing buffered is also before the first frame; once a byte
     // is buffered, anything that goes wrong is a frame cut short.
@@ -1964,7 +1791,7 @@ fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
 /// error is a refusal, not a verdict: the hook reads it as "judge this
 /// yourself", which is the path that has always decided.
 fn answer_gate(
-    stream: &mut UnixStream,
+    stream: &mut TransportStream,
     shared: &Shared,
     id: &str,
     cwd: &str,
@@ -1980,7 +1807,7 @@ fn answer_gate(
 /// an answer. Counted against the same [`MAX_GATE_HANDLERS`], so hook traffic
 /// of either kind cannot use up the handlers a relaunch needs.
 fn answer_scan(
-    stream: &mut UnixStream,
+    stream: &mut TransportStream,
     shared: &Shared,
     id: &str,
     repo: &str,
@@ -1997,7 +1824,7 @@ fn answer_scan(
 /// agent sessions cannot fill the [`MAX_GATE_HANDLERS`] slots the edit hooks
 /// need. One past it is answered "busy" and its asker reads for itself.
 fn answer_insights(
-    stream: &mut UnixStream,
+    stream: &mut TransportStream,
     shared: &Shared,
     id: &str,
     repo: &str,
@@ -2012,7 +1839,7 @@ fn answer_insights(
 }
 
 fn answer_agent_deliver(
-    stream: &mut UnixStream,
+    stream: &mut TransportStream,
     shared: &Shared,
     id: &str,
     request: &Request,
@@ -2027,7 +1854,7 @@ fn answer_agent_deliver(
 }
 
 fn answer_op_record(
-    stream: &mut UnixStream,
+    stream: &mut TransportStream,
     shared: &Shared,
     id: &str,
     request: &Request,
@@ -2039,7 +1866,7 @@ fn answer_op_record(
 }
 
 fn answer_turn_checkpoint(
-    stream: &mut UnixStream,
+    stream: &mut TransportStream,
     shared: &Shared,
     id: &str,
     request: &Request,
@@ -2053,14 +1880,18 @@ fn answer_turn_checkpoint(
     })
 }
 
-fn answer_awake_status(stream: &mut UnixStream, shared: &Shared, id: &str) -> Result<(), String> {
+fn answer_awake_status(
+    stream: &mut TransportStream,
+    shared: &Shared,
+    id: &str,
+) -> Result<(), String> {
     answer_asked(stream, shared, id, "the awake status read", true, || {
         attached(&shared.awake_status, "the awake status read")?()
     })
 }
 
 fn answer_awake_session(
-    stream: &mut UnixStream,
+    stream: &mut TransportStream,
     shared: &Shared,
     id: &str,
     request: &Request,
@@ -2153,12 +1984,12 @@ thread_local! {
 ///
 /// [`read_cancel`]: crate::engine::process::read_cancel
 fn call_while_asker_stays(
-    stream: &UnixStream,
+    stream: &TransportStream,
     call: impl FnOnce() -> Result<serde_json::Value, String>,
 ) -> Result<serde_json::Value, String> {
     use crate::engine::process::read_cancel;
 
-    let Ok(watched) = stream.try_clone() else {
+    let Ok(watched) = stream.try_clone_stream() else {
         return call();
     };
     let cancel = read_cancel::ReadCancel::new();
@@ -2176,7 +2007,7 @@ fn call_while_asker_stays(
                 if let Some(looks) = &looks {
                     looks.fetch_add(1, Ordering::Release);
                 }
-                if crate::local_socket::peer_hung_up_silently(&watched) {
+                if watched.peer_hung_up_silently() {
                     cancel.cancel();
                     return;
                 }
@@ -2215,7 +2046,7 @@ fn call_while_asker_stays(
 /// as it always did. An ask that acts for the world (a delivery, an op record,
 /// a checkpoint) is never abandonable: its work is not for the asker's ears.
 fn answer_asked(
-    stream: &mut UnixStream,
+    stream: &mut TransportStream,
     shared: &Shared,
     id: &str,
     name: &str,
@@ -2227,7 +2058,7 @@ fn answer_asked(
         Err("Waylode is quitting".to_string())
     } else if slot.is_none() {
         Err(format!("{name} is busy"))
-    } else if abandonable && crate::local_socket::peer_hung_up_silently(stream) {
+    } else if abandonable && stream.peer_hung_up_silently() {
         return Err(ASKER_GONE.to_string());
     } else if abandonable {
         call_while_asker_stays(stream, call)
@@ -2313,7 +2144,7 @@ impl Drop for GateSlot<'_> {
 }
 
 fn answer_orchestrate(
-    stream: &mut UnixStream,
+    stream: &mut TransportStream,
     shared: &Shared,
     id: &str,
     call: crate::terminal::orchestrate::OrchestrateCall,
@@ -2334,7 +2165,7 @@ fn answer_orchestrate(
         Err("Waylode is quitting".to_string())
     } else if slot.is_none() {
         Err("terminal orchestration is busy".to_string())
-    } else if abandonable && crate::local_socket::peer_hung_up_silently(stream) {
+    } else if abandonable && stream.peer_hung_up_silently() {
         return Err(ASKER_GONE.to_string());
     } else {
         match sink {
@@ -2415,6 +2246,10 @@ fn admit(shared: &Shared, request: Request) -> Result<Option<(Sink, Request)>, S
     Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "instance_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "instance_windows_tests.rs"]
+mod windows_tests;

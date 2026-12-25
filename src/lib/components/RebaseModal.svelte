@@ -63,10 +63,8 @@
 
   const repoGeneration = $derived($repoStore.generation);
   const defaultBranch = $derived($repoStore.defaultBranch);
-  // Identity-compared: the options list is rebuilt when the branches change,
-  // not on every keystroke-driven repoStore publish.
-  const repoBranches = $derived($repoStore.branches);
-
+  // Notifies only when the branches change, not on every repoStore publish.
+  const branchesStore = repoStore.branches;
   const branchOptions = $derived.by(() => {
     const seen = new Set<string>();
     const ordered: string[] = [];
@@ -78,10 +76,10 @@
       }
     };
     add(defaultBranch);
-    for (const branch of repoBranches) {
+    for (const branch of $branchesStore) {
       if (!branch.is_remote) add(branch.name);
     }
-    for (const branch of repoBranches) {
+    for (const branch of $branchesStore) {
       if (branch.is_remote) add(branch.name);
     }
     return ordered;

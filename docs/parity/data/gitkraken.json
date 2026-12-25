@@ -1,0 +1,541 @@
+{
+  "schema": 1,
+  "id": "gitkraken",
+  "name": "GitKraken Desktop",
+  "version": "12.8.0 (15 December 2026)",
+  "checked": "2026-12-25",
+  "sources": {
+    "staging": {
+      "kind": "web",
+      "title": "Stage, Unstage, and Ignore Files",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/staging/",
+      "checked": "2026-12-25"
+    },
+    "rebase": {
+      "kind": "web",
+      "title": "Interactive Rebase",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/interactive-rebase/",
+      "checked": "2026-12-25"
+    },
+    "merge": {
+      "kind": "web",
+      "title": "Branch, Merge, and Rebase",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/branching-and-merging/",
+      "checked": "2026-12-25"
+    },
+    "undo": {
+      "kind": "web",
+      "title": "Undo and Redo Git Actions",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/undo-and-redo/",
+      "checked": "2026-12-25"
+    },
+    "worktrees": {
+      "kind": "web",
+      "title": "Worktrees",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/worktrees/",
+      "checked": "2026-12-25"
+    },
+    "pr": {
+      "kind": "web",
+      "title": "Pull Requests",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/pull-requests/",
+      "checked": "2026-12-25"
+    },
+    "diff": {
+      "kind": "web",
+      "title": "View Diffs, File History, and Blame in GitKraken Desktop",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/diff/",
+      "checked": "2026-12-25"
+    },
+    "submodules": {
+      "kind": "web",
+      "title": "Submodules",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/submodules/",
+      "checked": "2026-12-25"
+    },
+    "lfs": {
+      "kind": "web",
+      "title": "Git LFS",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/git-lfs/",
+      "checked": "2026-12-25"
+    },
+    "interface": {
+      "kind": "web",
+      "title": "Interface Guide",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/interface/",
+      "checked": "2026-12-25"
+    },
+    "search": {
+      "kind": "web",
+      "title": "Search Git Commits",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/search/",
+      "checked": "2026-12-25"
+    },
+    "agents": {
+      "kind": "web",
+      "title": "Coding Agents",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/agents/",
+      "checked": "2026-12-25"
+    },
+    "review": {
+      "kind": "web",
+      "title": "Review and Undo Agent Changes",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/review-and-undo-agent-changes/",
+      "checked": "2026-12-25"
+    },
+    "terminal": {
+      "kind": "web",
+      "title": "Terminal",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/terminal/",
+      "checked": "2026-12-25"
+    },
+    "editor": {
+      "kind": "web",
+      "title": "Edit Files",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/editing-files/",
+      "checked": "2026-12-25"
+    },
+    "palette": {
+      "kind": "web",
+      "title": "Command Palette",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/command-palette/",
+      "checked": "2026-12-25"
+    },
+    "rn11": {
+      "kind": "web",
+      "title": "GitKraken Desktop 11.x release notes",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/11x/",
+      "checked": "2026-12-25"
+    },
+    "rn12": {
+      "kind": "web",
+      "title": "GitKraken Desktop Release Notes",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/current/",
+      "checked": "2026-12-25"
+    },
+    "install": {
+      "kind": "web",
+      "title": "How to Install GitKraken Desktop",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/how-to-install/",
+      "checked": "2026-12-25"
+    },
+    "setup": {
+      "kind": "web",
+      "title": "Open, Clone, or Initialize Repo",
+      "url": "https://help.gitkraken.com/gitkraken-desktop/open-clone-init/",
+      "checked": "2026-12-25"
+    },
+    "pricing": {
+      "kind": "web",
+      "title": "GitKraken Plans & Pricing",
+      "url": "https://www.gitkraken.com/pricing",
+      "checked": "2026-12-25"
+    },
+    "download": {
+      "kind": "web",
+      "title": "Download GitKraken Desktop",
+      "url": "https://www.gitkraken.com/download",
+      "checked": "2026-12-25"
+    },
+    "eula": {
+      "kind": "web",
+      "title": "GitKraken End User License Agreement",
+      "url": "https://www.gitkraken.com/eula",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "yes",
+      "note": "Lines and hunks can be staged, unstaged or discarded from the diff view.",
+      "quote": "Stage, unstage, and discard selected lines or hunks from the diff view",
+      "sources": [
+        "staging"
+      ]
+    },
+    "git.interactive_rebase": {
+      "status": "yes",
+      "note": "A rebase view reorders, squashes, rewords and drops commits; the source branch may not contain merge commits.",
+      "quote": "lets you reorder, combine, rename, or drop commits",
+      "sources": [
+        "rebase"
+      ]
+    },
+    "git.conflict_editor": {
+      "status": "yes",
+      "note": "A built-in merge tool shows both branches above an output pane; typing in the output pane needs a paid plan.",
+      "quote": "Use checkboxes or click + to select lines. Use arrow keys to navigate conflicts.",
+      "sources": [
+        "merge"
+      ]
+    },
+    "git.undo": {
+      "status": "yes",
+      "note": "The Undo button steps back through supported actions, including commit, reset, branch delete and rebase; merge is not in the documented list.",
+      "quote": "Checkout, Commit, Discard, Delete branch, Remove remote, Reset branch to a commit",
+      "sources": [
+        "undo"
+      ]
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "Worktrees are created, opened, locked and removed from the side panel.",
+      "quote": "You can create, switch, lock, and remove worktrees from the Left Panel",
+      "sources": [
+        "worktrees"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "yes",
+      "note": "Shows and rebases GitHub.com pull request stacks; the branches must already be stacked pull requests on GitHub.com.",
+      "quote": "rebases each branch in the stack onto the branch below it",
+      "sources": [
+        "pr"
+      ]
+    },
+    "git.blame_history": {
+      "status": "yes",
+      "note": "Both file history and line blame open from any file diff.",
+      "quote": "open its diff and click History or Blame in the upper-right corner",
+      "sources": [
+        "diff"
+      ]
+    },
+    "git.submodules_lfs": {
+      "status": "yes",
+      "note": "Submodules can be added, initialised and updated, and Git LFS can be set up, tracked, pulled and pruned in the app.",
+      "quote": "Use the LFS menu in the toolbar to run commands",
+      "sources": [
+        "submodules",
+        "lfs"
+      ]
+    },
+    "graph.lanes": {
+      "status": "yes",
+      "note": "The commit graph draws branches as columns and merges as connecting lines.",
+      "quote": "Columns represent branches, and lines show merges and relationships",
+      "sources": [
+        "interface"
+      ]
+    },
+    "graph.search": {
+      "status": "yes",
+      "note": "Commits are searched by message, SHA or author, within the commits loaded in the graph.",
+      "quote": "Search commits by message, SHA, or author",
+      "sources": [
+        "search"
+      ]
+    },
+    "graph.actions": {
+      "status": "yes",
+      "note": "Commits and branches in the graph have context menus, and branches can be dragged onto each other to merge or rebase.",
+      "quote": "Right-click any commit in the graph and select Create branch here",
+      "sources": [
+        "merge"
+      ]
+    },
+    "graph.compare": {
+      "status": "yes",
+      "note": "Selecting two commits in the graph shows the diff between them.",
+      "quote": "Select 2 commits with Shift + click to compare them directly",
+      "sources": [
+        "diff"
+      ]
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "Pull requests are created in an in-app form for GitHub, GitLab, Bitbucket and Azure DevOps.",
+      "quote": "Drag one branch onto another in the graph and select Start a pull request",
+      "sources": [
+        "pr"
+      ]
+    },
+    "pr.review": {
+      "status": "partial",
+      "note": "For GitHub, the app shows the full diff and accepts general comments; the in-app review mode was replaced in 12.x, and reviews now open in the browser.",
+      "quote": "The pull request opens in GitKraken Code Review in your browser",
+      "sources": [
+        "pr"
+      ]
+    },
+    "pr.checks": {
+      "status": "yes",
+      "note": "Pull request icons show whether CI passed, is pending or failed; the build itself opens in the browser.",
+      "quote": "PR icons show CI status and review state",
+      "sources": [
+        "pr"
+      ]
+    },
+    "pr.merge": {
+      "status": "yes",
+      "note": "Pull requests can be merged from the app; the provider table lists GitHub, GitLab, Bitbucket and Azure DevOps.",
+      "quote": "Click Merge Pull Request in GitHub Pull Request View and select a merge strategy",
+      "sources": [
+        "pr"
+      ]
+    },
+    "pr.hosts": {
+      "status": "yes",
+      "note": "Supports GitHub, GitLab, Bitbucket and Azure DevOps.",
+      "quote": "Supported providers on this page: GitHub, GitLab, Bitbucket, and Azure DevOps",
+      "sources": [
+        "pr"
+      ]
+    },
+    "agents.parallel": {
+      "status": "yes",
+      "note": "Several agent sessions run at once and appear as cards in the Agents view; the free plan has this view for public repositories only.",
+      "quote": "You can also start another agent in a worktree where one is already running",
+      "sources": [
+        "agents",
+        "pricing"
+      ]
+    },
+    "agents.isolation": {
+      "status": "yes",
+      "note": "Starting a session creates a new branch and Git worktree for that agent.",
+      "quote": "creates a new worktree from the selected base branch, runs any configured setup commands",
+      "sources": [
+        "agents"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "yes",
+      "note": "Launches Claude Code, Codex CLI, Copilot CLI, Cursor CLI, Gemini CLI and OpenCode, each installed separately.",
+      "quote": "Claude Code, Codex CLI, Copilot CLI, Cursor CLI, Gemini CLI, or OpenCode",
+      "sources": [
+        "agents"
+      ]
+    },
+    "agents.messaging": {
+      "status": "unverified",
+      "note": "The coding agents page describes no messages between sessions."
+    },
+    "agents.collision": {
+      "status": "unverified",
+      "note": "Conflict Prevention warns about overlap with the target branch or with teammates' commits; a warning between two agents' worktrees is not described."
+    },
+    "agents.board": {
+      "status": "yes",
+      "note": "Sessions can be started from the issue lists in Launchpad and the side panel, with the issue details passed to the agent.",
+      "quote": "Start an agent session from an issue to create a branch and worktree for that issue",
+      "sources": [
+        "agents"
+      ]
+    },
+    "agents.cloud": {
+      "status": "unverified",
+      "note": "The pages read describe agent CLIs running in the embedded terminal; hosted runs are not mentioned."
+    },
+    "agents.load": {
+      "status": "unverified",
+      "note": "The coding agents page mentions no memory, CPU or session limit."
+    },
+    "agents.batch_land": {
+      "status": "unverified",
+      "note": "The agent merge guide describes merging branches one at a time into an integration branch by hand."
+    },
+    "chat.timeline": {
+      "status": "unverified",
+      "note": "Agents run in the embedded terminal with status cards beside them; a structured message view is not described."
+    },
+    "chat.approvals": {
+      "status": "yes",
+      "note": "Permission requests from Claude Code, Codex CLI and Copilot CLI are allowed or denied on the worktree card.",
+      "quote": "its session row on the card in the Agents view shows the request and the tool",
+      "sources": [
+        "agents"
+      ]
+    },
+    "chat.steer": {
+      "status": "unverified",
+      "note": "Follow-up prompts are typed in the agent's own terminal; queueing is not described."
+    },
+    "chat.resume": {
+      "status": "unverified",
+      "note": "The agents and terminal pages do not say whether sessions can be continued after a restart."
+    },
+    "chat.attachments": {
+      "status": "unverified",
+      "note": "Files can be dragged into the terminal to insert their path; images in a message are not described."
+    },
+    "chat.rewind": {
+      "status": "unverified",
+      "note": "Agent changes are undone with Git actions; returning to an earlier turn is not described."
+    },
+    "chat.model": {
+      "status": "unverified",
+      "note": "The coding agent is chosen per session; a model or effort choice is not described."
+    },
+    "chat.diff": {
+      "status": "partial",
+      "note": "Shows the diff of an agent's uncommitted and committed work; sending comments back to the agent is not described.",
+      "quote": "shows what it changed and lets you discard, reset, or revert the work you do not want",
+      "sources": [
+        "review"
+      ]
+    },
+    "chat.remote": {
+      "status": "unverified",
+      "note": "Not mentioned in the desktop agents page."
+    },
+    "terminal.builtin": {
+      "status": "yes",
+      "note": "An in-app terminal runs in the open repository or worktree.",
+      "quote": "runs commands in the open repository or worktree",
+      "sources": [
+        "terminal"
+      ]
+    },
+    "terminal.splits": {
+      "status": "partial",
+      "note": "Several terminal tabs are supported for each worktree; split panes are not described.",
+      "quote": "The terminal panel supports multiple terminal tabs",
+      "sources": [
+        "terminal"
+      ]
+    },
+    "terminal.persist": {
+      "status": "unverified",
+      "note": "The terminal page covers switching worktrees, not quitting the app."
+    },
+    "terminal.browser": {
+      "status": "unverified"
+    },
+    "code.graph": {
+      "status": "unverified"
+    },
+    "code.search": {
+      "status": "unverified",
+      "note": "The search page covers commits only, by message, SHA and author."
+    },
+    "code.editor": {
+      "status": "yes",
+      "note": "A built-in editor opens, edits, saves and stages repository files.",
+      "quote": "has a built-in editor where you open, edit, save, discard, and stage files",
+      "sources": [
+        "editor"
+      ]
+    },
+    "code.mcp_server": {
+      "status": "unverified",
+      "note": "GitKraken's MCP server is documented as part of its CLI and GitLens, not of the desktop app."
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "unverified",
+      "note": "Not mentioned in the interface, preferences, keyboard or release notes pages."
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "Ctrl or Cmd + P opens a searchable command palette.",
+      "quote": "to run commands, open files and repositories, check out branches, and change settings from the keyboard",
+      "sources": [
+        "palette"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "unverified",
+      "note": "The keyboard shortcuts and preferences pages do not mention changing shortcuts."
+    },
+    "a11y.vision": {
+      "status": "yes",
+      "note": "Built-in high-contrast themes, last named in the 11.x release notes; the current themes page says only that built-in themes remain, and custom themes are disabled.",
+      "quote": "Light, dark, and high-contrast themes will remain available",
+      "sources": [
+        "rn11"
+      ]
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "Released for macOS 13 and later on Intel and Apple Silicon.",
+      "quote": "macOS 13+ on Intel and Apple Silicon",
+      "sources": [
+        "install"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "Released for Windows 10 and later.",
+      "quote": "Double-click the .exe file. GitKraken Desktop installs and launches automatically",
+      "sources": [
+        "install"
+      ]
+    },
+    "platform.linux": {
+      "status": "yes",
+      "note": "Released as .deb, .rpm, .tar.gz and Snap for listed Ubuntu, Debian, RHEL and Fedora versions.",
+      "quote": "Other distributions may work but are not officially supported",
+      "sources": [
+        "install"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "partial",
+      "note": "Integration connections follow the GitKraken account; syncing the other preferences is not described.",
+      "quote": "connected through your GitKraken account and synced across all your devices",
+      "sources": [
+        "rn12"
+      ]
+    },
+    "platform.import": {
+      "status": "unverified"
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "The Community plan costs nothing and is limited to local repositories and public remotes.",
+      "quote": "Community plan is free for local repositories and public cloud-hosted repositories",
+      "sources": [
+        "download"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "no",
+      "basis": "stated",
+      "note": "Privately hosted remote repositories need the paid Pro plan or higher.",
+      "quote": "Local and publicly-hosted remote repositories only",
+      "sources": [
+        "pricing"
+      ]
+    },
+    "licence.no_account": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The setup steps to finish before managing repositories include creating a GitKraken account; a separately sold offline edition is documented apart.",
+      "quote": "Create an account and configure your profile. GitKraken Desktop opens your browser to sign up",
+      "sources": [
+        "setup"
+      ]
+    },
+    "licence.open_source": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The licence describes the software as proprietary to GitKraken.",
+      "quote": "are owned by, proprietary to, and valuable trade secrets of GitKraken",
+      "sources": [
+        "eula"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "unverified",
+      "note": "The privacy policy says the applications send usage analytics and crash reports; no desktop setting to turn this off was found in the preferences page."
+    }
+  }
+}

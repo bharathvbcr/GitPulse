@@ -13,10 +13,15 @@ const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "App.s
 /**
  * The branch body App.svelte renders for one tab: everything between that
  * tab's `activeTab === "<id>"` test and the next branch in the chain.
+ *
+ * Anchored to the markup branch, not the bare comparison: the script compares
+ * `activeTab` too (the Mavi approve keys do), and it comes first in the file.
  */
 function branchFor(tab: string): string {
-  const start = source.indexOf(`$repoStore.activeTab === "${tab}"`);
-  if (start === -1) return "";
+  const start = ["{#if ", "{:else if "]
+    .map((opener) => source.indexOf(`${opener}$repoStore.activeTab === "${tab}"}`))
+    .find((index) => index !== -1);
+  if (start === undefined) return "";
   const rest = source.slice(start);
   const next = rest.slice(1).search(/\{:else if |\{\/if\}/);
   return next === -1 ? rest : rest.slice(0, next + 1);

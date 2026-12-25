@@ -22,7 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::client::Outcome;
@@ -592,9 +592,49 @@ impl Store {
     }
 
     /// Append one complete line to `<dir>/<day>.jsonl`.
+    ///
+    /// One writer at a time: the crate looks at the last byte to see whether an
+    /// earlier line was cut short, and another process's line that is only partly
+    /// written looks the same, which would put an empty line between the two.
     pub fn append(&self, day: &str, line: &[u8]) -> io::Result<Appended> {
+        #[cfg(unix)]
+        let _writer = self.lock_dir(day);
         self.inner.append(day, line)
     }
+
+    /// The store directory, held against other writers. Locking the directory
+    /// itself leaves no lock file among the records. `None` when nothing would be
+    /// written, or when the lock cannot be had within [`Self::LOCK_WAIT`]: a record
+    /// after a stray empty line is worth more than no record.
+    #[cfg(unix)]
+    fn lock_dir(&self, day: &str) -> Option<std::fs::File> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        if collect_forced_off() || !dc_lappi::record::is_day(day) {
+            return None;
+        }
+        // Made here as the crate makes it, so that the first writers wait too.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(self.dir())
+            .ok()?;
+        let dir = std::fs::File::open(self.dir()).ok()?;
+        let deadline = Instant::now() + Self::LOCK_WAIT;
+        loop {
+            match dir.try_lock() {
+                Ok(()) => return Some(dir),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// How long one record waits for another process's.
+    #[cfg(unix)]
+    const LOCK_WAIT: Duration = Duration::from_secs(5);
 
     /// Whether this is the first failure, so the caller logs exactly once.
     pub fn first_failure(&self) -> bool {
@@ -664,19 +704,22 @@ pub fn now_epoch_secs() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 struct PendingIndexEntry {
     key: String,
     record_id: String,
     recorded_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 struct PendingIndexFile {
     version: u32,
     entries: Vec<PendingIndexEntry>,
 }
 
+#[cfg(unix)]
 impl Default for PendingIndexFile {
     fn default() -> Self {
         Self {
@@ -705,7 +748,9 @@ impl PendingIndex {
     /// Maximum age before a pending PR triage entry expires without pairing.
     pub const TTL: Duration = Duration::from_secs(6 * 60 * 60);
     pub const FILENAME: &str = "pr_triage_pending.json";
+    #[cfg(unix)]
     const LOCK_FILENAME: &str = "pr_triage_pending.lock";
+    #[cfg(unix)]
     const FORMAT_VERSION: u32 = 1;
     #[cfg(unix)]
     const MAX_INDEX_FILE_BYTES: u64 = 1024 * 1024;
@@ -950,6 +995,9 @@ impl PendingIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dc_lappi::record::is_day;
+    #[cfg(unix)]
+    use dc_lappi::record::scan_store;
 
     #[cfg(unix)]
     #[test]
@@ -997,9 +1045,9 @@ mod tests {
 
     #[test]
     fn days_cannot_name_a_path() {
-        assert!(dc_lappi::is_day("2026-10-06"));
+        assert!(is_day("2026-10-06"));
         for bad in ["2026-10-6", "../../etc", "2026/10/06", "2026-10-06x", ""] {
-            assert!(!dc_lappi::is_day(bad), "{bad}");
+            assert!(!is_day(bad), "{bad}");
         }
     }
 
@@ -1047,11 +1095,12 @@ mod tests {
                 & 0o777,
             0o600
         );
-        assert_eq!(
-            dc_lappi::record::scan_store(&store_dir).expect("scan_store"),
-            0,
-            "pending index files must not count toward .jsonl bytes"
-        );
+        // Every file in a store folder counts toward its cap, which is why
+        // `Store::pending_index` keeps the index beside the folder, not in it.
+        let index_bytes = std::fs::metadata(writer.index_path())
+            .expect("index meta")
+            .len();
+        assert_eq!(scan_store(&store_dir).expect("scan_store"), index_bytes);
 
         let fresh = PendingIndex::new(store_dir.clone());
         assert_eq!(

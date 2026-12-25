@@ -44,7 +44,7 @@
   import { askConfirm } from "../../stores/modalStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
-  import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { MAX_MAVI_PANES, maviStore, type MaviComposeRequest } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
   import {
     MAX_MAVI_ATTACHMENTS,
@@ -149,11 +149,14 @@
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
+  /** Whoever filled the form wants to know if it is sent. */
+  let composeSent = $state.raw<((message: string) => void) | undefined>(undefined);
 
   /** Shows the new-thread form prefilled; the page routes compose requests to the focused pane. */
-  export function compose(request: { id: number; message: string; newWorktree: boolean }) {
+  export function compose(request: MaviComposeRequest) {
     composeId = Math.max(composeId + 1, request.id);
     prefill = request.message;
+    composeSent = request.onSent;
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
     initialModel = undefined;
@@ -164,6 +167,7 @@
 
   export function startFreshThread() {
     composeId += 1;
+    composeSent = undefined;
     prefill = "";
     preferWorktree = false;
     initialAgent = undefined;
@@ -291,6 +295,7 @@
     const chosen = pendingHandoff;
     const draft = record ? (maviStore.drafts[record.key] ?? "").trim() : "";
     composeId += 1;
+    composeSent = undefined;
     prefill = draft;
     preferWorktree = false;
     initialAgent = chosen.agent;
@@ -473,6 +478,8 @@
   // or repeats a card the reader can already see. Scoped to the pane: another
   // pane's cards are another thread's.
   let onScreen = $state<ReadonlySet<string>>(new Set());
+  /** Cards waiting on the reader: permission requests and the agent's open questions. */
+  const PENDING_PROMPT = '.mavi-approval[data-request], .mavi-question[data-state="open"][data-request]';
   let requestIds = $derived(approvals.map((a) => a.approval?.requestId ?? "").join(","));
   $effect(() => {
     void requestIds;
@@ -490,7 +497,7 @@
         }
         onScreen = new Set(seen);
       });
-      for (const el of paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")) observer.observe(el);
+      for (const el of paneEl.querySelectorAll<HTMLElement>(PENDING_PROMPT)) observer.observe(el);
     });
     return () => {
       cancelled = true;
@@ -531,8 +538,8 @@
   function reviewApproval() {
     if (!paneEl) return;
     const target =
-      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
-      paneEl.querySelector<HTMLElement>(".mavi-approval");
+      [...paneEl.querySelectorAll<HTMLElement>(PENDING_PROMPT)].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
+      paneEl.querySelector<HTMLElement>(PENDING_PROMPT);
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
   }
@@ -726,6 +733,7 @@
             <MaviNewThread
               bind:this={newThreadRef}
               {prefill}
+              onSent={composeSent}
               {preferWorktree}
               {initialAgent}
               {initialModel}
@@ -743,6 +751,7 @@
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
+          {focused}
           {thread}
           {root}
           {working}

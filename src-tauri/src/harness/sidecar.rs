@@ -1490,9 +1490,8 @@ fn test_binary_absent() -> bool {
     TEST_BINARY_ABSENT.with(std::cell::Cell::get)
 }
 
-/// [`bind_test_binary`] for "no harness installed". Unix-only, as its one
-/// caller (`hooks::tests::adv_held`) is.
-#[cfg(all(test, unix))]
+/// [`bind_test_binary`] for "no harness installed".
+#[cfg(test)]
 pub(crate) fn bind_no_binary(_serial: &SidecarTestGuard) -> TestBinaryBinding {
     set_test_binary(None);
     TEST_BINARY_ABSENT.with(|absent| absent.set(true));
@@ -1852,11 +1851,14 @@ fn sidecar_ambient_env(
         "CODEX_HOME",
     ];
     const SECRET_SUFFIXES: &[&str] = &["_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSPHRASE"];
-    vars.filter(|(name, _)| {
+    vars.filter(|(name, value)| {
         let Some(name) = name.to_str() else {
             return false;
         };
         let upper = name.to_ascii_uppercase();
+        if upper == crate::tool_install::companion::WAYLODE_BIN_DIR_ENV {
+            return !value.is_empty() && Path::new(value).is_absolute();
+        }
         EXACT.contains(&upper.as_str())
             || upper.starts_with("LC_")
             || upper.starts_with("XDG_")
@@ -1864,6 +1866,9 @@ fn sidecar_ambient_env(
                 // Only this app names the descriptor; an inherited one would
                 // point Manvi at whatever that number happens to be here.
                 && upper != CREDENTIAL_FD_ENV
+                // Legacy bridge alias rejected by older manvi binaries at startup;
+                // sidecar_command resolves and injects canonical MANVI_PROXY_BRIDGE_BINARY.
+                && upper != crate::tool_install::companion::MANVI_PROXY_BRIDGE_BIN_ENV
                 && !SECRET_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix)))
     })
     .collect()
@@ -1923,6 +1928,29 @@ fn sidecar_command(
         {
             command.env("PATH", child_path);
         }
+    }
+    #[cfg(target_os = "linux")]
+    match crate::tool_install::companion::resolve_manvi_proxy_bridge(Some(binary)) {
+        Ok(resolved) => {
+            command.env(
+                crate::tool_install::companion::MANVI_PROXY_BRIDGE_BINARY_ENV,
+                resolved.path,
+            );
+        }
+        Err(crate::tool_install::companion::ProxyBridgeResolveError::InvalidExplicitEnv(
+            crate::tool_install::companion::CompanionResolveError::InvalidExplicitEnv {
+                value, ..
+            },
+        )) => {
+            // Preserve an invalid explicit override (including from legacy
+            // MANVI_PROXY_BRIDGE_BIN) under the canonical variable so manvi
+            // fails closed rather than falling back to a sibling binary.
+            command.env(
+                crate::tool_install::companion::MANVI_PROXY_BRIDGE_BINARY_ENV,
+                value,
+            );
+        }
+        Err(_) => {}
     }
     // Always pin or clear model env. An ambient shell `MANVI_*` would otherwise
     // leak into a GUI-launched child and contradict the Local model servers card.
@@ -4615,6 +4643,12 @@ done
 
     #[test]
     fn sidecar_env_allowlist_keeps_config_and_drops_credentials() {
+        // An absolute folder on Windows starts with a drive or a share.
+        let bin_dir = if cfg!(windows) {
+            r"C:\Program Files\Waylode\bin"
+        } else {
+            "/opt/waylode/bin"
+        };
         let ambient = [
             ("HOME", "/h"),
             ("LC_ALL", "C"),
@@ -4626,6 +4660,12 @@ done
             ("SSH_AUTH_SOCK", "/s"),
             ("HTTPS_PROXY", "http://p"),
             ("MANVI_LOG", "debug"),
+            (
+                "MANVI_PROXY_BRIDGE_BINARY",
+                "/opt/waylode/bin/manvi-proxy-bridge",
+            ),
+            ("MANVI_PROXY_BRIDGE_BIN", "/opt/waylode/bin/legacy-bridge"),
+            ("WAYLODE_BIN_DIR", bin_dir),
             // Only the app names the credential descriptor; an inherited one
             // would point Manvi at whatever that number is here.
             ("MANVI_CREDENTIAL_FD", "9"),
@@ -4658,9 +4698,103 @@ done
                 "CODEX_HOME",
                 "SSH_AUTH_SOCK",
                 "HTTPS_PROXY",
-                "MANVI_LOG"
+                "MANVI_LOG",
+                "MANVI_PROXY_BRIDGE_BINARY",
+                "WAYLODE_BIN_DIR",
             ]
         );
+
+        // Relative WAYLODE_BIN_DIR must never be forwarded. On Windows that
+        // includes a folder on whichever drive is current.
+        let mut relative = vec!["./rel-bin", "rel-bin", ".", ""];
+        if cfg!(windows) {
+            relative.extend(["/opt/waylode/bin", r"\opt\waylode\bin", r"C:rel-bin"]);
+        }
+        for dir in relative {
+            let kept = sidecar_ambient_env(std::iter::once((
+                std::ffi::OsString::from("WAYLODE_BIN_DIR"),
+                std::ffi::OsString::from(dir),
+            )));
+            assert!(kept.is_empty(), "relative WAYLODE_BIN_DIR leaked: {kept:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sidecar_command_hands_off_canonical_proxy_bridge_and_strips_alias() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let scratch = tmp.path().join("scratch");
+        let suite_dir = tmp.path().join("suite-bin");
+        let waylode_dir = tmp.path().join("waylode-bin");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&suite_dir).unwrap();
+        std::fs::create_dir_all(&waylode_dir).unwrap();
+
+        let write_exec = |path: &Path| {
+            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let manvi_bin = suite_dir.join("manvi");
+        let waylode_bridge = waylode_dir.join("manvi-proxy-bridge");
+        let alias_bridge = tmp.path().join("alias-bridge");
+        write_exec(&manvi_bin);
+        write_exec(&waylode_bridge);
+        write_exec(&alias_bridge);
+
+        let env_of = |command: &Command, key: &str| {
+            command
+                .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .map(|(_, v)| v.map(std::ffi::OsStr::to_owned))
+        };
+
+        // 1. Legacy MANVI_PROXY_BRIDGE_BIN is translated to MANVI_PROXY_BRIDGE_BINARY and stripped.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove("MANVI_PROXY_BRIDGE_BINARY")
+                .set("MANVI_PROXY_BRIDGE_BIN", &alias_bridge)
+                .set("WAYLODE_BIN_DIR", &waylode_dir);
+            let cmd = sidecar_command(manvi_bin.to_str().unwrap(), &scratch, None, None);
+            assert_eq!(env_of(&cmd, "MANVI_PROXY_BRIDGE_BIN"), None);
+            assert_eq!(
+                env_of(&cmd, "MANVI_PROXY_BRIDGE_BINARY"),
+                Some(Some(alias_bridge.as_os_str().to_owned()))
+            );
+            assert_eq!(
+                env_of(&cmd, "WAYLODE_BIN_DIR"),
+                Some(Some(waylode_dir.as_os_str().to_owned()))
+            );
+        }
+
+        // 2. Relocated WAYLODE_BIN_DIR bridge is injected as MANVI_PROXY_BRIDGE_BINARY.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove("MANVI_PROXY_BRIDGE_BINARY")
+                .remove("MANVI_PROXY_BRIDGE_BIN")
+                .set("WAYLODE_BIN_DIR", &waylode_dir);
+            let cmd = sidecar_command(manvi_bin.to_str().unwrap(), &scratch, None, None);
+            assert_eq!(
+                env_of(&cmd, "MANVI_PROXY_BRIDGE_BINARY"),
+                Some(Some(waylode_bridge.as_os_str().to_owned()))
+            );
+        }
+
+        // 3. Invalid MANVI_PROXY_BRIDGE_BINARY fails closed (not replaced by alias or WAYLODE_BIN_DIR).
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("MANVI_PROXY_BRIDGE_BINARY", "/no/such/canonical-bridge")
+                .set("MANVI_PROXY_BRIDGE_BIN", &alias_bridge)
+                .set("WAYLODE_BIN_DIR", &waylode_dir);
+            let cmd = sidecar_command(manvi_bin.to_str().unwrap(), &scratch, None, None);
+            assert_eq!(env_of(&cmd, "MANVI_PROXY_BRIDGE_BIN"), None);
+            assert_eq!(
+                env_of(&cmd, "MANVI_PROXY_BRIDGE_BINARY"),
+                Some(Some(std::ffi::OsString::from("/no/such/canonical-bridge")))
+            );
+        }
     }
 
     #[test]
@@ -6394,6 +6528,7 @@ while IFS= read -r line; do handle "$line" & done
     fn broken_manvi_bin_override_is_named_not_silent_absent() {
         let serial = test_serial();
         let _env = crate::test_support::env::bind_env(&serial)
+            .remove("WAYLODE_MANVI_BIN")
             .set("GITPULSE_MANVI_BIN", "/no/such/manvi-override");
         let msg = resolve_binary_absence();
         assert!(

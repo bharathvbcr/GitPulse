@@ -752,160 +752,179 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(embedded).toEqual(source);
   });
 
-  it("bootstrap.sh downloads, SHA-256 verifies, and installs manvi-proxy-bridge beside manvi", () => {
+  it("bootstrap.sh downloads, SHA-256 verifies, and installs all headless binaries from waylode-suite-<version>-<target>.tar.gz and fails closed on mismatch or missing entry", () => {
     const s = sandbox();
+    const suiteTarget = process.arch === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
+    const version = "0.2.0";
+    const releaseTag = `v${version}`;
+    const releaseDir = path.join(s.dir, "releases", releaseTag);
+    const suiteStage = path.join(s.dir, "suite-stage");
     const binDir = path.join(s.dir, "out-bin");
-    const mockAssets = path.join(s.dir, "mock-assets");
-    mkdirSync(mockAssets, { recursive: true });
-    const arch = process.arch === "arm64" ? "arm64" : "amd64";
-    const manviVer = "v0.2.0";
-    const manviAsset = `manvi-${manviVer}-linux-${arch}`;
-    const bridgeAsset = `manvi-proxy-bridge-${manviVer}-linux-${arch}`;
-    writeFileSync(path.join(mockAssets, manviAsset), "#!/bin/sh\necho manvi\n", { mode: 0o755 });
-    writeFileSync(path.join(mockAssets, bridgeAsset), "#!/bin/sh\necho bridge\n", { mode: 0o755 });
-
-    const sha = (p: string) =>
-      spawnSync("/bin/sh", ["-c", `sha256sum "${p}" | awk '{print $1}'`], { encoding: "utf8" }).stdout.trim();
-    const sums = `${sha(path.join(mockAssets, manviAsset))}  ${manviAsset}\n${sha(path.join(mockAssets, bridgeAsset))}  ${bridgeAsset}\n`;
-    writeFileSync(path.join(mockAssets, "SHA256SUMS"), sums, "utf8");
-
-    s.stub(
-      "curl",
-      `OUT=""\nURL=""\nwhile [ "$#" -gt 0 ]; do\n  case "$1" in\n    -o) OUT="$2"; shift 2 ;;\n    --max-time) shift 2 ;;\n    https://*) URL="$1"; shift ;;\n    *) shift ;;\n  esac\ndone\ncp "${mockAssets}/$(basename "$URL")" "$OUT"`,
-    );
-
-    const res = spawnSync(
-      "/bin/sh",
-      [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--skip-devmap", "--manvi-version", manviVer],
-      { encoding: "utf8", env: { PATH: `${s.stubs}:/usr/bin:/bin`, HOME: s.home } },
-    );
-    expect(res.status, res.stdout + res.stderr).toBe(0);
-    expect(existsSync(path.join(binDir, "manvi"))).toBe(true);
-    expect(existsSync(path.join(binDir, "manvi-proxy-bridge"))).toBe(true);
-
-    // A tampered bridge fails the whole install closed.
-    writeFileSync(path.join(mockAssets, bridgeAsset), "#!/bin/sh\necho tampered\n", { mode: 0o755 });
-    const badBin = path.join(s.dir, "out-bin-bad-bridge");
-    const bad = spawnSync(
-      "/bin/sh",
-      [bootstrap, "--bin-dir", badBin, "--skip-waylode", "--skip-devmap", "--manvi-version", manviVer],
-      { encoding: "utf8", env: { PATH: `${s.stubs}:/usr/bin:/bin`, HOME: s.home } },
-    );
-    expect(bad.status).not.toBe(0);
-    expect(existsSync(path.join(badBin, "manvi-proxy-bridge"))).toBe(false);
-  });
-
-  it("bootstrap.sh downloads, SHA-256 verifies, and installs DevCouncil, Manvi, and manvi-proxy-bridge and fails closed on mismatch", () => {
-    const s = sandbox();
-    const arch = process.arch === "arm64" ? "arm64" : "amd64";
-    const devmapVer = "v0.3.2";
-    const manviVer = "v0.2.0";
-
-    const devDir = path.join(s.dir, "releases/devcouncil", devmapVer);
-    const devStage = path.join(s.dir, "dev-stage");
-    const manviDir = path.join(s.dir, "releases/manvi", manviVer);
-    const binDir = path.join(s.dir, "out-bin");
-    mkdirSync(devDir, { recursive: true });
-    mkdirSync(devStage, { recursive: true });
-    mkdirSync(manviDir, { recursive: true });
+    mkdirSync(releaseDir, { recursive: true });
+    mkdirSync(suiteStage, { recursive: true });
     mkdirSync(binDir, { recursive: true });
 
-    for (const bin of ["devcouncil", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact"]) {
-      const p = path.join(devStage, bin);
+    const suiteBins = [
+      "wl",
+      "wayloded",
+      "waylode-mcp",
+      "waylode-hook",
+      "waylode-ptyd",
+      "devcouncil",
+      "devmap",
+      "dcstore",
+      "dcverify",
+      "dcgrep",
+      "dcredact",
+      "dc-compat",
+      "manvi",
+      "manvi-desktop",
+      "anthropic-account",
+      "manvi-proxy-bridge",
+    ];
+    for (const bin of suiteBins) {
+      const p = path.join(suiteStage, bin);
       writeFileSync(p, `#!/bin/sh\necho "${bin}"\n`);
       chmodSync(p, 0o755);
     }
-    const devArchive = `devcouncil_${devmapVer}_linux_${arch}.tar.gz`;
-    const tarRes = spawnSync(
-      "tar",
-      ["-czf", path.join(devDir, devArchive), "-C", devStage, "devcouncil", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact"],
-      { encoding: "utf8" },
-    );
-    expect(tarRes.status).toBe(0);
-    const devSha = spawnSync("sha256sum", [devArchive], { cwd: devDir, encoding: "utf8" });
-    expect(devSha.status).toBe(0);
-    writeFileSync(path.join(devDir, `${devArchive}.sha256`), devSha.stdout);
 
-    const manviAsset = `manvi-${manviVer}-linux-${arch}`;
-    const manviBridgeAsset = `manvi-proxy-bridge-${manviVer}-linux-${arch}`;
-    const manviPath = path.join(manviDir, manviAsset);
-    const manviBridgePath = path.join(manviDir, manviBridgeAsset);
-    writeFileSync(manviPath, "#!/bin/sh\necho manvi\n");
-    chmodSync(manviPath, 0o755);
-    writeFileSync(manviBridgePath, "#!/bin/sh\necho manvi-proxy-bridge\n");
-    chmodSync(manviBridgePath, 0o755);
-    const manviSha = spawnSync("sha256sum", [manviAsset, manviBridgeAsset], { cwd: manviDir, encoding: "utf8" });
-    expect(manviSha.status).toBe(0);
-    writeFileSync(path.join(manviDir, "SHA256SUMS"), manviSha.stdout);
+    const suiteArchive = `waylode-suite-${version}-${suiteTarget}.tar.gz`;
+    const tarRes = spawnSync("tar", ["-czf", path.join(releaseDir, suiteArchive), "-C", suiteStage, "."], {
+      encoding: "utf8",
+    });
+    expect(tarRes.status, tarRes.stderr).toBe(0);
 
-    const ok = spawnSync(
-      "/bin/sh",
-      [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--devmap-version", devmapVer, "--manvi-version", manviVer],
-      {
-        encoding: "utf8",
-        env: {
-          PATH: "/usr/bin:/bin",
-          HOME: s.home,
-          DEVMAP_RELEASE_BASE: `file://${path.join(s.dir, "releases/devcouncil")}`,
-          MANVI_RELEASE_BASE: `file://${path.join(s.dir, "releases/manvi")}`,
-        },
-      },
-    );
+    const shaRes = spawnSync("sha256sum", [suiteArchive], { cwd: releaseDir, encoding: "utf8" });
+    expect(shaRes.status).toBe(0);
+    const sumsFile = path.join(releaseDir, `Waylode_${version}_SHA256SUMS.txt`);
+    writeFileSync(sumsFile, shaRes.stdout, "utf8");
+
+    const releaseBase = `file://${path.join(s.dir, "releases")}`;
+    const ok = spawnSync("/bin/sh", [bootstrap, "--bin-dir", binDir, "--waylode-version", releaseTag], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: s.home, WAYLODE_RELEASE_BASE: releaseBase },
+    });
     expect(ok.status, ok.stderr).toBe(0);
-    for (const bin of ["devmap", "dcstore", "dcverify", "dcgrep", "manvi", "manvi-proxy-bridge"]) {
+    for (const bin of [
+      "wl",
+      "wayloded",
+      "waylode-mcp",
+      "waylode-hook",
+      "waylode-ptyd",
+      "devmap",
+      "dcstore",
+      "dcverify",
+      "dcgrep",
+      "manvi",
+      "manvi-proxy-bridge",
+    ]) {
       expect(existsSync(path.join(binDir, bin)), bin).toBe(true);
     }
 
-    // Tamper with Manvi SHA256SUMS and confirm fail-closed refusal.
+    // --skip-* flags selectively omit component binaries while still installing requested ones.
+    const onlyManviDir = path.join(s.dir, "out-bin-manvi-only");
+    const onlyManvi = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", onlyManviDir, "--waylode-version", releaseTag, "--skip-waylode", "--skip-devmap"],
+      {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", HOME: s.home, WAYLODE_RELEASE_BASE: releaseBase },
+      },
+    );
+    expect(onlyManvi.status, onlyManvi.stderr).toBe(0);
+    expect(existsSync(path.join(onlyManviDir, "manvi"))).toBe(true);
+    expect(existsSync(path.join(onlyManviDir, "manvi-proxy-bridge"))).toBe(true);
+    expect(existsSync(path.join(onlyManviDir, "wayloded"))).toBe(false);
+    expect(existsSync(path.join(onlyManviDir, "devmap"))).toBe(false);
+
+    // Tamper with SHA256SUMS digest and confirm fail-closed refusal.
     const badBinDir = path.join(s.dir, "out-bin-bad");
     mkdirSync(badBinDir, { recursive: true });
-    writeFileSync(path.join(manviDir, "SHA256SUMS"), `${"0".repeat(64)}  ${manviAsset}\n`);
-    const bad = spawnSync(
-      "/bin/sh",
-      [bootstrap, "--bin-dir", badBinDir, "--skip-waylode", "--skip-devmap", "--manvi-version", manviVer],
-      {
-        encoding: "utf8",
-        env: {
-          PATH: "/usr/bin:/bin",
-          HOME: s.home,
-          MANVI_RELEASE_BASE: `file://${path.join(s.dir, "releases/manvi")}`,
-        },
-      },
-    );
+    writeFileSync(sumsFile, `${"0".repeat(64)}  ${suiteArchive}\n`, "utf8");
+    const bad = spawnSync("/bin/sh", [bootstrap, "--bin-dir", badBinDir, "--waylode-version", releaseTag], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: s.home, WAYLODE_RELEASE_BASE: releaseBase },
+    });
     expect(bad.status).not.toBe(0);
-    expect(existsSync(path.join(badBinDir, "manvi"))).toBe(false);
+    expect(existsSync(path.join(badBinDir, "wayloded"))).toBe(false);
+    expect(existsSync(path.join(badBinDir, "manvi-proxy-bridge"))).toBe(false);
 
-    // A DevCouncil archive that does not match its .sha256 is refused.
-    const devBad = path.join(s.dir, "out-bin-bad-dev");
-    mkdirSync(devBad, { recursive: true });
-    writeFileSync(path.join(devDir, `${devArchive}.sha256`), `${"0".repeat(64)}  ${devArchive}\n`);
-    const devRefused = spawnSync(
-      "/bin/sh",
-      [bootstrap, "--bin-dir", devBad, "--skip-waylode", "--skip-manvi", "--devmap-version", devmapVer],
-      {
-        encoding: "utf8",
-        env: { PATH: "/usr/bin:/bin", HOME: s.home, DEVMAP_RELEASE_BASE: `file://${path.join(s.dir, "releases/devcouncil")}` },
-      },
-    );
-    expect(devRefused.status).not.toBe(0);
-    expect(existsSync(path.join(devBad, "devmap"))).toBe(false);
+    // Missing target entry in SHA256SUMS is refused fail-closed.
+    writeFileSync(sumsFile, `${"a".repeat(64)}  waylode-suite-${version}-other-target.tar.gz\n`, "utf8");
+    const missingEntry = spawnSync("/bin/sh", [bootstrap, "--bin-dir", badBinDir, "--waylode-version", releaseTag], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: s.home, WAYLODE_RELEASE_BASE: releaseBase },
+    });
+    expect(missingEntry.status).not.toBe(0);
+    expect(missingEntry.stderr).toMatch(/checksum entry missing/);
 
-    // An empty checksum file verifies nothing, so it is refused, not passed.
-    writeFileSync(path.join(devDir, `${devArchive}.sha256`), "");
-    const devEmpty = spawnSync(
-      "/bin/sh",
-      [bootstrap, "--bin-dir", devBad, "--skip-waylode", "--skip-manvi", "--devmap-version", devmapVer],
-      {
-        encoding: "utf8",
-        env: { PATH: "/usr/bin:/bin", HOME: s.home, DEVMAP_RELEASE_BASE: `file://${path.join(s.dir, "releases/devcouncil")}` },
-      },
-    );
-    expect(devEmpty.status).not.toBe(0);
-    expect(devEmpty.stderr).toMatch(/checksum file missing or empty/);
-    expect(existsSync(path.join(devBad, "devmap"))).toBe(false);
+    // An empty checksum manifest is refused fail-closed.
+    writeFileSync(sumsFile, "", "utf8");
+    const emptySums = spawnSync("/bin/sh", [bootstrap, "--bin-dir", badBinDir, "--waylode-version", releaseTag], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: s.home, WAYLODE_RELEASE_BASE: releaseBase },
+    });
+    expect(emptySums.status).not.toBe(0);
+    expect(emptySums.stderr).toMatch(/checksum file missing or empty/);
   });
 
-  it("bootstrap.sh --from-source builds all 9 headless binaries", () => {
+  it("bootstrap.sh verifies Waylode_<version>_SHA256SUMS.txt.asc when --gpg-key and gpg are provided and fails closed on bad signature", () => {
+    const s = sandbox();
+    const suiteTarget = process.arch === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
+    const version = "0.3.0";
+    const releaseTag = `v${version}`;
+    const releaseDir = path.join(s.dir, "releases", releaseTag);
+    const suiteStage = path.join(s.dir, "suite-stage");
+    const binDir = path.join(s.dir, "out-bin-gpg");
+    mkdirSync(releaseDir, { recursive: true });
+    mkdirSync(suiteStage, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    for (const bin of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi", "manvi-proxy-bridge"]) {
+      const p = path.join(suiteStage, bin);
+      writeFileSync(p, `#!/bin/sh\necho "${bin}"\n`);
+      chmodSync(p, 0o755);
+    }
+    const suiteArchive = `waylode-suite-${version}-${suiteTarget}.tar.gz`;
+    expect(spawnSync("tar", ["-czf", path.join(releaseDir, suiteArchive), "-C", suiteStage, "."]).status).toBe(0);
+    const shaRes = spawnSync("sha256sum", [suiteArchive], { cwd: releaseDir, encoding: "utf8" });
+    expect(shaRes.status).toBe(0);
+    writeFileSync(path.join(releaseDir, `Waylode_${version}_SHA256SUMS.txt`), shaRes.stdout, "utf8");
+    writeFileSync(path.join(releaseDir, `Waylode_${version}_SHA256SUMS.txt.asc`), "-----BEGIN PGP SIGNATURE-----\nVALID\n-----END PGP SIGNATURE-----\n", "utf8");
+    const pubKey = path.join(s.dir, "release-key.asc");
+    writeFileSync(pubKey, "-----BEGIN PGP PUBLIC KEY BLOCK-----\nTEST\n-----END PGP PUBLIC KEY BLOCK-----\n", "utf8");
+
+    const gpgLog = path.join(s.dir, "gpg.log");
+    s.stub(
+      "gpg",
+      `echo "$*" >> "${gpgLog}"\nfor arg in "$@"; do\n  if [ "$arg" = "--verify" ]; then\n    if grep -q "VALID" "$3"; then exit 0; fi\n    echo "gpg: BAD signature" >&2\n    exit 1\n  fi\ndone\nexit 0`,
+    );
+
+    const releaseBase = `file://${path.join(s.dir, "releases")}`;
+    const ok = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", binDir, "--waylode-version", releaseTag, "--gpg-key", pubKey],
+      { encoding: "utf8", env: { PATH: `${s.stubs}:/usr/bin:/bin`, HOME: s.home, WAYLODE_RELEASE_BASE: releaseBase } },
+    );
+    expect(ok.status, ok.stderr).toBe(0);
+    const gpgCalls = readFileSync(gpgLog, "utf8");
+    expect(gpgCalls).toContain("--import");
+    expect(gpgCalls).toContain("--verify");
+    expect(existsSync(path.join(binDir, "manvi-proxy-bridge"))).toBe(true);
+
+    // Tampered .asc signature fails closed before extraction.
+    writeFileSync(path.join(releaseDir, `Waylode_${version}_SHA256SUMS.txt.asc`), "-----BEGIN PGP SIGNATURE-----\nTAMPERED\n-----END PGP SIGNATURE-----\n", "utf8");
+    const badBin = path.join(s.dir, "out-bin-gpg-bad");
+    const bad = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", badBin, "--waylode-version", releaseTag, "--gpg-key", pubKey],
+      { encoding: "utf8", env: { PATH: `${s.stubs}:/usr/bin:/bin`, HOME: s.home, WAYLODE_RELEASE_BASE: releaseBase } },
+    );
+    expect(bad.status).not.toBe(0);
+    expect(existsSync(path.join(badBin, "wayloded"))).toBe(false);
+  });
+
+  it("bootstrap.sh --from-source builds all 10 headless binaries including manvi-proxy-bridge", () => {
     const s = sandbox();
     const cargoLog = path.join(s.dir, "cargo.log");
     const goLog = path.join(s.dir, "go.log");
@@ -923,7 +942,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     );
     s.stub(
       "go",
-      `echo "$*" >> "${goLog}"\nout=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; *) shift;; esac; done\nprintf '#!/bin/sh\\necho manvi\\n' > "$out"\nchmod +x "$out"`,
+      `echo "$*" >> "${goLog}"\nout=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; *) shift;; esac; done\nprintf '#!/bin/sh\\necho built\\n' > "$out"\nchmod +x "$out"`,
     );
 
     const binDir = path.join(s.dir, "from-source-bin");
@@ -938,14 +957,27 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       },
     });
     expect(res.status, res.stderr).toBe(0);
-    for (const bin of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi"]) {
+    for (const bin of [
+      "wayloded",
+      "waylode-mcp",
+      "waylode-hook",
+      "waylode-ptyd",
+      "devmap",
+      "dcstore",
+      "dcverify",
+      "dcgrep",
+      "manvi",
+      "manvi-proxy-bridge",
+    ]) {
       expect(existsSync(path.join(binDir, bin)), bin).toBe(true);
     }
     const cargoCalls = readFileSync(cargoLog, "utf8");
     expect(cargoCalls).toContain("--no-default-features");
     expect(cargoCalls).toContain("--bin wayloded");
     expect(cargoCalls).toContain("--bin devmap");
-    expect(readFileSync(goLog, "utf8")).toContain("./cmd/manvi");
+    const goCalls = readFileSync(goLog, "utf8");
+    expect(goCalls).toContain("./cmd/manvi");
+    expect(goCalls).toContain("./cmd/manvi-proxy-bridge");
   });
 
   it("bootstrap.sh --from-source clones the pinned ref and fails closed when it cannot", () => {
@@ -992,14 +1024,25 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(existsSync(path.join(badBin, "wayloded"))).toBe(false);
   });
 
-  it("Containerfile.headless uses rust:1.100, copies workspace dirs, bundles manvi-proxy-bridge, omits openssh-server, and runs long-lived sleep infinity", () => {
+  it("Containerfile.headless uses rust:1.100, consumes sidecar-pins.json without stale defaults, bundles manvi-proxy-bridge, omits openssh-server, and runs long-lived sleep infinity", () => {
     const df = readFileSync(containerfile, "utf8");
     const nonComments = df
       .split("\n")
       .filter((line) => !line.trimStart().startsWith("#"))
       .join("\n");
     expect(nonComments).toContain("rust:1.100-bookworm");
-    for (const dir of ["src-tauri/crates", "src-tauri/vendored", "src-tauri/framework", "src-tauri/build_support"]) {
+    for (const dir of [
+      "src-tauri/crates",
+      "src-tauri/vendored",
+      "src-tauri/framework",
+      "src-tauri/build_support",
+      "src-tauri/tests",
+      "src-tauri/benches",
+      "src-tauri/examples",
+      "src-tauri/protocols",
+      "contracts",
+      "scripts/fixtures",
+    ]) {
       expect(nonComments, dir).toContain(`COPY ${dir} ./${dir}`);
     }
     for (const bin of [
@@ -1017,9 +1060,11 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     ]) {
       expect(nonComments, bin).toContain(bin);
     }
-    expect(nonComments).toContain("devcouncil_${DEVMAP_VERSION}_linux_${ARCH}.tar.gz");
-    expect(nonComments).toContain("manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}");
-    expect(nonComments).not.toContain("SHA256SUMS.txt");
+    expect(nonComments).toContain("COPY sidecar-pins.json");
+    expect(nonComments).toContain("devmap_rev");
+    expect(nonComments).toContain("manvi_rev");
+    expect(nonComments).not.toContain("DEVMAP_VERSION=v0.3.2");
+    expect(nonComments).not.toContain("MANVI_VERSION=v0.2.0");
     expect(nonComments).toContain("--no-default-features");
     expect(nonComments).not.toMatch(/webkit2gtk|libgtk-3|xvfb|weston|tmux|openssh-server/i);
     // Exec transport: no listener, no daemon, no key material in the image.
@@ -1030,13 +1075,18 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(nonComments).not.toContain('CMD ["--help"]');
   });
 
-  it("headless-release.yml validates multi-arch Containerfile.headless on PRs and publishes to GHCR on v* tags", () => {
+  it("headless-release.yml validates multi-arch Containerfile.headless on PRs, publishes :latest on stable v* tags only, and retires redundant gnu archive uploads", () => {
     const wf = readFileSync(path.join(root, ".github/workflows/headless-release.yml"), "utf8");
     expect(wf).toContain("file: Containerfile.headless");
     expect(wf).toContain("platforms: linux/amd64,linux/arm64");
     expect(wf).toContain("ghcr.io/bharathvbcr/waylode-headless");
     expect(wf).toContain("packages: write");
     expect(wf).toContain("startsWith(github.ref, 'refs/tags/v')");
+    expect(wf).toContain(
+      "type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}",
+    );
+    expect(wf).not.toContain("{{is_default_branch}}");
+    expect(wf).not.toContain("waylode-headless-*.tar.gz");
   });
 });
 

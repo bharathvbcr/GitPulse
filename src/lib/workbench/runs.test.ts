@@ -142,6 +142,12 @@ describe("task attempt transport", () => {
     const live = {...run, state:"running", session_id:"term-1"};
     native.mockResolvedValueOnce(JSON.stringify({ok:true,released:false,reason:"The agent process is still running as pid 42.",item:live}));
     expect(await releaseTaskRun("run")).toEqual({released:false, reason:"The agent process is still running as pid 42.", run:taskRun(live)});
+    // The one refusal a person may overrule, and what overruling it sends.
+    native.mockResolvedValueOnce(JSON.stringify({ok:true,released:false,uncertain:true,reason:"not known",item:live}));
+    expect(await releaseTaskRun("run")).toMatchObject({released:false, uncertain:true, reason:"not known"});
+    native.mockResolvedValueOnce(JSON.stringify({ok:true,released:true,reason:released.reason,item:released}));
+    expect(await releaseTaskRun("run", true)).toMatchObject({released:true});
+    expect(native).toHaveBeenLastCalledWith("cmd_workbench_request", {method:"runs.release",input:'{"id":"run","acknowledge_uncertain":true}'});
     // A "released" reply whose row still holds the checkout, or is a clean
     // exit, or names another run, is not believed.
     for (const item of [{...released, state:"running"}, {...released, outcome_uncertain:false}, {...released, id:"other"}]) {

@@ -88,7 +88,14 @@
   import Skeleton from "./Skeleton.svelte";
 
   /** Null while no repository is open; the panel renders nothing for it. */
-  let { repoPath }: { repoPath: string | null } = $props();
+  let { repoPath, active = true }: { repoPath: string | null; active?: boolean } = $props();
+  // `createAdaptiveTimer` reads `isActive()` inside the effects below, so the
+  // surface goes through strictly-equal deriveds: interfaceStore publishes a
+  // fresh object per preference write, and a bare `$interfaceStore` read
+  // restarts the timers (and fires the immediate tick) on every one.
+  const globalSurface = $derived($interfaceStore.globalSurface);
+  const surfaceActive = $derived(active && globalSurface === "repository");
+  const surface = createSurfaceActivity(() => surfaceActive);
 
   let status = $state<FirebaseStatus | null>(null);
   let statusError = $state<string | null>(null);
@@ -494,16 +501,9 @@
     livePoll?.sync(authorised && anyInFlight(rolloutRows));
   });
 
-  // `createAdaptiveTimer` reads `isActive()` inside the effect below; through a
-  // strictly-equal derived, so an unrelated interfaceStore publish (a fresh
-  // object per preference write) neither restarts the timer nor fires its
-  // immediate tick.
-  const globalSurface = $derived($interfaceStore.globalSurface);
-  const surface = createSurfaceActivity(() => globalSurface === "repository");
-
   $effect(() => {
     if (liveState.kind !== "live") return;
-    return surface.createAdaptiveTimer(() => (timelineNow = Date.now()), 1_000, { immediate: true });
+    return surface.createAdaptiveTimer(() => { timelineNow = Date.now(); }, 1_000, { immediate: true });
   });
 
   /**

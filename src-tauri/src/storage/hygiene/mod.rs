@@ -155,7 +155,7 @@ pub(crate) fn requires_user_confirmation(target: &str) -> bool {
 }
 
 fn profile_path() -> Result<PathBuf, CommandError> {
-    crate::workbench::intake::default_profile_path().map_err(|e| CommandError::from(e.message))
+    crate::workbench::intake::board_path().map_err(|e| CommandError::from(e.message))
 }
 
 fn home_dir() -> Result<PathBuf, CommandError> {
@@ -378,10 +378,43 @@ pub fn cache_inventory() -> Result<CacheInventory, CommandError> {
     }
     let profile = profile_path();
     entries.extend(profile_backup::entries(profile.as_deref()));
+    entries.push(compiler_cache_entry(
+        crate::build_cache::default_build_cache_dir(),
+    ));
     Ok(CacheInventory {
         entries,
         measured_at: now(),
     })
+}
+
+/// The compiler cache, listed so its size is seen. It has no action here:
+/// clearing it is in Settings, and nothing clears it on a schedule.
+fn compiler_cache_entry(dir: Result<PathBuf, String>) -> CacheEntry {
+    let mut item = CacheEntry {
+        id: "compiler-cache".into(),
+        label: "Waylode compiler cache".into(),
+        path: None,
+        bytes: None,
+        action: None,
+        note: "Compiled Rust dependencies shared by agent terminals. Nothing is deleted unless you clear it in Settings, Agents.".into(),
+        error: None,
+        modified_at: None,
+        confirm_only: false,
+    };
+    let status = dir.and_then(|dir| {
+        item.path = Some(dir.to_string_lossy().into_owned());
+        crate::build_cache::status_of(&dir, true)
+    });
+    match status {
+        Ok(status) => {
+            item.bytes = Some(status.bytes);
+            if status.full {
+                item.note = "Full: nothing new is stored. Clear it in Settings, Agents.".into();
+            }
+        }
+        Err(error) => item.error = Some(error),
+    }
+    item
 }
 
 fn local_checks(repo: &Path, relative: &str) -> Result<PathBuf, CommandError> {
@@ -814,3 +847,21 @@ fn execute_with_profile<T>(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod compiler_cache_entry_tests {
+    use super::compiler_cache_entry;
+
+    #[test]
+    fn the_compiler_cache_is_listed_with_no_action_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = compiler_cache_entry(Ok(tmp.path().join("build-cache")));
+        assert_eq!(entry.id, "compiler-cache");
+        assert_eq!(entry.bytes, Some(0));
+        assert!(entry.action.is_none() && entry.error.is_none());
+
+        let unknown = compiler_cache_entry(Err("no state folder".into()));
+        assert_eq!(unknown.bytes, None);
+        assert_eq!(unknown.error.as_deref(), Some("no state folder"));
+    }
+}

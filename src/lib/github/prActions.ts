@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { PrAction, PullRequestDetail } from "./types";
+import type { PrAction, PrReviewComment, PrReviewCommentSide, PullRequestDetail } from "./types";
+import type { ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -139,6 +140,43 @@ const METHOD_LABEL = {
 } as const;
 
 /**
+ * Maps Waylode's local diff side (`old`, `new`, `ctx`) to the IPC
+ * `PrReviewCommentSide` (`left` for deletions, `right` for additions and
+ * context lines), which the backend serializes as `LEFT` / `RIGHT` for GitHub.
+ */
+export function mapReviewCommentSide(side: ReviewCommentSide): PrReviewCommentSide {
+  return side === "old" ? "left" : "right";
+}
+
+/**
+ * Converts locally anchored `ReviewComment` records into GitHub Pull Request
+ * Reviews API inline comment payloads. Multi-line ranges populate `start_line`
+ * and `start_side` alongside `line` and `side`; single-line comments omit them
+ * because GitHub rejects `start_line === line`.
+ */
+export function mapReviewCommentsToGitHub(
+  comments: readonly ReviewComment[],
+): PrReviewComment[] {
+  return comments.map((comment) => {
+    const side = mapReviewCommentSide(comment.side);
+    const base: PrReviewComment = {
+      path: comment.filePath,
+      line: comment.endLine,
+      side,
+      body: comment.note,
+    };
+    if (comment.endLine > comment.startLine) {
+      return {
+        ...base,
+        start_line: comment.startLine,
+        start_side: side,
+      };
+    }
+    return base;
+  });
+}
+
+/**
  * The confirmation every pull-request action shows before it is sent.
  *
  * Each of these is published on GitHub under the person's account and is
@@ -168,13 +206,26 @@ export function describePrAction(
       };
     case "review": {
       const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const inlineCount = action.comments?.length ?? 0;
+      const commitOid = action.commit_id ?? context.pr?.head_oid ?? "";
+      const lines = [`${VERDICT_LABEL[action.verdict]} ${subject}?`];
+      if (inlineCount > 0) {
+        const pinned = commitOid ? ` pinned to ${shortHash(commitOid)}` : "";
+        lines.push(
+          `Includes ${inlineCount} inline comment${inlineCount === 1 ? "" : "s"}${pinned}.`,
+        );
+      }
+      lines.push(
+        action.body.trim()
+          ? `Review text:\n${action.body.trim()}`
+          : inlineCount > 0
+            ? "No summary text."
+            : "No review text.",
+      );
+      lines.push(published);
       return {
         title: action.verdict === "approve" ? "Approve Pull Request" : "Submit Review",
-        message: [
-          `${VERDICT_LABEL[action.verdict]} ${subject}?`,
-          action.body.trim() ? `Review text:\n${action.body.trim()}` : "No review text.",
-          published,
-        ].join("\n\n"),
+        message: lines.join("\n\n"),
         confirmLabel: action.verdict === "approve" ? "Approve" : "Submit Review",
         destructive: false,
       };

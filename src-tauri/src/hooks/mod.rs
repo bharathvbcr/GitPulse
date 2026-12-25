@@ -124,6 +124,12 @@ pub const TOTAL_BUDGET: Duration = Duration::from_secs(8);
 /// [`crate::procguard::CHILD_GRACE`]).
 pub const HOST_TIMEOUT_MARGIN: Duration = Duration::from_secs(2);
 
+/// The longest command, in bytes, that the command gate still lets run when a
+/// Manvi is there to ask and no answer came in time. A longer one is refused
+/// with a request to split it: the one case where a check that did not finish
+/// decides.
+pub const UNJUDGED_COMMAND_MAX_BYTES: usize = 8 * 1024;
+
 static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// Starts the one deadline. Called first thing in `main`; later calls keep the
@@ -1187,6 +1193,33 @@ pub struct DeclaredClaimConflict {
     pub worktree: String,
     pub session_id: Option<String>,
     pub claimed_symbols: Vec<String>,
+    /// Optional per-file symbol map. When non-empty, only symbols mapped to
+    /// the target file qualify for disjoint-symbol exemption.
+    pub file_symbols: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl DeclaredClaimConflict {
+    fn effective_symbols_for_target(&self, target: &str) -> Vec<String> {
+        if !self.file_symbols.is_empty() {
+            let norm_target = crate::insights::claims::normalize_rel(target)
+                .unwrap_or_else(|_| target.trim().replace('\\', "/"));
+            let mut out = Vec::new();
+            for (k, syms) in &self.file_symbols {
+                let norm_k = crate::insights::claims::normalize_rel(k)
+                    .unwrap_or_else(|_| k.trim().replace('\\', "/"));
+                if norm_k == norm_target {
+                    for s in syms {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && !out.iter().any(|e| e == trimmed) {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        self.claimed_symbols.clone()
+    }
 }
 
 /// A sibling worktree holding committed-but-unmerged edits to the target path.
@@ -1394,19 +1427,20 @@ fn committed_divergence_decision(facts: &CollisionFacts, claims: &ClaimNotices) 
 
 fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> HookOutput {
     let target = or_unknown(&facts.target);
-    let mut escalating: Vec<(&DeclaredClaimConflict, Vec<String>)> = Vec::new();
-    let mut disjoint: Vec<&DeclaredClaimConflict> = Vec::new();
+    let mut escalating: Vec<(&DeclaredClaimConflict, Vec<String>, Vec<String>)> = Vec::new();
+    let mut disjoint: Vec<(&DeclaredClaimConflict, Vec<String>)> = Vec::new();
 
     for claim in &claims.declared_claims {
-        if !claim.claimed_symbols.is_empty() && !claims.incoming_symbols.is_empty() {
-            let shared = symbols_overlap(&claim.claimed_symbols, &claims.incoming_symbols);
+        let claim_syms = claim.effective_symbols_for_target(&facts.target);
+        if !claim_syms.is_empty() && !claims.incoming_symbols.is_empty() {
+            let shared = symbols_overlap(&claim_syms, &claims.incoming_symbols);
             if shared.is_empty() {
-                disjoint.push(claim);
+                disjoint.push((claim, claim_syms));
             } else {
-                escalating.push((claim, shared));
+                escalating.push((claim, claim_syms, shared));
             }
         } else {
-            escalating.push((claim, Vec::new()));
+            escalating.push((claim, claim_syms, Vec::new()));
         }
     }
 
@@ -1433,12 +1467,12 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
              but this edit targets disjoint symbol(s) ({}).\n",
             claims.incoming_symbols.join(", ")
         );
-        for claim in &disjoint {
+        for (claim, claim_syms) in &disjoint {
             details.push_str(&format!(
                 "  - {} [worktree {}] [claimed symbols: {}]\n",
                 claim.run_id,
                 claim.worktree,
-                claim.claimed_symbols.join(", ")
+                claim_syms.join(", ")
             ));
         }
         if !gaps.is_empty() {
@@ -1448,7 +1482,7 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
             "GitPulse: {target} is claimed in another worktree for disjoint symbols ({}); proceeding without Ask.",
             disjoint
                 .iter()
-                .flat_map(|c| c.claimed_symbols.iter().map(String::as_str))
+                .flat_map(|(_, syms)| syms.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -1468,7 +1502,7 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
         escalating.len(),
         if escalating.len() == 1 { "" } else { "s" }
     );
-    for (claim, shared) in &escalating {
+    for (claim, claim_syms, shared) in &escalating {
         reason.push_str(&format!("  - claimed by run {}", claim.run_id));
         if !claim.worktree.is_empty() {
             reason.push_str(&format!(" [worktree {}]", claim.worktree));
@@ -1478,11 +1512,8 @@ fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
         }
         if !shared.is_empty() {
             reason.push_str(&format!(" [overlapping symbols: {}]", shared.join(", ")));
-        } else if !claim.claimed_symbols.is_empty() {
-            reason.push_str(&format!(
-                " [claimed symbols: {}]",
-                claim.claimed_symbols.join(", ")
-            ));
+        } else if !claim_syms.is_empty() {
+            reason.push_str(&format!(" [claimed symbols: {}]", claim_syms.join(", ")));
         }
         reason.push('\n');
     }
@@ -1588,7 +1619,7 @@ fn format_cross_worktree_holder(holder: &CrossWorktreeClaimHolder) -> String {
 /// Safety invariant: NEVER returns `post_bypass_deny` on `owner_unknown`, a
 /// degraded/unreadable claim store, a dead session, or an expired (`>= 5 min`)
 /// claim — always fails open to `Ask` or notice.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn shared_checkout_guard_decision(
     facts: &CollisionFacts,
     claims: &ClaimNotices,
@@ -2340,11 +2371,28 @@ fn claim_notices(
                 if seen_declared.insert(run.to_string()) {
                     lines.push(format!("claimed by run {run}"));
                     if !same_path(&claim.worktree, root) {
+                        let effective_syms = if !claim.file_symbols.is_empty() {
+                            claim
+                                .file_symbols
+                                .iter()
+                                .filter(|(k, _)| {
+                                    claims::normalize_rel(k)
+                                        .map(|nk| nk == wanted)
+                                        .unwrap_or_else(|_| {
+                                            k.as_str() == wanted || k.as_str() == target
+                                        })
+                                })
+                                .flat_map(|(_, syms)| syms.iter().cloned())
+                                .collect()
+                        } else {
+                            claim.claimed_symbols.clone()
+                        };
                         declared_claims.push(DeclaredClaimConflict {
                             run_id: run.to_string(),
                             worktree: claim.worktree.clone(),
                             session_id: claim.session_id.clone(),
-                            claimed_symbols: claim.claimed_symbols.clone(),
+                            claimed_symbols: effective_syms,
+                            file_symbols: claim.file_symbols.clone(),
                         });
                     }
                 }
@@ -2665,7 +2713,7 @@ fn collision_guard_evaluated(
         let root_arg = root_arg.clone();
         move || scan_collisions(&root_arg, &target, &deadline, !classified_here)
     });
-    let Some(risk) = scanned else {
+    let Some((risk, from_app)) = scanned else {
         return (
             with_note(merge_outputs(
                 scoped,
@@ -2710,17 +2758,27 @@ fn collision_guard_evaluated(
     // Bounded committed-divergence check: catches sibling worktrees that
     // already committed edits to `target` (which `git status` no longer sees).
     if facts.ok && facts.others.is_empty() {
-        let committed_budget = budget
-            .saturating_sub(started.elapsed())
-            .min(Duration::from_millis(1_500));
-        let committed =
+        let committed_against = |listed: Option<&[crate::engine::worktree::WorktreeInfo]>| {
             crate::insights::merge_conflicts::committed_divergence_for_path_with_worktrees(
                 &root_arg,
                 &here,
                 &target,
-                committed_budget,
-                (!risk.worktrees.is_empty()).then_some(risk.worktrees.as_slice()),
-            );
+                budget
+                    .saturating_sub(started.elapsed())
+                    .min(Duration::from_millis(1_500)),
+                listed,
+            )
+        };
+        let mut committed =
+            committed_against((!risk.worktrees.is_empty()).then_some(risk.worktrees.as_slice()));
+        // The app's listing may be a few seconds old. As with its scan, only a clean answer is
+        // taken from memory: a finding is made again on the worktrees as they are now.
+        if from_app
+            && !risk.worktrees.is_empty()
+            && !(committed.ok && committed.diverged.is_empty())
+        {
+            committed = committed_against(None);
+        }
         if !committed.ok && !committed.incomplete_reason.is_empty() {
             if facts.partial.is_empty() {
                 facts.partial = committed.incomplete_reason;
@@ -3192,7 +3250,9 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
 /// answer. Bypass mode waives both, and says what each found
 /// ([`under_bypass`]).
 pub fn run_command_gate(input: &HookInput) -> HookOutput {
-    command_gate_call(input, |job| within_budget(BUDGET, job))
+    command_gate_call(input, |job| {
+        gate_wait(&input.command, within_budget_typed(BUDGET, job))
+    })
 }
 
 /// Judges a command an orchestrated child terminal is about to run (`spawn`
@@ -3203,6 +3263,25 @@ pub fn run_command_gate(input: &HookInput) -> HookOutput {
 /// absent harness or warning rung) is returned so callers surface non-checks
 /// honestly rather than reporting them as clean passes.
 pub(crate) fn gate_child_command(cwd: &str, command: &str) -> Result<Option<String>, String> {
+    child_command_answer(cwd, command, run_command_gate)
+}
+
+/// [`gate_child_command`] with a harness that does not answer in time.
+#[cfg(test)]
+pub(crate) fn gate_child_command_unanswered(
+    cwd: &str,
+    command: &str,
+) -> Result<Option<String>, String> {
+    child_command_answer(cwd, command, |input| command_gate_with(input, |_job| None))
+}
+
+/// The command gate's answer as Waylode's own terminal tools take it: a
+/// refusal or a question is an error, anything else a notice at most.
+fn child_command_answer(
+    cwd: &str,
+    command: &str,
+    gate: impl FnOnce(&HookInput) -> HookOutput,
+) -> Result<Option<String>, String> {
     let input = HookInput {
         hook_event_name: PRE_TOOL_USE.to_string(),
         cwd: cwd.to_string(),
@@ -3210,7 +3289,7 @@ pub(crate) fn gate_child_command(cwd: &str, command: &str) -> Result<Option<Stri
         command: command.to_string(),
         ..Default::default()
     };
-    let output = run_command_gate(&input);
+    let output = gate(&input);
     if let Some(specific) = &output.hook_specific_output {
         if matches!(
             specific.permission_decision,
@@ -3283,9 +3362,51 @@ fn command_gate_call_with_steward(
     if signal_guard::refuses(&guard) {
         return guard;
     }
+    let report = under_bypass(input, report_guard(&input.command));
+    if signal_guard::refuses(&report) {
+        return report;
+    }
     let load = load_gate::judge_with_steward(input, gather, unclassified_steward);
     let gate = command_gate_with(input, run);
     load_gate::fold(signal_guard::combine(guard, gate), load)
+}
+
+/// `waylode-hook notify` is for a terminal's own hooks and is not run as a
+/// command.
+fn report_guard(command: &str) -> HookOutput {
+    if !reports_by_hand(command) {
+        return HookOutput::silent();
+    }
+    let reason =
+        "waylode-hook notify is for a terminal's own hooks and is not run as a command".to_string();
+    HookOutput {
+        hook_specific_output: Some(decision(
+            PRE_TOOL_USE,
+            PermissionDecision::Deny,
+            reason.clone(),
+        )),
+        system_message: Some(reason),
+    }
+}
+
+/// Whether `command` runs the hook binary's `notify`.
+fn reports_by_hand(command: &str) -> bool {
+    let hook = |word: &str| {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        matches!(
+            name.strip_suffix(".exe").unwrap_or(name),
+            "waylode-hook" | "gitpulse-hook"
+        )
+    };
+    match signal_guard::command_words(command) {
+        Some(commands) => commands.iter().any(|words| {
+            words
+                .iter()
+                .position(|word| hook(word))
+                .is_some_and(|at| words[at + 1..].iter().any(|word| word == "notify"))
+        }),
+        None => command.contains("-hook") && command.contains("notify"),
+    }
 }
 
 /// Judges one command line the way the hook does, on `lane`'s sidecar.
@@ -3322,10 +3443,13 @@ pub(crate) fn judge_command(lane: harness::Lane, cwd: &str, command: &str) -> Sc
                     },
                 };
             }
-            harness::check_command_in_scope(lane, &root.to_string_lossy(), command)
+            harness::check_agent_command_in_scope(lane, &root.to_string_lossy(), cwd, command)
         }
+        // Outside a repository the line can still name one.
         None => ScopedVerdict {
-            verdict: harness::policy::check_command_on(lane, cwd, command, None, &[]),
+            verdict: harness::branch_protection::gate_shell_command(cwd, command).unwrap_or_else(
+                || harness::policy::check_command_on(lane, cwd, command, None, &[]),
+            ),
             bound: false,
             unscoped: None,
         },
@@ -3510,7 +3634,29 @@ pub fn serve_collision(repo: &str, path: &str) -> Result<Value, String> {
         shared.files.retain(|f| f == path);
         true
     });
-    serde_json::to_value(answer).map_err(|error| error.to_string())
+    let mut worktrees = std::mem::take(&mut answer.risk.worktrees);
+    let bytes = serde_json::to_vec(&worktrees).map_or(usize::MAX, |listing| listing.len());
+    if bytes > MAX_REPLY_LISTING_BYTES {
+        worktrees.clear();
+    }
+    serde_json::to_value(CollisionReply { answer, worktrees }).map_err(|error| error.to_string())
+}
+
+/// The largest worktree listing a collision reply carries, about 150 worktrees. A longer one
+/// is left out, and the hook lists for itself, rather than pushing the reply past the size of
+/// a mailbox frame, which would cost it the whole scan.
+const MAX_REPLY_LISTING_BYTES: usize = 56 * 1024;
+
+/// The app's answer to a hook's collision scan, with the worktree listing the scan read. The
+/// hook compares committed work over the same listing; without it every edit listed the
+/// worktrees again.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CollisionReply {
+    #[serde(flatten)]
+    answer: insights::MemoizedCollision,
+    /// Empty when it was too long to send, or from an app that does not send one.
+    #[serde(default)]
+    worktrees: Vec<crate::engine::worktree::WorktreeInfo>,
 }
 
 /// The app's half of the MCP's `gitpulse_insights`: the git facets of `repo`
@@ -3810,7 +3956,8 @@ fn usable(
 /// memory, when it answers in time; otherwise this process reads every worktree
 /// itself, as it always did. Either way the result is a full scan with its
 /// partial-coverage fields filled in — never an empty list standing in for one
-/// that could not run — and the one that was not the app's says why.
+/// that could not run — and the one that was not the app's says why. The flag
+/// is true for the app's.
 ///
 /// `classify` is false when the caller places the edit in its symbols itself
 /// ([`classify_incoming_edit`]): the symbol verdict of the edits already dirty
@@ -3821,16 +3968,17 @@ fn scan_collisions(
     target: &str,
     deadline: &insights::ScanDeadline,
     classify: bool,
-) -> CollisionRisk {
+) -> (CollisionRisk, bool) {
     match scanned_by_app(root, target) {
-        Ok(risk) => risk,
+        Ok(risk) => (risk, true),
         Err(why) => {
             log::debug!(target: "hooks", "collision guard: scanning here, the app did not: {why}");
-            if classify {
+            let risk = if classify {
                 insights::collision_for_path(root, target, Some(deadline))
             } else {
                 insights::scan_holders_of_path(root, target, Some(deadline))
-            }
+            };
+            (risk, false)
         }
     }
 }
@@ -3921,7 +4069,10 @@ fn scanned_by_app_in(
             .collisions(&request, deadline)
     })
     .ok_or("the app missed its deadline")??;
-    let answer: insights::MemoizedCollision = serde_json::from_value(answer)
+    let CollisionReply {
+        mut answer,
+        worktrees,
+    } = serde_json::from_value(answer)
         .map_err(|error| format!("the answer is malformed: {error}"))?;
     if answer.age_ms > COLLISION_MAX_AGE_MS {
         return Err(format!(
@@ -3942,6 +4093,7 @@ fn scanned_by_app_in(
         answer.risk.unscanned_worktrees,
         answer.risk.failed_worktrees,
     );
+    answer.risk.worktrees = worktrees;
     Ok(answer.risk)
 }
 
@@ -3955,15 +4107,39 @@ fn scanned_by_app(_root: &str, _target: &str) -> Result<CollisionRisk, String> {
 /// thread `run` chooses.
 type CommandJob = Box<dyn FnOnce() -> ScopedVerdict + Send>;
 
+/// What the command gate takes from its budgeted wait. Only a wait that ran out
+/// is `None`. A check that could not be started, or stopped part way, is a
+/// failed gate whatever the command's length, marked [`CHECK_NOT_RUN`].
+fn gate_wait(command: &str, waited: Result<ScopedVerdict, BudgetMiss>) -> Option<ScopedVerdict> {
+    let miss = match waited {
+        Ok(judged) => return Some(judged),
+        Err(BudgetMiss::TimedOut) => return None,
+        Err(miss) => miss,
+    };
+    log::warn!(target: "hooks", "command gate: the check did not run: {miss:?}");
+    let why = harness::sidecar::HarnessError::Unavailable("the check did not run".to_string());
+    let mut verdict = harness::policy::PolicyVerdict::unchecked(command, &why);
+    verdict.detail_code = CHECK_NOT_RUN.to_string();
+    Some(ScopedVerdict {
+        verdict,
+        bound: false,
+        unscoped: None,
+    })
+}
+
+/// The `detail_code` of a command whose check never ran to an answer here.
+const CHECK_NOT_RUN: &str = "check_not_run";
+
 // ref_guard:begin
-/// Bash git ref-mutation guard (`refs/gitpulse/*`, DWIM decoy prefixes, and
+/// Bash git ref-mutation guard (`refs/gitpulse/*`, `refs/waylode/retired/*`, DWIM decoy prefixes, and
 /// `> 1024`-byte ref targets), aligned with `git-ai` spec §6.
 ///
 /// Pure string inspection: never runs `git` or writes any ref.
 mod ref_guard {
     const MAX_REF_NAME_BYTES: usize = 1024;
-    const RESERVED_REF: &str = "refs/gitpulse";
-    const RESERVED_REF_PREFIX: &str = "refs/gitpulse/";
+    /// What only Waylode writes: its undo log, and the saved work of lanes that lost a race,
+    /// which nothing else holds.
+    const RESERVED_REFS: &[&str] = &["refs/gitpulse", "refs/waylode/retired"];
     const DWIM_DECOY_PREFIXES: &[&str] = &[
         "refs/refs/",
         "refs/tags/refs/",
@@ -4009,10 +4185,14 @@ mod ref_guard {
             return None;
         }
         let full = expand_ref(trimmed, default_prefix, always_prepend);
-        if full == RESERVED_REF || full.starts_with(RESERVED_REF_PREFIX) {
+        let reserved = RESERVED_REFS.iter().find(|name| {
+            full.strip_prefix(**name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        if let Some(name) = reserved {
             return Some(format!(
                 "GitPulse blocked git ref mutation targeting reserved namespace `{full}`: \
-                 `refs/gitpulse/*` is managed exclusively by GitPulse."
+                 `{name}/*` is managed exclusively by GitPulse."
             ));
         }
         if !is_delete {
@@ -4197,6 +4377,7 @@ mod ref_guard {
         let mut in_single = false;
         let mut in_double = false;
         let mut escaped = false;
+        let mut opened = false;
 
         for c in segment.chars() {
             if escaped {
@@ -4239,13 +4420,16 @@ mod ref_guard {
                     in_token = true;
                 }
                 '(' | ')' if !in_token => {}
-                c if c.is_whitespace() => {
+                // The bracket that closes a subshell ends the word before it.
+                c if c.is_whitespace() || (c == ')' && !opened) => {
                     if in_token {
                         tokens.push(std::mem::take(&mut current));
                         in_token = false;
+                        opened = false;
                     }
                 }
                 _ => {
+                    opened |= c == '(';
                     current.push(c);
                     in_token = true;
                 }
@@ -4269,12 +4453,7 @@ mod ref_guard {
     }
 
     fn is_git_exe(token: &str) -> bool {
-        let clean = token.trim_matches(|c| matches!(c, '(' | ')'));
-        clean == "git"
-            || clean == "git.exe"
-            || clean.ends_with("/git")
-            || clean.ends_with("\\git")
-            || clean.ends_with("\\git.exe")
+        crate::harness::is_git_program(token.trim_matches(['(', ')']))
     }
 
     fn is_shell_exe(token: &str) -> bool {
@@ -5299,12 +5478,35 @@ fn command_gate_decided(
         );
     }
     let Some(judged) = judged else {
+        // The budget can be spent, even to nothing, on a machine with no
+        // Manvi: there was nobody to ask, so nothing is refused for it.
+        if input.command.len() > UNJUDGED_COMMAND_MAX_BYTES
+            && harness::sidecar::resolve_binary().is_some()
+        {
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    "Manvi didn't answer in time, and Waylode doesn't run a command this long \
+                     unchecked. Split it into shorter commands and run them one at a time."
+                        .to_string(),
+                )),
+                system_message: None,
+            };
+        }
         return HookOutput::notice(format!(
             "The MANVI harness did not answer within {}s, so GitPulse could not judge \
              this command. It ran UNGATED.",
             BUDGET.as_secs()
         ));
     };
+    // Its own words: whether a Manvi is installed is not known here, and
+    // nothing held the command back.
+    if judged.verdict.detail_code == CHECK_NOT_RUN {
+        return HookOutput::notice(
+            "Waylode's check of this command could not be run. It ran UNGATED.",
+        );
+    }
     let output = command_gate_decision(&judged);
     announce_unscoped(output, judged.unscoped, Judged::Command, input)
 }
@@ -8290,6 +8492,8 @@ mod tests {
                 total_symbols: Some(11294),
                 total_edges: Some(29940),
                 reason: None,
+                index_state: None,
+                recovery_command: None,
             },
             deadline_expired: false,
             duration_ms: 12,
@@ -9095,6 +9299,7 @@ mod tests {
                 worktree: "/wt-a".into(),
                 session_id: Some("sess-a".into()),
                 claimed_symbols: Vec::new(),
+                file_symbols: std::collections::BTreeMap::new(),
             }],
             ..ClaimNotices::default()
         };
@@ -9116,6 +9321,7 @@ mod tests {
                 worktree: "/wt-a".into(),
                 session_id: Some("sess-a".into()),
                 claimed_symbols: vec!["parse_header".into()],
+                file_symbols: std::collections::BTreeMap::new(),
             }],
             incoming_symbols: vec!["parse_header".into()],
             ..ClaimNotices::default()
@@ -9138,6 +9344,7 @@ mod tests {
                 worktree: "/wt-a".into(),
                 session_id: Some("sess-a".into()),
                 claimed_symbols: vec!["parse_header".into()],
+                file_symbols: std::collections::BTreeMap::new(),
             }],
             incoming_symbols: vec!["render_footer".into()],
             ..ClaimNotices::default()
@@ -9153,6 +9360,51 @@ mod tests {
             disjoint_out
         );
         assert!(said(&disjoint_out).contains("disjoint"));
+
+        // 3b. File-scoped `file_symbols`: disjoint symbols on file A downgrade to notice,
+        // while an unscoped target file B still escalates to Ask.
+        let mut scoped_map = std::collections::BTreeMap::new();
+        scoped_map.insert("src/a.rs".to_string(), vec!["parse_header".to_string()]);
+        let scoped_claims = ClaimNotices {
+            lines: vec!["claimed by run lane:worker-a".into()],
+            declared_claims: vec![DeclaredClaimConflict {
+                run_id: "lane:worker-a".into(),
+                worktree: "/wt-a".into(),
+                session_id: Some("sess-a".into()),
+                claimed_symbols: vec!["parse_header".into()],
+                file_symbols: scoped_map,
+            }],
+            incoming_symbols: vec!["render_footer".into()],
+            ..ClaimNotices::default()
+        };
+        let facts_a = CollisionFacts {
+            target: "src/a.rs".into(),
+            ..clean.clone()
+        };
+        let out_a = collision_decision_with_claims(&facts_a, &scoped_claims);
+        assert!(
+            out_a
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision)
+                .is_none(),
+            "file-scoped disjoint symbol on src/a.rs must downgrade to notice: {:?}",
+            out_a
+        );
+        let facts_b = CollisionFacts {
+            target: "src/b.rs".into(),
+            ..clean.clone()
+        };
+        let out_b = collision_decision_with_claims(&facts_b, &scoped_claims);
+        assert_eq!(
+            out_b
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Ask),
+            "unscoped src/b.rs must still escalate to Ask even when src/a.rs has disjoint symbols: {:?}",
+            out_b
+        );
 
         // 4. Cursor and Antigravity host rendering for Ask.
         let cursor_json: Value = serde_json::from_str(
@@ -9575,6 +9827,38 @@ mod tests {
         assert!(!op_ctx.contains(".."), "{op_ctx}");
     }
 
+    #[test]
+    fn a_protected_branch_is_found_from_a_subfolder_and_from_outside() {
+        let base = tempfile::tempdir().unwrap();
+        for name in ["one", "two"] {
+            let repo = base.path().join(name);
+            std::fs::create_dir_all(repo.join("sub")).unwrap();
+            crate::test_support::git_in(&repo, &["init", "-q"]);
+            std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+            std::fs::write(
+                repo.join(".waylode/ci.toml"),
+                format!("[land_queue]\nprotected_branches = [\"{name}\"]\n"),
+            )
+            .unwrap();
+        }
+        for (from, line) in [
+            ("one/sub", "cd ../../two && git branch -D two"),
+            ("one/sub", "cd .. && git branch -D one"),
+            ("one/sub", "git branch -D one"),
+            ("", "cd two && git branch -D two"),
+            ("", "git -C one branch -D one"),
+        ] {
+            let cwd = base.path().join(from);
+            let judged = judge_command(harness::Lane::Shared, &cwd.to_string_lossy(), line);
+            assert_eq!(judged.verdict.rule, "branch.protected", "{from}: {line}");
+            assert!(
+                judged.verdict.reason.contains("it is protected by"),
+                "{from}: {line}: {}",
+                judged.verdict.reason
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn judge_command_from_subdirectory_rejects_relative_git_c_divergence() {
@@ -9669,11 +9953,117 @@ mod tests {
         let output = decide(&verdict);
         assert!(
             output.hook_specific_output.is_none(),
-            "a failed gate never decides"
+            "a failed gate never decides (the one exception is a command over \
+             UNJUDGED_COMMAND_MAX_BYTES that was not answered about in time)"
         );
         let message = output.system_message.expect("a failed gate must speak");
         assert!(message.contains("UNGATED"));
         assert!(message.contains("timeout"));
+    }
+
+    /// `echo` and enough of `filler` to make `bytes` bytes, or one byte more
+    /// when `filler` cannot land on it.
+    fn command_of(bytes: usize, filler: &str) -> String {
+        let head = "echo ";
+        let times = (bytes - head.len()).div_ceil(filler.len());
+        format!("{head}{}", filler.repeat(times))
+    }
+
+    /// A command the harness did not answer about in time runs, with a notice,
+    /// up to the limit and is refused above it. The limit counts bytes.
+    #[test]
+    fn an_unanswered_command_over_the_limit_is_refused_and_a_shorter_one_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let serial = crate::harness::sidecar::test_serial();
+        // A Manvi to have asked; the injected wait never runs it.
+        let manvi = crate::harness::sidecar::bind_test_binary(&serial, "/nonexistent/manvi");
+        let ask = |command: &str, mode: &str| {
+            command_gate_with(
+                &HookInput {
+                    hook_event_name: PRE_TOOL_USE.to_string(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    tool_name: "Bash".to_string(),
+                    command: command.to_string(),
+                    permission_mode: mode.to_string(),
+                    ..Default::default()
+                },
+                |_job| None,
+            )
+        };
+        let decided = |out: &HookOutput| {
+            out.hook_specific_output
+                .as_ref()
+                .and_then(|specific| specific.permission_decision)
+        };
+        let at = command_of(UNJUDGED_COMMAND_MAX_BYTES, "a");
+        assert_eq!(at.len(), UNJUDGED_COMMAND_MAX_BYTES);
+        let out = ask(&at, "");
+        assert_eq!(decided(&out), None, "{out:?}");
+        assert!(out.system_message.unwrap_or_default().contains("UNGATED"));
+
+        // Two bytes a character: far fewer characters than the limit.
+        let wide = command_of(UNJUDGED_COMMAND_MAX_BYTES + 1, "\u{e9}");
+        assert!(wide.chars().count() < UNJUDGED_COMMAND_MAX_BYTES);
+        for over in [format!("{at}a"), wide] {
+            let out = ask(&over, "");
+            assert_eq!(decided(&out), Some(PermissionDecision::Deny), "{out:?}");
+            let reason = out
+                .hook_specific_output
+                .and_then(|specific| specific.permission_decision_reason)
+                .unwrap_or_default();
+            assert!(
+                reason.contains("Split it into shorter commands"),
+                "{reason}"
+            );
+
+            let waived = ask(&over, BYPASS_PERMISSIONS);
+            assert_eq!(decided(&waived), None, "{waived:?}");
+            let said = waived.system_message.unwrap_or_default();
+            assert!(said.contains("would have refused"), "{said}");
+            // The command runs here, so nothing may say that it did not.
+            assert!(
+                !said.contains("did not run") && !said.contains("was not run"),
+                "{said}"
+            );
+        }
+
+        // With no Manvi there was nobody to ask, however long the command.
+        drop(manvi);
+        let _none = crate::harness::sidecar::bind_no_binary(&serial);
+        let out = ask(&format!("{at}a"), "");
+        assert_eq!(decided(&out), None, "{out:?}");
+        assert!(out.system_message.unwrap_or_default().contains("UNGATED"));
+    }
+
+    /// Only a wait that ran out reads as unanswered.
+    #[test]
+    fn a_check_that_did_not_start_is_a_failed_gate_not_a_missed_deadline() {
+        assert!(gate_wait("ls", Err(BudgetMiss::TimedOut)).is_none());
+        for miss in [
+            BudgetMiss::WorkerPanicked,
+            BudgetMiss::SpawnFailed("no thread".to_string()),
+        ] {
+            let long = command_of(UNJUDGED_COMMAND_MAX_BYTES + 1, "a");
+            let out = command_gate_with(
+                &HookInput {
+                    hook_event_name: PRE_TOOL_USE.to_string(),
+                    cwd: "/repo".to_string(),
+                    tool_name: "Bash".to_string(),
+                    command: long.clone(),
+                    ..Default::default()
+                },
+                |_job| gate_wait(&long, Err(miss)),
+            );
+            assert!(out.hook_specific_output.is_none(), "{out:?}");
+            let said = out.system_message.unwrap_or_default();
+            assert!(said.contains("UNGATED"), "{said}");
+            assert!(
+                !said.contains(&long)
+                    && !said.contains("installed")
+                    && !said.contains("did not run it"),
+                "{said}"
+            );
+        }
     }
 
     #[test]
@@ -10239,12 +10629,14 @@ done
     /// Where each directory's spawn log and in-process status log stood, to
     /// count only what follows.
     #[cfg(unix)]
-    fn spawn_marks(dirs: &[std::path::PathBuf]) -> Vec<(usize, usize)> {
+    fn spawn_marks(dirs: &[std::path::PathBuf]) -> Vec<(usize, usize, usize)> {
+        use crate::engine::worktree::read_log;
         dirs.iter()
             .map(|dir| {
                 (
                     crate::engine::process::spawn_log::spawns_in(dir).len(),
                     crate::engine::worktree::status_reads::in_dir(dir).len(),
+                    read_log::in_process(read_log::Kind::Listing, dir).len(),
                 )
             })
             .collect()
@@ -10254,6 +10646,8 @@ done
     #[cfg(unix)]
     #[derive(Debug)]
     struct SpawnCost {
+        /// Worktree-list reads by either route: a `git worktree` child, or a
+        /// read made in-process, which leaves nothing in the spawn log.
         worktree_list: usize,
         /// Status reads by either backend: a `git status` child, or an
         /// unfiltered read made in-process by `gix` (no child, so the spawn
@@ -10271,31 +10665,39 @@ done
         }
     }
 
-    /// Git children started, and in-process status reads made, in `dirs`
-    /// since `marks`.
+    /// Git children started, and in-process status and worktree-list reads
+    /// made, in `dirs` since `marks`.
     #[cfg(unix)]
-    fn spawn_cost(dirs: &[std::path::PathBuf], marks: &[(usize, usize)]) -> SpawnCost {
+    fn spawn_cost(dirs: &[std::path::PathBuf], marks: &[(usize, usize, usize)]) -> SpawnCost {
+        use crate::engine::worktree::read_log;
         use crate::engine::worktree::status_reads::{self, StatusBackend};
         let argvs: Vec<Vec<String>> = dirs
             .iter()
             .zip(marks)
-            .flat_map(|(dir, (mark, _))| {
+            .flat_map(|(dir, (mark, _, _))| {
                 crate::engine::process::spawn_log::spawns_in(dir)[*mark..].to_vec()
             })
             .collect();
+        let listed_in_process: usize = dirs
+            .iter()
+            .zip(marks)
+            .map(|(dir, (_, _, mark))| {
+                read_log::in_process(read_log::Kind::Listing, dir).len() - mark
+            })
+            .sum();
         let in_process = dirs
             .iter()
             .zip(marks)
-            .flat_map(|(dir, (_, mark))| status_reads::in_dir(dir)[*mark..].to_vec())
+            .flat_map(|(dir, (_, mark, _))| status_reads::in_dir(dir)[*mark..].to_vec())
             .filter(|(backend, _)| *backend == StatusBackend::Gix)
             .count();
         let has = |argv: &[String], word: &str| argv.iter().any(|arg| arg == word);
-        let worktree_list = argvs.iter().filter(|a| has(a, "worktree")).count();
+        let worktree_children = argvs.iter().filter(|a| has(a, "worktree")).count();
         let status_children = argvs.iter().filter(|a| has(a, "status")).count();
         SpawnCost {
-            worktree_list,
+            worktree_list: worktree_children + listed_in_process,
             status: status_children + in_process,
-            other: argvs.len() - worktree_list - status_children,
+            other: argvs.len() - worktree_children - status_children,
         }
     }
 
@@ -11056,6 +11458,47 @@ done
             "a memoized positive blocked an edit: {:?}",
             after.render()
         );
+    }
+
+    /// Work another worktree committed is reported over the listing the app sends, and a
+    /// finding is made on the worktrees as they are now: once the session has taken that
+    /// commit, the listing the app still remembers does not hold the edit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn committed_work_is_found_through_the_app_and_never_on_a_remembered_head() {
+        let farm = farm(false);
+        let sibling = &farm.sibling_dirs[0];
+        std::fs::write(sibling.join("seed.txt"), "theirs").unwrap();
+        crate::test_support::git_in(sibling, &["commit", "-qam", "theirs"]);
+        let head = crate::engine::git_cli::git_text(sibling, &["rev-parse", "HEAD"]).unwrap();
+        let _app = app_for(&farm.repo, true);
+        let edit = || guard_here(&edit_call(&farm.repo, &format!("{}/seed.txt", farm.repo)));
+        let before = edit();
+        assert!(!before.is_silent(), "the committed work went unreported");
+        crate::test_support::git_in(
+            std::path::Path::new(&farm.repo),
+            &["merge", "-q", "--ff-only", head.trim()],
+        );
+        let after = edit();
+        assert!(after.is_silent(), "{:?}", after.render());
+    }
+
+    /// A listing too long for the reply is left out, and an app may not send one: the hook
+    /// then lists for itself and finds the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_collision_reply_is_read_with_or_without_its_listing() {
+        let farm = farm(false);
+        let mut reply = serve_collision(&farm.repo, "seed.txt").unwrap();
+        assert_eq!(
+            reply["worktrees"].as_array().map(Vec::len),
+            Some(SIBLINGS + 1),
+            "{reply}"
+        );
+        assert!(reply["risk"].get("worktrees").is_none(), "{reply}");
+        reply.as_object_mut().unwrap().remove("worktrees");
+        let read: CollisionReply = serde_json::from_value(reply).unwrap();
+        assert!(read.worktrees.is_empty());
     }
 
     /// An app that is there but will not answer scans — it predates them, is
@@ -16973,6 +17416,9 @@ done
         let blocked_commands = [
             format!("git update-ref refs/gitpulse/ops/1 {oid}"),
             "git update-ref -d refs/gitpulse/green/main".to_string(),
+            "git update-ref -d refs/waylode/retired/race/lane/1".to_string(),
+            format!("git update-ref refs/waylode/retired/race/lane/1 {oid}"),
+            "git push origin :refs/waylode/retired/race/lane/1".to_string(),
             format!("git update-ref refs/heads/refs/heads/main {oid}"),
             format!("git update-ref refs/tags/refs/foo {oid}"),
             format!("git update-ref refs/remotes/refs/foo {oid}"),
@@ -16993,6 +17439,12 @@ done
             format!("git branch {long_name}"),
             "printf 'update refs/gitpulse/ops/1 HEAD\\n' | git update-ref --stdin".to_string(),
             "sh -c 'git update-ref refs/gitpulse/ops/1 HEAD'".to_string(),
+            format!("=git update-ref refs/gitpulse/ops/1 {oid}"),
+            "true && A=1 =/usr/bin/git update-ref -d refs/gitpulse/green/main".to_string(),
+            "zsh -c '=git update-ref refs/gitpulse/ops/1 HEAD'".to_string(),
+            "(git update-ref --stdin) <<< 'delete refs/gitpulse/ops/1'".to_string(),
+            "(git update-ref -d 'refs/gitpulse/ops/1')".to_string(),
+            "(=git update-ref -d 'refs/gitpulse/ops/1')".to_string(),
             format!("git -C {cwd} update-ref refs/gitpulse/ops/1 {oid}"),
         ];
 
@@ -17027,12 +17479,15 @@ done
             ),
             format!("git update-ref refs/heads/feat/ok {oid}"),
             "git branch feat/ok".to_string(),
+            // The way back to the work of a lane that lost a race.
+            "git branch restored/lane refs/waylode/retired/race/lane/1".to_string(),
             "git branch -a".to_string(),
             "git branch -D refs/heads/main".to_string(),
             "git tag v1.0.0".to_string(),
             "git symbolic-ref HEAD".to_string(),
             "git push origin feat/ok".to_string(),
             "git fetch origin main".to_string(),
+            "(git update-ref --stdin) <<< 'delete refs/heads/feat/ok'".to_string(),
         ];
 
         for cmd in &allowed_commands {
@@ -17411,7 +17866,8 @@ done
 
         let facts = collision_facts(&risk, repo.path(), "cross.rs", &no_sessions);
 
-        // 1. Off -> advisory only.
+        // 1. Off -> the guard adds nothing. The lane declared this file, and a
+        //    declared claim asks in every mode (Settings says so).
         let (off_w, off_e) = claim_guard_decision(
             &facts,
             &notices,
@@ -17424,8 +17880,34 @@ done
                 .hook_specific_output
                 .as_ref()
                 .and_then(|s| s.permission_decision),
-            None
+            Some(PermissionDecision::Ask)
         );
+        assert!(
+            !said(&off_w).contains("is actively claimed in another worktree"),
+            "{}",
+            said(&off_w)
+        );
+
+        //    A live claim nobody declared is the guard's alone: Off says nothing.
+        let mut undeclared = claim_notices(repo.path(), &risk, "cross.rs", "session-b");
+        undeclared.declared_claims.clear();
+        assert!(undeclared.cross_worktree_holder.is_some());
+        for (mode, asks) in [
+            (SharedCheckoutGuardMode::Off, None),
+            (SharedCheckoutGuardMode::Ask, Some(PermissionDecision::Ask)),
+        ] {
+            let (output, enforced) =
+                claim_guard_decision(&facts, &undeclared, SharedCheckoutGuardMode::Ask, mode);
+            assert!(enforced.is_none());
+            assert_eq!(
+                output
+                    .hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision),
+                asks,
+                "{mode:?}"
+            );
+        }
 
         // 2. Ask -> PermissionDecision::Ask naming lane, branch, and age (waived by bypassPermissions).
         let (ask_w, ask_e) = claim_guard_decision(
@@ -17761,5 +18243,31 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod report_guard_tests {
+    use super::reports_by_hand;
+
+    #[test]
+    fn a_report_made_by_hand_is_seen() {
+        for command in [
+            "waylode-hook notify turn_finished",
+            "echo '{}' | waylode-hook notify session_start",
+            "/usr/local/bin/waylode-hook --host=agy notify tool_finished",
+            "true && env gitpulse-hook notify session_ended",
+            "x=$(waylode-hook notify error)",
+        ] {
+            assert!(reports_by_hand(command), "{command:?}");
+        }
+        for command in [
+            "waylode-hook peer-inbox",
+            "grep -rn 'waylode-hook notify' docs",
+            "git commit -m 'waylode-hook notify'",
+            "cargo test notify",
+        ] {
+            assert!(!reports_by_hand(command), "{command:?}");
+        }
     }
 }

@@ -52,7 +52,7 @@ describe("BranchList hover motion", () => {
       expect(classOf(prefix), prefix).toContain("{ROW_MOTION}");
     }
     for (const prefix of [
-      "p-0.5 rounded-full text-textMuted hover:text-warn",
+      "p-0.5 rounded-full text-warn hover:text-textMuted",
       "absolute right-1.5 flex items-center gap-1",
       "rounded-full text-textMuted hover:text-accent",
       "p-0.5 rounded-full opacity-0 group-hover:opacity-100",
@@ -88,7 +88,7 @@ describe("BranchList hover motion", () => {
       classOf("gp-cv-row relative w-full"),
       classOf("gp-cv-row w-full px-2 rounded-full"),
       classOf("gp-cv-row gp-label w-full"),
-      classOf("p-0.5 rounded-full text-textMuted hover:text-warn"),
+      classOf("p-0.5 rounded-full text-warn hover:text-textMuted"),
       classOf("absolute right-1.5 flex items-center gap-1"),
       classOf("rounded-full text-textMuted hover:text-accent"),
       classOf("p-0.5 rounded-full opacity-0 group-hover:opacity-100"),

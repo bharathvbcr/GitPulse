@@ -88,6 +88,9 @@ pub(crate) fn run_capped_with(
     prepare: impl FnOnce(&mut std::process::Command),
 ) -> Result<(bool, Vec<u8>, bool), String> {
     use crate::engine::process::{self, Incomplete};
+    if let Some(dir) = cwd.filter(|_| program == "git") {
+        crate::engine::git_cli::admit(dir, args).map_err(|e| e.into_message())?;
+    }
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     let mut cmd = process::build_capture_command(

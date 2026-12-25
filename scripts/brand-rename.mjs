@@ -82,6 +82,11 @@ const KEPT_SHAPES = [
   /legacy GitPulse process/,
   /Finish Closing GitPulse/,
   /live GitPulse process/,
+  // The other profile-migration dialogs, notices and errors
+  // (src-tauri/src/tool_config.rs, lib.rs) are about the old app's own folder.
+  /[Yy]our (?:old )?GitPulse (?:[Ff]older|[Dd]ata|[Ss]ettings)/,
+  /[Tt]he (?:old )?GitPulse (?:folder|profile)/,
+  /a GitPulse profile in /,
 ];
 
 /**

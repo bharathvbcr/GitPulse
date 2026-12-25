@@ -40,6 +40,7 @@
 
 import type { TransitionConfig } from "svelte/transition";
 import { clampMenuPosition } from "../branches/menuPosition";
+import { renderedIn } from "../dom/portal";
 import { shouldDismissOverlay } from "./dismiss";
 import { headerTransition } from "./headerMotion";
 
@@ -81,7 +82,14 @@ export const popoverExit = (node?: Element, _params?: unknown, _options?: unknow
 
 /** Why the popover was asked to close. Call sites that treat every reason
  *  alike can ignore it; those that restore focus only for Escape cannot. */
-export type DismissReason = "pointer" | "contextmenu" | "escape" | "scroll" | "resize";
+export type DismissReason = "pointer" | "contextmenu" | "escape" | "scroll" | "resize" | "hidden";
+
+/**
+ * Marks the root of a page that is hidden, not unmounted, while another one shows (`App.svelte`).
+ * A popover moved to `<body>` is not hidden with it: it would stand over the other page and act on the
+ * hidden one, so it closes with reason `"hidden"`. Whoever switches the page need not know of it.
+ */
+export const POPOVER_PAGE = "data-popover-page";
 
 export type PopoverAnchor =
   /** A point in viewport coordinates — a right-click, or a keyboard menu key. */
@@ -126,9 +134,15 @@ export interface PopoverDismissOptions {
   /** A right-click outside dismisses, rather than stacking a second menu. */
   contextmenu?: boolean;
   /**
-   * An outside scroll dismisses: the anchor has moved out from under the
-   * panel. Registered on the capture phase because scroll does not bubble —
-   * a bubble listener on `window` never sees an inner scroller move at all.
+   * A scroll that can move the anchor dismisses: the anchor has moved out
+   * from under the panel. For an element anchor that is a scroll of the
+   * document or of a scroller holding the anchor; a scroller elsewhere (the
+   * dock's tab strip bringing a tab into view while the header pill's menu is
+   * open) cannot move it and leaves the panel alone. A point anchor, a
+   * missing or detached anchor element, or a target that is not a node
+   * cannot be judged, so any outside scroll dismisses them. Registered on the
+   * capture phase because scroll does not bubble — a bubble listener on
+   * `window` never sees an inner scroller move at all.
    */
   scroll?: boolean;
   /** A resize dismisses: the clamped position now points at nothing useful. */
@@ -281,7 +295,19 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     exiting = false;
   };
 
-  const isInactive = () => destroyed || exiting || node.isConnected === false;
+  /**
+   * Still on its way out. A panel reopened during its exit keeps this node, and
+   * for an `out:`-only transition Svelte says so with no event: it aborts the
+   * outro and restores the `inert` it had set, and `introstart` never fires.
+   * So `inert` is what tells a cancelled exit from one in progress. Trusting
+   * the flag alone left the reopened panel deaf to Escape and outside clicks.
+   */
+  const isExiting = (): boolean => {
+    if (exiting && node.inert === false) exiting = false;
+    return exiting;
+  };
+
+  const isInactive = () => destroyed || isExiting() || node.isConnected === false;
 
   const fire = (reason: DismissReason) => config.onDismiss?.(reason);
 
@@ -367,7 +393,23 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     if (isInactive()) return;
     if (isNodeLike(event.target) && node.contains(event.target)) return;
     if (isTyping()) return;
+    if (!scrollCanMoveAnchor(event.target)) return;
     fire("scroll");
+  };
+
+  /**
+   * Whether a scroll of `target` can carry the anchor away. Read at event
+   * time, since an update can swap the anchor. Only an element anchor that is
+   * still in the document can be ruled out, and only by a scroller (a node)
+   * that does not contain it; everything else answers yes, which keeps the
+   * old close-on-any-outside-scroll rule wherever this cannot tell.
+   */
+  const scrollCanMoveAnchor = (target: EventTarget | null): boolean => {
+    const anchor = config.anchor;
+    if (anchor?.kind !== "element" || !anchor.element) return true;
+    if (anchor.element.isConnected === false) return true;
+    if (!isNodeLike(target) || typeof target.contains !== "function") return true;
+    return target.contains(anchor.element);
   };
 
   const onResize = () => {
@@ -570,6 +612,22 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     resizeObserver.observe(node);
   }
 
+  // A page that is hidden loses its box, which an observer reports. One that had none at the start it does
+  // not report in WebKit, so a popover that opened for a page already hidden is looked at once in the next frame.
+  const page = renderedIn(node)?.closest(`[${POPOVER_PAGE}]`) ?? null;
+  let pageObserver: ResizeObserver | null = null;
+  let pageFrame = 0;
+  if (page) {
+    const look = () => {
+      if (!isInactive() && page.getClientRects().length === 0) fire("hidden");
+    };
+    if (typeof ResizeObserver !== "undefined") {
+      pageObserver = new ResizeObserver(look);
+      pageObserver.observe(page);
+    }
+    if (typeof window.requestAnimationFrame === "function") pageFrame = window.requestAnimationFrame(look);
+  }
+
   return {
     update(next: PopoverOptions) {
       config = next;
@@ -592,6 +650,9 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
       }
       resizeObserver?.disconnect();
       resizeObserver = null;
+      if (pageFrame && typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(pageFrame);
+      pageObserver?.disconnect();
+      pageObserver = null;
       for (const remove of active.values()) remove();
       active.clear();
     },

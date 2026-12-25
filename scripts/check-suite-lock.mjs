@@ -33,6 +33,7 @@ export const SUITE_BINARIES = [
   "waylode-mcp",
   "waylode-hook",
   "waylode-ptyd",
+  "waylode-rustc",
   "devcouncil",
   "devmap",
   "dcstore",
@@ -431,9 +432,10 @@ export function validateSuiteLock(lock) {
  * @param {string} [repoRoot]
  * @returns {{ ok: false, errors: string[] } | {
  *   ok: true,
+ *   errors?: undefined,
  *   version: string,
- *   schemas: { devmap_store_schema: number, dc_store_schema: number, workbench_schema: number },
- *   pins: { devmap_rev: string, dc_compat_rev: string, manvi_rev: string },
+ *   schemas: ReturnType<typeof readSuiteSchemas>,
+ *   pins: ReturnType<typeof readSidecarPins>,
  * }}
  */
 export function checkRepositorySuiteLock(repoRoot = REPO_ROOT) {

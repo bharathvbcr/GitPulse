@@ -201,7 +201,7 @@ export function maskFencedCodeLines(content) {
  * @param {string} line
  */
 function stripInlineCodeSpans(line) {
-  return line.replace(/(`+)[^`]*?\1/g, (match) => " ".repeat(match.length));
+  return line.replace(/(`+)[^`]*?\1/g, (/** @type {string} */ match) => " ".repeat(match.length));
 }
 
 /** @param {string} target */

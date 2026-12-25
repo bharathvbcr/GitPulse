@@ -823,8 +823,12 @@ export function pulseOf(status: HostLoadStatus): HostLoadPulse {
 export const MAX_HOST_LOAD_HISTORY = 60;
 
 const pulseStore = writable<HostLoadPulse | null>(null);
+const arrivalStore = writable<HostLoadPulse | null>(null);
 const statusStore = writable<HostLoadStatus | null>(null);
 const historyStore = writable<readonly HostLoadPulse[]>([]);
+let historyBuffer: HostLoadPulse[] = [];
+let historySubscribers = 0;
+let lastPulse: HostLoadPulse | null = null;
 let lastReaderSeq: number | null = null;
 let historyConsumers = 0;
 
@@ -842,6 +846,7 @@ export async function fetchHostLoadHistory(): Promise<readonly HostLoadPulse[]> 
     .reverse()
     .find((p) => isLiveHostLoadPulse(p) && p.role === "reader" && typeof p.snapshot_seq === "number");
   lastReaderSeq = lastLive?.snapshot_seq ?? null;
+  historyBuffer = sanitized.slice();
   historyStore.set(sanitized);
   return sanitized;
 }
@@ -862,6 +867,69 @@ export function retainHostLoadHistory(): () => void {
   };
 }
 
+/**
+ * Compares the displayed status, host metric, and governor fields of two
+ * pulses while ignoring volatile per-tick metadata (`age_ms`, `snapshot_seq`).
+ * Returning `true` lets `pulseStore` skip redundant subscriber notifications
+ * when nothing visible or governing changed.
+ */
+export function hostLoadPulseDisplayEqual(a: HostLoadPulse | null, b: HostLoadPulse | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.state !== b.state ||
+    a.pressure !== b.pressure ||
+    a.level !== b.level ||
+    a.enabled !== b.enabled ||
+    a.compressor_thrash !== b.compressor_thrash ||
+    a.role !== b.role ||
+    (a.power ?? null) !== (b.power ?? null) ||
+    (a.thermal ?? null) !== (b.thermal ?? null) ||
+    (a.load_per_core ?? null) !== (b.load_per_core ?? null) ||
+    (a.cpu_pct ?? null) !== (b.cpu_pct ?? null) ||
+    (a.gpu_pct ?? null) !== (b.gpu_pct ?? null) ||
+    (a.mem_used_bytes ?? null) !== (b.mem_used_bytes ?? null) ||
+    (a.mem_total_bytes ?? null) !== (b.mem_total_bytes ?? null) ||
+    (a.swap_used_bytes ?? null) !== (b.swap_used_bytes ?? null) ||
+    (a.thermal_temp_c ?? null) !== (b.thermal_temp_c ?? null) ||
+    (a.disk_free_bytes ?? null) !== (b.disk_free_bytes ?? null) ||
+    (a.disk_total_bytes ?? null) !== (b.disk_total_bytes ?? null) ||
+    (a.disk_write_rate ?? null) !== (b.disk_write_rate ?? null) ||
+    (a.disk_fill_rate ?? null) !== (b.disk_fill_rate ?? null)
+  ) {
+    return false;
+  }
+  const ag = a.governor;
+  const bg = b.governor;
+  if (
+    ag.admit !== bg.admit ||
+    ag.shed_background !== bg.shed_background ||
+    ag.shed_reactive !== bg.shed_reactive ||
+    ag.binding !== bg.binding ||
+    ag.refusing_for_s !== bg.refusing_for_s ||
+    ag.notice !== bg.notice ||
+    ag.overridden !== bg.overridden ||
+    (ag.largest_foreign ?? null) !== (bg.largest_foreign ?? null)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Records an arrived pulse; display subscribers hear of it only when it differs.
+ * A status read (`reread`) may return the reading already seen, which is no new
+ * arrival: counting it would let polling hide a sampler that has stopped.
+ */
+function receivePulse(pulse: HostLoadPulse | null, reread = false): void {
+  const last = get(arrivalStore);
+  const repeated = reread && last?.snapshot_seq === pulse?.snapshot_seq && hostLoadPulseDisplayEqual(last, pulse);
+  if (!repeated) arrivalStore.set(pulse);
+  if (hostLoadPulseDisplayEqual(lastPulse, pulse)) return;
+  lastPulse = pulse;
+  pulseStore.set(pulse);
+}
+
 function appendHistory(rawPulse: HostLoadPulse, seedOnly = false): void {
   const pulse = sanitizePulse(rawPulse);
   const live = isLiveHostLoadPulse(pulse);
@@ -870,31 +938,33 @@ function appendHistory(rawPulse: HostLoadPulse, seedOnly = false): void {
       ? pulse.snapshot_seq
       : null;
 
-  historyStore.update((items) => {
-    // Polls only seed empty history when live, so live sampler events aren't duplicated;
-    // when the sensor transitions from live to non-live (e.g. dead sampler stopped emitting),
-    // still allow one null-metrics gap entry to break the chart series.
-    if (seedOnly && items.length > 0 && live) return items;
+  // Polls only seed empty history when live, so live sampler events aren't duplicated;
+  // when the sensor transitions from live to non-live (e.g. dead sampler stopped emitting),
+  // still allow one null-metrics gap entry to break the chart series.
+  if (seedOnly && historyBuffer.length > 0 && live) return;
 
-    if (live) {
-      if (seq !== null && seq === lastReaderSeq) {
-        return items;
-      }
-      if (seq !== null) lastReaderSeq = seq;
-      const next = [...items, pulse];
-      return next.length > MAX_HOST_LOAD_HISTORY ? next.slice(next.length - MAX_HOST_LOAD_HISTORY) : next;
+  if (live) {
+    if (seq !== null && seq === lastReaderSeq) {
+      return;
     }
-
+    if (seq !== null) lastReaderSeq = seq;
+  } else {
     // Clear the tracked reader sequence on non-live gaps so a restarted writer
     // whose new sequence happens to match an old seq is not deduplicated.
     lastReaderSeq = null;
-    const prev = items[items.length - 1];
+    const prev = historyBuffer[historyBuffer.length - 1];
     if (prev && !isLiveHostLoadPulse(prev)) {
-      return items;
+      return;
     }
-    const next = [...items, pulse];
-    return next.length > MAX_HOST_LOAD_HISTORY ? next.slice(next.length - MAX_HOST_LOAD_HISTORY) : next;
-  });
+  }
+
+  historyBuffer.push(pulse);
+  if (historyBuffer.length > MAX_HOST_LOAD_HISTORY) {
+    historyBuffer.shift();
+  }
+  if (historySubscribers > 0) {
+    historyStore.set(historyBuffer.slice());
+  }
 }
 
 let listening: Promise<UnlistenFn | null> | null = null;
@@ -942,7 +1012,7 @@ export function startHostLoad(): void {
     HOST_LOAD_PULSE_EVENT,
     (event) => {
       const pulse = sanitizePulse(event.payload);
-      pulseStore.set(pulse);
+      receivePulse(pulse);
       if (historyConsumers > 0) appendHistory(pulse);
       announceRefusal(pulse);
       rereadProfileIfUnsettled();
@@ -999,7 +1069,7 @@ export function refreshHostLoad(): Promise<HostLoadStatus | null> {
     const status = await invoke<HostLoadStatus>("cmd_host_load_status");
     statusStore.set(status);
     const pulse = pulseOf(status);
-    pulseStore.set(pulse);
+    receivePulse(pulse, true);
     if (historyConsumers > 0) appendHistory(pulse, true);
     return status;
   })().finally(() => {
@@ -1231,11 +1301,31 @@ export function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promi
 }
 
 export const hostLoadPulse: Readable<HostLoadPulse | null> = { subscribe: pulseStore.subscribe };
+/**
+ * Every reading that arrives, including one that reads the same as the last, but
+ * not a status read that returns a reading already seen. For
+ * consumers that count pulses or time their arrival; a display reads
+ * {@link hostLoadPulse}, which stays quiet while nothing visible changed.
+ */
+export const hostLoadPulseArrivals: Readable<HostLoadPulse | null> = { subscribe: arrivalStore.subscribe };
 export const hostLoadStatus: Readable<HostLoadStatus | null> = {
   subscribe: statusStore.subscribe,
 };
 export const hostLoadHistory: Readable<readonly HostLoadPulse[]> = {
-  subscribe: historyStore.subscribe,
+  subscribe(run, invalidate) {
+    if (historySubscribers === 0) {
+      historyStore.set(historyBuffer.slice());
+    }
+    historySubscribers += 1;
+    const unsubscribe = historyStore.subscribe(run, invalidate);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      historySubscribers = Math.max(0, historySubscribers - 1);
+      unsubscribe();
+    };
+  },
 };
 
 /**
@@ -1263,7 +1353,7 @@ export const hostPressure: Readable<PressureInput> = derived(
  */
 export function publishHostLoadPulseForTests(pulse: HostLoadPulse | null): void {
   const sanitized = pulse === null ? null : sanitizePulse({ ...pulse });
-  pulseStore.set(sanitized);
+  receivePulse(sanitized);
   if (sanitized !== null) appendHistory(sanitized);
 }
 
@@ -1272,7 +1362,10 @@ export function resetHostLoadForTests(): void {
   listening = null;
   refreshing = null;
   noticeShown = false;
+  lastPulse = null;
+  arrivalStore.set(null);
   lastReaderSeq = null;
+  historyBuffer = [];
   historyConsumers = 0;
   profileRetries = 0;
   profileRetryNotBefore = 0;

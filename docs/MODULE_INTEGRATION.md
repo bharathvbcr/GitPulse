@@ -61,7 +61,7 @@ flowchart TD
     subgraph WaylodeHost["Waylode Desktop Host"]
         direction TB
         UIHost["Svelte 5 UI (Work · Mavi · Code · History · Insights)"]
-        RustIPC["Rust Core (536 Handlers, Tauri 2 IPC)"]
+        RustIPC["Rust Core (552 Handlers, Tauri 2 IPC)"]
         InProcessReaders["In-process Vendored Readers<br/>(<code>src-tauri/vendored/</code>)"]
         CLIGate["Live Indexing Gate & Daemon Probe<br/>(<code>src-tauri/src/devmap/</code>)"]
         HarnessClient["Harness Client & Grants<br/>(<code>src-tauri/src/harness/</code>)"]
@@ -157,7 +157,7 @@ per line, and negotiate `hello` before using advertised operations:
 Waylode already supports executable overrides:
 
 ```sh
-GITPULSE_DEVMAP_BIN=/absolute/path/devmap GITPULSE_MANVI_BIN=/absolute/path/manvi bun run tauri dev
+WAYLODE_DEVMAP_BIN=/absolute/path/devmap WAYLODE_MANVI_BIN=/absolute/path/manvi bun run tauri dev
 ```
 
 Its saved tool configuration serves GUI launches that do not inherit the

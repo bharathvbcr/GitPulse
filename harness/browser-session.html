@@ -17,6 +17,7 @@ import { adoptOutput } from "./tauriMocks";
   const terminalWrites = [];
   const errors = [];
   let openFails = null;
+  let localOnly = false, saveFails = null;
   const fixturePng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
   const makeMockPick = (args) => {
     const x = Number(args?.x ?? 120);
@@ -346,6 +347,12 @@ import { adoptOutput } from "./tauriMocks";
     if (cmd.startsWith("cmd_browser_")) {
       calls.push({ cmd, args: structuredClone(args) }); show();
       if (cmd === "cmd_browser_open" && openFails) { const why = openFails; openFails = null; throw why; }
+      if (cmd === "cmd_browser_settings") return { local_only: localOnly };
+      if (cmd === "cmd_browser_settings_save") {
+        if (saveFails) throw saveFails;
+        localOnly = args.settings.local_only;
+        return { local_only: localOnly };
+      }
       if (cmd === "cmd_browser_snapshot_preview") return { path: "/tmp/fixture-preview.png", data_url: fixturePng };
       if (cmd === "cmd_browser_inspect_point") return makeMockPick(args);
       return null;
@@ -799,6 +806,45 @@ import { adoptOutput } from "./tauriMocks";
       await tick();
       const writesBeforeSend = terminalWrites.length;
       overlay().querySelector('[data-testid="browser-pick-send"]').click();
+      // The only terminal so far is a plain shell, and text a page wrote is
+      // never typed into one: it is said, and the pick is kept.
+      const refused = () => session().querySelector('[data-testid="browser-page-text-refusal"]');
+      await wait(() => refused(), "the refusal to type page text into a shell");
+      check("Send to agent with only a plain shell writes nothing, says why and keeps the picker", () =>
+        terminalWrites.length === writesBeforeSend &&
+        refused().textContent.includes("Open an agent's tab") &&
+        Boolean(overlay()),
+      );
+
+      const browserTab = () => byText("[role=tab]", "My App");
+      const spawnsBeforeAgent = spawns.length;
+      byLabel("New session type").click();
+      await wait(() => byText("[role=option]", "Claude"), "the Claude session type");
+      byText("[role=option]", "Claude").click();
+      await tick();
+      byLabel("New Claude session").click();
+      await wait(() => spawns.length === spawnsBeforeAgent + 1, "an agent session");
+      // Back to Browser: the checks below open browser sessions with "+".
+      byLabel("New session type").click();
+      await wait(() => byText("[role=option]", "Browser"), "the session-type menu again");
+      byText("[role=option]", "Browser").click();
+      await tick();
+      browserTab().click();
+      await wait(() => session(), "the browser tab back in front");
+      if (!overlay()) {
+        session().querySelector('[data-testid="browser-pick-element"]').click();
+        await wait(() => overlay(), "picker reopened beside an agent");
+      }
+      if (!overlay().querySelector('[data-testid="browser-pick-hud"]')) {
+        const rect3 = overlay().getBoundingClientRect();
+        overlay().dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: rect3.left + 120, clientY: rect3.top + 135 }));
+        await wait(() => overlay().querySelector('[data-testid="browser-pick-hud"]'), "locked beside an agent");
+      }
+      const agentNote = overlay().querySelector('[data-testid="browser-pick-note"]');
+      agentNote.value = "Fix button padding";
+      agentNote.dispatchEvent(new Event("input", { bubbles: true }));
+      await tick();
+      overlay().querySelector('[data-testid="browser-pick-send"]').click();
       await wait(() => terminalWrites.length > writesBeforeSend, "send to agent write");
       await wait(() => !document.querySelector('[data-testid="browser-pick-overlay"]'), "picker closed after send");
       const sentPayload = terminalWrites.slice(writesBeforeSend).map((w) => w.data).join("");
@@ -823,7 +869,7 @@ import { adoptOutput } from "./tauriMocks";
       await wait(() => session(), "a second browser tab");
       const second = session().dataset.browserSession;
       check("A new session's id is its own", () => second !== id);
-      openFails = "Browser sessions open local development servers only: \"https://example.com/\" is not a loopback address";
+      openFails = "Browser sessions are limited to local addresses in Settings: \"https://example.com/\" is not a loopback address";
       await type("https://example.com/");
       byText("button", "Open").click();
       await wait(() => session().querySelector("[data-testid=browser-session-error]"), "the refused open");
@@ -870,6 +916,28 @@ import { adoptOutput } from "./tauriMocks";
       host().setMounted(false);
       await wait(() => of("cmd_browser_close").some(c => c.args.id === second), "the close on unmount");
       check("Unmounting the panel closes its open pages", () => of("cmd_browser_close").some(c => c.args.id === second));
+
+      // ---- the Settings card ----------------------------------------------
+      const { default: BrowserSettingsSection } = await import("../src/lib/components/settings/BrowserSettingsSection.svelte");
+      const card = document.body.appendChild(document.createElement("div"));
+      // Over the emptied dock, so it is on screen to be pressed.
+      card.style.cssText = "position:fixed;inset:0 auto auto 0;z-index:9999;width:480px";
+      const toggle = () => card.querySelector("[role=switch]");
+      const settled = (on) => wait(() => toggle() && !toggle().disabled && toggle().getAttribute("aria-checked") === String(on), `the switch to read ${on}`);
+      mount(BrowserSettingsSection, { target: card });
+      await settled(false);
+      check("Settings shows sessions open to any site by default", () => toggle().getAttribute("aria-checked") === "false");
+      toggle().click();
+      await settled(true);
+      check("Turning it on saves the limit", () => of("cmd_browser_settings_save").at(-1).args.settings.local_only === true && localOnly);
+      saveFails = "tools.json is not writable";
+      toggle().click();
+      await wait(() => card.querySelector("[data-testid=browser-settings-error]"), "the failed save");
+      check("A save that fails is said, and the switch keeps what is in force", () => card.textContent.includes("tools.json is not writable") && toggle().getAttribute("aria-checked") === "true" && localOnly);
+      saveFails = null;
+      toggle().click();
+      await settled(false);
+      check("Turning it off opens any site again and clears the error", () => !localOnly && !card.querySelector("[data-testid=browser-settings-error]"));
       check(`No browser runtime errors${errors.length ? ` (${errors.join(" | ")})` : ""}`, () => errors.length === 0);
     } catch (error) {
       stopped(error);

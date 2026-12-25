@@ -2,9 +2,12 @@
 
 [Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Onboarding & permissions](ONBOARDING.md)
 
-Download the Waylode 0.2.0 beta, [`v0.2.0-beta.2`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2).
-It is a GitHub pre-release and the first beta with Windows and Linux installers; `v0.2.0-beta.1` shipped macOS only.
-A beta publishes ten installers, named `Waylode_0.2.0-beta.2_<platform>.<ext>`:
+<!-- BEGIN GENERATED: gitpulse-install-release-status -->
+The latest published GitHub pre-release is [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) (macos only). `v0.2.0-beta.2` (adding macos, windows, linux installers) is not yet published on GitHub Releases; see [Releases](https://github.com/bharathvbcr/GitPulse/releases) for current downloads.
+<!-- END GENERATED: gitpulse-install-release-status -->
+
+`v0.2.0-beta.2` is the first beta with Windows and Linux installers; `v0.2.0-beta.1` has macOS files only, named `GitPulse_0.2.0-beta.1_universal`.
+From beta.2, a beta has these installers, named `Waylode_0.2.0-beta.2_<platform>.<ext>`:
 
 | Machine | Download |
 | --- | --- |
@@ -55,8 +58,7 @@ Homebrew asks you to trust any cask outside its own repositories once, which is 
 The cask installs `Waylode.app` and links `waylode-mcp`, `waylode-hook` and
 `waylode-ptyd` onto your `PATH`. Only a release that Apple has notarized gets a
 cask, so 0.2.0-beta.1 is not available this way. While Waylode has no stable release the
-cask follows the newest beta; after that it follows stable releases only. The app also
-updates itself; to update through Homebrew, run `brew upgrade --cask waylode`.
+cask follows the newest beta; after that it follows stable releases only. To update through Homebrew, run `brew upgrade --cask waylode`.
 
 To install by hand, open the DMG and drag Waylode into Applications, then open it from Applications,
 Finder, or Spotlight. From 0.2.0-beta.2, the release workflow signs the app and the
@@ -195,6 +197,15 @@ renamed app as a new app, so it asks again for notifications and for access to
 Desktop, Documents and Downloads, and a Full Disk Access grant has to be given
 again.
 
+The profile comes over once, by copying; the `GitPulse` folder is never changed.
+Where that folder holds links, for example to your dotfiles, Waylode gets copies of
+the content and tells you which, so link them again if you want to keep them there.
+Approvals of repositories and hooks come only on that first run, into a profile
+Waylode has not used. When the profile was not brought over, or Waylode's own
+was already in use, Waylode asks for them again. The build cleaner's settings are
+the exception: whenever Waylode has none, it takes those in `GitPulse/hygiene`.
+Where nobody can be asked, `WAYLODE_GITPULSE_PROFILE=bring` or `keep` answers.
+
 #### Quitting
 
 Cmd-Q, Dock → Quit, the status menu's Quit item, and a Quit Apple event
@@ -265,9 +276,9 @@ the file; keep it. If you downloaded it somewhere that marks it as from the
 internet, right-click the file, choose Properties, and tick Unblock to skip the
 prompt.
 
-**Install.** Run the installer and follow its prompts. The repository sets no NSIS
-`installMode`, so the `-setup.exe` uses Tauri's default, an install for the
-current user under `%LOCALAPPDATA%` that needs no administrator rights
+**Install.** Run the installer and follow its prompts. The `-setup.exe` lets you
+choose an install for you alone, under `%LOCALAPPDATA%`, or for everyone on the PC,
+which needs administrator rights
 ([Tauri: Windows installer](https://v2.tauri.app/distribute/windows-installer/)).
 Whether the MSI installs per user or for the whole machine is not established here.
 A scripted run of the NSIS installer put the app under `%LOCALAPPDATA%\Waylode`.
@@ -281,14 +292,10 @@ and up-to-date Windows 10 normally have the runtime already. If you install on a
 machine with no internet and no runtime, Waylode will not start; install the
 Evergreen runtime from Microsoft first.
 
-**Connecting agents.** On Windows, **Settings → Agents → Connect your agent** is not
-available in this beta. The panel reports that connecting an agent is not available
-on this platform yet: it creates no files, registers no MCP server and installs no
-hooks (`src-tauri/src/agent_connect.rs`, `with_real_env`). Earlier text in this guide
-said Connect copied `waylode-mcp` and `waylode-hook` into `%USERPROFILE%\.local\bin`
-on Windows. It does not, so there is nothing in that folder for you to delete after
-an update. This guide has no verified manual setup for agents on Windows yet. Tracked
-in [issue #97](https://github.com/bharathvbcr/GitPulse/issues/97).
+**Connecting agents.** On Windows, open **Settings → Agents → Connect your agent**. It
+links or copies `waylode-mcp` and `waylode-hook` into `%USERPROFILE%\.local\bin` and
+registers the server. After an update, connect again, because a copy does not follow the
+app. Tracked in [issue #97](https://github.com/bharathvbcr/GitPulse/issues/97).
 
 The schema rule under [Updates](#updates) still applies to a `waylode-mcp` you built
 or installed yourself: one older than the app cannot read a newer profile.
@@ -329,6 +336,15 @@ Install the `.deb` with your distribution's package tools, or mark the
 AppImage executable and run it. Then open Waylode and choose a repository. See
 [Troubleshooting](../wiki/Troubleshooting.md) for missing Git or native libraries.
 
+## Git version
+
+Waylode needs Git 2.36 or newer. With Git 2.48 or newer, creating a worktree sets
+`extensions.relativeWorktrees` on the repository. That stays after the worktree is
+removed, and Git older than 2.48 then refuses to open the repository. If you also
+use an older Git on the same repository, read
+[Relative worktree links and older Git](ZERO_COPY_AGENTIC_WORKTREES.md#relative-worktree-links-and-older-git),
+which has the steps to undo it.
+
 ## Optional tools
 
 | Tool | Adds |
@@ -361,6 +377,14 @@ Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) t
   ```
 
 Waylode resolves `devmap` and `manvi` from `WAYLODE_DEVMAP_BIN` / `WAYLODE_MANVI_BIN` (and legacy `GITPULSE_*_BIN`), saved tool configuration, `~/.local/bin`, `~/.cargo/bin`, `~/go/bin`, and `PATH`. Tool installation is separate from GitHub authentication and provider setup.
+
+Setup can also install a ready-made `devmap` or `manvi`, if this version pins one or
+could check its signature. When it has no key for that, Setup, Settings and
+`waylode doctor` say that it cannot check signed downloads, and it does not offer them.
+Waylode checks whether a helper you installed another way runs and fits this version,
+not who made it.
+
+To build every component from source and wire up the MCP servers, see [Build from source](BUILD_FROM_SOURCE.md).
 
 A missing tool is reported as unavailable. A missing policy check is **unchecked**,
 not a successful policy verdict. See [Module integration](MODULE_INTEGRATION.md)
@@ -417,9 +441,9 @@ Updates are manual downloads. **Settings → Updates** provides:
 - **Check now**, which makes one check on demand.
 - A link to the release page when an update is found.
 
-The check reads public tags using `git ls-remote`, at most once a day for the
-periodic path. The channel only filters the tags after they arrive; it is not
-sent anywhere. It does not download or install a binary. A failed check reports
+The check fetches the signed manifest of the update channel from GitHub over
+HTTPS, at most once a day for the periodic path. The address names the channel
+(stable or beta); no token is sent. It does not download or install a binary. A failed check reports
 that it could not check, rather than claiming the app is up to date.
 
 **Upgrading a profile that has opened a newer task store.** The DevCouncil task

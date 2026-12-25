@@ -123,7 +123,16 @@ pub struct PolicyVerdict {
     pub detail_code: String,
 }
 
+/// How Manvi's `demoted` begins when it allowed a command because Waylode said
+/// it was running it itself. DevCouncil owns the list; Manvi owns the wording.
+const HOST_ACTION: &str = "host action: ";
+
 impl PolicyVerdict {
+    /// Whether this command was allowed as one of Waylode's own.
+    pub(crate) fn is_host_action(&self) -> bool {
+        !self.blocks() && self.demoted.starts_with(HOST_ACTION)
+    }
+
     pub(crate) fn from_decision(target: &str, d: RawDecision) -> Self {
         // The shared classification, in the contract's evaluation order. A
         // decision satisfies several of these at once — a granted decision is
@@ -374,6 +383,71 @@ pub(crate) fn check_command_on(
     scope: Option<&HostScope>,
     allowed: &[String],
 ) -> PolicyVerdict {
+    ask_command(lane, root, command, scope, allowed, None)
+}
+
+/// [`check_command_allowing`] for a command Waylode is about to run itself.
+/// `mark` is the only way `host_argv` is ever sent, and this is the only
+/// function that takes one: it asks the app's own sidecar, never the lane that
+/// answers for an agent's hook.
+pub(super) fn check_own_command(
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    mark: Option<&super::host_route::Mark<'_>>,
+) -> PolicyVerdict {
+    ask_command(
+        Lane::Shared,
+        root,
+        command,
+        scope,
+        allowed,
+        mark.map(Extra::HostArgv),
+    )
+}
+
+/// [`check_command_on`] for a line an agent typed, which is the one place a
+/// bound task's own `allowed_commands` is enforced rather than merely sent.
+///
+/// The reasoning on [`check_command_allowing`] is about this host's intent
+/// list. A task's list is a different thing: `contracts/lease.schema.md` calls
+/// it "commands the task may run", so a line outside it is refused. A task
+/// that declares no list is asked exactly as [`check_command_on`] asks.
+///
+/// Never used for a command Waylode runs itself: its own Git plumbing in a
+/// bound worktree is not the task's to list.
+pub(crate) fn check_agent_command_on(
+    lane: Lane,
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+) -> PolicyVerdict {
+    let enforce = scope
+        .is_some_and(|s| !s.allowed_commands.is_empty())
+        .then_some(Extra::EnforceAllowlist);
+    ask_command(lane, root, command, scope, &[], enforce)
+}
+
+/// What a question carries beyond the line and its scope. The two never meet: a
+/// command Waylode runs itself is not the task's to list, and an agent's line is
+/// never marked as Waylode's own.
+#[derive(Clone, Copy)]
+enum Extra<'a> {
+    /// Waylode is about to run this argv itself.
+    HostArgv(&'a super::host_route::Mark<'a>),
+    /// An agent typed the line, and its task says which commands it may run.
+    EnforceAllowlist,
+}
+
+fn ask_command(
+    lane: Lane,
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    extra: Option<Extra<'_>>,
+) -> PolicyVerdict {
     let timeout = match lane {
         Lane::Shared => POLICY_TIMEOUT,
         Lane::Hook => HOOK_LANE_TIMEOUT,
@@ -386,9 +460,26 @@ pub(crate) fn check_command_on(
         params["allowed_commands"] =
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
     }
+    match extra {
+        Some(Extra::HostArgv(mark)) => params["host_argv"] = serde_json::json!(mark.argv()),
+        Some(Extra::EnforceAllowlist) => {
+            params["enforce_allowlist"] = serde_json::Value::Bool(true);
+        }
+        None => {}
+    }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
         Ok(d) => {
             let mut verdict = PolicyVerdict::from_decision(command, d);
+            // A harness that did not act on the flag still answers with the
+            // demoted rung. Enforcement was asked for, so that waiver is not
+            // an allow here; it becomes the soft refusal an enforcing harness
+            // returns, before a grant is given the chance to lift it.
+            if matches!(extra, Some(Extra::EnforceAllowlist))
+                && verdict.status == PolicyStatus::Demoted
+                && verdict.rule == "command.not_allowed"
+            {
+                verdict.status = PolicyStatus::Blocked;
+            }
             let wd = scope.map(|s| s.worktree.as_str()).filter(|w| !w.is_empty());
             apply_capability_grant(root, command, wd, &mut verdict);
             verdict
@@ -839,7 +930,7 @@ mod tests {
             repo,
             crate::grants::CreateGrantRequest {
                 ttl_secs: 120,
-                path_globs: vec!["src/**".into()],
+                path_globs: Vec::new(),
                 argv_prefixes: vec!["cargo test".into()],
                 reason: "allow tests".into(),
                 granted_by: Some("tester".into()),

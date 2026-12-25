@@ -87,7 +87,9 @@ if (params.has("check")) {
   failWorkspace = false; await type("::working"); await waitFor(() => option("workspaceResult")); option("workspaceResult").click(); await settle();
   check("workspace hit opens the registered repository", get(repoStore).currentPath === "/fixture/other");
   check("workspace hit selects its file", get(repoStore).selectedFilePath === "src/workspaceResult.ts" && get(repoStore).viewSections.code === "explorer");
-  await open(); await key("Escape"); await closed(); check("Escape restores the opener's focus", document.activeElement === opener && !input());
+  // Such a row closes the palette when its answer is there. Opened again in that moment, the palette
+  // keeps its input but not the focus: typing goes on working, and every key goes to the opener.
+  await closed(); await open(); await key("Escape"); await closed(); check("Escape restores the opener's focus", document.activeElement === opener && !input());
   await key("k", { metaKey: true }); check("keyboard shortcut opens after first mount", Boolean(input()));
   await key("k", { metaKey: true }); await closed(); check("keyboard shortcut toggles closed exactly once", !input());
   await open(); await type("Open Settings"); await key("Enter", { isComposing: true });
@@ -96,7 +98,7 @@ if (params.has("check")) {
   option("main").click(); await settle(); check("disabled rows keep the palette open", Boolean(input()) && !calls.some(c => c.cmd === "cmd_checkout_branch"));
   option("origin/remote-only").click(); await settle();
   check("a remote branch row keeps its remote when checked out, so a same-named local branch of another remote is never taken for it", calls.filter(c => c.cmd === "cmd_checkout_branch").map(c => c.args.branchName).join() === "origin/remote-only");
-  await open(); await type("qckcmt"); check("fuzzy aliases find Quick commit", Boolean(option("Quick commit")));
+  await closed(); await open(); await type("qckcmt"); check("fuzzy aliases find Quick commit", Boolean(option("Quick commit")));
   check("clean-tree Quick commit explains why it cannot run", option("Quick commit")?.textContent.includes("Nothing to commit"));
   files = Array.from({ length: 125 }, (_, i) => `src/file-${String(i).padStart(3,"0")}.ts`);
   // The fixture changed the tree without a status or HEAD change, which the real backend never does.
@@ -160,7 +162,9 @@ if (params.has("check")) {
   const fetchesBefore = calls.filter(c => c.cmd === "cmd_fetch").length;
   await key("Enter"); await settle(); await new Promise(resolve => setTimeout(resolve, 100));
   check("a palette command with no prompt runs in the repository in front, through the store", (f => f.length === 1 && f[0].args.repoPath === origin)(calls.filter(c => c.cmd === "cmd_fetch").slice(fetchesBefore)));
-  await idle(); if (!input()) await open();
+  // The command closes the palette when it has its answer. Until then the palette is idle and has the
+  // focus, and what is typed into it is lost.
+  await closed(); await open();
   await type("%");
   const activeRepoOption = [...root.querySelectorAll("[role=option]")].find(el => el.querySelector("[data-palette-badge]")?.textContent?.trim() === "Active");
   check("active repository row shows an Active badge while keeping its path visible", Boolean(activeRepoOption) && activeRepoOption.textContent.includes(origin) && activeRepoOption.getAttribute("aria-disabled") === "true");

@@ -20,12 +20,12 @@ import { fileURLToPath } from "node:url";
 const OLD_RESOLVER_COMMIT = "6b162b8ea8";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..");
-/** @type {(...args: string[]) => string} */
+/** @param {...string} args */
 const git = (...args) =>
   execFileSync("git", ["-C", root, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 
 const [cases = "20000", seed = "1", revision] = process.argv.slice(2);
-/** @type {(path: string) => string} */
+/** @param {string} path */
 const source = (path) =>
   revision ? git("show", `${revision}:${path}`) : readFileSync(join(root, path), "utf8");
 
@@ -48,12 +48,12 @@ const pinned = (name) => {
 };
 
 const build = join(root, ".gitpulse", "scratch", "resolver-comparison");
-/** @type {(path: string, text: string) => void} */
+/** @param {string} path @param {string} text */
 const write = (path, text) => {
   mkdirSync(dirname(join(build, path)), { recursive: true });
   writeFileSync(join(build, path), text);
 };
-/** @type {(name: string, dependencies?: string[]) => void} */
+/** @param {string} name @param {string[]} [dependencies] */
 const manifest = (name, dependencies = []) =>
   write(
     `${name}/Cargo.toml`,

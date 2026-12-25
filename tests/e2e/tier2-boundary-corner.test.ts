@@ -28,23 +28,23 @@ describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
   });
 
   // ---------------------------------------------------------------------------
-  // Feature 1: Schema 29 Parity Sync
+  // Feature 1: Schema Parity Sync
   // ---------------------------------------------------------------------------
   describe("Feature 1: Boundary & Corner Cases", () => {
-    it("1.1-B: Exact schema boundary (schema 29) is admitted", () => {
+    it("1.1-B: Exact schema boundary (the oldest readable schema) is admitted", () => {
       const minReader = SCHEMA_CONSTANTS.MIN_READER_SCHEMA_VERSION;
-      const targetSchema = 29;
+      const targetSchema = minReader;
       expect(targetSchema >= minReader).toBe(true);
     });
 
-    it("1.2-B: Off-by-one lower schema boundary (schema 28) is rejected", () => {
+    it("1.2-B: Off-by-one lower schema boundary (one older) is rejected", () => {
       const minReader = SCHEMA_CONSTANTS.MIN_READER_SCHEMA_VERSION;
-      const targetSchema = 28;
+      const targetSchema = minReader - 1;
       expect(targetSchema >= minReader).toBe(false);
     });
 
     it("1.3-B: Extreme future schema version is rejected by reader admission", () => {
-      const isKnownSchema = (v: number) => v === 29;
+      const isKnownSchema = (v: number) => v <= SCHEMA_CONSTANTS.CURRENT_SCHEMA_VERSION;
       expect(isKnownSchema(9999)).toBe(false);
     });
 

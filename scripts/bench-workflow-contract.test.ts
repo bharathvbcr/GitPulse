@@ -128,12 +128,12 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(libSrc).toMatch(/ri_phys_footprint/);
   });
 
-  it("enforces Cargo.toml manifest parity across all 34 benchmarks with zero hardcoded BENCHES list", () => {
+  it("enforces Cargo.toml manifest parity across all 33 benchmarks with zero hardcoded BENCHES list", () => {
     expect(workflow).not.toMatch(/^\s+BENCHES:/m);
     expect(workflow).toContain("node scripts/bench-manifest.mjs");
 
     const manifest = parseBenchManifest(CARGO_TOML_PATH);
-    expect(manifest.length).toBe(34);
+    expect(manifest.length).toBe(33);
 
     const rsFiles = readdirSync(BENCHES_DIR)
       .filter((f) => f.endsWith(".rs"))
@@ -148,11 +148,11 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
 
     const linuxBenches = discoverBenches({ manifestPath: CARGO_TOML_PATH, platform: "linux" });
     const macosBenches = discoverBenches({ manifestPath: CARGO_TOML_PATH, platform: "macos" });
-    expect(linuxBenches.length).toBe(33);
-    expect(macosBenches.length).toBe(34);
+    expect(linuxBenches.length).toBe(32);
+    expect(macosBenches.length).toBe(33);
   });
 
-  it("enables --strict-new in Tier 1 and covers 33 Linux benches + 34 counter-only macOS benches", () => {
+  it("enables --strict-new in Tier 1 and covers 32 Linux benches + 33 counter-only macOS benches", () => {
     const tier1Block = workflow.slice(0, workflow.indexOf("benches-dedicated-macos:"));
     expect(tier1Block).toMatch(/node scripts\/bench-compare\.mjs[^\n]*--strict-new/);
 
@@ -186,20 +186,25 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(tier2).toMatch(/runs-on:\s*\[self-hosted,\s*macOS,\s*ARM64,\s*dedicated-macos-aarch64\]/);
     expect(tier2).toMatch(/GITPULSE_BENCH_RUNNER_CLASS:\s*dedicated-macos-aarch64/);
 
-    // Full mode (no --smoke on standard cargo bench loop), tight 1.35x ratio + --strict-new.
+    // Full mode (no --smoke on standard cargo bench loop), tight 1.35x ratio + per-metric resource gates + --strict-new.
     expect(tier2).toMatch(/node scripts\/bench-manifest\.mjs --group standard --platform macos/);
-    expect(tier2).toMatch(/node scripts\/bench-compare\.mjs[^\n]*--ratio 1\.35[^\n]*--strict-new/);
+    expect(tier2).toMatch(
+      /node scripts\/bench-compare\.mjs[^\n]*--ratio 1\.35[^\n]*--cpu-ratio [0-9.]+[^\n]*--rss-ratio [0-9.]+[^\n]*--disk-ratio [0-9.]+[^\n]*--strict-new/,
+    );
 
-    // Live footprint soak + reproducible competitor parity, fleet competitor, and startup harnesses.
+    // Live footprint soak + reproducible competitor parity and startup harnesses.
     expect(tier2).toMatch(/node scripts\/bench-idle-soak\.mjs --live-footprint/);
     expect(tier2).toMatch(/node scripts\/bench-competitor-parity\.mjs/);
-    expect(tier2).toMatch(/node scripts\/bench-fleet-competitor\.mjs[^\n]*--tool git-town[^\n]*--json[^\n]*--markdown/);
     expect(tier2).toMatch(/node scripts\/bench-startup\.mjs/);
 
-    // Pinned plain-Git OSS competitor (`git-town`) with SHA-256 verification and interleaved adapter env var.
+    // Pinned plain-Git OSS competitor (`git-town`) with SHA-256 verification and native Rust interleaved runner env vars.
     expect(tier2).toMatch(/git-town_macos_arm_64\.tar\.gz/);
     expect(tier2).toMatch(/shasum -a 256 -c -/);
-    expect(tier2).toMatch(/GITPULSE_BENCH_COMPETITOR_CMD="node \$PWD\/scripts\/bench-fleet-competitor\.mjs --tool git-town"/);
+    expect(tier2).toMatch(/GITPULSE_BENCH_COMPETITOR_TOOL="git-town"/);
+    expect(tier2).toMatch(/GITPULSE_BENCH_COMPETITOR_JSON="\$WAYLODE_DEDICATED_REPORTS_DIR\/fleet_competitor_oss\.json"/);
+    expect(tier2).toMatch(/GITPULSE_BENCH_COMPETITOR_MD="\$WAYLODE_DEDICATED_REPORTS_DIR\/fleet_competitor_oss\.md"/);
+    expect(tier2).not.toMatch(/bench-fleet-competitor\.mjs/);
+    expect(tier1).not.toMatch(/GITPULSE_BENCH_COMPETITOR_TOOL/);
     expect(tier1).not.toMatch(/GITPULSE_BENCH_COMPETITOR_CMD/);
     expect(tier1).not.toMatch(/bench-fleet-competitor\.mjs/);
 

@@ -1872,7 +1872,7 @@
 
         <!-- Interactive Structured Ask Widget (when ask is Open) -->
         {#if selectedThread.status === "open" && currentAsk}
-          <section class="structured-ask-box gp-card" data-testid="structured-ask-box">
+          <section class="structured-ask-box gp-card" data-testid="structured-ask-box" data-waylode-protected="true">
             <div class="ask-header">
               <div class="ask-type-label {currentAsk.ask_type}">
                 {#if currentAsk.ask_type === "decide"}

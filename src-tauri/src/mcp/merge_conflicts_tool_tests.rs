@@ -55,7 +55,10 @@ fn the_three_states_reach_the_wire_and_the_object_store_is_untouched() {
     commit_file(&linked[0], "seed.txt", "from lane 0");
     git_in(&linked[1], &["switch", "-q", "--detach"]);
     commit_file(&linked[1], "seed.txt", "from lane 1");
-    commit_file(&linked[2], "elsewhere.txt", "lane 2");
+    // Lanes 0 and 2 add the same file with the same content: a shared path, so
+    // the pair is merged rather than skipped as disjoint, and it merges cleanly.
+    commit_file(&linked[0], "shared.txt", "the same in both");
+    commit_file(&linked[2], "shared.txt", "the same in both");
     let before = object_store(&root);
 
     let arguments = json!({ "repo_path": root.to_str().unwrap() });
@@ -75,13 +78,18 @@ fn the_three_states_reach_the_wire_and_the_object_store_is_untouched() {
     assert_eq!(payload["truncated"], false);
     assert_eq!(payload["pairs_total"], 6);
     assert_eq!(payload["conflict"], 1, "{payload}");
-    assert_eq!(payload["clean"], 5, "{payload}");
+    assert_eq!(payload["clean"], 1, "{payload}");
+    // The other four pairs share no changed path, so they are counted without
+    // a merge: main is every lane's base, and lanes 1 and 2 differ in files.
+    assert_eq!(payload["disjoint_skipped"], 4, "{payload}");
+    assert_eq!(payload["pairs_checked"], 2, "{payload}");
     let items = payload["items"].as_array().unwrap();
     let conflicted: Vec<&Value> = items
         .iter()
         .filter(|i| i["verdict"]["state"] == "conflict")
         .collect();
     assert_eq!(conflicted.len(), 1);
+    assert_eq!(items.len(), 1, "the clean pair is counted, not listed");
     assert_eq!(conflicted[0]["verdict"]["paths"], json!(["seed.txt"]));
     assert!(object_store(&root) == before, "the object store changed");
 }

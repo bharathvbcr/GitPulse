@@ -51,7 +51,9 @@ mod analysis;
 mod app;
 pub(crate) mod assist;
 mod audit;
+mod best_of_n;
 pub mod boot;
+mod campaigns;
 mod commit_graph;
 mod conflict;
 mod export;
@@ -70,18 +72,22 @@ mod policy;
 mod refs;
 mod remote;
 mod repo;
+mod restack;
 mod runners;
 mod staging;
 mod terminals;
 mod updater;
 mod work_snapshot;
+mod workbench;
 mod worktrees;
 
 pub use analysis::*;
 pub use app::*;
 pub use assist::*;
 pub use audit::*;
+pub use best_of_n::*;
 pub use boot::*;
+pub use campaigns::*;
 pub use commit_graph::*;
 pub use conflict::*;
 pub use export::*;
@@ -99,11 +105,13 @@ pub use policy::*;
 pub use refs::*;
 pub use remote::*;
 pub use repo::*;
+pub use restack::*;
 pub use runners::*;
 pub use staging::*;
 pub use terminals::*;
 pub use updater::*;
 pub use work_snapshot::*;
+pub use workbench::*;
 pub use worktrees::*;
 
 /// Runs a blocking body on Tauri's blocking thread pool instead of an async
@@ -214,6 +222,8 @@ where
     off_thread(move || crate::engine::process::with_background_processes(body)).await
 }
 
+#[cfg(all(test, unix))]
+mod app_route_tests;
 #[cfg(test)]
 mod assemble_tests;
 #[cfg(test)]

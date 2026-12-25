@@ -7,6 +7,7 @@
  * pins down what the page does with them: replays, the queue, drafts kept
  * across a quit, resume and adopt, forget, and what counts as seen.
  */
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MaviAttachmentDraft, MaviAttachmentInput, MaviEntry, MaviSummary } from "./types";
 import { MAX_SHARED_CONTEXTS as MAX_SHARES } from "./sharedContext";
@@ -173,6 +174,33 @@ describe("maviStore", () => {
     expect(store.records).toHaveLength(1);
     expect(store.drafts[key]).toBe("Profile it");
     expect(store.errors[key]).toBe("The agent has ended.");
+  });
+
+  it("tells whoever asked once the first message is taken, and not when its send fails", async () => {
+    const store = await freshStore();
+    const taken = vi.fn();
+    await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go", onFirstMessageSent: taken });
+    expect(taken).toHaveBeenCalledTimes(1);
+    host.sendError = new Error("The agent has ended.");
+    const refused = vi.fn();
+    await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/x" }, mode: "ask", firstMessage: "go", onFirstMessageSent: refused });
+    expect(refused).not.toHaveBeenCalled();
+  });
+
+  it("hands a compose request's sent callback to the form that takes it", async () => {
+    const store = await freshStore();
+    const onSent = vi.fn();
+    store.requestCompose("batch", { onSent });
+    expect(store.composeRequest?.onSent).toBe(onSent);
+    const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
+    const pane = read("../components/mavi/MaviPane.svelte");
+    expect(pane).toContain("composeSent = request.onSent;");
+    expect(pane).toContain("onSent={composeSent}");
+    // A form refilled for something else no longer answers to the batch.
+    expect(pane.split("composeSent = undefined;")).toHaveLength(3);
+    const form = read("../components/mavi/MaviNewThread.svelte");
+    expect(form).toContain("onFirstMessageSent: () => onSent?.(finalMessage),");
+    expect(form).toMatch(/await opened;\s*onSent\?\.\(finalMessage\);/);
   });
 
   it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
@@ -919,5 +947,50 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+});
+
+describe("panes and the shell facade", () => {
+  it("clearing a pane shows the new-thread form, leaves the agent running, and is remembered", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const pane = store.focusedPane.id;
+    store.clearPane("no-such-pane");
+    expect(store.openKey).toBe(key);
+    store.clearPane(pane);
+    expect(store.openKey).toBeNull();
+    expect(store.record(key)?.sessionId).toBe("s1");
+    const { maviClient } = await import("./client");
+    expect(maviClient.stop).not.toHaveBeenCalled();
+    expect(JSON.parse(storage.getItem("gitpulse.mavi.panes")!)).toEqual({ keys: [null], focused: 0 });
+  });
+
+  it("feeds the shell the live threads by urgency, six at most, without ended ones", async () => {
+    const store = await freshStore();
+    const { maviSummary } = await import("./summaryFacade.svelte");
+    const keys: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      keys.push(await store.create({ target: { kind: "local", repoPath: `/repo${i}` }, mode: "ask", firstMessage: `task ${i}` }));
+    }
+    for (let i = 0; i < 8; i++) host.status!(summary(`s${i + 1}`, { phase: "working" }));
+    host.status!(summary("s1", { phase: "ended" }));
+    host.status!(summary("s8", { phase: "approval" }));
+
+    const live = maviSummary.liveThreads();
+    expect(live).toHaveLength(6);
+    expect(live[0]).toEqual({ key: keys[7], title: "task 7", status: "needs_you" });
+    expect(live.map((t) => t.key)).not.toContain(keys[0]);
+    expect(maviSummary.summaries().map((s) => s.id).sort()).toEqual(["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"]);
+    expect(maviSummary.attention()).toEqual({ needsYou: 1, failed: 0, firstNeedsYou: keys[7] });
+  });
+
+  it("leaves a thread this run holds no summary for out of the summaries", async () => {
+    const first = await freshStore();
+    await first.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const again = await freshStore();
+    const { maviSummary } = await import("./summaryFacade.svelte");
+    expect(again.records).toHaveLength(1);
+    expect(maviSummary.summaries()).toEqual([]);
+    expect(maviSummary.liveThreads()).toEqual([]);
   });
 });

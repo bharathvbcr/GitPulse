@@ -9,7 +9,7 @@
   import type { FileSidePane } from "../files/filePaneLayout";
   import { livePulsePref } from "../files/livePulsePref";
   import { consumePin, pinRequest } from "../files/pinRequests";
-  import { requestTreeReveal, revealRequest, treeRevealRequest } from "../files/revealRequests";
+  import { requestReveal, requestTreeReveal, revealIsFor, revealRequest, treeRevealRequest } from "../files/revealRequests";
   import { overwriteNote } from "../files/overwriteNote";
   import { draftPaths } from "../files/openDocuments";
   import { loadPersistedEditorTabs, savePersistedEditorTabs } from "../files/editorTabPersist";
@@ -44,6 +44,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { currentHeadTip } from "../stores/headTip";
   import PanelLeftClose from "@lucide/svelte/icons/panel-left-close";
   import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
   import FileText from "@lucide/svelte/icons/file-text";
@@ -249,6 +250,15 @@
     tabState = openPreview(tabState, path, isDirtyHere);
     repoStore.selectFilePath(path);
     persistTabs(hydratedRepo);
+  }
+
+  /**
+   * A link in the note shown here, or a path typed in this page's explorer:
+   * the file opens on this page, at the line that came with it.
+   */
+  function openLinkedFile(path: string, line: number | null, column: number | null) {
+    if (line !== null) requestReveal(path, line, column);
+    previewFile(path);
   }
 
   function pinFile(path: string) {
@@ -466,7 +476,7 @@
     const repo = activeRoot;
     if (!repo || !activeTabPath || isBrowseFolder) return;
     const revealed = $revealRequest;
-    const line = revealed && revealed.path === activeTabPath && revealed.line && revealed.line > 0
+    const line = revealIsFor(revealed, activeTabPath) && revealed.line > 0
       ? revealed.line
       : undefined;
     try {
@@ -806,12 +816,14 @@
     const repo = activeRoot;
     const path = tabState.active;
     const code = activeStatusCode;
-    const key = `${repo ?? ""}\u0000${path ?? ""}\u0000${code}`;
+    // A checkout or pull can replace a file whose status stays clean.
+    const head = isBrowseFolder ? "" : $currentHeadTip;
+    const key = `${repo ?? ""}\u0000${path ?? ""}\u0000${code}\u0000${head}`;
     if (key === prevLoadKey) return;
     prevLoadKey = key;
     if (!repo || !path) return;
-    // Forced: the open file is read again on every activation and status
-    // change, kept on screen meanwhile. Held above, so the store keeps it.
+    // Forced: the open file is read again on every activation, status change
+    // and HEAD move, kept on screen meanwhile. Held above, so the store keeps it.
     void loadDocument(repo, path, { force: true });
   });
 
@@ -1151,7 +1163,7 @@
     <ExplorerRail
       selectedFile={activeTabPath}
       revealRequest={$treeRevealRequest}
-      onSelectFile={(path) => previewFile(path)}
+      onSelectFile={(path, line, col) => openLinkedFile(path, line ?? null, col ?? null)}
       onPinFile={(path) => pinFile(path)}
       onOpenRepo={openOtherRepo}
       supportsBrowseFolder={true}
@@ -1217,6 +1229,7 @@
               handleDraftChange(activeTabPath, newContent, sourceContent)}
             onRequestDiscard={() => requestDiscardDraft(activeTabPath)}
             onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}
+            onOpenLinkedFile={openLinkedFile}
           />
         {:else}
           <EmptyState

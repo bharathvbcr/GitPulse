@@ -18,12 +18,45 @@ updates:
       - dependency-name: svelte
         versions: ["5.58.1", "5.59.0", "5.59.1"]
 
+  # The companion packages carry their own bun.lock, which the root entry
+  # never reads.
+  - package-ecosystem: bun
+    directories:
+      - /apps/mobile
+      - /packages/waylode-core
+    schedule:
+      interval: weekly
+    groups:
+      companion-bun-dependencies:
+        patterns:
+          - "*"
+
   - package-ecosystem: cargo
     directory: /src-tauri
     schedule:
       interval: weekly
     groups:
       cargo-dependencies:
+        patterns:
+          - "*"
+
+  # Every crate or workspace outside src-tauri's with its own Cargo.lock.
+  - package-ecosystem: cargo
+    directories:
+      - /crates/waylode-cred-broker
+      - /crates/waylode-gate-proxy
+      - /crates/waylode-gpui-shell
+      - /crates/waylode-gpui-term
+      - /crates/waylode-gpui-views
+      - /crates/waylode-term
+      - /crates/waylode-worktree
+      - /src-tauri/crates
+      - /src-tauri/crates/waylode-vt
+      - /src-tauri/crates/waylode-protocol/fuzz
+    schedule:
+      interval: weekly
+    groups:
+      companion-cargo-dependencies:
         patterns:
           - "*"
 

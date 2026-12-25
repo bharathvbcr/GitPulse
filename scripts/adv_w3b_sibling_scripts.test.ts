@@ -136,17 +136,12 @@ describe.skipIf(process.platform === "win32")("a git that hangs inside findSibli
     const root = path.join(dir, "checkout");
     mkdirSync(path.join(root, "scripts"), { recursive: true });
     for (const file of readdirSync(SCRIPTS)) {
-      // `.json` too: check-schema-parity.mjs reads contract-ownership.json
-      // beside itself at module load.
-      if (file.endsWith(".mjs") || file.endsWith(".json")) {
-        cpSync(path.join(SCRIPTS, file), path.join(root, "scripts", file));
-      }
+      if (file.endsWith(".mjs")) cpSync(path.join(SCRIPTS, file), path.join(root, "scripts", file));
     }
-    // check-schema-parity.mjs imports the in-repo contracts package by a
-    // relative path. Without these the copy dies at module load and never
-    // reaches `findSibling` at all.
-    const contracts = path.join("packages", "shared-contracts");
-    cpSync(path.join(SCRIPTS, "..", contracts), path.join(root, contracts), { recursive: true });
+    // check-schema-parity.mjs reads the ownership list and imports the contracts
+    // package from beside scripts/.
+    cpSync(path.join(SCRIPTS, "contract-ownership.json"), path.join(root, "scripts", "contract-ownership.json"));
+    cpSync(path.join(SCRIPTS, "..", "packages", "shared-contracts"), path.join(root, "packages", "shared-contracts"), { recursive: true });
     const { bin, marker } = fakeGit(dir);
     const env: NodeJS.ProcessEnv = {
       ...process.env,

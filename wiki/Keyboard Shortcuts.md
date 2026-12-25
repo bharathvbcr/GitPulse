@@ -65,7 +65,8 @@ Sections (Work: Overview/Remote/Tasks; Code: Explorer/Map; History: Graph/Diff; 
 | Refresh Repository | `⌘R` | `Ctrl+R` |
 | Fetch | `⌘⇧K` | `Ctrl+Shift+K` |
 | Pull | `⌘⇧P` | `Ctrl+Shift+P` |
-| Push | `⌘⇧U` | `Ctrl+Shift+U` |
+| Push | `⌘⇧U` or `⌘⇧G` | `Ctrl+Shift+G` |
+| Next urgent agent | `⌘⇧J` | `Ctrl+Shift+J` |
 | Quick Commit (Composer) | `⌘Enter` | `Ctrl+Enter` |
 
 ## Command palette prefixes

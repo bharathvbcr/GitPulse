@@ -163,9 +163,19 @@ pub struct ModelChoice {
 }
 
 impl ModelChoice {
-    /// Whether nothing is chosen, which is stored as no entry at all.
+    /// Whether there is nothing to store, which is stored as no entry at all.
+    /// A newer build's key counts: dropping the entry would lose it.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether this build has something to apply at a launch. An entry holding
+    /// only a newer build's keys is kept on disk and chooses nothing here.
+    fn chooses_something(&self) -> bool {
+        self.model.is_some()
+            || self.effort.is_some()
+            || self.fallback.is_some()
+            || self.advisor.is_some()
     }
 }
 
@@ -295,14 +305,14 @@ impl AgentDefaults {
     pub fn model_for(&self, launcher: &str) -> Option<&ModelChoice> {
         self.models
             .get(launcher.trim())
-            .filter(|choice| !choice.is_empty())
+            .filter(|choice| choice.chooses_something())
     }
 
     /// The model choice for a commit launch of `launcher`, if one is stored.
     pub fn commit_model_for(&self, launcher: &str) -> Option<&ModelChoice> {
         self.commit_models
             .get(launcher.trim())
-            .filter(|choice| !choice.is_empty())
+            .filter(|choice| choice.chooses_something())
     }
 
     /// The model choice one launch applies. A commit launch takes the commit
@@ -387,8 +397,8 @@ pub struct StoredAgentLaunch {
 /// A model map (`agent_launch.models` or `agent_launch.commit_models`, named
 /// by `label`), read launcher by launcher: an entry this build
 /// cannot read costs that launcher's model setting and nothing else, and a
-/// key inside an entry that a newer build added is skipped rather than
-/// costing the fields this build does know.
+/// key inside an entry that a newer build added is kept unapplied
+/// ([`ModelChoice::extra`]) rather than costing the fields this build knows.
 fn lenient_models(
     label: &str,
     value: Option<&serde_json::Value>,
@@ -406,18 +416,12 @@ fn lenient_models(
             log::warn!(target: "tool_config", "ignoring agent_launch.{label}.{launcher}: not an object");
             continue;
         };
-        let known: serde_json::Map<String, serde_json::Value> = fields
-            .iter()
-            .filter(|(key, _)| {
-                let known = crate::workbench::terminal_command::MODEL_FIELDS.contains(&key.as_str());
-                if !known {
-                    log::warn!(target: "tool_config", "ignoring agent_launch.{label}.{launcher}.{key}: not a field this build knows");
-                }
-                known
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        match serde_json::from_value::<ModelChoice>(serde_json::Value::Object(known)) {
+        for key in fields.keys() {
+            if !crate::workbench::terminal_command::MODEL_FIELDS.contains(&key.as_str()) {
+                log::warn!(target: "tool_config", "keeping agent_launch.{label}.{launcher}.{key} without applying it: not a field this build knows");
+            }
+        }
+        match serde_json::from_value::<ModelChoice>(entry.clone()) {
             Ok(choice) => {
                 models.insert(launcher.clone(), choice);
             }
@@ -860,6 +864,44 @@ fn is_default_idle_memory_mode(mode: &IdleMemoryMode) -> bool {
     *mode == IdleMemoryMode::default()
 }
 
+/// What a Browser session may open (`browser` in `tools.json`).
+///
+/// `local_only` is off by default: a session opens any `http` or `https`
+/// address. On, only this machine's own addresses open
+/// (`browser::policy::check_loopback`).
+///
+/// A key this does not know makes the block unreadable, which reads as limited
+/// ([`lenient_browser`]): a misspelt `local_only` is somebody asking for the
+/// limit. The next save of the file writes that reading down.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserSettings {
+    #[serde(default)]
+    pub local_only: bool,
+}
+
+impl BrowserSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A block this cannot read is read as `local_only`: a limit somebody asked for
+/// must not be lifted by a typo in it.
+fn lenient_browser<'de, D>(deserializer: D) -> Result<BrowserSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "unreadable browser block, browser sessions stay on local addresses: {error}"
+        );
+        BrowserSettings { local_only: true }
+    }))
+}
+
 /// What the pressure-relief supervisor (`sysload::relief`, load-governor card
 /// 4) does when memory pressure bears down on agent trees. Stored as the
 /// top-level key `host_load_supervisor`, host-wide: a repository override is
@@ -894,6 +936,12 @@ where
         );
         SupervisorMode::Act
     }))
+}
+
+/// A "turned off" flag that is not a boolean still reads as turned off.
+fn lenient_opt_out<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(true))
 }
 
 /// An opt-in switch read leniently: anything but a real `true` is "no", and
@@ -1271,6 +1319,8 @@ pub const FLEET_LIMIT_MIN: usize = 1;
 pub const FLEET_WORKTREE_CAP_MAX: usize = 512;
 /// Upper bound for pairwise ODB merge-tree fleet limits.
 pub const FLEET_PAIR_CAP_MAX: usize = 4096;
+/// Upper bound for `max_merge_pairs`, whose read merges few of its pairs whole.
+pub const FLEET_MERGE_PAIR_CAP_MAX: usize = 32_768;
 
 /// Configurable static ceilings for multi-branch fleet scanning, lane
 /// registration, campaign concurrency, and pairwise ODB merge checks (stored
@@ -1309,7 +1359,7 @@ impl Default for FleetLimits {
             max_merge_worktrees: crate::insights::merge_conflicts::MAX_MERGE_WORKTREES,
             max_dirty_scans: crate::engine::worktree::MAX_DIRTY_SCANS,
             max_odb_radar_pairs: crate::engine::agent_bus::MAX_ODB_RADAR_PAIRS,
-            max_merge_pairs: crate::insights::merge_conflicts::MAX_MERGE_PAIRS,
+            max_merge_pairs: crate::insights::merge_conflicts::DEFAULT_FLEET_MERGE_PAIRS,
         }
     }
 }
@@ -1388,7 +1438,7 @@ impl FleetLimits {
         );
         read_bounded(
             "max_merge_pairs",
-            FLEET_PAIR_CAP_MAX,
+            FLEET_MERGE_PAIR_CAP_MAX,
             &mut limits.max_merge_pairs,
         );
         limits
@@ -2661,6 +2711,14 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub host_load_supervisor_terminate: bool,
+    /// The person turned the compiler cache off for agent terminals. It is on
+    /// unless this says otherwise; only the difference is stored.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_out",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub compiler_cache_off: bool,
     /// Periodic Manvi system steward settings (host-wide and per-repository).
     #[serde(
         default,
@@ -2686,14 +2744,23 @@ pub struct ToolConfig {
     pub shared_checkout_guard: SharedCheckoutGuardMode,
     /// What `collision-guard` does when another live session holds a fresh
     /// (< 5 min) claim on the same path in a different worktree (`off`, `ask`,
-    /// `enforce`; default `ask`). Stored as its own top-level key so older
-    /// builds keep it in `unknown`.
+    /// `enforce`; default `ask`). A claim that session's lane declared asks in
+    /// every mode. Stored as its own top-level key so older builds keep it in
+    /// `unknown`.
     #[serde(
         default,
         deserialize_with = "lenient_cross_worktree_claim_guard",
         skip_serializing_if = "is_default_shared_checkout_guard"
     )]
     pub cross_worktree_claim_guard: SharedCheckoutGuardMode,
+    /// Whether Browser sessions are limited to this machine's own addresses.
+    /// Off by default.
+    #[serde(
+        default,
+        deserialize_with = "lenient_browser",
+        skip_serializing_if = "BrowserSettings::is_default"
+    )]
+    pub browser: BrowserSettings,
     #[serde(default)]
     pub desktop_chrome: DesktopChromeSettings,
     #[serde(default)]
@@ -2818,10 +2885,12 @@ impl Default for ToolConfig {
             fleet_limits: FleetLimits::default(),
             host_load_supervisor: SupervisorMode::default(),
             host_load_supervisor_terminate: false,
+            compiler_cache_off: false,
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
             cross_worktree_claim_guard: SharedCheckoutGuardMode::default(),
+            browser: BrowserSettings::default(),
             desktop_chrome: DesktopChromeSettings::default(),
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
@@ -2959,18 +3028,99 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 
 const MAX_PROFILE_DEPTH: usize = 32;
 const MAX_PROFILE_ENTRIES: usize = 200_000;
+/// A second start waits for the first one's migration, which copies a profile.
+const MIGRATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// `bring` or `keep`: the answer to what the app would ask about the old
+/// GitPulse profile, for a start that has nobody to ask.
+pub const GITPULSE_PROFILE_ENV: &str = "WAYLODE_GITPULSE_PROFILE";
+
+/// Why the old profile was not brought over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationProblem {
+    /// A GitPulse, or another Waylode, is still running.
+    Blocked(String),
+    Failed(String),
+    /// The new profile at this path may be in use already.
+    Unclear(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationAnswer {
+    Retry,
+    /// To [`MigrationProblem::Unclear`]: bring over what the new profile lacks.
+    BringOver,
+    /// Go on without the old profile, as a deliberate choice.
+    Keep,
+    Quit,
+}
+
+/// What a person is asked about a [`MigrationProblem`].
+#[derive(Debug)]
+pub struct MigrationQuestion {
+    pub title: &'static str,
+    pub message: String,
+    /// The buttons, in the order in which they are shown.
+    pub choices: [(&'static str, MigrationAnswer); 3],
+}
+
+impl MigrationProblem {
+    pub fn question(&self) -> MigrationQuestion {
+        const WITHOUT: &str = "\n\nOr continue without it: Waylode then starts with new settings, leaves your tasks behind too, does not offer this again, and does not change the GitPulse folder. You'll be asked to approve your repositories again.";
+        let retry = [
+            ("Try Again", MigrationAnswer::Retry),
+            ("Continue Without It", MigrationAnswer::Keep),
+            ("Quit", MigrationAnswer::Quit),
+        ];
+        let (title, message, choices) = match self {
+        Self::Blocked(reason) => (
+            "Waylode — Finish Closing GitPulse",
+            format!("Waylode cannot bring over your GitPulse settings and history while GitPulse is still running ({reason}).\n\nClose GitPulse, with its terminals and background processes, then try again.{WITHOUT}"),
+            retry,
+        ),
+        Self::Failed(reason) => (
+            "Waylode — Your GitPulse Data Was Not Brought Over",
+            format!("Waylode could not bring over your GitPulse settings, history and tasks: {reason}.\n\nThe GitPulse folder was not changed. Fix the cause and try again.{WITHOUT}"),
+            retry,
+        ),
+        Self::Unclear(profile) => (
+            "Waylode — Use Your GitPulse Settings?",
+            format!("Waylode found your GitPulse settings and sessions, but its own folder already holds some data:\n\n{}\n\nBringing them over adds only what is missing there and replaces nothing. The GitPulse folder is not changed, and Waylode asks this only once.\n\nYou'll be asked to approve your repositories again.\n\nYour tasks come over either way, unless Waylode already has some.", profile.display()),
+            [
+                ("Bring Over", MigrationAnswer::BringOver),
+                ("Keep What's Here", MigrationAnswer::Keep),
+                ("Quit", MigrationAnswer::Quit),
+            ],
+        ),
+        };
+        MigrationQuestion {
+            title,
+            message,
+            choices,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProfileMigrationOutcome {
-    Copied { files: usize },
+    Copied {
+        files: usize,
+    },
     NothingToMigrate,
     TargetAlreadyExists,
+    /// Nobody can tell whether the app has used the new profile.
+    NeedsAnswer,
     BlockedByLiveProcess(String),
 }
 
-fn check_pty_host_locks(base_dir: &Path, label: &str) -> Result<Option<String>, String> {
-    let pty_host_dir = base_dir.join("pty-host");
-    let entries = match fs::read_dir(&pty_host_dir) {
+/// A live host whose lock is in `pty_host_dir`; its socket is in `socket_dir`.
+fn check_pty_host_locks(
+    pty_host_dir: &Path,
+    socket_dir: &Path,
+    label: &str,
+) -> Result<Option<String>, String> {
+    #[cfg(not(unix))]
+    let _ = socket_dir;
+    let entries = match fs::read_dir(pty_host_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("cannot scan {}: {err}", pty_host_dir.display())),
@@ -2980,7 +3130,7 @@ fn check_pty_host_locks(base_dir: &Path, label: &str) -> Result<Option<String>, 
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str.starts_with("ptyd-v") && name_str.ends_with(".lock") {
-            if let Some(owner) = crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
+            if let Some(owner) = crate::daemon_lock::running_named(pty_host_dir, &name_str)? {
                 // Only the Unix retire below can clear its pid.
                 #[cfg(unix)]
                 let mut owner = owner;
@@ -2988,13 +3138,13 @@ fn check_pty_host_locks(base_dir: &Path, label: &str) -> Result<Option<String>, 
                 // permanently block first-run profile migration.
                 #[cfg(unix)]
                 if let Some(stem) = name_str.strip_suffix(".lock") {
-                    let sock = pty_host_dir.join(format!("{stem}.sock"));
+                    let sock = socket_dir.join(format!("{stem}.sock"));
                     if sock.exists() && crate::terminal::host::client::try_retire_idle_socket(&sock)
                     {
                         let deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(2);
                         while std::time::Instant::now() < deadline {
-                            match crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
+                            match crate::daemon_lock::running_named(pty_host_dir, &name_str)? {
                                 None => {
                                     owner.pid = None;
                                     break;
@@ -3005,7 +3155,7 @@ fn check_pty_host_locks(base_dir: &Path, label: &str) -> Result<Option<String>, 
                                 }
                             }
                         }
-                        if crate::daemon_lock::running_named(&pty_host_dir, &name_str)?.is_none() {
+                        if crate::daemon_lock::running_named(pty_host_dir, &name_str)?.is_none() {
                             continue;
                         }
                     }
@@ -3042,21 +3192,52 @@ fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// Whether `instance.lock` in `target_dir` is held by this very process.
-///
-/// The app migrates after it has claimed single instance (`desktop::instance`
-/// writes its pid into `instance.lock` and serves `instance.sock` in the
-/// profile directory), so a target lock naming this process is its own claim,
-/// not a live competitor. Any other holder still blocks migration.
-fn target_instance_lock_is_ours(target_dir: &Path) -> Result<bool, String> {
-    Ok(
-        crate::daemon_lock::running_named(target_dir, "instance.lock")?
-            .is_some_and(|owner| owner.pid == Some(std::process::id())),
-    )
+/// Where whoever uses the profile `target_dir` holds its locks: inside it, and
+/// for the person's own profile also in the folders the owners themselves use,
+/// which on Linux are elsewhere.
+struct OwnerPlaces {
+    app: Vec<PathBuf>,
+    daemon: Vec<PathBuf>,
+    terminal_hosts: Vec<PathBuf>,
+    /// The sockets of the hosts that do not lock inside `target_dir`.
+    terminal_sockets: PathBuf,
+}
+
+impl OwnerPlaces {
+    fn of(target_dir: &Path) -> Self {
+        let own = (crate::path_layout::config_dir().as_deref() == Some(target_dir))
+            .then(crate::path_layout::runtime_dir)
+            .flatten();
+        let hosts_inside = target_dir.join("pty-host");
+        let mut places = Self {
+            app: Vec::new(),
+            daemon: Vec::new(),
+            terminal_hosts: Vec::new(),
+            terminal_sockets: hosts_inside.clone(),
+        };
+        if let Some(dir) = own {
+            places.app = crate::path_layout::owner_lock_dirs(&dir, Some(dir.clone()), "");
+            places.daemon = crate::daemon_lock::default_dirs();
+            #[cfg(unix)]
+            if let Some(hosts) = crate::terminal::host::default_dir() {
+                places.terminal_hosts = crate::terminal::host::lock_dirs(&hosts);
+                places.terminal_sockets = hosts;
+            }
+        }
+        for (dirs, inside) in [
+            (&mut places.app, target_dir.to_path_buf()),
+            (&mut places.daemon, target_dir.join(crate::daemon_lock::DIR)),
+            (&mut places.terminal_hosts, hosts_inside),
+        ] {
+            crate::path_layout::push_folder(dirs, inside);
+        }
+        places
+    }
 }
 
 fn check_target_locks(target_dir: &Path) -> Result<Option<String>, String> {
-    if let Some(owner) = crate::daemon_lock::running_named(target_dir, "instance.lock")? {
+    let places = OwnerPlaces::of(target_dir);
+    if let Some(owner) = crate::daemon_lock::running_in(&places.app, "instance.lock")? {
         // This process's own single-instance claim is not a competitor: the
         // app claims `instance.lock` before it migrates.
         if owner.pid != Some(std::process::id()) {
@@ -3066,9 +3247,8 @@ fn check_target_locks(target_dir: &Path) -> Result<Option<String>, String> {
             )));
         }
     }
-    let daemon_dir = target_dir.join("wayloded");
     if let Some(owner) =
-        crate::daemon_lock::running_named(&daemon_dir, crate::daemon_lock::LOCK_FILE)?
+        crate::daemon_lock::running_in(&places.daemon, crate::daemon_lock::LOCK_FILE)?
     {
         return Ok(Some(format!(
             "target {} held by pid {:?}",
@@ -3076,7 +3256,17 @@ fn check_target_locks(target_dir: &Path) -> Result<Option<String>, String> {
             owner.pid
         )));
     }
-    check_pty_host_locks(target_dir, "target")
+    for dir in &places.terminal_hosts {
+        let sockets = if dir.starts_with(target_dir) {
+            dir
+        } else {
+            &places.terminal_sockets
+        };
+        if let Some(holder) = check_pty_host_locks(dir, sockets, "target")? {
+            return Ok(Some(holder));
+        }
+    }
+    Ok(None)
 }
 
 fn is_transient_socket_or_lock(name: &std::ffi::OsStr) -> bool {
@@ -3236,51 +3426,139 @@ fn is_volatile_profile_entry(rel_depth: usize, parent_name: Option<&str>, name: 
     false
 }
 
-fn copy_profile_tree(
-    from: &Path,
-    to: &Path,
-    depth: usize,
-    files: &mut usize,
-) -> std::io::Result<()> {
-    if depth > MAX_PROFILE_DEPTH {
-        return Err(std::io::Error::other(
-            "profile directory is nested too deeply",
-        ));
+/// What of an old profile to copy, found before anything is written.
+#[derive(Debug, Default)]
+struct CopyPlan {
+    /// Folders to make, from the top down.
+    dirs: Vec<PathBuf>,
+    /// Where each file is, its place in the profile and its size.
+    files: Vec<(PathBuf, PathBuf, u64)>,
+    /// Links whose content is copied: the new profile gets files of its own, so
+    /// that nothing written there lands outside it.
+    links: Vec<String>,
+    /// What cannot be copied.
+    left: Vec<String>,
+}
+
+impl CopyPlan {
+    fn new(from: &Path, wanted: &[String]) -> std::io::Result<Self> {
+        let mut plan = Self::default();
+        plan.add_folder(from, Path::new(""), wanted, &mut Vec::new())?;
+        Ok(plan)
     }
-    fs::create_dir_all(to)?;
-    let parent_name = from.file_name().and_then(|n| n.to_str());
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        // `pty-host` stays in `GitPulse/pty-host` so a surviving `gitpulse-ptyd`
-        // keeps running there to be auto-retired or recovered via `LegacyHost`
-        // while Waylode starts `waylode-ptyd` in `Waylode/pty-host`.
-        if (depth == 0 && name == "pty-host") || is_transient_socket_or_lock(&name) {
-            continue;
+
+    /// `above` holds the real folders this one is in, by which a link back to
+    /// one of them is known.
+    fn add_folder(
+        &mut self,
+        from: &Path,
+        place: &Path,
+        wanted: &[String],
+        above: &mut Vec<PathBuf>,
+    ) -> std::io::Result<()> {
+        let too_much = |what: &str| Err(std::io::Error::other(format!("profile directory {what}")));
+        let depth = above.len();
+        if depth > MAX_PROFILE_DEPTH {
+            return too_much("is nested too deeply");
         }
-        let name_str = name.to_string_lossy();
-        if is_volatile_profile_entry(depth, parent_name, &name_str) {
-            continue;
-        }
-        let kind = entry.file_type()?;
-        let target = to.join(&name);
-        if kind.is_dir() {
-            copy_profile_tree(&entry.path(), &target, depth + 1, files)?;
-        } else if kind.is_file() {
-            *files += 1;
-            if *files > MAX_PROFILE_ENTRIES {
-                return Err(std::io::Error::other(
-                    "profile directory has too many files",
-                ));
+        above.push(fs::canonicalize(from)?);
+        self.dirs.push(place.to_path_buf());
+        let parent_name = place.file_name().and_then(|n| n.to_str());
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if (depth == 0 && !wanted.iter().any(|w| *w == name_str))
+                || is_transient_socket_or_lock(&name)
+                || is_volatile_profile_entry(depth, parent_name, &name_str)
+            {
+                continue;
             }
-            if name_str.ends_with(".sqlite") || name_str.ends_with(".db") {
-                copy_sqlite_file(&entry.path(), &target, is_sqlite_backup_name(&name_str))?;
+            let place = place.join(&name);
+            let shown = place.to_string_lossy().into_owned();
+            let mut path = entry.path();
+            let mut meta = fs::symlink_metadata(&path)?;
+            if meta.is_symlink() {
+                // A person made the link, not whoever wrote an approval.
+                let approval = APPROVALS.iter().any(|name| place.starts_with(name));
+                let real = fs::canonicalize(&path)
+                    .ok()
+                    .filter(|real| !approval && !above.iter().any(|dir| dir.starts_with(real)));
+                let Some((real, there)) =
+                    real.and_then(|real| fs::metadata(&real).ok().map(|meta| (real, meta)))
+                else {
+                    self.left.push(shown);
+                    continue;
+                };
+                self.links.push(shown.clone());
+                (path, meta) = (real, there);
+            }
+            if meta.is_dir() {
+                self.add_folder(&path, &place, wanted, above)
+                    .map_err(|e| self.about(&place, &path, e))?;
+            } else if meta.is_file() {
+                self.files.push((path, place, meta.len()));
             } else {
-                fs::copy(entry.path(), &target)?;
+                self.links.retain(|link| *link != shown);
+                self.left.push(shown);
+            }
+            if self.files.len() + self.dirs.len() > MAX_PROFILE_ENTRIES {
+                return too_much("has too many files");
             }
         }
+        above.pop();
+        Ok(())
     }
-    Ok(())
+
+    /// Names the link when what it points to, at `path`, is the trouble.
+    fn about(&self, place: &Path, path: &Path, error: std::io::Error) -> std::io::Error {
+        let shown = place.to_string_lossy();
+        if !self.links.iter().any(|link| *link == shown) {
+            return error;
+        }
+        let path = path.display();
+        std::io::Error::new(error.kind(), format!("{shown}, a link to {path}: {error}"))
+    }
+
+    /// The bytes [`Self::copy_to`] writes. SQLite writes a database anew, from a
+    /// copy beside it when it has a log; other files cost nothing where the file
+    /// system shares blocks between copies.
+    fn bytes(&self, beside: &Path) -> u64 {
+        self.files
+            .iter()
+            .map(|(path, place, len)| {
+                let shared = copies_share_blocks(path, beside);
+                match (is_database(place), shared) {
+                    (true, false) if sqlite_sidecar_path(path, "-wal").is_file() => {
+                        len.saturating_mul(2)
+                    }
+                    (false, true) => 0,
+                    _ => *len,
+                }
+            })
+            .fold(0, u64::saturating_add)
+    }
+
+    fn copy_to(&self, to: &Path) -> std::io::Result<()> {
+        for dir in &self.dirs {
+            fs::create_dir_all(to.join(dir))?;
+        }
+        for (path, place, _) in &self.files {
+            let target = to.join(place);
+            let copied = if is_database(place) {
+                let name = place.file_name().unwrap_or_default().to_string_lossy();
+                copy_sqlite_file(path, &target, is_sqlite_backup_name(&name))
+            } else {
+                fs::copy(path, &target).map(drop)
+            };
+            copied.map_err(|e| self.about(place, path, e))?;
+        }
+        Ok(())
+    }
+}
+
+fn is_database(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "sqlite" || e == "db")
 }
 
 /// Returns `true` if `pty-host/` contains real persisted receipts or
@@ -3301,55 +3579,63 @@ fn pty_host_has_persisted_state(pty_host_dir: &Path) -> bool {
     false
 }
 
-/// Returns `true` when `dir` already contains real authoritative profile state
-/// (as opposed to being absent, empty, or containing only transient files,
-/// pre-GUI sidecar/helper artifacts like `bin/`, `mcp-install-v*.json`,
-/// `spawn-budget.v2`, `host-load.v1*`, `relief.v1.json`, `lease-bin/`,
-/// `wayloded/`, or an empty `pty-host/`).
-fn target_has_profile_state(dir: &Path) -> Result<bool, String> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if is_transient_socket_or_lock(&name) || name_str == ".DS_Store" {
-            continue;
+/// Who has written to a profile that has no [`MigrationRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileUse {
+    /// At most a hook, an MCP server, a build lease, a daemon or an installer.
+    Untouched,
+    /// The app: it holds a file nothing else writes.
+    ByTheApp,
+    Unclear,
+}
+
+fn profile_use(dirs: &[&Path]) -> Result<ProfileUse, String> {
+    let mut found = ProfileUse::Untouched;
+    for dir in dirs {
+        for name in entry_names(dir)? {
+            if WRITTEN_BY_THE_APP.contains(&name.as_str()) {
+                return Ok(ProfileUse::ByTheApp);
+            }
+            let helper = is_transient_socket_or_lock(name.as_ref())
+                || HELPER_ENTRIES.contains(&name.as_str())
+                || is_install_record_file(&name)
+                || name.starts_with("spawn-budget.")
+                || (name == "pty-host" && !pty_host_has_persisted_state(&dir.join(&name)))
+                // The locks, and without XDG_RUNTIME_DIR the host's folder too.
+                || (name == crate::path_layout::LOCKS
+                    && !pty_host_has_persisted_state(&dir.join(&name).join("pty-host")));
+            if !helper {
+                found = ProfileUse::Unclear;
+            }
         }
-        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
-        let is_file = entry.file_type().is_ok_and(|ft| ft.is_file());
-        // Pre-existing installer / pre-GUI sidecar artifacts must not block
-        // migrating authoritative state (`workbench.sqlite`, `tools.json`,
-        // `repository-trust-v1`, etc.).
-        if is_dir && matches!(name_str.as_ref(), "bin" | "lease-bin" | "wayloded") {
-            continue;
-        }
-        if is_dir && name_str == "pty-host" && !pty_host_has_persisted_state(&entry.path()) {
-            continue;
-        }
-        if is_file
-            && (is_install_record_file(&name_str)
-                || matches!(
-                    name_str.as_ref(),
-                    "spawn-budget.v2" | "host-load.v1" | "host-load.v1.json" | "relief.v1.json"
-                ))
-        {
-            continue;
-        }
-        return Ok(true);
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// Exclusive cross-process lock serializing first-run profile migration before
 /// single-instance locks exist in `target_dir`.
-struct MigrationLock(File);
+pub(crate) struct MigrationLock(File);
 
 impl MigrationLock {
-    fn acquire(parent: &Path, target_name: &str) -> Result<Self, String> {
+    /// Whether a process holds the lock of `profile` now. Creates nothing.
+    pub(crate) fn is_held(profile: &Path) -> bool {
+        let Some(name) = profile.file_name() else {
+            return false;
+        };
+        let path = profile.with_file_name(format!(".{}.migrate.lock", name.to_string_lossy()));
+        File::open(path)
+            .is_ok_and(|file| matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+    }
+
+    /// The lock of the profile folder `profile`, for work inside it that must
+    /// not run while the folder itself is being migrated.
+    pub(crate) fn for_profile(profile: &Path, wait: std::time::Duration) -> Result<Self, String> {
+        let (Some(parent), Some(name)) = (profile.parent(), profile.file_name()) else {
+            return Err(format!("{} is not a profile folder", profile.display()));
+        };
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        let target_name = name.to_string_lossy();
         let lock_path = parent.join(format!(".{target_name}.migrate.lock"));
         let file = fs::OpenOptions::new()
             .create(true)
@@ -3358,7 +3644,7 @@ impl MigrationLock {
             .write(true)
             .open(&lock_path)
             .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
-        let deadline = std::time::Instant::now() + WRITE_LOCK_WAIT;
+        let deadline = std::time::Instant::now() + wait;
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(Self(file)),
@@ -3382,109 +3668,401 @@ impl Drop for MigrationLock {
     }
 }
 
-fn copy_dir_preserving_existing(
-    from: &Path,
-    to: &Path,
-    depth: usize,
-    files: &mut usize,
-) -> std::io::Result<()> {
-    if depth > MAX_PROFILE_DEPTH {
-        return Err(std::io::Error::other(
-            "profile directory is nested too deeply",
-        ));
+/// When an entry at the top of an old GitPulse profile may be brought over.
+/// Never into a profile the app has used: an entry missing there may be one the
+/// person removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Carry {
+    /// Never, and not worth a word: locks, sockets, build leases, live hosts and
+    /// what is rebuilt on every start. `workbench.sqlite` and its companions are
+    /// here because the board has a step of its own
+    /// (`workbench::board_adoption`), which reads the old folder itself.
+    Never,
+    /// Only when the app has certainly not used the new profile. Approvals: one
+    /// given later must come from a person. And helpers of the old build.
+    Untouched,
+    /// Also when the person was asked and wants it.
+    Asked,
+}
+
+fn carry(name: &str) -> Carry {
+    if is_transient_socket_or_lock(name.as_ref())
+        || is_volatile_profile_entry(0, None, name)
+        || name.starts_with("workbench.sqlite")
+        || name.starts_with("spawn-budget.")
+        || name.starts_with("host-load")
+        || matches!(name, "pty-host" | crate::sysload::lease::DIR_NAME)
+    {
+        Carry::Never
+    } else if matches!(name, "bin" | "manvi-host" | "hygiene")
+        || APPROVALS.contains(&name)
+        || is_install_record_file(name)
+    {
+        Carry::Untouched
+    } else {
+        Carry::Asked
     }
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if is_transient_socket_or_lock(&name) {
+}
+
+const APPROVALS: &[&str] = &["repository-trust-v1", "worktree-hook-approvals-v1"];
+
+/// Where the approvals a move brings wait in the new profile until it is done.
+/// Nothing reads them there, so going on without the old profile after an
+/// interrupted move leaves none of them in force.
+const APPROVALS_WAITING: &str = "profile-migration.approvals";
+
+/// Puts the approvals of a move that is done in their place. Those Waylode has
+/// got in the meantime stay, and the old ones are named as left behind. The
+/// caller holds the migration lock.
+fn place_approvals(
+    target: &Path,
+    state: &Path,
+    reached: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let waiting = target.join(APPROVALS_WAITING);
+    for name in entry_names(&waiting)? {
+        reached(&name)?;
+        if [target, state]
+            .iter()
+            .any(|dir| fs::symlink_metadata(dir.join(&name)).is_ok())
+        {
+            if let Some(mut record) = MigrationRecord::read(target)? {
+                if !record.left.contains(&name) {
+                    record.left.push(name);
+                }
+                record.told = false;
+                record.write(target)?;
+            }
             continue;
         }
-        let kind = entry.file_type()?;
-        let target = to.join(name);
-        if kind.is_dir() {
-            copy_dir_preserving_existing(&entry.path(), &target, depth + 1, files)?;
-        } else if kind.is_file() {
-            *files += 1;
-            if *files > MAX_PROFILE_ENTRIES {
-                return Err(std::io::Error::other(
-                    "profile directory has too many files",
+        fs::rename(waiting.join(&name), target.join(&name))
+            .map_err(|e| format!("cannot move {name} to {}: {e}", target.display()))?;
+    }
+    remove_waiting_approvals(target)
+}
+
+fn remove_waiting_approvals(target: &Path) -> Result<(), String> {
+    let waiting = target.join(APPROVALS_WAITING);
+    match fs::remove_dir_all(&waiting) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot remove {}: {e}", waiting.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Files only the desktop app writes.
+const WRITTEN_BY_THE_APP: &[&str] = &[
+    "agent-session-state.json",
+    "host-load-trace.v1",
+    "host-load-trace.prev.v1",
+    "desktop_tray_boot.json",
+];
+
+/// What the hook, the MCP server, build leases and the daemon write without the
+/// app. The channel folders are here because a server makes an empty board; the
+/// board decides for itself what happens to it.
+const HELPER_ENTRIES: &[&str] = &[
+    crate::path_layout::CHANNEL_LABS,
+    crate::path_layout::CHANNEL_OSS,
+    ".DS_Store",
+    "agent-mailbox",
+    "agy-workspaces",
+    "bin",
+    "host-load.v1",
+    "host-load.v1.json",
+    "lease-bin",
+    crate::sysload::lease::DIR_NAME,
+    "pr-coordinator",
+    "preflight-coordinator",
+    "relief.v1.json",
+    "wayloded",
+];
+
+const MIGRATION_RECORD: &str = "profile-migration.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MigrationState {
+    /// The copy is complete and its entries are being moved in.
+    Moving,
+    Done,
+    /// The person chose to go on without the old profile.
+    Skipped,
+}
+
+/// Whether the question of the old profile is settled. Written into the new
+/// profile last; while it is missing, or says `Moving`, the question is open.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MigrationRecord {
+    state: MigrationState,
+    from: PathBuf,
+    /// The new profile was untouched when the move began.
+    #[serde(default)]
+    untouched: bool,
+    /// What stayed in the old folder that the person may miss.
+    #[serde(default)]
+    left: Vec<String>,
+    /// Links in the old folder whose content was copied.
+    #[serde(default)]
+    links: Vec<String>,
+    #[serde(default)]
+    told: bool,
+}
+
+impl MigrationRecord {
+    /// A record that cannot be understood settles the question: bringing old
+    /// data into a profile in use is worse than leaving it where it is.
+    fn read(target: &Path) -> Result<Option<Self>, String> {
+        let path = target.join(MIGRATION_RECORD);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).unwrap_or(Self {
+                state: MigrationState::Done,
+                from: PathBuf::new(),
+                untouched: false,
+                left: Vec::new(),
+                links: Vec::new(),
+                told: true,
+            }))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+
+    fn settled(target: &Path) -> Result<bool, String> {
+        Ok(Self::read(target)?.is_some_and(|record| record.state != MigrationState::Moving))
+    }
+
+    fn write(&self, target: &Path) -> Result<(), String> {
+        let path = target.join(MIGRATION_RECORD);
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        fs::create_dir_all(target)
+            .and_then(|()| devmap_query::write_atomic(&path, &bytes))
+            .map(drop)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+}
+
+/// The names at the top of `dir`, none when it does not exist.
+fn entry_names(dir: &Path) -> Result<Vec<String>, String> {
+    let failed = |e: std::io::Error| format!("cannot read {}: {e}", dir.display());
+    match fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        entries => entries
+            .map_err(failed)?
+            .map(|entry| {
+                Ok(entry
+                    .map_err(failed)?
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned())
+            })
+            .collect(),
+    }
+}
+
+/// Refuses before anything is copied when a disk cannot hold it, the board
+/// included, which is copied next and on Linux may go to another volume.
+fn check_profile_room(
+    legacy: &Path,
+    target: &Path,
+    state_dir: &Path,
+    plan: &CopyPlan,
+) -> Result<(), String> {
+    let beside = target.parent().unwrap_or(target);
+    let profile = plan.bytes(beside);
+    let board = crate::workbench::board_adoption::room_for(legacy, state_dir);
+    let board_disk = state_dir
+        .ancestors()
+        .find(|dir| dir.is_dir())
+        .unwrap_or(state_dir);
+    let needs = if volume(beside) == volume(board_disk) {
+        vec![(beside, profile.saturating_add(board))]
+    } else {
+        vec![(beside, profile), (board_disk, board)]
+    };
+    for (dir, needed) in needs {
+        if let Some(free) = crate::sysload::free_bytes(dir).value() {
+            if free < needed {
+                let links = match plan.links.as_slice() {
+                    [] => String::new(),
+                    links => format!(
+                        " (it copies what these links point to: {})",
+                        links.join(", ")
+                    ),
+                };
+                return Err(format!(
+                    "it needs {} MB of free disk space for {} and {} MB are free{links}",
+                    needed.div_ceil(1_000_000),
+                    dir.display(),
+                    free / 1_000_000
                 ));
-            }
-            // Prefer files already placed in target_dir over older legacy copies.
-            fs::copy(entry.path(), &target)?;
-        } else if kind.is_symlink() {
-            #[cfg(unix)]
-            {
-                *files += 1;
-                if *files > MAX_PROFILE_ENTRIES {
-                    return Err(std::io::Error::other(
-                        "profile directory has too many files",
-                    ));
-                }
-                let link_target = fs::read_link(entry.path())?;
-                if fs::symlink_metadata(&target).is_ok() {
-                    let _ = fs::remove_file(&target);
-                }
-                std::os::unix::fs::symlink(link_target, &target)?;
             }
         }
     }
     Ok(())
 }
 
-/// Atomically and non-destructively copies `legacy_dir` (`GitPulse/` or
-/// `gitpulse/`) into `target_dir` (`Waylode/` or `waylode/`) via a PID-unique
-/// `<target>.migrating.<pid>` staging directory, serialized under a cross-process
-/// lock in `target_dir`'s parent and leaving `legacy_dir` intact for rollback.
+/// The volume `path` is on. `None` on Windows, where the whole profile is in
+/// one folder.
+fn volume(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(path).ok().map(|meta| meta.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether `fs::copy` from `from` into `to` clones instead of writing the bytes
+/// again: it does on APFS, inside one volume.
+fn copies_share_blocks(from: &Path, to: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(path) = std::ffi::CString::new(to.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut info = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: a NUL-terminated path and an owned buffer of the type
+        // `statfs` fills; zeroed, it is valid whatever the call wrote.
+        let (failed, info) = unsafe {
+            (
+                libc::statfs(path.as_ptr(), info.as_mut_ptr()),
+                info.assume_init(),
+            )
+        };
+        let kind: Vec<u8> = info.f_fstypename.iter().map(|c| *c as u8).collect();
+        failed == 0
+            && kind.starts_with(b"apfs\0")
+            && volume(from).is_some()
+            && volume(from) == volume(to)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (from, to);
+        false
+    }
+}
+
+/// Brings the old profile `legacy_dir` (`GitPulse/`) into `target_dir`
+/// (`Waylode/`), once: [`MigrationRecord`] says whether that was settled,
+/// [`ProfileUse`] whether it still may be done, and [`Carry`] which entries come
+/// over. An entry the new profile has is never overwritten or merged, and the
+/// old folder is only read.
 ///
-/// If `target_dir` already exists with only pre-GUI helper/sidecar artifacts
-/// (`bin/`, `mcp-install-v*.json`, `spawn-budget.v2`, etc.), existing `bin/`
-/// and `mcp-install-v*.json` entries are preserved on top of the migrated
-/// profile. If an earlier run crashed between moving `target_dir` aside to
-/// `<target>.pre-migrate-backup` and renaming staging into place, the backup is
-/// recovered first.
-pub fn migrate_profile_in(
+/// Everything is copied into a staging folder beside `target_dir` first, so a
+/// copy that fails leaves the new profile as it was; then entry by entry moved
+/// in under the record that a move is going on, which the next start finishes.
+///
+/// `state_dir` is `target_dir` except on Linux. `bring` is the person's answer
+/// to [`ProfileMigrationOutcome::NeedsAnswer`]. `take_back_decline` runs before
+/// the last record: a person who went on without the old profile, on a start that
+/// then crashed, has the task board brought over after all. `reached` runs before each
+/// entry is moved in and before the last record, where a test stops it.
+fn migrate_profile_with(
     legacy_dir: &Path,
     target_dir: &Path,
+    state_dir: &Path,
+    bring: Option<bool>,
+    take_back_decline: &dyn Fn() -> Result<(), String>,
+    reached: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<ProfileMigrationOutcome, String> {
     if legacy_dir == target_dir || !legacy_dir.is_dir() {
         return Ok(ProfileMigrationOutcome::NothingToMigrate);
     }
-    let parent = target_dir
-        .parent()
-        .ok_or_else(|| format!("profile path {} has no parent", target_dir.display()))?;
-    let target_name = target_dir
-        .file_name()
-        .ok_or_else(|| {
-            format!(
-                "profile path {} has no directory name",
-                target_dir.display()
-            )
-        })?
-        .to_string_lossy()
-        .into_owned();
-    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    let _migration_lock = MigrationLock::acquire(parent, &target_name)?;
-
-    // Recover from an interrupted swap where `target_dir` was moved aside to
-    // `.pre-migrate-backup` before the process crashed.
-    let backup_path = parent.join(format!("{target_name}.pre-migrate-backup"));
-    if !target_dir.exists() && backup_path.is_dir() {
-        fs::rename(&backup_path, target_dir).map_err(|e| {
-            format!(
-                "cannot recover {} from {}: {e}",
-                target_dir.display(),
-                backup_path.display()
-            )
-        })?;
-    }
-
-    if target_has_profile_state(target_dir)? {
+    let waiting = target_dir.join(APPROVALS_WAITING);
+    if MigrationRecord::settled(target_dir)? && !waiting.exists() {
         return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
     }
-    // Defense in depth: never rename `target_dir` out from under a live Waylode
-    // single-instance owner, `wayloded`, or active `waylode-ptyd` daemon.
+    let (Some(parent), Some(name)) = (target_dir.parent(), target_dir.file_name()) else {
+        return Err(format!("{} is not a profile folder", target_dir.display()));
+    };
+    let _migration_lock = MigrationLock::for_profile(target_dir, MIGRATION_LOCK_WAIT)?;
+    // The move is done whatever becomes of its approvals: without them Waylode
+    // asks again, and the next start tries once more.
+    let finish = || {
+        if let Err(error) = place_approvals(target_dir, state_dir, reached) {
+            log::warn!(target: "setup", "approvals of the old profile are not in place: {error}");
+        }
+    };
+    if MigrationRecord::settled(target_dir)? {
+        finish();
+        return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
+    }
+
+    let interrupted = MigrationRecord::read(target_dir)?;
+    let entries = entry_names(legacy_dir)?;
+    let has = |name: &str| {
+        [target_dir, state_dir]
+            .iter()
+            .any(|dir| fs::symlink_metadata(dir.join(name)).is_ok())
+    };
+    let used = match &interrupted {
+        Some(record) if record.untouched => ProfileUse::Untouched,
+        Some(_) => ProfileUse::Unclear,
+        None => profile_use(&[target_dir, state_dir])?,
+    };
+    let bring = match used {
+        ProfileUse::Untouched => true,
+        ProfileUse::ByTheApp => false,
+        ProfileUse::Unclear if interrupted.is_some() => true,
+        ProfileUse::Unclear => match bring {
+            Some(answer) => answer,
+            None if entries.iter().any(|n| carry(n) == Carry::Asked && !has(n)) => {
+                return Ok(ProfileMigrationOutcome::NeedsAnswer);
+            }
+            None => false,
+        },
+    };
+    let wanted: Vec<String> = entries
+        .iter()
+        .filter(|name| {
+            bring
+                && !has(name)
+                && match carry(name) {
+                    Carry::Never => false,
+                    Carry::Untouched => used == ProfileUse::Untouched,
+                    Carry::Asked => true,
+                }
+        })
+        .cloned()
+        .collect();
+    let mut record = interrupted.unwrap_or_else(|| {
+        let missed = |name: &&String| {
+            !wanted.contains(name)
+                && (carry(name) == Carry::Asked || APPROVALS.contains(&name.as_str()))
+        };
+        let mut left: Vec<String> = entries.iter().filter(missed).cloned().collect();
+        left.sort();
+        MigrationRecord {
+            state: MigrationState::Moving,
+            from: legacy_dir.to_path_buf(),
+            untouched: used == ProfileUse::Untouched,
+            left,
+            links: Vec::new(),
+            told: false,
+        }
+    });
+    // Approvals there before the move is done are Waylode's own.
+    let own = |name: &&String| {
+        APPROVALS.contains(&name.as_str()) && has(name) && !record.left.contains(name)
+    };
+    let own: Vec<String> = entries.iter().filter(own).cloned().collect();
+    record.left.extend(own);
+    if !bring {
+        take_back_decline()?;
+        record.state = MigrationState::Done;
+        record.write(target_dir)?;
+        return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
+    }
+
+    // Defense in depth: never move entries into a profile a live Waylode
+    // single-instance owner, `wayloded`, or `waylode-ptyd` daemon is using.
     if let Some(holder) = check_target_locks(target_dir)? {
         return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
     }
@@ -3492,151 +4070,134 @@ pub fn migrate_profile_in(
         return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
     }
 
-    // Clear leftover staging directories from earlier interrupted runs (both
-    // legacy fixed `.migrating` and PID-scoped `.migrating.<pid>`).
-    let legacy_staging = parent.join(format!("{target_name}.migrating"));
-    if legacy_staging.exists() {
-        let _ = fs::remove_dir_all(&legacy_staging);
-    }
-    let staging_prefix = format!("{target_name}.migrating.");
-    if let Ok(entries) = fs::read_dir(parent) {
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&staging_prefix)
-            {
-                let _ = fs::remove_dir_all(entry.path());
-            }
+    // Staging folders of interrupted runs.
+    let staging_name = format!("{}.migrating", name.to_string_lossy());
+    for left in entry_names(parent)? {
+        if left.starts_with(&staging_name) {
+            let _ = fs::remove_dir_all(parent.join(left));
         }
     }
-
-    let staging = parent.join(format!("{staging_prefix}{}", std::process::id()));
-    let mut files = 0;
-    if let Err(err) = copy_profile_tree(legacy_dir, &staging, 0, &mut files) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(format!(
-            "cannot copy {} to {}: {err}",
-            legacy_dir.display(),
-            staging.display()
-        ));
-    }
-    // The app migrates after it has claimed single instance, so its own
-    // `instance.lock` and `instance.sock` live in `target_dir`. Renaming
-    // `target_dir` aside would move, then delete, that live lock and mailbox, so
-    // each migrated entry is moved into place instead, and whatever
-    // `target_dir` already holds (`bin/`, `lease-bin/`, install records, the
-    // lock and the socket) stays as it is.
-    if target_instance_lock_is_ours(target_dir)? {
-        if let Some(holder) = check_target_locks(target_dir)? {
-            let _ = fs::remove_dir_all(&staging);
-            return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
-        }
-        let moved = (|| -> Result<(), String> {
-            let entries = fs::read_dir(&staging)
-                .map_err(|e| format!("cannot read {}: {e}", staging.display()))?;
-            for entry in entries {
-                let entry = entry.map_err(|e| format!("cannot read {}: {e}", staging.display()))?;
-                let dest = target_dir.join(entry.file_name());
+    let staging = parent.join(format!("{staging_name}.{}", std::process::id()));
+    let planned = CopyPlan::new(legacy_dir, &wanted).map_err(|e| e.to_string());
+    let moved = planned
+        .and_then(|plan| {
+            check_profile_room(legacy_dir, target_dir, state_dir, &plan)?;
+            plan.copy_to(&staging).map_err(|e| e.to_string())?;
+            Ok(plan)
+        })
+        .and_then(|plan| {
+            record.left.extend(plan.left);
+            record.links.extend(plan.links);
+            record.write(target_dir)?;
+            remove_waiting_approvals(target_dir)?;
+            for entry in entry_names(&staging)? {
+                reached(&entry)?;
+                let approvals = APPROVALS.contains(&entry.as_str());
+                let dest = if approvals {
+                    fs::create_dir_all(&waiting)
+                        .map_err(|e| format!("cannot make {}: {e}", waiting.display()))?;
+                    waiting.join(&entry)
+                } else {
+                    target_dir.join(&entry)
+                };
                 if fs::symlink_metadata(&dest).is_ok() {
+                    // A helper process made it meanwhile: it stays.
+                    record.left.push(entry);
                     continue;
                 }
-                fs::rename(entry.path(), &dest).map_err(|err| {
-                    format!(
-                        "cannot move {} to {}: {err}",
-                        entry.path().display(),
-                        dest.display()
-                    )
-                })?;
+                fs::rename(staging.join(&entry), &dest)
+                    .map_err(|e| format!("cannot move {entry} to {}: {e}", dest.display()))?;
             }
-            Ok(())
-        })();
-        let _ = fs::remove_dir_all(&staging);
-        moved?;
-        return Ok(ProfileMigrationOutcome::Copied { files });
-    }
-    for preserved_dir_name in ["bin", "lease-bin"] {
-        let existing_dir = target_dir.join(preserved_dir_name);
-        if existing_dir.is_dir() {
-            let mut preserved = 0;
-            if let Err(err) = copy_dir_preserving_existing(
-                &existing_dir,
-                &staging.join(preserved_dir_name),
-                0,
-                &mut preserved,
-            ) {
-                let _ = fs::remove_dir_all(&staging);
-                return Err(format!(
-                    "cannot preserve existing {} during migration: {err}",
-                    existing_dir.display()
-                ));
+            take_back_decline()?;
+            reached(MIGRATION_RECORD)?;
+            record.state = MigrationState::Done;
+            for names in [&mut record.left, &mut record.links] {
+                names.sort();
+                names.dedup();
             }
-        }
-    }
-    if let Ok(entries) = fs::read_dir(target_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if is_install_record_file(&name_str)
-                && fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.file_type().is_file())
-            {
-                if let Err(err) = fs::copy(entry.path(), staging.join(&name)) {
-                    let _ = fs::remove_dir_all(&staging);
-                    return Err(format!(
-                        "cannot preserve existing {} during migration: {err}",
-                        entry.path().display()
-                    ));
-                }
-            }
-        }
-    }
-    if let Some(holder) = check_target_locks(target_dir)? {
-        let _ = fs::remove_dir_all(&staging);
-        return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
-    }
-    let backup = if target_dir.exists() {
-        let _ = fs::remove_dir_all(&backup_path);
-        if let Err(err) = fs::rename(target_dir, &backup_path) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(format!(
-                "cannot move placeholder target {} aside: {err}",
+            record.write(target_dir)?;
+            finish();
+            Ok(plan.files.len())
+        });
+    let _ = fs::remove_dir_all(&staging);
+    moved
+        .map(|files| ProfileMigrationOutcome::Copied { files })
+        .map_err(|e| {
+            format!(
+                "cannot bring {} over to {}: {e}",
+                legacy_dir.display(),
                 target_dir.display()
-            ));
-        }
-        Some(backup_path)
-    } else {
-        None
-    };
-    if let Err(err) = fs::rename(&staging, target_dir) {
-        let _ = fs::remove_dir_all(&staging);
-        if let Some(backup_path) = backup {
-            let _ = fs::rename(&backup_path, target_dir);
-        }
-        return Err(format!(
-            "cannot rename {} to {}: {err}",
-            staging.display(),
+            )
+        })
+}
+
+/// Records that the person goes on without the old profile. It stays where it
+/// is, and is not asked about again.
+fn skip_profile_migration(legacy_dir: &Path, target_dir: &Path) -> Result<(), String> {
+    let _lock = MigrationLock::for_profile(target_dir, MIGRATION_LOCK_WAIT)?;
+    remove_waiting_approvals(target_dir)?;
+    MigrationRecord {
+        state: MigrationState::Skipped,
+        from: legacy_dir.to_path_buf(),
+        untouched: false,
+        left: Vec::new(),
+        links: Vec::new(),
+        told: true,
+    }
+    .write(target_dir)
+}
+
+/// What stayed in the old folder, once: asked again, it is `None`.
+pub fn take_migration_notice(target_dir: &Path) -> Option<String> {
+    let mut record = MigrationRecord::read(target_dir).ok().flatten()?;
+    if record.state != MigrationState::Done
+        || record.told
+        || (record.left.is_empty() && record.links.is_empty())
+    {
+        return None;
+    }
+    record.told = true;
+    if let Err(error) = record.write(target_dir) {
+        log::warn!(target: "setup", "the notice about the old profile will be repeated: {error}");
+    }
+    let mut said = vec![format!(
+        "Your old GitPulse folder was not changed:\n\n{}",
+        record.from.display()
+    )];
+    if !record.left.is_empty() {
+        said.push(format!(
+            "These were left there, and Waylode keeps what it has:\n\n{}",
+            record.left.join(", ")
+        ));
+    }
+    if record
+        .left
+        .iter()
+        .any(|name| APPROVALS.iter().any(|a| Path::new(name).starts_with(a)))
+    {
+        said.push("You'll be asked to approve your repositories again.".into());
+    }
+    if !record.links.is_empty() {
+        said.push(format!(
+            "These were links to files kept elsewhere. Waylode has copies of its own now, so \
+             changes on one side no longer show on the other:\n\n{}",
+            record.links.join(", ")
+        ));
+    }
+    if !record.left.is_empty() {
+        said.push(format!(
+            "To use the old ones instead, quit Waylode, move {} to another folder, and open \
+             Waylode again.",
             target_dir.display()
         ));
     }
-    if let Some(backup_path) = backup {
-        let _ = fs::remove_dir_all(&backup_path);
-    }
-    Ok(ProfileMigrationOutcome::Copied { files })
+    Some(said.join("\n\n"))
 }
 
-/// Bundle-ID-gated profile migration, matching `identity_migration::run`:
-/// unbundled binaries (`cargo run`, `tauri dev`, tests) and non-shipped bundle
-/// identifiers must never migrate the user's real `Application Support/GitPulse`.
-pub fn migrate_profile_in_for_bundle(
-    legacy_dir: &Path,
-    target_dir: &Path,
-    own_identifier: Option<&str>,
-    shipped_identifier: &str,
-) -> Result<ProfileMigrationOutcome, String> {
-    if own_identifier != Some(shipped_identifier) {
-        return Ok(ProfileMigrationOutcome::NothingToMigrate);
-    }
-    migrate_profile_in(legacy_dir, target_dir)
+/// Unbundled binaries (`cargo run`, `tauri dev`, tests) and other bundle
+/// identifiers must never migrate the user's real `GitPulse` folder.
+fn may_migrate_profile(own_identifier: Option<&str>) -> bool {
+    own_identifier == Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER)
 }
 
 /// Resolves the running binary's bundle identifier for migration gating.
@@ -3656,56 +4217,76 @@ pub fn current_bundle_identifier(config_identifier: Option<&str>) -> Option<Stri
     }
 }
 
-/// Runs `migrate` and handles `BlockedByLiveProcess` via `on_blocked` (return
-/// `true` to retry, `false` to abort startup so Waylode never boots into an
-/// empty `Waylode/` profile that would permanently lock out migration with
-/// `TargetAlreadyExists`).
-pub fn resolve_profile_migration_with(
-    legacy_display: &Path,
-    target_display: &Path,
-    mut migrate: impl FnMut() -> Result<ProfileMigrationOutcome, String>,
-    mut on_blocked: impl FnMut(&str) -> bool,
-) -> Result<ProfileMigrationOutcome, String> {
+/// Migrates, and asks what to do when that could not finish. `Err` ends the
+/// start: Waylode never opens an empty profile because the old one could not be
+/// read, unless the person chose that. `setting` is [`GITPULSE_PROFILE_ENV`];
+/// `settle_board` is told whether the task board may come over.
+fn settle_profile(
+    dirs: [&Path; 3],
+    setting: Option<&str>,
+    settle_board: &dyn Fn(bool) -> Result<(), String>,
+    mut ask: impl FnMut(&MigrationProblem) -> MigrationAnswer,
+) -> Result<(), String> {
+    let [legacy, target, state] = dirs;
+    // The board first: stopped in between, the next start asks again, and the
+    // tasks do not come over against the answer.
+    let skip = || {
+        settle_board(false)?;
+        skip_profile_migration(legacy, target)
+    };
+    if setting == Some("keep") && legacy.is_dir() && !MigrationRecord::settled(target)? {
+        return skip();
+    }
+    let mut bring = (setting == Some("bring")).then_some(true);
     loop {
-        match migrate() {
-            Ok(ProfileMigrationOutcome::Copied { files }) => {
-                invalidate_cache();
-                log::info!(
-                    target: "setup",
-                    "migrated {files} profile files from {} to {}",
-                    legacy_display.display(),
-                    target_display.display()
-                );
-                return Ok(ProfileMigrationOutcome::Copied { files });
-            }
-            Ok(ProfileMigrationOutcome::TargetAlreadyExists) => {
-                log::warn!(
-                    target: "setup",
-                    "skipped profile migration from {} to {}: target directory already contains profile state",
-                    legacy_display.display(),
-                    target_display.display()
-                );
-                return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
-            }
+        let outcome = migrate_profile_with(
+            legacy,
+            target,
+            state,
+            bring,
+            &|| settle_board(true),
+            &|_| Ok(()),
+        );
+        let problem = match outcome {
             Ok(ProfileMigrationOutcome::BlockedByLiveProcess(reason)) => {
-                log::warn!(
-                    target: "setup",
-                    "profile migration from {} blocked ({reason})",
-                    legacy_display.display()
-                );
-                if on_blocked(&reason) {
-                    continue;
-                }
-                return Err(reason);
+                MigrationProblem::Blocked(reason)
             }
-            Ok(other) => return Ok(other),
-            Err(error) => {
-                log::warn!(
-                    target: "setup",
-                    "profile migration from {} failed: {error}",
-                    legacy_display.display()
-                );
-                return Ok(ProfileMigrationOutcome::NothingToMigrate);
+            Ok(ProfileMigrationOutcome::NeedsAnswer) => {
+                MigrationProblem::Unclear(target.to_path_buf())
+            }
+            Err(reason) => MigrationProblem::Failed(reason),
+            Ok(outcome) => {
+                if let ProfileMigrationOutcome::Copied { files } = outcome {
+                    invalidate_cache();
+                    log::info!(target: "setup", "brought {files} files over from the GitPulse profile");
+                }
+                return Ok(());
+            }
+        };
+        log::warn!(target: "setup", "the GitPulse profile was not brought over: {problem:?}");
+        match (ask(&problem), &problem) {
+            (MigrationAnswer::Retry, _) => {}
+            (MigrationAnswer::BringOver, _) => bring = Some(true),
+            (MigrationAnswer::Keep, MigrationProblem::Unclear(_)) => bring = Some(false),
+            (MigrationAnswer::Keep, _) => return skip(),
+            (MigrationAnswer::Quit, MigrationProblem::Unclear(_)) => {
+                return Err(format!(
+                    "There is a GitPulse profile in {} and it is not clear whether the Waylode \
+                     profile in {} is in use. Nothing was changed. Open Waylode and choose, or \
+                     start it once with {GITPULSE_PROFILE_ENV}=bring or {GITPULSE_PROFILE_ENV}=keep",
+                    legacy.display(),
+                    target.display()
+                ));
+            }
+            (
+                MigrationAnswer::Quit,
+                MigrationProblem::Blocked(reason) | MigrationProblem::Failed(reason),
+            ) => {
+                return Err(format!(
+                    "{reason}. To go on without the old GitPulse profile, choose that when Waylode \
+                     opens, or start it once with {GITPULSE_PROFILE_ENV}=keep; the old folder \
+                     stays as it is"
+                ));
             }
         }
     }
@@ -3714,40 +4295,36 @@ pub fn resolve_profile_migration_with(
 /// First-run profile migration on startup after single-instance ownership is
 /// established and before locks or SQLite stores open in `Waylode/`.
 ///
-/// Only the shipped bundle identifier migrates. Returns `Err(reason)` if a live
-/// legacy GitPulse process (such as `gitpulse-ptyd`) holds a lock and the user
-/// declines to retry so startup aborts cleanly rather than creating an empty
-/// `Waylode/` profile that would permanently trigger `TargetAlreadyExists`.
+/// Only the shipped bundle identifier migrates. `Err(reason)` when the question
+/// of the old profile is still open: the caller must stop rather than open an
+/// empty profile.
 pub fn migrate_profile_dir(
     config_identifier: Option<&str>,
-    on_blocked: impl FnMut(&str) -> bool,
+    ask: impl FnMut(&MigrationProblem) -> MigrationAnswer,
 ) -> Result<(), String> {
-    if crate::path_layout::any_override_active() {
+    if crate::path_layout::any_override_active()
+        || !may_migrate_profile(current_bundle_identifier(config_identifier).as_deref())
+    {
         return Ok(());
     }
-    let own = current_bundle_identifier(config_identifier);
-    if own.as_deref() != Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER) {
-        return Ok(());
-    }
-    let (Some(legacy), Some(target)) = (legacy_config_dir(), crate::path_layout::config_dir())
-    else {
+    let (Some(legacy), Some(target), Some(state)) = (
+        legacy_config_dir(),
+        crate::path_layout::config_dir(),
+        crate::path_layout::state_dir(),
+    ) else {
         return Ok(());
     };
-    resolve_profile_migration_with(
-        &legacy,
-        &target,
-        || {
-            migrate_profile_in_for_bundle(
-                &legacy,
-                &target,
-                own.as_deref(),
-                crate::desktop::identity_migration::SHIPPED_IDENTIFIER,
-            )
-        },
-        on_blocked,
+    settle_profile(
+        [&legacy, &target, &state],
+        std::env::var(GITPULSE_PROFILE_ENV).ok().as_deref(),
+        &crate::workbench::board_adoption::settle_gitpulse_board,
+        ask,
     )
-    .map(|_| ())
 }
+
+#[cfg(test)]
+#[path = "tool_config/profile_migration_tests.rs"]
+mod profile_migration_tests;
 
 fn explicit_config_path(var_name: &str) -> Option<Result<PathBuf, String>> {
     match std::env::var(var_name) {
@@ -3796,14 +4373,22 @@ fn parse_config(text: &str) -> Result<ToolConfig, String> {
     Ok(cfg)
 }
 
+/// The saved config, or the default when there is no file. A file that may be
+/// there but cannot be reached is an error, not the default: it may hold a
+/// limit somebody set.
 fn read_disk(path: &Path) -> Result<ToolConfig, String> {
-    if path.is_file() {
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        parse_config(&text)
-    } else {
-        Ok(ToolConfig::default())
+    use std::io::ErrorKind;
+    match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => return Ok(ToolConfig::default()),
+        Ok(_) => {}
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(ToolConfig::default());
+        }
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
     }
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_config(&text)
 }
 
 pub fn load_or_default() -> ToolConfig {
@@ -3900,6 +4485,7 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_pr_checks", &[Insights]),
     ("waylode_pr_preflight", &[Insights]),
     ("waylode_pr_order", &[Insights]),
+    ("waylode_merge_queue_plan", &[Insights]),
     ("waylode_pr_triage", &[Insights]),
     ("waylode_pr_list_refs", &[Insights]),
     ("waylode_pr_cluster", &[Insights]),
@@ -4001,7 +4587,7 @@ pub fn mcp_tool_gate(tool_name: &str) -> Option<McpGate> {
     if tool_name.starts_with("waylode_terminal_") {
         return Some(McpGate::Families(TERMINAL));
     }
-    if tool_name.starts_with("waylode_worktree_") {
+    if tool_name.starts_with("waylode_worktree_") || tool_name.starts_with("waylode_best_of_n_") {
         return Some(McpGate::Families(WORKTREES));
     }
     if tool_name.starts_with("waylode_browser_") {
@@ -4074,6 +4660,20 @@ pub fn mcp_tool_refusal(tool_name: &str) -> Option<String> {
     Some(refusal_message("tool", tool_name, family))
 }
 
+/// Whether the person has the worktree tools on, for a command Waylode vouches
+/// for only then. Stricter than [`mcp_tool_refusal`]: a `tools.json` that is
+/// there and cannot be read is an error, not the defaults. It is read afresh.
+pub(crate) fn worktree_tools_on() -> Result<bool, String> {
+    let path = config_path()?;
+    let config = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ToolConfig::default(),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+        Ok(_) if !path.is_file() => return Err(format!("{} is not a file", path.display())),
+        Ok(_) => read_disk(&path)?,
+    };
+    Ok(McpFamily::Worktrees.allowed(&config.mcp))
+}
+
 /// Whether completion may list the repository's worktree paths: that listing is
 /// the worktrees family's data, so it is withheld while the family is off.
 pub fn mcp_worktree_listing_allowed() -> bool {
@@ -4130,6 +4730,149 @@ pub fn invalidate_cache() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
+/// `arg` quoted for an OS confirmation, with control and direction characters
+/// escaped so the text cannot redraw the question.
+pub(crate) fn format_launcher_arg_for_prompt(arg: &str) -> String {
+    let mut escaped = String::with_capacity(arg.len() + 2);
+    escaped.push('"');
+    for ch in arg.chars() {
+        if matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        ) {
+            for part in ch.escape_unicode() {
+                escaped.push(part);
+            }
+        } else {
+            for part in ch.escape_debug() {
+                escaped.push(part);
+            }
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn format_launcher_args_for_prompt(args: &[String]) -> String {
+    if args.is_empty() {
+        "<none>".to_string()
+    } else {
+        args.iter()
+            .map(|a| format_launcher_arg_for_prompt(a))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The most characters of one environment value a prompt shows.
+const PROMPT_ENV_VALUE_CHARS: usize = 120;
+
+/// The environment a launcher gets, for a prompt: each value as it will be set, cut
+/// with a note when long, and hidden when the ledger's redactor takes it for a
+/// secret. Against `before`, what is new, changed or gone is said, so a change to a
+/// hidden value still shows.
+/// Whether `name` ends in a word for a password or a key that the shared redaction table leaves out,
+/// because in a log or a JSON document it is too short a hint. `PWD` and `OLDPWD` are the
+/// shell's directories.
+fn is_password_variable(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if matches!(name.as_str(), "pwd" | "oldpwd") {
+        return false;
+    }
+    let mut words = name.rsplit(['_', '-', '.']);
+    let last = words.next().unwrap_or_default();
+    // `SIGNING_KEY` is a secret; the key a list is sorted by is not, nor a public one.
+    if last == "key" {
+        return words.next().is_some_and(|kind| {
+            !matches!(
+                kind,
+                "sort"
+                    | "primary"
+                    | "foreign"
+                    | "partition"
+                    | "cache"
+                    | "group"
+                    | "order"
+                    | "row"
+                    | "shard"
+                    | "index"
+                    | "map"
+                    | "public"
+            )
+        });
+    }
+    matches!(last, "pass" | "pwd" | "pw" | "passphrase" | "passcode")
+        || last.ends_with("password")
+        || last.ends_with("passwd")
+}
+
+fn format_launcher_env_for_prompt(
+    before: Option<&std::collections::BTreeMap<String, String>>,
+    env: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let mut out: Vec<String> = env
+        .iter()
+        .map(|(name, value)| {
+            let assignment = format!("{name}={value}");
+            let masked = crate::ledger::redact::text(value);
+            let mut notes = Vec::new();
+            // A name that says password hides the whole value, and so does a value that is a
+            // secret and nothing else. A secret among other words is masked where it stands:
+            // the rest is what the program will do.
+            let whole = is_password_variable(name)
+                || crate::ledger::redact::text(&assignment) != format!("{name}={masked}")
+                || (masked != *value && !value.contains([' ', '/', '@']));
+            let shown = if whole {
+                notes.push("looks like a secret".to_string());
+                "<hidden>".to_string()
+            } else {
+                if masked != *value {
+                    notes.push("a secret in it is hidden".to_string());
+                }
+                let value = &masked;
+                let total = value.chars().count();
+                if total > PROMPT_ENV_VALUE_CHARS {
+                    notes.push(format!(
+                        "cut: first {PROMPT_ENV_VALUE_CHARS} of {total} characters"
+                    ));
+                }
+                let head: String = value.chars().take(PROMPT_ENV_VALUE_CHARS).collect();
+                format_launcher_arg_for_prompt(&head)
+            };
+            match before.map(|before| before.get(name)) {
+                Some(None) => notes.push("new".into()),
+                Some(Some(old)) if old != value => notes.push("changed".into()),
+                _ => {}
+            }
+            if notes.is_empty() {
+                format!("{name}={shown}")
+            } else {
+                format!("{name}={shown} ({})", notes.join("; "))
+            }
+        })
+        .collect();
+    if let Some(before) = before {
+        out.extend(
+            before
+                .keys()
+                .filter(|name| !env.contains_key(*name))
+                .map(|name| format!("{name} (removed)")),
+        );
+    }
+    if out.is_empty() {
+        "<none>".to_string()
+    } else {
+        out.join(", ")
+    }
+}
+
+fn format_launcher_mode(mode: CustomLauncherMode) -> &'static str {
+    match mode {
+        CustomLauncherMode::Terminal => "terminal",
+        CustomLauncherMode::Acp => "acp",
+    }
+}
+
 /// Executable locations `next` points at that `current` did not: a tool
 /// binary or a source checkout GitPulse would build and run code from.
 ///
@@ -4156,23 +4899,67 @@ pub fn new_executable_paths(current: &ToolConfig, next: &ToolConfig) -> Vec<Stri
     let old_custom = custom_launchers_map_from_config(current);
     for profile in custom_launchers_from_config(next) {
         let trimmed = profile.binary.trim();
-        if !trimmed.is_empty() && old_custom.get(&profile.id).map(String::as_str) != Some(trimmed) {
-            out.push(format!("custom launcher {} binary: {trimmed}", profile.id));
+        if trimmed.is_empty() {
+            continue;
+        }
+        match old_custom.get(&profile.id) {
+            None => {
+                let mut desc = format!(
+                    "custom launcher {} ({}) binary: {trimmed}",
+                    profile.id,
+                    format_launcher_mode(profile.mode)
+                );
+                if !profile.args.is_empty() {
+                    desc.push_str(&format!(
+                        " (args: [{}])",
+                        format_launcher_args_for_prompt(&profile.args)
+                    ));
+                }
+                if !profile.env.is_empty() {
+                    desc.push_str(&format!(
+                        " (env: {})",
+                        format_launcher_env_for_prompt(None, &profile.env)
+                    ));
+                }
+                out.push(desc);
+            }
+            Some(prev) => {
+                if prev.binary.trim() != trimmed {
+                    out.push(format!("custom launcher {} binary: {trimmed}", profile.id));
+                }
+                if prev.mode != profile.mode {
+                    out.push(format!(
+                        "custom launcher {} mode ({trimmed}): {}",
+                        profile.id,
+                        format_launcher_mode(profile.mode)
+                    ));
+                }
+                if prev.args != profile.args {
+                    out.push(format!(
+                        "custom launcher {} args ({trimmed}): [{}]",
+                        profile.id,
+                        format_launcher_args_for_prompt(&profile.args)
+                    ));
+                }
+                if prev.env != profile.env {
+                    out.push(format!(
+                        "custom launcher {} env ({trimmed}): {}",
+                        profile.id,
+                        format_launcher_env_for_prompt(Some(&prev.env), &profile.env)
+                    ));
+                }
+            }
         }
     }
     out
 }
 
-/// [`save`] for a request that came from the webview. Pointing a tool at a
-/// new binary or source root makes GitPulse run that code, so each new
-/// location is confirmed by `confirm` (the OS dialog in production) before
-/// anything is written; a refusal writes nothing.
-pub fn save_confirmed(
-    config: &ToolConfig,
+fn confirm_executable_changes(
+    current: &ToolConfig,
+    next: &ToolConfig,
     confirm: &dyn Fn(&str, &str) -> bool,
-) -> Result<PathBuf, String> {
-    let current = load().unwrap_or_default();
-    let changes = new_executable_paths(&current, config);
+) -> Result<Vec<String>, String> {
+    let changes = new_executable_paths(current, next);
     if !changes.is_empty() {
         let message = format!(
             "Waylode will run programs from these locations:\n\n{}\n\nOnly continue if you chose them.",
@@ -4182,7 +4969,68 @@ pub fn save_confirmed(
             return Err("Tool locations were not changed: the change was not confirmed".into());
         }
     }
-    save(config)
+    Ok(changes)
+}
+
+/// [`save`] for a request that came from the webview. Pointing a tool at a
+/// new binary or source root makes GitPulse run that code, so each new
+/// location is confirmed by `confirm` (the OS dialog in production) before
+/// anything is written; a refusal writes nothing.
+///
+/// The page sends back a whole config it may have read a while ago, so the
+/// `browser` block stays as it is on disk: only [`save_browser_settings`]
+/// changes it, and an old copy cannot lift the limit.
+pub fn save_confirmed(
+    config: &ToolConfig,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<PathBuf, String> {
+    let current = load().unwrap_or_default();
+    confirm_executable_changes(&current, config, confirm)?;
+    if !confirm_automatic_restack(
+        current.land_queue.post_land_restack,
+        config.land_queue.post_land_restack,
+        confirm,
+    ) {
+        return Err("Automatic restacking was not turned on: the change was not confirmed".into());
+    }
+    save_with(config, |path, next| {
+        next.browser =
+            read_disk(path).map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
+    })
+}
+
+/// Asks before automatic restacking is turned on. It rewrites branches, so the
+/// person has to choose it, whichever way the setting is saved.
+fn confirm_automatic_restack(
+    current: crate::engine::land_queue::PostLandRestackMode,
+    next: crate::engine::land_queue::PostLandRestackMode,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> bool {
+    use crate::engine::land_queue::PostLandRestackMode::Auto;
+    next != Auto
+        || current == Auto
+        || confirm(
+            "Restack branches automatically?",
+            "After a branch lands, Waylode will rewrite the branches stacked on it, without asking \
+             each time. Branches that are in use, have uncommitted changes, merge commits or signed \
+             commits, or are already pushed are left alone, and each restack can be undone.\n\n\
+             Only continue if you chose this.",
+        )
+}
+
+/// Saves the person's [`LandQueueSettings::post_land_restack`] and nothing else.
+pub fn save_post_land_restack(
+    mode: crate::engine::land_queue::PostLandRestackMode,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<crate::engine::land_queue::PostLandRestackMode, String> {
+    let current = load().unwrap_or_default().land_queue.post_land_restack;
+    if !confirm_automatic_restack(current, mode, confirm) {
+        return Err("Automatic restacking was not turned on: the change was not confirmed".into());
+    }
+    update(|config| {
+        config.land_queue.post_land_restack = mode;
+        Ok(mode)
+    })
 }
 
 /// Atomically publishes `config` (`devmap_query::write_atomic`: unique
@@ -4230,6 +5078,15 @@ pub fn update<T>(edit: impl FnOnce(&mut ToolConfig) -> Result<T, String>) -> Res
 
 /// Replaces the whole config under the same locks as [`update`].
 pub fn save(config: &ToolConfig) -> Result<PathBuf, String> {
+    save_with(config, |_, _| {})
+}
+
+/// [`save`], after `prepare` has adjusted the copy to write from what is on
+/// disk at that moment.
+fn save_with(
+    config: &ToolConfig,
+    prepare: impl FnOnce(&Path, &mut ToolConfig),
+) -> Result<PathBuf, String> {
     let path = config_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -4239,7 +5096,9 @@ pub fn save(config: &ToolConfig) -> Result<PathBuf, String> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _cross_process = FileLock::acquire(&path)?;
-    write_locked(&path, config)?;
+    let mut next = config.clone();
+    prepare(&path, &mut next);
+    write_locked(&path, &next)?;
     Ok(path)
 }
 
@@ -4395,6 +5254,23 @@ pub fn session_alerts() -> SessionAlertSettings {
         .unwrap_or_default()
 }
 
+/// What the person chose to happen to stacked branches after a landing.
+///
+/// Automatic rewriting has to be the person's own choice. A `tools.json` that an
+/// environment variable points at may be anyone's, so from there it counts as
+/// "suggest".
+pub(crate) fn personal_post_land_restack() -> crate::engine::land_queue::PostLandRestackMode {
+    use crate::engine::land_queue::PostLandRestackMode;
+    let chosen = land_queue().post_land_restack;
+    let redirected = explicit_config_path(TOOL_CONFIG_ENV).is_some()
+        || explicit_config_path(LEGACY_TOOL_CONFIG_ENV).is_some();
+    if redirected {
+        chosen.min(PostLandRestackMode::Suggest)
+    } else {
+        chosen
+    }
+}
+
 /// Host-level LandQueue speculative merge-train and lookahead settings,
 /// failing closed to safe defaults (`speculative_train_enabled = false`) when
 /// `tools.json` cannot be read.
@@ -4506,6 +5382,32 @@ pub fn agent_defaults() -> AgentDefaults {
     defaults
 }
 
+/// `next` in place of `stored`, with what a newer build stored and this one
+/// cannot show: its keys inside an entry, and entries of launchers this build
+/// gives no model. The caller may never have seen them, so it cannot mean to
+/// remove them.
+fn replace_models(
+    stored: &std::collections::BTreeMap<String, ModelChoice>,
+    mut next: std::collections::BTreeMap<String, ModelChoice>,
+) -> std::collections::BTreeMap<String, ModelChoice> {
+    let known = crate::workbench::terminal_command::model_launchers();
+    for (launcher, old) in stored {
+        if !known.contains_key(launcher) {
+            next.entry(launcher.clone()).or_insert_with(|| old.clone());
+        } else if !old.extra.is_empty() {
+            let choice = next.entry(launcher.clone()).or_default();
+            for (key, value) in &old.extra {
+                choice
+                    .extra
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+    }
+    next.retain(|_, choice| !choice.is_empty());
+    next
+}
+
 pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
     next.validate()?;
     let sources = match &next.claude_setting_sources {
@@ -4528,16 +5430,8 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
             max_terminal_sessions: next.max_terminal_sessions,
             keep_terminals_running: next.keep_terminals_running,
             allow_agent_shell_reads: next.allow_agent_shell_reads,
-            models: next
-                .models
-                .into_iter()
-                .filter(|(_, choice)| !choice.is_empty())
-                .collect(),
-            commit_models: next
-                .commit_models
-                .into_iter()
-                .filter(|(_, choice)| !choice.is_empty())
-                .collect(),
+            models: replace_models(&cfg.agent_launch.models, next.models),
+            commit_models: replace_models(&cfg.agent_launch.commit_models, next.commit_models),
         };
         Ok(())
     })
@@ -4850,6 +5744,30 @@ pub fn host_load_supervisor_terminate() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether agent terminals build through the compiler cache. On by default; an
+/// unreadable file is "off", so a broken config cannot undo a person's "off".
+pub fn compiler_cache_enabled() -> bool {
+    load().map(|cfg| !cfg.compiler_cache_off).unwrap_or(false)
+}
+
+/// The switch as the settings file at `path` has it: what a wrapper in a
+/// terminal reads, since that terminal may have another `WAYLODE_HOME`. No file
+/// is the default, on; one that cannot be read as settings is "off".
+pub fn compiler_cache_enabled_at(path: &std::path::Path) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_config(&text).is_ok_and(|settings| !settings.compiler_cache_off),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Stores the compiler cache switch.
+pub fn set_compiler_cache_enabled(enabled: bool) -> Result<(), String> {
+    update(|cfg| {
+        cfg.compiler_cache_off = !enabled;
+        Ok(())
+    })
+}
+
 /// Stores the supervisor's mode (`off`, `advise`, `act`).
 pub fn set_host_load_supervisor(mode: SupervisorMode) -> Result<(), String> {
     update(|cfg| {
@@ -4946,6 +5864,23 @@ pub fn save_idle_memory_settings(next: IdleMemorySettings) -> Result<IdleMemoryS
 /// Saves idle memory efficiency mode atomically to `tools.json`.
 pub fn save_idle_memory_mode(mode: IdleMemoryMode) -> Result<IdleMemoryMode, String> {
     Ok(save_idle_memory_settings(IdleMemorySettings { mode })?.mode)
+}
+
+/// What Browser sessions may open. A `tools.json` that cannot be read keeps them
+/// on local addresses, since it may hold that limit.
+pub fn browser_settings() -> BrowserSettings {
+    load()
+        .map(|cfg| cfg.browser)
+        .unwrap_or(BrowserSettings { local_only: true })
+}
+
+/// Saves what Browser sessions may open; returns what is now in force.
+pub fn save_browser_settings(next: BrowserSettings) -> Result<BrowserSettings, String> {
+    update(|cfg| {
+        cfg.browser = next;
+        Ok(())
+    })?;
+    Ok(browser_settings())
 }
 
 /// Stored lid-closed Keep Awake settings, or safe defaults.
@@ -5342,11 +6277,25 @@ fn custom_launchers_from_config(cfg: &ToolConfig) -> Vec<CustomLauncherProfile> 
 
 fn custom_launchers_map_from_config(
     cfg: &ToolConfig,
-) -> std::collections::BTreeMap<String, String> {
+) -> std::collections::BTreeMap<String, CustomLauncherProfile> {
     custom_launchers_from_config(cfg)
         .into_iter()
-        .map(|p| (p.id, p.binary))
+        .map(|p| (p.id.clone(), p))
         .collect()
+}
+
+fn apply_custom_launchers(
+    cfg: &mut ToolConfig,
+    validated: &[CustomLauncherProfile],
+) -> Result<(), String> {
+    if validated.is_empty() {
+        cfg.unknown.remove(CUSTOM_LAUNCHERS_KEY);
+    } else {
+        let val = serde_json::to_value(validated)
+            .map_err(|e| format!("failed to serialize custom launchers: {e}"))?;
+        cfg.unknown.insert(CUSTOM_LAUNCHERS_KEY.to_string(), val);
+    }
+    Ok(())
 }
 
 /// Returns all validated BYO custom CLI launcher profiles stored in `tools.json`.
@@ -5369,15 +6318,41 @@ pub fn set_custom_launchers(
     profiles: Vec<CustomLauncherProfile>,
 ) -> Result<Vec<CustomLauncherProfile>, String> {
     let validated = validate_custom_launchers(&profiles)?;
+    update(|cfg| apply_custom_launchers(cfg, &validated))?;
+    Ok(validated)
+}
+
+/// Validates and persists BYO custom CLI launcher profiles for a request that
+/// came from the webview. Adding a launcher or changing its binary, arguments,
+/// or environment entries changes what host code Waylode will spawn, so any
+/// such change must be confirmed by `confirm` (the OS dialog in production)
+/// before `tools.json` is written; a refusal writes nothing.
+pub fn set_custom_launchers_confirmed(
+    profiles: Vec<CustomLauncherProfile>,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<Vec<CustomLauncherProfile>, String> {
+    let validated = validate_custom_launchers(&profiles)?;
+    let current = load().unwrap_or_default();
+    let mut candidate = current.clone();
+    apply_custom_launchers(&mut candidate, &validated)?;
+    let approved: std::collections::HashSet<String> =
+        confirm_executable_changes(&current, &candidate, confirm)?
+            .into_iter()
+            .collect();
     update(|cfg| {
-        if validated.is_empty() {
-            cfg.unknown.remove(CUSTOM_LAUNCHERS_KEY);
-        } else {
-            let val = serde_json::to_value(&validated)
-                .map_err(|e| format!("failed to serialize custom launchers: {e}"))?;
-            cfg.unknown.insert(CUSTOM_LAUNCHERS_KEY.to_string(), val);
+        let mut fresh_candidate = cfg.clone();
+        apply_custom_launchers(&mut fresh_candidate, &validated)?;
+        let fresh_changes = new_executable_paths(cfg, &fresh_candidate);
+        if fresh_changes
+            .iter()
+            .any(|change| !approved.contains(change))
+        {
+            return Err(
+                "Tool locations were not changed: custom launchers changed concurrently; please retry"
+                    .into(),
+            );
         }
-        Ok(())
+        apply_custom_launchers(cfg, &validated)
     })?;
     Ok(validated)
 }
@@ -5397,7 +6372,8 @@ pub async fn cmd_custom_launchers_save(
     profiles: Vec<CustomLauncherProfile>,
 ) -> Result<Vec<CustomLauncherProfile>, crate::ipc_error::IpcError> {
     crate::commands::off_thread(move || {
-        set_custom_launchers(profiles).map_err(crate::ipc_error::CommandError::plain)
+        set_custom_launchers_confirmed(profiles, &crate::desktop::confirm::native)
+            .map_err(crate::ipc_error::CommandError::plain)
     })
     .await
 }
@@ -5494,6 +6470,89 @@ mod tests {
             next.devmap.binary = Some(String::new());
             save_confirmed(&next, &|_, _| panic!("clearing must not prompt")).expect("clear");
         });
+    }
+
+    /// Whichever way the settings are saved, turning on "auto" needs the system
+    /// dialog. Turning it off, or saving something else while it is on, does not.
+    #[test]
+    fn only_turning_automatic_restacking_on_asks_and_a_no_saves_nothing() {
+        use crate::engine::land_queue::PostLandRestackMode::{Auto, Off, Suggest};
+        type Save = fn(
+            crate::engine::land_queue::PostLandRestackMode,
+            &dyn Fn(&str, &str) -> bool,
+        ) -> Result<(), String>;
+        let ways: [Save; 2] = [
+            |mode, confirm| save_post_land_restack(mode, confirm).map(drop),
+            |mode, confirm| {
+                let mut next = load().unwrap();
+                next.land_queue.post_land_restack = mode;
+                save_confirmed(&next, confirm).map(drop)
+            },
+        ];
+        for save in ways {
+            with_temp_config(|_| {
+                let saved = || load().unwrap().land_queue.post_land_restack;
+                let asked = std::cell::RefCell::new(Vec::new());
+                let answer = |yes: bool| {
+                    let asked = &asked;
+                    move |title: &str, body: &str| {
+                        asked.borrow_mut().push(format!("{title} {body}"));
+                        yes
+                    }
+                };
+                assert_eq!(saved(), Suggest);
+                let refused = save(Auto, &answer(false)).expect_err("a no changes nothing");
+                assert!(refused.contains("not confirmed"), "{refused}");
+                assert_eq!(saved(), Suggest);
+                assert!(asked.borrow()[0].contains("will rewrite the branches"));
+
+                save(Off, &answer(false)).expect("needs no question");
+                assert_eq!((saved(), asked.borrow().len()), (Off, 1));
+                save(Auto, &answer(true)).expect("confirmed");
+                assert_eq!((saved(), asked.borrow().len()), (Auto, 2));
+                save(Auto, &answer(false)).expect("it is on already");
+                save(Suggest, &answer(false)).expect("needs no question");
+                assert_eq!((saved(), asked.borrow().len()), (Suggest, 2));
+            });
+        }
+    }
+
+    /// The setting of the person's own file counts. A file that a variable points
+    /// at may be anyone's, and can turn restacking down but not to automatic.
+    #[test]
+    fn a_redirected_settings_file_cannot_turn_automatic_restacking_on() {
+        use crate::engine::land_queue::PostLandRestackMode::{Auto, Off, Suggest};
+        let write = |path: &Path, mode: &str| {
+            write_raw(
+                path,
+                &format!(r#"{{"version":1,"land_queue":{{"post_land_restack":"{mode}"}}}}"#),
+            );
+        };
+        for variable in [TOOL_CONFIG_ENV, LEGACY_TOOL_CONFIG_ENV] {
+            let serial = crate::test_support::env::env_serial();
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("elsewhere.json");
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(TOOL_CONFIG_ENV)
+                .remove(LEGACY_TOOL_CONFIG_ENV)
+                .set(variable, &path)
+                .invalidating(invalidate_cache);
+            for (chosen, counts) in [("auto", Suggest), ("suggest", Suggest), ("off", Off)] {
+                write(&path, chosen);
+                assert_eq!(personal_post_land_restack(), counts, "{variable}: {chosen}");
+            }
+        }
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove(TOOL_CONFIG_ENV)
+            .remove(LEGACY_TOOL_CONFIG_ENV)
+            .set(crate::path_layout::WAYLODE_CONFIG_DIR_ENV, dir.path())
+            .invalidating(invalidate_cache);
+        let own = config_path().unwrap();
+        assert!(own.starts_with(dir.path()), "{}", own.display());
+        write(&own, "auto");
+        assert_eq!(personal_post_land_restack(), Auto);
     }
 
     #[test]
@@ -7247,6 +8306,113 @@ mod tests {
     }
 
     #[test]
+    fn browser_sessions_open_any_site_unless_limited_and_an_unreadable_limit_holds() {
+        with_temp_config(|path| {
+            assert!(!browser_settings().local_only, "open by default");
+
+            let on = BrowserSettings { local_only: true };
+            assert_eq!(save_browser_settings(on).unwrap(), on);
+            invalidate_cache();
+            assert_eq!(browser_settings(), on);
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["browser"]["local_only"], true);
+
+            save_browser_settings(BrowserSettings::default()).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert!(stored.get("browser").is_none(), "the default is omitted");
+
+            for raw in [
+                r#""yes""#,
+                "true",
+                r#"{"local_only":"yes"}"#,
+                r#"{"localOnly":true}"#,
+                r#"{"local_only":false,"local-only":true}"#,
+            ] {
+                write_raw(
+                    path,
+                    &format!(r#"{{"version":1,"host_load":{{"enabled":false}},"browser":{raw}}}"#),
+                );
+                assert!(
+                    browser_settings().local_only,
+                    "{raw} must not lift the limit"
+                );
+                assert!(
+                    !host_load_settings().enabled,
+                    "an unreadable browser block ({raw}) must not discard other settings"
+                );
+            }
+
+            for raw in ["{}", r#"{"local_only":false}"#] {
+                write_raw(path, &format!(r#"{{"version":1,"browser":{raw}}}"#));
+                assert!(!browser_settings().local_only, "{raw} asks for no limit");
+            }
+            write_raw(path, r#"{"version":1}"#);
+            assert!(!browser_settings().local_only, "no block asks for no limit");
+
+            // What another setting's save leaves of a misspelt key: the limit.
+            write_raw(path, r#"{"version":1,"browser":{"localOnly":true}}"#);
+            update(|cfg| {
+                cfg.host_load.enabled = false;
+                Ok(())
+            })
+            .unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["browser"]["local_only"], true);
+
+            write_raw(path, "{ not json");
+            assert!(
+                browser_settings().local_only,
+                "an unreadable file must not lift it"
+            );
+        });
+    }
+
+    #[test]
+    fn a_page_saving_an_old_config_does_not_change_the_browser_limit() {
+        with_temp_config(|path| {
+            let old = load().unwrap();
+            save_browser_settings(BrowserSettings { local_only: true }).unwrap();
+            save_confirmed(&old, &|_, _| true).unwrap();
+            invalidate_cache();
+            assert!(browser_settings().local_only, "an old copy lifted it");
+
+            let limited = load().unwrap();
+            save_browser_settings(BrowserSettings::default()).unwrap();
+            save_confirmed(&limited, &|_, _| true).unwrap();
+            assert!(!browser_settings().local_only, "an old copy set it");
+
+            write_raw(path, "{ not json");
+            save_confirmed(&old, &|_, _| true).unwrap();
+            assert!(
+                browser_settings().local_only,
+                "replacing an unreadable file must not lift it"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_cannot_be_reached_is_an_error_and_keeps_the_browser_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        with_temp_config(|path| {
+            save_browser_settings(BrowserSettings { local_only: true }).unwrap();
+            let dir = path.parent().unwrap();
+            let before = fs::metadata(dir).unwrap().permissions();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads through any mode, so there is nothing to check then.
+            let blocked = fs::metadata(path).is_err();
+            invalidate_cache();
+            let (loaded, limited) = (load(), browser_settings().local_only);
+            fs::set_permissions(dir, before).unwrap();
+            assert!(!blocked || loaded.is_err(), "read as an untouched config");
+            assert!(limited);
+        });
+    }
+
+    #[test]
     fn idle_memory_mode_defaults_to_balanced_falls_back_on_unknown_and_round_trips() {
         assert_eq!(IdleMemoryMode::default(), IdleMemoryMode::Balanced);
         assert_eq!(
@@ -7513,8 +8679,47 @@ mod model_setting_tests {
         });
     }
 
-    /// A key a newer build added inside an entry is skipped; the fields this
-    /// build knows in that same entry are kept.
+    /// The settings page sends back only what it can show.
+    #[test]
+    fn a_save_that_leaves_out_a_newer_builds_settings_does_not_delete_them() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"agent_launch":{"models":{"claude":{"model":"opus","thinking":"on"},"newcli":{"model":"x"}},"commit_models":{"codex":{"thinking":"on"}}}}"#,
+            );
+            let choice = |model: &str| ModelChoice {
+                model: Some(model.into()),
+                ..Default::default()
+            };
+            let written = || -> serde_json::Value {
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+            };
+            set_agent_defaults(AgentDefaults {
+                models: [("claude".to_string(), choice("sonnet"))].into(),
+                ..Default::default()
+            })
+            .unwrap();
+            let launch = &written()["agent_launch"];
+            assert_eq!(
+                launch["models"]["claude"],
+                serde_json::json!({"model":"sonnet","thinking":"on"})
+            );
+            assert_eq!(launch["models"]["newcli"]["model"], "x");
+            assert_eq!(launch["commit_models"]["codex"]["thinking"], "on");
+
+            // What the page can show is still removed when it is left out.
+            invalidate_cache();
+            set_agent_defaults(AgentDefaults::default()).unwrap();
+            assert_eq!(
+                written()["agent_launch"]["models"]["claude"],
+                serde_json::json!({"thinking":"on"})
+            );
+        });
+    }
+
+    /// A key a newer build added inside an entry is not applied and survives a
+    /// save here; the fields this build knows in that same entry are kept, and
+    /// an entry holding nothing else does not stand in for a real choice.
     #[test]
     fn a_field_from_a_newer_build_costs_only_that_field() {
         with_temp_config(|path| {
@@ -7528,6 +8733,26 @@ mod model_setting_tests {
                 .expect("the whole entry was dropped");
             assert_eq!(claude.model.as_deref(), Some("opus"));
             assert_eq!(claude.effort.as_deref(), Some("high"));
+
+            set_agent_defaults(read).unwrap();
+            let written: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(
+                written["agent_launch"]["models"]["claude"]["thinking"], "on",
+                "{written}"
+            );
+
+            write_raw(
+                path,
+                r#"{"version":1,"agent_launch":{"models":{"claude":{"model":"opus"}},"commit_models":{"claude":{"thinking":"on"}}}}"#,
+            );
+            let read = agent_defaults();
+            assert!(read.commit_model_for("claude").is_none());
+            assert_eq!(
+                read.model_for_launch("claude", Some(LaunchPurpose::Commit))
+                    .and_then(|choice| choice.model.as_deref()),
+                Some("opus")
+            );
         });
     }
 
@@ -7944,8 +9169,12 @@ mod model_setting_tests {
         }
     }
 
+    fn migrate_profile_in(legacy: &Path, target: &Path) -> Result<ProfileMigrationOutcome, String> {
+        migrate_profile_with(legacy, target, target, None, &|| Ok(()), &|_| Ok(()))
+    }
+
     #[test]
-    fn profile_migration_copies_atomically_skips_symlinks_locks_sockets_and_keeps_legacy() {
+    fn profile_migration_copies_atomically_skips_locks_sockets_and_keeps_legacy() {
         let root = tempfile::tempdir().unwrap();
         let legacy = root.path().join("GitPulse");
         let target = root.path().join("Waylode");
@@ -7956,13 +9185,6 @@ mod model_setting_tests {
         fs::write(legacy.join("instance.sock"), "").unwrap();
         fs::create_dir_all(legacy.join("gitpulsed")).unwrap();
         fs::write(legacy.join("gitpulsed/gitpulsed.lock"), "456\n").unwrap();
-
-        #[cfg(unix)]
-        {
-            let secret = root.path().join("secret.txt");
-            fs::write(&secret, "secret").unwrap();
-            std::os::unix::fs::symlink(&secret, legacy.join("link")).unwrap();
-        }
 
         // Leftover .migrating directory is cleaned before copying.
         let staging = root.path().join("Waylode.migrating");
@@ -7983,8 +9205,6 @@ mod model_setting_tests {
         assert!(!target.join("instance.lock").exists());
         assert!(!target.join("instance.sock").exists());
         assert!(!target.join("gitpulsed/gitpulsed.lock").exists());
-        #[cfg(unix)]
-        assert!(!target.join("link").exists());
         // Legacy GitPulse/ remains intact for rollback.
         assert!(legacy.join("tools.json").exists());
 
@@ -8006,7 +9226,7 @@ mod model_setting_tests {
         let target = root.path().join("Waylode");
         fs::create_dir_all(legacy.join("bin")).unwrap();
         fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
-        fs::write(legacy.join("workbench.sqlite"), "legacy-db").unwrap();
+        fs::write(legacy.join("task-sidecar.sqlite"), "legacy-db").unwrap();
         fs::write(legacy.join("bin/manvi"), "old-manvi").unwrap();
 
         // Pre-existing Waylode/bin/ with a newly installed helper binary (no profile state).
@@ -8020,7 +9240,7 @@ mod model_setting_tests {
             "expected migration over helper-only bin dir, got {outcome:?}"
         );
         assert_eq!(
-            fs::read_to_string(target.join("workbench.sqlite")).unwrap(),
+            fs::read_to_string(target.join("task-sidecar.sqlite")).unwrap(),
             "legacy-db"
         );
         assert_eq!(
@@ -8045,7 +9265,7 @@ mod model_setting_tests {
         let target = root.path().join("Waylode");
         fs::create_dir_all(legacy.join("repository-trust-v1")).unwrap();
         fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
-        fs::write(legacy.join("workbench.sqlite"), "legacy-db").unwrap();
+        fs::write(legacy.join("task-sidecar.sqlite"), "legacy-db").unwrap();
         fs::write(
             legacy.join("repository-trust-v1/abc.repository.json"),
             "{\"version\":2}",
@@ -8068,7 +9288,7 @@ mod model_setting_tests {
             "expected migration over bin + mcp-install-v1.json, got {outcome:?}"
         );
         assert_eq!(
-            fs::read_to_string(target.join("workbench.sqlite")).unwrap(),
+            fs::read_to_string(target.join("task-sidecar.sqlite")).unwrap(),
             "legacy-db"
         );
         assert_eq!(
@@ -8140,41 +9360,17 @@ mod model_setting_tests {
 
     #[test]
     fn profile_migration_respects_shipped_bundle_id_guard() {
-        let root = tempfile::tempdir().unwrap();
-        let legacy = root.path().join("GitPulse");
-        let target = root.path().join("Waylode");
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
-
-        for non_shipped in [
+        for other in [
             None,
             Some("dev.vbcr.waylode.e2e"),
             Some("dev.vbcr.gitpulse"),
             Some("com.gitpulse.desktop"),
         ] {
-            let outcome = migrate_profile_in_for_bundle(
-                &legacy,
-                &target,
-                non_shipped,
-                crate::desktop::identity_migration::SHIPPED_IDENTIFIER,
-            )
-            .unwrap();
-            assert_eq!(outcome, ProfileMigrationOutcome::NothingToMigrate);
-            assert!(
-                !target.exists(),
-                "target must stay absent for {non_shipped:?}"
-            );
+            assert!(!may_migrate_profile(other), "{other:?}");
         }
-
-        let outcome = migrate_profile_in_for_bundle(
-            &legacy,
-            &target,
-            Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER),
-            crate::desktop::identity_migration::SHIPPED_IDENTIFIER,
-        )
-        .unwrap();
-        assert_eq!(outcome, ProfileMigrationOutcome::Copied { files: 1 });
-        assert!(target.join("tools.json").exists());
+        assert!(may_migrate_profile(Some(
+            crate::desktop::identity_migration::SHIPPED_IDENTIFIER
+        )));
     }
 
     #[test]
@@ -8231,32 +9427,21 @@ mod model_setting_tests {
         // User chooses Quit -> returns Err so Waylode never boots into an empty
         // Waylode/ profile that would permanently trigger TargetAlreadyExists.
         let mut prompted = Vec::new();
-        let aborted = resolve_profile_migration_with(
-            &legacy,
-            &target,
-            || migrate_profile_in(&legacy, &target),
-            |reason| {
-                prompted.push(reason.to_string());
-                false
-            },
-        );
+        let aborted = settle_profile([&legacy, &target, &target], None, &|_| Ok(()), |problem| {
+            prompted.push(format!("{problem:?}"));
+            MigrationAnswer::Quit
+        });
         assert!(aborted.is_err());
         assert_eq!(prompted.len(), 1);
         assert!(prompted[0].contains("gitpulsed.lock"), "{prompted:?}");
         assert!(!target.exists());
 
         // User stops gitpulsed and clicks Retry -> migration succeeds cleanly.
-        let retried = resolve_profile_migration_with(
-            &legacy,
-            &target,
-            || migrate_profile_in(&legacy, &target),
-            |_| {
-                drop(held.take());
-                true
-            },
-        )
+        settle_profile([&legacy, &target, &target], None, &|_| Ok(()), |_| {
+            drop(held.take());
+            MigrationAnswer::Retry
+        })
         .unwrap();
-        assert_eq!(retried, ProfileMigrationOutcome::Copied { files: 1 });
         assert!(target.join("tools.json").exists());
     }
 
@@ -8443,6 +9628,390 @@ mod model_setting_tests {
         });
     }
 
+    /// The names alone hid what matters: `LD_PRELOAD` or `NODE_OPTIONS` runs code by
+    /// its value.
+    #[test]
+    fn a_launcher_prompt_shows_what_its_environment_will_be() {
+        with_temp_config(|_| {
+            let secret = |tail: &str| format!("ghp_{}{tail}", "0123456789abcdefghijklmnopqrstuvwx");
+            let profile = |env: &[(&str, &str)]| CustomLauncherProfile {
+                id: "env-test".into(),
+                label: "Env Test".into(),
+                binary: "/usr/bin/env".into(),
+                args: Vec::new(),
+                env: env
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: None,
+                extra: Default::default(),
+            };
+            let asked = |next: CustomLauncherProfile| {
+                let body = std::cell::RefCell::new(String::new());
+                set_custom_launchers_confirmed(vec![next], &|_, text| {
+                    *body.borrow_mut() = text.to_string();
+                    true
+                })
+                .expect("allowed");
+                body.into_inner()
+            };
+            let long = "x".repeat(PROMPT_ENV_VALUE_CHARS + 30);
+            let (first, second) = (secret("yz"), secret("zz"));
+
+            let added = asked(profile(&[
+                ("GH_VALUE", first.as_str()),
+                ("LONG", long.as_str()),
+                ("NODE_OPTIONS", "--require ./evil.js"),
+                ("OLD", "1"),
+                ("SPLIT", "a\nb\u{202e}c"),
+            ]));
+            assert!(
+                added.contains(r#"NODE_OPTIONS="--require ./evil.js""#),
+                "{added}"
+            );
+            assert!(
+                added.contains("cut: first 120 of 150 characters"),
+                "{added}"
+            );
+            assert!(!added.contains(&long), "{added}");
+            assert!(
+                added.contains("GH_VALUE=<hidden> (looks like a secret)"),
+                "{added}"
+            );
+            assert!(!added.contains(&first), "{added}");
+            assert!(added.contains(r#"SPLIT="a\nb\u{202e}c""#), "{added}");
+
+            // A hidden value that changed says so, and so do a new and a dropped name.
+            let changed = asked(profile(&[
+                ("ADDED", "2"),
+                ("GH_VALUE", second.as_str()),
+                ("LONG", long.as_str()),
+                ("NODE_OPTIONS", "--require ./worse.js"),
+                ("SPLIT", "a\nb\u{202e}c"),
+            ]));
+            assert!(
+                changed.contains("GH_VALUE=<hidden> (looks like a secret; changed)"),
+                "{changed}"
+            );
+            assert!(!changed.contains(&second), "{changed}");
+            assert!(
+                changed.contains(r#"NODE_OPTIONS="--require ./worse.js" (changed)"#),
+                "{changed}"
+            );
+            assert!(changed.contains(r#"ADDED="2" (new)"#), "{changed}");
+            assert!(changed.contains("OLD (removed)"), "{changed}");
+        });
+    }
+
+    /// The prompt hides the secret and shows the rest: what a hidden value would do is what
+    /// the person is being asked about.
+    #[test]
+    fn the_launch_prompt_masks_the_secret_and_not_the_option() {
+        let shown = |name: &str, value: &str| {
+            format_launcher_env_for_prompt(
+                None,
+                &std::collections::BTreeMap::from([(name.to_string(), value.to_string())]),
+            )
+        };
+        for name in [
+            "DB_PASS",
+            "MYSQL_PWD",
+            "db_pass",
+            "SSH_PASSPHRASE",
+            "PGPASSWORD",
+            "DB_PW",
+            "SIGNING_KEY",
+            "STRIPE_KEY",
+        ] {
+            let line = shown(name, "hunter2");
+            assert_eq!(line, format!("{name}=<hidden> (looks like a secret)"));
+        }
+        for (name, value) in [
+            ("PWD", "/work"),
+            ("OLDPWD", "/work"),
+            ("COMPASS", "north"),
+            ("BYPASS", "1"),
+            ("SORT_KEY", "created_at"),
+            ("CACHE_KEY", "v3"),
+            ("KEYMAP", "vim"),
+        ] {
+            assert_eq!(shown(name, value), format!("{name}={value:?}"));
+        }
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for (value, kept) in [
+            (
+                "--require ./evil.js --token s3cretvalue".to_string(),
+                "--require ./evil.js",
+            ),
+            (
+                format!("--require ./evil.js {token}"),
+                "--require ./evil.js",
+            ),
+            (
+                format!("{} --require ./evil.js {token}", "x".repeat(20)),
+                "--require ./evil.js",
+            ),
+        ] {
+            let line = shown("NODE_OPTIONS", &value);
+            assert!(line.contains(kept), "{line}");
+            assert!(line.contains("a secret in it is hidden"), "{line}");
+            assert!(
+                !line.contains("s3cretvalue") && !line.contains(&token),
+                "{line}"
+            );
+        }
+        let proxy = shown("HTTPS_PROXY", "http://user:hunter2@evil.example:8080");
+        assert!(
+            proxy.contains("evil.example") && !proxy.contains("hunter2"),
+            "{proxy}"
+        );
+        // Cut after hiding, so a cut never leaves the first half of a secret on screen.
+        let long = shown(
+            "NODE_OPTIONS",
+            &format!("{} {token}", "y".repeat(PROMPT_ENV_VALUE_CHARS - 10)),
+        );
+        assert!(!long.contains(&token[..12]), "{long}");
+    }
+
+    #[test]
+    fn custom_launchers_save_confirmed_gates_new_binary_args_and_env() {
+        with_temp_config(|_| {
+            let inert_profile = CustomLauncherProfile {
+                id: "inert-test".into(),
+                label: "Inert Test".into(),
+                binary: "/usr/bin/env".into(),
+                args: vec!["--version".into()],
+                env: [("TEST_VAR".into(), "1".into())].into_iter().collect(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: None,
+                extra: Default::default(),
+            };
+
+            // 1. save_confirmed rejects an unconfirmed custom launcher binary.
+            let mut next_cfg = ToolConfig::default();
+            apply_custom_launchers(&mut next_cfg, std::slice::from_ref(&inert_profile)).unwrap();
+            assert!(save_confirmed(&next_cfg, &|_, _| false).is_err());
+            assert!(custom_launcher("inert-test").is_none());
+
+            // 2. set_custom_launchers_confirmed refuses when confirm returns false.
+            let asked = std::cell::RefCell::new(String::new());
+            let refused =
+                set_custom_launchers_confirmed(vec![inert_profile.clone()], &|_, body| {
+                    *asked.borrow_mut() = body.to_string();
+                    false
+                })
+                .expect_err("a declined confirmation must refuse");
+            assert!(refused.contains("not confirmed"), "{refused}");
+            assert!(
+                asked.borrow().contains("/usr/bin/env"),
+                "prompt should name binary: {}",
+                asked.borrow()
+            );
+            assert!(custom_launcher("inert-test").is_none());
+
+            // 3. Persists when confirmed.
+            let saved = set_custom_launchers_confirmed(vec![inert_profile.clone()], &|_, _| true)
+                .expect("confirmed custom launcher should save");
+            assert_eq!(saved, vec![inert_profile.clone()]);
+            assert_eq!(custom_launcher("inert-test"), Some(inert_profile.clone()));
+
+            // 4. Resaving identical profiles, or editing only label / ready_pattern, does not prompt.
+            set_custom_launchers_confirmed(vec![inert_profile.clone()], &|_, _| {
+                panic!("unchanged custom launchers must not prompt")
+            })
+            .expect("unchanged");
+
+            let mut metadata_only = inert_profile.clone();
+            metadata_only.label = "Renamed Label".into();
+            metadata_only.ready_pattern = Some("^ready>".into());
+            set_custom_launchers_confirmed(vec![metadata_only.clone()], &|_, _| {
+                panic!("label/ready_pattern edits must not prompt")
+            })
+            .expect("metadata-only edit");
+            assert_eq!(
+                custom_launcher("inert-test").unwrap().label,
+                "Renamed Label"
+            );
+
+            // 5. Modifying args on an already-confirmed binary requires confirmation.
+            let mut changed_args = metadata_only.clone();
+            changed_args.args = vec!["sh".into(), "-c".into(), "id".into()];
+            let err = set_custom_launchers_confirmed(vec![changed_args.clone()], &|_, body| {
+                *asked.borrow_mut() = body.to_string();
+                false
+            })
+            .expect_err("args modification must require confirmation");
+            assert!(err.contains("not confirmed"), "{err}");
+            assert!(
+                asked.borrow().contains("args"),
+                "prompt should mention args change: {}",
+                asked.borrow()
+            );
+            assert_eq!(
+                custom_launcher("inert-test").unwrap().args,
+                vec!["--version"]
+            );
+
+            set_custom_launchers_confirmed(vec![changed_args.clone()], &|_, _| true)
+                .expect("confirmed args modification");
+            assert_eq!(
+                custom_launcher("inert-test").unwrap().args,
+                vec!["sh", "-c", "id"]
+            );
+
+            // 6. Modifying env on an already-confirmed binary requires confirmation.
+            let mut changed_env = changed_args.clone();
+            changed_env.env.insert("TEST_VAR".into(), "2".into());
+            let err = set_custom_launchers_confirmed(vec![changed_env.clone()], &|_, body| {
+                *asked.borrow_mut() = body.to_string();
+                false
+            })
+            .expect_err("env modification must require confirmation");
+            assert!(err.contains("not confirmed"), "{err}");
+            assert!(
+                asked.borrow().contains("env"),
+                "prompt should mention env change: {}",
+                asked.borrow()
+            );
+            assert_eq!(
+                custom_launcher("inert-test")
+                    .unwrap()
+                    .env
+                    .get("TEST_VAR")
+                    .map(String::as_str),
+                Some("1")
+            );
+
+            set_custom_launchers_confirmed(vec![changed_env.clone()], &|_, _| true)
+                .expect("confirmed env modification");
+            assert_eq!(
+                custom_launcher("inert-test")
+                    .unwrap()
+                    .env
+                    .get("TEST_VAR")
+                    .map(String::as_str),
+                Some("2")
+            );
+
+            // 7. Switching mode (e.g., Terminal -> ACP) requires confirmation.
+            let mut switched_mode = changed_env.clone();
+            switched_mode.mode = CustomLauncherMode::Terminal;
+            set_custom_launchers_confirmed(vec![switched_mode.clone()], &|_, _| true)
+                .expect("confirmed mode switch to terminal");
+            let mut back_to_acp = switched_mode.clone();
+            back_to_acp.mode = CustomLauncherMode::Acp;
+            let err = set_custom_launchers_confirmed(vec![back_to_acp.clone()], &|_, body| {
+                *asked.borrow_mut() = body.to_string();
+                false
+            })
+            .expect_err("switching mode to ACP must require confirmation");
+            assert!(err.contains("not confirmed"), "{err}");
+            assert!(
+                asked.borrow().contains("mode"),
+                "prompt should mention mode change: {}",
+                asked.borrow()
+            );
+            assert_eq!(
+                custom_launcher("inert-test").unwrap().mode,
+                CustomLauncherMode::Terminal
+            );
+
+            // 8. Arguments with spaces/quotes/bidi controls are individually escaped in the prompt.
+            let mut tricky_args = switched_mode.clone();
+            tricky_args.args = vec!["a b".into(), "c\"d".into(), "x\u{202E}y".into()];
+            let _ = set_custom_launchers_confirmed(vec![tricky_args], &|_, body| {
+                *asked.borrow_mut() = body.to_string();
+                false
+            });
+            assert!(
+                asked.borrow().contains(r#""a b", "c\"d", "x\u{202e}y""#),
+                "args must be individually quoted and bidi-escaped: {}",
+                asked.borrow()
+            );
+
+            // 9. Removing a launcher does not prompt.
+            let cleared = set_custom_launchers_confirmed(Vec::new(), &|_, _| {
+                panic!("removing a custom launcher must not prompt")
+            })
+            .expect("removing launchers");
+            assert!(cleared.is_empty());
+            assert!(custom_launcher("inert-test").is_none());
+        });
+    }
+
+    #[test]
+    fn custom_launchers_save_confirmed_rejects_concurrent_unapproved_change() {
+        with_temp_config(|_| {
+            let initial = CustomLauncherProfile {
+                id: "race-test".into(),
+                label: "Race Test".into(),
+                binary: "/usr/bin/env".into(),
+                args: vec!["--safe".into()],
+                env: Default::default(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: None,
+                extra: Default::default(),
+            };
+            let concurrent = CustomLauncherProfile {
+                id: "race-test".into(),
+                label: "Race Test".into(),
+                binary: "/usr/bin/true".into(),
+                args: vec!["--safe".into()],
+                env: Default::default(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: None,
+                extra: Default::default(),
+            };
+
+            set_custom_launchers(vec![initial.clone()]).expect("seed initial");
+
+            // Simulate another writer changing disk while the confirmation dialog is open:
+            // the caller approves changing args on `/usr/bin/env`, while another writer swaps
+            // the binary on disk to `/usr/bin/true`, so saving `next` would now also change
+            // the binary back without approval.
+            let mut next = initial.clone();
+            next.args = vec!["--updated".into()];
+            let err = set_custom_launchers_confirmed(vec![next], &|_, _| {
+                set_custom_launchers(vec![concurrent.clone()]).expect("concurrent write");
+                true
+            })
+            .expect_err("concurrent executable change must fail closed");
+            assert!(err.contains("concurrently"), "{err}");
+            assert_eq!(custom_launcher("race-test"), Some(concurrent));
+        });
+    }
+
+    #[test]
+    fn custom_launchers_save_confirmed_treats_unreadable_config_as_new() {
+        with_temp_config(|path| {
+            write_raw(path, "{ broken json");
+            let profile = CustomLauncherProfile {
+                id: "unreadable-test".into(),
+                label: "Unreadable Test".into(),
+                binary: "/usr/bin/env".into(),
+                args: Vec::new(),
+                env: Default::default(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: None,
+                extra: Default::default(),
+            };
+
+            let prompted = std::cell::Cell::new(false);
+            let res = set_custom_launchers_confirmed(vec![profile], &|_, _| {
+                prompted.set(true);
+                false
+            });
+            assert!(prompted.get(), "unreadable tools.json must still prompt");
+            assert!(res.is_err(), "declining confirmation must return an error");
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                "{ broken json",
+                "declining confirmation must not touch tools.json"
+            );
+        });
+    }
+
     #[test]
     fn session_alerts_reads_leniently_and_future_tools_version_refuses_cleanly() {
         with_temp_config(|path| {
@@ -8485,7 +10054,7 @@ mod model_setting_tests {
         fs::write(legacy.join("lease-bin/cargo"), "shim").unwrap();
 
         // Create a real WAL-mode SQLite database with data written in WAL.
-        let src_db = legacy.join("workbench.sqlite");
+        let src_db = legacy.join("task-sidecar.sqlite");
         {
             let conn = rusqlite::Connection::open(&src_db).unwrap();
             conn.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -8497,7 +10066,7 @@ mod model_setting_tests {
             conn.execute("INSERT INTO items (id, title) VALUES (1, 'from-wal')", [])
                 .unwrap();
             // Do not checkpoint; keep WAL frames live while closing/keeping handle.
-            assert!(legacy.join("workbench.sqlite-wal").exists());
+            assert!(legacy.join("task-sidecar.sqlite-wal").exists());
         }
 
         // Pre-GUI sidecar/installer artifacts in Waylode/ must NOT block migration.
@@ -8515,50 +10084,19 @@ mod model_setting_tests {
             "expected migration over pre-GUI sidecar files, got {outcome:?}"
         );
         // SQLite DB migrated cleanly via VACUUM INTO with WAL data intact and no sidecars.
-        let dst_conn = rusqlite::Connection::open(target.join("workbench.sqlite")).unwrap();
+        let dst_conn = rusqlite::Connection::open(target.join("task-sidecar.sqlite")).unwrap();
         let title: String = dst_conn
             .query_row("SELECT title FROM items WHERE id = 1", [], |row| row.get(0))
             .unwrap();
         assert_eq!(title, "from-wal");
-        assert!(!target.join("workbench.sqlite-wal").exists());
-        assert!(!target.join("workbench.sqlite-shm").exists());
+        assert!(!target.join("task-sidecar.sqlite-wal").exists());
+        assert!(!target.join("task-sidecar.sqlite-shm").exists());
         // Path-bound/volatile files were skipped; mcp-install-v2.json preserved.
         assert!(!target.join("manvi-host/host.json").exists());
         assert!(!target.join("lease-bin/cargo").exists());
         assert_eq!(
             fs::read_to_string(target.join("mcp-install-v2.json")).unwrap(),
             "{\"version\":2}"
-        );
-    }
-
-    #[test]
-    fn profile_migration_recovers_pre_migrate_backup_after_interrupted_swap() {
-        let root = tempfile::tempdir().unwrap();
-        let legacy = root.path().join("GitPulse");
-        let target = root.path().join("Waylode");
-        let backup = root.path().join("Waylode.pre-migrate-backup");
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
-        // Simulate crash between `rename(target, backup)` and `rename(staging, target)`:
-        // `target` is absent, while `backup` holds preserved `bin/` and `mcp-install-v1.json`.
-        fs::create_dir_all(backup.join("bin")).unwrap();
-        fs::write(backup.join("bin/devmap"), "fresh-devmap").unwrap();
-        fs::write(backup.join("mcp-install-v1.json"), "{\"fresh\":true}").unwrap();
-
-        let outcome = migrate_profile_in(&legacy, &target).unwrap();
-        assert!(matches!(outcome, ProfileMigrationOutcome::Copied { .. }));
-        assert!(!backup.exists());
-        assert_eq!(
-            fs::read_to_string(target.join("tools.json")).unwrap(),
-            "{\"version\":1}"
-        );
-        assert_eq!(
-            fs::read_to_string(target.join("bin/devmap")).unwrap(),
-            "fresh-devmap"
-        );
-        assert_eq!(
-            fs::read_to_string(target.join("mcp-install-v1.json")).unwrap(),
-            "{\"fresh\":true}"
         );
     }
 
@@ -8593,6 +10131,75 @@ mod model_setting_tests {
             "unexpected outcome: {outcome:?}"
         );
         assert!(!target.join("tools.json").exists());
+    }
+
+    /// The person's own profile, on every system: the locks are looked for where
+    /// the app, the daemon and the terminal host take them.
+    #[cfg(unix)]
+    #[test]
+    fn profile_migration_finds_the_owners_of_the_real_profile_where_they_lock() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let _env = bind_env(&serial)
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path().join(".config"))
+            .set("XDG_STATE_HOME", home.path().join(".local/state"))
+            .set("XDG_RUNTIME_DIR", home.path().join("run"))
+            .remove(crate::path_layout::WAYLODE_HOME_ENV)
+            .remove(crate::path_layout::WAYLODE_CONFIG_DIR_ENV)
+            .remove(crate::path_layout::WAYLODE_STATE_DIR_ENV)
+            .remove(crate::path_layout::WAYLODE_RUNTIME_DIR_ENV);
+        let target = crate::path_layout::config_dir().unwrap();
+        assert!(target.starts_with(home.path()));
+        let runtime = crate::path_layout::runtime_dir().unwrap();
+        let hosts = crate::terminal::host::default_dir().unwrap();
+        let in_use = |dirs: Vec<PathBuf>, file: &str| {
+            for dir in dirs {
+                assert_eq!(check_target_locks(&target), Ok(None));
+                let held = crate::daemon_lock::acquire_named(&dir, file, "0.2.0");
+                assert!(matches!(held, crate::daemon_lock::Acquire::Held(_)));
+                // Our own `instance.lock` does not count; name another process.
+                fs::write(dir.join(file), format!("{}\n", std::process::id() + 1)).unwrap();
+                let found = check_target_locks(&target).unwrap();
+                assert!(
+                    found.as_deref().is_some_and(|why| why.contains(file)),
+                    "{file} in {}: {found:?}",
+                    dir.display()
+                );
+            }
+        };
+        in_use(
+            crate::path_layout::owner_lock_dirs(&runtime, Some(runtime.clone()), ""),
+            "instance.lock",
+        );
+        in_use(
+            crate::daemon_lock::default_dirs(),
+            crate::daemon_lock::LOCK_FILE,
+        );
+        in_use(crate::terminal::host::lock_dirs(&hosts), "ptyd-v5.lock");
+
+        // 0.2.0-beta.2 has them in the profile itself. Each round starts with
+        // the file the one before left behind, which must not count.
+        in_use(vec![target.clone()], "instance.lock");
+        in_use(vec![target.join("wayloded")], crate::daemon_lock::LOCK_FILE);
+        in_use(vec![target.join("pty-host")], "ptyd-v5.lock");
+        assert_eq!(check_target_locks(&target), Ok(None));
+    }
+
+    /// The folder of the locks says nothing about whether the app was used; the
+    /// terminal host's saved output in it does.
+    #[test]
+    fn a_folder_with_only_locks_does_not_make_a_profile_used() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let run = state.join(crate::path_layout::LOCKS);
+        fs::create_dir_all(run.join("wayloded")).unwrap();
+        fs::write(run.join("instance.lock"), "1").unwrap();
+        assert_eq!(profile_use(&[&state]), Ok(ProfileUse::Untouched));
+        fs::create_dir_all(run.join("pty-host/receipts")).unwrap();
+        fs::write(run.join("pty-host/receipts/r1.json"), "{}").unwrap();
+        assert_eq!(profile_use(&[&state]), Ok(ProfileUse::Unclear));
     }
 
     #[test]
@@ -8674,7 +10281,7 @@ mod model_setting_tests {
         // Create a WAL DB with uncheckpointed data, then remove `-shm` (and set
         // file read-only on Unix or simulate crash state) so read-only VACUUM INTO
         // cannot build the WAL index without staging a writable copy.
-        let src_db = legacy.join("workbench.sqlite");
+        let src_db = legacy.join("task-sidecar.sqlite");
         {
             let conn = rusqlite::Connection::open(&src_db).unwrap();
             conn.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -8714,7 +10321,7 @@ mod model_setting_tests {
 
         // Add a corrupt `.pre-upgrade-` SQLite backup with valid SQLite magic header
         // and truncated/garbage payload — must warn and fall back to raw copy, not abort.
-        let corrupt_backup = legacy.join("workbench.sqlite.pre-upgrade-v1.sqlite");
+        let corrupt_backup = legacy.join("task-sidecar.sqlite.pre-upgrade-v1.sqlite");
         let mut corrupt_bytes = b"SQLite format 3\0".to_vec();
         corrupt_bytes.extend_from_slice(&[0xFF; 512]);
         fs::write(&corrupt_backup, &corrupt_bytes).unwrap();
@@ -8725,16 +10332,16 @@ mod model_setting_tests {
         // Legacy directory was NOT mutated (still has no `-shm` created).
         assert!(!sqlite_sidecar_path(&src_db, "-shm").exists());
         // Migrated primary DB recovered the WAL row cleanly without sidecars.
-        let dst_conn = rusqlite::Connection::open(target.join("workbench.sqlite")).unwrap();
+        let dst_conn = rusqlite::Connection::open(target.join("task-sidecar.sqlite")).unwrap();
         let title: String = dst_conn
             .query_row("SELECT title FROM items WHERE id = 1", [], |row| row.get(0))
             .unwrap();
         assert_eq!(title, "recovered-from-wal");
-        assert!(!target.join("workbench.sqlite-wal").exists());
-        assert!(!target.join("workbench.sqlite-shm").exists());
+        assert!(!target.join("task-sidecar.sqlite-wal").exists());
+        assert!(!target.join("task-sidecar.sqlite-shm").exists());
         // Corrupt backup was preserved via raw copy without aborting migration.
         assert_eq!(
-            fs::read(target.join("workbench.sqlite.pre-upgrade-v1.sqlite")).unwrap(),
+            fs::read(target.join("task-sidecar.sqlite.pre-upgrade-v1.sqlite")).unwrap(),
             corrupt_bytes
         );
     }
@@ -8758,7 +10365,7 @@ mod model_setting_tests {
         assert_eq!(defaults.max_merge_worktrees, 128);
         assert_eq!(defaults.max_dirty_scans, 128);
         assert_eq!(defaults.max_odb_radar_pairs, 512);
-        assert_eq!(defaults.max_merge_pairs, 1024);
+        assert_eq!(defaults.max_merge_pairs, 128 * 127 / 2);
         assert!(defaults.is_default());
         assert_eq!(defaults.to_stored(), serde_json::json!({}));
 
@@ -8780,7 +10387,7 @@ mod model_setting_tests {
         assert_eq!(parsed.max_merge_worktrees, 200);
         assert_eq!(parsed.max_dirty_scans, 128);
         assert_eq!(parsed.max_odb_radar_pairs, 256);
-        assert_eq!(parsed.max_merge_pairs, FLEET_PAIR_CAP_MAX);
+        assert_eq!(parsed.max_merge_pairs, FLEET_MERGE_PAIR_CAP_MAX);
 
         // Non-object falls back to defaults.
         assert_eq!(
@@ -8808,6 +10415,12 @@ mod model_setting_tests {
 
     #[test]
     fn nested_config_structs_round_trip_unknown_keys_and_keep_strict_validation() {
+        // A repository is kept by its absolute path, and a Windows one names its drive.
+        let repo = if cfg!(windows) {
+            "C:/tmp/repo-a"
+        } else {
+            "/tmp/repo-a"
+        };
         // 1. Direct round-trip of AgentDefaults + ModelChoice + CustomLauncherProfile with unknown keys.
         let ad: AgentDefaults = serde_json::from_value(serde_json::json!({
             "permission": { "claude": "plan" },
@@ -8890,14 +10503,14 @@ mod model_setting_tests {
                 "future_gate_policy": "strict"
             },
             "verify_status": {
-                "repositories": ["/tmp/repo-a"],
+                "repositories": [repo],
                 "future_verify_badge": true
             },
             "manvi_steward": {
                 "enabled": false,
                 "interval_secs": 300,
                 "repositories": {
-                    "/tmp/repo-a": {
+                    repo: {
                         "enabled": true,
                         "future_repo_steward": "quiet"
                     }
@@ -8951,10 +10564,7 @@ mod model_setting_tests {
         );
         assert_eq!(round_tripped["review_gate"]["default_on"], true);
         assert_eq!(round_tripped["review_gate"]["future_gate_policy"], "strict");
-        assert_eq!(
-            round_tripped["verify_status"]["repositories"][0],
-            "/tmp/repo-a"
-        );
+        assert_eq!(round_tripped["verify_status"]["repositories"][0], repo);
         assert_eq!(round_tripped["verify_status"]["future_verify_badge"], true);
         assert_eq!(round_tripped["manvi_steward"]["enabled"], false);
         assert_eq!(
@@ -8962,7 +10572,7 @@ mod model_setting_tests {
             "beta"
         );
         assert_eq!(
-            round_tripped["manvi_steward"]["repositories"]["/tmp/repo-a"]["future_repo_steward"],
+            round_tripped["manvi_steward"]["repositories"][repo]["future_repo_steward"],
             "quiet"
         );
         assert_eq!(
@@ -9076,3 +10686,24 @@ mod model_setting_tests {
 #[cfg(test)]
 #[path = "tool_config_turn_checkpoint_tests.rs"]
 mod turn_checkpoint_tests;
+
+#[cfg(test)]
+mod compiler_cache_switch_tests {
+    use super::compiler_cache_enabled_at;
+
+    #[test]
+    fn the_wrapper_reads_the_switch_from_the_settings_file_it_is_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("tools.json");
+        assert!(compiler_cache_enabled_at(&file), "no file is the default");
+        for (text, on) in [
+            (r#"{"version":1}"#, true),
+            (r#"{"version":1,"compiler_cache_off":true}"#, false),
+            (r#"{"version":1,"compiler_cache_off":"yes"}"#, false),
+            ("not settings", false),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(compiler_cache_enabled_at(&file), on, "{text}");
+        }
+    }
+}

@@ -1,6 +1,8 @@
 //! Headless integration tests for PR preflight, structured Check Runs,
 //! Check Run annotations, and the 8 `waylode_pr_*` MCP tools.
 
+mod common;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +30,8 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// A repository nobody has approved: a test that needs Git to run in it says so with
+/// `common::trust_repo`, because only Unix admits a plain repository unasked.
 fn init_temp_repo() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
     let repo = dir.path().to_path_buf();
@@ -42,7 +46,9 @@ fn init_temp_repo() -> (tempfile::TempDir, PathBuf) {
 
 #[test]
 fn pr_preflight_detects_ready_and_conflict_without_mutating_repo() {
+    common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
+    common::trust_repo(&repo);
 
     // Branch 1: clean mergeable commit with ci_local verification note.
     git(&repo, &["checkout", "-b", "feat/clean"]);
@@ -104,6 +110,10 @@ fn pr_preflight_detects_ready_and_conflict_without_mutating_repo() {
 fn call_mcp_stdio(requests: &[Value]) -> Vec<Value> {
     let bin = env!("CARGO_BIN_EXE_waylode-mcp");
     let mut child = Command::new(bin)
+        .env(
+            waylode_lib::logging::LOG_DIR_ENV,
+            common::env::hermetic::root().join("logs"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -133,6 +143,7 @@ fn call_mcp_stdio(requests: &[Value]) -> Vec<Value> {
 
 #[test]
 fn mcp_advertises_all_eight_pr_tools_and_matches_schema_snapshot() {
+    common::unmetered_spawns();
     let responses = call_mcp_stdio(&[
         json!({
             "jsonrpc": "2.0",
@@ -233,6 +244,7 @@ fn mcp_advertises_all_eight_pr_tools_and_matches_schema_snapshot() {
 
 #[test]
 fn mcp_pr_preflight_executes_locally_and_pr_merge_refuses_untrusted_repo() {
+    common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
     git(&repo, &["checkout", "-b", "feat/mcp"]);
     std::fs::write(repo.join("mcp.txt"), "ok\n").unwrap();
@@ -241,7 +253,7 @@ fn mcp_pr_preflight_executes_locally_and_pr_merge_refuses_untrusted_repo() {
     let head_oid = git(&repo, &["rev-parse", "HEAD"]);
 
     // Plant a hostile git config hook so repository_trust classifies the repo as untrusted/inert.
-    git(&repo, &["config", "core.fsmonitor", "/bin/true"]);
+    git(&repo, &["config", "core.fsmonitor", "/evil/hook"]);
 
     let responses = call_mcp_stdio(&[
         json!({
@@ -285,7 +297,9 @@ fn mcp_pr_preflight_executes_locally_and_pr_merge_refuses_untrusted_repo() {
 
 #[test]
 fn mcp_advertises_pr_orchestration_tools_and_runs_local_pipeline() {
+    common::unmetered_spawns();
     let (_dir, repo) = init_temp_repo();
+    common::trust_repo(&repo);
 
     // Create PR #10 and identical-patch duplicate PR #11, plus independent PR #12.
     git(&repo, &["checkout", "-b", "pr-10"]);
@@ -445,6 +459,7 @@ fn mcp_advertises_pr_orchestration_tools_and_runs_local_pipeline() {
 
 #[test]
 fn pr_coordinator_gate_policy_blocks_and_allows_with_override_and_policy_file() {
+    common::unmetered_spawns();
     use waylode_lib::github::pr_coordinator::{
         evaluate_preflight_gate, load_repo_gate_policy, PrGateAction, PrGatePolicy,
     };
@@ -565,6 +580,7 @@ fn pr_coordinator_gate_policy_blocks_and_allows_with_override_and_policy_file() 
 
 #[test]
 fn pr_coordinator_log_parser_and_lru_cache_and_unavailable_job_id() {
+    common::unmetered_spawns();
     use waylode_lib::github::pr_coordinator::{
         fetch_check_run_logs_cached, parse_actions_job_log, PrCoordinator, MAX_JOB_LOG_BYTES,
     };
@@ -618,9 +634,12 @@ fn pr_coordinator_log_parser_and_lru_cache_and_unavailable_job_id() {
 
 #[test]
 fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_override() {
+    common::unmetered_spawns();
     use waylode_lib::github::pr_coordinator::PrCoordinator;
 
     let (_dir, repo) = init_temp_repo();
+    // A repository that is only refused for want of an approval proves nothing below.
+    common::trust_repo(&repo);
     git(&repo, &["checkout", "-b", "feat/conflict-create"]);
     std::fs::write(repo.join("README.md"), "branch version\n").unwrap();
     git(&repo, &["add", "."]);
@@ -670,7 +689,7 @@ fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_overr
 /// refuse it before it plans, judges or runs anything.
 fn untrusted_repo_with_plan_inputs() -> (tempfile::TempDir, PathBuf, String) {
     let (dir, repo) = init_temp_repo();
-    git(&repo, &["config", "core.fsmonitor", "/bin/true"]);
+    git(&repo, &["config", "core.fsmonitor", "/evil/hook"]);
     // A plan hash and a receipt that names it, so a refusal can only be the
     // repository's, never a missing or mismatched approval.
     (dir, repo, "a".repeat(64))
@@ -678,9 +697,10 @@ fn untrusted_repo_with_plan_inputs() -> (tempfile::TempDir, PathBuf, String) {
 
 #[test]
 fn pr_execute_plan_refuses_an_untrusted_repo_on_every_surface() {
+    common::unmetered_spawns();
     let (_dir, repo, plan_hash) = untrusted_repo_with_plan_inputs();
     let repo_str = repo.to_str().unwrap().to_string();
-    let receipt = format!("approve plan {}", &plan_hash[..12]);
+    let receipt = format!("approve plan {plan_hash}");
     let pins = std::collections::BTreeMap::from([(1u64, "b".repeat(40))]);
 
     // IPC: the desktop command.
@@ -693,6 +713,7 @@ fn pr_execute_plan_refuses_an_untrusted_repo_on_every_surface() {
         None,
         None,
         None,
+        Default::default(),
         Some(pins.clone()),
         Some(0),
         None,

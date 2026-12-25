@@ -149,7 +149,17 @@ describe("TerminalPanel session ownership", () => {
     const body = source.slice(source.indexOf("const revealedId = $derived"));
     expect(body).toContain('const revealedId = $derived(visible && mode === "shell" ? activeId : null);');
     expect(body).toContain("revealTab(id)");
-    expect(body).toContain('if (!visible || mode !== "shell" || activeId !== id) return;');
+    expect(body.slice(0, body.indexOf("revealTab(id)"))).toContain('if (!visible || mode !== "shell" || activeId !== id) {');
+  });
+
+  it("takes the strip back to the active tab for another tab or strip width only, not for a title or the dock's props", () => {
+    // It re-ran with every store emission, and a strip the person had scrolled away jumped back
+    // (harness/terminal.html asserts the behaviour).
+    const start = source.lastIndexOf("$effect(() => {", source.indexOf("void tabStripWidth;"));
+    expect(start).toBeGreaterThan(-1);
+    const effect = source.slice(start, source.indexOf("\n  });", start));
+    expect(effect).toContain("revealActiveTab(scroller)");
+    expect(effect).not.toMatch(/\b(visible|mode|activeId|activeTab|sessions|\w*[lL]abel|\w*[tT]itle)\b/);
   });
 
   it("re-runs the reveal effect only when the shown tab changes, never for the dock's props, another tab's output or a mount", () => {
@@ -203,6 +213,11 @@ describe("TerminalPanel dock sections", () => {
     expect(source).toContain('{#if section === "agents"}');
   });
 
+  it("stops the agents lens's clock while this panel or the repository view is off screen", () => {
+    const lens = source.slice(source.indexOf("<DockAgentsSection"), source.indexOf("onToggleFollow={"));
+    expect(lens).toContain('active={visible && $interfaceStore.globalSurface === "repository"}');
+  });
+
   it("keeps the explorer's open-target row to the shared control, without a second Explorer title", () => {
     const aside = source.slice(source.indexOf('data-testid="terminal-explorer-sidebar"'), source.indexOf("</aside>"));
     // The rail draws the shared "Open in" row (ExplorerOpenTarget.test.ts) and
@@ -253,7 +268,9 @@ describe("TerminalPanel dock sections", () => {
     const reveal = source.slice(source.indexOf("let tabStripWidth"), source.indexOf("async function splitActive"));
     expect(reveal).toContain("observeResize(scroller");
     expect(reveal).toContain("void tabStripWidth;");
-    expect(reveal).toContain("TAB_STRIP_CUE_INSET_PX,");
+    expect(reveal).toContain("scrollChildIntoHorizontalView(scroller, box, TAB_STRIP_CUE_INSET_PX)");
+    // So does a width change of any other tab.
+    expect(reveal).toContain('observeOverflow(scroller, "x"');
   });
 
   it("lets the Explorer rail keep focus when opening it also reveals the panes", () => {
@@ -780,15 +797,22 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain("closeEndedTabs(");
   });
 
-  it("wires rich output copy actions, Select-to-Copy toggle, initialCommand, and run-in-new-split-shell handoff", () => {
+  it("wires rich output copy actions, Select-to-Copy toggle, initialCommand, and the handoff of a command into a new split shell", () => {
     expect(source).toContain("setTabInitialCommand(");
-    expect(source).toContain("async function runCommandInNewSplitShell(");
+    expect(source).toContain("async function insertCommandInNewSplitShell(");
     expect(source).toContain('value="copy-md"');
     expect(source).toContain('value="last-cmd"');
-    expect(source).toContain('value="run-last-new-shell"');
+    expect(source).toContain('value="insert-last-new-shell"');
     expect(source).toContain('data-testid="terminal-tab-opt-copy-on-select"');
     expect(source).toContain("initialCommand={tab.initialCommand}");
-    expect(source).toContain("onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}");
+    expect(source).toContain("onInsertInNewShell={(cmd, sub) => void insertCommandInNewSplitShell(tab.id, cmd, sub)}");
+    // Text read from a screen never becomes a command that runs: only the console's own and a recipe that says so do.
+    expect(source.match(/setTabInitialCommand\(/g)).toHaveLength(2);
+    expect(source.match(/setTabInsertCommand\(/g)).toHaveLength(3);
+    expect(source.match(/planCommandInsert\(/g)).toHaveLength(1);
+    expect(source).toContain('if (broadcastInput) return { refused: "Broadcast input is on');
+    expect(source).toContain("broadcasting={broadcastTargets.includes(tab.id)}");
+    expect(source).toContain("if (spec.initialCommand && spec.runs) tabState = setTabInitialCommand(");
   });
 });
 

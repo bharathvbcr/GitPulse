@@ -46,10 +46,12 @@
   let dismissedRuns = $state<ReadonlySet<string>>(new Set());
   let pendingDismissed = $state(false);
   const unreconciled = $derived($sessionLedgerStore.reconcile_pending === true && !pendingDismissed);
+  /** Said until closed, once per launch: the reason does not change while the app runs. */
+  const notSaved = $derived(pendingDismissed ? undefined : $sessionLedgerStore.not_saved);
   const managedRuns = $derived($interruptedManagedStore.runs.filter((run) => !dismissedRuns.has(run.id)));
   const agentsVisible = $derived(hasUndismissedInterrupted(summary, dismissed));
   const managedFailed = $derived($interruptedManagedStore.status === "failed" && managedRuns.length === 0 && !pendingDismissed);
-  const visible = $derived(agentsVisible || unreconciled || managedFailed || managedRuns.length > 0);
+  const visible = $derived(agentsVisible || unreconciled || notSaved !== undefined || managedFailed || managedRuns.length > 0);
 
   onMount(() => {
     void refreshInterruptedManaged();
@@ -106,7 +108,7 @@
 {#if visible}
   <div
     class="gp-notice flex items-center justify-between gap-2 flex-wrap mx-2 mt-1"
-    data-tone={(agentsVisible && summary.resumable.length > 0) || managedRuns.length > 0 ? "warn" : "unknown"}
+    data-tone={(agentsVisible && summary.resumable.length > 0) || managedRuns.length > 0 || notSaved !== undefined ? "warn" : "unknown"}
     role="region"
     aria-label="Interrupted agent sessions"
     data-testid="interrupted-agents-notice"
@@ -127,6 +129,11 @@
       {/if}
       {#if managedFailed}
         <span class="text-textMuted" data-tone="unknown" data-testid="interrupted-managed-unread">Waylode couldn't check whether managed agents were interrupted.</span>
+      {/if}
+      {#if notSaved !== undefined}
+        <span class="font-medium text-textPrimary" data-testid="sessions-not-saved-text">
+          Waylode couldn't open its list of terminal sessions, so sessions you start now can't be reopened after a restart. The file was left as it is. {notSaved}
+        </span>
       {/if}
       {#if unreconciled}
         <span class="text-textMuted" data-tone="unknown" data-testid="interrupted-unreconciled-text">{LEDGER_UNRECONCILED_TEXT}</span>

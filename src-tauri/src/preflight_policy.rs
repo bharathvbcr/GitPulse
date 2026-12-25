@@ -14,7 +14,8 @@ use crate::engine::agent_bus::{
     LaunchPreflightVerdict,
 };
 use crate::engine::scope_inference::{infer_launch_scope, ScopeInferenceInput};
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
+use crate::repository_trust::TrustedRepoRoot;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
@@ -319,6 +320,31 @@ pub struct LaunchGateRefusal {
     pub error: Option<CommandError>,
 }
 
+/// A refusal no override lifts: the launch may be tried again, not forced.
+fn refuse_unconditionally(
+    reason: String,
+    inferred_scope: InferredLaunchScope,
+) -> Box<LaunchGateRefusal> {
+    Box::new(LaunchGateRefusal {
+        code: "branch_held".to_string(),
+        reason: reason.clone(),
+        policy: PreflightPolicyOutcome {
+            decision: PreflightGateDecision::Deny,
+            allowed: false,
+            overridden: false,
+            code: Some("branch_held".to_string()),
+            blockers: vec![reason.clone()],
+            warnings: Vec::new(),
+            reason: Some(reason),
+            override_reason: None,
+            override_hint: None,
+        },
+        inferred_scope,
+        verdict: None,
+        error: None,
+    })
+}
+
 /// Evaluates a launch preflight result against [`LaunchGatePolicy`] without
 /// performing any I/O, making the policy rules directly unit-testable.
 pub fn evaluate_launch_gate_policy(
@@ -334,23 +360,29 @@ pub fn evaluate_launch_gate_policy(
 
     match verdict_result {
         Err(err) => {
+            let is_trust_required = err.kind() == IpcErrorKind::RepositoryTrustRequired
+                || err.origin() == Some(IpcErrorKind::RepositoryTrustRequired);
             let err_msg = err.message().to_owned();
             let mut blockers = Vec::new();
             let mut warnings = Vec::new();
             let msg = format!("Launch preflight evaluation failed: {err_msg}");
-            if policy.block_on_errors {
+            if is_trust_required || policy.block_on_errors {
                 blockers.push(msg.clone());
             } else {
                 warnings.push(format!("Advisory preflight error: {msg}"));
             }
-            let refusal_reason = format!("{msg}. {override_hint}");
+            let (allow_override, refusal_code, refusal_reason) = if is_trust_required {
+                (false, "repository_trust_required", err_msg)
+            } else {
+                (true, "preflight_error", format!("{msg}. {override_hint}"))
+            };
             let outcome = decide_gate(
                 blockers,
                 warnings,
-                true,
+                allow_override,
                 override_conflicts,
                 clean_reason,
-                "preflight_error",
+                refusal_code,
                 refusal_reason.clone(),
                 override_hint,
             );
@@ -365,7 +397,7 @@ pub fn evaluate_launch_gate_policy(
                     code: outcome
                         .code
                         .clone()
-                        .unwrap_or_else(|| "preflight_error".to_string()),
+                        .unwrap_or_else(|| refusal_code.to_string()),
                     reason: refusal_reason,
                     policy: outcome,
                     inferred_scope,
@@ -567,15 +599,28 @@ impl LaunchCoordinator {
     /// Runs deterministic scope inference, evaluates launch preflight, enforces
     /// [`LaunchGatePolicy`] fail-closed, and records an audit entry when
     /// explicitly overridden.
+    ///
+    /// Requires a [`TrustedRepoRoot`] admission token so callers cannot invoke
+    /// launch orchestration without first enforcing repository trust.
     pub fn enforce_launch_gate(
         &self,
+        _trusted_repo: &TrustedRepoRoot,
         mut req: LaunchGateRequest,
     ) -> Result<LaunchGateOutcome, Box<LaunchGateRefusal>> {
         let scope = self.infer_scope(&req);
         req.preflight.candidate_files = scope.files.clone();
         req.preflight.candidate_symbols = scope.symbols.clone();
 
-        let verdict_result = evaluate_launch_preflight(&req.preflight);
+        let verdict_result = match crate::engine::agent_bus::restack_hold::launch_held(
+            &req.preflight.repo_path,
+            req.preflight.target_branch.as_deref(),
+            req.preflight.checkout_path.as_deref(),
+        ) {
+            // Not a conflict to override: the branch is being rewritten right now.
+            Ok(Some(held)) => return Err(refuse_unconditionally(held, scope)),
+            Ok(None) => evaluate_launch_preflight(&req.preflight),
+            Err(unknown) => Err(unknown),
+        };
         let policy = self.gate_policy();
         let res = evaluate_launch_gate_policy(
             verdict_result,
@@ -717,6 +762,7 @@ mod tests {
             truncated: false,
             scan_errors: Vec::new(),
             scope_source: PreflightScopeSource::Explicit,
+            semantic_unchecked: None,
             inferred_files: vec!["src/lib.rs".into()],
             inferred_symbols: Vec::new(),
             policy_decision: PreflightGateDecision::Allow,
@@ -828,7 +874,7 @@ mod tests {
 
         let eval_override = evaluate_launch_gate_policy(
             Err(CommandError::plain("store corrupted")),
-            scoped,
+            scoped.clone(),
             false,
             &policy,
             true,
@@ -837,6 +883,29 @@ mod tests {
         .unwrap();
         assert!(eval_override.policy.allowed);
         assert!(eval_override.policy.overridden);
+
+        // 4. RepositoryTrustRequired is never overridable, even with override_conflicts=true.
+        let trust_err = CommandError::typed(
+            IpcErrorKind::RepositoryTrustRequired,
+            "REPOSITORY_TRUST_REQUIRED: untrusted repository",
+        );
+        let trust_refusal = evaluate_launch_gate_policy(
+            Err(trust_err),
+            scoped,
+            false,
+            &policy,
+            true,
+            Some("tried to override trust"),
+        )
+        .expect_err("RepositoryTrustRequired must never be overridden");
+        assert_eq!(trust_refusal.code, "repository_trust_required");
+        assert_eq!(trust_refusal.policy.decision, PreflightGateDecision::Deny);
+        assert!(!trust_refusal.policy.allowed);
+        assert!(!trust_refusal.policy.overridden);
+        assert_eq!(
+            trust_refusal.error.as_ref().map(CommandError::kind),
+            Some(IpcErrorKind::RepositoryTrustRequired)
+        );
     }
 
     /// A repository's own `preflight-policy.json` is written by whoever can

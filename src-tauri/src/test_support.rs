@@ -2132,3 +2132,16 @@ mod foreign_write_lock_tests {
         wait_for_foreign_write_lock(&db, Duration::from_millis(300));
     }
 }
+
+/// `env.rs` writes `struct rusage` out by hand; a wrong offset would read some
+/// other counter as bytes written.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_hand_written_rusage_matches_the_system_one() {
+    use env::diskio::Rusage;
+    assert_eq!(
+        std::mem::offset_of!(Rusage, oublock),
+        std::mem::offset_of!(libc::rusage, ru_oublock)
+    );
+    assert!(std::mem::size_of::<Rusage>() >= std::mem::size_of::<libc::rusage>());
+}

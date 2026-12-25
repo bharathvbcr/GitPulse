@@ -12,6 +12,7 @@
  */
 import { MAX_VISIBLE_SESSIONS } from "./attendance";
 import { cleanTabName, type TabKind } from "./tabs";
+import { storableAddress } from "../browser/browserSession";
 
 export type SplitDirection = "row" | "col";
 
@@ -1900,6 +1901,7 @@ export function parsePersistedLeaves(rawLeaves: unknown): Record<string, Persist
             content: rawSnippet.content.slice(0, MAX_PERSISTED_SNIPPET_CHARS),
           }
         : undefined;
+    const storedUrl = typeof meta.url === "string" && meta.url ? storableAddress(meta.url) : null;
     leaves[id] = {
       launcher: meta.launcher as TabKind,
       slotIndex: typeof meta.slotIndex === "number" && Number.isFinite(meta.slotIndex) ? meta.slotIndex : 0,
@@ -1911,7 +1913,9 @@ export function parsePersistedLeaves(rawLeaves: unknown): Record<string, Persist
       ...(snippet ? { snippet } : {}),
       ...(meta.pinned === true ? { pinned: true } : {}),
       ...(meta.kept === true && meta.launcher === "file" ? { kept: true } : {}),
-      ...(typeof meta.url === "string" && meta.url ? { url: meta.url } : {}),
+      // Cleaned on the way in too: a value written by an earlier build holds
+      // the whole address.
+      ...(storedUrl ? { url: storedUrl } : {}),
       ...(typeof meta.checkout === "string" && meta.checkout ? { checkout: meta.checkout } : {}),
       ...(cleanName ? { name: cleanName } : {}),
       ...(cleanLaunchName ? { launchName: cleanLaunchName } : {}),

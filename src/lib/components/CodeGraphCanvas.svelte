@@ -48,6 +48,7 @@
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { themeStore } from "../stores/themeStore";
+  import { interfaceStore } from "../stores/interfaceStore";
   import Filter from "@lucide/svelte/icons/filter";
   import Info from "@lucide/svelte/icons/info";
   import Minus from "@lucide/svelte/icons/minus";
@@ -585,6 +586,23 @@
       if (!visibleIds.has(wanted)) clearFilters();
       focusNode(wanted);
     });
+  });
+
+  // The cached theme is keyed by light/dark only, so an accent or custom-theme
+  // change has to drop it: both rewrite the tokens it was read from without
+  // flipping the appearance. Read through strictly-equal deriveds:
+  // interfaceStore publishes a fresh object for every preference write.
+  const graphAccent = $derived($interfaceStore.accent);
+  const graphCustomAccent = $derived($interfaceStore.customAccent);
+  const graphCustomTheme = $derived($interfaceStore.customTheme);
+  const graphCustomThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);
+  $effect(() => {
+    void graphAccent;
+    void graphCustomAccent;
+    void graphCustomTheme;
+    void graphCustomThemeByAppearance;
+    themeFor = null;
+    schedulePaint();
   });
 
   $effect(() => {

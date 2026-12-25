@@ -8,6 +8,8 @@ repository = "https://github.com/bharathvbcr/DevCouncil"
 description = "Canonical Rust client for the Lappi Unix-socket decision protocol and held-out JSONL caller-record store"
 
 [dependencies]
+# The `open` flags that refuse a link or a waiting pipe.
+libc = { version = "0.2" }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0" }
 

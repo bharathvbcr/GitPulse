@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { describeTerminalEngines, terminalEngineStatus } from "../terminal/engineStatus";
   import Check from "@lucide/svelte/icons/check";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
@@ -164,6 +165,8 @@
       ? $nativeRenderingStatus.high_refresh
       : null,
   );
+
+  const enginesNow = $derived(describeTerminalEngines($terminalEngineStatus));
 
   // --- accent -----------------------------------------------------------------
   const accent = $derived(resolveAccent(prefs, theme));
@@ -722,6 +725,7 @@
     hidden={!any([
       "terminal-screen-reader",
       "terminal-gpu",
+      "terminal-rust-engine",
       "terminal-option-as-meta",
       "terminal-smooth-wheel",
       "terminal-copy-on-select",
@@ -758,6 +762,23 @@
         On by default. Turn it off if terminal text draws wrongly on your graphics hardware. A terminal whose GPU
         context is lost goes back to the ordinary renderer for the rest of its life on its own.
       </p>
+    </div>
+
+    <div data-setting="terminal-rust-engine" hidden={!shown("terminal-rust-engine")}>
+      <SettingToggle
+        label="Rust terminal engine"
+        description="Reads, scrolls and draws terminals on their own thread, so a busy window doesn't make them stutter."
+        ariaLabel="Rust terminal engine"
+        checked={prefs.terminalRustEngine}
+        onchange={(next) => interfaceStore.setTerminalRustEngine(next)}
+      />
+      <p class="text-micro text-textMuted">
+        On by default. Applies to terminals you open from now on. With the screen-reader tree on, with GPU drawing
+        off, or on graphics hardware it can't use, a terminal gets the standard engine. So does one whose engine
+        stops: its program keeps running, but only its newest 512 KiB of output comes back, and nothing from a
+        session on another machine or one that has ended.
+      </p>
+      {#if enginesNow}<p class="text-micro text-textMuted" role="status" data-terminal-engines>{enginesNow}</p>{/if}
     </div>
 
     <div data-setting="terminal-option-as-meta" hidden={!shown("terminal-option-as-meta")}>

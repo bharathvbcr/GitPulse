@@ -33,8 +33,9 @@
     type RenderedMarkdown,
   } from "../../files/markdevRender";
   import { findFragmentTarget, type MarkdownNote } from "../../files/markdownLinks";
-  import { takeAnchor } from "../../files/pendingAnchor";
-  import { requestReveal, revealRequest } from "../../files/revealRequests";
+  import { takeAnchor, type NoteFileHost } from "../../files/pendingAnchor";
+  import { openFileFromNote } from "../../files/openNoteFile";
+  import { requestReveal, revealIsFor, revealRequest } from "../../files/revealRequests";
   import { docsBacklinks, type DocBacklink } from "../../docs/client";
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
@@ -64,8 +65,10 @@
     onDraftChange,
     onRequestDiscard,
     revealTarget = null,
+    revealScope = null,
     onSendSelectionToAgent,
     agentSend,
+    onOpenLinkedFile,
   }: {
     filePath: string;
     blob: {
@@ -87,13 +90,19 @@
     onDraftChange?: (newContent: string, sourceContent: string) => void;
     onRequestDiscard?: () => Promise<boolean>;
     revealTarget?: { line: number | null; column?: number | null; seq: number } | null;
+    /** Which viewer this is to `revealRequests`; null on the Code page. */
+    revealScope?: string | null;
     onSendSelectionToAgent?: (reference: string, checkout?: string) => unknown;
     agentSend?: { repoPath: string; checkout: string };
+    /** The host's own way to open a file this note links to; see `openLinkedFile`. */
+    onOpenLinkedFile?: NoteFileHost;
   } = $props();
 
   export type MarkDevViewMode = "rendered" | "split" | "raw";
 
   let viewMode = $state<MarkDevViewMode>("rendered");
+  /** The file Raw was switched to for a line, not by the mode buttons; deliberately not reactive. */
+  let rawForLine: string | null = null;
 
   /**
    * The rendered page has no lines to land on, so a request naming this file
@@ -101,11 +110,32 @@
    * the raw CodeViewer collects it.
    */
   $effect(() => {
-    const wanted = $revealRequest?.path === filePath || (revealTarget !== null && revealTarget?.line !== null);
-    // Raw and Split already mount a CodeViewer that collects the request; only
-    // the rendered page needs to give way, and the user's choice stands.
-    if (wanted && untrack(() => viewMode) === "rendered") viewMode = "raw";
+    const file = filePath;
+    const wanted = revealIsFor($revealRequest, file, revealScope) || (revealTarget !== null && revealTarget?.line !== null);
+    untrack(() => {
+      // Raw and Split already mount a CodeViewer that collects the request; only
+      // the rendered page needs to give way, and the user's choice stands.
+      if (wanted) {
+        if (viewMode === "rendered") {
+          viewMode = "raw";
+          rawForLine = file;
+        }
+        return;
+      }
+      // Raw was for a line of one file. One viewer shows every note its pane
+      // opens, so without this the next note opened as source too.
+      if (rawForLine !== null && rawForLine !== file) {
+        rawForLine = null;
+        if (viewMode === "raw") viewMode = "rendered";
+      }
+    });
   });
+
+  /** A mode the reader picked stands for every note, until a line asks for Raw again. */
+  function chooseMode(mode: MarkDevViewMode) {
+    rawForLine = null;
+    viewMode = mode;
+  }
   let showOutline = $state(false);
   let wordWrap = $state(true);
   let copiedSource = $state(false);
@@ -117,6 +147,8 @@
   let stats = $derived<DocumentStats>(calculateDocumentStats(rawContent));
   let outline = $derived(rendered.headings);
   let backlinks = $state<DocBacklink[]>([]);
+  /** Why a backlink did not open, said beside the list it was clicked in. */
+  let backlinkNotice = $state<string | null>(null);
   /**
    * The repository as a primitive, so `note` and the effects below depend on
    * a string compared by value rather than on the whole store. repoStore
@@ -172,6 +204,7 @@
     const path = filePath;
     let cancelled = false;
     backlinks = [];
+    backlinkNotice = null;
     if (!repo || !path || readOnly) return;
     void docsBacklinks(repo, path)
       .then((hits) => {
@@ -258,7 +291,8 @@
   }
 
   function handleRenderedGoToLine(line: number, column?: number | null) {
-    requestReveal(filePath, line, column ?? 1);
+    requestReveal(filePath, line, column ?? 1, undefined, revealScope);
+    rawForLine = filePath;
     viewMode = "raw";
   }
 
@@ -346,12 +380,28 @@
     }
   }
 
-  // A link from another note lands on its section once this file's page exists.
+  /** A backlink names a note that links here; it opens where a link in the body would. */
+  function openBacklink(link: DocBacklink) {
+    if (!note) return;
+    backlinkNotice = openFileFromNote(note, { path: link.path, fragment: null }, onOpenLinkedFile);
+  }
+
+  /** The note the preview was last positioned for; deliberately not reactive. */
+  let positionedFor: string | null = null;
+
+  // A link from another note lands on its section once this file's page
+  // exists. Any other arrival starts at the top: one viewer shows every note
+  // its pane opens, and the scroller would otherwise keep the last note's
+  // offset, opening this one somewhere in its middle.
   $effect(() => {
     void rendered;
     if (!previewContainerEl || !note || shownFile !== filePath || !rendered.html) return;
     const fragment = takeAnchor(note.repoPath, note.path);
-    if (fragment) findFragmentTarget(previewContainerEl, fragment)?.scrollIntoView({ block: "start" });
+    const target = fragment ? findFragmentTarget(previewContainerEl, fragment) : null;
+    const arriving = JSON.stringify([note.repoPath, note.path]);
+    if (target) target.scrollIntoView({ block: "start" });
+    else if (positionedFor !== null && positionedFor !== arriving) previewContainerEl.scrollTo({ top: 0 });
+    positionedFor = arriving;
   });
 
   function scrollToHeading(id: string) {
@@ -377,7 +427,7 @@
   <div class="gp-segmented" role="group" aria-label="Markdown view" data-markdev-modes={layout.toolbar}>
     <button
       type="button"
-      onclick={() => (viewMode = "rendered")}
+      onclick={() => chooseMode("rendered")}
       aria-pressed={viewMode === "rendered"}
       aria-label="Rendered"
       class={modeButtonClass}
@@ -390,7 +440,7 @@
 
     <button
       type="button"
-      onclick={() => (viewMode = "split")}
+      onclick={() => chooseMode("split")}
       aria-pressed={viewMode === "split"}
       aria-label="Split"
       class={modeButtonClass}
@@ -409,7 +459,7 @@
 
     <button
       type="button"
-      onclick={() => (viewMode = "raw")}
+      onclick={() => chooseMode("raw")}
       aria-pressed={viewMode === "raw"}
       aria-label="Raw"
       class={modeButtonClass}
@@ -444,7 +494,7 @@
       {/each}
     </dl>
   {/if}
-  <MarkdownContent html={rendered.html} {note} />
+  <MarkdownContent html={rendered.html} {note} onOpenFile={onOpenLinkedFile} />
 {/snippet}
 
 <div
@@ -636,11 +686,22 @@
               <ul class="space-y-1.5">
                 {#each keyedList(backlinks, (link) => JSON.stringify([link.path, link.line, link.offset])) as { item: link, key: renderKey } (renderKey)}
                   <li class="text-meta">
-                    <span class="font-mono text-accent">{link.path}</span>
+                    <button
+                      type="button"
+                      class="font-mono text-accent hover:underline cursor-pointer text-left"
+                      title="Open {link.path}"
+                      data-testid="markdev-backlink"
+                      onclick={() => openBacklink(link)}
+                    >{link.path}</button>
                     <span class="text-textMuted"> — {link.context}</span>
                   </li>
                 {/each}
               </ul>
+              {#if backlinkNotice}
+                <div class="gp-md-notice mt-2" role="status">
+                  <span>{backlinkNotice}</span>
+                </div>
+              {/if}
             </div>
           {/if}
         </div>
@@ -661,6 +722,7 @@
           {onDraftChange}
           {onRequestDiscard}
           {revealTarget}
+          {revealScope}
           {onSendSelectionToAgent}
           {agentSend}
         />
@@ -696,6 +758,7 @@
             {onDraftChange}
             {onRequestDiscard}
             {revealTarget}
+          {revealScope}
             {onSendSelectionToAgent}
             {agentSend}
           />

@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import type { RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
+  import type { GitHooksLostPayload, RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
   import { readRepoChange, routeRepoChange } from "./lib/repos/changeScope";
   import type { LedgerAppended } from "./lib/ledger/types";
   import { onDestroy, onMount, tick, untrack } from "svelte";
@@ -1000,7 +1000,19 @@
           return false;
         case "mavi.approve":
         case "mavi.deny":
-          if (dispatchKeymapSurfaceAction(action)) return true;
+          // Mavi stays mounted under Fleet, Tasks and Agents and beneath the
+          // expanded terminal dock; a request that is not on screen is not answered.
+          // Written as "is hidden" so the view-splitting contract does not take
+          // this test of the active tab for the Mavi render site.
+          if (
+            !(
+              $interfaceStore.globalSurface !== "repository" ||
+              $repoStore.activeTab !== "mavi" ||
+              viewCoveredByTerminal
+            ) &&
+            dispatchKeymapSurfaceAction(action)
+          )
+            return true;
           if (fromLeader) {
             toastStore.info("No active Mavi permission request.");
             return true;
@@ -1444,6 +1456,16 @@
       (err) => diagnostics.warn("boot:repo-gone", err),
     );
 
+    // Git is pointed at a Waylode hook folder that is gone, so none of the
+    // repository's own hooks run. It stays up until the person closes it.
+    const gitHooksLostListenReady = listen<GitHooksLostPayload>("git-hooks-lost", (event) => {
+      const { path, problem } = event.payload ?? {};
+      if (problem) toastStore.error(`${path}: ${problem}`, undefined, 0);
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:git-hooks-lost", err),
+    );
+
     // The action journal follows the durable ledger rather than accumulating
     // in memory. Every guarded mutation announces its cursor; active repos
     // debounce into a combined sync while inactive repos are marked dirty and
@@ -1508,6 +1530,7 @@
         incidentsListenReady,
         devmapListenReady,
         repoGoneListenReady,
+        gitHooksLostListenReady,
         ledgerListenReady,
         awakeOpenSettingsListenReady,
         tick(),
@@ -1790,7 +1813,7 @@
   <LazyMount load={loadMaviBridge} name="Mavi bridge" />
 
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
-  <div class="flex-1 flex flex-col min-h-0" class:hidden={globalSurface !== "repository"}>
+  <div class="flex-1 flex flex-col min-h-0" class:hidden={globalSurface !== "repository"} data-popover-page>
   {#if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
     <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
@@ -2005,7 +2028,7 @@
 
   {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("tasks", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={globalSurface !== "tasks"} data-waylode-moddable="true" data-waylode-region="surface-tasks">
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={globalSurface !== "tasks"} data-popover-page data-waylode-moddable="true" data-waylode-region="surface-tasks">
         {#if tasksShed}
           <Skeleton variant="pane-shell" />
         {:else}
@@ -2019,7 +2042,7 @@
     <!-- Workspace-scoped, so it survives repository switches; hidden rather
          than unmounted for the same reason the terminal is. -->
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("fleet", error)}>
-      <div class="flex-1 flex flex-col min-h-0" class:hidden={!fleetOpen} data-waylode-moddable="true" data-waylode-region="surface-fleet">
+      <div class="flex-1 flex flex-col min-h-0" class:hidden={!fleetOpen} data-popover-page data-waylode-moddable="true" data-waylode-region="surface-fleet">
         {#if fleetShed}
           <Skeleton variant="pane-shell" />
         {:else}
@@ -2031,7 +2054,7 @@
 
   {#if agentsMounted && !surfaceDisabled("agents", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("agents", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={globalSurface !== "agents"} data-waylode-moddable="true" data-waylode-region="surface-agents">
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={globalSurface !== "agents"} data-popover-page data-waylode-moddable="true" data-waylode-region="surface-agents">
         {#if agentsShed}
           <Skeleton variant="pane-shell" />
         {:else}

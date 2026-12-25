@@ -228,6 +228,7 @@ pub(crate) fn capture_command_with_env(
     home: Option<&std::ffi::OsStr>,
     source: PathSource,
 ) -> Result<CapturedOutput, CommandError> {
+    crate::repository_trust::contained::before_program(program, args, cwd)?;
     let cmd = build_capture_command_in(program, args, cwd, extra_env, path_var, home, source);
 
     let out = run_bounded(cmd, program, timeout, None)?.require_complete(program)?;
@@ -1273,6 +1274,40 @@ pub(crate) fn with_forced_spawn_failure_of<T>(arg: &str, body: impl FnOnce() -> 
     body()
 }
 
+/// The refusals a test forced on this thread, for a worker that spawns on its
+/// behalf ([`super::read_cancel::CallerScope`] carries them). Without this a
+/// test that refuses a spawn would see the pool run it.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(super) struct ForcedFailures {
+    all: bool,
+    deferral: bool,
+    arg: Option<String>,
+}
+
+#[cfg(test)]
+impl ForcedFailures {
+    pub(super) fn capture() -> Self {
+        Self {
+            all: FORCE_SPAWN_FAILURE.get(),
+            deferral: FORCE_DEFERRAL.get(),
+            arg: FORCED_FAILURE_ARG.with(|slot| slot.borrow().clone()),
+        }
+    }
+
+    fn install(&self) {
+        FORCE_SPAWN_FAILURE.set(self.all);
+        FORCE_DEFERRAL.set(self.deferral);
+        FORCED_FAILURE_ARG.with(|slot| slot.borrow_mut().clone_from(&self.arg));
+    }
+
+    pub(super) fn run<T>(&self, body: impl FnOnce() -> T) -> T {
+        let _restore = std::mem::DropGuard::new(Self::capture(), |previous| previous.install());
+        self.install();
+        body()
+    }
+}
+
 /// True while this thread is inside [`with_forced_spawn_failure`] or
 /// [`with_forced_spawn_failure_of`]. Process-wide caches of spawn results
 /// consult it: the forced refusal is thread-local, the cache is shared, and
@@ -1482,19 +1517,43 @@ fn admit_and_spawn(
     Ok((child, guard, permit, deadline))
 }
 
-/// A long-lived child process with piped stdio and a single held [`SpawnPermit`].
+/// A long-lived child process with piped stdio and at most one [`SpawnPermit`].
 ///
-/// Consumes one concurrency slot and one rate token from [`SpawnGate`] for its
-/// entire lifetime. Dropping it closes stdin and kills + reaps the process
+/// Spends one rate token from [`SpawnGate`] when it starts, and holds one
+/// concurrency slot from then on, except between [`Self::rest`] and
+/// [`Self::resume`]. Dropping it closes stdin and kills + reaps the process
 /// group via [`crate::procguard::Registration`] before releasing the permit.
 pub(crate) struct StreamingChild {
     child: std::process::Child,
     guard: crate::procguard::Registration,
     reaped: bool,
-    _permit: super::gate::SpawnPermit<'static>,
+    gate: &'static SpawnGate,
+    permit: Option<super::gate::SpawnPermit<'static>>,
 }
 
 impl StreamingChild {
+    #[cfg(all(test, unix))]
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Gives the slot back while the child waits for its next request. It does
+    /// no work then, and its owner may need the slot for another command: on a
+    /// machine that gives a class one slot, that command would otherwise wait
+    /// for this child until its deadline.
+    pub(crate) fn rest(&mut self) {
+        self.permit = None;
+    }
+
+    /// Takes a slot again before the next request, waiting up to `timeout`.
+    /// Does nothing for a child that holds one.
+    pub(crate) fn resume(&mut self, label: &str, timeout: Duration) -> Result<(), CommandError> {
+        if self.permit.is_none() {
+            self.permit = Some(self.gate.resume(label, timeout)?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
         self.child.stdin.take()
     }
@@ -1582,20 +1641,15 @@ pub(crate) fn spawn_streaming(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let result = admit_and_spawn(
-        cmd,
-        label,
-        RunOptions::new(timeout),
-        &(),
-        spawn_gate(),
-        &|| {},
-    );
+    let gate = spawn_gate();
+    let result = admit_and_spawn(cmd, label, RunOptions::new(timeout), &(), gate, &|| {});
     match result {
         Ok((child, guard, permit, _deadline)) => Ok(StreamingChild {
             child,
             guard,
             reaped: false,
-            _permit: permit,
+            gate,
+            permit: Some(permit),
         }),
         Err(err) => {
             if !is_cancellation(&err) {

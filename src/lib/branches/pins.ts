@@ -121,6 +121,19 @@ export function saveRepoPins(
   return true;
 }
 
+/** Gives the pins of a repository whose folder moved its new path. */
+export function movePins(storage: StorageLike | null, from: string, to: string): void {
+  if (!storage || from === to) return;
+  try {
+    const pins = storage.getItem(pinnedKey(from));
+    if (pins === null || !saveRepoPins(storage, to, pins)) return;
+    storage.removeItem(pinnedKey(from));
+  } catch {
+    return;
+  }
+  savePinnedIndex(storage, loadPinnedIndex(storage).filter((path) => path !== from));
+}
+
 /**
  * Bounds the total pin-blob footprint: keeps the MAX_PINNED_REPOS most
  * recently used entries, deletes the evicted repos' `gitpulse:pinned:<path>`

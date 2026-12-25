@@ -24,6 +24,7 @@ import { interfaceStore } from "../stores/interfaceStore";
 import { isPromptOpen } from "../stores/modalStore";
 import { repoStore } from "../stores/repoStore";
 import { gpuBudgetTarget } from "../terminal/gpuBudgetRegistry";
+import { waveRunning } from "../workbench/waveActivity";
 import type { ForegroundDocument } from "./foreground";
 import {
   createIdleShedder,
@@ -113,6 +114,7 @@ export interface IdleShedderWiringDeps {
   gitMutationCount?: () => number;
   pendingFileSaves?: () => number;
   hasUnsavedDrafts?: () => boolean;
+  waveRunning?: () => boolean;
   onFlushBeforeHibernate?: () => void;
   snapshotMeta?: () => {
     surface: string;
@@ -333,6 +335,9 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
           ? deps.gitMutationCount()
           : gitActionCount(get(repoStore.mutationActivity));
         if (gitCount > 0) return "Git action in progress";
+
+        // The wave the person started runs in this page and would stop with it.
+        if ((deps.waveRunning ?? waveRunning)()) return "A wave is running";
 
         const pendingSaves = deps.pendingFileSaves
           ? deps.pendingFileSaves()

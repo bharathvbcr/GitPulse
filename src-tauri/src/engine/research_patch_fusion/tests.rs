@@ -44,6 +44,7 @@ fn init_temp_repo() -> tempfile::TempDir {
 fn metrics_with_ci(all_passed: bool, failed: usize, churn: usize) -> CandidateMetrics {
     CandidateMetrics {
         ci: Some(CiVerdictSummary {
+            own_checks: None,
             all_passed,
             passed: usize::from(all_passed),
             failed,
@@ -61,6 +62,7 @@ fn metrics_with_ci(all_passed: bool, failed: usize, churn: usize) -> CandidateMe
             deletions: 0,
         },
         dirty_files: 0,
+        dirty_unknown: false,
         duration_ms: 1000,
         cost_usd: 0.01,
     }

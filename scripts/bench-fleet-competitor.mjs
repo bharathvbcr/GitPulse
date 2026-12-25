@@ -3,6 +3,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
+ * @deprecated Prefer the native Rust competitor runner built directly into
+ * `src-tauri/benches/fleet_coordination.rs`, which executes `plain-git`,
+ * `git-town`, `wt`, and `gtr` inside the single interleaved schedule with
+ * identical `RUSAGE_SELF + RUSAGE_CHILDREN` CPU accounting and zero Node.js
+ * wrapper overhead:
+ *
+ *   cargo bench --manifest-path src-tauri/Cargo.toml --bench fleet_coordination -- \
+ *     --competitor <git-town|wt|gtr|plain-git|auto> \
+ *     --competitor-json <path> --competitor-markdown <path>
+ *
  * Local zero-paid-account multi-agent fleet competitor benchmark & adapter.
  *
  * Compares Waylode, plain Git, and locally installed free/open-source plain-Git
@@ -46,6 +56,17 @@ export const SUPPORTED_COMPETITOR_TOOLS = /** @type {const} */ (["git-town", "wt
 const EXCLUDED_NON_GIT_VCS_TOOLS = new Set(["jj"]);
 
 /**
+ * What worktrunk's binary is called. On Windows `wt` is Windows Terminal, which
+ * worktrunk avoids by installing as `git-wt` there. Taking it for worktrunk made
+ * the Windows CI run read all ten branches as landed, the two seeded conflicts
+ * included, because it exits 0 whatever it is asked to merge.
+ * @param {NodeJS.Platform} [platform]
+ */
+export function worktrunkBin(platform = process.platform) {
+  return platform === "win32" ? "git-wt" : "wt";
+}
+
+/**
  * Probes whether a free local OSS CLI binary is installed on PATH.
  * @param {string} bin
  */
@@ -67,7 +88,7 @@ export function discoverFleetOssTools() {
     { id: "jj", name: "Jujutsu (jj)", bin: "jj", license: "Apache-2.0 (OSS)", plain_git_compatible: false },
     { id: "git-town", name: "Git Town", bin: "git-town", license: "MIT (OSS)", plain_git_compatible: true },
     { id: "gtr", name: "git-worktree-runner (gtr)", bin: "gtr", license: "MIT (OSS)", plain_git_compatible: true },
-    { id: "wt", name: "worktrunk (wt)", bin: "wt", license: "MIT (OSS)", plain_git_compatible: true },
+    { id: "wt", name: "worktrunk (wt)", bin: worktrunkBin(), license: "MIT (OSS)", plain_git_compatible: true },
   ];
   return candidates.map((c) => ({
     ...c,
@@ -224,6 +245,17 @@ function gitRun(cwd, args, input) {
 }
 
 /**
+ * Resolves refs to object ids, in order, in one git process.
+ * @param {string} cwd
+ * @param {string[]} refs
+ */
+function revParse(cwd, refs) {
+  const oids = gitRun(cwd, ["rev-parse", ...refs]).trim().split("\n");
+  if (oids.length !== refs.length) throw new Error(`git rev-parse answered ${oids.length} of ${refs.length} refs`);
+  return oids;
+}
+
+/**
  * Measures interleaved A/A null noise floor in nanoseconds via `git rev-parse HEAD`.
  * @param {string} repoDir
  * @param {number} rounds
@@ -338,8 +370,7 @@ export function buildFleetFixture(branches) {
   mkdirSync(anchorCache, { recursive: true });
   writeFileSync(path.join(anchorCache, "index.js"), "export const FLEET_CACHE_VERSION = 1;\n");
 
-  const baseSha = gitRun(main, ["rev-parse", "main"]).trim();
-  const tipShas = branchNames.map((b) => gitRun(main, ["rev-parse", b]).trim());
+  const [baseSha, ...tipShas] = revParse(main, ["main", ...branchNames]);
 
   const worktrees = [];
   let setupSteps = 0;
@@ -373,9 +404,9 @@ export function buildFleetFixture(branches) {
  */
 export function runPlainGitLanding(repoDir, branches, targetBranch = DEFAULT_TARGET_BRANCH) {
   const targetRef = `refs/heads/${targetBranch}`;
-  let currentTip = gitRun(repoDir, ["rev-parse", targetRef]).trim();
   const branchNames = Array.from({ length: branches }, (_, i) => `fleet/b${String(i).padStart(3, "0")}`);
-  const tipShas = branchNames.map((b) => gitRun(repoDir, ["rev-parse", b]).trim());
+  const [startTip, ...tipShas] = revParse(repoDir, [targetRef, ...branchNames]);
+  let currentTip = startTip;
 
   const cpuBefore = cpuMicros();
   const t0 = process.hrtime.bigint();
@@ -592,13 +623,14 @@ export function runWorktreeManagerLanding(repoDir, branches, targetBranch, toolI
 
     if (toolId === "wt") {
       // Probe `wt` worktree listing once, then execute `wt merge` per branch.
-      const listRes = spawnSync("wt", ["list"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+      const wt = worktrunkBin();
+      const listRes = spawnSync(wt, ["list"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
       if (listRes.error) throw listRes.error;
       setupSteps += 1;
 
       for (const branch of branchNames) {
         const mergeRes = spawnSync(
-          "wt",
+          wt,
           ["merge", targetBranch, "--branch", branch, "--no-verify"],
           { cwd: scratchRepo, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, env: toolEnv },
         );
@@ -850,8 +882,8 @@ export function main(argv) {
         diskSamples.push(res.disk_bytes);
         lastResult = res;
       }
+      if (!lastResult) throw new Error(`--rounds must be at least 1, got ${opts.rounds}`);
 
-      if (!lastResult) throw new Error(`--rounds must be at least 1: no measured round for ${scale} branches`);
       const sum = summarizeNs(samplesNs);
       const medianOf = (/** @type {number[]} */ arr) => [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)];
       rows[`competitor_${toolSlug}_${scale}_branches`] = {
@@ -938,5 +970,8 @@ export function main(argv) {
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
 if (invokedPath === fileURLToPath(import.meta.url)) {
+  console.error(
+    "bench-fleet-competitor: deprecated — prefer `cargo bench --manifest-path src-tauri/Cargo.toml --bench fleet_coordination -- --competitor <git-town|wt|gtr|plain-git|auto>` for zero-wrapper-overhead Rust telemetry.",
+  );
   process.exitCode = main(process.argv.slice(2));
 }

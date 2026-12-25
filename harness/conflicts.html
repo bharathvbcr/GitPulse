@@ -68,7 +68,7 @@ const makeSnapshot=(repo,file)=>{
  return {file_path:file,revision:repo+JSON.stringify(document),operation:"fixture-merge",document,stages:sides,reason:null,worktree_mode:"100644"};
 };
 // Pure-ODB proposals: parsed hunks, a side Git left behind, an unshown binary, a deleted side and CRLF text.
-let delayedBuild=null;const landRequests=[];
+let delayedBuild=null,delayedLanding=null;const landRequests=[];
 const proposalStage=(stage,text,mode="100644")=>({stage,mode,oid:`stage-${stage}`,size:text?.length??9,text});
 const proposalFile=(path,state,text,{document=null,stages=[]}={})=>({file_path:path,
  key:{path,base_oid:"stage-1",ours_oid:"stage-2",theirs_oid:"stage-3",base_mode:"100644",ours_mode:"100644",theirs_mode:"100644"},
@@ -104,8 +104,7 @@ const fixture={
  cmd_load_conflict_proposal:a=>structuredClone(proposals[a.proposalRef]),
  cmd_build_resolved_proposal_tree:a=>{const tree=proposalTree(a.request);if(delayedBuild){const callback=delayedBuild;delayedBuild=null;return new Promise(resolve=>callback(()=>resolve(tree)));}return tree;},
  // Real IPC serializes, so the recorded request is what the backend would read.
- cmd_land_resolved_proposal:a=>{landRequests.push(JSON.parse(JSON.stringify(a.request)));return {proposal_ref:a.request.proposal_ref,target_branch:a.request.target_branch,source_commit_oid:"s",tree_oid:"t",verified_tree_oid:"t",landed_oid:"landed-oid",green_ref_advanced:true,green_ref_note:null,checkout_advanced:false,checkout_note:null,proposal_dropped:true,proposes:true};},
- cmd_non_standard_ref_inventory:()=>({total_refs:0,namespaces:[]}),
+ cmd_land_resolved_proposal:async a=>{landRequests.push(JSON.parse(JSON.stringify(a.request)));if(delayedLanding){const callback=delayedLanding;delayedLanding=null;await new Promise(callback);}return {proposal_ref:a.request.proposal_ref,target_branch:a.request.target_branch,source_commit_oid:"s",tree_oid:"t",verified_tree_oid:"t",landed_oid:"landed-oid",green_ref_advanced:true,green_ref_note:null,checkout_advanced:false,checkout_note:null,proposal_dropped:true,proposes:true};},
  cmd_ledger_tail:()=>[],cmd_grants_view:()=>({available:false,path:"",grants:[],error:""}),
  cmd_collision_risk:()=>({ok:true,error:"",overlapping_files:0,worktrees_involved:0,scanned_worktrees:0,unscanned_worktrees:0,failed_worktrees:0,truncated:false,items:[],shared_worktree_files:0,sessions_ok:true,sessions_error:"",shared_worktrees:[]}),
  cmd_devcouncil_init:()=>({repo:"/fixture",state_dir:"/fixture/.devmap",exclude:{status:"already_ignored",source:"harness"},workspace_registry:null,workspace_reason:null,skipped_untrusted:[],skipped_unavailable:[],devmap_available:false}),
@@ -407,6 +406,13 @@ if(params.has("check")){
   check("undo still works on restored edits",()=>box()==="one\nTHREE\n");
   await tap("proposal-verify-land-btn");
   check("restored edits land and are no longer unsaved",()=>landed().resolutions[0].choice.SessionChoice?.Content==="one\r\nTHREE\r\n"&&unsaved(third)==="");
+  let finishLanding;await loadProposal("crlf");await tap("proposal-choice-content");await typeAll("one\nLATE\n");
+  delayedLanding=resolve=>finishLanding=resolve;await tap("proposal-verify-land-btn");await waitFor(()=>finishLanding);
+  await unmount(editor);editor=mount(ConflictEditor,{target:root});await settle();
+  const whileLanding=unsaved(third);finishLanding();await settle();
+  check("an editor reopened during a landing learns that it landed",()=>whileLanding==="src/crlf.txt"&&unsaved(third)===""&&root.textContent.includes("landed-oid"));
+  await unmount(editor);editor=mount(ConflictEditor,{target:root});await settle();
+  check("edits that landed do not become unsaved again",()=>unsaved(third)===""&&!byId("proposal-progress-count"));
   await loadProposal("crlf");await tap("proposal-choice-content");await typeAll("one\nFOUR\n");
   const pending=unsaved(third);await tap("proposal-exit-btn");completePrompt(true);await settle();
   check("discarding proposal edits is no longer unsaved work",()=>pending==="src/crlf.txt"&&unsaved(third)==="");

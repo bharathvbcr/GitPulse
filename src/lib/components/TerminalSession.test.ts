@@ -121,26 +121,26 @@ describe("TerminalSession PTY contracts", () => {
   });
 
   it("switches xterm to the Unicode 11 width table where it builds the terminal, before anything is written", () => {
-    const ensureBody = source.slice(source.indexOf("function ensureTerm"), source.indexOf("function refitIfResized"));
+    const buildBody = source.slice(source.indexOf("function buildXterm"), source.indexOf("function ensureTerm"));
     expect(source.match(/new Unicode11Addon\(\)/g)?.length).toBe(1);
     expect(source.match(/unicode\.activeVersion = "11"/g)?.length).toBe(1);
-    const load = ensureBody.indexOf("created.loadAddon(new Unicode11Addon());");
-    const activate = ensureBody.indexOf('created.unicode.activeVersion = "11";');
+    const load = buildBody.indexOf("created.loadAddon(new Unicode11Addon());");
+    const activate = buildBody.indexOf('created.unicode.activeVersion = "11";');
     expect(load).toBeGreaterThan(-1);
     expect(activate).toBeGreaterThan(load);
     // Nothing is written, resized or opened before the table is active.
-    const firstUse = ensureBody.search(/created\.(write|input|open|resize)\(/);
+    const firstUse = buildBody.search(/created\.(write|input|open|resize)\(/);
     expect(firstUse === -1 || firstUse > activate).toBe(true);
   });
 
   it("builds its xterm options from the shared owners, not literals", () => {
-    const ensureBody = source.slice(
+    const buildBody = source.slice(
+      source.indexOf("function buildXterm"),
       source.indexOf("function ensureTerm"),
-      source.indexOf("function refitIfResized"),
     );
-    expect(ensureBody).toContain("scrollback: sessionScrollback()");
-    expect(ensureBody).toContain("...macOptionOptions(get(hostPlatform).os, get(interfaceStore).terminalOptionAsMeta)");
-    expect(ensureBody).not.toMatch(/scrollback:\s*\d/);
+    expect(buildBody).toContain("scrollback: sessionScrollback()");
+    expect(buildBody).toContain("...macOptionOptions(get(hostPlatform).os, get(interfaceStore).terminalOptionAsMeta)");
+    expect(buildBody).not.toMatch(/scrollback:\s*\d/);
   });
 
   it("releases scrollback only for an ended session that is off screen", () => {
@@ -155,13 +155,56 @@ describe("TerminalSession PTY contracts", () => {
     const onceGuard = source.indexOf("if (endedReleased) return;");
     expect(onceGuard).toBeGreaterThan(-1);
     expect(onceGuard).toBeLessThan(source.indexOf(releaseCall));
-    // The trim keeps the last screen. Replaying the tail on top of it would
-    // duplicate the transcript, so the write is gated on an empty viewport.
-    expect(source).toContain("if (retainedOutput().trim()) return;");
+    // The trim keeps the last screen, so a return that stopped at a
+    // non-empty viewport would throw the scrollback away. The hydrator
+    // resets and replays instead (snapshot, then host transcript, then tail).
+    expect(source).not.toContain("if (retainedOutput().trim()) return;");
+    expect(source).toContain("void endedHydrator.restore({");
+    expect(source).toContain("runId: linkedRunId");
+    expect(source).toContain("exitBanner: endedExitBanner");
+    expect(source).toContain("isActive: () => !disposed && exited && onscreen && term === current && nativeSessionId === sessionId");
     // A restart or resume reset the screen before `exited` went false; the
-    // ended tail must not be written into the new session.
-    expect(source).toContain("if (!exited) { forgetEndedTail(id); return; }");
-    expect(source).toContain('current.write(tail.replace(/\\r?\\n/g, "\\r\\n"))');
+    // old output must not be written into the new session, and an unmount
+    // must not let a late read write into a disposed terminal.
+    expect(source).toContain("if (!exited) { endedTrimmed = false; endedHydrator.clearForRestart(id); return; }");
+    expect(source).toContain("endedHydrator.clearForRestart(tabId);");
+    expect(source).toContain("endedHydrator.invalidate();");
+    // Clear Scrollback while the host read is still out: the read is
+    // abandoned before anything is cleared, so it cannot put the history back.
+    const clear = source.slice(source.indexOf("  export function clearScrollback() {"), source.indexOf("  function scrollToLatest() {"));
+    const abandoned = clear.indexOf("endedHydrator.invalidate();");
+    expect(abandoned).toBeGreaterThan(-1);
+    expect(abandoned).toBeLessThan(clear.indexOf("term?.clear();"));
+    // The replay is old output: it runs under the same `replaying` guard as
+    // a re-attached session's, so an OSC 52 or a frame probe in it is not
+    // done again, and xterm's replies to it are not sent anywhere.
+    expect(source).toContain("onReplay(active) { if (term === current) { replaying = active; endedReplaying = active; } },");
+    expect(source).toContain("if (endedReplaying && isTerminalReplyOnly(data)) return;");
+    // The replay resets xterm, which disposes its markers. What stands on
+    // them is cleared with it (as a restart does); only a host transcript,
+    // which carries OSC 133, rebuilds the blocks and decorations.
+    const onReset = source.slice(source.indexOf("        onReset() {"), source.indexOf("        onReplay(active)"));
+    for (const cleared of ["commandDecorations.clear();", "commandBlocks.clear();", "hasCompletedBlock = false;", "searchKey = null;"]) {
+      expect(onReset).toContain(cleared);
+    }
+    // Hidden again mid-read: the kept screen is not cached as the scrollback.
+    expect(source).toContain("if (!wasHydrating) {");
+    // The exit hook writes the last output and the banner in the task that
+    // sets `exited`, and xterm reads them later: the capture and the trim
+    // wait for that read, and are dropped when the tab came back, restarted
+    // or was torn down first.
+    const deferred = source.indexOf("afterPendingWrites(current, () => {");
+    expect(deferred).toBeGreaterThan(-1);
+    const staleGuard = source.indexOf("if (turn !== endedRelease || disposed || term !== current || !exited || onscreen) return;");
+    expect(staleGuard).toBeGreaterThan(deferred);
+    expect(source.indexOf("scrollbackSnapshots.capture(id,")).toBeGreaterThan(staleGuard);
+    expect(source.indexOf(releaseCall)).toBeGreaterThan(source.indexOf("rememberEndedTail(id, tail);"));
+    // A tab that came back before the trim still has its scrollback: no reset, no replay.
+    const untrimmed = source.indexOf("if (!endedTrimmed) return;");
+    expect(untrimmed).toBeGreaterThan(-1);
+    expect(untrimmed).toBeLessThan(source.indexOf("void endedHydrator.restore({"));
+    // An abandoned host read put nothing back, so the next return asks again.
+    expect(source).toContain('if (result.kind !== "aborted" && term === current) endedTrimmed = false;');
   });
 
   it("applies the Option-as-Meta setting to live sessions", () => {
@@ -423,8 +466,8 @@ describe("TerminalSession prompt box", () => {
   });
 
   it("sends through the session's own input path, then Return", () => {
-    expect(source).toContain("return insertChecked(body, { focus: false });");
-    expect(source).toContain('term.input("\\r", true);');
+    expect(source).toContain("return insertChecked(body, { focus: false, pasted: (end) => { pasted = end; } });");
+    expect(source).toContain('to.input("\\r", true);');
   });
 
   it("holds Send while the agent is asking a question, by hook attention or OSC status", () => {
@@ -435,8 +478,8 @@ describe("TerminalSession prompt box", () => {
   });
 
   it("sends Return only to the session that took the text", () => {
-    expect(source).toContain("target = { term, lifecycle };");
-    expect(source).toContain('if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";');
+    expect(source).toContain("target = { term: term ?? leaving, lifecycle };");
+    expect(source).toContain('if (lifecycle !== target.lifecycle || (to !== target.term && !changedEngine(target.term))) return "The session restarted before the prompt was submitted.";');
   });
 });
 
@@ -486,7 +529,8 @@ describe("TerminalSession GPU wiring", () => {
     expect(revealBody.indexOf('fitNow(cause);')).toBeGreaterThan(-1);
     expect(revealBody.indexOf('fitNow(cause);')).toBeLessThan(revealBody.indexOf('fits.settle(undefined, cause);'));
     expect(source).toContain("scrollbackSnapshots.capture(");
-    expect(source).toContain("scrollbackSnapshots.take(");
+    // The snapshot is taken back by the ended-tab hydrator on return.
+    expect(source).toContain("createEndedHydrator()");
   });
 });
 
@@ -652,6 +696,17 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain("terminal-copied-flash");
     expect(source).toContain("out:popoverExit");
     expect(source).toContain("takeInitialCommand()");
+    // Enter goes with a command Waylode was given, not with text read from a screen.
+    expect(source).toContain("if (trimmed) return { text: `${trimmed}\\n`, insert: false };");
+    expect(source).toContain("return insertCommand ? { text: insertCommand, insert: true } : null;");
+    // As a paste (planInsert), and to no pane that another one's Enter reaches.
+    expect(source).toContain('if (broadcasting) return "broadcast input was turned on";');
+    expect(source).toContain('if (!lifecycle?.write("")) return refused;');
+    expect(source).toContain("if (!term?.modes.bracketedPasteMode && !/^[ -~]*$/.test(text)) return ");
+    // With `pasted` given, insertChecked does not type what could not be pasted.
+    expect(source).toContain("return insertChecked(text, { focus: false, pasted });");
+    expect(source).toContain('return typeRaw(text) ? null : "That session took no input.";');
+    expect(source.match(/onInsertInNewShell\(/g)).toEqual(source.match(/onInsertInNewShell\(plan\.text, /g)?.map(() => "onInsertInNewShell("));
   });
 
   it("offers HTML preview and code+preview actions when right-clicking an HTML link, bare HTML cell token, or selected HTML path", () => {
@@ -958,6 +1013,39 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
         { os: "macos", canSplit: true },
       ),
     ).toBe("/etc/passwd is a protected system path.");
+  });
+});
+
+describe("TerminalSession context-menu paste", () => {
+  const start = source.indexOf("async function pasteFromContextMenu()");
+  const body = source.slice(start, source.indexOf("export async function exportOutput()", start));
+
+  it("takes the confirm-guarded paste path, not the app's own insert", async () => {
+    expect(start).toBeGreaterThan(-1);
+    expect(body).toContain("guardedPaste(read.text, current);");
+    expect(body).not.toContain("insertText(");
+    expect(body).not.toContain("insertChecked(");
+    // The one guarded path is the DOM paste event's, shared rather than copied.
+    expect(source).toContain("guardedPaste = pastePlainText;");
+    expect(source.match(/planPaste\(/g)).toHaveLength(1);
+
+    // What the insert path does with the same clipboard text: it refuses one
+    // line carrying ESC and ^C, and several lines for a shell outside
+    // bracketed paste, without a word. The paste path asks instead.
+    const { planInsert, planPaste } = await import("../terminal/pasteGuard");
+    const controls = "echo hi\x1b[2J\x03";
+    expect(planInsert(controls, { bracketed: true, shell: true }).kind).toBe("refuse");
+    expect(planPaste(controls, true).question?.title).toBe("Paste text with control characters?");
+    const lines = "make clean\nmake install";
+    expect(planInsert(lines, { bracketed: false, shell: true }).kind).toBe("refuse");
+    expect(planPaste(lines, false).question?.title).toBe("Paste 2 lines?");
+  });
+
+  it("says why nothing was pasted instead of doing nothing", () => {
+    expect(body).toContain('if (disposed || exited) warning = "That session has ended.";');
+    expect(body).toContain('else if (!current || !guardedPaste) warning = "That session is not ready for input yet.";');
+    expect(body).toContain("Clipboard paste is unavailable in this environment.");
+    expect(body).toContain("Couldn't read clipboard for paste.");
   });
 });
 

@@ -35,10 +35,38 @@ function readUtf8(filePath) {
 }
 
 /**
+ * @typedef {{
+ *   repo: string,
+ *   published_tag: string | null,
+ *   target_tag: string,
+ *   published_installers_available: boolean,
+ *   published_assets_complete: boolean,
+ * }} RepoEntry
+ * @typedef {{ has_replace_directives: boolean, note: string }} GoModFacts
+ * @typedef {{
+ *   DevCouncil: RepoEntry & { go_mod: GoModFacts },
+ *   Manvi: RepoEntry & { go_mod: GoModFacts },
+ *   GitPulse: RepoEntry & { published_platforms: string[], target_platforms: string[] },
+ *   Jarvis: RepoEntry,
+ * }} StackRepos
+ * @typedef {{
+ *   devmap_store_current: number,
+ *   min_reader_schema_version: number,
+ *   extraction_schema_version: string,
+ *   dc_store_schema: number,
+ *   workbench_schema: number,
+ *   host_contract_version: number,
+ *   dc_verify_schema: number,
+ * }} StackSchemas
+ * @typedef {{ train: unknown, schemaVersions: unknown, schemas: StackSchemas, repos: StackRepos, resolvedSchemas: unknown }} StackManifest
+ */
+
+/**
  * Load and cross-validate `protocols/release-train/v1.json` and
  * `protocols/schema-versions/v1.json` from `manifestRoot`.
  *
  * @param {string} [manifestRoot]
+ * @returns {StackManifest}
  */
 export function loadStackManifest(manifestRoot = DEFAULT_ROOT) {
   const trainPath = path.join(manifestRoot, "protocols/release-train/v1.json");
@@ -61,7 +89,7 @@ export function loadStackManifest(manifestRoot = DEFAULT_ROOT) {
   return {
     train,
     schemaVersions,
-    schemas: check.expectedSchemas,
+    schemas: /** @type {StackSchemas} */ (check.expectedSchemas),
     repos: train.repositories,
     resolvedSchemas: check.resolvedSchemas,
   };
@@ -70,8 +98,6 @@ export function loadStackManifest(manifestRoot = DEFAULT_ROOT) {
 /**
  * Auto-detect which of the four stack repositories lives at `root`.
  */
-/** @typedef {ReturnType<typeof loadStackManifest>} StackManifest */
-
 export function detectRepoName(root = DEFAULT_ROOT) {
   if (fs.existsSync(path.join(root, "backend/go_orchestrator/cmd/devcouncil/main.go"))) {
     return "DevCouncil";
@@ -298,7 +324,7 @@ function renderGitpulseReadmeReleaseStatus(manifest) {
 }
 
 /** @param {StackManifest} manifest */
-function renderGitpulseReadmeManviInstall(manifest) {
+function renderGitpulseBuildManviInstall(manifest) {
   const manvi = manifest.repos.Manvi;
   return [
     `4. Install Manvi (\`manvi\` policy harness, workbench host, and managed agent runner):`,
@@ -447,13 +473,30 @@ export function getTargetsForRepo(repoName, manifest) {
           sections: [
             ["gitpulse-readme-download-link", renderGitpulseReadmeDownloadLink(manifest)],
             ["gitpulse-readme-release-status", renderGitpulseReadmeReleaseStatus(manifest)],
-            ["gitpulse-readme-manvi-install", renderGitpulseReadmeManviInstall(manifest)],
           ],
+        },
+        {
+          relPath: "docs/BUILD_FROM_SOURCE.md",
+          style: "html",
+          sections: [["gitpulse-build-manvi-install", renderGitpulseBuildManviInstall(manifest)]],
         },
         {
           relPath: "docs/INSTALLATION.md",
           style: "html",
-          sections: [["gitpulse-install-schema-compat", renderGitpulseInstallSchemaCompat(manifest)]],
+          sections: [
+            ["gitpulse-install-release-status", renderGitpulseReadmeReleaseStatus(manifest)],
+            ["gitpulse-install-schema-compat", renderGitpulseInstallSchemaCompat(manifest)],
+          ],
+        },
+        {
+          relPath: "docs/README.md",
+          style: "html",
+          sections: [["gitpulse-docs-download-link", renderGitpulseReadmeDownloadLink(manifest)]],
+        },
+        {
+          relPath: "wiki/Installation.md",
+          style: "html",
+          sections: [["gitpulse-wiki-release-status", renderGitpulseReadmeReleaseStatus(manifest)]],
         },
         {
           relPath: "contracts/lease.schema.md",
@@ -591,23 +634,26 @@ export function checkStaleClaims(repoName, root, manifest) {
       }
     }
   } else if (repoName === "GitPulse") {
-    const readme = readIfExists("README.md");
-    if (readme) {
-      if (gp.published_tag !== gp.target_tag && readme.includes(`/releases/tag/${gp.target_tag}`)) {
+    for (const rel of ["README.md", "docs/README.md", "docs/INSTALLATION.md", "wiki/Installation.md"]) {
+      const page = readIfExists(rel);
+      if (page && gp.published_tag !== gp.target_tag && page.includes(`/releases/tag/${gp.target_tag}`)) {
         issues.push(
-          `README.md: links to unpublished release tag ${gp.target_tag} (latest published tag is ${gp.published_tag})`,
+          `${rel}: links to unpublished release tag ${gp.target_tag} (latest published tag is ${gp.published_tag})`,
         );
       }
+    }
+    const build = readIfExists("docs/BUILD_FROM_SOURCE.md");
+    if (build) {
       if (!manvi.go_mod.has_replace_directives) {
-        if (/fails for the same `replace` reason/.test(readme)) {
+        if (/fails for the same `replace` reason/.test(build)) {
           issues.push(
-            `README.md: falsely claims Manvi/manvi/go.mod has replace directives (manvi/go.mod uses pinned pseudo-versions with zero replace directives)`,
+            `docs/BUILD_FROM_SOURCE.md: falsely claims Manvi/manvi/go.mod has replace directives (manvi/go.mod uses pinned pseudo-versions with zero replace directives)`,
           );
         }
       }
-      if (dc.go_mod.has_replace_directives && !/go install …@latest` fails here because the module has a `replace` line/.test(readme)) {
+      if (dc.go_mod.has_replace_directives && !/go install …@latest` fails here because the module has a `replace` line/.test(build)) {
         issues.push(
-          `README.md: missing required note on DevCouncil's local gusset replace directive in backend/go_orchestrator/go.mod`,
+          `docs/BUILD_FROM_SOURCE.md: missing required note on DevCouncil's local gusset replace directive in backend/go_orchestrator/go.mod`,
         );
       }
     }
@@ -686,7 +732,9 @@ export function checkStaleClaims(repoName, root, manifest) {
   return issues;
 }
 
-/** @param {{ root?: string, manifestRoot?: string, repoName?: string }} [options] */
+/**
+ * @param {{ root?: string, manifestRoot?: string, repoName?: string }} [options]
+ */
 export function renderStackDocsForRoot({
   root = DEFAULT_ROOT,
   manifestRoot = root,

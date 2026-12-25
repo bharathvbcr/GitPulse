@@ -103,10 +103,12 @@ At 1,000 highlighted results the UI reports **1000+ matches**, not an exact tota
 Use **Latest output** to return from scrollback. Scrolling back while a session
 prints keeps your place; the view does not return to the bottom until you press
 **Latest output** or type. A mouse-wheel notch glides over about 150 ms instead of
-jumping several rows at once (**Settings → Appearance → Smooth mouse-wheel
-scrolling in terminals**, on by default; a system "reduce motion" setting turns it
-off). A trackpad always scrolls directly, and a program that has turned on mouse
-reporting keeps the wheel. **Clear scrollback** retains the
+jumping several rows at once, and with a wheel or a trackpad the text moves by
+pixels rather than whole rows, coming to rest on a whole row (**Settings →
+Appearance → Smooth mouse-wheel scrolling in terminals** turns off both; on by
+default; a system "reduce motion" setting turns them off too). A trackpad scrolls
+directly, without the glide. Full-screen programs, and programs that have turned on
+mouse reporting, keep the wheel and are never shifted. **Clear scrollback** retains the
 current prompt and session. Text-size controls in the footer change that terminal
 from 10px to 24px; click the size to reset it to 12px. The chosen size becomes the
 default for future sessions. The new-session launcher and dock height are also
@@ -252,7 +254,7 @@ prompt.
 - **Select-to-Copy (`terminalCopyOnSelect`):** Enabled by default (`true`), copying non-whitespace selections on pointer release (or double/triple-click / Select All) without spamming the clipboard mid-drag. Toggleable in Settings -> Appearance -> Terminal, tab options, and the viewport context menu.
 - **Normalized copy & empty-selection guard:** Trailing padding before newlines and at selection end is stripped; `Copy` with no selection preserves the existing clipboard instead of overwriting it with empty text.
 - **OSC 52 (write-only):** Programs running inside the PTY can write UTF-8 text to the clipboard via `OSC 52` (capped at ~1 MiB UTF-8); clipboard read queries (`?`) are ignored.
-- **Command blocks & viewport context menu:** Right-click on the terminal canvas (or hold `Shift`/`Alt` in mouse-tracking TUI apps) opens Copy, Copy as Markdown, Paste, Last Command / Output, Run in New Split Shell, and Send to Agent actions. Completed `OSC 133` command blocks also show inline `Copy` (`Shift+Click` includes `$ command`) and `↻ Shell` buttons in the gutter badge, and successful copies flash briefly in the fixed-height status row.
+- **Command blocks & viewport context menu:** Right-click on the terminal canvas (or hold `Shift`/`Alt` in mouse-tracking TUI apps) opens Copy, Copy as Markdown, Paste, Last Command / Output, Insert into New Split Shell (one line, which you read and send with Enter), and Send to Agent actions. Completed `OSC 133` command blocks also show inline `Copy` (`Shift+Click` includes `$ command`) and `↻ Shell` buttons in the gutter badge, and successful copies flash briefly in the fixed-height status row.
 - **Agent shell execution & opt-in shell reads:** Both MCP callers (`waylode_terminal_exec`, `waylode_terminal_spawn`, `waylode_terminal_list`, `waylode_terminal_wait`, `waylode_terminal_read`, `waylode_terminal_send`, `waylode_terminal_close`, `waylode_terminal_open_file` — legacy `gitpulse_terminal_*` names also accepted) and `waylode-hook term` support caller-scoped standalone multi-shell orchestration as well as in-PTY `WAYLODE_TERMINAL_SESSION` + `WAYLODE_SESSION_TOKEN` (legacy `GITPULSE_*` fallbacks) callers. `waylode_terminal_spawn` accepts optional `model`, `mode` (`inspect`, `ask`, `edit`, `auto_review`, `preapproved` — `bypass` is never selectable over MCP), and `settings` (a repo-relative JSON settings path ≤ 64 KiB for `claude`/`agy`, refusing `permissions.defaultMode: "bypassPermissions"` or `disableAllHooks: true`) for agent children rather than hand-typed shell commands. When a spawned child raises a permission prompt (`permission_prompt` hook report via `note_prompt_notice`, or an `agy` dialog detected off screen), `waylode_terminal_wait` wakes with `matched_reason: "needs_input"` and surfaces `agent_prompt` so the caller can name the tab instead of guessing consent. `waylode_terminal_read` supports up to `1000` lines (`64 KiB`), `offset_lines` paging over `2000`-row scrollback, `grep`, and `last_command_only`. Enabling `allow_agent_shell_reads` in Settings -> Agents grants read-only `list(include_repo_shells=true)` / `wait` / `read` access (`owned: false`) to user `"shell"` tabs while keeping `send`, `close`, and targeted `exec` strictly scoped to caller-spawned shells. Port probing (`cmd_terminal_listening_ports`) excludes ports opened directly by an agent CLI (`agy`, `claude`, `codex`, `grok`, `manvi`), while stopping agent ownership at interactive/command shells (`SHELL_PROCESS_NAMES`) so dev servers started by an agent's shell tool remain visible.
 
 Holding the new/close shortcut does not repeatedly create or terminate shells.
@@ -260,17 +262,23 @@ IME composition and the shell's ordinary Ctrl+F binding are preserved.
 
 ## Browser sessions
 
-On macOS, **Browser** is also a session type: a tab that shows a local dev
-server's page, for looking at the UI you (or an agent) are building next to its
-terminal. Choose it in **New session type** and press **+**, use **New browser**
+On macOS, **Browser** is also a session type: a tab that shows a web page, for
+looking at the UI you (or an agent) are building next to its terminal, or at the
+documentation for it. Choose it in **New session type** and press **+**, use **New browser**
 in an empty dock, or run *New Browser Session* from the command palette. Type an
-address — `localhost:5173`, a bare port such as `3000`, or a full
-`http://127.0.0.1:8080/` URL — and press **Open**; **Back**, **Forward** and
+address — `localhost:5173`, a bare port such as `3000`, a website such as
+`example.com` (taken as `https://`), or a full URL — and press **Open**; **Back**, **Forward** and
 **Reload** sit beside it, and the page's title names the tab.
 
-- **Local addresses only.** Anything that is not `localhost`, `127.0.0.0/8` or
-  `::1` is refused, including a remote frame inside a local page, and the
-  session says which address it blocked.
+- **Any website, or local addresses only.** Any `http` or `https` address opens.
+  Turn on **Settings → Terminal → Browser → Only open local addresses** to refuse
+  anything that is not `localhost`, `127.0.0.0/8` or `::1`, including a remote
+  frame inside a local page; the session says which address it blocked. The
+  setting is on every plan and applies to the next
+  page loaded.
+- **What a website cannot do here.** Links that open a new window, downloads, and
+  the camera and microphone are refused, and sign-ins are gone when the session
+  closes. Use **↗** for those.
 - **No access to Waylode.** The page runs in its own webview with no route to
   Waylode's commands and its own non-persistent storage
   ([Security](SECURITY.md#browser-sessions-pages-with-no-route-to-waylode)).
@@ -301,8 +309,9 @@ address — `localhost:5173`, a bare port such as `3000`, or a full
   read for addresses. A server outside the terminal's processes (a container,
   a tmux server) gets no chip; type its address instead.
 - **Nothing answering is said.** A page opened or loaded at an address nothing
-  listens on says so instead of staying blank (the web view reports no failed
-  load, so the session checks the port first); **Try again** (or **Reload**)
+  listens on, or a website whose name is not found, says so instead of staying
+  blank (the web view reports no failed load, so the session checks first; a
+  website that takes over 2 seconds to check is simply loaded); **Try again** (or **Reload**)
   loads the address again once the server is up. A server that answers with an error page shows
   that page.
 - **Agents can open one.** An agent calls the `waylode_browser_open` (legacy alias `gitpulse_browser_open`) MCP tool
@@ -311,7 +320,7 @@ address — `localhost:5173`, a bare port such as `3000`, or a full
   reloading, a session already on that address, so an agent that edits and
   asks again shows the change. Requests from several agents wait their turn,
   and one that cannot be carried out is shown as a notice. The tool only
-  opens pages: an agent cannot read, drive or close them.
+  opens pages: an agent cannot read, drive or close them. Agents open local addresses only; open any other page yourself.
 - **Keys go to the page while it has focus,** so the dock's shortcuts work again
   once you click the address bar or the tab strip.
 - A browser tab runs no process: it does not count against the terminal session
@@ -382,8 +391,12 @@ opens near the end rather than refusing. The request is dropped if nothing
 collects it within 30 seconds, so it cannot fire later when the same file is
 opened for an unrelated reason.
 
-Hyperlinks a program embeds itself (OSC 8) obey the same allowlist, checked
-against the escape sequence's target rather than its display text.
+The status row names where the link under the pointer goes. Hyperlinks a program
+embeds itself (OSC 8), whose text can say anything, are named there too. A web address
+is named as the browser reads it, with letters that only look like others spelled out
+(`xn--`), and the end of its host is always in sight. They obey
+the same allowlist, checked against the escape sequence's target rather than its
+display text.
 
 ## Checking how the wheel is read
 
@@ -430,6 +443,175 @@ on. The cost is that a layout which types a character with Option (for example
 **Settings → Appearance → Option as Meta in terminals** turns it off, for that
 trade-off. The change applies to terminals already open. The setting is not
 shown, and does nothing, off macOS.
+
+## The two engines
+
+A terminal runs on the Rust engine (`crates/waylode-term`, compiled to
+WebAssembly) by default. A worker (`src/lib/terminal/rust/worker.ts`) parses the
+output, keeps the history and draws with WebGL2 on an `OffscreenCanvas`, for four
+terminals at most: Chromium and WebKit let a worker have four WebGL contexts, and
+a fifth would take the first one's away. `connection.ts` starts another worker for
+the next. A place is given once in a worker's life, because WebKit goes on counting the
+context of a terminal that is closed; a worker whose four are used up ends with its
+last terminal. The page forwards keys, pointer and output
+(`rustTerminal.ts`) and mirrors what the rest of the app reads. xterm.js is the
+standard engine, and the one a terminal gets when
+
+- **Settings → Appearance → Rust terminal engine** is off (it applies to
+  terminals opened afterwards);
+- the screen-reader tree is on, or GPU terminal rendering is off. Both also move
+  terminals that are already open;
+- the web view has no worker, `OffscreenCanvas` or WebGL2 inside one;
+- the browser would draw WebGL without a graphics card, as on some virtual machines
+  and remote desktops, or with a driver it blocks. Chromium says so when it is asked,
+  WebKit does not;
+- the engine failed.
+
+The same settings row says how many open terminals each engine draws and why Rust
+was given up. **Copy report** in Diagnostics has the same line, and no terminal
+content. `data-engine` on
+`[data-terminal-session]` names the engine of one terminal.
+
+**When the engine fails.** An engine that can still answer hands over its screen
+and whole history. One that crashed cannot, nor one that stopped answering. The
+page asks each worker once a second while it is used (`answerWatch.ts`), and counts
+only silence while the window is visible and the page itself is running. A worker
+that is given up takes its own terminals with it; the others go on, and a terminal
+opened later gets another worker. After three that failed, or if none ever ran,
+terminals opened later get xterm.js until the window is reloaded:
+
+- never a word since it was started: given up after 4 seconds. Nothing is lost;
+- silent for 3 seconds after it had worked: the terminal says so and offers
+  **Switch engine**. A terminal opened meanwhile gets another worker;
+- silent for 15 seconds: given up.
+
+A terminal whose WebGL context is taken away and does not come back within 5 seconds
+of being shown hands over as well, with its screen, history and input.
+
+After a crash or silence the view detaches and attaches again, and the terminal host replays what it
+keeps, the newest 512 KiB of output. Older history is gone. Two sessions get
+nothing back, and the terminal says that earlier output is gone: one that has
+ended, which the host has forgotten, and one on a runner
+(`attach_remote_ptyd_session`), which the local host does not hold. The remote one
+is not detached: it stays connected and what it prints next is shown. The program
+is not told, and nothing is typed at it. A note in the terminal says that the engine
+stopped, and how many keystrokes and pastes may not have reached the program:
+every one is numbered and answered, and none is sent a second time. Clipboard writes
+(OSC 52) and frame probes (OSC 7700) in replayed output, here and after a reload,
+are not done again, except in the Rust engine in an update the replay ends in the
+middle of. A trap in the WebAssembly module gives up every terminal of that worker,
+because the module's stack is not unwound by one.
+
+**What one terminal may cost the others.** Up to four share a worker and the module's
+memory. Output that asks for much work, such as a character repeated over the whole
+screen, is taken in steps, and keys, pastes and the other terminals have their turn
+in between; what depends on all output (reading rows,
+finding, resizing) waits. A link address with its name may have 8 KiB; text with a
+longer one is printed without the link. Rows are read in answers of about 4 MiB, each
+address once. Of a terminal handed over at most 32 MiB are kept, 8 MiB of it links;
+the oldest rows, and before them the oldest links, are left out. The rows on screen
+are always kept: their number is the window's, not the program's.
+
+Not yet bounded, or not yet told (known limits):
+
+- Scrolling by many rows at once (`ESC[99S`), inserting and deleting lines, and line
+  feeds on a coloured background do not count as much work. By reading the code, 64 KiB
+  of them take about 0.1 s in one step.
+- Resizing, finding and restarting a terminal wait until the output that arrived
+  before them is taken.
+- If you had scrolled up before a full-screen program opened, its end brings you back to
+  the same rows. Not so if meanwhile the width changed: then you are as far from the bottom
+  as before. And you are at the bottom, although the history is still there, if the width
+  changed and changed back, if you used **Clear**, or if the window became lower while the
+  history was full.
+- The line the cursor is on is not wrapped anew, as in xterm.js. If it is a very long one
+  and you read far up in it, making the window narrower can move you towards the bottom.
+- A prompt of one line from the composer is not followed like a paste: if the engine
+  dies in that moment, Return may reach the program without the text.
+- If you switch the engine yourself and the old one does not hand over its screen
+  within 3 seconds, older output may be gone without a note that says so.
+
+**A paste is planned for what the page knows** about the program's bracketed-paste
+mode, and the worker may have read on since. The paste carries what was assumed; if
+that is no longer so, nothing is sent, and it is planned, and asked about, again.
+
+**The module is committed** (`src/lib/terminal/rust/waylode_term.wasm`), so
+building the app needs no WebAssembly toolchain. `bun run build:term-wasm` builds
+it. `bun run check:term-wasm` compares a hash of its sources with the one recorded
+at the build; with `--rebuild` it builds the module again and compares the bytes,
+which CI does on macOS.
+
+**The page's `script-src 'self'` stays as it is.** It refuses WebAssembly in the
+page. The worker's script is a response of its own, without that policy, and may
+compile it. That was checked in WKWebView on macOS, not yet in WebKitGTK or
+WebView2. `scripts/terminal-worker-csp-contract.test.ts` fails if the vendored
+framework starts to send the policy with scripts; if a web view refuses anyway,
+the refusal is the fallback reason.
+
+### Known differences from xterm.js
+
+- Alt+click does not move the shell's cursor to the pointer.
+- On Linux, a middle click does not paste the primary selection.
+- The number of matches in Find is counted when you search or step, and does not
+  follow output that arrives afterwards.
+- A tab whose session has ended keeps its own history; the picture that is saved for
+  an ended tab under xterm.js is not used.
+- The screen-reader tree is xterm.js's: turning it on moves terminals to that engine.
+- Links longer than 8 KiB are plain text.
+- If you have scrolled up and the width changes, the text you were reading stays at the
+  top. xterm.js keeps the number of the row, and the text moves when lines above it wrap
+  anew.
+- In both engines an agent that redraws a picture taller than the window can leave a copy of its upper part in
+  the history after a resize. The terminal cannot tell those rows from output
+
+### A prompt after a resize
+
+On a new width a shell draws its prompt and the typed text again. It goes up as many rows as they took at the
+old width, which the terminal has laid out anew by then. In both engines those first moves count the old rows, so
+the new prompt covers the first copy: in bash, zsh and fish, also with a text of several lines, and without cutting
+what other programs printed. This needs the shell integration, whose mark says that a prompt is open.
+
+What remains:
+
+- If the width changes again before a slow shell has answered the last change, its late answer can leave a copy.
+  The app sends a drag's last size only, so this takes a shell that is slower than your next drag
+- After a background job has printed into the prompt, the shell starts its prompt anew below that, as in any terminal
+
+### Comparing the engines
+
+`node scripts/terminal-engines-bench.mjs` runs both in Chrome and WebKit, in turns,
+and prints the delay of a typed letter, the longest time the picture stood still in
+a scroll, and how even the movement is, with the spread and the number of rounds
+each engine won. It prints nothing on a busy machine. The keyboard, the compositor
+and the display are not in these times; `scripts/terminal-motion-bench.swift` films
+windows and has the last two, and with `--keys` the time from a key to its letter
+on the display. Numbers are in [PERFORMANCE.md](PERFORMANCE.md).
+
+### Looking at it by hand
+
+What the automated checks cannot judge is how it feels. In the app, with
+**Settings → Appearance → Rust terminal engine** open once to see that the
+terminals are "on the Rust engine":
+
+1. `seq 1 20000`, then scroll with the trackpad: slowly, fast, and letting it
+   coast to a stop. Text moves by pixels, never by jumps of a row, and does not
+   shake when it stops.
+2. The same while `while true; do date; sleep 0.05; done` runs. The rows you read
+   stay where they are. Type a letter: the view returns to the prompt.
+3. Work in Claude Code or Codex for a few minutes. No flicker, no half-drawn
+   frame, no blank pane; typing shows at once while it streams.
+4. `vim` or `less` on a long file: scrolling, a mouse click, leaving it brings the
+   shell's screen back.
+5. Drag the window's edge and a split's divider: lines rewrap without a blank frame.
+6. Cmd+F for a word far up; open a link and a `path:line`; double-click a word and
+   copy it; paste several lines.
+7. Any input method you use, and accents (Option+E, E) with **Option as Meta** off.
+8. Reload the window: the tab in front still has its output.
+
+Then switch the setting off and open a new terminal to compare with the standard
+engine.
+
+The rest of this page describes xterm.js where it names it.
 
 ## GPU rendering
 
@@ -500,7 +682,9 @@ A dropped frame is one longer than 1.5× `period`, or 1.5× the run's median
 when no period is given. `scripts/tui-redraw-bench.mjs` uses the probe. It
 reveals the page's frame timing only, stops itself after 120 s, and its
 sequences draw nothing. The answer is classed as a terminal reply, so it
-never counts as the reader answering an agent.
+never counts as the reader answering an agent. A probe in replayed output is not
+answered. In new output it is, so a file you print can have an answer typed for
+it: always in this format, without a Return, and without text the file could choose.
 
 ## Screen reader support
 

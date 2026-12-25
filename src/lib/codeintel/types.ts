@@ -138,6 +138,10 @@ export interface CodeintelStatus {
   total_symbols?: number | null;
   total_edges?: number | null;
   reason?: string | null;
+  /** `schema_mismatch` when the map is in a format this build does not read. */
+  index_state?: string | null;
+  /** What rebuilds it; absent when a rebuild is not the remedy (a newer map). */
+  recovery_command?: string | null;
 }
 
 function optionalBoolean(value: unknown): boolean | null | undefined {
@@ -459,6 +463,8 @@ export function parseCodeintelStatus(
     total_symbols: optionalFiniteNumber(value.total_symbols),
     total_edges: optionalFiniteNumber(value.total_edges),
     reason: boundReason(optionalString(value.reason)),
+    index_state: optionalString(value.index_state),
+    recovery_command: optionalString(value.recovery_command),
   };
 }
 
@@ -1211,6 +1217,8 @@ export interface CodeintelSuspectScope {
   since: string;
   cone_size: number;
   blamed_symbols: number;
+  /** Exact qualified symbol ID(s) or file node(s) analyzed. */
+  resolved_targets?: string[];
   refusals: string[];
 }
 
@@ -1254,6 +1262,9 @@ export function parseSuspectsPayload(
       since: typeof raw.since === "string" ? raw.since : "",
       cone_size: count("cone_size"),
       blamed_symbols: count("blamed_symbols"),
+      resolved_targets: Array.isArray(raw.resolved_targets)
+        ? raw.resolved_targets.filter((t): t is string => typeof t === "string")
+        : [],
       refusals: Array.isArray(raw.refusals)
         ? raw.refusals.filter((r): r is string => typeof r === "string")
         : [],

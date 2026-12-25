@@ -421,6 +421,9 @@ pub fn read_repo_source(root: Option<&Path>, path: &str, limit: u64) -> io::Resu
     if !resolved.starts_with(&root) {
         return Err(refused("source resolves outside the repository"));
     }
+    if names_a_database(&resolved) {
+        return Err(refused("a SQLite database is not source"));
+    }
     let limit = limit.min(crate::MAX_SOURCE_BYTES);
     let mut file = SafeFile::open(&resolved, Access::Read, Creation::Never)?;
     if file.metadata()?.len() > limit {
@@ -430,6 +433,25 @@ pub fn read_repo_source(root: Option<&Path>, path: &str, limit: u64) -> io::Resu
         ));
     }
     file.read_text(limit)
+}
+
+/// Whether `path` is named like a SQLite database or one of its WAL files.
+///
+/// Such a file may be the store this process is answering from, and a caller
+/// can name it as if it were source. Opening it and closing it again would drop
+/// the store's locks (see [`inspect_regular`]), so it is refused by name.
+fn names_a_database(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let database = name
+        .strip_suffix("-shm")
+        .or_else(|| name.strip_suffix("-wal"))
+        .unwrap_or(&name);
+    [".sqlite", ".sqlite3", ".db"]
+        .iter()
+        .any(|extension| database.ends_with(extension))
 }
 
 impl Deref for SafeFile {
@@ -660,6 +682,62 @@ impl EntryStatus {
         // SAFETY: geteuid has no preconditions.
         self.uid == unsafe { libc::geteuid() }
     }
+
+    /// Whether both name one file with one owner and link count. Size, time and
+    /// mode may differ: a live database changes under its readers.
+    #[cfg(unix)]
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        (self.dev, self.ino, self.uid, self.links) == (other.dev, other.ino, other.uid, other.links)
+    }
+}
+
+/// Add the owner-write bit to `path`, which [`inspect_regular`] reported as
+/// `expected`, without opening it: see there for why a live SQLite file must
+/// not be opened and closed.
+///
+/// Only the current user's own file, reached without following a link. A name
+/// that is another file before or after the change is refused; changing the name
+/// in between takes write access to the directory, which already allows
+/// replacing the file outright.
+#[cfg(unix)]
+pub fn grant_owner_write(path: &Path, expected: &EntryStatus) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    const OWNER_WRITE: u32 = 0o200;
+    let name = path
+        .file_name()
+        .ok_or_else(|| refused("managed file has no filename"))?;
+    let parent = PinnedDir::open(path.parent().unwrap_or_else(|| Path::new(".")), false)?;
+    let before = parent.inspect_child(name)?;
+    if !before.is_same_file(expected) {
+        return Err(refused("managed file was replaced while being examined"));
+    }
+    if !before.is_owned_by_current_user() {
+        return Err(refused("managed file belongs to another user"));
+    }
+    let directory = parent
+        .chain
+        .last()
+        .ok_or_else(|| refused("managed directory is missing"))?;
+    let c_name = c_name(name)?;
+    let mode = (before.mode & 0o7777) | OWNER_WRITE;
+    // SAFETY: the directory descriptor and the NUL-terminated name are live for
+    // the call, which follows no link.
+    let status = unsafe {
+        libc::fchmodat(
+            directory.as_raw_fd(),
+            c_name.as_ptr(),
+            mode as libc::mode_t,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let after = parent.inspect_child(name)?;
+    if !after.is_same_file(&before) || after.mode & OWNER_WRITE == 0 {
+        return Err(refused("managed file was replaced while being examined"));
+    }
+    Ok(())
 }
 
 /// Check that `path` names a regular file reached without following a link,
@@ -1323,6 +1401,72 @@ mod file_identity_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Naming the store, one of its WAL files, or a link to it as source must
+    /// not open it. An absent file keeps its own answer.
+    #[test]
+    fn a_database_is_refused_as_source_and_an_absent_one_is_still_absent() {
+        let dir = scratch("database-source");
+        let root = dir.canonicalize().unwrap();
+        std::fs::write(root.join("code.py"), "x = 1\n").unwrap();
+        for name in [
+            "devmap.sqlite",
+            "devmap.sqlite-wal",
+            "devmap.sqlite-shm",
+            "a.DB",
+        ] {
+            std::fs::write(root.join(name), "readable text").unwrap();
+            let error = read_repo_source(Some(&root), name, 1024).unwrap_err();
+            assert!(error.to_string().contains("not source"), "{name}: {error}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("devmap.sqlite", root.join("alias.py")).unwrap();
+            let error = read_repo_source(Some(&root), "alias.py", 1024).unwrap_err();
+            assert!(error.to_string().contains("not source"), "alias: {error}");
+        }
+        let absent = read_repo_source(Some(&root), "absent.sqlite", 1024).unwrap_err();
+        assert_eq!(absent.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            read_repo_source(Some(&root), "code.py", 1024).unwrap(),
+            "x = 1\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_write_is_granted_to_the_inspected_file_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("owner-write");
+        let root = dir.canonicalize().unwrap();
+        let (path, other) = (root.join("side"), root.join("other"));
+        for file in [&path, &other] {
+            std::fs::write(file, "x").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o440)).unwrap();
+        }
+        let mode = |file: &Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        let entry = inspect_regular(&path).unwrap();
+        grant_owner_write(&path, &entry).unwrap();
+        assert_eq!(mode(&path), 0o640, "group and other bits stay as they were");
+
+        std::fs::rename(&other, &path).unwrap();
+        assert!(
+            grant_owner_write(&path, &entry).is_err(),
+            "another file now"
+        );
+        assert_eq!(mode(&path), 0o440);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &path).unwrap();
+        assert!(
+            grant_owner_write(&path, &entry).is_err(),
+            "a link is refused"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let gone = grant_owner_write(&path, &entry).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

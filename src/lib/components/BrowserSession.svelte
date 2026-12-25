@@ -50,6 +50,7 @@
   import { describeError } from "../ui/copy/describeFailure";
   import { currentRepoPath } from "../stores/repoStore";
   import { CONTEXT_UNKNOWN, type ContextRead } from "../terminal/sessionContext";
+  import type { PageTextRefusal } from "../terminal/recipient";
   import {
     browserIpc,
     cropSnapshotToElementBase64,
@@ -63,6 +64,7 @@
     sameBounds,
     samplePoints,
     toWindowPoints,
+    refusedMessage,
     unreachableMessage,
     pageEventsReady,
     type BrowserElementPick,
@@ -87,6 +89,8 @@
     onUrl,
     onPageState,
     onSendToAgent,
+    onSendPageText,
+    onChooseRecipient,
   }: {
     tabId: string;
     /** This tab's pane is the one (or one of the split panes) on screen. */
@@ -101,6 +105,10 @@
     onPageState?: (state: { loading: boolean; error: string | null }) => void;
     /** Attaches a captured viewport PNG (`@path`) to the active coding agent. */
     onSendToAgent?: (reference: string) => void;
+    /** Types text the page wrote; returns why it was not typed, or undefined. */
+    onSendPageText?: (text: string) => PageTextRefusal | undefined;
+    /** Makes a session the person's pick for what is sent. */
+    onChooseRecipient?: (id: string) => void;
   } = $props();
 
   let address = $state(lastAddress());
@@ -109,6 +117,7 @@
   let capturing = $state(false);
   let picking = $state(false);
   let inspecting = $state(false);
+  let pageRefusal = $state.raw<PageTextRefusal | null>(null);
   let pickPreview = $state.raw<BrowserSnapshotPreview | null>(null);
   let pickSnapshotVersion = $state(0);
   let error = $state<string | null>(null);
@@ -308,7 +317,7 @@
       case "refused":
         loading = false;
         unreachable = false;
-        error = `Blocked ${event.url.slice(0, 200)}: browser sessions open local development servers only.`;
+        error = refusedMessage(event.url);
         break;
       case "unreachable":
         loading = false;
@@ -390,6 +399,7 @@
   }
 
   function cancelPickElement() {
+    pageRefusal = null;
     picking = false;
     pickPreview = null;
   }
@@ -546,10 +556,11 @@
     includeStyles: boolean;
   }) {
     const { picks, captureMode, note, includeStyles } = payload;
-    if (!onSendToAgent || picks.length === 0 || !pickPreview) return;
+    if (!onSendPageText || picks.length === 0 || !pickPreview) return;
     const snapshot = pickPreview;
     inspecting = true;
     error = null;
+    pageRefusal = null;
     try {
       let imagePath: string | null = null;
       let cropSaveError: string | null = null;
@@ -577,11 +588,16 @@
         includeAncestors: includeStyles,
       });
       if (!disposed) {
-        cancelPickElement();
-        if (cropSaveError) {
-          error = `Attached the full snapshot; couldn't save the element screenshot: ${cropSaveError}`;
+        const refusal = prompt ? onSendPageText(prompt) : undefined;
+        // A refused send keeps the picks, so they can be sent again or copied.
+        if (refusal) {
+          pageRefusal = refusal;
+        } else {
+          cancelPickElement();
+          if (cropSaveError) {
+            error = `Attached the full snapshot; couldn't save the element screenshot: ${cropSaveError}`;
+          }
         }
-        if (prompt) onSendToAgent(prompt);
       }
     } catch (cause) {
       if (!disposed) {
@@ -624,7 +640,7 @@
       bind:this={addressInput}
       bind:value={address}
       aria-label="Address"
-      placeholder="localhost:3000"
+      placeholder="example.com or localhost:3000"
       spellcheck="false"
       autocomplete="off"
       maxlength="2048"
@@ -689,6 +705,21 @@
       <button type="button" class="text-xs hover:text-white" aria-label="Dismiss" onclick={() => { error = null; unreachable = false; }}>✕</button>
     </div>
   {/if}
+  {#if pageRefusal}
+    <div class="shrink-0 px-3 py-1 bg-danger/10 text-danger text-meta flex flex-wrap items-center gap-1.5" role="alert" data-testid="browser-page-text-refusal">
+      <AlertCircle size={12} class="shrink-0" />
+      <span class="flex-1 min-w-0" style="overflow-wrap:anywhere">{pageRefusal.why}</span>
+      {#each pageRefusal.choices as choice (choice.id)}
+        <button
+          type="button"
+          class="gp-btn text-micro!"
+          data-size="sm"
+          onclick={() => { onChooseRecipient?.(choice.id); pageRefusal = null; }}
+        >Choose {choice.label}</button>
+      {/each}
+      <button type="button" class="text-xs hover:text-white" aria-label="Dismiss" onclick={() => (pageRefusal = null)}>✕</button>
+    </div>
+  {/if}
   <div bind:this={host} class="relative flex-1 min-h-0" data-browser-host>
     {#if !opened}
       <div class="h-full flex flex-col items-center justify-center gap-3 p-4 text-center text-textMuted text-xs overflow-auto">
@@ -708,8 +739,8 @@
           </div>
         {:else}
           <Globe size={18} />
-          <span>Open a local development server, like <code>localhost:3000</code> or just <code>5173</code>.</span>
-          <span class="text-micro max-w-sm">The page runs in its own browser with no access to Waylode and its own storage. Only localhost addresses open; sessions close when the window reloads.</span>
+          <span>Open a website, like <code>example.com</code>, or a local development server, like <code>localhost:3000</code> or just <code>5173</code>.</span>
+          <span class="text-micro max-w-sm">The page runs in its own browser with no access to Waylode and its own storage. Sign-ins are not kept, and sessions close when the window reloads.</span>
         {/if}
 
         {#if (serverDiscovery?.servers.length ?? 0) > 0 || serverDiscovery?.run_script}
@@ -794,7 +825,7 @@
         busy={capturing || inspecting}
         snapshotVersion={pickSnapshotVersion}
         onInspectPoint={inspectPickPoint}
-        onConfirmSend={onSendToAgent ? confirmPickSend : undefined}
+        onConfirmSend={onSendPageText ? confirmPickSend : undefined}
         onRefreshSnapshot={refreshPickSnapshot}
         onCancel={cancelPickElement}
       />

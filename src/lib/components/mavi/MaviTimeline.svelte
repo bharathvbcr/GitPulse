@@ -72,6 +72,7 @@
     onOpenAttachment,
     onRegenerateSummary,
     onDismissSummary,
+    focused = true,
   }: {
     thread: ThreadState;
     root: string | null;
@@ -91,6 +92,8 @@
     onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
+    /** Whether this pane is the focused one. */
+    focused?: boolean;
   } = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
@@ -341,6 +344,7 @@
                 tool={row.tool}
                 {root}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
+                {focused}
                 onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
               />
             {/if}
@@ -482,7 +486,7 @@
   <div class="sr-only" aria-live="polite">{announcement}</div>
   {#if showLatestPill}
     <button
-      class="mavi-latest gp-btn shadow-float"
+      class="mavi-latest gp-btn shadow-float [--gp-shadow-base:var(--shadow-float)]"
       data-variant="secondary"
       style:z-index={LAYERS.STICKY}
       onclick={jump}

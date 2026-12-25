@@ -25,7 +25,6 @@
     groupBranches,
     highlightMatches,
     isStaleBranch,
-    localNameFor,
     checkoutNameFor,
   } from "../branches/groupBranches";
   import {
@@ -333,6 +332,26 @@
     }
     pinnedNames = next;
     savePinned();
+  }
+
+  /**
+   * Unpin from a row's star. The star is drawn only while the branch is
+   * pinned, so unpinning removes the very button that was activated: without
+   * this, a keyboard user's focus falls to <body>. Focus goes to the row's
+   * name button when the row survives (the branch's own row under Local),
+   * and to the list when it does not (its copy under Pinned is gone).
+   */
+  async function unpinFromRow(branchName: string, e: MouseEvent) {
+    const star = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
+    const row = star?.parentElement ?? null;
+    const hadFocus = star !== null && document.activeElement === star;
+    togglePin(branchName, e);
+    if (!hadFocus) return;
+    await tick();
+    const next = row?.isConnected
+      ? row.querySelector<HTMLElement>(":scope > button")
+      : (containerEl ?? null);
+    next?.focus();
   }
 
   /** Sorted serialization of the pin list last applied to `pinnedNames`.
@@ -864,7 +883,11 @@
   async function runCompare(branch: BranchInfo) {
     closeMenu();
     const from = $repoStore.currentBranch || $repoStore.defaultBranch || "main";
-    await repoStore.selectRangeDiff(from, localNameFor(branch));
+    // The row's own ref. A remote row is sent fully qualified
+    // (`refs/remotes/origin/feat`): its local name would compare a same-named
+    // local branch, and the short `origin/feat` resolves to a local branch
+    // literally named `origin/feat` before the remote-tracking one.
+    await repoStore.selectRangeDiff(from, branch.is_remote ? mergeRef(branch) : branch.name);
   }
 
   // Which items the open menu renders. A background refresh can flip
@@ -1162,15 +1185,22 @@
     style="height: {BRANCH_HEIGHT}px; contain-intrinsic-size: auto {BRANCH_HEIGHT}px; padding-left: {8 +
       depth * 12}px;"
   >
-    <button
-      type="button"
-      onclick={(e) => togglePin(branch.name, e)}
-      title={isPinned ? "Unpin branch" : "Pin branch to top"}
-      aria-label={isPinned ? "Unpin branch" : "Pin branch to top"}
-      class="p-0.5 rounded-full text-textMuted hover:text-warn {REVEAL_MOTION} shrink-0 {isPinned ? 'text-warn opacity-100' : 'opacity-0 group-hover:opacity-60 group-focus-within:opacity-60'}"
-    >
-      <Star size={11} class={isPinned ? "fill-warn" : ""} />
-    </button>
+    <!-- Only a pinned branch carries the star. It used to be drawn on every
+         row, invisible until hover, and an invisible flex item still takes
+         its 15px and the gap after it: every card began with a 21px blank
+         band and the name started a fifth of the way across a 264px sidebar.
+         Pinning an unpinned branch is "Pin branch" in the row's menu. -->
+    {#if isPinned}
+      <button
+        type="button"
+        onclick={(e) => void unpinFromRow(branch.name, e)}
+        title="Unpin branch"
+        aria-label="Unpin branch"
+        class="p-0.5 rounded-full text-warn hover:text-textMuted {REVEAL_MOTION} shrink-0"
+      >
+        <Star size={11} class="fill-warn" />
+      </button>
+    {/if}
     <button
       type="button"
       onclick={() => selectRef(branch.name)}
@@ -1824,7 +1854,7 @@
   >
     {#if menu.branch}
       {@const b = liveBranch(menu.branch)}
-      <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); togglePin(name); }}>
+      <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu({ restoreFocus: true }); togglePin(name); }}>
         <Star size={12} class={pinnedNames.has(b.name) ? "fill-warn text-warn" : ""} />
         {pinnedNames.has(b.name) ? "Unpin branch" : "Pin branch"}
       </button>

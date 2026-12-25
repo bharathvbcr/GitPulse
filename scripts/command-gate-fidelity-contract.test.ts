@@ -55,6 +55,8 @@ const DERIVED_ARGV = Object.freeze({
   cmd_checkout_detached: "GitWriter::checkout_detached_argv builds the line the gate judges, and checkout_detached runs that same function's argv",
   cmd_hygiene_execute: "hygiene::execute owns the backend plan and gives its exact argv or file boundary to the command gate; native hygiene tests cover denial, changed plans, exact scope and single use",
   cmd_rebase_interactive: "derives the planned sequence; rebase_planned_commands_* mirror tests cover it",
+  cmd_stash_clear: "engine::stash_clear hands the gate each HostCommand value before it runs that same value",
+  cmd_stash_bring_back: "engine::stash_clear hands the gate each HostCommand value before it runs that same value",
   cmd_stash_action: "argv built from the selected stash OID at runtime",
   cmd_cherry_pick: "shares replay_argv with the writer, so drift is impossible",
   cmd_revert: "shares replay_argv with the writer, so drift is impossible",
@@ -82,13 +84,18 @@ const DERIVED_ARGV = Object.freeze({
   cmd_lock_worktree: "worktree argv is built in engine::worktree, not git_writer",
   cmd_unlock_worktree: "worktree argv is built in engine::worktree, not git_writer",
   cmd_prune_worktree: "worktree argv is built in engine::worktree, not git_writer",
+  cmd_move_worktree: "engine::worktree_move builds one HostCommand under the repository's lock, hands its line to the gate and runs the same value",
+  cmd_repair_worktree: "engine::worktree_move builds one HostCommand under the repository's lock, hands its line to the gate and runs the same value",
   cmd_worktree_merge_teardown: "worktree merge-teardown argv is built in engine::worktree, not git_writer",
   cmd_deadbranch_clean: "clean_mutation_argv in engine::deadbranch builds each git branch -d/-D and git push --delete; clean_branches_with_gate authorizes every line before the first delete",
   cmd_deadbranch_restore: "restore_backup_with_gate authorizes each git branch <name> <sha> from the backup file before the first restore",
-  cmd_undo_op_snapshot: "GitWriter::undo_op_snapshot_with_gate authorizes the CAS git update-ref --stdin (and working-tree reset if HEAD moved) argv before writing any ref",
+  cmd_restack: "engine::stack_restack::apply hands the gate each HostCommand value before it runs that same value; stack_restack_tests pins their forms and compares shown with run",
+  cmd_undo_post_land_restack: "GitWriter::plan_moves builds every argv of the move, the ones that put it back included; the gate judges those HostCommand values and BranchMoves::run runs the same ones",
+  cmd_undo_op_snapshot: "GitWriter::undo_op_snapshot_with_gate builds every line it may run (git switch, update-ref --stdin, stash apply) and authorizes all of them before the first change",
   cmd_write_file_content: "writes through the sandbox, gated by path not command",
   cmd_create_file: "creates through the sandbox, gated by path not command",
-  cmd_discard_changes: "gated by path not command; covered by file-gate-fidelity-contract",
+  cmd_discard_changes: "a file is gated by path not command (covered by file-gate-fidelity-contract); a folder runs engine::discard, which judges every file and the stash argv",
+  cmd_discard_changes_batch: "every file is judged by guard_file, and the StashSaveOptions argv that engine::discard runs is judged by guard_argv, before any write; engine/discard_tests.rs asserts the judged line",
   cmd_restore_file_from_commit: "GitWriter::restore_file_from_commit_argv builds the exact git restore argv that guard judges and restore_file_from_commit executes, alongside guard_file(..., \"modify\"); commands/parity_tests.rs asserts judged == spawned",
   cmd_commit: "commit_amend_argv builds the git commit argv (including --amend/--no-edit/--fixup/--squash/--no-verify) that guard judges, mirroring GitWriter::commit_inner",
   cmd_set_repo_config: "GitWriter::set_repo_config_argv builds the git config --local argv that guard judges and GitWriter::set_repo_config_value executes, for an allowlisted key",
@@ -96,7 +103,6 @@ const DERIVED_ARGV = Object.freeze({
   cmd_launch_mergetool: "GitWriter::launch_mergetool_argv builds the git mergetool argv that guard judges and GitWriter::launch_mergetool executes",
   cmd_save_conflict: "conflict_session::mutation builds argv once for judging and execution; native conflict gate regressions cover hash-object, update-index and denial",
   cmd_move_path: "GitWriter::move_path hands the gate its MovePlan (the git mv argv, or the untracked delete and write) before executing it, so the judged lines are the lines that run",
-  cmd_docs_rename: "docs::rename_doc hands the gate the same MovePlan GitWriter::move_path does, through guard_move, plus every path it will rewrite, each judged with guard_file, before it touches the filesystem",
   cmd_delete_path: "GitWriter::delete_path hands the gate every planned git rm / git clean argv before the first runs",
   cmd_lfs_pull: "engine::lfs::pull_argv builds the git lfs pull argv that run_pull_with hands to the gate before running git_text_network under the repository mutation lock",
 });
@@ -177,9 +183,10 @@ function literalArgvCommands(): { compared: GuardedCommand[]; derived: string[] 
     const delegates = [
       ...new Set([...body.matchAll(/GitWriter::(\w+)/g)].map((d) => d[1])),
     ].filter((delegate) => fnBody(PRODUCTION_WRITER, delegate) !== null);
-    // A literal `"git"` in the body is what marks a hand-built argv.
+    // A literal `"git"` in the body, or `HostCommand::git([…])` with its literal
+    // words, is what marks a hand-built argv.
     const handsGate = HANDS_GATE.test(body);
-    if (!(/"git"/.test(body) || handsGate) || delegates.length === 0) {
+    if (!(/"git"|\bHostCommand::git\(/.test(body) || handsGate) || delegates.length === 0) {
       derived.push(name);
       continue;
     }
@@ -196,10 +203,12 @@ describe("the command gate judges the command that actually runs", () => {
     // comparison below pass while examining nothing.
     // 14 since cmd_checkout_branch moved to a writer-built argv (DERIVED_ARGV),
     // 8 since the branch, tag and release commands moved to shared builders
-    // whose judged == spawned equality commands/parity_tests.rs asserts,
-    // 7 since cmd_stash_pop (the last hand-copied literal) was removed, and
-    // 6 since cmd_fetch moved to GitWriter::fetch_argv (DERIVED_ARGV).
-    expect(compared.length, "no guarded commands were parsed for comparison").toBeGreaterThanOrEqual(6);
+    // whose judged == spawned equality commands/parity_tests.rs asserts, and
+    // 7 since cmd_stash_pop (the last hand-copied literal) was removed,
+    // 6 since cmd_restack stopped showing a rebase line in place of the replay it
+    // ran (stack_restack_tests compares what it shows with what it runs), and
+    // 5 since cmd_fetch moved to GitWriter::fetch_argv (DERIVED_ARGV).
+    expect(compared.length, "no guarded commands were parsed for comparison").toBeGreaterThanOrEqual(5);
     for (const anchor of ["cmd_push", "cmd_quick_commit", "cmd_merge_branch"]) {
       expect(compared.map((c) => c.name), `${anchor} must be compared`).toContain(anchor);
     }

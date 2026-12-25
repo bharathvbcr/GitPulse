@@ -127,7 +127,7 @@
               <p class="text-meta text-textMuted">No repositories discovered.</p>
             {:else}
               <ul class="flex flex-col gap-1 max-h-48 overflow-y-auto">
-                {#each preview.repositories as repo (repo.path)}
+                {#each preview.repositories as repo (`${repo.source}\u0000${repo.path}`)}
                   <li class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40" data-testid="imported-repo-row">
                     <div class="min-w-0">
                       <div class="text-xs font-medium text-textPrimary truncate flex items-center gap-1.5">
@@ -158,7 +158,7 @@
               <p class="text-meta text-textMuted">No MCP server definitions discovered.</p>
             {:else}
               <ul class="flex flex-col gap-1 max-h-40 overflow-y-auto">
-                {#each preview.mcp_servers as mcp (`${mcp.source}:${mcp.name}`)}
+                {#each preview.mcp_servers as mcp (`${mcp.source}\u0000${mcp.name}\u0000${mcp.command}`)}
                   <li class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40" data-testid="imported-mcp-row">
                     <div class="min-w-0">
                       <div class="text-xs font-medium text-textPrimary flex items-center gap-1.5">

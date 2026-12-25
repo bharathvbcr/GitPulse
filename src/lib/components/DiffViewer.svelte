@@ -335,6 +335,7 @@
   import {
     buildFilePatchForHunk,
     buildFilePatchFromLines,
+    shownIndexId,
   } from "../diff/patchBuilder";
   import {
     buildSplitRows,
@@ -408,7 +409,11 @@
   import { composeMaviThread } from "../mavi/navigate";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
-    dispatchReviewCommentsToAgent,
+    NO_REVIEW_COMMENT_SEND_PROGRESS,
+    partitionReviewCommentsForAgent,
+    planReviewCommentSend,
+    reviewSendProgressStore,
+    sendReviewQueue,
     reviewCommentsStore,
     type AddReviewCommentInput,
     type ReviewCommentSide,
@@ -1314,25 +1319,15 @@
     if (reviewComments.length === 0 || sendingReviewComments) return;
     sendingReviewComments = true;
     try {
-      const res = await dispatchReviewCommentsToAgent(
+      const outcome = await sendReviewQueue(
         reviewComments,
-        {
-          target,
-          checkout: $currentRepoPath ?? undefined,
-          label: changeLabel,
-        },
+        { scopeKey: reviewScopeKey, target, checkout: $currentRepoPath ?? undefined, label: changeLabel },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text) => composeMaviThread(text),
+          sendToMavi: (text, onSent) => composeMaviThread(text, { onSent }),
         },
       );
-      if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
-            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
-        );
-      }
+      if (outcome) toastStore[outcome.kind](outcome.message);
     } finally {
       sendingReviewComments = false;
     }
@@ -1612,6 +1607,13 @@
     if (details?.id === commitId) return commitLabel(details.summary);
     return shortHash(commitId);
   });
+  // A queue too large for one agent message goes one batch per send. Progress is
+  // kept per comment, not as a batch index, so removing or editing a comment
+  // between sends cannot make another one skip its turn.
+  const reviewSendPlan = $derived(planReviewCommentSend(reviewComments, reviewScopeKey, $reviewSendProgressStore[reviewScopeKey] ?? NO_REVIEW_COMMENT_SEND_PROGRESS));
+  const reviewBatch = $derived(
+    partitionReviewCommentsForAgent(reviewSendPlan.pending, { label: changeLabel, alreadySent: reviewSendPlan.alreadySent })[0],
+  );
   const comparingLabel = $derived(
     compareBase !== null && currentCommitId ? compareLabel(compareBase, currentCommitId) : null,
   );
@@ -2205,7 +2207,7 @@
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
     if (!patch) return;
-    const outcome = await repoStore.stageSelectivePatch(patch, !isStaged);
+    const outcome = await repoStore.stageSelectivePatch(patch, !isStaged, shownIndexId(lines, !isStaged));
     if (!outcome.ok) return;
     selectedLines = new Set();
   }
@@ -2238,7 +2240,7 @@
     if (stagingBlocked || !$repoStore.selectedFilePath || selectedLines.size === 0) return;
     const patch = buildFilePatchFromLines(lines, $repoStore.selectedFilePath, selectedLines);
     if (!patch) return;
-    const outcome = await repoStore.stageSelectivePatch(patch, isStaging);
+    const outcome = await repoStore.stageSelectivePatch(patch, isStaging, shownIndexId(lines, isStaging));
     if (!outcome.ok) return;
     selectedLines = new Set();
   }
@@ -3028,7 +3030,13 @@
             title="Format anchored review comments and send to the active agent"
           >
             <Send size={13} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+            <span>
+              {#if reviewBatch && reviewBatch.batchCount > 1}
+                Send batch {reviewBatch.batchIndex + 1} of {reviewBatch.batchCount} ({reviewBatch.comments.length} of {reviewSendPlan.pending.length} unsent review comments) to agent
+              {:else}
+                Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent
+              {/if}
+            </span>
           </button>
         {/if}
 
@@ -3738,7 +3746,13 @@
             onclick={() => void sendReviewComments("terminal")}
           >
             <Send size={12} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+            <span>
+              {#if reviewBatch && reviewBatch.batchCount > 1}
+                Send batch {reviewBatch.batchIndex + 1} of {reviewBatch.batchCount} ({reviewBatch.comments.length} of {reviewSendPlan.pending.length} unsent review comments) to agent
+              {:else}
+                Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent
+              {/if}
+            </span>
           </button>
           <button
             type="button"

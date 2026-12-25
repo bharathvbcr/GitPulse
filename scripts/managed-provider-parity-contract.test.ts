@@ -76,11 +76,13 @@ function harnessManagedProviders(): string[] | null {
 const HANDSHAKE_TIMEOUT_MS = 30_000;
 
 function installedManagedProviders(): { providers: string[] } | { skipped: string } {
-  const explicit = process.env.GITPULSE_MANVI_BIN;
-  if (explicit !== undefined && !existsSync(explicit)) {
+  // The host's order: the new name wins, and an empty value names nothing.
+  const named = ["WAYLODE_MANVI_BIN", "GITPULSE_MANVI_BIN"].find((name) => process.env[name]);
+  const explicit = named && process.env[named];
+  if (explicit && !existsSync(explicit)) {
     // A path somebody typed is a statement; do not search past a typo, for the
-    // same reason the host does not.
-    return { skipped: `GITPULSE_MANVI_BIN is set to ${explicit}, which is not a file` };
+    // same reason the host does not. Nor is it a skip: they asked for this build.
+    throw new Error(`${named} is set to ${explicit}, which is not a file`);
   }
   let binary = explicit;
   if (!binary) {
@@ -126,6 +128,15 @@ function installedManagedProviders(): { providers: string[] } | { skipped: strin
   return { providers: [...(hello.managed_providers as string[])].sort() };
 }
 
+/**
+ * Adapters that Manvi has and Waylode does not offer, each with the reason. Any
+ * other name that only one side knows still fails.
+ */
+const NOT_OFFERED: Readonly<Record<string, string>> = {
+  manvi: "Manvi's own adapter for local models; Waylode has no lane for it yet",
+};
+const offered = (providers: readonly string[]) => providers.filter((name) => !(name in NOT_OFFERED));
+
 describe("managed provider parity", () => {
   const renderer: AgentProvider[] = [...MANAGED_PROVIDERS].sort();
 
@@ -134,6 +145,10 @@ describe("managed provider parity", () => {
     for (const provider of PROVIDER_CHOICES) {
       expect(supportsManaged(provider)).toBe(renderer.includes(provider));
     }
+  });
+
+  it("does not offer an adapter it lists as not offered", () => {
+    expect(offered(renderer)).toEqual(renderer);
   });
 
   it("agrees with the Rust workbench about who may be launched", () => {
@@ -181,12 +196,12 @@ describe("managed provider parity", () => {
       // could not reach the binary has established nothing about it and says
       // which of the reachable states it was in instead of staying quiet.
       expect(installed.skipped).toMatch(
-        /no `manvi` binary|not a file|could not be handshaken|serves no managed lane|publishes no adapter set/,
+        /no `manvi` binary|could not be handshaken|serves no managed lane|publishes no adapter set/,
       );
       console.warn(`managed provider parity: installed-harness arm did not run — ${installed.skipped}`);
       return;
     }
-    expect(installed.providers).toEqual(renderer);
+    expect(offered(installed.providers)).toEqual(renderer);
     // The probe spawns `manvi serve` with its own 30 s budget, and a cold start
     // on a Windows runner overran vitest's default 5 s: the test was killed
     // before the probe could report either an answer or "could not be
@@ -202,6 +217,6 @@ describe("managed provider parity", () => {
       expect(existsSync(MANVI_ROOT)).toBe(false);
       return;
     }
-    expect(harness).toEqual(renderer);
+    expect(offered(harness)).toEqual(renderer);
   });
 });

@@ -106,8 +106,6 @@ const AUTO_CLEAN_COOLDOWN_MS: u64 = 30 * 60 * 1_000;
 const MIN_SHARED_CACHE_CLEAN_BYTES: u64 = 512 * 1024 * 1024;
 /// Byte cap on one steward-triggered agent scratch cleanup pass.
 const MAX_STEWARD_AGENT_SCRATCH_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-/// Debounce between early `critical_wake` notifications from `HostLoadPulse`.
-const CRITICAL_WAKE_DEBOUNCE: Duration = Duration::from_secs(15);
 /// Background loop sleep quantum (re-reads `interval_secs` dynamically).
 const LOOP_POLL: Duration = Duration::from_secs(15);
 /// Maximum size accepted when reading `steward/active.json`.
@@ -981,7 +979,15 @@ pub fn notify_pulse(pulse: &HostLoadPulse) {
 }
 
 pub(crate) fn notify_pulse_on(rt: &StewardRuntime, pulse: &HostLoadPulse) {
-    if rt.closed.load(Ordering::Relaxed) || !pulse.enabled || !pulse.state.governs() {
+    if rt.closed.load(Ordering::Relaxed) {
+        return;
+    }
+    if !pulse.enabled || !pulse.state.governs() {
+        // A sensor that stopped governing ends the episode, so the next
+        // governable critical pulse wakes at once.
+        if let Ok(mut guard) = rt.inner.try_lock() {
+            guard.last_critical_wake = None;
+        }
         return;
     }
     let Ok(mut guard) = rt.inner.try_lock() else {
@@ -1000,15 +1006,16 @@ pub(crate) fn notify_pulse_on(rt: &StewardRuntime, pulse: &HostLoadPulse) {
     }
     let critical = is_critical_pulse(pulse);
     if critical {
-        if !guard.critical_throttle_active {
-            let debounced = guard
-                .last_critical_wake
-                .is_some_and(|at| at.elapsed() < CRITICAL_WAKE_DEBOUNCE);
-            if !debounced {
-                guard.last_critical_wake = Some(Instant::now());
-                guard.wake_requested = Some("critical_wake");
-                rt.wake_cv.notify_one();
-            }
+        // Wake at most once per sustained critical episode. With
+        // `slow_critical` off, `critical_throttle_active` never becomes true,
+        // so a time-based debounce would re-wake the worker every 15s for as
+        // long as the load lasts. `last_critical_wake` is cleared by the next
+        // non-critical pulse (or a tick that deferred), so a new episode, or a
+        // retry, still wakes immediately; the periodic interval covers the rest.
+        if !guard.critical_throttle_active && guard.last_critical_wake.is_none() {
+            guard.last_critical_wake = Some(Instant::now());
+            guard.wake_requested = Some("critical_wake");
+            rt.wake_cv.notify_one();
         }
     } else {
         // Always clear `last_critical_wake` once a governable non-critical sample
@@ -1889,6 +1896,8 @@ pub(crate) trait StewardDeps {
     }
     fn repo_trusted(&self, repo_root: &str) -> bool;
     fn repo_common_dir(&self, path: &str) -> Option<String>;
+    /// Whether `deliver_repo_directive` would find anyone to message here.
+    fn has_active_peers(&self, repo_root: &str) -> Result<bool, String>;
     fn manvi_complete(
         &self,
         selection: &ModelSelection,
@@ -2066,6 +2075,12 @@ impl StewardDeps for LiveDeps<'_> {
         canonical_common_dir(path)
     }
 
+    fn has_active_peers(&self, repo_root: &str) -> Result<bool, String> {
+        agent_bus::list_reconciled_peers(repo_root)
+            .map(|peers| peers.iter().any(peer_takes_directives))
+            .map_err(|e| e.message().to_string())
+    }
+
     fn manvi_complete(
         &self,
         selection: &ModelSelection,
@@ -2177,6 +2192,11 @@ impl StewardDeps for LiveDeps<'_> {
     }
 }
 
+/// A live peer that is mid-turn: the only kind a steward directive reaches.
+fn peer_takes_directives(peer: &agent_bus::ReconciledPeer) -> bool {
+    peer.liveness == "live" && !matches!(peer.record.turn_state.as_str(), "idle" | "exited")
+}
+
 /// Posts a system-steward directive to `<git-common-dir>/gitpulse/lanes/messages.json`
 /// under [`MessageOrigin::SystemSteward`] and deposits matching
 /// [`EnvelopeProvenance::SystemSteward`] envelopes into active Claude/Antigravity
@@ -2194,12 +2214,7 @@ pub(crate) fn deliver_directive_to_repo(
     directive: &str,
 ) -> Result<u32, String> {
     let peers = agent_bus::list_reconciled_peers(repo_root).map_err(|e| e.message().to_string())?;
-    let active_peers: Vec<_> = peers
-        .into_iter()
-        .filter(|peer| {
-            peer.liveness == "live" && !matches!(peer.record.turn_state.as_str(), "idle" | "exited")
-        })
-        .collect();
+    let active_peers: Vec<_> = peers.into_iter().filter(peer_takes_directives).collect();
     if active_peers.is_empty() {
         return Ok(0);
     }
@@ -4641,7 +4656,29 @@ pub(crate) fn evaluate_tick_with(
         .snapshot
         .as_ref()
         .and_then(|s| s.host.free_disk.value());
-    let (directive, model_generated) = if manvi.mode == "local" && severe_memory {
+    // A cloud completion is paid for, so an automatic tick makes one only when
+    // its text has somewhere to go: a repository with an agent mid-turn to
+    // read it. A check run by hand always asks, so the person sees the model's
+    // answer and the Claude key is exercised. A lookup that fails counts as
+    // nobody there; step 4 reports that failure when it tries to deliver.
+    let cloud_call_pointless = manvi.mode == "cloud"
+        && trigger != "manual"
+        && !message_targets
+            .values()
+            .any(|repo_root| deps.has_active_peers(repo_root).unwrap_or(false));
+    let (directive, model_generated) = if cloud_call_pointless {
+        (
+            deterministic_directive(
+                tier,
+                binding,
+                disk_remedy,
+                free_disk,
+                throttled_now,
+                reclaimed_bytes,
+            ),
+            false,
+        )
+    } else if manvi.mode == "local" && severe_memory {
         warnings.push(
             "Skipped calling Manvi's local model server during severe memory pressure so model weights do not consume RAM; sent deterministic directive."
                 .into(),
@@ -4979,6 +5016,14 @@ mod tests {
         }
         fn repo_common_dir(&self, path: &str) -> Option<String> {
             self.common_dirs.get(path).cloned()
+        }
+        fn has_active_peers(&self, repo_root: &str) -> Result<bool, String> {
+            Ok(self
+                .active_sessions_by_repo
+                .get(repo_root)
+                .copied()
+                .unwrap_or(2)
+                > 0)
         }
         fn manvi_complete(
             &self,
@@ -5740,6 +5785,8 @@ mod tests {
         use crate::mcp::{AgentInboxArgs, AgentRegisterArgs, AgentSendArgs};
         use crate::procguard::LockedSpawn;
 
+        // The default mailbox is found through the environment, several times below.
+        let _serial = crate::harness::sidecar::test_serial();
         let tmp = tempfile::tempdir().unwrap();
         let repo = crate::engine::process::canonicalize_plain(tmp.path()).unwrap();
         let repo_str = repo.to_string_lossy().into_owned();
@@ -7888,6 +7935,112 @@ Trailing note {done}."#;
         assert!(deps.clean_calls.borrow().is_empty(), "nothing is deleted");
         assert!(deps.throttle_ops.borrow().is_empty(), "nothing is slowed");
         assert!(!tmp.path().join(STEWARD_SUBDIR).join(ACTIVE_FILE).exists());
+    }
+
+    #[test]
+    fn an_automatic_tick_makes_no_cloud_call_when_no_agent_would_get_the_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = StewardRuntime::default();
+        let mut deps = base_deps(tmp.path());
+        deps.load = make_load(
+            SensorState::Fresh,
+            Tier::Elevated,
+            Some(Binding::CpuLoad),
+            true,
+        );
+
+        // Nobody is mid-turn in the only target repository: no paid call, and
+        // the tick still records the deterministic directive.
+        deps.active_sessions_by_repo
+            .insert("/trusted/a".to_string(), 0);
+        let idle = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert_eq!(idle.outcome, "acted");
+        assert!(!idle.model_generated);
+        assert!(!idle.directive.trim().is_empty());
+        assert_eq!(idle.messaged_repositories, 0);
+        assert_eq!(*deps.llm_calls.borrow(), 0);
+
+        // An agent is working: the model is asked and its text is delivered.
+        deps.active_sessions_by_repo
+            .insert("/trusted/a".to_string(), 1);
+        deps.now_ms += 1_000;
+        let active = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert!(active.model_generated);
+        assert_eq!(active.messaged_repositories, 1);
+        assert_eq!(*deps.llm_calls.borrow(), 1);
+
+        // A check the person runs by hand always asks the model.
+        deps.active_sessions_by_repo
+            .insert("/trusted/a".to_string(), 0);
+        deps.now_ms += 1_000;
+        let manual = evaluate_tick_with(&rt, "manual", None, &deps);
+        assert!(manual.model_generated);
+        assert_eq!(manual.messaged_repositories, 0);
+        assert_eq!(*deps.llm_calls.borrow(), 2);
+
+        // A local model costs nothing to ask, so it is still asked.
+        deps.manvi = ManviProbe::Answered(Box::new(local_manvi()));
+        deps.now_ms += 1_000;
+        let local = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert!(local.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 3);
+    }
+
+    #[test]
+    fn notify_pulse_on_wakes_once_per_sustained_critical_episode_when_slow_critical_is_off() {
+        let rt = StewardRuntime::default();
+        let severe = make_load(SensorState::Fresh, Tier::Severe, Some(Binding::Swap), false);
+        let clear = make_load(SensorState::Fresh, Tier::Clear, None, true);
+        let severe_pulse = crate::sysload::pulse_of(&severe);
+        let clear_pulse = crate::sysload::pulse_of(&clear);
+
+        // First critical pulse wakes the worker.
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            Some("critical_wake")
+        );
+
+        // Worker consumes the wakeup with `slow_critical == false` (`critical_throttle_active == false`).
+        // Simulate more than 15 seconds elapsing while still in the same critical episode.
+        {
+            let mut g = crate::supervisor::lock_or_recover(&rt.inner);
+            g.wake_requested = None;
+            g.critical_throttle_active = false;
+            g.last_critical_wake = Instant::now().checked_sub(Duration::from_secs(60));
+            assert!(g.last_critical_wake.is_some());
+        }
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            None,
+            "sustained critical episode must not re-wake every 15s"
+        );
+
+        // Recovery clears the episode; a subsequent critical episode wakes once again.
+        notify_pulse_on(&rt, &clear_pulse);
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            Some("critical_wake")
+        );
+
+        // A non-governing sensor outage also clears the episode marker so the next
+        // governable critical pulse wakes immediately.
+        crate::supervisor::lock_or_recover(&rt.inner).wake_requested = None;
+        let stale = make_load(
+            SensorState::StaleOld,
+            Tier::Severe,
+            Some(Binding::Swap),
+            false,
+        );
+        notify_pulse_on(&rt, &crate::sysload::pulse_of(&stale));
+        notify_pulse_on(&rt, &severe_pulse);
+        assert_eq!(
+            crate::supervisor::lock_or_recover(&rt.inner).wake_requested,
+            Some("critical_wake"),
+            "non-governing sensor interval must reset episode marker"
+        );
     }
 
     #[test]

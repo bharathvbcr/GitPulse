@@ -29,10 +29,7 @@
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import BellRing from "@lucide/svelte/icons/bell-ring";
   import { isPromptOpen } from "../stores/modalStore";
-  import {
-    confirmCloseGroup as closeGroupConfirm,
-    promptRenameGroup as renameGroupPrompt,
-  } from "../repos/groupActions";
+  import { confirmCloseGroup, promptRenameGroup } from "../repos/groupPrompts";
   import {
     computeTabLayout,
     normalizeGroupName,
@@ -461,19 +458,6 @@
     stripMenu = null;
   }
 
-  // The header's F2 / Delete / middle-click act without the context menu,
-  // whose chunk may never have loaded; close it if it is open, as the menu's
-  // own rows do.
-  async function promptRenameGroup(group: string) {
-    closeGroupMenu();
-    await renameGroupPrompt(group);
-  }
-
-  async function confirmCloseGroup(group: string, count: number) {
-    closeGroupMenu();
-    await closeGroupConfirm(group, count);
-  }
-
   function onGroupContext(e: MouseEvent | KeyboardEvent, group: string) {
     e.preventDefault();
     e.stopPropagation();
@@ -709,11 +693,13 @@
     }
     if (e.key === "F2") {
       e.preventDefault();
+      closeGroupMenu();
       void promptRenameGroup(info.group);
       return;
     }
     if (e.key === "Delete") {
       e.preventDefault();
+      closeGroupMenu();
       void confirmCloseGroup(info.group, info.tabCount);
       return;
     }
@@ -1240,6 +1226,7 @@
         onauxclick={(e) => {
           if (e.button === 1) {
             e.preventDefault();
+            closeGroupMenu();
             void confirmCloseGroup(info.group, info.tabCount);
           }
         }}

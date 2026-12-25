@@ -146,6 +146,7 @@ fn the_injected_notify_hooks_are_reports_and_not_banners() {
             "permission_request",
             "prompt_submitted",
             "session_ended",
+            "session_start",
             "tool_finished",
             "tool_finished",
             "turn_finished",

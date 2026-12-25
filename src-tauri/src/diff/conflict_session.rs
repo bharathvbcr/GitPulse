@@ -427,9 +427,32 @@ pub(crate) fn refuse_conflict_markers(
 ) -> Result<(), CommandError> {
     if mode != "120000" {
         ConflictResolver::validate_bytes_marker_free(bytes, conflict_marker_size(repo, file)?)
-            .map_err(|error| format!("{file}: {error}"))?;
+            .map_err(|error| format!("{file}: {error}. {MEANT_TO_HAVE_MARKERS}"))?;
     }
     Ok(())
+}
+
+/// What to do about a file whose own text looks like a conflict.
+const MEANT_TO_HAVE_MARKERS: &str = "If this file is meant to have such lines, give it a larger conflict-marker-size in .gitattributes";
+
+/// [`refuse_conflict_markers`] for a complete side. Marker lines that the base
+/// version has as well are the file's own text, so they may stay. Returns whether
+/// there are any: `git diff --check` cannot tell them from leftover ones.
+fn check_side_for_markers(
+    repo: &Path,
+    file: &str,
+    mode: &str,
+    side: &[u8],
+    base: impl FnOnce() -> Result<Option<Vec<u8>>, CommandError>,
+) -> Result<bool, CommandError> {
+    let Err(refused) = refuse_conflict_markers(repo, file, mode, side) else {
+        return Ok(false);
+    };
+    let size = conflict_marker_size(repo, file)?;
+    match base()? {
+        Some(base) if ConflictResolver::marker_lines_are_in_base(&base, side, size) => Ok(true),
+        _ => Err(refused),
+    }
 }
 
 pub(crate) fn conflict_marker_size(repo: &Path, file: &str) -> Result<usize, CommandError> {
@@ -609,6 +632,7 @@ impl IndexTransaction {
         file: &str,
         mode: &str,
         oid: Option<&str>,
+        keeps_marker_lines: bool,
         judge: &mut impl FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
     ) -> Result<(), CommandError> {
         let width = match oid {
@@ -632,12 +656,15 @@ impl IndexTransaction {
             input.as_bytes(),
             judge,
         )?;
+        if keeps_marker_lines {
+            return Ok(());
+        }
         // Check the actual blob produced by clean filters, before any working
         // file is replaced. The check is restricted to this literal path.
         git_with_index(repo, &self.private.path, &[
             "-c", "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-indent-with-non-tab,-tab-in-indent,cr-at-eol",
             "diff", "--cached", "--check", "--no-ext-diff", "--no-color", "--", &format!(":(literal){file}"),
-        ], &[]).map_err(|error| error.wrap(|error| format!("The prepared Git object failed the staged integrity check; no file was written. {error}")))?;
+        ], &[]).map_err(|error| error.wrap(|error| format!("The prepared Git object failed the staged integrity check; no file was written. {error}. {MEANT_TO_HAVE_MARKERS}")))?;
         Ok(())
     }
     fn publish(&mut self) -> Result<(), String> {
@@ -774,13 +801,21 @@ fn staged_mode(
     }
 }
 
+struct Desired {
+    next: Worktree,
+    oid: Option<String>,
+    write: bool,
+    /// A complete side with marker lines its base version had too.
+    keeps_marker_lines: bool,
+}
+
 fn desired(
     repo: &Path,
     snap: &ConflictSnapshot,
     source: &Worktree,
     choice: &ConflictFileChoice,
     judge: &mut impl FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
-) -> Result<(Worktree, Option<String>, bool), CommandError> {
+) -> Result<Desired, CommandError> {
     match choice {
         ConflictFileChoice::Ours | ConflictFileChoice::Theirs => {
             let side = if matches!(choice, ConflictFileChoice::Ours) {
@@ -794,20 +829,26 @@ fn desired(
                         "Remove this submodule or directory externally, then refresh".into(),
                     );
                 }
-                return Ok((
-                    Worktree {
+                return Ok(Desired {
+                    next: Worktree {
                         bytes: None,
                         mode: "missing".into(),
                     },
-                    None,
-                    true,
-                ));
+                    oid: None,
+                    write: true,
+                    keeps_marker_lines: false,
+                });
             };
             if stage.mode == "160000" {
                 if source.mode != "160000" {
                     return Err("This file/directory conflict needs an external checkout before the gitlink can be staged".into());
                 }
-                return Ok((source.clone(), Some(stage.oid.clone()), false));
+                return Ok(Desired {
+                    next: source.clone(),
+                    oid: Some(stage.oid.clone()),
+                    write: false,
+                    keeps_marker_lines: false,
+                });
             }
             if !matches!(stage.mode.as_str(), "100644" | "100755" | "120000")
                 || stage.size > MAX_BYTES as u64
@@ -820,31 +861,33 @@ fn desired(
                         .into(),
                 );
             }
+            let filtered = |stage: &ConflictStage| {
+                let path = format!("--path={}", snap.file_path);
+                git(repo, &["cat-file", "--filters", &path, &stage.oid])
+            };
             let bytes = if stage.mode == "120000" {
                 git(repo, &["cat-file", "blob", &stage.oid])?
             } else {
-                git(
-                    repo,
-                    &[
-                        "cat-file",
-                        "--filters",
-                        &format!("--path={}", snap.file_path),
-                        &stage.oid,
-                    ],
-                )?
+                filtered(stage)?
             };
             if bytes.len() > MAX_BYTES {
                 return Err("Filtered content exceeds the 16 MiB resolution limit".into());
             }
-            refuse_conflict_markers(repo, &snap.file_path, &stage.mode, &bytes)?;
-            Ok((
-                Worktree {
+            let keeps_marker_lines =
+                check_side_for_markers(repo, &snap.file_path, &stage.mode, &bytes, || {
+                    base_to_compare(&snap.stages, MAX_BYTES)
+                        .map(filtered)
+                        .transpose()
+                })?;
+            Ok(Desired {
+                next: Worktree {
                     bytes: Some(bytes),
                     mode: stage.mode.clone(),
                 },
-                Some(stage.oid.clone()),
-                true,
-            ))
+                oid: Some(stage.oid.clone()),
+                write: true,
+                keeps_marker_lines,
+            })
         }
         ConflictFileChoice::Chunks(choices) => {
             let mut doc = snap
@@ -870,14 +913,15 @@ fn desired(
             .map_err(|e| e.to_string())?
             .trim()
             .to_owned();
-            Ok((
-                Worktree {
+            Ok(Desired {
+                next: Worktree {
                     bytes: Some(bytes),
                     mode: source.mode.clone(),
                 },
-                Some(oid),
-                true,
-            ))
+                oid: Some(oid),
+                write: true,
+                keeps_marker_lines: false,
+            })
         }
         ConflictFileChoice::Content(text) => {
             if text.len() > MAX_BYTES {
@@ -910,18 +954,24 @@ fn desired(
                     .unwrap_or("100644")
                     .to_string()
             };
-            Ok((
-                Worktree {
+            Ok(Desired {
+                next: Worktree {
                     bytes: Some(bytes),
                     mode,
                 },
-                Some(oid),
-                true,
-            ))
+                oid: Some(oid),
+                write: true,
+                keeps_marker_lines: false,
+            })
         }
         ConflictFileChoice::WorkingTree | ConflictFileChoice::StageOnly => {
             if source.mode == "missing" {
-                return Ok((source.clone(), None, false));
+                return Ok(Desired {
+                    next: source.clone(),
+                    oid: None,
+                    write: false,
+                    keeps_marker_lines: false,
+                });
             }
             if !matches!(source.mode.as_str(), "100644" | "100755" | "120000") {
                 return Err("Choose a complete side for a submodule conflict".into());
@@ -937,7 +987,12 @@ fn desired(
                 .map_err(|e| e.to_string())?
                 .trim()
                 .to_owned();
-            Ok((source.clone(), Some(oid), false))
+            Ok(Desired {
+                next: source.clone(),
+                oid: Some(oid),
+                write: false,
+                keeps_marker_lines: false,
+            })
         }
     }
 }
@@ -1107,9 +1162,21 @@ pub fn save_with_gate(
     };
     link_limitation(&request.choice, &current.stages)?;
     authorize_file(&request.file_path, file_op)?;
-    let (next, oid, write) = desired(&repo, &current, &source, &request.choice, &mut judge)?;
+    let Desired {
+        next,
+        oid,
+        write,
+        keeps_marker_lines,
+    } = desired(&repo, &current, &source, &request.choice, &mut judge)?;
     let mode = staged_mode(&request.choice, &current.stages, &source, &next);
-    transaction.prepare(&repo, &request.file_path, &mode, oid.as_deref(), &mut judge)?;
+    transaction.prepare(
+        &repo,
+        &request.file_path,
+        &mode,
+        oid.as_deref(),
+        keeps_marker_lines,
+        &mut judge,
+    )?;
     // Git's selected executable bit belongs in the index. A working tree that
     // cannot express it holds the file as 100644, so compare physical snapshots
     // in that mode.
@@ -1503,14 +1570,24 @@ fn object_sizes(repo: &Path, oids: &[String]) -> Result<Vec<u64>, CommandError> 
         .collect()
 }
 
-/// [`refuse_conflict_markers`] for a complete side, which lands as the blob it is.
-fn refuse_side_with_markers(
+/// The base version, when it is a file of at most `limit` bytes.
+fn base_to_compare(stages: &[ConflictStage], limit: usize) -> Option<&ConflictStage> {
+    stages.iter().find(|stage| {
+        stage.stage == 1
+            && matches!(stage.mode.as_str(), "100644" | "100755")
+            && stage.size <= limit as u64
+    })
+}
+
+/// [`check_side_for_markers`] for a side of a proposal, which lands as the blob it is.
+fn check_proposal_side(
     repo: &Path,
     path: &str,
+    stages: &[ConflictStage],
     stage: &ConflictStage,
-) -> Result<(), CommandError> {
+) -> Result<bool, CommandError> {
     if !matches!(stage.mode.as_str(), "100644" | "100755") {
-        return Ok(());
+        return Ok(false);
     }
     if stage.size > MAX_OUTPUT_BYTES as u64 {
         return Err(format!(
@@ -1518,8 +1595,12 @@ fn refuse_side_with_markers(
         )
         .into());
     }
-    let bytes = git(repo, &["cat-file", "blob", &stage.oid])?;
-    refuse_conflict_markers(repo, path, &stage.mode, &bytes)
+    let blob = |stage: &ConflictStage| git(repo, &["cat-file", "blob", &stage.oid]);
+    check_side_for_markers(repo, path, &stage.mode, &blob(stage)?, || {
+        base_to_compare(stages, MAX_OUTPUT_BYTES)
+            .map(blob)
+            .transpose()
+    })
 }
 
 fn proposal_file_revision(
@@ -1733,6 +1814,13 @@ pub fn build_resolved_proposal_tree(
         target_tip_oid,
         &pkg.summary.source_commit_oid,
     )?;
+    if inspection.conflict_without_file {
+        return Err(
+            "Git also reports a conflict that names no file, which a proposal cannot settle. \
+             Merge the two branches in a checkout instead"
+                .into(),
+        );
+    }
 
     let recorded_keys: Option<Vec<ConflictFileKey>> = if target_tip_oid != pkg.summary.tip_oid {
         Some(land_proposals::extract_conflict_keys(
@@ -1757,6 +1845,8 @@ pub fn build_resolved_proposal_tree(
         path: String,
         mode: String,
         oid_or_bytes: Option<Result<String, (String, Vec<u8>)>>,
+        /// See [`check_side_for_markers`].
+        keeps_marker_lines: bool,
     }
     let mut prepared = Vec::with_capacity(inspection.conflicts.len());
     let mut keys = Vec::with_capacity(inspection.conflicts.len());
@@ -1808,6 +1898,7 @@ pub fn build_resolved_proposal_tree(
                     path: path.clone(),
                     mode: entry.mode.clone(),
                     oid_or_bytes: Some(Err((entry.mode.clone(), entry.bytes.clone()))),
+                    keeps_marker_lines: false,
                 }
             }
             ProposalResolutionChoice::SessionChoice(ConflictFileChoice::WorkingTree)
@@ -1829,17 +1920,19 @@ pub fn build_resolved_proposal_tree(
                 };
                 match stages.iter().find(|s| s.stage == side) {
                     Some(stage) => {
-                        refuse_side_with_markers(&repo, path, stage)?;
+                        let keeps_marker_lines = check_proposal_side(&repo, path, &stages, stage)?;
                         PreparedResolution {
                             path: path.clone(),
                             mode: stage.mode.clone(),
                             oid_or_bytes: Some(Ok(stage.oid.clone())),
+                            keeps_marker_lines,
                         }
                     }
                     None => PreparedResolution {
                         path: path.clone(),
                         mode: String::new(),
                         oid_or_bytes: None,
+                        keeps_marker_lines: false,
                     },
                 }
             }
@@ -1871,6 +1964,7 @@ pub fn build_resolved_proposal_tree(
                     path: path.clone(),
                     mode: mode.clone(),
                     oid_or_bytes: Some(Err((mode, bytes))),
+                    keeps_marker_lines: false,
                 }
             }
             ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Content(text)) => {
@@ -1884,6 +1978,7 @@ pub fn build_resolved_proposal_tree(
                     path: path.clone(),
                     mode: mode.clone(),
                     oid_or_bytes: Some(Err((mode, text.as_bytes().to_vec()))),
+                    keeps_marker_lines: false,
                 }
             }
         };
@@ -1987,6 +2082,10 @@ pub fn build_resolved_proposal_tree(
             index_info.as_bytes(),
         )?;
 
+        if item.keeps_marker_lines {
+            resolved_files.push(item.path);
+            continue;
+        }
         let literal = format!(":(literal){}", item.path);
         let mut check_args: Vec<&str> = PROPOSAL_INDEX_FLAGS.to_vec();
         check_args.extend([
@@ -2003,7 +2102,7 @@ pub fn build_resolved_proposal_tree(
         git_with_index(&repo, &private_index.path, &check_args, b"").map_err(|error| {
             error.wrap(|msg| {
                 format!(
-                    "Prepared proposal object for {} failed staged integrity check: {msg}",
+                    "Prepared proposal object for {} failed staged integrity check: {msg}. {MEANT_TO_HAVE_MARKERS}",
                     item.path
                 )
             })
@@ -2228,7 +2327,14 @@ mod tests {
         )
         .unwrap();
         transaction
-            .prepare(&repo, "file", "100644", Some(oid.trim()), &mut |_| Ok(()))
+            .prepare(
+                &repo,
+                "file",
+                "100644",
+                Some(oid.trim()),
+                false,
+                &mut |_| Ok(()),
+            )
             .unwrap();
         let source = read_worktree(&repo.join("file")).unwrap();
         let next = Worktree {
@@ -3026,6 +3132,15 @@ mod tests {
         ours: &[u8],
         theirs: &[u8],
     ) -> (tempfile::TempDir, PathBuf, String, String) {
+        whole_file_conflict_from(attributes, b"base\n", ours, theirs)
+    }
+
+    fn whole_file_conflict_from(
+        attributes: &str,
+        base: &[u8],
+        ours: &[u8],
+        theirs: &[u8],
+    ) -> (tempfile::TempDir, PathBuf, String, String) {
         let temp = tempfile::TempDir::new().unwrap();
         let repo = temp.path().canonicalize().unwrap();
         crate::test_support::git_in(&repo, &["init", "-b", "main"]);
@@ -3040,7 +3155,7 @@ mod tests {
                 .to_string()
         };
         fs::write(repo.join(".gitattributes"), format!("f.txt {attributes}\n")).unwrap();
-        commit(b"base\n");
+        commit(base);
         crate::test_support::git_in(&repo, &["checkout", "-b", "feat"]);
         let feat = commit(theirs);
         crate::test_support::git_in(&repo, &["checkout", "main"]);
@@ -3231,6 +3346,114 @@ mod tests {
             assert_marker_check(&format!("{name}, ours"), refused, ours);
             let theirs = save(b"ours\n", &bytes, ConflictFileChoice::Theirs);
             assert_marker_check(&format!("{name}, theirs"), refused, theirs);
+        }
+    }
+
+    /// This repository has such a file: a test that writes conflicts out in full.
+    #[test]
+    fn a_side_may_keep_the_marker_lines_its_base_version_had() {
+        let source = include_str!("../../tests/stress_test.rs");
+        assert!(ConflictResolver::validate_marker_free(source, 7).is_err());
+        let edited = |by: &str| source.replacen("use ", &format!("// {by}\nuse "), 1);
+        let (ours, theirs) = (edited("ours"), edited("theirs"));
+        // One leftover marker more than the file is meant to have.
+        let leftover = format!("{theirs}>>>>>>> feature-calc\n");
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        for (what, base, ours, theirs, takes) in [
+            (
+                "both sides keep them",
+                source.as_bytes().to_vec(),
+                ours.as_bytes().to_vec(),
+                theirs.as_bytes().to_vec(),
+                [true, true],
+            ),
+            (
+                "in UTF-16",
+                utf16(source),
+                utf16(&ours),
+                utf16(&theirs),
+                [true, true],
+            ),
+            (
+                // `git diff --check` compares with the checkout, where theirs adds them.
+                "ours removed them",
+                source.as_bytes().to_vec(),
+                b"nothing\n".to_vec(),
+                theirs.as_bytes().to_vec(),
+                [true, true],
+            ),
+            (
+                "theirs has one more",
+                source.as_bytes().to_vec(),
+                ours.as_bytes().to_vec(),
+                leftover.into_bytes(),
+                [true, false],
+            ),
+            (
+                "the base had none",
+                b"base\n".to_vec(),
+                b"ours\n".to_vec(),
+                theirs.as_bytes().to_vec(),
+                [true, false],
+            ),
+        ] {
+            for (choice, bytes, takes) in [
+                (ConflictFileChoice::Ours, &ours, takes[0]),
+                (ConflictFileChoice::Theirs, &theirs, takes[1]),
+            ] {
+                let what = format!("{what}, {choice:?}");
+                // `-diff` would silence the check Git makes of the staged file.
+                let attributes = if base.contains(&0) { "-diff" } else { "diff" };
+                let (_temp, repo, tip, feat) =
+                    whole_file_conflict_from(attributes, &base, &ours, &theirs);
+                let path = repo.to_str().unwrap();
+                let summary = park(&repo, &tip, &feat, &[("f.txt", b"done\n")]);
+                let built = build_resolved_proposal_tree(
+                    path,
+                    &BuildProposalTreeRequest {
+                        proposal_ref: summary.ref_name,
+                        expected_proposal_commit_oid: None,
+                        target_tip_oid: None,
+                        resolutions: vec![ProposalFileResolution {
+                            file_path: "f.txt".into(),
+                            revision: None,
+                            choice: ProposalResolutionChoice::SessionChoice(choice.clone()),
+                        }],
+                    },
+                );
+                assert!(crate::test_support::git_merge_in(&repo, &["merge", "feat"]));
+                let saved = save(
+                    path,
+                    &ConflictSaveRequest {
+                        file_path: "f.txt".into(),
+                        revision: snapshot(path, "f.txt").unwrap().revision,
+                        choice,
+                    },
+                );
+                if !takes {
+                    for error in [built.unwrap_err(), saved.unwrap_err()] {
+                        let error = error.into_message();
+                        assert!(
+                            error.contains("conflict markers")
+                                && error.contains("conflict-marker-size"),
+                            "{what}: {error}"
+                        );
+                    }
+                    continue;
+                }
+                let tree = built
+                    .unwrap_or_else(|error| panic!("{what}, proposal: {}", error.into_message()))
+                    .tree_oid;
+                let saved = saved.unwrap_or_else(|error| {
+                    panic!("{what}, working tree: {}", error.into_message())
+                });
+                assert!(saved.staged, "{what}: {}", saved.message);
+                for object in [format!("{tree}:f.txt"), ":f.txt".into()] {
+                    let landed = git(&repo, &["cat-file", "blob", &object]).unwrap();
+                    assert!(landed == *bytes, "{what}: {object}");
+                }
+            }
         }
     }
 

@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import UnifiedPatchView from "../UnifiedPatchView.svelte";
 import { dispatchReviewCommentsToAgent, reviewCommentsStore } from "../../diff/reviewComments";
+import { mapReviewCommentsToGitHub } from "../../github/prActions";
 
 const SAMPLE_PATCH = [
   "diff --git a/src/auth.ts b/src/auth.ts",
@@ -86,5 +87,81 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-open-github-review"');
+    expect(prSource).toContain('data-testid="pr-files-review-form"');
+    expect(prSource).toContain('data-testid="pr-submit-batched-review"');
+    expect(prSource).toContain('data-testid="pr-overview-inline-notice"');
+  });
+
+  it("uses neutral review comment placeholder in UnifiedPatchView and maps inline comments for GitHub", () => {
+    const patchViewSource = readFileSync(new URL("../UnifiedPatchView.svelte", import.meta.url), "utf8");
+    expect(patchViewSource).toContain('placeholder="Write a review comment…"');
+    expect(patchViewSource).not.toContain("Write review note for the agent");
+
+    const oldComment = reviewCommentsStore.add({
+      scopeKey: "pr:/repo#42",
+      filePath: "src/auth.ts",
+      startLine: 9,
+      endLine: 9,
+      side: "old",
+      note: "Keep fallback error",
+    });
+    const rangeComment = reviewCommentsStore.add({
+      scopeKey: "pr:/repo#42",
+      filePath: "src/auth.ts",
+      startLine: 11,
+      endLine: 13,
+      side: "ctx",
+      note: "Clarify branch condition",
+    });
+    expect(oldComment).not.toBeNull();
+    expect(rangeComment).not.toBeNull();
+
+    const mapped = mapReviewCommentsToGitHub(reviewCommentsStore.forScope("pr:/repo#42"));
+    expect(mapped).toEqual([
+      { path: "src/auth.ts", line: 9, side: "left", body: "Keep fallback error" },
+      {
+        path: "src/auth.ts",
+        start_line: 11,
+        start_side: "right",
+        line: 13,
+        side: "right",
+        body: "Clarify branch condition",
+      },
+    ]);
+  });
+
+  it("preserves local comments on failure or cancel and clears them only after review submission succeeds", async () => {
+    const scopeKey = "pr:/repo#42";
+    reviewCommentsStore.add({
+      scopeKey,
+      filePath: "src/auth.ts",
+      startLine: 11,
+      endLine: 11,
+      side: "new",
+      note: "Use typed DomainError here",
+    });
+
+    const submit = async (outcome: "cancel" | "error" | "ok") => {
+      const comments = mapReviewCommentsToGitHub(reviewCommentsStore.forScope(scopeKey));
+      expect(comments).toHaveLength(1);
+      if (outcome === "cancel") return null;
+      if (outcome === "error") throw new Error("HTTP 422 Unprocessable Entity: commit_id is not part of the pull request");
+      reviewCommentsStore.clearScope(scopeKey);
+      return { output: "https://github.com/acme/repo/pull/42#pullrequestreview-1" };
+    };
+
+    // Cancel preserves comments.
+    expect(await submit("cancel")).toBeNull();
+    expect(reviewCommentsStore.forScope(scopeKey)).toHaveLength(1);
+
+    // 422 failure preserves comments.
+    await expect(submit("error")).rejects.toThrow("422");
+    expect(reviewCommentsStore.forScope(scopeKey)).toHaveLength(1);
+
+    // Success clears comments.
+    const ok = await submit("ok");
+    expect(ok?.output).toContain("pullrequestreview-1");
+    expect(reviewCommentsStore.forScope(scopeKey)).toHaveLength(0);
   });
 });

@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { onMount } from "svelte";
   import ArrowLeft from "@lucide/svelte/icons/arrow-left";
   import Folder from "@lucide/svelte/icons/folder";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
@@ -27,8 +28,12 @@
     onback: () => void;
     onpick: (group: string) => void;
     onnew: () => void;
+    /** The rows are in the DOM. The picker is its own chunk, so the opener cannot time this itself. */
+    onready?: () => void;
   }
-  let { title, current, groups, parentFolder, onback, onpick, onnew }: Props = $props();
+  let { title, current, groups, parentFolder, onback, onpick, onnew, onready }: Props = $props();
+
+  onMount(() => onready?.());
 
   // The parent folder has its own row, so it is not listed twice.
   const offerParent = $derived(parentFolder !== null && parentFolder !== current);

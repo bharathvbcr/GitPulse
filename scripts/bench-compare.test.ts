@@ -259,6 +259,135 @@ describe("compare: the regression gate", () => {
     expect(legacyVerdict.code).toBe(0);
     expect(legacyVerdict.summary.resource_deltas).toEqual([]);
   });
+
+  it("does not let a limit pass on a resource that was not measured", () => {
+    const fleet = (metrics: Record<string, number | null>) =>
+      report("fleet_coordination", {
+        // @ts-expect-error schema-1 resource metrics
+        waylode_10_branches: { min_ns: 10_000_000, metrics },
+      });
+    const measured = { cpu_ms: 100, rss_kib: 50_000, disk_bytes: 1_000_000, noise_floor_ns: 100_000 };
+    const baseline = buildBaseline(runOf(fleet(measured)));
+
+    for (const cpu of [null, undefined]) {
+      const { cpu_ms: _cpu, ...rest } = measured;
+      const run = runOf(fleet(cpu === undefined ? rest : { ...rest, cpu_ms: cpu }));
+      const verdict = compare(baseline, run, { cpuRatio: 1.4, rssRatio: 1.5, diskRatio: 1.25 });
+      expect(verdict.code).toBe(1);
+      expect(verdict.failures).toEqual([
+        `fleet_coordination / waylode_10_branches: resource cpu_ms was not measured (${cpu ?? "absent"}), limit 1.4x`,
+      ]);
+      // No reading, no delta: it must not read as "down to nothing".
+      expect(verdict.summary.resource_deltas.map((delta) => delta.metric)).not.toContain("cpu_ms");
+      // Without a limit on it nothing is claimed, so nothing fails.
+      expect(compare(baseline, run, { diskRatio: 1.25 }).code).toBe(0);
+    }
+
+    // Down to nothing is a reading, and an improvement: it is held against the limit and passes.
+    for (const key of ["cpu_ms", "rss_kib", "disk_bytes"]) {
+      const verdict = compare(baseline, runOf(fleet({ ...measured, [key]: 0 })), { resourceRatio: 1.5 });
+      expect(verdict.failures).toEqual([]);
+      expect(verdict.code).toBe(0);
+      expect(verdict.summary.resource_deltas.find((delta) => delta.metric === key)).toMatchObject({
+        current: 0,
+        ratio: 0,
+      });
+    }
+
+    // A baseline from the same platform has no figure either; the limit still was not checked.
+    const blind = runOf(fleet({ ...measured, cpu_ms: null }));
+    expect(compare(buildBaseline(blind), blind, { cpuRatio: 1.4 }).failures.join()).toMatch(/cpu_ms was not measured/);
+
+    // A row that lost its metrics altogether, and a bench that never had any.
+    const bare = runOf(report("fleet_coordination", { waylode_10_branches: { min_ns: 10_000_000 } }));
+    expect(compare(baseline, bare, { resourceRatio: 1.5 }).failures).toHaveLength(3);
+    expect(compare(buildBaseline(bare), bare, { resourceRatio: 1.5 }).code).toBe(0);
+  });
+
+  it("enforces independent per-metric thresholds (cpuRatio, rssRatio, diskRatio) and overrides resourceRatio", () => {
+    const baseFleet = report("fleet_coordination", {
+      waylode_10_branches: {
+        min_ns: 10_000_000,
+        // @ts-expect-error schema-1 resource metrics
+        metrics: { cpu_ms: 100, rss_kib: 50_000, disk_bytes: 1_000_000, noise_floor_ns: 100_000 },
+      },
+    });
+    const baseline = buildBaseline(runOf(baseFleet));
+
+    // CPU +30% (1.30x), RSS +60% (1.60x), Disk +25% (1.25x)
+    const run = report("fleet_coordination", {
+      waylode_10_branches: {
+        min_ns: 10_000_000,
+        // @ts-expect-error schema-1 resource metrics
+        metrics: { cpu_ms: 130, rss_kib: 80_000, disk_bytes: 1_250_000, noise_floor_ns: 150_000 },
+      },
+    });
+
+    // Tight disk gate (1.2x) fails disk_bytes while loose RSS gate (2.0x) and CPU gate (1.4x) pass.
+    const diskFail = compare(baseline, runOf(run), { cpuRatio: 1.4, rssRatio: 2.0, diskRatio: 1.2 });
+    expect(diskFail.code).toBe(1);
+    expect(diskFail.failures.length).toBe(1);
+    expect(diskFail.failures[0]).toMatch(/resource disk_bytes.*1\.25x, limit 1\.2x/);
+
+    // Per-metric flag overrides --resource-ratio: resourceRatio=1.5 would fail RSS (1.6x),
+    // but rssRatio=1.8 overrides it while cpuRatio=1.2 tightens CPU (1.3x).
+    const overrideVerdict = compare(baseline, runOf(run), {
+      resourceRatio: 1.5,
+      cpuRatio: 1.2,
+      rssRatio: 1.8,
+    });
+    expect(overrideVerdict.code).toBe(1);
+    expect(overrideVerdict.failures.length).toBe(1);
+    expect(overrideVerdict.failures[0]).toMatch(/resource cpu_ms.*1\.30x, limit 1\.2x/);
+
+    // All within per-metric limits -> passes.
+    const passAll = compare(baseline, runOf(run), { cpuRatio: 1.4, rssRatio: 1.8, diskRatio: 1.3 });
+    expect(passAll.code).toBe(0);
+    expect(passAll.failures).toEqual([]);
+  });
+
+  it("validates that competitor_rows include positive cpu_ms, rss_kib, disk_bytes, and noise_floor_ns when present", () => {
+    const baseFleet = report("fleet_coordination", {
+      waylode_10_branches: { min_ns: 10_000_000 },
+    });
+    const baseline = buildBaseline(runOf(baseFleet));
+
+    const completeComp = report(
+      "fleet_coordination",
+      { waylode_10_branches: { min_ns: 10_000_000 } },
+      {
+        competitor_rows: {
+          competitor_git_town_10_branches: {
+            n: 3,
+            min_ns: 50_000_000,
+            metrics: { cpu_ms: 42.5, rss_kib: 18_000, disk_bytes: 512_000, noise_floor_ns: 95_000 },
+          },
+        },
+      },
+    );
+    expect(compare(baseline, runOf(completeComp)).code).toBe(0);
+
+    const zeroCpuAndMissingDisk = report(
+      "fleet_coordination",
+      { waylode_10_branches: { min_ns: 10_000_000 } },
+      {
+        competitor_rows: {
+          competitor_git_town_10_branches: {
+            n: 3,
+            min_ns: 50_000_000,
+            metrics: { cpu_ms: 0, rss_kib: 18_000, noise_floor_ns: 0 },
+          },
+        },
+      },
+    );
+    const bad = compare(baseline, runOf(zeroCpuAndMissingDisk));
+    expect(bad.code).toBe(1);
+    const joined = bad.failures.join("\n");
+    expect(joined).toMatch(/competitor_rows \/ competitor_git_town_10_branches: missing or non-positive metric cpu_ms/);
+    expect(joined).toMatch(/competitor_rows \/ competitor_git_town_10_branches: missing or non-positive metric disk_bytes/);
+    expect(joined).toMatch(/competitor_rows \/ competitor_git_town_10_branches: missing or non-positive metric noise_floor_ns/);
+    expect(joined).not.toMatch(/metric rss_kib/);
+  });
 });
 
 describe("report validation and baseline building", () => {
@@ -349,6 +478,71 @@ describe("the CLI", () => {
     expect((await run(["--results", "x", "--baseline", "a", "--write-baseline", "b"])).code).toBe(2);
     expect((await run(["--results", "x", "--baseline", "a", "--ratio", "-1"])).code).toBe(2);
     expect((await run(["--results", "x", "--baseline", "a", "--resource-ratio", "-1"])).code).toBe(2);
+    expect((await run(["--results", "x", "--baseline", "a", "--cpu-ratio", "0"])).code).toBe(2);
+    expect((await run(["--results", "x", "--baseline", "a", "--rss-ratio", "-2"])).code).toBe(2);
+    expect((await run(["--results", "x", "--baseline", "a", "--disk-ratio", "abc"])).code).toBe(2);
+  });
+
+  it("gates per-metric CLI flags (--cpu-ratio, --rss-ratio, --disk-ratio) and competitor_rows completeness", async () => {
+    const baseReport = report("fleet_coordination", {
+      waylode_10_branches: {
+        min_ns: 10_000_000,
+        // @ts-expect-error schema-1 resource metrics
+        metrics: { cpu_ms: 50, rss_kib: 40_000, disk_bytes: 500_000, noise_floor_ns: 100_000 },
+      },
+    });
+    const { dir, results } = await workspace([baseReport]);
+    const baseline = path.join(dir, "baseline.json");
+    expect((await run(["--results", results, "--write-baseline", baseline])).code).toBe(0);
+
+    // Disk regressed 1.3x, RSS spiked 1.6x, CPU steady.
+    const diskRegressed = report("fleet_coordination", {
+      waylode_10_branches: {
+        min_ns: 10_000_000,
+        // @ts-expect-error schema-1 resource metrics
+        metrics: { cpu_ms: 52, rss_kib: 64_000, disk_bytes: 650_000, noise_floor_ns: 100_000 },
+      },
+    });
+    const runDir = await workspace([diskRegressed]);
+    const failDisk = await run([
+      "--results",
+      runDir.results,
+      "--baseline",
+      baseline,
+      "--cpu-ratio",
+      "1.4",
+      "--rss-ratio",
+      "1.8",
+      "--disk-ratio",
+      "1.2",
+    ]);
+    expect(failDisk.code).toBe(1);
+    expect(failDisk.stderr).toMatch(/resource disk_bytes/);
+    expect(failDisk.stderr).not.toMatch(/resource rss_kib/);
+
+    const badComp = report(
+      "fleet_coordination",
+      {
+        waylode_10_branches: {
+          min_ns: 10_000_000,
+          // @ts-expect-error schema-1 resource metrics
+          metrics: { cpu_ms: 50, rss_kib: 40_000, disk_bytes: 500_000, noise_floor_ns: 100_000 },
+        },
+      },
+      {
+        competitor_rows: {
+          competitor_wt_10_branches: {
+            n: 3,
+            min_ns: 20_000_000,
+            metrics: { cpu_ms: 0, rss_kib: 10_000, disk_bytes: 100_000, noise_floor_ns: 50_000 },
+          },
+        },
+      },
+    );
+    const badCompDir = await workspace([badComp]);
+    const failComp = await run(["--results", badCompDir.results, "--baseline", baseline]);
+    expect(failComp.code).toBe(1);
+    expect(failComp.stderr).toMatch(/competitor_rows \/ competitor_wt_10_branches: missing or non-positive metric cpu_ms/);
   });
 
   it("writes metrics into baseline and gates resource regressions via --resource-ratio", async () => {

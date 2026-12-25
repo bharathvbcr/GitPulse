@@ -2157,77 +2157,177 @@ fn legacy_state_bytes(version: u64) -> Vec<u8> {
 }
 
 #[test]
-fn legacy_policy_is_adopted_when_the_new_state_is_absent_and_the_legacy_file_stays() {
-    let temp = tempfile::tempdir().unwrap();
-    let (legacy, target) = (temp.path().join("GitPulse"), temp.path().join("Waylode"));
-    fs::create_dir_all(&legacy).unwrap();
+fn earlier_settings_apply_until_this_build_saves_its_own_and_their_file_stays() {
+    let (_temp, cleaner, root) = fixture();
+    let earlier = root.join("GitPulse");
+    fs::create_dir_all(&earlier).unwrap();
     let bytes = legacy_state_bytes(1);
-    fs::write(legacy.join("state.json"), &bytes).unwrap();
-    assert!(super::adopt_legacy_policy(&legacy, &target).unwrap());
-    assert_eq!(fs::read(target.join("state.json")).unwrap(), bytes);
-    assert_eq!(fs::read(legacy.join("state.json")).unwrap(), bytes);
-    let adopted = Cleaner::new(target).read().unwrap();
-    assert_eq!(adopted.config.interval_hours, 6);
-    // A second start finds the state present and does nothing.
-    assert!(!super::adopt_legacy_policy(&legacy, &temp.path().join("Waylode")).unwrap());
+    fs::write(earlier.join("state.json"), &bytes).unwrap();
+    let cleaner = Cleaner::with_earlier(cleaner.dir.clone(), vec![earlier.clone()]);
+    assert_eq!(cleaner.read().unwrap().config.interval_hours, 6);
+
+    // The first change is made to them, not to the defaults.
+    cleaner
+        .update(|saved| {
+            saved.config.retention_days = 30;
+            Ok(())
+        })
+        .unwrap();
+    let own = Cleaner::new(cleaner.dir.clone()).read().unwrap().config;
+    assert_eq!((own.interval_hours, own.retention_days), (6, 30));
+    assert_eq!(fs::read(earlier.join("state.json")).unwrap(), bytes);
+    // From then on the earlier file says nothing, whatever becomes of it.
+    fs::write(earlier.join("state.json"), b"{not json").unwrap();
+    assert_eq!(cleaner.read().unwrap().config.retention_days, 30);
 }
 
+/// The newest earlier build's settings count. When they cannot be read, neither
+/// an older file nor the defaults stand in for them.
 #[test]
-fn legacy_policy_never_overwrites_an_existing_new_state() {
+fn the_newest_earlier_settings_win_and_are_never_skipped() {
     let temp = tempfile::tempdir().unwrap();
-    let (legacy, target) = (temp.path().join("GitPulse"), temp.path().join("Waylode"));
-    fs::create_dir_all(&legacy).unwrap();
-    fs::create_dir_all(&target).unwrap();
-    fs::write(legacy.join("state.json"), legacy_state_bytes(1)).unwrap();
-    fs::write(target.join("state.json"), b"keep me").unwrap();
-    assert!(!super::adopt_legacy_policy(&legacy, &target).unwrap());
-    assert_eq!(fs::read(target.join("state.json")).unwrap(), b"keep me");
+    let root = crate::engine::process::canonicalize_plain(temp.path()).unwrap();
+    let (newer, older) = (root.join("newer"), root.join("older"));
+    let cleaner = Cleaner::with_earlier(root.join("state"), vec![newer.clone(), older.clone()]);
+    assert_eq!(
+        cleaner.read().unwrap().config.interval_hours,
+        Saved::default().config.interval_hours,
+        "no build saved anything"
+    );
+    fs::create_dir_all(&older).unwrap();
+    fs::write(older.join("state.json"), legacy_state_bytes(1)).unwrap();
+    assert_eq!(cleaner.read().unwrap().config.interval_hours, 6);
+    fs::create_dir_all(&newer).unwrap();
+    let mut state: serde_json::Value = serde_json::from_slice(&legacy_state_bytes(1)).unwrap();
+    state["config"]["interval_hours"] = 12.into();
+    fs::write(newer.join("state.json"), state.to_string()).unwrap();
+    assert_eq!(cleaner.read().unwrap().config.interval_hours, 12);
+    fs::write(newer.join("state.json"), b"{not json").unwrap();
+    assert!(cleaner.read().is_err());
 }
 
+/// Settings that are there but cannot be used stop the cleaner and say so. It
+/// used to go on with the defaults, which know none of the person's limits.
 #[test]
-fn an_invalid_or_too_new_legacy_policy_is_not_adopted() {
+fn earlier_settings_that_cannot_be_read_stop_the_cleaner_with_the_reason() {
     for bytes in [
         b"{not json".to_vec(),
         legacy_state_bytes(u64::from(VERSION) + 1),
     ] {
-        let temp = tempfile::tempdir().unwrap();
-        let (legacy, target) = (temp.path().join("GitPulse"), temp.path().join("Waylode"));
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(legacy.join("state.json"), &bytes).unwrap();
-        assert!(super::adopt_legacy_policy(&legacy, &target).is_err());
-        assert!(!target.join("state.json").exists());
-        assert_eq!(fs::read(legacy.join("state.json")).unwrap(), bytes);
-        // The cleaner starts with defaults.
-        assert_eq!(
-            Cleaner::new(target).read().unwrap().config.interval_hours,
-            Saved::default().config.interval_hours
+        let (_temp, cleaner, root) = fixture();
+        let earlier = root.join("GitPulse");
+        fs::create_dir_all(&earlier).unwrap();
+        fs::write(earlier.join("state.json"), &bytes).unwrap();
+        let cleaner = Arc::new(Cleaner::with_earlier(
+            cleaner.dir.clone(),
+            vec![earlier.clone()],
+        ));
+        let said = cleaner.state().unwrap_err().into_message();
+        assert!(
+            said.contains("nothing is cleaned up") && said.contains(earlier.to_str().unwrap()),
+            "{said}"
         );
+        // Opening a repository switches the default schedule on; not now.
+        let now = crate::storage::hygiene::now();
+        assert!(cleaner.ensure_managed_root(&root, now).is_err());
+        cleaner.clock_tick(None, true, u64::MAX);
+        assert!(!cleaner.active.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!cleaner.dir.join("state.json").exists());
+        assert_eq!(fs::read(earlier.join("state.json")).unwrap(), bytes);
+        // Moved away by the person, the cleaner starts afresh.
+        fs::remove_file(earlier.join("state.json")).unwrap();
+        assert!(cleaner.state().is_ok());
     }
 }
 
-/// Adoption makes the ancestor check `Cleaner::read` makes: a legacy hygiene
-/// directory that is a symlink to elsewhere is not adopted, even when the file
-/// it leads to is a valid policy.
+/// The ancestor check `Cleaner::read` makes: an earlier folder that is a
+/// symlink to elsewhere is not used, even when the file it leads to is valid.
 #[cfg(unix)]
 #[test]
-fn a_legacy_policy_behind_a_symlinked_directory_is_not_adopted() {
-    let temp = tempfile::tempdir().unwrap();
-    let real = temp.path().join("elsewhere");
+fn earlier_settings_behind_a_symlinked_directory_are_not_used() {
+    let (_temp, cleaner, root) = fixture();
+    let real = root.join("elsewhere");
     fs::create_dir_all(&real).unwrap();
     fs::write(real.join("state.json"), legacy_state_bytes(1)).unwrap();
-    let legacy = temp.path().join("GitPulse");
-    std::os::unix::fs::symlink(&real, &legacy).unwrap();
-    let target = temp.path().join("Waylode");
-    assert!(super::adopt_legacy_policy(&legacy, &target).is_err());
-    assert!(!target.join("state.json").exists());
+    let earlier = root.join("GitPulse");
+    std::os::unix::fs::symlink(&real, &earlier).unwrap();
+    let cleaner = Cleaner::with_earlier(cleaner.dir.clone(), vec![earlier]);
+    assert!(cleaner.read().is_err());
+    assert!(!cleaner.dir.join("state.json").exists());
 }
 
+/// What the app and the daemon ask for, in a home where beta 1 ran: its folder
+/// is found on every system, and a scheduled run keeps to the limits set there.
+#[cfg(unix)]
 #[test]
-fn a_missing_legacy_policy_adopts_nothing() {
-    let temp = tempfile::tempdir().unwrap();
-    let target = temp.path().join("Waylode");
-    assert!(!super::adopt_legacy_policy(&temp.path().join("GitPulse"), &target).unwrap());
-    assert!(!target.exists());
+fn a_scheduled_run_keeps_to_the_limits_a_beta_1_profile_set() {
+    use crate::test_support::env::{bind_env, env_serial};
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (_temp, _unused, root) = fixture();
+    let env = env_serial();
+    let home = root.join("home");
+    let _env = bind_env(&env)
+        .set("HOME", &home)
+        .set("XDG_CONFIG_HOME", home.join(".config"))
+        .set("XDG_STATE_HOME", home.join(".local/state"))
+        .remove(crate::tool_config::TOOL_CONFIG_ENV)
+        .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+    let beta_1 = crate::tool_config::legacy_config_dir().unwrap();
+    assert!(beta_1.starts_with(&home));
+    let current = crate::path_layout::state_dir().unwrap().join("hygiene");
+    assert!(current.starts_with(&home));
+
+    let r = repo(&root, "a");
+    fs::write(r.join(".gitignore"), "__pycache__/\n").unwrap();
+    crate::test_support::git_in(&r, &["add", ".gitignore"]);
+    crate::test_support::git_in(&r, &["commit", "-qm", "fixture"]);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 86400);
+    let cache_in = |dir: &str| {
+        let cache = r.join(dir).join("__pycache__");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("a.pyc"), "bytecode").unwrap();
+        for path in [cache.join("a.pyc"), cache.clone()] {
+            crate::test_support::set_modified(&path, old).unwrap();
+        }
+        cache
+    };
+    let (kept, free) = (cache_in("kept"), cache_in("free"));
+
+    let now = crate::storage::hygiene::now();
+    let mut state: serde_json::Value = serde_json::from_slice(&legacy_state_bytes(1)).unwrap();
+    state["config"]["enabled"] = true.into();
+    state["config"]["next_run_at"] = now.into();
+    state["config"]["roots"] = serde_json::json!([r]);
+    state["config"]["exclusions"] = serde_json::json!([kept]);
+    state["config"]["long_lived_paths"] = serde_json::json!([root.join("models")]);
+    let earlier = beta_1.join("hygiene");
+    fs::create_dir_all(&earlier).unwrap();
+    fs::write(earlier.join("state.json"), state.to_string()).unwrap();
+
+    let mut cleaner = Cleaner::with_earlier(current.clone(), super::earlier_policy_dirs(&current));
+    cleaner.activity_override = Some(|_| Ok(()));
+    // This thread holds the environment lock until the worker is done.
+    cleaner.gate_override = Some(|_, _, _| Ok(()));
+    let cleaner = Arc::new(cleaner);
+    let shown = cleaner.state().unwrap().config;
+    assert!(shown.enabled);
+    assert_eq!(shown.exclusions, [kept.to_str().unwrap()]);
+    assert_eq!(
+        shown.long_lived_paths,
+        [root.join("models").to_str().unwrap()]
+    );
+
+    cleaner.clock_tick(None, false, now);
+    let after = wait(&cleaner);
+    assert_eq!(after.history.len(), 1, "the run happened: {after:?}");
+    assert!(
+        kept.join("a.pyc").is_file(),
+        "excluded in beta 1: {after:?}"
+    );
+    assert!(
+        !free.exists(),
+        "the run did clean, so what it kept was kept on purpose: {after:?}"
+    );
 }
 
 /// A brand-new install gets the default-on scopes and no preview, so the app
@@ -3047,10 +3147,22 @@ fn default_cleaner_config_and_effective_scopes_allow_worktree_caches_without_pre
     );
 
     // Cleaner::ensure_managed_root and set_auto_worktree_caches persist cleanly.
-    let state = cleaner.ensure_managed_root(&root, now).unwrap();
-    assert!(state.config.enabled);
-    assert!(state.config.auto_worktree_caches);
-    assert_eq!(state.config.roots.len(), 1);
+    let managed = cleaner.ensure_managed_root(&root, now);
+    if cfg!(unix) {
+        let state = managed.unwrap();
+        assert!(state.config.enabled);
+        assert!(state.config.auto_worktree_caches);
+        assert_eq!(state.config.roots.len(), 1);
+    } else {
+        // There is no scheduled cleanup to turn on elsewhere: it is refused, and nothing
+        // is saved as though it were on.
+        assert!(managed
+            .unwrap_err()
+            .contains("Scheduled cleanup is unavailable on this platform"));
+        let state = cleaner.state().unwrap();
+        assert!(!state.config.enabled);
+        assert!(state.config.roots.is_empty());
+    }
     let opted_out = cleaner.set_auto_worktree_caches(false).unwrap();
     assert!(!opted_out.config.auto_worktree_caches);
     let json = serde_json::to_value(&opted_out.config).unwrap();
@@ -4659,10 +4771,17 @@ fn the_prune_scope_surfaces_and_prunes_missing_prunable_worktrees() {
         &root,
         super::ReclaimScopes {
             prune_worktrees: true,
+            // On by default, and it reads this computer's real session folders:
+            // more of those than it examines, and no preview here is complete.
+            agent_scratch_builds: false,
             ..Default::default()
         },
     );
     let preview = cleaner.inventory().unwrap();
+    assert!(
+        preview.scopes_complete,
+        "no run may use a scope whose preview did not finish: {preview:?}"
+    );
     let prunable_candidates: Vec<_> = preview
         .candidates
         .iter()
@@ -4686,12 +4805,11 @@ fn the_prune_scope_surfaces_and_prunes_missing_prunable_worktrees() {
     let mut run = journaled_run(&cleaner, "prunable-run");
     {
         let _run_lock = cleaner.lock("run.lock").unwrap();
-        cleaner
-            .perform_with_gate(&saved, &mut run, |_, argv, _| {
-                gated.push(argv.map(<[String]>::to_vec));
-                Ok(())
-            })
-            .unwrap();
+        let outcome = cleaner.perform_with_gate(&saved, &mut run, |_, argv, _| {
+            gated.push(argv.map(<[String]>::to_vec));
+            Ok(())
+        });
+        assert!(outcome.is_ok(), "{outcome:?}: {run:?}");
     }
     assert_eq!(run.items[0].status, "completed", "{run:?}");
     assert!(

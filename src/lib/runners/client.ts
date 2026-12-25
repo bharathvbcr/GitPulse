@@ -4,6 +4,7 @@
 import { invoke } from "../ipc/invoke";
 import type { ChannelFactory, PtyBus } from "../terminal/ptyBus";
 import { ptyBus } from "../terminal/ptyBus.tauri";
+import { rememberRunnerSession } from "../terminal/runnerSessions";
 
 /** Mirrors `Origin` in src-tauri/src/runner/types.rs (same name, so enum-variant-contract compares them). */
 export type Origin = "user" | "provisioned";
@@ -434,6 +435,7 @@ export async function startRunnerSession(params: {
       onOutput: output.channel,
     });
     output.bind(started.terminal.id);
+    rememberRunnerSession(started.terminal.id);
     return started;
   } catch (err) {
     output.release();
@@ -456,6 +458,7 @@ export async function reconnectRunnerSession(params: {
       onOutput: output.channel,
     });
     output.bind(spawned.id);
+    rememberRunnerSession(spawned.id);
     return spawned;
   } catch (err) {
     output.release();

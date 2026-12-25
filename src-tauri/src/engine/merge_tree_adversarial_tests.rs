@@ -150,22 +150,25 @@ fn dirt_after_the_check_is_never_clobbered() {
         let (dir, lane) = fixture();
         let repo = dir.path().to_path_buf();
         let before_ref = git(&repo, &["rev-parse", "refs/heads/main"]);
-        let mut injected: Option<Snapshot> = None;
+        let injected = std::rc::Rc::new(std::cell::RefCell::new(None::<Snapshot>));
+        let (seen, at) = (injected.clone(), repo.clone());
+        let _injected = crate::engine::merge_tree::following::inject(move |_| {
+            dirt(&at);
+            *seen.borrow_mut() = Some(snapshot(&at));
+            Ok(())
+        });
         let result = merge_and_teardown_worktree(
             repo.to_str().unwrap(),
             lane.path().to_str().unwrap(),
             Some("main"),
             false,
             None,
-            &mut |argv: &GateArgv<'_>| {
-                if argv.first() == Some(&"update-index") && injected.is_none() {
-                    dirt(&repo);
-                    injected = Some(snapshot(&repo));
-                }
-                Ok(())
-            },
+            &mut |_| Ok(()),
         );
-        let injected = injected.unwrap_or_else(|| panic!("{label}: the window was never reached"));
+        let injected = injected
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| panic!("{label}: the window was never reached"));
         let after = snapshot(&repo);
         eprintln!(
             "{label}: {:?}",
@@ -217,50 +220,33 @@ fn dirt_after_the_check_is_never_clobbered() {
 fn the_revert_never_overwrites_another_actors_ref_move() {
     let (dir, lane) = fixture();
     let repo = dir.path().to_path_buf();
-    let mut theirs = String::new();
-    let mut failed_once = false;
+    let theirs = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let (moved_to, at) = (theirs.clone(), repo.clone());
+    let _injected = crate::engine::merge_tree::following::inject(move |_| {
+        let candidate = git(&at, &["rev-parse", "refs/heads/main"]);
+        let tree = format!("{candidate}^{{tree}}");
+        let theirs = git(
+            &at,
+            &["commit-tree", &tree, "-p", &candidate, "-m", "theirs"],
+        );
+        git(&at, &["update-ref", "refs/heads/main", &theirs, &candidate]);
+        *moved_to.borrow_mut() = theirs;
+        Err(CommandError::plain("injected read-tree failure"))
+    });
     let refused = merge_and_teardown_worktree(
         repo.to_str().unwrap(),
         lane.path().to_str().unwrap(),
         Some("main"),
         false,
         None,
-        &mut |argv: &GateArgv<'_>| {
-            if argv.first() == Some(&"read-tree") && !failed_once {
-                failed_once = true;
-                let candidate = git(&repo, &["rev-parse", "refs/heads/main"]);
-                let tree = format!("{candidate}^{{tree}}");
-                theirs = git(
-                    &repo,
-                    &[
-                        "commit-tree",
-                        tree.as_str(),
-                        "-p",
-                        candidate.as_str(),
-                        "-m",
-                        "theirs",
-                    ],
-                );
-                git(
-                    &repo,
-                    &[
-                        "update-ref",
-                        "refs/heads/main",
-                        theirs.as_str(),
-                        candidate.as_str(),
-                    ],
-                );
-                return Err(CommandError::plain("injected read-tree failure"));
-            }
-            Ok(())
-        },
+        &mut |_| Ok(()),
     )
     .unwrap_err();
     let message = refused.message().to_string();
     eprintln!("{refused:?}");
     assert_eq!(
         git(&repo, &["rev-parse", "refs/heads/main"]),
-        theirs,
+        *theirs.borrow(),
         "{message}"
     );
     assert!(message.contains("restore was incomplete"), "{message}");
@@ -291,24 +277,22 @@ fn a_holder_that_cannot_be_moved_back_is_reported_and_its_work_kept() {
     );
     crate::test_support::trust_repo(&second);
     let before_ref = git(&repo, &["rev-parse", "refs/heads/main"]);
-    let mut refreshes = 0;
+    let (first_at, second_at) = (repo.clone(), second.clone());
+    let _injected = crate::engine::merge_tree::following::inject(move |at| {
+        if at == 1 {
+            // The first holder has followed; edit both now.
+            std::fs::write(first_at.join("README.md"), "first holder edit\n").unwrap();
+            std::fs::write(second_at.join("README.md"), "second holder edit\n").unwrap();
+        }
+        Ok(())
+    });
     let result = merge_and_teardown_worktree(
         repo.to_str().unwrap(),
         lane.path().to_str().unwrap(),
         Some("main"),
         false,
         None,
-        &mut |argv: &GateArgv<'_>| {
-            if argv.first() == Some(&"update-index") {
-                refreshes += 1;
-                if refreshes == 2 {
-                    // The first holder has followed; edit both now.
-                    std::fs::write(repo.join("README.md"), "first holder edit\n").unwrap();
-                    std::fs::write(second.join("README.md"), "second holder edit\n").unwrap();
-                }
-            }
-            Ok(())
-        },
+        &mut |_| Ok(()),
     );
     eprintln!("{result:?}");
     eprintln!("first: {:?}", git(&repo, &["status", "--porcelain"]));
@@ -355,25 +339,18 @@ fn a_restore_is_byte_identical_for_every_holder() {
     crate::test_support::trust_repo(&second);
     let first_before = snapshot(&repo);
     let second_before = snapshot(&second);
-    let mut reads = 0;
+    let _injected =
+        crate::engine::merge_tree::following::fail_at(1, "injected: second holder cannot follow");
     let refused = merge_and_teardown_worktree(
         repo.to_str().unwrap(),
         lane.path().to_str().unwrap(),
         Some("main"),
         false,
         None,
-        &mut |argv: &GateArgv<'_>| {
-            if argv.first() == Some(&"read-tree") {
-                reads += 1;
-                if reads == 2 {
-                    return Err(CommandError::plain("injected: second holder cannot follow"));
-                }
-            }
-            Ok(())
-        },
+        &mut |_| Ok(()),
     )
     .unwrap_err();
-    eprintln!("{refused:?}");
+    assert!(refused.message().contains("put back at"), "{refused:?}");
     assert_eq!(snapshot(&repo), first_before, "first holder");
     assert_eq!(snapshot(&second), second_before, "second holder");
     assert!(lane.path().exists());
@@ -820,6 +797,20 @@ fn gitignored_file_collision_refuses_without_overwriting() {
 #[cfg(unix)]
 #[test]
 fn submodule_gitlink_advance_on_dirty_holder_refuses() {
+    submodule_advance_on_dirty_holder_refuses(None);
+}
+
+/// The same with `ignore = all` in `.gitmodules`.
+#[cfg(unix)]
+#[test]
+fn ignored_submodule_advance_on_dirty_holder_refuses() {
+    submodule_advance_on_dirty_holder_refuses(Some(
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+    ));
+}
+
+#[cfg(unix)]
+fn submodule_advance_on_dirty_holder_refuses(gitmodules: Option<&str>) {
     let sub_dir = tempfile::tempdir().unwrap();
     init_repo(sub_dir.path(), None);
     let c1 = git(sub_dir.path(), &["rev-parse", "HEAD"]);
@@ -830,6 +821,10 @@ fn submodule_gitlink_advance_on_dirty_holder_refuses() {
     let dir = tempfile::tempdir().unwrap();
     init_repo(dir.path(), None);
     let repo = dir.path();
+    if let Some(gitmodules) = gitmodules {
+        std::fs::write(repo.join(".gitmodules"), gitmodules).unwrap();
+        git(repo, &["add", ".gitmodules"]);
+    }
     git(
         repo,
         &[
@@ -862,6 +857,8 @@ fn submodule_gitlink_advance_on_dirty_holder_refuses() {
             &format!("160000,{c2},sub"),
         ],
     );
+    std::fs::write(lane.path().join("lane.txt"), "lane\n").unwrap();
+    git(lane.path(), &["add", "lane.txt"]);
     git(lane.path(), &["commit", "-q", "-m", "advance gitlink"]);
 
     std::fs::write(repo.join("unrelated.txt"), "user wip\n").unwrap();
@@ -942,21 +939,19 @@ fn rollback_with_preexisting_staged_edits_preserves_edits_and_passes_digest_chec
         std::fs::write(repo.join("unstaged.txt"), "precious unstaged\n").unwrap();
         let before = git(repo, &["rev-parse", "refs/heads/main"]);
 
+        let _injected =
+            crate::engine::merge_tree::following::fail_at(0, "injected read-tree failure");
         let refused = merge_and_teardown_worktree(
             repo.to_str().unwrap(),
             lane.path().to_str().unwrap(),
             Some("main"),
             false,
             None,
-            &mut |argv: &GateArgv<'_>| {
-                if argv.first() == Some(&"read-tree") {
-                    return Err(CommandError::plain("injected read-tree failure"));
-                }
-                Ok(())
-            },
+            &mut |_| Ok(()),
         )
         .unwrap_err();
         let msg = refused.message().to_string();
+        assert!(msg.contains("put back at"), "{msg}");
         assert!(
             !msg.contains("restore was incomplete") && !msg.contains("does not match"),
             "unexpected false incomplete-restore message: {msg}"
@@ -1006,25 +1001,19 @@ fn rollback_with_preexisting_staged_edits_preserves_edits_and_passes_digest_chec
         let first_before = snapshot(repo);
         let second_before = snapshot(&second);
 
-        let mut reads = 0;
+        let _injected =
+            crate::engine::merge_tree::following::fail_at(1, "injected second holder failure");
         let refused = merge_and_teardown_worktree(
             repo.to_str().unwrap(),
             lane.path().to_str().unwrap(),
             Some("main"),
             false,
             None,
-            &mut |argv: &GateArgv<'_>| {
-                if argv.first() == Some(&"read-tree") {
-                    reads += 1;
-                    if reads == 2 {
-                        return Err(CommandError::plain("injected second holder failure"));
-                    }
-                }
-                Ok(())
-            },
+            &mut |_| Ok(()),
         )
         .unwrap_err();
         let msg = refused.message().to_string();
+        assert!(msg.contains("put back at"), "{msg}");
         assert!(
             !msg.contains("restore was incomplete"),
             "unexpected incomplete restore: {msg}"

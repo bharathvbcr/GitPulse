@@ -25,7 +25,7 @@
     busy = true;
     error = null;
     try {
-      receipt = await exportDiagnosticsBundle($currentRepoPath, null);
+      receipt = await exportDiagnosticsBundle($currentRepoPath);
     } catch (err) {
       error = formatError(err);
     } finally {

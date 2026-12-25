@@ -130,6 +130,15 @@ describe("LivePulseDashboard", () => {
       expect(functionBody(source, fn)).toContain(`return await ${call};`);
     }
   });
+
+  it("runs both batch buttons through the one discard flow, for the open checkout", () => {
+    const batch = functionBody(source, "discardBatch");
+    expect(batch).toContain("runBatchDiscard({");
+    expect(batch).toContain("shownPath: $currentRepoPath,");
+    expect(source).toContain("discardBatch(false)");
+    expect(source).toContain("discardBatch(true)");
+  });
+
   it("shows a flagged row's counts even when they are zero, and marks the total", () => {
     // An uncounted file (past the untracked budget, unreadable) is 0/0 with a
     // warning; hiding it would read as "no change".

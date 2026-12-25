@@ -380,15 +380,20 @@ pub async fn cmd_restore_turn_checkpoint(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&repo_path);
-        let argv = ["git", "read-tree", "--reset", "-u", &checkpoint_ref];
-        let _ = guard(wt_str, &argv)?;
+        crate::engine::turn_checkpoint::check_restore(
+            std::path::Path::new(&repo_path),
+            std::path::Path::new(wt_str),
+            &checkpoint_ref,
+            force.unwrap_or(false),
+        )?;
+        let argv = crate::engine::turn_checkpoint::restore_command(&checkpoint_ref);
+        let _ = guard_argv(wt_str, &argv.line())?;
         let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint(
             std::path::Path::new(&repo_path),
             std::path::Path::new(wt_str),
             &checkpoint_ref,
             force.unwrap_or(false),
-        )
-        .map_err(CommandError::from)?;
+        )?;
         crate::ledger::record_turn_checkpoint_restore_event(
             wt_str,
             &restored.checkpoint_ref,
@@ -404,13 +409,6 @@ pub async fn cmd_restore_turn_checkpoint(
         Ok(restored)
     })
     .await
-}
-
-#[tauri::command(async)]
-pub async fn cmd_non_standard_ref_inventory(
-    repo_path: String,
-) -> Result<crate::ops::NonStandardRefInventory, IpcError> {
-    off_thread(move || crate::ops::non_standard_ref_inventory(&repo_path)).await
 }
 
 #[cfg(test)]

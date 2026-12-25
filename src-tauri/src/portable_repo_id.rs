@@ -201,34 +201,12 @@ pub fn write_for_common_dir(common_git_dir: &Path, repo_id: &str) -> Result<(), 
             ));
         }
     }
-    let mut nonce = [0u8; 8];
-    let _ = getrandom::fill(&mut nonce);
-    let tmp = common_git_dir.join(format!(
-        ".{PORTABLE_REPO_ID_FILE}.tmp-{}-{:016x}",
-        std::process::id(),
-        u64::from_le_bytes(nonce)
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
-    file.write_all(format!("{repo_id}\n").as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("cannot write {}: {e}", tmp.display())
-        })?;
-    drop(file);
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("cannot install {}: {e}", target.display())
-    })?;
+    crate::fs_entry::install_inside(
+        common_git_dir,
+        &target,
+        &mut format!("{repo_id}\n").as_bytes(),
+        None,
+    )?;
     record_common_dir(repo_id, common_git_dir);
     Ok(())
 }

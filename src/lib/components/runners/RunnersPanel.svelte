@@ -68,10 +68,25 @@
     type RunnerView,
     type SnapshotReview,
   } from "../../runners/client";
+  import type { TerminalSpawned } from "../../terminal/runResult";
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
-  let { active = true }: { active?: boolean } = $props();
+  /** A runner session's local terminal, already started, for the host to show in a tab. */
+  interface RunnerTerminalTab {
+    repoPath: string;
+    terminal: TerminalSpawned;
+    launcher: RunnerLauncher;
+    title: string;
+  }
+
+  let {
+    active = true,
+    onOpenTerminalTab,
+  }: {
+    active?: boolean;
+    onOpenTerminalTab?: (tab: RunnerTerminalTab) => void | Promise<void>;
+  } = $props();
 
   let status = $state<RunnerStatus | null>(null);
   let runners = $state<RunnerView[]>([]);
@@ -121,7 +136,11 @@
   let vmHourlyCents = $state<string | number | null>("");
   let teardownConfirmId = $state<string | null>(null);
 
+  /** Switching repositories starts a new read; an older one must not draw over it. */
+  let refreshTicket = 0;
+
   async function refreshAll() {
+    const ticket = ++refreshTicket;
     loading = true;
     error = null;
     try {
@@ -132,6 +151,7 @@
         getProvisionStatus(),
         getCloudVmsConfig(),
       ]);
+      if (ticket !== refreshTicket) return;
       status = nextStatus;
       runners = nextRunners;
       sessions = nextSessions;
@@ -149,9 +169,10 @@
         budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
       }
     } catch (err) {
+      if (ticket !== refreshTicket) return;
       error = formatError(err);
     } finally {
-      loading = false;
+      if (ticket === refreshTicket) loading = false;
     }
     // After the rest has rendered: the approvals read asks ssh about every approved host.
     void refreshApprovals();
@@ -253,6 +274,7 @@
       sessions = [started.session, ...sessions];
       startPrompt = "";
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
+      await showTerminalTab(started.session, started.terminal, repo);
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -260,12 +282,34 @@
     }
   }
 
+  /**
+   * Shows a started or reconnected session's terminal in a tab of its
+   * repository's dock. The session is running either way, so a tab that could
+   * not open is said without taking back the notice.
+   */
+  async function showTerminalTab(session: RunnerSession | undefined, terminal: TerminalSpawned, fallbackRepo: string) {
+    if (!onOpenTerminalTab) return;
+    const launcher: RunnerLauncher = session?.launcher === "codex" ? "codex" : "claude";
+    try {
+      await onOpenTerminalTab({
+        repoPath: session?.repo_path || fallbackRepo,
+        terminal,
+        launcher,
+        title: `${launcher} · ${session?.runner_label || terminal.id}`,
+      });
+    } catch (err) {
+      error = `The session is running, but its terminal tab did not open: ${formatError(err)}`;
+    }
+  }
+
   async function handleReconnect(sessionId: string) {
     busyId = `reconnect:${sessionId}`;
     error = null;
     try {
+      const session = sessions.find((s) => s.id === sessionId);
       const term = await reconnectRunnerSession({ sessionId });
       notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
+      await showTerminalTab(session, term, $currentRepoPath ?? "");
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -691,8 +735,11 @@
     <div class="flex flex-col gap-3">
       <h4 class="gp-label flex items-center gap-1.5">
         <Cloud size={12} />
-        <span>Cloud VMs (BYOK AWS)</span>
+        <span>Cloud VMs (AWS, helper required)</span>
       </h4>
+      <p id="cloud-helper-note" class="text-meta text-textMuted" data-testid="cloud-helper-note">
+        Creating or tearing down a VM needs <code class="font-mono">gitpulse-cloud</code>, a separate helper that does not come with Waylode. You can save the settings below without it.
+      </p>
 
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
@@ -761,6 +808,7 @@
             data-variant="primary"
             data-size="sm"
             disabled={!vmAlias.trim() || !vmLabel.trim() || busyId === "provision-vm"}
+            aria-describedby="cloud-helper-note"
             data-testid="provision-create-btn"
           >
             <Cpu size={11} />

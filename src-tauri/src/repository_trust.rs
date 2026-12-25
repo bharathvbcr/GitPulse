@@ -69,6 +69,7 @@ use std::time::UNIX_EPOCH;
 use crate::ledger::ids::fnv1a64;
 
 pub mod always_ask;
+pub(crate) mod contained;
 pub mod folder;
 mod inert;
 /// The inert config allowlist, for writers that must never make a repository
@@ -208,31 +209,6 @@ impl Identity {
 /// by every working tree. `approved` is not a second condition — it records
 /// which checkout the human was looking at, and keeps that exact checkout
 /// covered even in a layout the repository cannot vouch for.
-/// A signed, git-anchored portable trust token bound to a repository's
-/// portable ID (`<common_git_dir>/waylode-repo-id`) rather than host inodes
-/// or filesystem birth times.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PortableTrustToken {
-    pub version: u32,
-    pub repo_id: String,
-    pub issuer_pubkey_hex: String,
-    pub signature_hex: String,
-    pub issued_at: u64,
-}
-
-/// A signed portable trust token for a trusted folder record.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct PortableFolderToken {
-    pub version: u32,
-    pub folder_path: PathBuf,
-    pub issuer_pubkey_hex: String,
-    pub signature_hex: String,
-    pub issued_at: u64,
-}
-
-const PORTABLE_TOKEN_VERSION: u32 = 1;
-const PORTABLE_TRUST_KEY_FILE: &str = "portable-trust-key.v1";
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Grant {
     version: u32,
@@ -251,10 +227,19 @@ struct Grant {
     /// for a person reading `--list`, never an input to whether a grant admits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     granted_at: Option<u64>,
-    /// Optional signed portable trust token allowing admission after VM rebuild
-    /// or checkout relocation once local directory ownership is verified.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    portable: Option<PortableTrustToken>,
+    /// Whether a development build of 2026-12-19 to 2026-12-21 put a token in the record.
+    /// The token admits nothing; see [`widened_by_pack`] for the one use of the mark.
+    #[serde(
+        default,
+        rename = "portable",
+        deserialize_with = "present",
+        skip_serializing
+    )]
+    had_token: bool,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Option::<serde::de::IgnoredAny>::deserialize(deserializer).map(|value| value.is_some())
 }
 
 const GRANT_VERSION: u32 = 2;
@@ -492,317 +477,34 @@ fn metadata_target(base: &Path, raw: &str) -> Result<PathBuf, CommandError> {
     })
 }
 
-const MAX_RELOCATION_CLIMB_DEPTH: usize = 4;
-
-fn lexical_normalize(path: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
-            }
-            Component::Normal(seg) => out.push(seg),
-        }
-    }
-    Some(out)
-}
-
-fn relative_path_between(from: &Path, to: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let from_norm = lexical_normalize(from)?;
-    let to_norm = lexical_normalize(to)?;
-    let from_comps: Vec<Component<'_>> = from_norm.components().collect();
-    let to_comps: Vec<Component<'_>> = to_norm.components().collect();
-    if from_comps.first() != to_comps.first() {
-        return None;
-    }
-    let mut common = 0usize;
-    while common < from_comps.len()
-        && common < to_comps.len()
-        && from_comps[common] == to_comps[common]
-    {
-        common += 1;
-    }
-    let mut rel = PathBuf::new();
-    for comp in &from_comps[common..] {
-        if matches!(comp, Component::Normal(_)) {
-            rel.push("..");
-        } else {
-            return None;
-        }
-    }
-    for comp in &to_comps[common..] {
-        rel.push(comp.as_os_str());
-    }
-    if rel.as_os_str().is_empty() {
-        rel.push(".");
-    }
-    Some(rel)
-}
-
-fn rel_climb_depth(rel: &Path) -> usize {
-    rel.components()
-        .filter(|c| matches!(c, std::path::Component::ParentDir))
-        .count()
-}
-
-/// Splits a stale absolute `gitdir:` target `<old_common>/worktrees/<name>` into
-/// `(old_common, name)`. Fails closed on relative paths, control chars, or
-/// unsafe worktree entry names.
-fn extract_stale_worktree_admin(raw: &str) -> Option<(PathBuf, String)> {
-    let trimmed = raw.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    let raw_path = Path::new(trimmed);
-    if !raw_path.is_absolute() {
-        return None;
-    }
-    let normalized = lexical_normalize(raw_path)?;
-    let wt_name = normalized.file_name()?.to_str()?;
-    if wt_name.is_empty()
-        || wt_name == "."
-        || wt_name == ".."
-        || wt_name.contains('/')
-        || wt_name.contains('\\')
-    {
-        return None;
-    }
-    let wt_parent = normalized.parent()?;
-    if wt_parent.file_name()? != std::ffi::OsStr::new("worktrees") {
-        return None;
-    }
-    let old_common = wt_parent.parent()?;
-    if old_common.as_os_str().is_empty() {
-        return None;
-    }
-    Some((old_common.to_path_buf(), wt_name.to_owned()))
-}
-
-fn verify_relocation_boundary(
-    checkout: &Path,
-    old_common: &Path,
-    wt_name: &str,
-    candidate_common: &Path,
-) -> Option<PathBuf> {
-    let common_canon = candidate_common.canonicalize().ok()?;
-    if !common_canon.join("objects").is_dir() {
-        return None;
-    }
-    let admin_dir = common_canon.join("worktrees").join(wt_name);
-    let admin_meta = fs::symlink_metadata(&admin_dir).ok()?;
-    if admin_meta.file_type().is_symlink() || !admin_meta.is_dir() {
-        return None;
-    }
-    let head_meta = fs::symlink_metadata(admin_dir.join("HEAD")).ok()?;
-    if head_meta.file_type().is_symlink() || !head_meta.is_file() {
-        return None;
-    }
-    let common_ptr_raw = bounded_text(&admin_dir.join("commondir"), MAX_METADATA).ok()?;
-    let resolved_common = metadata_target(&admin_dir, &common_ptr_raw)
-        .ok()?
-        .canonicalize()
-        .ok()?;
-    if resolved_common != common_canon {
-        return None;
-    }
-
-    let back_raw = bounded_text(&admin_dir.join("gitdir"), MAX_METADATA).ok()?;
-    let back_trimmed = back_raw.trim_end_matches(['\r', '\n']);
-    if back_trimmed.is_empty() || back_trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    let back_path = Path::new(back_trimmed);
-    if back_path.file_name() != Some(std::ffi::OsStr::new(".git")) {
-        return None;
-    }
-    if !back_path.is_absolute() {
-        let holder = admin_dir.join(back_path).parent()?.canonicalize().ok()?;
-        return (holder == checkout).then_some(common_canon);
-    }
-    // Stale absolute back-pointer must not point at an existing live checkout elsewhere.
-    if fs::symlink_metadata(back_path).is_ok() {
-        return None;
-    }
-    let old_checkout = lexical_normalize(back_path.parent()?)?;
-    let old_rel = relative_path_between(old_common, &old_checkout)?;
-    let new_rel = relative_path_between(&common_canon, checkout)?;
-    if old_rel != new_rel || rel_climb_depth(&new_rel) > MAX_RELOCATION_CLIMB_DEPTH {
-        return None;
-    }
-    Some(common_canon)
-}
-
-fn discover_candidate_common_dirs(
-    checkout: &Path,
-    old_common: &Path,
-    wt_name: &str,
-) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut add = |cand: PathBuf| {
-        if !seen.insert(cand.clone()) {
-            return;
-        }
-        let admin = cand.join("worktrees").join(wt_name);
-        if let Ok(meta) = fs::symlink_metadata(&admin) {
-            if !meta.file_type().is_symlink() && meta.is_dir() {
-                candidates.push(cand);
-            }
-        }
-    };
-
-    let old_is_dot_git = old_common.file_name() == Some(std::ffi::OsStr::new(".git"));
-    let old_primary_name = if old_is_dot_git {
-        old_common.parent().and_then(Path::file_name)
-    } else {
-        old_common.file_name()
-    };
-
-    let mut cur = checkout.to_path_buf();
-    for _ in 0..MAX_RELOCATION_CLIMB_DEPTH {
-        let Some(parent) = cur.parent().map(Path::to_path_buf) else {
-            break;
-        };
-        if parent == cur {
-            break;
-        }
-        add(parent.join(".git"));
-        if let Some(name) = old_primary_name {
-            if old_is_dot_git {
-                add(parent.join(name).join(".git"));
-            } else {
-                add(parent.join(name));
-            }
-        }
-        cur = parent;
-    }
-    candidates
-}
-
-fn run_bounded_worktree_repair(common_canon: &Path, checkout: &Path) -> bool {
-    let primary = if common_canon.file_name() == Some(std::ffi::OsStr::new(".git")) {
-        common_canon.parent().unwrap_or(common_canon)
-    } else {
-        common_canon
-    };
-    let Some(primary_str) = primary.to_str() else {
-        return false;
-    };
-    let Some(checkout_str) = checkout.to_str() else {
-        return false;
-    };
-    let mut argv: Vec<&str> = vec![
-        "-C",
-        primary_str,
-        "-c",
-        "core.hooksPath=/dev/null",
-        "worktree",
-        "repair",
-    ];
-    if crate::engine::git_cli::git_supports(crate::engine::git_cli::WORKTREE_RELATIVE_PATHS) {
-        argv.push("--relative-paths");
-    }
-    argv.push(checkout_str);
-    let empty_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let env = [
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-        ("GIT_CONFIG_GLOBAL", empty_cfg),
-    ];
-    crate::engine::git_cli::git_global_observed_with_env(
-        &argv,
-        crate::engine::process::DEFAULT_TIMEOUT,
-        &mut (),
-        &env,
-    )
-    .is_ok_and(|run| run.success && !run.cancelled)
-}
-
-fn try_repair_relocated_worktree_inner(worktree: &Path, known_common: Option<&Path>) -> bool {
-    let Ok(checkout) = worktree.canonicalize() else {
-        return false;
-    };
-    if !checkout.is_dir() {
-        return false;
-    }
-    let dotgit = checkout.join(".git");
-    let Ok(dot_meta) = fs::symlink_metadata(&dotgit) else {
-        return false;
-    };
-    if dot_meta.file_type().is_symlink() || !dot_meta.is_file() {
-        return false;
-    }
-    let Ok(contents) = bounded_text(&dotgit, MAX_METADATA) else {
-        return false;
-    };
-    let Some(raw_target) = contents.strip_prefix("gitdir: ") else {
-        return false;
-    };
-    let Some((old_common, wt_name)) = extract_stale_worktree_admin(raw_target) else {
-        return false;
-    };
-    let stale_target = Path::new(raw_target.trim_end_matches(['\r', '\n']));
-    // Only repair when the existing absolute pointer target is actually missing.
-    if fs::symlink_metadata(stale_target).is_ok() {
-        return false;
-    }
-
-    let candidates: Vec<PathBuf> = match known_common {
-        Some(common) => vec![common.to_path_buf()],
-        None => discover_candidate_common_dirs(&checkout, &old_common, &wt_name),
-    };
-    let Some(matched_common) = candidates
-        .iter()
-        .find_map(|cand| verify_relocation_boundary(&checkout, &old_common, &wt_name, cand))
-    else {
-        return false;
-    };
-    run_bounded_worktree_repair(&matched_common, &checkout)
-}
-
-/// Bounded relocation repair preflight for a linked worktree when the caller
-/// already holds an admitted primary repository's common Git directory.
-pub(crate) fn try_repair_relocated_worktree_for_repo(
-    worktree: &Path,
-    primary_common: &Path,
-) -> bool {
-    try_repair_relocated_worktree_inner(worktree, Some(primary_common))
-}
-
+/// Which repository `repo_path` belongs to, read from the disk and never written to it.
+///
+/// A worktree and its repository name each other, and both have to do so already: making
+/// them agree, as `git worktree repair` does, would let a directory join an approved
+/// repository by asking to.
 fn identity(repo_path: &str) -> Result<Identity, CommandError> {
     let checkout = directory(&crate::engine::git_cli::validate_repo_path(repo_path)?)?;
     let dotgit = checkout.path.join(".git");
-    let read_git_path = |dotgit: &Path| -> Result<PathBuf, CommandError> {
-        if dotgit.is_dir() {
-            Ok(dotgit.to_path_buf())
-        } else if dotgit.is_file() {
-            let contents = bounded_text(dotgit, MAX_METADATA)?;
-            let raw = contents
-                .strip_prefix("gitdir: ")
-                .ok_or("Invalid .git file: expected gitdir pointer")?;
-            metadata_target(&checkout.path, raw)
-        } else {
-            Ok(checkout.path.clone())
+    let git_path = if dotgit.is_dir() {
+        dotgit
+    } else if dotgit.is_file() {
+        let contents = bounded_text(&dotgit, MAX_METADATA)?;
+        let raw = contents
+            .strip_prefix("gitdir: ")
+            .ok_or("Invalid .git file: expected gitdir pointer")?;
+        let target = metadata_target(&checkout.path, raw)?;
+        if matches!(fs::symlink_metadata(&target), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(format!(
+                "This worktree points at {target:?}, which is not there. If it was moved, run `git worktree repair` with its path in its repository."
+            )
+            .into());
         }
+        target
+    } else {
+        checkout.path.clone()
     };
-    let git_path = read_git_path(&dotgit)?;
-    let git_dir = match directory(&git_path) {
-        Ok(dir) => dir,
-        Err(first_err) => {
-            if try_repair_relocated_worktree_inner(&checkout.path, None) {
-                let repaired_git_path = read_git_path(&dotgit)?;
-                directory(&repaired_git_path)?
-            } else {
-                return Err(first_err);
-            }
-        }
-    };
+    let git_dir = directory(&git_path)?;
     let common_pointer = git_dir.path.join("commondir");
     let common_dir = match fs::symlink_metadata(&common_pointer) {
         Ok(_) => directory(&metadata_target(
@@ -935,239 +637,15 @@ fn repository_record(root: &Path, repository: &Path) -> PathBuf {
     ))
 }
 
-/// Persisted grant indexed by portable repository ID (`repo:<uuid>`), so a
-/// repository relocated to a new mount path still locates its grant.
-pub(crate) fn portable_repository_record(root: &Path, repo_id: &str) -> PathBuf {
-    root.join(format!(
-        "{:016x}.portable-repo.json",
-        fnv1a64(repo_id.as_bytes())
-    ))
-}
+/// The signing key development builds kept in the store between 2026-12-19 and
+/// 2026-12-21, when a signed token could make a grant cover another directory.
+const RETIRED_KEY: &str = "portable-trust-key.v1";
 
-fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn decode_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
-    if hex.len() != N * 2 {
-        return None;
-    }
-    let bytes = hex.as_bytes();
-    let mut out = [0u8; N];
-    for i in 0..N {
-        let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
-        let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
-        out[i] = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn load_or_create_signing_key(root: &Path) -> Result<ed25519_dalek::SigningKey, CommandError> {
-    let key_path = root.join(PORTABLE_TRUST_KEY_FILE);
-    if let Ok(meta) = fs::symlink_metadata(&key_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err("Portable trust key is not a regular file".into());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.mode() & 0o077 != 0 {
-                return Err("Portable trust key has unsafe permissions".into());
-            }
-        }
-        let raw = bounded_text(&key_path, 256)?;
-        let secret = decode_hex::<32>(raw.trim())
-            .ok_or_else(|| CommandError::from("Portable trust key is malformed"))?;
-        return Ok(ed25519_dalek::SigningKey::from_bytes(&secret));
-    }
-    fs::create_dir_all(root).map_err(|e| format!("Cannot create trust store directory: {e}"))?;
-    let mut secret = [0u8; 32];
-    getrandom::fill(&mut secret).map_err(|e| format!("Cannot generate portable trust key: {e}"))?;
-    let key = ed25519_dalek::SigningKey::from_bytes(&secret);
-    let tmp = root.join(format!(
-        ".{PORTABLE_TRUST_KEY_FILE}.tmp-{}",
-        std::process::id()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("Cannot create portable trust key: {e}"))?;
-    file.write_all(format!("{}\n", encode_hex(&secret)).as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("Cannot write portable trust key: {e}")
-        })?;
-    drop(file);
-    fs::rename(&tmp, &key_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Cannot install portable trust key: {e}")
-    })?;
-    Ok(key)
-}
-
-fn load_verifying_key(root: &Path) -> Result<Option<ed25519_dalek::VerifyingKey>, CommandError> {
-    let key_path = root.join(PORTABLE_TRUST_KEY_FILE);
-    match fs::symlink_metadata(&key_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("Cannot inspect portable trust key: {e}").into()),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err("Portable trust key is not a regular file".into());
-        }
-        Ok(_meta) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if _meta.mode() & 0o077 != 0 {
-                    return Err("Portable trust key has unsafe permissions".into());
-                }
-            }
-        }
-    }
-    let raw = bounded_text(&key_path, 256)?;
-    let secret = decode_hex::<32>(raw.trim())
-        .ok_or_else(|| CommandError::from("Portable trust key is malformed"))?;
-    Ok(Some(
-        ed25519_dalek::SigningKey::from_bytes(&secret).verifying_key(),
-    ))
-}
-
-fn portable_repo_signing_payload(repo_id: &str, issued_at: u64) -> String {
-    format!("waylode-portable-trust-v1\n{repo_id}\n{issued_at}")
-}
-
-fn sign_portable_repo_token(
-    root: &Path,
-    repo_id: &str,
-) -> Result<PortableTrustToken, CommandError> {
-    use ed25519_dalek::Signer;
-    let key = load_or_create_signing_key(root)?;
-    let issued_at = now_secs();
-    let payload = portable_repo_signing_payload(repo_id, issued_at);
-    let sig = key.sign(payload.as_bytes());
-    Ok(PortableTrustToken {
-        version: PORTABLE_TOKEN_VERSION,
-        repo_id: repo_id.to_owned(),
-        issuer_pubkey_hex: encode_hex(key.verifying_key().as_bytes()),
-        signature_hex: encode_hex(&sig.to_bytes()),
-        issued_at,
-    })
-}
-
-fn verify_portable_repo_token(root: &Path, token: &PortableTrustToken, live_repo_id: &str) -> bool {
-    use ed25519_dalek::{Signature, Verifier};
-    if token.version != PORTABLE_TOKEN_VERSION || token.repo_id != live_repo_id {
-        return false;
-    }
-    let Ok(Some(verifying_key)) = load_verifying_key(root) else {
-        return false;
-    };
-    if encode_hex(verifying_key.as_bytes()) != token.issuer_pubkey_hex {
-        return false;
-    }
-    let Some(sig_bytes) = decode_hex::<64>(&token.signature_hex) else {
-        return false;
-    };
-    let sig = Signature::from_bytes(&sig_bytes);
-    let payload = portable_repo_signing_payload(&token.repo_id, token.issued_at);
-    verifying_key.verify(payload.as_bytes(), &sig).is_ok()
-}
-
-fn portable_folder_signing_payload(folder_path: &Path, issued_at: u64) -> String {
-    format!(
-        "waylode-portable-folder-v1\n{}\n{issued_at}",
-        folder_path.to_string_lossy()
-    )
-}
-
-pub(super) fn sign_portable_folder_token(
-    root: &Path,
-    folder_path: &Path,
-) -> Result<PortableFolderToken, CommandError> {
-    use ed25519_dalek::Signer;
-    let key = load_or_create_signing_key(root)?;
-    let issued_at = now_secs();
-    let payload = portable_folder_signing_payload(folder_path, issued_at);
-    let sig = key.sign(payload.as_bytes());
-    Ok(PortableFolderToken {
-        version: PORTABLE_TOKEN_VERSION,
-        folder_path: folder_path.to_path_buf(),
-        issuer_pubkey_hex: encode_hex(key.verifying_key().as_bytes()),
-        signature_hex: encode_hex(&sig.to_bytes()),
-        issued_at,
-    })
-}
-
-pub(super) fn verify_portable_folder_token(
-    root: &Path,
-    token: &PortableFolderToken,
-    folder_path: &Path,
-) -> bool {
-    use ed25519_dalek::{Signature, Verifier};
-    if token.version != PORTABLE_TOKEN_VERSION || token.folder_path != folder_path {
-        return false;
-    }
-    let Ok(Some(verifying_key)) = load_verifying_key(root) else {
-        return false;
-    };
-    if encode_hex(verifying_key.as_bytes()) != token.issuer_pubkey_hex {
-        return false;
-    }
-    let Some(sig_bytes) = decode_hex::<64>(&token.signature_hex) else {
-        return false;
-    };
-    let sig = Signature::from_bytes(&sig_bytes);
-    let payload = portable_folder_signing_payload(&token.folder_path, token.issued_at);
-    verifying_key.verify(payload.as_bytes(), &sig).is_ok()
-}
-
-/// Enforce local directory ownership and non-shared permissions before honoring
-/// any portable trust token so cross-account tampering remains blocked.
-fn require_private_directory_ownership(current: &Identity) -> Result<(), CommandError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: `geteuid` takes no arguments and cannot fail.
-        let euid = unsafe { libc::geteuid() };
-        for path in [
-            &current.common_dir.path,
-            &current.git_dir.path,
-            &current.checkout.path,
-        ] {
-            let meta = fs::symlink_metadata(path).map_err(|e| {
-                CommandError::from(format!(
-                    "Cannot inspect repository directory {}: {e}",
-                    path.display()
-                ))
-            })?;
-            if meta.uid() != euid || !crate::fs_entry::writable_by_this_user_only(&meta) {
-                return Err(format!(
-                    "{SHARED_DIRECTORY}: refusing portable repository trust for {} because {} is \
-                     owned by another account or writable by other users. Fix directory permissions \
-                     so only your account can write to it.",
-                    current.checkout.path.display(),
-                    path.display()
-                )
-                .into());
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = current;
-    }
-    Ok(())
+/// Whether `name` is something those builds left in the store: their key, or a second copy
+/// of a grant filed under a repository's ID. Neither is ever read as an approval. The
+/// grant at the repository's own name is, and it covers the directory it names.
+pub(crate) fn is_retired_record(name: &str) -> bool {
+    name == RETIRED_KEY || name.ends_with(".portable-repo.json")
 }
 
 /// Where approvals were stored before the unit of trust became the repository:
@@ -1320,6 +798,10 @@ fn persistent_root_raw() -> Result<PathBuf, CommandError> {
     }
 }
 
+/// Only this store counts. A GitPulse profile's approvals are copied here by the
+/// first-run migration (`tool_config::migrate_profile_dir`) or not at all: until
+/// that is settled, and when it was settled without them, they apply to nothing.
+///
 /// The `-v1` names the *storage layout* — a directory of per-record JSON files
 /// — which has not changed; what a record contains carries its own version.
 /// Renaming this would orphan the approvals [`legacy_record`] deliberately
@@ -1329,47 +811,6 @@ pub(crate) fn persistent_root() -> Result<PathBuf, CommandError> {
     persistent_root_raw()
 }
 
-/// Legacy `GitPulse/repository-trust-v1` directory for read-only fallback while
-/// `Waylode/repository-trust-v1` has not yet been created or migrated.
-///
-/// Disabled in tests and whenever an explicit config-dir / tool-config env var
-/// is set so hermetic environments never bleed into the user's real profile.
-fn legacy_persistent_root() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
-        None
-    }
-    #[cfg(not(test))]
-    {
-        if crate::path_layout::any_override_active() {
-            return None;
-        }
-        let primary = crate::path_layout::state_dir()?;
-        let legacy = crate::tool_config::legacy_config_dir()?;
-        (legacy != primary).then(|| legacy.join("repository-trust-v1"))
-    }
-}
-
-/// Reads persisted trust from `primary`, falling back read-only to `legacy` ONLY
-/// while `primary` does not yet exist on disk.
-///
-/// Once `primary` (`Waylode/repository-trust-v1`) exists — via migration or a
-/// Waylode grant/revoke — it is strictly authoritative so revoking a repository
-/// in Waylode can never be bypassed by a stale record in `GitPulse/`.
-fn read_grant_with_fallback(
-    primary: &Path,
-    legacy: Option<&Path>,
-    current: &Identity,
-) -> Result<TrustScope, CommandError> {
-    if primary.exists() {
-        return read_grant(primary, current);
-    }
-    if let Some(legacy_root) = legacy.filter(|p| *p != primary && p.is_dir()) {
-        return read_grant(legacy_root, current);
-    }
-    Ok(TrustScope::None)
-}
-
 /// Whether `grant` reaches `current`: the same repository, and either the
 /// exact checkout that was approved or one that repository vouches for.
 fn covers(grant: &Grant, current: &Identity) -> bool {
@@ -1377,28 +818,6 @@ fn covers(grant: &Grant, current: &Identity) -> bool {
         && grant.repository.same_persisted_object(&current.common_dir)
         && (grant.approved.same_persisted_object(&current.checkout)
             || member_of_repository(current))
-}
-
-/// Whether `grant` reaches `current` via its signed portable trust token after
-/// verifying local directory ownership and repository membership.
-fn covers_portable(root: &Path, grant: &Grant, current: &Identity) -> Result<bool, CommandError> {
-    let Some(token) = grant.portable.as_ref() else {
-        return Ok(false);
-    };
-    if grant.version != GRANT_VERSION {
-        return Ok(false);
-    }
-    let Some(live_repo_id) = crate::portable_repo_id::read_for_common_dir(&current.common_dir.path)
-    else {
-        return Ok(false);
-    };
-    if !verify_portable_repo_token(root, token, &live_repo_id) {
-        return Ok(false);
-    }
-    // Always verify local directory ownership & non-shared permissions before
-    // honoring any portable trust token.
-    require_private_directory_ownership(current)?;
-    Ok(member_of_repository(current))
 }
 
 /// What the persisted records reach for `current`.
@@ -1429,6 +848,21 @@ fn legacy_records(root: &Path, checkout: &Path) -> Vec<PathBuf> {
         legacy_record(root, checkout),
         root.join(format!("{:016x}.json", default_hasher_digest(checkout))),
     )
+}
+
+/// Whether `grant` may be an approval of one checkout that `workspace pack` in those builds
+/// rewrote as an approval of its whole repository: it carries their token, and the older
+/// record of that checkout is still there. A person who approved the repository again in one
+/// of them left the same two records, and is asked once more.
+fn widened_by_pack(root: &Path, grant: &Grant) -> Result<bool, CommandError> {
+    Ok(grant.had_token
+        && stored_first::<Identity>(&legacy_records(root, &grant.approved.path))?.is_some_and(
+            |saved| {
+                saved.version == 1
+                    && saved.checkout.same_persisted_object(&grant.approved)
+                    && saved.common_dir.same_persisted_object(&grant.repository)
+            },
+        ))
 }
 
 /// Reads the stable filename first. A damaged stable record fails closed;
@@ -1519,22 +953,10 @@ fn warn_legacy_mismatch(saved: &Identity, current: &Identity) {
 fn read_grant(root: &Path, current: &Identity) -> Result<TrustScope, CommandError> {
     if let Some(grant) = stored_first::<Grant>(&repository_records(root, &current.common_dir.path))?
     {
-        if covers(&grant, current) {
-            return Ok(TrustScope::Repository);
-        }
-        if covers_portable(root, &grant, current)? {
-            return Ok(TrustScope::Repository);
-        }
-        warn_grant_mismatch(&grant, current);
-    }
-    if let Some(live_repo_id) =
-        crate::portable_repo_id::read_for_common_dir(&current.common_dir.path)
-    {
-        if let Some(grant) = stored::<Grant>(&portable_repository_record(root, &live_repo_id))? {
-            if covers(&grant, current) || covers_portable(root, &grant, current)? {
-                return Ok(TrustScope::Repository);
-            }
+        if !covers(&grant, current) {
             warn_grant_mismatch(&grant, current);
+        } else if !widened_by_pack(root, &grant)? {
+            return Ok(TrustScope::Repository);
         }
     }
     let Some(saved) = stored_first::<Identity>(&legacy_records(root, &current.checkout.path))?
@@ -1558,6 +980,8 @@ struct Resolution {
     scope: TrustScope,
     always_ask: bool,
     not_inert: Option<String>,
+    /// What a contained session left for a person to look at.
+    review: Option<contained::Review>,
 }
 
 /// The order is the policy. A person's explicit approval, in this process or
@@ -1575,6 +999,15 @@ struct Resolution {
 /// where each of them admits, not once ahead of both (see [`resolve_in_with`]).
 fn resolve(current: &Identity) -> Result<Resolution, CommandError> {
     wait_for_migration();
+    // Before any approval: it was given to what was here before the session.
+    if let Some(review) = contained::review(&persistent_root()?, current) {
+        return Ok(Resolution {
+            scope: TrustScope::None,
+            always_ask: false,
+            not_inert: Some(review.reason.clone()),
+            review: Some(review),
+        });
+    }
     let session = sessions()
         .lock()
         .map_err(|_| "Repository trust state is unavailable")?
@@ -1584,26 +1017,17 @@ fn resolve(current: &Identity) -> Result<Resolution, CommandError> {
         scope,
         always_ask: false,
         not_inert: None,
+        review: None,
     };
     if session.is_some_and(|grant| covers(&grant, current)) {
         return Ok(done(TrustScope::Repository));
     }
-    resolve_in(
-        &persistent_root()?,
-        legacy_persistent_root().as_deref(),
-        current,
-    )
+    resolve_in(&persistent_root()?, current)
 }
 
-/// [`resolve`] after the session table: the store under `root`, with the
-/// pre-rename `legacy` store read exactly as [`read_grant_with_fallback`] reads
-/// it. The folder and always-ask records only ever existed under `root`.
-fn resolve_in(
-    root: &Path,
-    legacy: Option<&Path>,
-    current: &Identity,
-) -> Result<Resolution, CommandError> {
-    resolve_in_with(root, legacy, current, &member_of_repository)
+/// [`resolve`] after the session table: the store under `root`.
+fn resolve_in(root: &Path, current: &Identity) -> Result<Resolution, CommandError> {
+    resolve_in_with(root, current, &member_of_repository)
 }
 
 /// [`resolve_in`] with the membership read passed in, so a test can move the
@@ -1619,7 +1043,6 @@ fn resolve_in(
 /// where the path could be substituted by anyone else (`pin_and_admit`).
 fn resolve_in_with(
     root: &Path,
-    legacy: Option<&Path>,
     current: &Identity,
     member: &dyn Fn(&Identity) -> bool,
 ) -> Result<Resolution, CommandError> {
@@ -1627,13 +1050,10 @@ fn resolve_in_with(
         scope,
         always_ask: false,
         not_inert: None,
+        review: None,
     };
-    let granted = match read_grant_with_fallback(root, legacy, current) {
+    let granted = match read_grant(root, current) {
         Ok(granted) => granted,
-        // Shared-directory refusals are security blocks that approving the
-        // repository cannot fix; propagate them directly so the caller sees
-        // `REPOSITORY_DIRECTORY_IS_SHARED`.
-        Err(error) if error.message().contains(SHARED_DIRECTORY) => return Err(error),
         // A record that is there and cannot be read is not "no record": reading
         // it again fails the same way, so propagating the error would leave the
         // repository neither grantable (the inspect that precedes a grant is
@@ -1651,6 +1071,7 @@ fn resolve_in_with(
                 scope: TrustScope::None,
                 always_ask: true,
                 not_inert: None,
+                review: None,
             });
         }
     };
@@ -1662,10 +1083,15 @@ fn resolve_in_with(
             scope: TrustScope::None,
             always_ask: true,
             not_inert: None,
+            review: None,
         });
     }
+    let mut planted = None;
     match folder::covering(root, current, member)? {
-        folder::Cover::Folder => return Ok(done(TrustScope::Folder)),
+        folder::Cover::Folder => match contained::not_covered_by_folder(root, current) {
+            None => return Ok(done(TrustScope::Folder)),
+            why => planted = why,
+        },
         folder::Cover::NotMember => return Ok(done(TrustScope::None)),
         folder::Cover::Uncovered => {}
     }
@@ -1687,7 +1113,8 @@ fn resolve_in_with(
         Err(reason) => Ok(Resolution {
             scope: TrustScope::None,
             always_ask: false,
-            not_inert: Some(display_reason(&reason.0)),
+            not_inert: Some(display_reason(planted.as_ref().unwrap_or(&reason.0))),
+            review: None,
         }),
     }
 }
@@ -1720,10 +1147,10 @@ pub(crate) fn trusted_by_store_at(root: &Path, repo_path: &str) -> Result<bool, 
 /// (and, outside `#[cfg(test)]`, in-process session) repository trust grants,
 /// verified against live directory identity and birth time without spawning Git.
 pub(crate) fn approved_checkouts() -> Vec<PathBuf> {
-    let Ok((effective, _)) = effective_read_root() else {
+    let Ok(root) = persistent_root() else {
         return Vec::new();
     };
-    let report = approved_checkouts_report_in(&effective, cfg!(not(test)));
+    let report = approved_checkouts_report_in(&root, cfg!(not(test)));
     if report.more || report.store_truncated || report.folders_not_enumerated > 0 {
         // A list cut at its bound must not read as the whole set: the callers
         // go on to act on what they were given (cleanup candidates), and what
@@ -1805,10 +1232,7 @@ pub(crate) fn approved_checkouts_report_in(
                 report.folders_not_enumerated += 1;
                 continue;
             }
-            if name.starts_with('.')
-                || !name.ends_with(".json")
-                || name.ends_with(".portable-repo.json")
-            {
+            if name.starts_with('.') || !name.ends_with(".json") || is_retired_record(name) {
                 continue;
             }
             if name.ends_with(".repository.json") {
@@ -1909,15 +1333,14 @@ pub(crate) fn list_trusted_repositories_in(
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if name.starts_with('.')
-                    || !name.ends_with(".json")
-                    || name.ends_with(".portable-repo.json")
-                {
+                if name.starts_with('.') || !name.ends_with(".json") || is_retired_record(name) {
                     continue;
                 }
                 if name.ends_with(".repository.json") {
                     if let Ok(Some(grant)) = stored::<Grant>(&path) {
-                        if grant.version == GRANT_VERSION {
+                        if grant.version == GRANT_VERSION
+                            && !widened_by_pack(root, &grant).unwrap_or(false)
+                        {
                             insert_entry(
                                 &grant.approved.path,
                                 &grant.repository.path,
@@ -1971,15 +1394,8 @@ pub async fn cmd_list_trusted_repositories() -> Result<Vec<TrustedRepositoryEntr
 /// What `cmd_list_trusted_repositories` answers, read on the calling thread.
 pub fn list_trusted_repositories() -> Result<Vec<TrustedRepositoryEntry>, String> {
     let root = persistent_root().map_err(|e| e.message().to_string())?;
-    let effective = if root.exists() {
-        root
-    } else if let Some(legacy) = legacy_persistent_root().filter(|p| p.is_dir()) {
-        legacy
-    } else {
-        root
-    };
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    list_trusted_repositories_in(&effective, cfg!(not(test)), home.as_deref())
+    list_trusted_repositories_in(&root, cfg!(not(test)), home.as_deref())
         .map_err(|e| e.message().to_string())
 }
 
@@ -2006,18 +1422,40 @@ fn worktree_count(current: &Identity) -> u32 {
 }
 
 pub fn inspect(repo_path: &str) -> Result<TrustPreview, CommandError> {
+    inspect_with_review(repo_path).map(|(preview, _)| preview)
+}
+
+/// What an approval has to name: the repository and, when a contained session left something
+/// to look at, exactly that. An approval of what was shown earlier does not match later.
+fn approval_token(
+    current: &Identity,
+    review: Option<&contained::Review>,
+) -> Result<String, CommandError> {
+    let mut token = serde_json::to_string(current).map_err(|e| e.to_string())?;
+    if let Some(review) = review {
+        token.push(' ');
+        token.push_str(&review.token());
+    }
+    Ok(token)
+}
+
+fn inspect_with_review(
+    repo_path: &str,
+) -> Result<(TrustPreview, Option<contained::Review>), CommandError> {
     let current = identity(repo_path)?;
     let resolution = resolve(&current)?;
-    Ok(TrustPreview {
+    let identity = approval_token(&current, resolution.review.as_ref())?;
+    let preview = TrustPreview {
         path: current.checkout.path.to_string_lossy().into_owned(),
         git_dir: current.git_dir.path.to_string_lossy().into_owned(),
         common_dir: current.common_dir.path.to_string_lossy().into_owned(),
-        identity: serde_json::to_string(&current).map_err(|e| e.to_string())?,
+        identity,
         scope: resolution.scope,
         always_ask: resolution.always_ask,
         not_inert: resolution.not_inert,
         worktrees: worktree_count(&current),
-    })
+    };
+    Ok((preview, resolution.review))
 }
 
 /// Metadata-only family resolution must not execute an unapproved sibling's
@@ -2054,6 +1492,48 @@ pub fn require(repo: &Path) -> Result<(), CommandError> {
     require_identified(repo, false).map(|_| ())
 }
 
+/// Proof token that a Git repository checkout root has passed [`require`]
+/// (explicit human approval or trusted folder membership — never inert-only
+/// admission).
+///
+/// Because `TrustedRepoRoot` can only be constructed by
+/// [`TrustedRepoRoot::require`], downstream launch orchestration
+/// ([`crate::preflight_policy::LaunchCoordinator::enforce_launch_gate`]) and
+/// collision-gate shim materialization accept `&TrustedRepoRoot` so missing a
+/// trust check is a compile error rather than a runtime gap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedRepoRoot {
+    root: PathBuf,
+    common_dir: PathBuf,
+}
+
+impl TrustedRepoRoot {
+    /// Verifies repository trust via [`require`] and returns a canonicalized
+    /// admission token for `repo`.
+    pub fn require(repo: &Path) -> Result<Self, CommandError> {
+        let (verified, _scope) = require_identified(repo, false)?;
+        Ok(Self {
+            root: verified.checkout.path,
+            common_dir: verified.common_dir.path,
+        })
+    }
+
+    /// Returns the canonicalized repository checkout root path.
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the canonicalized repository checkout root as a UTF-8 string.
+    pub fn path_str(&self) -> std::borrow::Cow<'_, str> {
+        self.root.to_string_lossy()
+    }
+
+    /// Returns the canonicalized common Git directory (`<git-common-dir>`).
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+}
+
 /// Require enough for Git and Waylode's read tools: a person's approval, or an
 /// inert repository (its own Git files name no program to run).
 ///
@@ -2064,6 +1544,13 @@ pub fn require(repo: &Path) -> Result<(), CommandError> {
 /// repository does not satisfy.
 pub fn require_git_safe(repo: &Path) -> Result<(), CommandError> {
     require_identified(repo, true).map(|_| ())
+}
+
+/// Like [`require_git_safe`], returning the [`TrustScope`] that admitted the
+/// repository so Git runners can apply defense-in-depth guards (such as
+/// `GIT_NO_LAZY_FETCH=1`) when admission relied solely on [`TrustScope::Inert`].
+pub(crate) fn require_git_safe_scope(repo: &Path) -> Result<TrustScope, CommandError> {
+    require_identified(repo, true).map(|(_, scope)| scope)
 }
 
 /// The command that trusts `checkout` on a headless host, quoted for a shell and
@@ -2294,7 +1781,10 @@ fn refusal_text(
 /// will be anchored to. Re-reading the path for that would be one more lookup a
 /// rename could redirect, so the single sample that was approved is the one
 /// that gets compared.
-fn require_identified(repo: &Path, inert_enough: bool) -> Result<Identity, CommandError> {
+fn require_identified(
+    repo: &Path,
+    inert_enough: bool,
+) -> Result<(Identity, TrustScope), CommandError> {
     require_identified_with(repo, &|_| inert_enough)
 }
 
@@ -2320,19 +1810,23 @@ fn folder_offer(
 fn require_identified_with(
     repo: &Path,
     inert_enough: &dyn Fn(&Identity) -> bool,
-) -> Result<Identity, CommandError> {
+) -> Result<(Identity, TrustScope), CommandError> {
     let current = identity(repo.to_str().ok_or("Repository path is not UTF-8")?)?;
     let resolution = resolve(&current)?;
     if resolution.scope.runs_code()
         || (resolution.scope == TrustScope::Inert && inert_enough(&current))
     {
-        return Ok(current);
+        return Ok((current, resolution.scope));
     }
     let predates = current.git_dir != current.common_dir && predates_worktree_coverage(&current);
     let parent = folder_offer(HEADLESS, resolution.always_ask, &|| {
         folder::parent_offer(&current.common_dir.path)
     });
     let mut refusal = refusal_text(HEADLESS, &current, predates, parent.as_deref());
+    if let Some(review) = &resolution.review {
+        refusal.push(' ');
+        refusal.push_str(&review.notice);
+    }
     if resolution.scope == TrustScope::Inert {
         // Not a contradiction to be left for the reader to resolve: Git and the
         // read tools work here already, and this is the thing that does not.
@@ -2367,10 +1861,10 @@ fn require_identified_with(
 /// is then put through the same identity and membership proofs as any other
 /// checkout rather than trusted for its shape.
 fn predates_worktree_coverage(current: &Identity) -> bool {
-    let Ok((effective, _)) = effective_read_root() else {
+    let Ok(root) = persistent_root() else {
         return false;
     };
-    approval_predates_worktree_coverage(&effective, current)
+    approval_predates_worktree_coverage(&root, current)
 }
 
 /// [`predates_worktree_coverage`] over a given store.
@@ -2565,68 +2059,12 @@ fn save_grant(root: &Path, current: &Grant) -> Result<(), CommandError> {
         &repository_record(root, &current.repository.path),
         current,
         |root| {
-            if let Some(token) = current.portable.as_ref() {
-                publish_locked(
-                    root,
-                    &portable_repository_record(root, &token.repo_id),
-                    current,
-                )?;
-            }
             // An explicit grant of this repository is what ends an "always ask" for
             // it. Under the same lock as the write, so no reader sees the grant
             // gone and the ask back, or the other way round.
             always_ask::clear_locked(root, &current.repository.path)
         },
     )
-}
-
-/// Ensure a persisted trust grant for `repo_path` in `trust_root` carries a
-/// signed portable trust token and is indexed by its portable repository ID.
-/// Used by `workspace_pack` to upgrade legacy grants before archiving.
-pub(crate) fn ensure_portable_grant_in(
-    trust_root: &Path,
-    repo_path: &Path,
-) -> Result<Option<(PathBuf, PathBuf)>, CommandError> {
-    let Some(repo_str) = repo_path.to_str() else {
-        return Ok(None);
-    };
-    let current = identity(repo_str)?;
-    let existing =
-        stored_first::<Grant>(&repository_records(trust_root, &current.common_dir.path))?;
-    let is_legacy_trusted = existing.is_none()
-        && stored_first::<Identity>(&legacy_records(trust_root, &current.checkout.path))?
-            .is_some_and(|saved| saved.version == 1 && saved.same_persisted(&current));
-    if existing.is_none() && !is_legacy_trusted {
-        return Ok(None);
-    }
-    let repo_id = crate::portable_repo_id::ensure_for_common_dir(&current.common_dir.path)
-        .map_err(CommandError::from)?;
-    let token = sign_portable_repo_token(trust_root, &repo_id)?;
-    let grant = match existing {
-        Some(mut g) if g.portable.is_some() => {
-            if g.portable.as_ref().is_none_or(|t| t.repo_id != repo_id) {
-                g.portable = Some(token);
-            }
-            g
-        }
-        Some(mut g) => {
-            g.portable = Some(token);
-            g
-        }
-        None => Grant {
-            version: GRANT_VERSION,
-            repository: current.common_dir.clone(),
-            approved: current.checkout.clone(),
-            granted_by: Some(GrantSource::Desktop),
-            granted_at: Some(now_secs()),
-            portable: Some(token),
-        },
-    };
-    save_grant(trust_root, &grant)?;
-    Ok(Some((
-        trust_root.join(PORTABLE_TRUST_KEY_FILE),
-        portable_repository_record(trust_root, &repo_id),
-    )))
 }
 
 /// The one writer of the trust store. A grant, a trusted folder and an "always
@@ -2672,6 +2110,12 @@ fn publish_locked<T: Serialize>(root: &Path, path: &Path, current: &T) -> Result
         drop(file);
         fs::rename(&temporary, path)
             .map_err(|e| format!("Cannot publish repository trust: {e}"))?;
+        // Nothing uses the key any more, and it is a secret: the first write drops it.
+        if let Err(error) = fs::remove_file(root.join(RETIRED_KEY)) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(target: "trust", "cannot remove the retired trust key: {error}");
+            }
+        }
         // The file was synced above. The directory entry is what a crash
         // between rename and power loss drops, so the parent has to be synced
         // too. Windows commits the rename through the file's sync.
@@ -2712,35 +2156,32 @@ fn grant_as(
         return Err("Repository identity is too large".into());
     }
     let current = identity(repo_path)?;
-    if serde_json::to_string(&current).map_err(|e| e.to_string())? != expected_identity {
+    let review = contained::review(&persistent_root()?, &current);
+    if approval_token(&current, review.as_ref())? != expected_identity {
         return Err(
             "Repository changed while trust was being requested. Inspect and approve it again."
                 .into(),
         );
     }
-    let portable = if remember {
-        let root = persistent_root()?;
-        crate::portable_repo_id::ensure_for_common_dir(&current.common_dir.path)
-            .ok()
-            .and_then(|repo_id| sign_portable_repo_token(&root, &repo_id).ok())
-    } else {
-        None
-    };
+    if remember {
+        // For the ledger, session and DevMap records that follow a repository. Trust does
+        // not read it, so a repository that cannot hold one is approved all the same.
+        if let Err(error) = crate::portable_repo_id::ensure_for_common_dir(&current.common_dir.path)
+        {
+            log::debug!(target: "trust", "no repository ID was written: {error}");
+        }
+    }
     let granted = Grant {
         version: GRANT_VERSION,
-        repository: current.common_dir,
-        approved: current.checkout,
+        repository: current.common_dir.clone(),
+        approved: current.checkout.clone(),
         granted_by: Some(source),
         granted_at: Some(now_secs()),
-        portable,
+        had_token: false,
     };
     let (source_label, repository_path) = (source.as_str(), granted.repository.path.clone());
     let result = if remember {
-        save_grant_with_fallback(
-            &persistent_root()?,
-            legacy_persistent_root().as_deref(),
-            &granted,
-        )
+        save_grant(&persistent_root()?, &granted)
     } else {
         let mut grants = sessions()
             .lock()
@@ -2755,7 +2196,8 @@ fn grant_as(
             repository_path.display()
         );
     }
-    result
+    result?;
+    contained::accept(&persistent_root()?, &current, review.as_ref())
 }
 
 /// Records a session grant, within [`MAX_SESSION_GRANTS`].
@@ -2799,13 +2241,24 @@ pub fn grant_confirmed_as(
     source: GrantSource,
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<(), CommandError> {
-    let preview = inspect(repo_path)?;
-    let message = format!(
+    let (preview, review) = inspect_with_review(repo_path)?;
+    // The person approves what this shows, so it has to be what they are asked about.
+    if preview.identity != expected_identity {
+        return Err(
+            "Repository changed while trust was being requested. Inspect and approve it again."
+                .into(),
+        );
+    }
+    let mut message = format!(
         "Trust the repository at:\n\n{}\n\nWaylode and its agents will be allowed to run \
          this repository's Git hooks, filters and tools on this computer. Only continue if you \
          trust everyone who can change it.",
         preview.path
     );
+    if let Some(review) = review {
+        message.push_str("\n\n");
+        message.push_str(&review.full_notice(&persistent_root()?)?);
+    }
     if !confirm("Trust this repository?", &message) {
         return Err("Repository was not trusted: the approval was not confirmed".into());
     }
@@ -2857,40 +2310,12 @@ pub struct GrantList {
     /// How many of [`Self::unreadable`] are trusted-folder records, for a
     /// listing that shows folders alone.
     pub unreadable_folders: u32,
-    /// The records came from the pre-rename store, which is read only while the
-    /// current one does not exist. Say so, so a list is not taken for the
-    /// current store's.
-    pub from_legacy_store: bool,
-}
-
-/// The store a read looks at: the current one, or the pre-rename one while the
-/// current does not exist yet. The one answer every reader shares, so a list, a
-/// checkout enumeration and a wording check cannot each look somewhere else.
-pub(crate) fn effective_read_root() -> Result<(PathBuf, bool), CommandError> {
-    Ok(effective_root_of(
-        persistent_root()?,
-        legacy_persistent_root(),
-    ))
-}
-
-/// [`effective_read_root`] over stated stores. `true` when it is the legacy one.
-fn effective_root_of(primary: PathBuf, legacy: Option<PathBuf>) -> (PathBuf, bool) {
-    if primary.exists() {
-        return (primary, false);
-    }
-    match legacy.filter(|path| *path != primary && path.is_dir()) {
-        Some(legacy) => (legacy, true),
-        None => (primary, false),
-    }
 }
 
 /// Lists the persisted approvals. Read only: it takes no lock and writes
 /// nothing, and session grants (this process's own memory) are not in it.
 pub fn list_grants() -> Result<GrantList, CommandError> {
-    let (root, legacy) = effective_read_root()?;
-    let mut list = list_grants_in(&root)?;
-    list.from_legacy_store = legacy;
-    Ok(list)
+    list_grants_in(&persistent_root()?)
 }
 
 fn list_grants_in(root: &Path) -> Result<GrantList, CommandError> {
@@ -2922,11 +2347,11 @@ fn list_grants_in(root: &Path) -> Result<GrantList, CommandError> {
         }
         // Records of the kinds an older build does not know. They are read by
         // their own modules, which decide what they mean.
-        if folder::is_record(name) || always_ask::is_record(name) {
+        if folder::is_record(name) || always_ask::is_record(name) || contained::is_record(name) {
             others.push(path);
             continue;
         }
-        if !name.ends_with(".json") || name.ends_with(".portable-repo.json") {
+        if !name.ends_with(".json") || is_retired_record(name) {
             continue;
         }
         let listing = if name.ends_with(".repository.json") {
@@ -3076,9 +2501,12 @@ fn migrate_entry(root: &Path, path: &Path) {
         );
         return;
     }
+    if is_retired_record(name) {
+        return;
+    }
     // A trusted folder or an "always ask": named by the hash of the path it
     // binds, so there is nothing to move.
-    if folder::is_record(name) || always_ask::is_record(name) {
+    if folder::is_record(name) || always_ask::is_record(name) || contained::is_record(name) {
         return;
     }
     if !name.ends_with(".json") {
@@ -3139,177 +2567,7 @@ fn relocate_record(source: &Path, dest: &Path) {
 /// siblings, would make "revoked" mean "revoked except where you forgot" —
 /// so every record naming this repository goes, not only the one keyed by it.
 pub fn revoke(repo_path: &str) -> Result<(), CommandError> {
-    revoke_with_fallback(
-        &persistent_root()?,
-        legacy_persistent_root().as_deref(),
-        repo_path,
-    )
-}
-
-/// Parent-level lock file serializing first-time legacy trust materialization
-/// so concurrent `grant` / `revoke` calls cannot race on creating `primary`.
-const MATERIALIZE_LOCK: &str = ".repository-trust-v1.materialize.lock";
-
-fn with_materialize_lock<T>(
-    parent: &Path,
-    f: impl FnOnce() -> Result<T, CommandError>,
-) -> Result<T, CommandError> {
-    #[cfg(not(unix))]
-    let _local = {
-        static LOCAL: Mutex<()> = Mutex::new(());
-        LOCAL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    };
-    let lock_path = parent.join(MATERIALIZE_LOCK);
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(&lock_path)
-        .map_err(|e| format!("Cannot lock repository trust materialization: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        loop {
-            // SAFETY: descriptor is open for the duration of the call.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                break;
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(
-                    format!("Cannot lock repository trust materialization: {error}").into(),
-                );
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(error) => {
-                    return Err(
-                        format!("Cannot lock repository trust materialization: {error}").into(),
-                    );
-                }
-            }
-        }
-    }
-    let _guard = file;
-    f()
-}
-
-fn save_grant_with_fallback(
-    primary: &Path,
-    legacy: Option<&Path>,
-    current: &Grant,
-) -> Result<(), CommandError> {
-    materialize_from_legacy_if_needed(primary, legacy)?;
-    save_grant(primary, current)
-}
-
-/// Materializes `primary` from `legacy` when `primary` does not exist yet and
-/// `legacy` holds records, so subsequent mutations (`grant` or `revoke`) make
-/// `primary` strictly authoritative without hiding legacy approvals.
-fn materialize_from_legacy_if_needed(
-    primary: &Path,
-    legacy: Option<&Path>,
-) -> Result<(), CommandError> {
-    if primary.exists() {
-        return Ok(());
-    }
-    let Some(legacy_root) = legacy.filter(|p| *p != primary && p.is_dir()) else {
-        return Ok(());
-    };
-    let parent = primary
-        .parent()
-        .ok_or("Cannot resolve repository trust parent directory")?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Cannot create repository trust parent directory: {e}"))?;
-    with_materialize_lock(parent, || {
-        if primary.exists() {
-            return Ok(());
-        }
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let staging = parent.join(format!(
-            ".repository-trust-materialize-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = (|| -> Result<(), CommandError> {
-            fs::create_dir_all(&staging)
-                .map_err(|e| format!("Cannot stage repository trust migration: {e}"))?;
-            let entries = fs::read_dir(legacy_root)
-                .map_err(|e| format!("Cannot read legacy repository trust: {e}"))?;
-            for entry in entries.take(MAX_MIGRATION_ENTRIES) {
-                let entry =
-                    entry.map_err(|e| format!("Cannot read legacy repository trust entry: {e}"))?;
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if name.starts_with('.')
-                    || !name.ends_with(".json")
-                    || name.ends_with(".portable-repo.json")
-                {
-                    continue;
-                }
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    continue;
-                }
-                let dst = staging.join(name);
-                fs::copy(&path, &dst)
-                    .map_err(|e| format!("Cannot copy legacy trust record {name}: {e}"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
-                }
-            }
-            match fs::rename(&staging, primary) {
-                Ok(()) => Ok(()),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
-                    ) || primary.exists() =>
-                {
-                    let _ = fs::remove_dir_all(&staging);
-                    Ok(())
-                }
-                Err(error) => {
-                    Err(format!("Cannot publish materialized trust store: {error}").into())
-                }
-            }
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&staging);
-        }
-        result
-    })
-}
-
-fn revoke_with_fallback(
-    primary: &Path,
-    legacy: Option<&Path>,
-    repo_path: &str,
-) -> Result<(), CommandError> {
-    materialize_from_legacy_if_needed(primary, legacy)?;
-    revoke_at(primary, repo_path)
+    revoke_at(&persistent_root()?, repo_path)
 }
 
 fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
@@ -3486,7 +2744,7 @@ pub(crate) fn check_command(cmd: &mut std::process::Command) -> Result<AdmittedC
 fn pin_and_admit(
     cwd: &Path,
     program: Option<&std::ffi::OsStr>,
-) -> Result<crate::fs_entry::PinnedDir, CommandError> {
+) -> Result<(crate::fs_entry::PinnedDir, Option<TrustScope>), CommandError> {
     use std::os::unix::fs::MetadataExt;
     // Canonicalize first. A canonical path holds no symlink by construction,
     // so the no-follow walk below accepts every legitimate location — macOS
@@ -3525,7 +2783,7 @@ fn pin_and_admit(
             .map_err(|error| format!("Cannot identify the pinned repository: {error}"))?;
         let trusted = approved
             .as_ref()
-            .map(|identity| (identity.checkout.device, identity.checkout.inode));
+            .map(|(identity, _)| (identity.checkout.device, identity.checkout.inode));
         if anchored != trusted {
             return Err(
                 "Process directory changed while it was being admitted: the approved repository \
@@ -3534,7 +2792,8 @@ fn pin_and_admit(
             );
         }
     }
-    Ok(pinned)
+    let scope = approved.map(|(_, scope)| scope);
+    Ok((pinned, scope))
 }
 
 /// The programs inert admission covers: Git, and nothing else.
@@ -3595,7 +2854,7 @@ pub(crate) fn require_unsubstitutable_dir(dir: &Path) -> Result<AdmittedCwd, Com
     {
         // No program: a terminal runs whatever the person or an agent types, so
         // it needs a person's approval whatever the repository's own files say.
-        let pinned = pin_and_admit(dir, None)?;
+        let (pinned, _) = pin_and_admit(dir, None)?;
         if let Some(holder) = pinned.shared_holder {
             return Err(format!(
                 "{SHARED_DIRECTORY}: cannot start a session in {} because {} is writable by other \
@@ -3633,7 +2892,13 @@ fn admit_directory(
 ) -> Result<AdmittedCwd, CommandError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
-    let pinned = pin_and_admit(cwd, Some(cmd.get_program()))?;
+    let (pinned, scope) = pin_and_admit(cwd, Some(cmd.get_program()))?;
+    if scope == Some(TrustScope::Inert) {
+        // Defense in depth: an inert-admitted process has no explicit user
+        // approval, so prevent Git from initiating lazy network fetches even if
+        // a promisor configuration were missed during static inspection.
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+    }
     if pinned.exclusive {
         // Nobody outside this user can rename a component of this path, so the
         // spawn's own resolution reaches the object just admitted. Re-anchoring
@@ -3711,283 +2976,6 @@ fn admit_directory(
 // Offline workspace migration helpers (`workspace::migrate`)
 // ---------------------------------------------------------------------------
 
-/// One staged trust-record update ready for atomic publication.
-#[derive(Clone, Debug)]
-pub(crate) struct StagedTrustRecord {
-    pub old_path: PathBuf,
-    pub new_path: PathBuf,
-    pub payload: Vec<u8>,
-}
-
-/// Complete, validated set of trust-record rewrites produced by
-/// [`stage_rebind_trust_store`] before any live file is modified.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct StagedTrustRebind {
-    pub updates: Vec<StagedTrustRecord>,
-    pub repo_grants_restamped: usize,
-    pub legacy_grants_restamped: usize,
-    pub folder_grants_restamped: usize,
-}
-
-/// Component-wise path prefix rewrite: if `path` equals `old_root` or lies
-/// beneath it, returns `new_root` joined with the relative tail.
-fn rewrite_path_prefix(path: &Path, old_root: &Path, new_root: &Path) -> Option<PathBuf> {
-    let tail = path.strip_prefix(old_root).ok()?;
-    if tail.as_os_str().is_empty() {
-        Some(new_root.to_path_buf())
-    } else {
-        Some(new_root.join(tail))
-    }
-}
-
-/// Refuses to re-stamp any directory owned by another user or writable by
-/// other local principals (shared directory).
-fn require_private_rebind_dir(dir: &Path) -> Result<(), String> {
-    if let Some(reason) = folder::ownership_refusal_here(dir) {
-        return Err(format!(
-            "{SHARED_DIRECTORY}: refusing to re-stamp trust for {}: {reason}",
-            dir.display()
-        ));
-    }
-    Ok(())
-}
-
-/// Validates a single trust-store record's JSON and schema version during
-/// offline archive import before any live file is touched.
-pub(crate) fn validate_trust_record_bytes(file_name: &str, bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() as u64 > MAX_RECORD {
-        return Err(format!(
-            "trust record {file_name} exceeds maximum size ({MAX_RECORD} bytes)"
-        ));
-    }
-    if file_name.ends_with(".repository.json") {
-        let grant: Grant = serde_json::from_slice(bytes)
-            .map_err(|e| format!("invalid repository trust record {file_name}: {e}"))?;
-        if grant.version != GRANT_VERSION {
-            return Err(format!(
-                "unsupported repository trust record version {} in {file_name} (expected {GRANT_VERSION})",
-                grant.version
-            ));
-        }
-        Ok(())
-    } else if file_name.ends_with(folder::SUFFIX) {
-        let record: folder::Record = serde_json::from_slice(bytes)
-            .map_err(|e| format!("invalid trusted-folder record {file_name}: {e}"))?;
-        if record.kind != folder::KIND || record.schema != folder::SCHEMA {
-            return Err(format!(
-                "unsupported trusted-folder record kind={:?} schema={} in {file_name}",
-                record.kind, record.schema
-            ));
-        }
-        Ok(())
-    } else if file_name.ends_with(".json") {
-        let legacy: Identity = serde_json::from_slice(bytes)
-            .map_err(|e| format!("invalid legacy checkout trust record {file_name}: {e}"))?;
-        if legacy.version != 1 {
-            return Err(format!(
-                "unsupported legacy trust record version {} in {file_name} (expected 1)",
-                legacy.version
-            ));
-        }
-        Ok(())
-    } else if file_name.ends_with(".always-ask") {
-        let _: serde_json::Value = serde_json::from_slice(bytes)
-            .map_err(|e| format!("invalid always-ask trust record {file_name}: {e}"))?;
-        Ok(())
-    } else {
-        Err(format!("unrecognized trust record file name {file_name:?}"))
-    }
-}
-
-/// Reads `trust_root`, validates every matching repository, legacy, and folder
-/// trust record, checks destination ownership and private permissions, and
-/// produces staged payloads without mutating any live file on disk.
-pub(crate) fn stage_rebind_trust_store(
-    trust_root: &Path,
-    old_root: &Path,
-    new_root: &Path,
-) -> Result<StagedTrustRebind, String> {
-    if !trust_root.exists() {
-        return Ok(StagedTrustRebind::default());
-    }
-    let dir_meta = fs::symlink_metadata(trust_root)
-        .map_err(|e| format!("cannot inspect trust store {}: {e}", trust_root.display()))?;
-    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
-        return Err(format!(
-            "trust store {} is not a regular directory",
-            trust_root.display()
-        ));
-    }
-
-    let same_path_rebuild = old_root == new_root;
-    let mut staged = StagedTrustRebind::default();
-    let entries = fs::read_dir(trust_root)
-        .map_err(|e| format!("cannot read trust store {}: {e}", trust_root.display()))?;
-
-    for (idx, entry_res) in entries.enumerate() {
-        if idx >= MAX_MIGRATION_ENTRIES {
-            return Err(format!(
-                "trust store {} exceeds maximum entry cap ({MAX_MIGRATION_ENTRIES})",
-                trust_root.display()
-            ));
-        }
-        let entry = entry_res.map_err(|e| format!("cannot read trust store entry: {e}"))?;
-        let file_name_os = entry.file_name();
-        let Some(file_name) = file_name_os.to_str() else {
-            continue;
-        };
-        if file_name.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("cannot inspect trust record {}: {e}", path.display()))?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing non-regular trust record {}",
-                path.display()
-            ));
-        }
-
-        if file_name.ends_with(".repository.json") {
-            let mut grant: Grant = stored(&path)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| format!("trust record {} disappeared", path.display()))?;
-            if grant.version != GRANT_VERSION {
-                return Err(format!(
-                    "unsupported repository trust record version {} in {} (expected {GRANT_VERSION})",
-                    grant.version,
-                    path.display()
-                ));
-            }
-            let new_repo = rewrite_path_prefix(&grant.repository.path, old_root, new_root);
-            let new_approved = rewrite_path_prefix(&grant.approved.path, old_root, new_root);
-            if new_repo.is_none() && new_approved.is_none() {
-                continue;
-            }
-            let repo_target = new_repo.unwrap_or_else(|| grant.repository.path.clone());
-            let approved_target = new_approved.unwrap_or_else(|| grant.approved.path.clone());
-            require_private_rebind_dir(&repo_target)?;
-            require_private_rebind_dir(&approved_target)?;
-            grant.repository = directory(&repo_target).map_err(CommandError::into_message)?;
-            grant.approved = directory(&approved_target).map_err(CommandError::into_message)?;
-            let new_path = repository_record(trust_root, &grant.repository.path);
-            let payload = serde_json::to_vec(&grant)
-                .map_err(|e| format!("failed to serialize repository trust grant: {e}"))?;
-            staged.updates.push(StagedTrustRecord {
-                old_path: path,
-                new_path,
-                payload,
-            });
-            staged.repo_grants_restamped += 1;
-        } else if file_name.ends_with(folder::SUFFIX) {
-            let mut record: folder::Record = stored(&path)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| format!("trusted-folder record {} disappeared", path.display()))?;
-            if record.kind != folder::KIND || record.schema != folder::SCHEMA {
-                return Err(format!(
-                    "unsupported trusted-folder record kind={:?} schema={} in {}",
-                    record.kind,
-                    record.schema,
-                    path.display()
-                ));
-            }
-            let target_folder = if let Some(rewritten) =
-                rewrite_path_prefix(&record.folder.path, old_root, new_root)
-            {
-                rewritten
-            } else if same_path_rebuild && old_root.starts_with(&record.folder.path) {
-                record.folder.path.clone()
-            } else {
-                continue;
-            };
-            require_private_rebind_dir(&target_folder)?;
-            record.folder = directory(&target_folder).map_err(CommandError::into_message)?;
-            let new_path = folder::record_path(trust_root, &record.folder.path);
-            let payload = serde_json::to_vec(&record)
-                .map_err(|e| format!("failed to serialize trusted-folder record: {e}"))?;
-            staged.updates.push(StagedTrustRecord {
-                old_path: path,
-                new_path,
-                payload,
-            });
-            staged.folder_grants_restamped += 1;
-        } else if file_name.ends_with(".json") {
-            let mut legacy: Identity = stored(&path)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| format!("legacy trust record {} disappeared", path.display()))?;
-            if legacy.version != 1 {
-                return Err(format!(
-                    "unsupported legacy trust record version {} in {} (expected 1)",
-                    legacy.version,
-                    path.display()
-                ));
-            }
-            let new_checkout = rewrite_path_prefix(&legacy.checkout.path, old_root, new_root);
-            let new_git = rewrite_path_prefix(&legacy.git_dir.path, old_root, new_root);
-            let new_common = rewrite_path_prefix(&legacy.common_dir.path, old_root, new_root);
-            if new_checkout.is_none() && new_git.is_none() && new_common.is_none() {
-                continue;
-            }
-            let checkout_target = new_checkout.unwrap_or_else(|| legacy.checkout.path.clone());
-            let git_target = new_git.unwrap_or_else(|| legacy.git_dir.path.clone());
-            let common_target = new_common.unwrap_or_else(|| legacy.common_dir.path.clone());
-            require_private_rebind_dir(&checkout_target)?;
-            require_private_rebind_dir(&git_target)?;
-            require_private_rebind_dir(&common_target)?;
-            legacy.checkout = directory(&checkout_target).map_err(CommandError::into_message)?;
-            legacy.git_dir = directory(&git_target).map_err(CommandError::into_message)?;
-            legacy.common_dir = directory(&common_target).map_err(CommandError::into_message)?;
-            let new_path = legacy_record(trust_root, &legacy.checkout.path);
-            let payload = serde_json::to_vec(&legacy)
-                .map_err(|e| format!("failed to serialize legacy trust record: {e}"))?;
-            staged.updates.push(StagedTrustRecord {
-                old_path: path,
-                new_path,
-                payload,
-            });
-            staged.legacy_grants_restamped += 1;
-        }
-    }
-
-    Ok(staged)
-}
-
-/// Atomically publishes every staged trust record under the trust store lock,
-/// removing superseded hash filenames only after the replacement is synced.
-pub(crate) fn commit_staged_trust_rebind(
-    trust_root: &Path,
-    staged: &StagedTrustRebind,
-) -> Result<(), String> {
-    if staged.updates.is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(trust_root)
-        .map_err(|e| format!("cannot create trust store {}: {e}", trust_root.display()))?;
-    with_store_lock(trust_root, || {
-        for update in &staged.updates {
-            let value: serde_json::Value = serde_json::from_slice(&update.payload)
-                .map_err(|e| format!("invalid staged trust payload: {e}"))?;
-            publish_locked(trust_root, &update.new_path, &value)?;
-        }
-        for update in &staged.updates {
-            if update.old_path != update.new_path {
-                if let Err(err) = fs::remove_file(&update.old_path) {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        return Err(format!(
-                            "cannot remove superseded trust record {}: {err}",
-                            update.old_path.display()
-                        )
-                        .into());
-                    }
-                }
-            }
-        }
-        Ok(())
-    })
-    .map_err(CommandError::into_message)
-}
-
 /// Helper for tests and CLI diagnostics to check whether `trust_root` admits
 /// `repo_path` via a repository grant or trusted folder without consulting
 /// process-global session state.
@@ -4025,11 +3013,9 @@ pub(crate) fn grant_in_store_for_test(root: &Path, repo_path: &Path) -> Result<(
             approved: id.checkout.clone(),
             granted_by: Some(GrantSource::Desktop),
             granted_at: Some(now_secs()),
-            portable: None,
+            had_token: false,
         },
-    )?;
-    ensure_portable_grant_in(root, repo_path)?;
-    Ok(())
+    )
 }
 
 #[cfg(test)]
@@ -4047,7 +3033,7 @@ mod tests {
             approved: repository,
             granted_by: None,
             granted_at: None,
-            portable: None,
+            had_token: false,
         }
     }
 
@@ -4462,7 +3448,7 @@ mod tests {
 
         // A plain repository is inert, so only a record that could not be read
         // can be what makes this ask. Nothing below it may answer for it.
-        let resolved = resolve_in(store.path(), None, &current)
+        let resolved = resolve_in(store.path(), &current)
             .expect("an unreadable record must not turn the inspect into an error");
         assert_eq!(resolved.scope, TrustScope::None);
         assert!(resolved.always_ask);
@@ -4470,7 +3456,7 @@ mod tests {
         // A new approval replaces the unreadable file.
         save_grant(store.path(), &approval_for(&current)).unwrap();
         assert_eq!(
-            resolve_in(store.path(), None, &current).unwrap().scope,
+            resolve_in(store.path(), &current).unwrap().scope,
             TrustScope::Repository
         );
 
@@ -4478,25 +3464,6 @@ mod tests {
         fs::write(&record, b"{ not json").unwrap();
         revoke_at(store.path(), &path).unwrap();
         assert!(!record.exists(), "the unreadable record was left behind");
-    }
-
-    #[test]
-    fn a_corrupt_record_beside_a_valid_legacy_record_does_not_fall_through() {
-        let repo = fixture();
-        let current = identity(repo.path().to_str().unwrap()).unwrap();
-        let primary = tempfile::tempdir().unwrap();
-        let legacy = tempfile::tempdir().unwrap();
-        save_grant(legacy.path(), &approval_for(&current)).unwrap();
-        // The primary exists, so the legacy store is not read at all; its
-        // corrupt record is what the repository is judged by.
-        fs::write(
-            repository_record(primary.path(), &current.common_dir.path),
-            b"\x00\xff",
-        )
-        .unwrap();
-        let resolved = resolve_in(primary.path(), Some(legacy.path()), &current).unwrap();
-        assert_eq!(resolved.scope, TrustScope::None);
-        assert!(resolved.always_ask);
     }
 
     #[test]
@@ -4547,25 +3514,6 @@ mod tests {
             list_grants_in(store.path()).unwrap().grants[0].granted_at,
             None
         );
-    }
-
-    #[test]
-    fn the_pre_rename_store_is_what_a_read_looks_at_while_the_current_one_is_absent() {
-        let parent = tempfile::tempdir().unwrap();
-        let primary = parent.path().join("Waylode");
-        let legacy = parent.path().join("GitPulse");
-        fs::create_dir(&legacy).unwrap();
-        assert_eq!(
-            effective_root_of(primary.clone(), Some(legacy.clone())),
-            (legacy.clone(), true)
-        );
-        fs::create_dir(&primary).unwrap();
-        assert_eq!(
-            effective_root_of(primary.clone(), Some(legacy)),
-            (primary.clone(), false),
-            "once the current store exists it is authoritative"
-        );
-        assert_eq!(effective_root_of(primary.clone(), None), (primary, false));
     }
 
     #[test]
@@ -4671,7 +3619,7 @@ mod tests {
             approved: current.checkout.clone(),
             granted_by: None,
             granted_at: None,
-            portable: None,
+            had_token: false,
         }
     }
 
@@ -6460,7 +5408,7 @@ mod tests {
             approved: id_a.checkout.clone(),
             granted_by: None,
             granted_at: None,
-            portable: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_a.common_dir.path),
@@ -6482,7 +5430,7 @@ mod tests {
             approved: id_replaced.checkout.clone(),
             granted_by: None,
             granted_at: None,
-            portable: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_replaced.common_dir.path),
@@ -6500,7 +5448,7 @@ mod tests {
             approved: id_bare.checkout.clone(),
             granted_by: None,
             granted_at: None,
-            portable: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_bare.common_dir.path),
@@ -6518,52 +5466,6 @@ mod tests {
         assert!(
             !found.contains(&id_bare.checkout.path),
             "bare repository has no working tree and must be skipped: {found:?}"
-        );
-    }
-
-    #[test]
-    fn read_grant_with_fallback_reads_legacy_only_while_primary_absent() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
-
-        let primary = dir.path().join("Waylode/repository-trust-v1");
-        let legacy = dir.path().join("GitPulse/repository-trust-v1");
-        fs::create_dir_all(&legacy).unwrap();
-
-        let current = identity(repo.to_str().unwrap()).unwrap();
-        let grant = Grant {
-            version: GRANT_VERSION,
-            repository: current.common_dir.clone(),
-            approved: current.checkout.clone(),
-            granted_by: None,
-            granted_at: None,
-            portable: None,
-        };
-        fs::write(
-            repository_record(&legacy, &current.common_dir.path),
-            serde_json::to_vec(&grant).unwrap(),
-        )
-        .unwrap();
-
-        // 1. Primary absent, legacy has valid grant -> falls back read-only and admits.
-        assert_eq!(
-            read_grant_with_fallback(&primary, Some(&legacy), &current).unwrap(),
-            TrustScope::Repository
-        );
-
-        // 2. Explicit hermetic override (legacy = None) -> does NOT fall back.
-        assert_eq!(
-            read_grant_with_fallback(&primary, None, &current).unwrap(),
-            TrustScope::None
-        );
-
-        // 3. Once primary dir exists (migrated or Waylode revoked), legacy is never consulted.
-        fs::create_dir_all(&primary).unwrap();
-        assert_eq!(
-            read_grant_with_fallback(&primary, Some(&legacy), &current).unwrap(),
-            TrustScope::None
         );
     }
 
@@ -6610,7 +5512,7 @@ mod tests {
             approved: id_desktop.checkout.clone(),
             granted_by: None,
             granted_at: None,
-            portable: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_desktop.common_dir.path),
@@ -6639,7 +5541,7 @@ mod tests {
             approved: id_downloads.checkout.clone(),
             granted_by: None,
             granted_at: None,
-            portable: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_downloads.common_dir.path),
@@ -6657,7 +5559,7 @@ mod tests {
             approved: id_code.checkout.clone(),
             granted_by: None,
             granted_at: None,
-            portable: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_code.common_dir.path),
@@ -6673,7 +5575,7 @@ mod tests {
             approved: id_missing.checkout.clone(),
             granted_by: None,
             granted_at: None,
-            portable: None,
+            had_token: false,
         };
         fs::write(
             repository_record(&store, &id_missing.common_dir.path),
@@ -6709,311 +5611,5 @@ mod tests {
         assert_eq!(missing_entry.scope, "repository");
         assert_eq!(missing_entry.protected_folder, None);
         assert_eq!(missing_entry.exists, Some(false));
-    }
-
-    #[test]
-    fn revoking_when_only_legacy_store_exists_materializes_primary_and_blocks_revoked_repo() {
-        let base = tempfile::tempdir().unwrap();
-        let legacy = base.path().join("GitPulse/repository-trust-v1");
-        let primary = base.path().join("Waylode/repository-trust-v1");
-        let repo_a = base.path().join("repo-a");
-        let repo_b = base.path().join("repo-b");
-        fs::create_dir_all(&repo_a).unwrap();
-        fs::create_dir_all(&repo_b).unwrap();
-        crate::test_support::git_in(&repo_a, &["init", "-b", "main"]);
-        crate::test_support::git_in(&repo_b, &["init", "-b", "main"]);
-
-        let id_a = identity(repo_a.to_str().unwrap()).unwrap();
-        let id_b = identity(repo_b.to_str().unwrap()).unwrap();
-        save_grant(
-            &legacy,
-            &Grant {
-                version: GRANT_VERSION,
-                repository: id_a.common_dir.clone(),
-                approved: id_a.checkout.clone(),
-                granted_by: None,
-                granted_at: None,
-                portable: None,
-            },
-        )
-        .unwrap();
-        save_grant(
-            &legacy,
-            &Grant {
-                version: GRANT_VERSION,
-                repository: id_b.common_dir.clone(),
-                approved: id_b.checkout.clone(),
-                granted_by: None,
-                granted_at: None,
-                portable: None,
-            },
-        )
-        .unwrap();
-
-        assert!(!primary.exists());
-        assert_eq!(
-            read_grant_with_fallback(&primary, Some(&legacy), &id_a).unwrap(),
-            TrustScope::Repository
-        );
-        assert_eq!(
-            read_grant_with_fallback(&primary, Some(&legacy), &id_b).unwrap(),
-            TrustScope::Repository
-        );
-
-        // Revoking repo_a must materialize `primary`, remove repo_a from it,
-        // keep repo_b trusted, and never fall back to `legacy` again.
-        revoke_with_fallback(&primary, Some(&legacy), repo_a.to_str().unwrap()).unwrap();
-        assert!(primary.is_dir());
-        assert_eq!(
-            read_grant_with_fallback(&primary, Some(&legacy), &id_a).unwrap(),
-            TrustScope::None
-        );
-        assert_eq!(
-            read_grant_with_fallback(&primary, Some(&legacy), &id_b).unwrap(),
-            TrustScope::Repository
-        );
-        // Legacy store remains intact for rollback.
-        assert_eq!(read_grant(&legacy, &id_a).unwrap(), TrustScope::Repository);
-
-        // Revoking the last remaining repo leaves an authoritative empty primary.
-        revoke_with_fallback(&primary, Some(&legacy), repo_b.to_str().unwrap()).unwrap();
-        assert_eq!(
-            read_grant_with_fallback(&primary, Some(&legacy), &id_b).unwrap(),
-            TrustScope::None
-        );
-    }
-
-    #[test]
-    fn grant_with_remember_materializes_legacy_records_before_saving_primary() {
-        let base = tempfile::tempdir().unwrap();
-        let legacy = base.path().join("GitPulse/repository-trust-v1");
-        let primary = base.path().join("Waylode/repository-trust-v1");
-        let repo_a = base.path().join("repo-a");
-        let repo_b = base.path().join("repo-b");
-        fs::create_dir_all(&repo_a).unwrap();
-        fs::create_dir_all(&repo_b).unwrap();
-        crate::test_support::git_in(&repo_a, &["init", "-b", "main"]);
-        crate::test_support::git_in(&repo_b, &["init", "-b", "main"]);
-
-        let id_a = identity(repo_a.to_str().unwrap()).unwrap();
-        let id_b = identity(repo_b.to_str().unwrap()).unwrap();
-        save_grant(
-            &legacy,
-            &Grant {
-                version: GRANT_VERSION,
-                repository: id_a.common_dir.clone(),
-                approved: id_a.checkout.clone(),
-                granted_by: None,
-                granted_at: None,
-                portable: None,
-            },
-        )
-        .unwrap();
-
-        assert!(!primary.exists());
-        // Granting repo_b while only legacy exists must materialize repo_a into
-        // `primary` first so repo_a does not disappear once `primary` is created.
-        save_grant_with_fallback(
-            &primary,
-            Some(&legacy),
-            &Grant {
-                version: GRANT_VERSION,
-                repository: id_b.common_dir.clone(),
-                approved: id_b.checkout.clone(),
-                granted_by: None,
-                granted_at: None,
-                portable: None,
-            },
-        )
-        .unwrap();
-
-        assert!(primary.is_dir());
-        assert_eq!(read_grant(&primary, &id_a).unwrap(), TrustScope::Repository);
-        assert_eq!(read_grant(&primary, &id_b).unwrap(), TrustScope::Repository);
-        assert_eq!(
-            read_grant_with_fallback(&primary, Some(&legacy), &id_a).unwrap(),
-            TrustScope::Repository
-        );
-        assert_eq!(
-            read_grant_with_fallback(&primary, Some(&legacy), &id_b).unwrap(),
-            TrustScope::Repository
-        );
-        // Materialization lock file was created in parent dir.
-        assert!(base.path().join("Waylode").join(MATERIALIZE_LOCK).exists());
-    }
-
-    /// Two plain repositories (a plain `git init` is inert, not approved) and
-    /// a pre-rename store that approves both of them.
-    fn legacy_store_approving_two_repositories() -> (
-        tempfile::TempDir,
-        PathBuf,
-        PathBuf,
-        tempfile::TempDir,
-        tempfile::TempDir,
-        Identity,
-        Identity,
-    ) {
-        let base = tempfile::tempdir().unwrap();
-        let legacy = base.path().join("GitPulse/repository-trust-v1");
-        let primary = base.path().join("Waylode/repository-trust-v1");
-        let repo_a = fixture();
-        let repo_b = fixture();
-        let id_a = identity(repo_a.path().to_str().unwrap()).unwrap();
-        let id_b = identity(repo_b.path().to_str().unwrap()).unwrap();
-        for id in [&id_a, &id_b] {
-            save_grant(
-                &legacy,
-                &Grant {
-                    version: GRANT_VERSION,
-                    repository: id.common_dir.clone(),
-                    approved: id.checkout.clone(),
-                    granted_by: None,
-                    granted_at: None,
-                    portable: None,
-                },
-            )
-            .unwrap();
-        }
-        (base, primary, legacy, repo_a, repo_b, id_a, id_b)
-    }
-
-    #[test]
-    fn a_grant_only_the_pre_rename_store_holds_still_admits_through_resolve() {
-        let (_base, primary, legacy, _a, _b, id_a, _id_b) =
-            legacy_store_approving_two_repositories();
-        assert!(!primary.exists());
-        assert_eq!(
-            resolve_in(&primary, Some(&legacy), &id_a).unwrap().scope,
-            TrustScope::Repository,
-            "an approval made before the rename is still an approval"
-        );
-        // Without the legacy store the same repository is only inert, where
-        // inert admission exists (`inert::assess` is Unix-only); elsewhere it
-        // is not approved at all.
-        #[cfg(unix)]
-        assert_eq!(
-            resolve_in(&primary, None, &id_a).unwrap().scope,
-            TrustScope::Inert
-        );
-        #[cfg(not(unix))]
-        assert_eq!(
-            resolve_in(&primary, None, &id_a).unwrap().scope,
-            TrustScope::None
-        );
-    }
-
-    #[test]
-    fn trusting_a_folder_keeps_the_approvals_only_the_pre_rename_store_holds() {
-        let (base, primary, legacy, _a, _b, id_a, id_b) = legacy_store_approving_two_repositories();
-        let folder_dir = base.path().join("elsewhere");
-        fs::create_dir_all(&folder_dir).unwrap();
-        let places = folder::Places::default();
-        let path = folder_dir.to_str().unwrap();
-        let preview = folder::inspect_in(&primary, path, &places).unwrap();
-        folder::grant_confirmed_in(
-            &primary,
-            Some(&legacy),
-            path,
-            &preview.identity,
-            GrantSource::Cli,
-            &places,
-            &|_, _| true,
-        )
-        .unwrap();
-        assert!(primary.is_dir(), "the folder record created the store");
-        for id in [&id_a, &id_b] {
-            assert_eq!(
-                resolve_in(&primary, Some(&legacy), id).unwrap().scope,
-                TrustScope::Repository,
-                "a folder grant must not hide an approval from before the rename"
-            );
-        }
-    }
-
-    #[test]
-    fn revoking_a_pre_rename_approval_asks_again_and_leaves_the_others() {
-        let (_base, primary, legacy, repo_a, _b, id_a, id_b) =
-            legacy_store_approving_two_repositories();
-        revoke_with_fallback(&primary, Some(&legacy), repo_a.path().to_str().unwrap()).unwrap();
-        let revoked = resolve_in(&primary, Some(&legacy), &id_a).unwrap();
-        assert!(revoked.always_ask, "the revoke records an always-ask");
-        assert_eq!(revoked.scope, TrustScope::None);
-        assert_eq!(
-            resolve_in(&primary, Some(&legacy), &id_b).unwrap().scope,
-            TrustScope::Repository,
-            "revoking one repository must not hide the other pre-rename approval"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn portable_trust_token_admits_moved_repo_with_fresh_inode_and_refuses_shared_dir() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let base = tempfile::tempdir().unwrap();
-        let store = base.path().join("trust-store");
-        fs::create_dir_all(&store).unwrap();
-
-        // Create repo A and grant repository trust (which also writes a signed portable token).
-        let repo_a = base.path().join("mount-a").join("proj");
-        fs::create_dir_all(repo_a.join(".git/objects")).unwrap();
-        fs::create_dir_all(repo_a.join(".git/refs")).unwrap();
-        fs::write(repo_a.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::set_permissions(&repo_a, fs::Permissions::from_mode(0o700)).unwrap();
-        let id_a = identity(repo_a.to_str().unwrap()).unwrap();
-        save_grant(
-            &store,
-            &Grant {
-                version: GRANT_VERSION,
-                repository: id_a.common_dir.clone(),
-                approved: id_a.checkout.clone(),
-                granted_by: Some(GrantSource::Desktop),
-                granted_at: Some(now_secs()),
-                portable: None,
-            },
-        )
-        .unwrap();
-        ensure_portable_grant_in(&store, &repo_a).unwrap();
-        assert_eq!(
-            resolve_in(&store, None, &id_a).unwrap().scope,
-            TrustScope::Repository
-        );
-
-        // Read the portable repo ID anchored in repo A's .git/waylode-repo-id.
-        let portable_id = crate::portable_repo_id::read_for_common_dir(&repo_a.join(".git"))
-            .expect("grant must anchor portable repo ID");
-
-        // Create repo B at a different mount path with a fresh inode and the same portable ID.
-        let repo_b = base.path().join("mount-b").join("proj");
-        fs::create_dir_all(repo_b.join(".git/objects")).unwrap();
-        fs::create_dir_all(repo_b.join(".git/refs")).unwrap();
-        fs::write(repo_b.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::set_permissions(&repo_b, fs::Permissions::from_mode(0o700)).unwrap();
-        crate::portable_repo_id::write_for_common_dir(&repo_b.join(".git"), &portable_id).unwrap();
-
-        let id_b = identity(repo_b.to_str().unwrap()).unwrap();
-        assert_ne!(id_a.common_dir, id_b.common_dir);
-        assert_eq!(
-            resolve_in(&store, None, &id_b).unwrap().scope,
-            TrustScope::Repository,
-            "signed portable trust token must admit moved repository with fresh inode"
-        );
-
-        // Making the directory group/world-writable must fail closed with REPOSITORY_DIRECTORY_IS_SHARED.
-        fs::set_permissions(&repo_b, fs::Permissions::from_mode(0o777)).unwrap();
-        let err = match resolve_in(&store, None, &id_b) {
-            Ok(res) => panic!(
-                "expected shared-directory refusal, got scope {:?}",
-                res.scope
-            ),
-            Err(e) => e,
-        };
-        assert!(
-            format!("{err:?}").contains(SHARED_DIRECTORY),
-            "expected shared-directory refusal, got: {:?}",
-            err
-        );
-        // Restore private permissions so tempdir cleanup always succeeds.
-        fs::set_permissions(&repo_b, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

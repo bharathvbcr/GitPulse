@@ -213,6 +213,30 @@ describe("scrollChildIntoHorizontalView", () => {
     expect(scrollChildIntoHorizontalView(strip, { offsetLeft: 200, offsetWidth: 40 }, 100)).toBe(180);
   });
 
+  it("puts a child where a second look leaves it, however narrow the strip", () => {
+    // The terminal's strip looks again after every move: with a tab nearly as wide as the strip, the inset pushed
+    // it out at the other edge, and each look would have moved it back.
+    const moved: string[] = [];
+    for (let view = 20; view <= 240; view += 4) {
+      for (const width of [40, 112, 180]) {
+        for (const from of [0, 900, 2_000]) {
+          const child = { offsetLeft: 1_000, offsetWidth: width };
+          const strip = { clientWidth: view, scrollWidth: 3_000 };
+          const first = scrollChildIntoHorizontalView({ ...strip, scrollLeft: from }, child, 28);
+          const second = scrollChildIntoHorizontalView({ ...strip, scrollLeft: first }, child);
+          if (second !== first) moved.push(`${width} in ${view} from ${from}: ${first} -> ${second}`);
+        }
+      }
+    }
+    expect(moved).toEqual([]);
+  });
+
+  it("shows the start of a child wider than the strip", () => {
+    for (const scrollLeft of [0, 330, 700]) {
+      expect(scrollChildIntoHorizontalView({ scrollLeft, clientWidth: 100, scrollWidth: 800 }, { offsetLeft: 300, offsetWidth: 180 }, 28)).toBe(300);
+    }
+  });
+
   it("does not overscroll a strip that is already showing the child", () => {
     const strip = { scrollLeft: 100, clientWidth: 200, scrollWidth: 800 };
     expect(scrollChildIntoHorizontalView(strip, { offsetLeft: 120, offsetWidth: 40 })).toBe(100);

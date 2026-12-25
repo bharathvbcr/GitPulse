@@ -14,6 +14,8 @@ use std::os::unix::net::UnixListener;
 fn spawn_mock_host(
     socket_path: PathBuf,
     build: &'static str,
+    encrypts_saved_output: bool,
+    reports_prompts: bool,
     sessions: usize,
     retired_flag: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -43,6 +45,8 @@ fn spawn_mock_host(
                                 build: build.to_owned(),
                                 pid: std::process::id(),
                                 sessions,
+                                encrypts_saved_output,
+                                reports_prompts,
                             })
                             .unwrap(),
                         ),
@@ -97,14 +101,28 @@ fn try_retire_idle_socket_retires_empty_host_and_leaves_busy_host_running() {
 
     let idle_sock = dir.path().join(super::super::socket_name(PROTOCOL));
     let idle_retired = Arc::new(AtomicBool::new(false));
-    let handle = spawn_mock_host(idle_sock.clone(), "0.9.0", 0, idle_retired.clone());
+    let handle = spawn_mock_host(
+        idle_sock.clone(),
+        "0.9.0",
+        false,
+        true,
+        0,
+        idle_retired.clone(),
+    );
     assert!(try_retire_idle_socket(&idle_sock));
     handle.join().unwrap();
     assert!(idle_retired.load(Ordering::Acquire));
 
     let busy_sock = dir.path().join("ptyd-v99.sock");
     let busy_retired = Arc::new(AtomicBool::new(false));
-    let _busy = spawn_mock_host(busy_sock.clone(), "0.9.0", 2, busy_retired.clone());
+    let _busy = spawn_mock_host(
+        busy_sock.clone(),
+        "0.9.0",
+        false,
+        true,
+        2,
+        busy_retired.clone(),
+    );
     assert!(!try_retire_idle_socket(&busy_sock));
     assert!(!busy_retired.load(Ordering::Acquire));
 }
@@ -114,7 +132,7 @@ fn legacy_discover_all_includes_same_protocol_sockets_in_legacy_profile_dir() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join(super::super::socket_name(PROTOCOL));
     let retired = Arc::new(AtomicBool::new(false));
-    let _handle = spawn_mock_host(sock.clone(), "1.4.0", 1, retired);
+    let _handle = spawn_mock_host(sock.clone(), "1.4.0", false, true, 1, retired);
 
     let scan = super::super::legacy::discover_all(dir.path());
     assert_eq!(scan.hosts.len(), 1);
@@ -124,4 +142,122 @@ fn legacy_discover_all_includes_same_protocol_sockets_in_legacy_profile_dir() {
         scan.hosts[0].status,
         super::super::legacy::LegacyStatus::Listed { .. }
     ));
+}
+
+/// An older host keeps its sessions through an update, and one that does not say
+/// it encrypts what it saves is taken not to, whatever its version: a build of
+/// 0.2.0-beta.2 from before it did is installed under that very number.
+#[test]
+fn the_notice_of_an_older_host_says_when_it_saves_plain_text() {
+    let same = crate::updates::CURRENT_VERSION;
+    for (build, encrypts) in [
+        ("1.4.0", false),
+        ("9.9.9", false),
+        ("9.9.9", true),
+        (same, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join(super::super::socket_name(PROTOCOL));
+        let retired = Arc::new(AtomicBool::new(false));
+        let _host = spawn_mock_host(socket, build, encrypts, true, 2, retired.clone());
+        let client = client_for(dir.path());
+        client.connect().unwrap();
+        let notices = client.trouble();
+        let notice = notices
+            .iter()
+            .find(|notice| notice.contains("still running 2 active session(s)"))
+            .unwrap_or_else(|| panic!("{build}: {notices:?}"));
+        assert_eq!(notice.contains("unencrypted"), !encrypts, "{notice}");
+        assert_eq!(notice.contains("an earlier build of"), build == same);
+        assert!(!retired.load(Ordering::Acquire));
+        let hello = Hello {
+            protocol: 4,
+            build: build.to_owned(),
+            pid: 1,
+            sessions: 2,
+            encrypts_saved_output: encrypts,
+            reports_prompts: false,
+        };
+        let other = skew(PROTOCOL, 4, &hello, 2, true);
+        assert_eq!(other.contains("unencrypted"), !encrypts, "{other}");
+    }
+    // This build's own host: nothing to say, and nothing to replace.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join(super::super::socket_name(PROTOCOL));
+    let retired = Arc::new(AtomicBool::new(false));
+    let _host = spawn_mock_host(socket, same, true, true, 0, retired.clone());
+    let client = client_for(dir.path());
+    client.connect().unwrap();
+    assert!(client.trouble().is_empty(), "{:?}", client.trouble());
+    assert!(!retired.load(Ordering::Acquire));
+}
+
+/// An idle host of this very version that does not say it encrypts is asked to
+/// exit, so that this build's own can start, once: there is no other to start
+/// here, which is what the error says.
+#[test]
+fn an_idle_host_that_does_not_say_it_encrypts_is_replaced_whatever_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join(super::super::socket_name(PROTOCOL));
+    let retired = Arc::new(AtomicBool::new(false));
+    let build = crate::updates::CURRENT_VERSION;
+    let host = spawn_mock_host(socket, build, false, true, 0, retired.clone());
+    let client = client_for(dir.path());
+    assert!(client.connect().is_err());
+    assert!(retired.load(Ordering::Acquire));
+    host.join().unwrap();
+}
+
+/// So is one that does not say its shells report their prompt.
+#[test]
+fn an_idle_host_that_does_not_say_its_shells_report_a_prompt_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join(super::super::socket_name(PROTOCOL));
+    let retired = Arc::new(AtomicBool::new(false));
+    let build = crate::updates::CURRENT_VERSION;
+    let host = spawn_mock_host(socket, build, true, false, 0, retired.clone());
+    let client = client_for(dir.path());
+    assert!(client.connect().is_err());
+    assert!(retired.load(Ordering::Acquire));
+    host.join().unwrap();
+}
+
+fn client_for(dir: &std::path::Path) -> HostClient {
+    HostClient::new(HostConfig {
+        dir: dir.to_path_buf(),
+        binary: Some("/nonexistent/waylode-ptyd".into()),
+        idle_exit: None,
+        log_dir: None,
+    })
+}
+
+/// The defect: a retiring host closes its socket before it writes out its
+/// transcripts and releases its lock. The replacement was started as soon as
+/// the socket went, found the lock still held and exited, and the app was left
+/// without a terminal host until something asked again.
+#[test]
+fn a_retiring_hosts_lock_is_waited_for_after_its_socket_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join(super::super::socket_name(PROTOCOL));
+    let lock_file = super::super::lock_name(PROTOCOL);
+    let crate::daemon_lock::Acquire::Held(held) =
+        crate::daemon_lock::acquire_named(dir.path(), &lock_file, "0.9.0")
+    else {
+        panic!("the lock of an empty directory was not acquired");
+    };
+    // The socket is already gone; the transcripts take longer than the lock's
+    // own retry (80 ms).
+    let flushing = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(held);
+    });
+    wait_for_socket_gone(&sock);
+    assert!(
+        matches!(
+            crate::daemon_lock::acquire_named(dir.path(), &lock_file, "1.0.0"),
+            crate::daemon_lock::Acquire::Held(_)
+        ),
+        "a host started now would exit: the lock is still held"
+    );
+    flushing.join().unwrap();
 }

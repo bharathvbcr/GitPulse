@@ -93,10 +93,10 @@ export const PLATFORM_INSTALLERS = Object.freeze({
 });
 
 /**
- * The four headless CLI/daemon binaries shipped in each Linux headless `.tar.gz`
- * bundle (`cargo build --release --locked --no-default-features`). The desktop
- * GUI binary (`waylode`) is intentionally excluded so cloud/headless Linux hosts
- * do not need WebKitGTK or desktop libraries.
+ * The five headless CLI/daemon/wrapper binaries shipped in each Linux headless
+ * `.tar.gz` bundle (`cargo build --release --locked --no-default-features`).
+ * The desktop GUI binary (`waylode`) is intentionally excluded so
+ * cloud/headless Linux hosts do not need WebKitGTK or desktop libraries.
  *
  * @type {readonly string[]}
  */
@@ -105,6 +105,7 @@ export const HEADLESS_BINARIES = Object.freeze([
   "waylode-mcp",
   "wayloded",
   "waylode-ptyd",
+  "waylode-rustc",
 ]);
 
 /**
@@ -160,8 +161,8 @@ export function bundleArgs(platform, version) {
 }
 
 /**
- * The 14 binaries shipped in each unified headless suite archive:
- * 5 Waylode headless binaries + 6 DevCouncil binaries + 3 Manvi binaries.
+ * The 15 binaries shipped in each unified headless suite archive:
+ * 6 Waylode headless binaries + 6 DevCouncil binaries + 3 Manvi binaries.
  *
  * @type {readonly string[]}
  */
@@ -171,6 +172,7 @@ export const SUITE_BINARIES = Object.freeze([
   "waylode-mcp",
   "waylode-hook",
   "waylode-ptyd",
+  "waylode-rustc",
   "devcouncil",
   "devmap",
   "dcstore",
@@ -450,6 +452,169 @@ export function expectedUploadNames(version) {
     ...expectedSignatureNames(version),
     ...expectedGpgSignatureNames(version),
   ].sort();
+}
+
+/**
+ * Verifies the cross-file contract aligning `DEFAULT_OCI_IMAGE`,
+ * `.github/workflows/headless-release.yml` OCI tag rules,
+ * `.github/workflows/release.yml` unified Linux musl `waylode-suite-*` assets,
+ * `scripts/cloud/bootstrap.sh`, `scripts/cloud/cloud-init.yaml`,
+ * `Containerfile.headless`, and `sidecar-pins.json`.
+ *
+ * @param {string} [repoRoot]
+ * @returns {{ ok: boolean, violations: string[] }}
+ */
+export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
+  /** @type {string[]} */
+  const violations = [];
+  /** @param {string} rel */
+  const readText = (rel) => {
+    const full = path.join(repoRoot, rel);
+    if (!existsSync(full)) {
+      violations.push(`missing required file: ${rel}`);
+      return "";
+    }
+    return readFileSync(full, "utf8");
+  };
+
+  const cloudRs = readText("src-tauri/src/runner/cloud.rs");
+  const provisionRs = readText("src-tauri/src/runner/provision.rs");
+  const headlessWf = readText(".github/workflows/headless-release.yml");
+  const releaseWf = readText(".github/workflows/release.yml");
+  const bootstrapSh = readText("scripts/cloud/bootstrap.sh");
+  const cloudInitYaml = readText("scripts/cloud/cloud-init.yaml");
+  const containerfile = readText("Containerfile.headless");
+  const sidecarPinsRaw = readText("sidecar-pins.json");
+
+  const defaultImageMatch = /pub const DEFAULT_OCI_IMAGE:\s*&str\s*=\s*"([^"]+)";/.exec(cloudRs);
+  if (!defaultImageMatch) {
+    violations.push("src-tauri/src/runner/cloud.rs missing DEFAULT_OCI_IMAGE constant");
+  } else {
+    const defaultImage = defaultImageMatch[1];
+    if (!provisionRs.includes(defaultImage)) {
+      violations.push(`src-tauri/src/runner/provision.rs does not reference DEFAULT_OCI_IMAGE (${defaultImage})`);
+    }
+    const [imageRepo, imageTag] = defaultImage.split(":");
+    if (imageTag !== "latest") {
+      violations.push(`DEFAULT_OCI_IMAGE must use :latest tag (got ${defaultImage})`);
+    }
+    if (!headlessWf.includes(`images: ${imageRepo}`)) {
+      violations.push(`.github/workflows/headless-release.yml images does not match DEFAULT_OCI_IMAGE repo (${imageRepo})`);
+    }
+  }
+
+  // headless-release.yml: publish :latest on stable refs/tags/v* pushes (excluding prereleases with `-`),
+  // never gated on is_default_branch, and without redundant gnu archive uploads.
+  if (headlessWf.includes("{{is_default_branch}}")) {
+    violations.push(".github/workflows/headless-release.yml must not gate :latest on {{is_default_branch}}");
+  }
+  if (!headlessWf.includes("type=semver,pattern={{version}}") || !headlessWf.includes("type=semver,pattern={{major}}.{{minor}}")) {
+    violations.push(".github/workflows/headless-release.yml must publish semver {{version}} and {{major}}.{{minor}} tags");
+  }
+  if (!/type=raw,value=latest,enable=\$\{\{[^\n]*refs\/tags\/v[^\n]*!contains\(github\.ref_name,\s*'-'\)/.test(headlessWf)) {
+    violations.push(".github/workflows/headless-release.yml must enable :latest on stable refs/tags/v* pushes excluding prereleases");
+  }
+  if (headlessWf.includes("waylode-headless-*.tar.gz") || headlessWf.includes("package-headless-linux.sh")) {
+    violations.push(".github/workflows/headless-release.yml must not upload redundant gnu archives");
+  }
+
+  // release.yml: authoritative publisher of static Linux musl waylode-suite archives and SHA256SUMS.
+  const linuxMuslTargets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
+  for (const target of linuxMuslTargets) {
+    if (!Object.hasOwn(PLATFORM_SUITE_ARCHIVES, target)) {
+      violations.push(`PLATFORM_SUITE_ARCHIVES missing Linux musl target ${target}`);
+    }
+    if (!releaseWf.includes(target)) {
+      violations.push(`.github/workflows/release.yml missing Linux musl suite target ${target}`);
+    }
+    if (!bootstrapSh.includes(target)) {
+      violations.push(`scripts/cloud/bootstrap.sh missing Linux musl suite target ${target}`);
+    }
+  }
+  const sampleSuite = PLATFORM_SUITE_ARCHIVES["x86_64-unknown-linux-musl"]("1.2.3")[0];
+  if (sampleSuite !== "waylode-suite-1.2.3-x86_64-unknown-linux-musl.tar.gz") {
+    violations.push(`unexpected suite archive naming: ${sampleSuite}`);
+  }
+  if (!releaseWf.includes('ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"')) {
+    violations.push(".github/workflows/release.yml does not package waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}");
+  }
+  const sampleChecksums = supplementNames("1.2.3").checksums;
+  if (sampleChecksums !== "Waylode_1.2.3_SHA256SUMS.txt") {
+    violations.push(`unexpected checksums manifest naming: ${sampleChecksums}`);
+  }
+
+  // sidecar-pins.json alignment across Containerfile.headless and bootstrap.sh.
+  if (sidecarPinsRaw) {
+    let pins;
+    try {
+      pins = JSON.parse(sidecarPinsRaw);
+    } catch {
+      violations.push("sidecar-pins.json is not valid JSON");
+      pins = null;
+    }
+    if (pins) {
+      const hex40 = /^[0-9a-f]{40}$/;
+      if (!hex40.test(pins.devmap_rev ?? "") || !hex40.test(pins.dc_compat_rev ?? "") || !hex40.test(pins.manvi_rev ?? "")) {
+        violations.push("sidecar-pins.json must pin 40-char lowercase hex revisions for devmap_rev, dc_compat_rev, and manvi_rev");
+      } else if (pins.devmap_rev !== pins.dc_compat_rev) {
+        violations.push("sidecar-pins.json devmap_rev must match dc_compat_rev");
+      } else {
+        if (!bootstrapSh.includes(`DEVMAP_VERSION="\${DEVMAP_VERSION:-${pins.devmap_rev}}"`)) {
+          violations.push("scripts/cloud/bootstrap.sh default DEVMAP_VERSION does not match sidecar-pins.json devmap_rev");
+        }
+        if (!bootstrapSh.includes(`MANVI_VERSION="\${MANVI_VERSION:-${pins.manvi_rev}}"`)) {
+          violations.push("scripts/cloud/bootstrap.sh default MANVI_VERSION does not match sidecar-pins.json manvi_rev");
+        }
+      }
+    }
+  }
+
+  // Containerfile.headless must consume sidecar-pins.json and have no stale v0.3.2 / v0.2.0 defaults.
+  if (!containerfile.includes("COPY sidecar-pins.json")) {
+    violations.push("Containerfile.headless must copy sidecar-pins.json");
+  }
+  if (!containerfile.includes("devmap_rev") || !containerfile.includes("manvi_rev")) {
+    violations.push("Containerfile.headless must read devmap_rev and manvi_rev from sidecar-pins.json");
+  }
+  if (/DEVMAP_VERSION=v0\.3\.2|MANVI_VERSION=v0\.2\.0/.test(containerfile)) {
+    violations.push("Containerfile.headless must not hardcode stale DEVMAP_VERSION=v0.3.2 or MANVI_VERSION=v0.2.0");
+  }
+
+  // bootstrap.sh + cloud-init.yaml suite download, checksums, GPG hook, --from-source bridge, and byte-for-byte parity.
+  if (!bootstrapSh.includes('archive="waylode-suite-${VERSION}-${SUITE_TARGET}.tar.gz"')) {
+    violations.push("scripts/cloud/bootstrap.sh must download waylode-suite-${VERSION}-${SUITE_TARGET}.tar.gz");
+  }
+  if (!bootstrapSh.includes('checksums_asset="Waylode_${VERSION}_SHA256SUMS.txt"')) {
+    violations.push("scripts/cloud/bootstrap.sh must verify against Waylode_${VERSION}_SHA256SUMS.txt");
+  }
+  if (!bootstrapSh.includes("${checksums_asset}.asc")) {
+    violations.push("scripts/cloud/bootstrap.sh must support optional GPG verification against Waylode_${VERSION}_SHA256SUMS.txt.asc");
+  }
+  if (!bootstrapSh.includes("./cmd/manvi-proxy-bridge")) {
+    violations.push("scripts/cloud/bootstrap.sh --from-source must build ./cmd/manvi-proxy-bridge");
+  }
+  if (bootstrapSh.includes("waylode-headless-${WAYLODE_VERSION}") || bootstrapSh.includes("devcouncil_${DEVMAP_VERSION}")) {
+    violations.push("scripts/cloud/bootstrap.sh must not reference retired gnu or separate DevCouncil archives");
+  }
+
+  const yamlLines = cloudInitYaml.split("\n");
+  const contentIdx = yamlLines.findIndex((line) => line === "    content: |");
+  if (contentIdx === -1) {
+    violations.push("scripts/cloud/cloud-init.yaml missing embedded bootstrap.sh content block");
+  } else {
+    const embedded = [];
+    for (const line of yamlLines.slice(contentIdx + 1)) {
+      if (line !== "" && !line.startsWith("      ")) break;
+      embedded.push(line.slice(6));
+    }
+    while (embedded.length > 0 && embedded[embedded.length - 1] === "") embedded.pop();
+    const source = bootstrapSh.replace(/\n+$/, "").split("\n");
+    if (embedded.join("\n") !== source.join("\n")) {
+      violations.push("scripts/cloud/cloud-init.yaml embedded bootstrap.sh has drifted from scripts/cloud/bootstrap.sh");
+    }
+  }
+
+  return { ok: violations.length === 0, violations };
 }
 
 /** @param {unknown} error */

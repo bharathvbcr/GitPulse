@@ -32,8 +32,8 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: 05d4cfc0f8ce83acfd1f00a99ff8f9ce971c974c
-  MANVI_REV: b81734af55a1d33fcbe838697f239c5d458357c1
+  DEVMAP_REV: 5fd773d26878ca71e8493432c83a47a1442cd144
+  MANVI_REV: c6741bf443d3006a2109d697c9448183a3b979a1
 
 jobs:
   preflight:
@@ -96,19 +96,14 @@ jobs:
       - name: Changelog Has Notes For This Tag
         run: bun run release:notes -- --tag "$RELEASE_TAG"
 
-      # Official tagged releases must inject non-empty Ed25519 public verifying
-      # keys at build time so installed Waylode builds trust signed sidecar
-      # manifests. Never pass WAYLODE_RELEASE_MANIFEST_SIGNING_KEY (private key).
-      - name: Require Sidecar Verifying Keys
-        shell: bash
+      # The one place that decides about the public keys the apps check signed
+      # helper downloads (devmap, manvi) with. Not set: the release goes on, and
+      # this run says that its apps cannot check such downloads and will not
+      # offer them. Set but malformed: it stops here, before any build.
+      - name: Sidecar Verifying Keys
         env:
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
-        run: |
-          set -euo pipefail
-          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
-            echo "::error::Repository variable WAYLODE_SIDECAR_VERIFYING_KEYS is empty — refusing to build an official release without Ed25519 sidecar verifying keys."
-            exit 1
-          fi
+        run: node scripts/sidecar-verifying-keys.mjs
 
   # Every repository gate and the full test suites, on the tagged commit. This
   # job runs beside the platform builds, not in front of them: nothing it checks
@@ -342,23 +337,11 @@ jobs:
         # the first, --nocapture keeps panic text on the job log, and
         # --test-threads=1 keeps sidecar hello and shebang fixtures inside
         # their deadlines. Four-way fan-out still starves them locally.
-        run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1
-
-      # Smoke test proving build.rs parsed vars.WAYLODE_SIDECAR_VERIFYING_KEYS
-      # and compiled a non-empty PRODUCTION_SIDECAR_VERIFYING_KEYS table into
-      # release.rs (closing the build-parity gap between local and release builds).
-      - name: Verify Compiled Sidecar Verifying Keys Smoke Test
-        shell: bash
+        # The keys are the ones the release builds get: a test compares what was
+        # compiled in with the variable and checks that each is a real key.
         env:
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
-          WAYLODE_REQUIRE_SIDECAR_VERIFYING_KEYS: "1"
-        run: |
-          set -euo pipefail
-          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
-            echo "::error::WAYLODE_SIDECAR_VERIFYING_KEYS is empty."
-            exit 1
-          fi
-          xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --lib tool_install::release::tests::compiled_production_verifying_keys_smoke_test -- --exact --nocapture --test-threads=1
+        run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1
 
   prepare:
     name: Prepare Verified Draft
@@ -405,7 +388,6 @@ jobs:
     uses: ./.github/workflows/build-installers.yml
     with:
       commit: ${{ needs.preflight.outputs.commit }}
-      require-sidecar-verifying-keys: true
       # A week, not the one day a nightly keeps. When the tests job fails,
       # "Re-run failed jobs" re-runs it and the jobs skipped behind it, and
       # `sign` and `publish` then download these artifacts from the first
@@ -500,10 +482,6 @@ jobs:
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         run: |
           set -euo pipefail
-          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
-            echo "::error::WAYLODE_SIDECAR_VERIFYING_KEYS is empty — refusing headless CLI release build."
-            exit 1
-          fi
           if [[ "$TARGET" == "x86_64-unknown-linux-musl" ]]; then
             export CC_x86_64_unknown_linux_musl=musl-gcc
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
@@ -512,7 +490,7 @@ jobs:
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           fi
           cargo build --manifest-path src-tauri/Cargo.toml --locked --release --no-default-features --target "$TARGET" \
-            --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd
+            --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-rustc
 
       - name: Package Headless CLI Archive
         shell: bash
@@ -530,7 +508,7 @@ jobs:
           if [[ "$ARCHIVE" == "zip" ]]; then
             EXE=".exe"
           fi
-          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd; do
+          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
             cp "src-tauri/target/${TARGET}/release/${bin}${EXE}" "${STAGE_DIR}/${bin}${EXE}"
           done
           ASSET="waylode-cli-${VERSION}-${TARGET}.${ARCHIVE}"
@@ -538,7 +516,7 @@ jobs:
             powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\${ASSET}' -Force"
           else
             chmod +x "${STAGE_DIR}"/*
-            COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" wl wayloded waylode-mcp waylode-hook waylode-ptyd
+            COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
           fi
           echo "Staged headless CLI archive: ${ASSET}"
 
@@ -679,10 +657,6 @@ jobs:
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         run: |
           set -euo pipefail
-          if [ -z "${WAYLODE_SIDECAR_VERIFYING_KEYS//[[:space:]]/}" ]; then
-            echo "::error::WAYLODE_SIDECAR_VERIFYING_KEYS is empty — refusing headless suite release build."
-            exit 1
-          fi
           if [[ "$TARGET" == *-linux-musl ]]; then
             export CC="musl-gcc"
           fi
@@ -751,7 +725,7 @@ jobs:
           rm -rf "$STAGE_DIR" "$OUT_DIR"
           mkdir -p "$STAGE_DIR" "$OUT_DIR"
 
-          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd; do
+          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
             cp "src-tauri/target/${TARGET}/release/${bin}${EXT}" "${STAGE_DIR}/${bin}${EXT}"
           done
           for bin in devmap dcstore dcverify dcgrep dcredact dc-compat; do
@@ -765,7 +739,7 @@ jobs:
             cp "${RUNNER_TEMP}/manvi-proxy-bridge" "${STAGE_DIR}/manvi-proxy-bridge"
           fi
 
-          expected=(wl wayloded waylode-mcp waylode-hook waylode-ptyd devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account)
+          expected=(wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account)
           if [ "$GOOS" = "linux" ]; then
             expected+=(manvi-proxy-bridge)
           fi
@@ -1089,8 +1063,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Isolated signing job: only this job has access to the `release-signing`
-  # GitHub Environment secrets (`TAURI_SIGNING_PRIVATE_KEY` and `GPG_PRIVATE_KEY`).
+  # Isolated signing job, in the `release-signing` GitHub Environment. It and the
+  # `sign` job of sign-installers.yml are the only two that read the updater key
+  # (`TAURI_SIGNING_PRIVATE_KEY`); both also read `GPG_PRIVATE_KEY`.
+  # scripts/channel-workflows.test.ts fails on a third reader of the updater key.
   # It holds `contents: read` (cannot mutate tags or drafts), disables caching
   # (`no-cache: true`), and produces signed updater metadata and detached GPG
   # checksum signatures for `verify` to validate before draft finalization.

@@ -10,11 +10,17 @@
 
 #![cfg(unix)]
 
+/// The test home, set up before `main`: this crate links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
+use waylode_lib::procguard::LockedSpawn;
 use waylode_worktree::build_cache::inspect_or_prune_cache;
 
 const SHIM: &str = r#"#!/bin/sh
@@ -80,7 +86,10 @@ impl Fixture {
             .args(extra)
             .arg("src/lib.rs")
             .env("WAYLODE_BUILD_CACHE_DIR", &self.cache)
-            .env("WAYLODE_WORKTREE_ROOT", &self.wt);
+            .env("WAYLODE_WORKTREE_ROOT", &self.wt)
+            // Cargo sets these for test processes; the wrapper reads them.
+            .env_remove("OUT_DIR")
+            .env_remove("CARGO_MANIFEST_DIR");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -203,6 +212,282 @@ fn c1_control_unedited_compile_is_stored_and_hit() {
     assert_eq!(fx.counter("store_failures"), 0);
 }
 
+// A file of the repository around a submodule has no portable name.
+
+#[test]
+fn a_submodule_that_reads_the_outer_repository_never_shares_that_result() {
+    let mut fx = Fixture::new();
+    let mut checkouts = Vec::new();
+    for (name, content) in [("a", "hello-a"), ("b", "hello-b")] {
+        let outer = fx.root.join(name);
+        fs::create_dir_all(outer.join(".git/objects")).unwrap();
+        fs::create_dir_all(outer.join(".git/modules/sub")).unwrap();
+        fs::write(outer.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        fs::write(outer.join(".git/modules/sub/HEAD"), "ref: refs/heads/main").unwrap();
+        fs::write(outer.join("data.txt"), content).unwrap();
+        fs::create_dir_all(outer.join("sub/src")).unwrap();
+        fs::write(outer.join("sub/.git"), "gitdir: ../.git/modules/sub").unwrap();
+        fs::write(
+            outer.join("sub/src/lib.rs"),
+            "pub const G: &str = include_str!(\"../../data.txt\");\n",
+        )
+        .unwrap();
+        checkouts.push(outer.join("sub"));
+    }
+    settle();
+    // An empty root override leaves the wrapper to find the root itself.
+    let walk = [("WAYLODE_WORKTREE_ROOT", "")];
+    for (checkout, out) in checkouts.into_iter().zip(["out-a", "out-b"]) {
+        fx.wt = checkout;
+        fx.compile_ok(out, &[], &walk);
+    }
+    let second = fs::read(fx.rlib("out-b")).unwrap();
+    assert!(contains(&second, "hello-b") && !contains(&second, "hello-a"));
+    assert_eq!(fx.counter("hits"), 0);
+    assert_eq!(fx.counter("store_failures"), 2);
+}
+
+// Two checkouts under different parents: what each reads beside itself is its
+// own, what both name absolutely is one file.
+
+#[test]
+fn a_file_reached_from_the_checkout_is_never_shared_and_an_absolute_one_is() {
+    for source in [
+        "include_str!(\"../../data.txt\")",
+        "include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../data.txt\"))",
+    ] {
+        let mut fx = Fixture::new();
+        for (parent, out, content) in [("x", "out-a", "hello-a"), ("y", "out-b", "hello-b")] {
+            fx.wt = fx.root.join(parent).join("wt");
+            fx.write("src/lib.rs", &format!("pub const G: &str = {source};\n"));
+            fs::write(fx.root.join(parent).join("data.txt"), content).unwrap();
+            settle();
+            let manifest = fx.wt.to_str().unwrap().to_string();
+            fx.compile_ok(out, &[], &[("CARGO_MANIFEST_DIR", &manifest)]);
+        }
+        let second = fs::read(fx.rlib("out-b")).unwrap();
+        assert!(
+            contains(&second, "hello-b") && !contains(&second, "hello-a"),
+            "{source}"
+        );
+        assert_eq!(fx.counter("hits"), 0, "{source}");
+    }
+
+    let mut fx = Fixture::new();
+    let shared = fx.root.join("shared.txt");
+    fs::write(&shared, "for-all").unwrap();
+    for (parent, out) in [("x", "out-a"), ("y", "out-b")] {
+        fx.wt = fx.root.join(parent).join("wt");
+        fx.write(
+            "src/lib.rs",
+            &format!("pub const G: &str = include_str!({:?});\n", shared),
+        );
+        settle();
+        fx.compile_ok(out, &[], &[]);
+    }
+    assert_eq!(fx.counter("hits"), 1, "an absolute include still hits");
+}
+
+// Coverage and profiling builds record paths or read a profile.
+
+#[test]
+fn an_instrumented_compile_is_never_answered_from_the_cache() {
+    // rustc takes either spelling, and short options run together.
+    for flags in [
+        &["-C", "instrument-coverage"][..],
+        &["-C", "instrument_coverage"],
+        &["-OCinstrument-coverage"],
+    ] {
+        let mut fx = Fixture::new();
+        for (checkout, out) in [("one", "out-a"), ("two", "out-b")] {
+            fx.wt = fx.root.join(checkout);
+            fx.write("src/lib.rs", "pub fn v() -> u32 { 1 }\n");
+            settle();
+            fx.compile_ok(out, flags, &[]);
+        }
+        assert_eq!(fx.counter("hits"), 0, "{flags:?}");
+        assert_eq!(fx.counter("passthroughs"), 2, "{flags:?}");
+    }
+}
+
+#[test]
+fn extra_filename_is_read_under_either_spelling() {
+    let fx = Fixture::new();
+    fx.write("src/lib.rs", "pub fn v() -> u32 { 1 }\n");
+    settle();
+    for out in ["out-a", "out-b"] {
+        fx.compile_ok(out, &["-C", "extra_filename=-xyz"], &[]);
+    }
+    assert_eq!(fx.counter("hits"), 1);
+    assert!(fx.root.join("out-b/libdemo-xyz.rlib").is_file());
+}
+
+// A link is followed again on every check, or the result is not stored.
+
+#[test]
+fn a_repointed_link_is_never_answered_with_its_old_target() {
+    // The link is outside the checkout, then inside it.
+    for inside in [false, true] {
+        let fx = Fixture::new();
+        let base = if inside {
+            fx.wt.clone()
+        } else {
+            fx.root.clone()
+        };
+        for (folder, content) in [("v1", "hello-a"), ("v2", "hello-b")] {
+            fs::create_dir_all(base.join(folder)).unwrap();
+            fs::write(base.join(folder).join("data.txt"), content).unwrap();
+        }
+        let link = base.join("current");
+        std::os::unix::fs::symlink("v1", &link).unwrap();
+        fx.write(
+            "src/lib.rs",
+            &format!(
+                "pub const G: &str = include_str!({:?});\n",
+                link.join("data.txt")
+            ),
+        );
+        settle();
+        fx.compile_ok("out-a", &[], &[]);
+        fx.compile_ok("out-a2", &[], &[]);
+        // Outside the checkout the result was stored; inside it was not.
+        let stored = u64::from(!inside);
+        assert_eq!(fx.counter("hits"), stored, "inside: {inside}");
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("v2", &link).unwrap();
+        settle();
+        fx.compile_ok("out-b", &[], &[]);
+        let second = fs::read(fx.rlib("out-b")).unwrap();
+        assert!(
+            contains(&second, "hello-b") && !contains(&second, "hello-a"),
+            "inside: {inside}"
+        );
+        assert_eq!(fx.counter("hits"), stored, "inside: {inside}");
+    }
+}
+
+// What a restore writes leaves cargo nothing to rebuild.
+
+#[test]
+fn a_lane_nested_in_the_checkout_rebuilds_nothing_after_a_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = fs::canonicalize(tmp.path()).unwrap().join("app");
+    let lane = app.join(".gitpulse/scratch/x");
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+        ),
+        (
+            "build.rs",
+            "fn main() {\n println!(\"cargo:rerun-if-changed=build.rs\");\n let out = std::env::var(\"OUT_DIR\").unwrap();\n std::fs::write(format!(\"{out}/g.rs\"), \"pub const G: u8 = 1;\").unwrap();\n}\n",
+        ),
+        (
+            "src/lib.rs",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/g.rs\"));\n",
+        ),
+    ];
+    for checkout in [&app, &lane] {
+        fs::create_dir_all(checkout.join("src")).unwrap();
+        for (name, body) in files {
+            fs::write(checkout.join(name), body).unwrap();
+        }
+    }
+    let git = app.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir_all(git.join("worktrees/x")).unwrap();
+    for head in [git.join("HEAD"), git.join("worktrees/x/HEAD")] {
+        fs::write(head, "ref: refs/heads/main\n").unwrap();
+    }
+    fs::write(
+        lane.join(".git"),
+        format!("gitdir: {}\n", git.join("worktrees/x").display()),
+    )
+    .unwrap();
+    settle();
+
+    let cache = app.parent().unwrap().join("cache");
+    let build = |checkout: &Path| {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo
+            .current_dir(checkout)
+            .args(["build", "--offline", "--message-format=json"])
+            .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_waylode-rustc"))
+            .env("WAYLODE_BUILD_CACHE_DIR", &cache)
+            .env("CARGO_INCREMENTAL", "0")
+            // A nightly cargo (the coverage job's) passes `-Z embed-metadata=no`
+            // by default, which the cache passes through.
+            .env("CARGO_UNSTABLE_EMBED_METADATA", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTFLAGS")
+            .env_remove("OUT_DIR")
+            .env_remove("CARGO_MANIFEST_DIR");
+        let out = cargo.output_locked().expect("cargo build");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    build(&app);
+    build(&lane);
+    let stats: Value =
+        serde_json::from_slice(&fs::read(cache.join("stats.json")).unwrap()).unwrap();
+    // A build script's own compile is never cached, so this is the library.
+    assert_eq!(stats["hits"], 1, "the library was not restored: {stats}");
+    let again = build(&lane);
+    assert!(
+        again.contains("\"fresh\":true") && !again.contains("\"fresh\":false"),
+        "{again}"
+    );
+}
+
+// A developer's compiler wrapper stays out of test processes.
+
+#[test]
+fn an_inherited_wrapper_variable_never_reaches_a_test_process() {
+    const CHILD: &str = "WAYLODE_TEST_SCRUB_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let fx = Fixture::new();
+        fx.write("src/lib.rs", "pub fn v() -> u32 { 1 }\n");
+        let settings = fx.root.join("tools.json");
+        // As in an agent terminal, where the wrapper looks for the person's own.
+        fx.compile_ok(
+            "out",
+            &[],
+            &[("WAYLODE_BUILD_CACHE_SWITCH", settings.to_str().unwrap())],
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (script, mark) = (tmp.path().join("theirs.sh"), tmp.path().join("ran"));
+    let body = format!("#!/bin/sh\n: > '{}'\nexec \"$@\"\n", mark.display());
+    fs::write(&script, body).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    // The same test again, in a process that sets up its own environment.
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "an_inherited_wrapper_variable_never_reaches_a_test_process",
+        ])
+        .env(CHILD, "1")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", &script)
+        .env_remove("GITPULSE_TEST_HERMETIC_ROOT")
+        .env_remove("GITPULSE_TEST_HERMETIC_OWNER")
+        .output_locked()
+        .expect("the test binary runs");
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && report.contains("1 passed"),
+        "{report}"
+    );
+    assert!(!mark.exists(), "the developer's wrapper ran under a test");
+}
+
 // ---- C2 -------------------------------------------------------------------
 
 fn populated() -> Fixture {
@@ -291,6 +576,60 @@ fn c2_blob_with_tampered_content_is_a_miss_not_a_hit() {
     );
     assert_eq!(fx.counter("hits"), 0);
     assert!(fx.counter("restore_failures") >= 1);
+}
+
+#[test]
+fn c2_a_damaged_blob_is_written_again_and_then_hits() {
+    let fx = populated();
+    let blob = walk_files(&fx.cache.join("blobs")).pop().expect("a blob");
+    fs::write(&blob, "HALF").unwrap();
+    fx.compile_ok("out2", &[], &[]);
+    fx.compile_ok("out3", &[], &[]);
+    assert_eq!(fx.counter("hits"), 1, "the rebuild must repair the entry");
+}
+
+#[test]
+fn a_restored_artifact_is_as_new_as_a_compiled_one() {
+    let fx = populated();
+    std::thread::sleep(Duration::from_millis(1100));
+    let before = std::time::SystemTime::now() - Duration::from_millis(500);
+    fx.compile_ok("out2", &[], &[]);
+    assert_eq!(fx.counter("hits"), 1);
+    let modified = fs::metadata(fx.rlib("out2")).unwrap().modified().unwrap();
+    assert!(
+        modified >= before,
+        "a restored rlib kept its stored mtime, older than the sources"
+    );
+}
+
+#[test]
+fn a_compiler_that_reports_another_version_does_not_share_entries() {
+    let fx = populated();
+    // Another compiler behind the same name gets no hit.
+    fs::write(
+        &fx.shim,
+        SHIM.replace(
+            "\"$real\" \"$@\"\nrc=$?",
+            "\"$real\" \"$@\"\nrc=$?\ncase \"$*\" in -vV) echo other ;; esac",
+        ),
+    )
+    .unwrap();
+    fx.compile_ok("out2", &[], &[]);
+    assert_eq!(fx.counter("hits"), 0);
+}
+
+#[test]
+fn a_compiler_killed_by_a_signal_takes_the_wrapper_with_it() {
+    use std::os::unix::process::ExitStatusExt;
+    let fx = Fixture::new();
+    fx.write("src/lib.rs", "pub fn v() -> u32 { 1 }\n");
+    fs::write(
+        &fx.shim,
+        "#!/bin/sh\ncase \"$*\" in -vV) exec rustc -vV ;; esac\nkill -TERM $$\n",
+    )
+    .unwrap();
+    let out = fx.compile("out1", &[], &[]);
+    assert_eq!(out.status.signal(), Some(15), "{:?}", out.status);
 }
 
 fn walk_files(dir: &Path) -> Vec<PathBuf> {

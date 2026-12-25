@@ -248,6 +248,29 @@ where
     ) {
         log::warn!(target: "desktop", "runtime resource reaper startup did not spawn: {error}");
     }
+
+    // 10. Deferred terminal session ledger maintenance (startup repair & trim).
+    // SessionLedger::open applies repair/trim in memory so pre-window setup never
+    // blocks on SQLite writes; flush those pending updates once the window is up.
+    let flush_app = app.clone();
+    if let Err(error) = crate::supervisor::spawn_once(
+        "session-ledger-flush",
+        "session ledger startup maintenance flush",
+        move || {
+            flush_app
+                .state::<crate::terminal::TerminalSessions>()
+                .session_ledger()
+                .flush_deferred();
+        },
+    ) {
+        log::warn!(
+            target: "setup",
+            "session ledger startup maintenance flush did not start: {error}"
+        );
+    }
+
+    // 11. Git hook folders that are gone, made again where git looks for them.
+    crate::hooks::pre_push::settle_hooks_folders_in_background();
 }
 
 #[cfg(test)]

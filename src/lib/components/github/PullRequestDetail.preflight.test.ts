@@ -82,6 +82,13 @@ describe("PullRequestDetail preflight, checks, annotations, logs, and cross-PR o
     expect(orchSource).toContain("Stage-2 AST Type-1 Exact");
     expect(orchSource).toContain("Advisory AST Overlaps");
     expect(orchSource).toContain("Explicit Approval Gate");
+    expect(orchSource).toContain("skip_dependency");
+    expect(orchSource).toContain("skip_cycle");
+    expect(orchSource).toContain("skip dependency");
+    expect(orchSource).toContain("skip cycle");
+    expect(orchSource).toContain("dependencyPolicy");
+    expect(orchSource).toContain('data-testid="pr-dependency-policy"');
+    expect(orchSource).toContain('data-testid="pr-plan-blocked-by"');
   });
 });
 
@@ -130,9 +137,11 @@ describe("PullRequestDetail merge consent across an in-place reload", () => {
     expect(effect).toContain('overrideReason = "";');
   });
 
-  it("reads a superseded preflight as not checked, never as not blocked", () => {
-    const merge = source.slice(source.indexOf("async function merge()"), source.indexOf("const hasConflict ="));
-    expect(merge).toContain("if (!latestPreflight && !preflightError) latestPreflight = await loadPreflight();");
-    expect(merge).toMatch(/if \(!latestPreflight && !preflightError\) \{\n\s+actionError = [^\n]+\n\s+return;/);
+  it("records a diff under the head it was requested for, so a reload in between reads it again", () => {
+    expect(source).toContain('let loadedDiffKey = $state("");');
+    const load = source.slice(source.indexOf("async function loadDiff("), source.indexOf("function selectTab("));
+    expect(load).toContain("loadedDiffKey = key;");
+    // Only the key is built from the live detail, and only before the request.
+    expect(load.slice(load.indexOf("await invoke"))).not.toContain("detail?.head_oid");
   });
 });

@@ -176,7 +176,13 @@
         description: "Toggle dark / light appearance",
       },
     ];
-    const gitRows = liveRowsForCategories(["Git"], os);
+    const gitRows = [
+      ...liveRowsForCategories(["Git"], os),
+      // The Repository menu binds Push on macOS only (`macos_only_accel` in menu.rs).
+      ...(os === "macos"
+        ? [{ keys: shortcutKeyLabels(["⌘", "⇧", "U"], os), description: "Push to remote (Repository menu)" }]
+        : []),
+    ];
     const diffRows = [
       ...liveRowsForCategories(["Diff"], os),
       ...[

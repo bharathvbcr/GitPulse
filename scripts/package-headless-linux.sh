@@ -70,7 +70,7 @@ case "$TARGET" in
 esac
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BINS=(wayloded waylode-mcp waylode-hook waylode-ptyd)
+BINS=(wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc)
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
   cargo build \
@@ -82,7 +82,8 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     --bin wayloded \
     --bin waylode-mcp \
     --bin waylode-hook \
-    --bin waylode-ptyd
+    --bin waylode-ptyd \
+    --bin waylode-rustc
 fi
 
 BIN_DIR="$REPO_ROOT/src-tauri/target/$TARGET/release"

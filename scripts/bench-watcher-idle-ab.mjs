@@ -266,14 +266,13 @@ export async function runBenchmark({ runs = DEFAULT_RUNS, windowMs = DEFAULT_WIN
   // (so 5 s watchdog -> 50 ms, 2 s sampler -> 20 ms, 6 s sampler -> 60 ms, 30 s peers -> 300 ms).
   const scaleFactor = 100;
 
+  /** @typedef {{ baseline: T[], treatment: T[] }} Arms @template T */
   /**
-   * @typedef {Awaited<ReturnType<typeof measureTimerWakeups>>} TimerSample
-   * @typedef {ReturnType<typeof measureWatcherFleetArm>} FleetSample
    * @type {{
-   *   reliefWatchdog: Record<"baseline" | "treatment", TimerSample[]>,
-   *   sysloadVisibleIdle: Record<"baseline" | "treatment", TimerSample[]>,
-   *   hiddenTerminalPeers: Record<"baseline" | "treatment", TimerSample[]>,
-   *   watcherFleet: Record<"baseline" | "treatment", FleetSample[]>,
+   *   reliefWatchdog: Arms<Awaited<ReturnType<typeof measureTimerWakeups>>>,
+   *   sysloadVisibleIdle: Arms<Awaited<ReturnType<typeof measureTimerWakeups>>>,
+   *   hiddenTerminalPeers: Arms<Awaited<ReturnType<typeof measureTimerWakeups>>>,
+   *   watcherFleet: Arms<ReturnType<typeof measureWatcherFleetArm>>,
    * }}
    */
   const series = {
@@ -422,6 +421,7 @@ export function formatMarkdown(report) {
 
 /** @param {string[]} argv */
 function parseArgs(argv) {
+  /** @type {{ runs: number, windowMs: number, jsonOut: string | null, mdOut: string | null, runRustProbes: boolean }} */
   const opts = {
     runs: DEFAULT_RUNS,
     windowMs: DEFAULT_WINDOW_MS,

@@ -422,6 +422,8 @@ Read options:
 Send options:
   --child <session-id>        Child session id (or pass as positional arg)
   --input <text>              Plain-text input (ANSI escapes and NUL refused)
+  --key <name>                A named key instead of input; ctrl+c alone is sent
+                              while a dialog is open or a person is typing
   --newline | --no-newline    Append trailing newline (default: true)
 
 Close options:
@@ -1248,32 +1250,24 @@ fn call_repo_path(call: &waylode_lib::terminal::orchestrate::OrchestrateCall) ->
 fn dispatch_term_call(
     call: waylode_lib::terminal::orchestrate::OrchestrateCall,
 ) -> Result<serde_json::Value, String> {
+    // The terminal family the person turned off in `tools.json` is off here too.
+    if let Some(refusal) = waylode_lib::tool_config::mcp_tool_refusal(call.tool_name()) {
+        return Err(refusal);
+    }
     waylode_lib::repository_trust::require(std::path::Path::new(call_repo_path(&call)))
         .map_err(|e| e.into_message())?;
-    #[cfg(target_os = "macos")]
-    {
-        static NEXT_TERM_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let profile = waylode_lib::path_layout::runtime_dir()
-            .ok_or_else(|| "GitPulse's profile directory is unknown (no HOME)".to_string())?;
-        let owner = waylode_lib::desktop::instance::reach_owner(
-            &profile,
-            std::time::Duration::from_secs(2),
-        )
-        .ok_or_else(|| {
-            "GitPulse is not running, so there is no terminal orchestrator to reach".to_string()
-        })?;
-        let seq = NEXT_TERM_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let req_id = format!("hook-term-{}-{seq}", std::process::id());
-        owner.orchestrate(&req_id, call)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = call;
-        Err(
-            "Terminal orchestration over the desktop mailbox is available on macOS only for now"
-                .to_string(),
-        )
-    }
+    waylode_lib::terminal::orchestrate::require_terminals().map_err(str::to_string)?;
+    static NEXT_TERM_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let profile = waylode_lib::path_layout::runtime_dir()
+        .ok_or_else(|| "GitPulse's profile directory is unknown (no HOME)".to_string())?;
+    let owner =
+        waylode_lib::desktop::instance::reach_owner(&profile, std::time::Duration::from_secs(2))
+            .ok_or_else(|| {
+                "GitPulse is not running, so there is no terminal orchestrator to reach".to_string()
+            })?;
+    let seq = NEXT_TERM_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let req_id = format!("hook-term-{}-{seq}", std::process::id());
+    owner.orchestrate(&req_id, call)
 }
 
 fn run_term_cli(args: &[String]) -> i32 {
@@ -1344,6 +1338,11 @@ Usage:
   waylode-hook pre-push [--repo <path>] [--paths <p1,p2>] [--json]
   waylode-hook install-pre-push [--repo <path>] [--no-activate]
   waylode-hook uninstall-pre-push [--repo <path>]
+
+install-pre-push sets core.hooksPath in the repository's local git config, so git
+runs the gate and then your own hooks. --no-activate writes the hook files and
+leaves core.hooksPath alone. uninstall-pre-push restores the previous
+core.hooksPath, or unsets it if there was none.
 
 Local-only collision, declared-claim, symbol-claim, and committed-divergence gate.
 Zero network calls. Exits 0 when clean, 1 on active conflicts, 2 on incomplete/failed scan.
@@ -1664,9 +1663,30 @@ fn run_plugin_cli(args: &[String]) -> i32 {
     }
 }
 
+/// The test home, set up before `main`: this target links the library without
+/// its test-only stores, so without it a test writes to the real profile.
+#[cfg(test)]
+#[path = "../test_support/env.rs"]
+mod hermetic_env;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The command writes the user's git config, so its help says so and says
+    /// how not to (owner decision, 2026-12-21).
+    #[test]
+    fn the_pre_push_help_names_the_config_key_and_the_way_to_leave_it_alone() {
+        let help = COLLISION_CLI_USAGE.split_whitespace().collect::<Vec<_>>();
+        let help = help.join(" ");
+        for said in [
+            "install-pre-push sets core.hooksPath in the repository's local git config",
+            "--no-activate writes the hook files and leaves core.hooksPath alone",
+            "uninstall-pre-push restores the previous core.hooksPath, or unsets it",
+        ] {
+            assert!(help.contains(said), "{help}");
+        }
+    }
     use waylode_lib::terminal::orchestrate::OrchestrateCall;
 
     fn vec_args(items: &[&str]) -> Vec<String> {
@@ -2127,12 +2147,18 @@ mod tests {
         assert!(opts.dry_run);
         assert!(opts.json);
 
+        // A path is absolute on Windows only with its drive.
+        let claude_dir = if cfg!(windows) {
+            r"C:\claude-work"
+        } else {
+            "/tmp/claude-work"
+        };
         let scoped = parse_plugin_cli(&vec_args(&[
             "uninstall",
             "--agents",
             "claude,cursor",
             "--claude-config-dir",
-            "/tmp/claude-work",
+            claude_dir,
         ]))
         .unwrap()
         .expect("parsed");
@@ -2143,7 +2169,7 @@ mod tests {
         );
         assert_eq!(
             scoped.claude_config_dirs,
-            vec![std::path::PathBuf::from("/tmp/claude-work")]
+            vec![std::path::PathBuf::from(claude_dir)]
         );
 
         let help = parse_plugin_cli(&vec_args(&["--help"])).unwrap();
@@ -2242,10 +2268,16 @@ mod tests {
             for group in groups.as_array().unwrap() {
                 for handler in group["hooks"].as_array().unwrap() {
                     let cmd = handler["command"].as_str().unwrap();
-                    assert!(
-                        cmd.starts_with("waylode-hook "),
-                        "{event} must use bare waylode-hook: {cmd}"
-                    );
+                    // Windows names the program and its words apart (`args`), so that no
+                    // shell reads them; the program is bare there as well.
+                    let bare = match handler.get("args") {
+                        Some(args) => {
+                            cmd == "waylode-hook"
+                                && args.as_array().is_some_and(|words| !words.is_empty())
+                        }
+                        None => cmd.starts_with("waylode-hook "),
+                    };
+                    assert!(bare, "{event} must use bare waylode-hook: {handler}");
                 }
             }
         }

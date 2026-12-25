@@ -13,12 +13,14 @@ pub mod effective;
 pub mod egress_bridge;
 pub mod egress_proxy;
 pub mod git_boundary;
+pub(crate) mod git_guard;
 pub mod git_signing_broker;
 pub mod landlock;
 pub mod os_sandbox;
 pub mod policy;
 pub mod provider_sandbox;
 pub mod reconcile;
+pub mod signing_profile;
 
 pub use backend::{
     probe_all_backends, select_backend, BackendProbe, ContainerBackend, ContainerLaneStats,
@@ -46,9 +48,9 @@ pub use policy::{
     enforce_posture_floor, expand_protected_git_paths, expand_protected_home_paths, load_policy,
     protected_git_admin_rel_paths, recommend_container_limits, resolve_core_hooks_path,
     resolve_git_toplevel, save_policy, ContainerRuntimeKind, CredentialBinding, EffectiveIsolation,
-    EgressMode, EgressPolicy, EnterprisePostureFloor, FloorViolation, IsolationPolicy,
-    IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner,
-    SignedEnterpriseFloorBundle,
+    EgressMode, EgressPolicy, EnterprisePostureFloor, FloorViolation, HostSigningProfile,
+    IsolationPolicy, IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner,
+    SignedEnterpriseFloorBundle, SigningFormat,
 };
 pub use provider_sandbox::{
     build_claude_permissions_value, build_claude_sandbox_settings, build_claude_sandbox_value,

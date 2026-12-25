@@ -41,6 +41,9 @@ pub mod freshness;
 pub mod ids;
 pub mod land_identity;
 pub mod lifecycle;
+// The saved terminal output uses the spans in here, and its host is Unix only.
+// Unix builds still report what nobody uses.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod redact;
 pub mod transcript_fts;
 
@@ -1129,9 +1132,11 @@ fn announce_coalescer() -> &'static AnnounceCoalescer {
             state: Mutex::new(AnnounceState::default()),
             cv: std::sync::Condvar::new(),
         };
-        let _ = std::thread::Builder::new()
-            .name("ledger-announce".into())
-            .spawn(run_announce_coalescer);
+        if let Err(error) =
+            crate::supervisor::spawn_service("ledger-announce", run_announce_coalescer)
+        {
+            crate::supervisor::note_degraded("ledger-announce", &error.to_string());
+        }
         coalescer
     })
 }
@@ -2435,13 +2440,15 @@ fn batch_pool_if_initialized() -> Option<&'static BatchPool> {
 fn batch_pool() -> &'static BatchPool {
     BATCH_POOL.get_or_init(|| {
         let mut shards = Vec::with_capacity(BATCH_FLUSHER_SHARDS);
-        for idx in 0..BATCH_FLUSHER_SHARDS {
+        for _ in 0..BATCH_FLUSHER_SHARDS {
             let shard = std::sync::Arc::new(BatchShard::new());
             let worker_shard = std::sync::Arc::clone(&shard);
-            std::thread::Builder::new()
-                .name(format!("ledger-batch-flusher-{idx}"))
-                .spawn(move || run_shard_flusher(worker_shard))
-                .expect("could not spawn ledger batch flusher worker");
+            // Started again after a panic: the batch in hand is lost, the other
+            // repositories of the shard go on being written.
+            crate::supervisor::spawn_service("ledger-batch-flusher", move || {
+                run_shard_flusher(std::sync::Arc::clone(&worker_shard))
+            })
+            .expect("could not spawn ledger batch flusher worker");
             BATCH_FLUSHER_THREADS_SPAWNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             shards.push(shard);
         }
@@ -3167,6 +3174,107 @@ pub(crate) fn portable_worktree_key(repo_path: &Path, worktree_path: &Path) -> S
     transcript_key(worktree_path)
 }
 
+/// The tables that keep something per worktree, by its key.
+const WORKTREE_KEYED: [&str; 4] = [
+    "transcript_cursors",
+    "reflog_watermarks",
+    "catch_up_state",
+    "transcript_baselines",
+];
+
+/// How one worktree is named in the [`WORKTREE_KEYED`] tables of the ledger of
+/// `repo_path`. Every reader and writer of those tables asks here: one that
+/// spelled the key itself would miss what the others wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorktreeKey {
+    /// What rows are written under ([`portable_worktree_key`]).
+    pub key: String,
+    /// What rows were written under before the repository had a portable id, if
+    /// that is another key. A reader falls back to it; a writer first moves
+    /// those rows ([`Self::adopt_legacy`]).
+    pub legacy: Option<String>,
+}
+
+impl WorktreeKey {
+    pub(crate) fn of(repo_path: &Path, worktree_path: &Path) -> Self {
+        let key = portable_worktree_key(repo_path, worktree_path);
+        let legacy = Some(transcript_key(worktree_path)).filter(|legacy| *legacy != key);
+        Self { key, legacy }
+    }
+
+    /// Every spelling a row of this worktree can have.
+    pub(crate) fn spellings(self) -> impl Iterator<Item = String> {
+        std::iter::once(self.key).chain(self.legacy)
+    }
+
+    /// Moves this worktree's rows to its present key, inside the caller's
+    /// transaction. Where both keys have a row the present one stands.
+    pub(crate) fn adopt_legacy(&self, conn: &Connection) -> Result<(), LedgerError> {
+        let Some(legacy) = &self.legacy else {
+            return Ok(());
+        };
+        let failed =
+            |e: rusqlite::Error| LedgerError::new("migrate_portable_failed", e.to_string());
+        for table in WORKTREE_KEYED {
+            if !has_table(conn, table)? {
+                continue;
+            }
+            conn.execute(
+                &format!("UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2"),
+                params![self.key, legacy],
+            )
+            .map_err(failed)?;
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE worktree_key = ?1"),
+                params![legacy],
+            )
+            .map_err(failed)?;
+        }
+        Ok(())
+    }
+}
+
+/// Moves what the ledger of `repo_path` keeps per worktree from the keys in
+/// `old` to the present key of the worktree now at `worktree_path`. Rows already
+/// under that key are another worktree's that was there once: a worktree only
+/// moves to a place where nothing is.
+pub(crate) fn rekey_worktree(
+    repo_path: &str,
+    old: &[String],
+    worktree_path: &Path,
+) -> Result<(), LedgerError> {
+    let new = WorktreeKey::of(Path::new(repo_path), worktree_path).key;
+    let failed = |e: rusqlite::Error| LedgerError::new("rekey_worktree_failed", e.to_string());
+    with_conn(repo_path, |conn| {
+        let tx = write_tx(conn).map_err(failed)?;
+        for table in WORKTREE_KEYED {
+            if !has_table(&tx, table)? {
+                continue;
+            }
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE worktree_key = ?1"),
+                params![new],
+            )
+            .map_err(failed)?;
+            for key in old.iter().filter(|key| **key != new) {
+                tx.execute(
+                    &format!(
+                        "UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2"
+                    ),
+                    params![new, key],
+                )
+                .map_err(failed)?;
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE worktree_key = ?1"),
+                    params![key],
+                )
+                .map_err(failed)?;
+            }
+        }
+        tx.commit().map_err(failed)
+    })
+}
+
 /// In-place dual-read migration of legacy host-path keys in `ledger.sqlite` to
 /// portable repository IDs and repo-relative worktree keys. Safe to call
 /// repeatedly (idempotent).
@@ -3206,28 +3314,7 @@ pub(crate) fn migrate_portable_keys_in_conn(
         .map_err(failed)?;
     }
     for wt in worktree_paths {
-        let legacy_key = transcript_key(wt);
-        let portable_key = portable_worktree_key(repo_path, wt);
-        if legacy_key == portable_key {
-            continue;
-        }
-        for table in [
-            "transcript_cursors",
-            "reflog_watermarks",
-            "catch_up_state",
-            "transcript_baselines",
-        ] {
-            if !has_table(conn, table)? {
-                continue;
-            }
-            let update_sql =
-                format!("UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2");
-            conn.execute(&update_sql, params![portable_key, legacy_key])
-                .map_err(failed)?;
-            let delete_sql = format!("DELETE FROM {table} WHERE worktree_key = ?1");
-            conn.execute(&delete_sql, params![legacy_key])
-                .map_err(failed)?;
-        }
+        WorktreeKey::of(repo_path, wt).adopt_legacy(conn)?;
     }
     Ok(())
 }
@@ -3316,12 +3403,9 @@ pub(crate) fn transcript_progress_many(
     worktree_paths: &[&str],
 ) -> Result<Vec<TranscriptProgress>, LedgerError> {
     let repo_root = Path::new(repo_path);
-    let key_pairs: Vec<(String, String)> = worktree_paths
+    let keys: Vec<WorktreeKey> = worktree_paths
         .iter()
-        .map(|path| {
-            let wt = Path::new(path);
-            (portable_worktree_key(repo_root, wt), transcript_key(wt))
-        })
+        .map(|path| WorktreeKey::of(repo_root, Path::new(path)))
         .collect();
     with_conn(repo_path, |conn| {
         let failed = |e: rusqlite::Error| LedgerError::new("query_failed", e.to_string());
@@ -3334,33 +3418,22 @@ pub(crate) fn transcript_progress_many(
                  WHERE worktree_key = ?1",
             )
             .map_err(failed)?;
-        key_pairs
-            .iter()
-            .map(|(portable, legacy)| {
-                let mut baseline = baseline_stmt
-                    .query_row(params![portable], |row| row.get::<_, String>(0))
-                    .optional()
-                    .map_err(failed)?;
-                if baseline.is_none() && legacy != portable {
-                    baseline = baseline_stmt
-                        .query_row(params![legacy], |row| row.get::<_, String>(0))
-                        .optional()
-                        .map_err(failed)?;
-                }
-                let mut rows = offsets_stmt
-                    .query_map(params![portable], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                        ))
-                    })
-                    .map_err(failed)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(failed)?;
-                if rows.is_empty() && legacy != portable {
-                    rows = offsets_stmt
-                        .query_map(params![legacy], |row| {
+        keys.iter()
+            .map(|keys| {
+                let mut baseline = None;
+                let mut offsets = HashMap::new();
+                let mut fingerprints = HashMap::new();
+                // The present key first: its rows stand, and the earlier one
+                // adds what only it has, as `adopt_legacy` would leave them.
+                for worktree in std::iter::once(&keys.key).chain(&keys.legacy) {
+                    if baseline.is_none() {
+                        baseline = baseline_stmt
+                            .query_row(params![worktree], |row| row.get::<_, String>(0))
+                            .optional()
+                            .map_err(failed)?;
+                    }
+                    let rows = offsets_stmt
+                        .query_map(params![worktree], |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
                                 row.get::<_, i64>(1)?,
@@ -3370,14 +3443,15 @@ pub(crate) fn transcript_progress_many(
                         .map_err(failed)?
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(failed)?;
-                }
-                let mut offsets = HashMap::new();
-                let mut fingerprints = HashMap::new();
-                for (key, offset, fingerprint) in rows {
-                    if let Some(fingerprint) = fingerprint {
-                        fingerprints.insert(key.clone(), fingerprint);
+                    for (file, offset, fingerprint) in rows {
+                        if offsets.contains_key(&file) {
+                            continue;
+                        }
+                        if let Some(fingerprint) = fingerprint {
+                            fingerprints.insert(file.clone(), fingerprint);
+                        }
+                        offsets.insert(file, u64::try_from(offset).unwrap_or(0));
                     }
-                    offsets.insert(key, u64::try_from(offset).unwrap_or(0));
                 }
                 Ok(TranscriptProgress {
                     offsets,
@@ -3397,21 +3471,26 @@ pub(crate) fn freeze_transcript_baseline(
     worktree_path: &str,
     since: &str,
 ) -> Result<String, LedgerError> {
-    let worktree = portable_worktree_key(Path::new(repo_path), Path::new(worktree_path));
+    let worktree = WorktreeKey::of(Path::new(repo_path), Path::new(worktree_path));
     with_conn(repo_path, |conn| {
         let failed = |e: rusqlite::Error| LedgerError::new("baseline_failed", e.to_string());
-        conn.execute(
+        let tx = write_tx(conn).map_err(failed)?;
+        worktree.adopt_legacy(&tx)?;
+        tx.execute(
             "INSERT INTO transcript_baselines (worktree_key, since_utc) VALUES (?1, ?2)
              ON CONFLICT(worktree_key) DO NOTHING",
-            params![worktree, since],
+            params![worktree.key, since],
         )
         .map_err(failed)?;
-        conn.query_row(
-            "SELECT since_utc FROM transcript_baselines WHERE worktree_key = ?1",
-            params![worktree],
-            |row| row.get(0),
-        )
-        .map_err(failed)
+        let frozen = tx
+            .query_row(
+                "SELECT since_utc FROM transcript_baselines WHERE worktree_key = ?1",
+                params![worktree.key],
+                |row| row.get(0),
+            )
+            .map_err(failed)?;
+        tx.commit().map_err(failed)?;
+        Ok(frozen)
     })
 }
 
@@ -3590,9 +3669,12 @@ pub(crate) fn advance_transcripts_family(
     repo_path: &str,
     advances: Vec<(&str, Vec<TranscriptAdvance>)>,
 ) -> Result<TranscriptCommit, LedgerError> {
-    let advances: Vec<(String, Vec<TranscriptAdvance>)> = advances
+    let advances: Vec<(WorktreeKey, Vec<TranscriptAdvance>)> = advances
         .into_iter()
-        .map(|(path, advances)| (transcript_key(Path::new(path)), advances))
+        .map(|(path, advances)| {
+            let worktree = WorktreeKey::of(Path::new(repo_path), Path::new(path));
+            (worktree, advances)
+        })
         .collect();
     let prepared = advances
         .iter()
@@ -3612,6 +3694,7 @@ pub(crate) fn advance_transcripts_family(
         let mut refused = 0i64;
         let mut newest = None;
         for ((worktree, advances), prepared) in advances.iter().zip(&prepared) {
+            worktree.adopt_legacy(&tx)?;
             for (advance, events) in advances.iter().zip(prepared) {
                 let stored = tx
                     .prepare_cached(
@@ -3620,7 +3703,7 @@ pub(crate) fn advance_transcripts_family(
                     )
                     .and_then(|mut statement| {
                         statement
-                            .query_row(params![worktree, advance.file_key], |row| {
+                            .query_row(params![worktree.key, advance.file_key], |row| {
                                 row.get::<_, i64>(0)
                             })
                             .optional()
@@ -3660,7 +3743,7 @@ pub(crate) fn advance_transcripts_family(
                 )
                 .and_then(|mut statement| {
                     statement.execute(params![
-                        worktree,
+                        worktree.key,
                         advance.file_key,
                         i64::try_from(advance.to).unwrap_or(i64::MAX),
                         advance.fingerprint
@@ -3698,10 +3781,11 @@ pub(crate) fn forget_transcripts(
     if file_keys.is_empty() {
         return Ok(());
     }
-    let worktree = transcript_key(Path::new(worktree_path));
+    let worktree = WorktreeKey::of(Path::new(repo_path), Path::new(worktree_path));
     with_conn(repo_path, |conn| {
         let failed = |e: rusqlite::Error| LedgerError::new("forget_failed", e.to_string());
         let tx = write_tx(conn).map_err(failed)?;
+        worktree.adopt_legacy(&tx)?;
         {
             let mut delete = tx
                 .prepare_cached(
@@ -3709,7 +3793,7 @@ pub(crate) fn forget_transcripts(
                 )
                 .map_err(failed)?;
             for key in file_keys {
-                delete.execute(params![worktree, key]).map_err(failed)?;
+                delete.execute(params![worktree.key, key]).map_err(failed)?;
             }
         }
         tx.commit().map_err(failed)
@@ -4615,7 +4699,24 @@ fn anchor_is_writable(anchor: &str) -> bool {
         .parent()
         .and_then(|dir| std::fs::metadata(dir).ok())
         .is_some_and(|dir| !dir.permissions().readonly());
-    directory_open && std::fs::OpenOptions::new().write(true).open(&db).is_ok()
+    directory_open && file_is_writable(&db)
+}
+
+/// Asks the system instead of opening the file: on POSIX, closing any descriptor to a
+/// database drops the locks that this process's own connections hold on it (see `open`).
+#[cfg(unix)]
+fn file_is_writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that lives through the call.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn file_is_writable(path: &Path) -> bool {
+    std::fs::OpenOptions::new().write(true).open(path).is_ok()
 }
 
 /// Records the initial pass as in progress, so a pass cut short resumes as the
@@ -5498,12 +5599,13 @@ pub(crate) fn reflog_watermark(
     worktree_path: &str,
     ref_name: &str,
 ) -> Result<Option<ReflogWatermark>, LedgerError> {
-    let key = transcript_key(Path::new(worktree_path));
+    let worktree = WorktreeKey::of(Path::new(repo_path), Path::new(worktree_path));
     with_conn(repo_path, |conn| {
         conn.query_row(
             "SELECT last_entry_unix, last_entry_oid, last_entry_msg_hash, last_entry_ordinal
-             FROM reflog_watermarks WHERE worktree_key = ?1 AND ref_name = ?2",
-            params![key, ref_name],
+             FROM reflog_watermarks WHERE worktree_key IN (?1, ?2) AND ref_name = ?3
+             ORDER BY worktree_key = ?1 DESC LIMIT 1",
+            params![worktree.key, worktree.legacy, ref_name],
             |row| {
                 Ok((
                     row.get::<_, Option<i64>>(0)?,
@@ -5559,7 +5661,7 @@ pub(crate) fn record_reflog_batch(
     ref_name: &str,
     rows: Vec<ReflogRow>,
 ) -> Result<Vec<Option<Recorded>>, LedgerError> {
-    let key = transcript_key(Path::new(worktree_path));
+    let worktree = WorktreeKey::of(Path::new(repo_path), Path::new(worktree_path));
     let prepared: Vec<Option<Result<Prepared, LedgerError>>> = rows
         .iter()
         .map(|row| row.draft.as_ref().map(prepare))
@@ -5617,7 +5719,8 @@ pub(crate) fn record_reflog_batch(
             settled = Some(&row.mark);
         }
         if let Some(mark) = settled {
-            upsert_reflog_watermark(&tx, &key, ref_name, mark)
+            worktree.adopt_legacy(&tx)?;
+            upsert_reflog_watermark(&tx, &worktree.key, ref_name, mark)
                 .map_err(|e| LedgerError::new("watermark_write_failed", e.to_string()))?;
         }
         tx.commit().map_err(failed)?;
@@ -7107,15 +7210,6 @@ fn is_env_assignment(token: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn is_git_executable(token: &str) -> bool {
-    let clean = token.trim_matches(|c| matches!(c, '(' | ')'));
-    clean == "git"
-        || clean == "git.exe"
-        || clean.ends_with("/git")
-        || clean.ends_with("\\git")
-        || clean.ends_with("\\git.exe")
-}
-
 fn extract_git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
     let mut idx = 0;
     while idx < tokens.len() {
@@ -7143,7 +7237,7 @@ fn extract_git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
         break;
     }
     let exe = tokens.get(idx)?.as_str();
-    if !is_git_executable(exe) {
+    if !crate::harness::is_git_program(exe.trim_matches(['(', ')'])) {
         return None;
     }
     idx += 1;
@@ -7849,6 +7943,8 @@ mod tests {
         assert!(is_git_write_command("FOO=bar git -C repo commit -m 'msg'"));
         assert!(is_git_write_command("git status && git branch -D old"));
         assert!(is_git_write_command("git stash push -u"));
+        assert!(is_git_write_command("=git reset --hard HEAD~1"));
+        assert!(!is_git_write_command("=git status"));
         assert!(is_git_write_command("git stash"));
         assert!(is_git_write_command("git branch feature/new"));
         assert!(is_git_write_command("git tag v1.0.0"));
@@ -7889,7 +7985,7 @@ mod tests {
     }
 
     /// The env var that turns [`shm_lock_probe_child`] from a no-op into the
-    /// probe, naming the `-shm` file it inspects.
+    /// probe, naming the byte and the file it inspects (`<byte>:<file>`).
     #[cfg(unix)]
     const SHM_PROBE_ENV: &str = "GITPULSE_LEDGER_SHM_LOCK_PROBE";
 
@@ -7900,24 +7996,31 @@ mod tests {
     #[cfg(unix)]
     const SHM_DMS_BYTE: libc::off_t = 128;
 
+    /// The first byte of the shared lock a connection holds on the database itself
+    /// (`SHARED_FIRST`). A process that sees none may take the file for its own when it
+    /// closes, and delete the `-wal` under a live connection.
+    #[cfg(unix)]
+    const DB_SHARED_BYTE: libc::off_t = 0x4000_0002;
+
     /// Not a test on its own: the child half of
-    /// [`a_live_ledger_connection_keeps_its_wal_index_lock`]. A lock held by
+    /// [`lock_seen_from_outside`]. A lock held by
     /// another process is only visible from another process, so the parent
     /// re-runs this binary on exactly this test with the path set.
     #[cfg(unix)]
     #[test]
     fn shm_lock_probe_child() {
         use std::os::unix::io::AsRawFd;
-        let Ok(path) = std::env::var(SHM_PROBE_ENV) else {
+        let Ok(probe) = std::env::var(SHM_PROBE_ENV) else {
             return;
         };
-        let file = std::fs::File::open(&path).expect("open -shm");
+        let (byte, path) = probe.split_once(':').expect("<byte>:<file>");
+        let file = std::fs::File::open(path).expect("open the locked file");
         // SAFETY: a zeroed flock is a valid value of a plain C struct, and
         // every field the call reads is set below before it is made.
         let mut lock: libc::flock = unsafe { std::mem::zeroed() };
         lock.l_type = libc::F_WRLCK as _;
         lock.l_whence = libc::SEEK_SET as _;
-        lock.l_start = SHM_DMS_BYTE;
+        lock.l_start = byte.parse().expect("a byte offset");
         lock.l_len = 1;
         // SAFETY: the descriptor is open for the call's duration and `lock`
         // is a valid, exclusively borrowed flock.
@@ -7961,6 +8064,134 @@ mod tests {
             }
         }
 
+        assert_eq!(lock_seen_from_outside(&shm, SHM_DMS_BYTE), our_read_lock());
+        drop(conn);
+    }
+
+    /// Whether the ledger can be written is asked while a connection to it is live.
+    #[cfg(unix)]
+    #[test]
+    fn asking_whether_the_ledger_is_writable_keeps_a_live_connections_locks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().to_string_lossy().into_owned();
+        let db = ledger_path(&repo);
+        let conn = open(&db).expect("open the ledger");
+        assert_eq!(lock_seen_from_outside(&db, DB_SHARED_BYTE), our_read_lock());
+
+        assert!(anchor_is_writable(&repo));
+        assert_eq!(
+            lock_seen_from_outside(&db, DB_SHARED_BYTE),
+            our_read_lock(),
+            "asking dropped the lock a live connection holds on the database"
+        );
+        drop(conn);
+
+        // SAFETY: takes no arguments and only reads this process's user id.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o400)).unwrap();
+            assert!(!anchor_is_writable(&repo));
+        }
+    }
+
+    /// Everything in Waylode that reads a repository's files for their content,
+    /// asked about a repository whose live ledger git does not ignore: first
+    /// untracked, then tracked and changed.
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_repositorys_files_keeps_a_live_connections_locks() {
+        use crate::engine::{gix_diff_stat, gix_status, GitReader};
+        use crate::leak_scan::worktree::{scan_worktree, WorktreeLimits};
+        use crate::test_support::{git_in, git_repo};
+        const FILE: &str = ".devcouncil/ledger.sqlite";
+
+        let dir = git_repo();
+        let root = dir.path().canonicalize().expect("canonical root");
+        let repo = root.to_string_lossy().into_owned();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git_in(&root, &["add", "a.txt"]);
+        git_in(&root, &["commit", "-q", "-m", "seed"]);
+
+        let db = ledger_path(&repo);
+        let shm = PathBuf::from(format!("{}-shm", db.display()));
+        let conn = open(&db).expect("open the ledger");
+        // The first open told git to ignore the ledger; a board has no such rule.
+        std::fs::write(root.join(".git/info/exclude"), "").unwrap();
+
+        let locks = || {
+            [
+                lock_seen_from_outside(&db, DB_SHARED_BYTE),
+                lock_seen_from_outside(&shm, SHM_DMS_BYTE),
+            ]
+        };
+        let held = [our_read_lock(), our_read_lock()];
+        assert_eq!(locks(), held, "before anything was read");
+
+        let read_everything = |state: &str| {
+            let readers: [(&str, &dyn Fn()); 8] = [
+                ("status", &|| {
+                    let rows = GitReader::get_status(&repo).expect("status");
+                    assert!(rows.iter().any(|row| row.path == FILE), "{rows:?}");
+                }),
+                ("gix status", &|| {
+                    gix_status::porcelain_v1_z(&root, None).expect("gix status");
+                }),
+                ("gix diff stat", &|| {
+                    gix_diff_stat::measure_diff_stat_inprocess(&root).expect("gix diff stat");
+                }),
+                ("file view", &|| {
+                    let refused = GitReader::get_file_blob(&repo, FILE, None)
+                        .expect_err("a database is not shown");
+                    assert!(format!("{refused:?}").contains("database file"));
+                }),
+                ("diff", &|| {
+                    let _ = GitReader::get_file_diff(&repo, FILE, false, false);
+                }),
+                ("blame", &|| {
+                    let _ = GitReader::get_file_blame(&repo, FILE, None);
+                }),
+                ("language count", &|| {
+                    GitReader::get_repo_language_stats_bounded(&repo, None).expect("languages");
+                }),
+                ("secret scan", &|| {
+                    let scan = scan_worktree(&root, WorktreeLimits::DEFAULT).expect("scan");
+                    assert!(scan.tally.skipped.iter().any(|skip| skip.path == FILE
+                        && skip.reason == crate::leak_scan::SkipReason::Database));
+                }),
+            ];
+            for (reader, read) in readers {
+                read();
+                assert_eq!(locks(), held, "{reader} of the {state} ledger");
+            }
+        };
+        read_everything("untracked");
+
+        git_in(&root, &["add", "-f", FILE]);
+        git_in(&root, &["commit", "-q", "-m", "track the ledger"]);
+        conn.execute_batch("CREATE TABLE changed(x); PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("change the ledger");
+        read_everything("tracked and changed");
+
+        // The control: what every reader above must not do does lose the locks.
+        drop(std::fs::File::open(&db).unwrap());
+        drop(std::fs::File::open(&shm).unwrap());
+        for seen in locks() {
+            assert!(
+                seen.starts_with(&format!("PROBE type={} ", libc::F_UNLCK)),
+                "an open and close was expected to drop the lock: {seen}"
+            );
+        }
+        drop(conn);
+    }
+
+    #[cfg(unix)]
+    fn our_read_lock() -> String {
+        format!("PROBE type={} pid={}", libc::F_RDLCK, std::process::id())
+    }
+
+    /// What another process sees locked at `byte` of `path`.
+    #[cfg(unix)]
+    fn lock_seen_from_outside(path: &Path, byte: libc::off_t) -> String {
         let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
@@ -7968,12 +8199,12 @@ mod tests {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(SHM_PROBE_ENV, &shm)
+            .env(SHM_PROBE_ENV, format!("{byte}:{}", path.display()))
             .output_locked()
             .expect("run the probe");
         let stdout = String::from_utf8_lossy(&output.stdout);
         // libtest prints the child's line after its own "test … " prefix.
-        let line = stdout
+        stdout
             .split("PROBE ")
             .nth(1)
             .and_then(|rest| rest.lines().next())
@@ -7983,13 +8214,7 @@ mod tests {
                     "the probe printed nothing: {stdout} {}",
                     String::from_utf8_lossy(&output.stderr)
                 )
-            });
-        assert_eq!(
-            line,
-            format!("PROBE type={} pid={}", libc::F_RDLCK, std::process::id()),
-            "this process no longer holds the WAL index lock its live connection needs"
-        );
-        drop(conn);
+            })
     }
 
     /// A read must never bring the thing it is reading into existence.
@@ -9613,7 +9838,7 @@ mod identity_tests {
 
         let before = repo_metrics(&repo);
         let dropped_before = dropped_appends(&repo);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(10));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(11));
         let mut handles = Vec::with_capacity(10);
         for agent in 0..10usize {
             let repo_clone = repo.clone();
@@ -9645,10 +9870,18 @@ mod identity_tests {
             }));
         }
 
+        // The connection is held until every row is queued. How many batches the rows
+        // make is then the batcher's doing, not a race between ten writers and the disk.
+        let queued = with_conn(&repo, |_| {
+            barrier.wait();
+            Ok(handles.into_iter().map(|h| h.join()).collect::<Vec<_>>())
+        })
+        .expect("hold the ledger connection");
+
         let mut all_pending = Vec::with_capacity(1_000);
         let mut dup_handle = None;
-        for h in handles {
-            let (pending, dup) = h.join().expect("writer thread");
+        for writer in queued {
+            let (pending, dup) = writer.expect("writer thread");
             all_pending.extend(pending);
             if dup.is_some() {
                 dup_handle = dup;
@@ -9683,11 +9916,11 @@ mod identity_tests {
         let inode_stats = after.inode_stats - before.inode_stats;
         assert!(
             wal_txs <= 40,
-            "expected <= 40 WAL transactions for 1,000 batched appends, got {wal_txs}"
+            "expected <= 40 WAL transactions for 1,001 batched appends, got {wal_txs}"
         );
         assert!(
             inode_stats <= 40,
-            "expected <= 40 inode stats for 1,000 batched appends, got {inode_stats}"
+            "expected <= 40 inode stats for 1,001 batched appends, got {inode_stats}"
         );
         assert_eq!(
             dropped_appends(&repo),
@@ -9985,7 +10218,8 @@ mod identity_tests {
         let sibling_elapsed = t0.elapsed();
         assert!(sibling_cursor >= 2);
         assert!(
-            sibling_elapsed < std::time::Duration::from_secs(2),
+            sibling_elapsed
+                < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(2)),
             "sibling repo on same shard was starved: took {sibling_elapsed:?}"
         );
 

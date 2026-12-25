@@ -39,11 +39,13 @@
 //!
 //! # Policy
 //!
-//! - Loopback only: `http`/`https` to `localhost`, `127.0.0.0/8` or `::1`, and
-//!   `about:blank`. wry asks the navigation handler for every frame's
-//!   navigations, so a remote iframe is refused too, and the refusal is
-//!   reported to the session. Subresources (`fetch`, images) are not
-//!   navigations and are not filtered here.
+//! - Any `http`/`https` address opens, never a file or an app scheme. With
+//!   Settings → Terminal → Browser limited to local addresses
+//!   (`tool_config::BrowserSettings`), only `localhost`, `127.0.0.0/8` and
+//!   `::1` do. wry asks the navigation handler for every frame's navigations,
+//!   so the limit refuses a remote iframe too, and the refusal is reported to
+//!   the session. Subresources (`fetch`, images) are not navigations and are
+//!   not filtered here.
 //! - No new windows, no downloads.
 //! - A non-persistent data store per pane, so a page on the app's own dev
 //!   origin does not share GitPulse's localStorage or cookies.
@@ -120,7 +122,7 @@ const BROWSE_HELLO: std::time::Duration = std::time::Duration::from_secs(2);
 /// request; the window then opens the repository and the tab. The URL is
 /// checked here and again by the app.
 pub fn ask_app_to_browse(dir: &std::path::Path, repo: &str, url: &str) -> Result<(), String> {
-    policy::check_loopback(url)?;
+    policy::check_agent_url(url)?;
     #[cfg(target_os = "macos")]
     {
         use crate::desktop::instance::{reach_owner, Request};
@@ -2016,18 +2018,19 @@ pub enum PageEvent {
     /// The OS web content process crashed or was terminated.
     Terminated,
     /// Nothing accepted a connection at the address a load was asked for.
-    /// Checked before the load (`local_servers::loopback_answers`): wry
-    /// reports no failed navigation, so a refused one is otherwise silent.
+    /// Checked before the load (`local_servers::answers`): wry reports no
+    /// failed navigation, so a refused one is otherwise silent.
     Unreachable { url: String },
 }
 
 /// The event telling pane `id` that nothing answers at `url`, or `None` when
 /// something does or the URL is not one a pane loads. Sent before the load,
 /// since wry reports no failed navigation (`PageEvent::Unreachable`). Blocks
-/// for up to two loopback connect timeouts: call it off the async runtime.
+/// for up to `local_servers::SITE_WAIT`: call it off the async runtime. It
+/// does not judge the URL's reach; the command has, before asking.
 pub fn unreachable_event(id: &str, url: &str) -> Option<PaneEvent> {
-    let parsed = policy::check_loopback(url).ok()?;
-    if local_servers::loopback_answers(&parsed) {
+    let parsed = policy::check_url(url, policy::Reach::AnySite).ok()?;
+    if local_servers::answers(&parsed) {
         return None;
     }
     Some(PaneEvent {
@@ -2157,7 +2160,7 @@ mod tests {
             })
         );
         // Not a page a pane loads: the policy answers it, not this check.
-        assert_eq!(unreachable_event("t1", "https://example.com/"), None);
+        assert_eq!(unreachable_event("t1", "file:///etc/passwd"), None);
         assert_eq!(unreachable_event("t1", "about:blank"), None);
     }
 

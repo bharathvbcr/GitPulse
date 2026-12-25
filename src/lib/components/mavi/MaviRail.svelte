@@ -100,7 +100,9 @@
       return;
     }
 
-    if (event.key === "Enter" && !isInput) {
+    // Enter on New, Rename, Remove and the other controls presses that control.
+    const onControl = !!target?.closest?.("button, a") && !target.closest("[data-thread-key]");
+    if (event.key === "Enter" && !isInput && !onControl) {
       const activeKey =
         (target?.closest?.("[data-thread-key]") as HTMLElement | null)?.dataset.threadKey ??
         focusedKey ??

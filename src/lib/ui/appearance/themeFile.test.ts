@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  importThemeFile,
   MAX_THEME_FILE_BYTES,
   exportCurrentTheme,
   importThemeText,
@@ -10,7 +11,7 @@ import {
   themeToPatch,
 } from "./themeFile";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
-import { validateTheme } from "./themeSchema";
+import { THEME_SCHEMA_ID, validateTheme } from "./themeSchema";
 
 function prefs(changes: Partial<AppearancePrefs> = {}): AppearancePrefs {
   return { ...APPEARANCE_DEFAULTS, ...changes };
@@ -153,6 +154,38 @@ describe("themeToPatch", () => {
     const plan = planAppearance(prefs(themeToPatch(parsed.theme)), { theme: "dark", nativeMaterial: true });
     expect(plan.vars["--c-bg"]).toBeDefined();
   });
+
+  it("replaces the slot for the imported appearance and keeps the opposite one", () => {
+    const theme = (name: string, appearance: "dark" | "light", base: string) => {
+      const checked = validateTheme({
+        schema: "gitpulse-theme/1",
+        name,
+        appearance,
+        colors: { base, accent: "#c08cff" },
+      });
+      if (!checked.ok) throw new Error("fixture");
+      return checked.theme;
+    };
+    const earlierDark = theme("Earlier", "dark", "#14101f");
+    const light = theme("Day", "light", "#f6f3ee");
+    const imported = theme("Imported Forest", "dark", "#0e1c14");
+    const current = prefs({
+      customTheme: earlierDark,
+      customThemeByAppearance: { dark: earlierDark, light },
+    });
+
+    const patch = themeToPatch(imported, current);
+    expect(patch.customTheme).toBe(imported);
+    expect(patch.customThemeByAppearance).toEqual({ dark: imported, light });
+
+    // The slot wins in `planAppearance`, so the import has to land there to draw.
+    const context = { theme: "dark", nativeMaterial: true } as const;
+    const before = planAppearance(current, context);
+    const after = planAppearance({ ...current, ...patch }, context);
+    const alone = planAppearance(prefs({ customTheme: imported }), context);
+    expect(after.vars["--c-bg"]).toBe(alone.vars["--c-bg"]);
+    expect(after.vars["--c-bg"]).not.toBe(before.vars["--c-bg"]);
+  });
 });
 
 describe("themeFileName", () => {
@@ -165,5 +198,40 @@ describe("themeFileName", () => {
     });
     if (!parsed.ok) throw new Error("fixture");
     expect(themeFileName(parsed.theme)).toBe("my-théme-v2.waylode-theme.json");
+  });
+});
+
+describe("importThemeFile", () => {
+  const named = (name: string, size: number, text = "") =>
+    ({ name, size, text: async () => text, arrayBuffer: async () => new TextEncoder().encode(text).buffer }) as unknown as File;
+
+  it("refuses an oversized archive or JSON file without reading it", async () => {
+    const unread = (name: string) =>
+      ({
+        name,
+        size: 1024 * 1024 * 1024,
+        text: () => Promise.reject(new Error("read")),
+        arrayBuffer: () => Promise.reject(new Error("read")),
+      }) as unknown as File;
+    for (const name of ["big.vsix", "big.json"]) {
+      const result = await importThemeFile(unread(name));
+      expect(result.ok, name).toBe(false);
+      expect(!result.ok && result.reason).toContain("larger than");
+    }
+  });
+
+  it("reads a theme file's text, and reports an archive that is not one", async () => {
+    const theme = JSON.stringify({
+      schema: THEME_SCHEMA_ID,
+      name: "Picked",
+      appearance: "dark",
+      colors: { base: "#0b0e17", accent: "#809eff" },
+    });
+    const good = await importThemeFile(named("picked.waylode-theme.json", theme.length, theme));
+    const direct = importThemeText(theme);
+    expect(good.ok).toBe(true);
+    expect(good).toEqual(direct);
+    const bad = await importThemeFile(named("broken.VSIX", 4, "nope"));
+    expect(bad.ok).toBe(false);
   });
 });

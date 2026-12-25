@@ -131,6 +131,15 @@
   import LazyMount from "./LazyMount.svelte";
   import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
 
+  let { active = true }: { active?: boolean } = $props();
+  // `createAdaptiveTimer` reads `isActive()` inside the effects below, so the
+  // surface goes through strictly-equal deriveds: interfaceStore publishes a
+  // fresh object per preference write, and a bare `$interfaceStore` read
+  // restarts the timers (and fires the immediate tick) on every one.
+  const globalSurface = $derived($interfaceStore.globalSurface);
+  const panelActive = $derived(active && globalSurface === "repository");
+  const surface = createSurfaceActivity(() => panelActive);
+
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
@@ -456,16 +465,12 @@
   let fetchedAt = $state<number | null>(null);
   /** Ticks the relative stamp without refetching anything. */
   let clockTick = $state(Date.now());
-  // `createAdaptiveTimer` reads `isActive()` inside the effects below, so the
-  // surface is read through a strictly-equal derived: interfaceStore publishes
-  // a fresh object per preference write, and a bare `$interfaceStore` read
-  // restarted both timers (and fired the immediate tick) on every one.
-  const globalSurface = $derived($interfaceStore.globalSurface);
-  const surface = createSurfaceActivity(() => globalSurface === "repository");
 
   // Visibility-aware: a ticker whose only job is to re-render a relative
   // stamp must not wake the renderer behind other windows or global surfaces.
-  $effect(() => surface.createAdaptiveTimer(() => (clockTick = Date.now()), 30_000, { immediate: true }));
+  $effect(() =>
+    surface.createAdaptiveTimer(() => { clockTick = Date.now(); }, 30_000, { immediate: true }),
+  );
   // One read a minute while the pane is on screen and the window is in front;
   // the timer itself pauses behind other windows. Switching to another Work
   // section unmounts the pane, but the global Tasks, Agents and Fleet surfaces
@@ -575,7 +580,7 @@
     // this one fires every second, and `liveState` stays "live" while the
     // window is hidden — the poll's own timer stops, but this ticker would
     // not have.
-    return surface.createAdaptiveTimer(() => (timelineNow = Date.now()), 1_000, { immediate: true });
+    return surface.createAdaptiveTimer(() => { timelineNow = Date.now(); }, 1_000, { immediate: true });
   });
 
   function clearPrFilter() {
@@ -1776,7 +1781,7 @@
         <!-- `$currentRepoPath`, never `$repoStore.currentPath`: a member read
              passed as a prop is not memoized, so every child effect reading
              the prop would re-run on each repoStore publish. -->
-        <FirebasePanel repoPath={$currentRepoPath} />
+        <FirebasePanel repoPath={$currentRepoPath} active={panelActive} />
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">

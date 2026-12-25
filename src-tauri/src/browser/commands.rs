@@ -11,6 +11,7 @@ use super::{
     policy, sanitize_inspect_option, validate_id, validate_inspect_point, Bounds,
     BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, MAX_URL_CHARS,
 };
+use crate::tool_config::BrowserSettings;
 use serde::Deserialize;
 use tauri::AppHandle;
 
@@ -24,10 +25,32 @@ pub enum BrowserGo {
 }
 
 /// The URL as the pane may load it, or why not, worded for the address bar.
-fn loadable(url: &str) -> Result<String, String> {
-    policy::check_loopback(url.trim())
-        .map(|url| url.to_string())
-        .map_err(|why| format!("Browser sessions open local development servers only: {why}"))
+fn loadable(url: &str, reach: policy::Reach) -> Result<String, String> {
+    policy::check_url(url.trim(), reach).map(|url| url.to_string())
+}
+
+/// What Browser sessions may open, as in force now.
+#[tauri::command(async)]
+pub async fn cmd_browser_settings() -> Result<BrowserSettings, String> {
+    crate::commands::off_thread(|| {
+        Ok::<_, crate::ipc_error::CommandError>(crate::tool_config::browser_settings())
+    })
+    .await
+    .map_err(|e| e.message)
+}
+
+/// Saves what Browser sessions may open and answers what is now in force. It
+/// applies from the next load; a page already open stays until it navigates.
+#[tauri::command(async)]
+pub async fn cmd_browser_settings_save(
+    settings: BrowserSettings,
+) -> Result<BrowserSettings, String> {
+    crate::commands::off_thread(move || {
+        crate::tool_config::save_browser_settings(settings)
+            .map_err(crate::ipc_error::CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
 }
 
 /// Opens session `id`'s pane at `bounds` in the main window, showing `url`.
@@ -40,7 +63,7 @@ pub async fn cmd_browser_open(
 ) -> Result<(), String> {
     validate_id(&id)?;
     bounds.validate()?;
-    let url = loadable(&url)?;
+    let url = loadable(&url, policy::reach())?;
     // wry reports no failed navigation, so whether anything answers there is
     // asked first, and said before the load (`browser::unreachable_event`).
     // A check that could not run says nothing.
@@ -84,7 +107,7 @@ pub async fn cmd_browser_set_visible(
 #[tauri::command]
 pub async fn cmd_browser_navigate(app: AppHandle, id: String, url: String) -> Result<(), String> {
     validate_id(&id)?;
-    let url = loadable(&url)?;
+    let url = loadable(&url, policy::reach())?;
     // wry reports no failed navigation, so whether anything answers there is
     // asked first, and said before the load (`browser::unreachable_event`).
     // A check that could not run says nothing.
@@ -479,16 +502,21 @@ mod tests {
     }
 
     #[test]
-    fn only_loopback_urls_are_loadable_and_the_refusal_says_why() {
+    fn the_web_is_loadable_unless_limited_and_the_refusal_says_why() {
+        use policy::Reach::{AnySite, LocalOnly};
+        for reach in [AnySite, LocalOnly] {
+            assert_eq!(
+                loadable("  http://localhost:5173/  ", reach).unwrap(),
+                "http://localhost:5173/"
+            );
+            assert!(loadable("file:///etc/passwd", reach).is_err());
+        }
         assert_eq!(
-            loadable("  http://localhost:5173/  ").unwrap(),
-            "http://localhost:5173/"
+            loadable(" https://example.com ", AnySite).unwrap(),
+            "https://example.com/"
         );
-        let refused = loadable("https://example.com/").unwrap_err();
-        assert!(
-            refused.contains("local development servers only"),
-            "{refused}"
-        );
+        let refused = loadable("https://example.com/", LocalOnly).unwrap_err();
+        assert!(refused.contains("in Settings"), "{refused}");
         assert!(refused.contains("not a loopback address"), "{refused}");
     }
 

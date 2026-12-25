@@ -40,6 +40,7 @@ fn make_fake_bins(root: &Path) -> (PathBuf, PathBuf) {
 
 #[test]
 fn plugin_options_deserialization_strict_defaults_and_rejections() {
+    common::unmetered_spawns();
     let defaults: PluginOptions = serde_json::from_str("{}").unwrap();
     assert_eq!(defaults, PluginOptions::default());
     assert_eq!(defaults.operation, PluginOperation::Status);
@@ -63,6 +64,7 @@ fn plugin_options_deserialization_strict_defaults_and_rejections() {
 
 #[test]
 fn read_only_plan_enforcement_and_fail_closed_blocked_states() {
+    common::unmetered_spawns();
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let local_bin = home.join(".local/bin");

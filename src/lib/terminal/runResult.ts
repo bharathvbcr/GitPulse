@@ -260,6 +260,8 @@ export interface TerminalContext {
   busy: boolean | null;
   /** The shell has a job left under it, foreground or not (`cmd &`, a `^Z`'d editor). */
   jobs?: boolean | null;
+  /** A process shares the shell's own process group. */
+  beside?: boolean | null;
   cwd: string | null;
   /** `cwd` relative to the repository root (`""` is the root), or null outside it. */
   repo_dir: string | null;

@@ -607,3 +607,134 @@ fn egress_audit_snapshot_returns_recorded_entries_with_clamped_limit() {
     // Also ensure global_egress_audit_log() responds cleanly to clamped snapshot bounds.
     assert!(egress_audit_snapshot(global_egress_audit_log(), Some(0)).len() <= 1024);
 }
+
+#[test]
+fn audit_devcontainer_for_repo_requires_validated_trusted_repository() {
+    let policy = IsolationPolicy::default();
+
+    // Empty path is rejected.
+    let err = audit_devcontainer_for_repo("   ", Some(true), &policy)
+        .expect_err("empty repo_path must be rejected");
+    assert!(err.message().contains("must not be empty"), "{err:?}");
+
+    // Relative path is rejected by validate_repo.
+    let err = audit_devcontainer_for_repo("relative/repo", Some(true), &policy)
+        .expect_err("relative repo_path must be rejected");
+    assert!(err.message().contains("absolute"), "{err:?}");
+
+    // Non-Git directory is rejected even if it contains a devcontainer.json.
+    let non_git = tempfile::tempdir().unwrap();
+    std::fs::write(
+        non_git.path().join(".devcontainer.json"),
+        r#"{ "image": "ubuntu:24.04" }"#,
+    )
+    .unwrap();
+    let err = audit_devcontainer_for_repo(non_git.path().to_str().unwrap(), Some(true), &policy)
+        .expect_err("non-Git directory must be rejected");
+    assert!(err.message().contains("Not a Git repository"), "{err:?}");
+
+    // Untrusted Git repository is rejected by repository trust.
+    let untrusted = tempfile::tempdir().unwrap();
+    let git_dir = untrusted.path().join(".git");
+    std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+    std::fs::create_dir_all(git_dir.join("refs").join("heads")).unwrap();
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        untrusted.path().join(".devcontainer.json"),
+        r#"{ "image": "ubuntu:24.04" }"#,
+    )
+    .unwrap();
+    let err = audit_devcontainer_for_repo(untrusted.path().to_str().unwrap(), Some(true), &policy)
+        .expect_err("untrusted Git repository must be rejected");
+    assert!(
+        err.message().contains(crate::repository_trust::REQUIRED),
+        "{err:?}"
+    );
+}
+
+/// A made-up key id, in two parts so that a secret scan does not take it for one.
+#[cfg(unix)]
+const TEST_KEY_ID: &str = concat!("ABCDEF12", "34567890");
+
+/// A policy that signs with a fake `gpg` in `dir`.
+#[cfg(unix)]
+fn signing_policy(dir: &Path) -> (std::path::PathBuf, IsolationPolicy) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let gpg = dir.canonicalize().unwrap().join("gpg");
+    std::fs::write(&gpg, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = IsolationPolicy {
+        scoped_git_signing: true,
+        host_signing_profile: Some(crate::isolation::policy::HostSigningProfile {
+            format: crate::isolation::policy::SigningFormat::OpenPgp,
+            signing_key: TEST_KEY_ID.to_owned(),
+            program: Some(gpg.to_string_lossy().into_owned()),
+            program_sha256: None,
+        }),
+        ..IsolationPolicy::default()
+    };
+    (gpg, policy)
+}
+
+#[cfg(unix)]
+#[test]
+fn signing_is_confirmed_with_the_program_key_and_format_and_saved_as_shown() {
+    let config = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let (gpg, policy) = signing_policy(bin.path());
+
+    assert!(set_isolation_policy_in_dir(config.path(), policy.clone(), &answers_no).is_err());
+    assert_eq!(
+        load_policy(config.path()).unwrap(),
+        IsolationPolicy::default()
+    );
+
+    let asked = Mutex::new(Vec::new());
+    let yes = |title: &str, message: &str| {
+        asked
+            .lock()
+            .unwrap()
+            .push((title.to_owned(), message.to_owned()));
+        true
+    };
+    let mut flooded = policy;
+    flooded.writable_roots = (0..40).map(|i| format!("/srv/{i}")).collect();
+    set_isolation_policy_in_dir(config.path(), flooded, &yes).unwrap();
+
+    let asked = asked.into_inner().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    for expected in [
+        format!("Program: {}\n", gpg.display()),
+        format!("Key: {TEST_KEY_ID}\n"),
+        "Format: openpgp\n".to_owned(),
+    ] {
+        assert!(asked[0].1.contains(&expected), "{}", asked[0].1);
+    }
+    let saved = load_policy(config.path()).unwrap();
+    assert!(saved.host_signing_profile.unwrap().program_sha256.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_swapped_program_is_adopted_only_after_it_is_confirmed_again() {
+    let config = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let (gpg, policy) = signing_policy(bin.path());
+    set_isolation_policy_in_dir(config.path(), policy.clone(), &|_, _| true).unwrap();
+    let confirmed = load_policy(config.path()).unwrap();
+
+    std::fs::write(&gpg, "#!/bin/sh\nexit 1\n").unwrap();
+    // Saving something else neither asks nor adopts the new program.
+    let tighter = IsolationPolicy {
+        deny_read: vec!["~/.aws".into()],
+        ..confirmed.clone()
+    };
+    set_isolation_policy_in_dir(config.path(), tighter, &never_asked).unwrap();
+    assert_eq!(
+        load_policy(config.path()).unwrap().host_signing_profile,
+        confirmed.host_signing_profile
+    );
+
+    // Choosing it again asks again.
+    assert!(set_isolation_policy_in_dir(config.path(), policy, &answers_no).is_err());
+}

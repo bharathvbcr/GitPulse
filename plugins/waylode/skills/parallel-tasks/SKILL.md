@@ -3,7 +3,7 @@ name: parallel-tasks
 description: Orchestrate multi-agent parallel execution across Waylode tasks — partition cards by DevMap blast radius and collision radar, cap concurrency by host load, isolate worktrees, spawn workers via kickoff or terminal launchers, coordinate over A2A, bridge to DevCouncil verification, and hand off to commit-and-merge or wrap-up.
 argument-hint: "[audit | task [id] | build | land] [focus]"
 license: MIT
-compatibility: Requires waylode-mcp on PATH, a running Waylode desktop window on macOS for terminal/kickoff spawning, a trusted git repository, and optionally devmap/devcouncil/manvi.
+compatibility: Requires waylode-mcp on PATH, a running Waylode desktop window for terminal/kickoff spawning, a trusted git repository, and optionally devmap/devcouncil/manvi.
 metadata:
   mcp-protocol: "2026-07-28"
   agent-plugins: "1.0.0"
@@ -95,3 +95,9 @@ Use when spawning custom worker slices (implementer, adversarial tester, reviewe
 - Any `git push`, force-push, history rewrite, or remote branch deletion.
 - Merging into the default branch (handled by `waylode:commit-and-merge` / `waylode:wrap-up` with explicit plan approval).
 - Deleting or merging a board card the user authored, or resolving an item listed under owner decisions.
+
+## Best-of-N Races (read-only for agents)
+
+A person starts, verifies, promotes and cancels a Best-of-N race in Waylode, under **Tasks > Campaigns & Races**, and consents to each race there. You cannot do any of that over MCP, the daemon or `wl`: those calls are always refused. Ask the person instead.
+
+With `wayloded --listen` running, `waylode_best_of_n_list` shows the races and their status, and `waylode_best_of_n_compare` compares the candidates of one, uncommitted files included.

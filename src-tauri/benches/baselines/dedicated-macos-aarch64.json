@@ -2739,62 +2739,6 @@
         }
       }
     },
-    "worktree_cache_budget": {
-      "commit": "62bb6e0b2648c2a1a239dcd93143e43e972f6742",
-      "smoke": false,
-      "cpu_count": 18,
-      "load1": null,
-      "rows": {
-        "baseline_uncapped_100_branches": {
-          "n": 7,
-          "time_gated": false,
-          "min_ns": 1,
-          "counters": {
-            "branches": 100
-          }
-        },
-        "baseline_uncapped_10_branches": {
-          "n": 7,
-          "time_gated": false,
-          "min_ns": 1,
-          "counters": {
-            "branches": 10
-          }
-        },
-        "baseline_uncapped_50_branches": {
-          "n": 7,
-          "time_gated": false,
-          "min_ns": 1,
-          "counters": {
-            "branches": 50
-          }
-        },
-        "budgeted_lru_100_branches": {
-          "n": 7,
-          "time_gated": false,
-          "min_ns": 1,
-          "counters": {
-            "branches": 100
-          }
-        },
-        "budgeted_lru_10_branches": {
-          "n": 7,
-          "time_gated": false,
-          "min_ns": 1,
-          "counters": {
-            "branches": 10
-          }
-        },
-        "budgeted_lru_50_branches": {
-          "n": 7,
-          "time_gated": false,
-          "min_ns": 1,
-          "counters": {
-            "branches": 50
-          }
-        }
-      }
-    },
     "worktree_create": {
       "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
       "smoke": false,

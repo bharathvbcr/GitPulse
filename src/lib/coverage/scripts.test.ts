@@ -190,6 +190,78 @@ describe("missingCoveragePipelines", () => {
     expect(coverageCommandsAreCumulative("javascript")).toBe(false);
   });
 
+  it("runs the C/C++ configure, build, test, gcovr steps as one sequence", () => {
+    // Regression: only Rust and Go were cumulative, so these four dependent
+    // steps ran as alternatives. All four ran, but a failed configure or build
+    // did not stop the chain and each intermediate step that exited 0 was
+    // relabelled as having found no native coverage report.
+    const native = family({
+      family: "native",
+      command_mode: "all",
+      suggested_commands: [
+        "cmake -S . -B build-gitpulse-coverage",
+        "cmake --build build-gitpulse-coverage",
+        "ctest --test-dir build-gitpulse-coverage --output-on-failure",
+        "gcovr -r . build-gitpulse-coverage --lcov build-gitpulse-coverage/lcov.info",
+      ],
+    });
+    const [pipeline] = missingCoveragePipelines([native]);
+    expect(pipeline?.mode).toBe("all");
+    expect(pipeline?.steps).toHaveLength(4);
+
+    // A report cached before the scanner published `command_mode`.
+    const { command_mode: _mode, ...legacy } = native;
+    expect(missingCoveragePipelines([legacy])[0]?.mode).toBe("all");
+    expect(coverageCommandsAreCumulative("native")).toBe(true);
+
+    // Only the test step may fail without ending the chain: a failing test
+    // still leaves counters for gcovr, a failed configure or build does not.
+    expect(pipeline?.steps.map((step) => step.continueOnFailure === true)).toEqual([
+      false,
+      false,
+      true,
+      false,
+    ]);
+
+    // No chips: `ctest` on its own has no instrumented build to test. The
+    // steps stay visible through the pipeline.
+    const [view] = coverageFamilyViews([native]);
+    expect(view.commands).toEqual([]);
+    expect(view.pipeline?.steps.map((step) => step.command)).toEqual(native.suggested_commands);
+  });
+
+  it("takes the scanner's command_mode over the family name", () => {
+    const sequential = family({
+      family: "javascript",
+      command_mode: "all",
+      suggested_commands: ["npm run cov:a", "npm run cov:b"],
+    });
+    expect(missingCoveragePipelines([sequential])[0]?.mode).toBe("all");
+    expect(coverageCommandsAreCumulative(sequential)).toBe(true);
+    // Independent commands keep their chips even when all must run, and none
+    // of them may fail quietly: `continueOnFailure` is the native chain's only.
+    const ctestElsewhere = family({
+      family: "go",
+      command_mode: "all",
+      suggested_commands: ["ctest --test-dir build", "go test ./..."],
+    });
+    expect(
+      missingCoveragePipelines([sequential, ctestElsewhere]).flatMap((p) =>
+        p.steps.filter((step) => step.continueOnFailure),
+      ),
+    ).toEqual([]);
+    expect(coverageFamilyViews([sequential])[0]?.commands).toEqual(sequential.suggested_commands);
+
+    const alternatives = family({ family: "rust", command_mode: "first_success" });
+    expect(coverageCommandsAreCumulative(alternatives)).toBe(false);
+    expect(missingCoveragePipelines([alternatives])[0]?.mode).toBe("first_success");
+
+    // A mode the frontend does not know is not obeyed; the name decides.
+    const hostile = family({ family: "go", command_mode: "shell" as never });
+    expect(coverageCommandsAreCumulative(hostile)).toBe(true);
+    expect(coverageCommandsAreCumulative(null)).toBe(false);
+  });
+
   it("does not invent setup when tool_ready is omitted", () => {
     const pipelines = missingCoveragePipelines([
       {

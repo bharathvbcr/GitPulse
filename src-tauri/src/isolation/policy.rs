@@ -323,6 +323,52 @@ pub fn recommend_container_limits(
     }
 }
 
+/// Host Git signing format pinned in Waylode's isolation policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SigningFormat {
+    #[serde(rename = "ssh")]
+    Ssh,
+    #[serde(rename = "openpgp", alias = "open_pgp", alias = "gpg")]
+    OpenPgp,
+}
+
+impl SigningFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::OpenPgp => "openpgp",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ssh" => Some(Self::Ssh),
+            "openpgp" | "open_pgp" | "gpg" => Some(Self::OpenPgp),
+            _ => None,
+        }
+    }
+}
+
+/// Host-pinned Git signing profile stored in Waylode's host isolation policy.
+///
+/// The host's signing program and key are taken from here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSigningProfile {
+    pub format: SigningFormat,
+    /// SSH key file path (for `ssh`) or GPG key ID (for `openpgp`).
+    #[serde(default)]
+    pub signing_key: String,
+    /// The signing program's real path (e.g. `/usr/bin/ssh-keygen`, or a
+    /// `gpg` in Homebrew's `Cellar`). Without it nothing is signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    /// SHA-256 of the program as the person confirmed it, in hex. Set by
+    /// [`crate::isolation::signing_profile::pin_profile`]; a profile without
+    /// it signs nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_sha256: Option<String>,
+}
+
 /// User- or workspace-configured isolation policy.
 ///
 /// Matches `#/$defs/isolationPolicy` in `protocols/isolation/v1.schema.json`.
@@ -350,6 +396,11 @@ pub struct IsolationPolicy {
     /// Defaults to `false` (fail-closed: no signing broker, no extra sandbox socket rules).
     #[serde(default, skip_serializing_if = "is_false")]
     pub scoped_git_signing: bool,
+    /// Host-pinned Git signing profile used when `scoped_git_signing` is enabled.
+    /// Omitted on the wire when `None` so default policy documents retain strict
+    /// `v1.schema.json` parity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_signing_profile: Option<HostSigningProfile>,
 }
 
 /// Effective isolation state resolved for a running or planned session.
@@ -910,7 +961,7 @@ fn resolve_gitdir_and_common_from_dot_git(repo_root: &Path) -> (Option<PathBuf>,
     (None, None)
 }
 
-fn expand_tilde_path(raw: &str) -> Option<PathBuf> {
+pub(crate) fn expand_tilde_path(raw: &str) -> Option<PathBuf> {
     if raw == "~" {
         return std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
@@ -1018,6 +1069,7 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
     paths.push(dot_git.join("hooks"));
     paths.push(dot_git.join("config"));
     paths.push(dot_git.join("commondir"));
+    paths.push(dot_git.join("config.worktree"));
     paths.push(dot_git.join("modules"));
 
     let worktrees_dir = dot_git.join("worktrees");
@@ -1032,6 +1084,7 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
         paths.push(common.join("hooks"));
         paths.push(common.join("config"));
         paths.push(common.join("commondir"));
+        paths.push(common.join("config.worktree"));
         paths.push(common.join("modules"));
         if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
             for entry in entries.flatten() {
@@ -1596,7 +1649,12 @@ mod tests {
         }
 
         // Valid absolute bridge socket path reports enforced Allowlist with no degradation.
-        spec.egress_proxy_bridge_socket = Some("/tmp/wl-ep-1/egress.sock".into());
+        let socket = if cfg!(windows) {
+            r"C:\wl-ep-1\egress.sock"
+        } else {
+            "/tmp/wl-ep-1/egress.sock"
+        };
+        spec.egress_proxy_bridge_socket = Some(socket.into());
         let eff_ok = spec.effective();
         assert_eq!(eff_ok.egress_mode, EgressMode::Allowlist);
         assert_eq!(eff_ok.degraded_reason, None);

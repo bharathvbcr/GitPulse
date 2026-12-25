@@ -10,6 +10,7 @@
   import { openInDefaultApp } from "../../desktop/openInShell";
   import { repoStore } from "../../stores/repoStore";
   import type { LineEnding } from "../../files/types";
+  import type { NoteFileHost } from "../../files/pendingAnchor";
   import { describeError } from "../../ui/copy/describeFailure";
   import { bytesFromBase64Prefix, hexDumpRows } from "../../files/hexDump";
   import { isHtmlFile } from "../../files/htmlPreview";
@@ -35,8 +36,10 @@
     onDraftChange,
     onRequestDiscard,
     revealTarget = null,
+    revealScope = null,
     onSendSelectionToAgent,
     agentSend,
+    onOpenLinkedFile,
   }: {
     filePath: string;
     blob: {
@@ -59,8 +62,12 @@
     onDraftChange?: (newContent: string, sourceContent: string) => void;
     onRequestDiscard?: () => Promise<boolean>;
     revealTarget?: { line: number | null; column?: number | null; seq: number } | null;
+    /** Which viewer this is to `revealRequests`; null on the Code page. */
+    revealScope?: string | null;
     onSendSelectionToAgent?: (reference: string, checkout?: string) => unknown;
     agentSend?: { repoPath: string; checkout: string };
+    /** How the pane holding this viewer opens a file a Markdown note links to. */
+    onOpenLinkedFile?: NoteFileHost;
   } = $props();
 
   const effectiveRepoPath = $derived(repoPath ?? $repoStore.currentPath);
@@ -140,6 +147,7 @@
       onDraftChange,
       onRequestDiscard,
       revealTarget,
+      revealScope,
       onSendSelectionToAgent,
     }}
   />
@@ -241,8 +249,10 @@
       onDraftChange,
       onRequestDiscard,
       revealTarget,
+      revealScope,
       onSendSelectionToAgent,
       agentSend,
+      onOpenLinkedFile,
     }}
   />
 {:else if isHtml}
@@ -262,6 +272,7 @@
       onDraftChange,
       onRequestDiscard,
       revealTarget,
+      revealScope,
       onSendSelectionToAgent,
     }}
   />
@@ -329,6 +340,7 @@
     {onDraftChange}
     {onRequestDiscard}
     {revealTarget}
+    {revealScope}
     {onSendSelectionToAgent}
     {agentSend}
   />

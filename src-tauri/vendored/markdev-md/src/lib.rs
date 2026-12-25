@@ -1,10 +1,12 @@
 //! Markdown parsing into the flat model the TextKit 2 editor renders from.
 
+pub mod extensions;
 pub mod incremental;
 pub mod model;
 pub mod obsidian;
 pub mod parse;
 
+pub use extensions::SyntaxExtensions;
 pub use incremental::{Document, Reparse};
 pub use model::{
     BlockDescriptor, BlockKind, CalloutKind, ParseResult, SpanKind, StyleSpan, SyntaxMarker,
@@ -13,4 +15,4 @@ pub use model::{
     MAX_PARSE_EVENTS, MAX_PARSE_NESTING, MAX_STRUCTURAL_RECORDS, MAX_TOTAL_STRING_BYTES, NO_INFO,
     TASK_STATUS_SHIFT,
 };
-pub use parse::{parse_checked, ParseError};
+pub use parse::{options_for, parse_checked, parse_checked_with_extensions, ParseError};

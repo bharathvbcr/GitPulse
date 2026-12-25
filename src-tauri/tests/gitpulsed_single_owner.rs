@@ -20,9 +20,7 @@ fn daemon(profile: &std::path::Path, repo: &std::path::Path, logs: &std::path::P
         .args(["--interval", "3600"])
         .arg(repo)
         .env("WAYLODE_LOG_DIR", logs)
-        .env("HOME", profile)
-        .env("XDG_CONFIG_HOME", profile)
-        .env("APPDATA", profile)
+        .envs(common::env::profile_vars(profile))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -50,13 +48,11 @@ fn a_second_daemon_for_one_profile_is_refused_and_a_later_one_is_admitted() {
 
     let mut first = daemon(&dir, repo.path(), logs.path());
     // The first is admitted once the lock names it.
-    // `default_config_dir`, as the daemon computes it from this scratch HOME.
-    let config = if cfg!(target_os = "macos") {
-        dir.join("Library/Application Support/Waylode/wayloded")
-    } else {
-        dir.join("waylode/wayloded")
-    };
-    let status = || waylode_lib::daemon_lock::running(&config);
+    // The lock is where the daemon takes it for this scratch profile.
+    let locks = common::env::in_profile(&dir, waylode_lib::daemon_lock::default_dirs);
+    assert!(locks.iter().all(|lock| lock.starts_with(&dir)), "{locks:?}");
+    let status =
+        || waylode_lib::daemon_lock::running_in(&locks, waylode_lib::daemon_lock::LOCK_FILE);
     let deadline = Instant::now() + Duration::from_secs(20);
     let owner = loop {
         if let Ok(Some(owner)) = status() {

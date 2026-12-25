@@ -42,7 +42,9 @@
 //!   has the same blind spot over the scan's own duration (the sibling can edit
 //!   a moment after it was read), so the memo widens a window that already
 //!   existed rather than opening one, and the age is reported in the reply so
-//!   the hook can refuse an answer older than it was promised.
+//!   the hook can refuse an answer older than it was promised. The same holds
+//!   for committed work: the reply carries the listing, HEADs included, and the
+//!   hook lists again before it believes a finding made on it.
 //! - Concurrent callers for one worktree share one read: the cell holds one
 //!   read at a time, so a burst of hooks costs one scan, not one each.
 

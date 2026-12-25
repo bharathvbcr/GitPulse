@@ -81,8 +81,12 @@ const CARGO_MANIFEST = "src-tauri/Cargo.toml";
 const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
 // Likewise its own workspace, Cargo.lock and target dir.
 const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
+// The workspace of the four terminal engine crates.
+const TERM_ENGINE_MANIFEST = "crates/waylode-term/Cargo.toml";
 // A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
 const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
+// The workspace of waylode-core-lib and waylode-protocol, with its own Cargo.lock; waylode-vt is excluded from it.
+const PROTOCOL_WORKSPACE_MANIFEST = "src-tauri/crates/Cargo.toml";
 
 /**
  * The gates, in the order CI runs them.
@@ -162,16 +166,6 @@ export const GATES = [
     covers: ['bun run check:fixture-authors "$TIP" "$BASE"'],
   },
   {
-    // ci.yml's dco job checks a pull request's range and skips every other
-    // event; with no arguments the script checks HEAD against origin/main,
-    // which is the range a pull request from this checkout would be held to.
-    id: "dco",
-    name: "DCO 1.1 sign-off on unpushed commits",
-    program: "bun",
-    args: ["run", "check:dco"],
-    covers: ['bun run check:dco "$TIP" "$BASE"'],
-  },
-  {
     id: "ipc-contract",
     name: "IPC command contract",
     program: "bun",
@@ -201,10 +195,18 @@ export const GATES = [
   },
   {
     id: "suite-lock",
-    name: "Suite lockfile compatibility",
+    name: "Suite lockfile compatibility gate",
     program: "bun",
     args: ["run", "check:suite-lock"],
     covers: ["bun run check:suite-lock"],
+  },
+  {
+    id: "dco",
+    name: "DCO sign-off on this branch's commits",
+    program: "bun",
+    args: ["run", "check:dco"],
+    covers: ["bun run check:dco"],
+    why: "ci.yml passes the pull request's head and base; here the script's defaults (HEAD, origin/main) name the same range",
   },
   {
     id: "brand-assets",
@@ -402,6 +404,34 @@ export const GATES = [
     covers: [`cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
   },
   {
+    id: "term-engine-fmt",
+    name: "Terminal engine crates format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", TERM_ENGINE_MANIFEST, "--all", "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${TERM_ENGINE_MANIFEST} --all -- --check`],
+  },
+  {
+    id: "term-engine-clippy",
+    name: "Terminal engine crates lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", TERM_ENGINE_MANIFEST, "--workspace", "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${TERM_ENGINE_MANIFEST} --workspace --locked --all-targets -- -D warnings`],
+  },
+  {
+    id: "term-engine-tests",
+    name: "Terminal engine crates tests",
+    program: "cargo",
+    args: ["test", "--manifest-path", TERM_ENGINE_MANIFEST, "--workspace", "--locked", "--no-fail-fast", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${TERM_ENGINE_MANIFEST} --workspace --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
+    id: "term-engine-rebuild",
+    name: "Terminal engine module rebuilt and compared",
+    program: "node",
+    args: ["scripts/build-term-wasm.mjs", "--check", "--rebuild"],
+    covers: ["node scripts/build-term-wasm.mjs --check --rebuild"],
+  },
+  {
     id: "vt-fmt",
     name: "Terminal state crate format check",
     program: "cargo",
@@ -422,6 +452,27 @@ export const GATES = [
     args: ["test", "--manifest-path", VT_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${VT_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
     why: "the forwarding contract reads vte's source from the cargo registry, so it needs the crate's dependencies fetched; CI and a normal local build have them",
+  },
+  {
+    id: "protocol-workspace-fmt",
+    name: "Protocol workspace format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", PROTOCOL_WORKSPACE_MANIFEST, "--all", "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${PROTOCOL_WORKSPACE_MANIFEST} --all -- --check`],
+  },
+  {
+    id: "protocol-workspace-clippy",
+    name: "Protocol workspace lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", PROTOCOL_WORKSPACE_MANIFEST, "--workspace", "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${PROTOCOL_WORKSPACE_MANIFEST} --workspace --locked --all-targets -- -D warnings`],
+  },
+  {
+    id: "protocol-workspace-tests",
+    name: "Protocol workspace tests",
+    program: "cargo",
+    args: ["test", "--manifest-path", PROTOCOL_WORKSPACE_MANIFEST, "--workspace", "--locked", "--no-fail-fast", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${PROTOCOL_WORKSPACE_MANIFEST} --workspace --locked --no-fail-fast -- --test-threads=1`],
   },
   {
     // ci.yml's Gusset engine job. It needs DevCouncil and gusset checked out

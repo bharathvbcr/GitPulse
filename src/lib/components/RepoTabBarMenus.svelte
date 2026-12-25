@@ -11,10 +11,7 @@
   import { popover, popoverExit } from "../ui/popover";
   import { copyText } from "../desktop/clipboard";
   import { askConfirm, askText } from "../stores/modalStore";
-  import {
-    confirmCloseGroup as closeGroupConfirm,
-    promptRenameGroup as renameGroupPrompt,
-  } from "../repos/groupActions";
+  import { confirmCloseGroup, promptRenameGroup } from "../repos/groupPrompts";
   import {
     normalizeGroupName,
     type GroupHeaderItem,
@@ -158,7 +155,9 @@
 
   function openGroupPage() {
     menuPage = "group";
-    focusMenuRow("[data-group-choice], [data-group-parent], [data-group-new]");
+    // The picker is a deferred chunk: until its rows land, the menu itself holds
+    // focus, so Escape and ArrowLeft still back out. The picker takes it on mount.
+    menuEl?.focus();
   }
 
   function closeGroupPage() {
@@ -249,16 +248,6 @@
     if (next !== null && normalizeGroupName(next) !== null) {
       repoStore.setTabGroup(tabId, next);
     }
-  }
-
-  async function promptRenameGroup(group: string) {
-    closeGroupMenu();
-    await renameGroupPrompt(group);
-  }
-
-  async function confirmCloseGroup(group: string, count: number) {
-    closeGroupMenu();
-    await closeGroupConfirm(group, count);
   }
 
   async function confirmCloseOtherGroups(keepGroup: string) {
@@ -375,6 +364,7 @@
             onback: closeGroupPage,
             onpick: (group: string | null) => { repoStore.setTabGroup(tab.id, group); closeMenu(); },
             onnew: () => { const id = tab.id; closeMenu(); void promptNewGroup(id); },
+            onready: () => focusMenuRow("[data-group-choice], [data-group-parent], [data-group-new]"),
           }}
         />
       {:else}
@@ -626,6 +616,7 @@
         onclick={() => {
           const g = groupHeader.group;
           closeGroupMenu();
+          closeGroupMenu();
           void promptRenameGroup(g);
         }}
       >
@@ -675,6 +666,7 @@
         onclick={() => {
           const g = groupHeader.group;
           const count = groupHeader.tabCount;
+          closeGroupMenu();
           closeGroupMenu();
           void confirmCloseGroup(g, count);
         }}

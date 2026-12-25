@@ -394,12 +394,10 @@ fn an_answer_outside_the_known_types_changes_nothing() {
     let before = low_confidence(true);
     let mut draft = before.clone();
     let consulted = consult_with(ANSWER_WIP, &mut draft);
-    // A choice outside the request's own options is not an answer at all.
+    // Not one of the options that were asked about, so not an answer at all.
     assert_eq!(
         consulted.outcome,
-        Outcome::Unavailable {
-            reason: UnavailableReason::ReplyUnparseable
-        }
+        unavailable(UnavailableReason::ReplyUnparseable)
     );
     assert_eq!(consulted.prefilled, None);
     assert_eq!(draft, before);
@@ -1824,6 +1822,8 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
             number: 77,
             verdict: crate::github::PrReviewVerdict::Approve,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         },
     );
     assert_eq!(appended, Some(Appended::Written));
@@ -1836,6 +1836,8 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
             number: 77,
             verdict: crate::github::PrReviewVerdict::Comment,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         },
     );
     assert_eq!(second, None);
@@ -2066,12 +2068,13 @@ fn pr_triage_batch_records_completed_items_skips_budget_exhausted_and_pairs_with
         merge_method: crate::github::orchestrate::PrMergeMethod::Squash,
         delete_branch: true,
         locked_branches: vec![],
+        ..Default::default()
     })
     .expect("plan dry run");
     assert_eq!(plan.ready_to_merge, 1);
     assert_eq!(plan.duplicate_closures, 1);
 
-    let receipt = format!("approved {}", &plan.plan_hash[..12]);
+    let receipt = format!("approved {}", plan.plan_hash);
     let exec_req = PrExecuteRequest {
         repo_path: repo_str.to_string(),
         base_ref: Some("main".to_string()),
@@ -2266,7 +2269,7 @@ fn pr_triage_disabled_between_triage_and_merge_consumes_stale_entry_without_writ
         super::record::now_epoch_secs(),
     );
     assert_eq!(after_reenable, None);
-    // The pending index lives outside the store, so nothing created the store at all.
+    // The pending index lives elsewhere, so nothing at all made the store's folder.
     assert!(!store_dir.exists(), "zero jsonl lines written");
 }
 
@@ -2305,8 +2308,8 @@ fn pr_triage_corrupt_pending_index_recovers_without_failing_actions() {
     let pending = store.pending_index();
 
     // Corrupt the pending index file on disk.
-    let index_path = pending.index_path();
-    std::fs::create_dir_all(index_path.parent().expect("index dir")).expect("mkdir index dir");
+    std::fs::create_dir_all(pending.index_path().parent().expect("index dir"))
+        .expect("mkdir pending");
     std::fs::write(pending.index_path(), b"{{corrupt-json").expect("corrupt index");
 
     // Observing an action returns None without panicking and resets the corrupt file.
@@ -2630,6 +2633,8 @@ fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_g
         number: 42,
         verdict: crate::github::PrReviewVerdict::Approve,
         body: "secret review body with ghp_0123456789abcdefghijklmnopqrstuvwxyzA".to_string(),
+        commit_id: None,
+        comments: Vec::new(),
     };
     let review_appended = super::pr_triage::observe_pr_action(
         Some(&store),

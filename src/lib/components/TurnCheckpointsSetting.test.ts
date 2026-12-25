@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import TurnCheckpointsSetting from "./TurnCheckpointsSetting.svelte";
+import { turnCheckpointCaptureAvailability } from "../ui/platformCopy";
 
 const source = readFileSync(new URL("./TurnCheckpointsSetting.svelte", import.meta.url), "utf8");
 
@@ -18,6 +19,7 @@ describe("TurnCheckpointsSetting", () => {
     expect(source).toContain("saveTurnCheckpointSettings");
     // The platform note's wording is owned by src/lib/ui/platformCopy.ts.
     expect(source).toContain("turnCheckpointCaptureAvailability");
+    expect(turnCheckpointCaptureAvailability("linux")).toContain("macOS only");
   });
 
   it("renders off-by-default toggle with turn checkpoint description", () => {

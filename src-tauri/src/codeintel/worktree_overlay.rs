@@ -949,6 +949,12 @@ pub(super) fn collect_worktree_deltas(
         }
     }
 
+    Ok(bounded_deltas(map))
+}
+
+/// Leaves out Waylode's own state and keeps at most `MAX_OVERLAY_DIRTY_FILES`
+/// paths, saying whether any were cut.
+fn bounded_deltas(mut map: HashMap<String, DeltaKind>) -> (Vec<(String, DeltaKind)>, bool) {
     map.retain(|path, _| {
         !devmap_query::paths::STATE_DIR_NAMES
             .iter()
@@ -963,7 +969,7 @@ pub(super) fn collect_worktree_deltas(
     if truncated {
         sorted.truncate(MAX_OVERLAY_DIRTY_FILES);
     }
-    Ok((sorted, truncated))
+    (sorted, truncated)
 }
 
 struct CsrDigestLookup {
@@ -1041,38 +1047,6 @@ impl CsrDigestLookup {
     }
 }
 
-/// Parses unified-0 diff hunks for the worktree relative to `base_head_sha` (or `HEAD`)
-/// using [`dc_regress::change::parse_diff`] so dirty CSR nodes can be scoped to
-/// diff-touched line ranges instead of whole files.
-fn collect_worktree_diff_changes(
-    repo: &Path,
-    base_head_sha: Option<&str>,
-) -> Option<std::collections::BTreeMap<String, dc_regress::change::FileChange>> {
-    let base_ref = base_head_sha.filter(|s| !s.is_empty()).unwrap_or("HEAD");
-    let run = git_captured(
-        repo,
-        &[
-            "diff",
-            "--unified=0",
-            "--no-color",
-            "--no-ext-diff",
-            base_ref,
-            "--",
-        ],
-    )
-    .ok()?;
-    if run.status_code != 0 || run.incomplete.is_some() {
-        return None;
-    }
-    let diff_text = std::str::from_utf8(&run.stdout).ok()?;
-    let change_set = dc_regress::change::parse_diff(diff_text).ok()?;
-    let mut by_path = std::collections::BTreeMap::new();
-    for fc in change_set.files {
-        by_path.insert(fc.path.clone(), fc);
-    }
-    Some(by_path)
-}
-
 /// Maps diff-touched 1-based line ranges to overlapping indexed symbols using
 /// [`devmap_extract::model::LineIndex`]. Returns `None` when the file has no
 /// non-file indexed symbols so the caller can fall back to whole-file attribution.
@@ -1121,7 +1095,7 @@ pub(super) fn read_bounded_file(path: &Path, cap: u64) -> Result<Option<Vec<u8>>
             )))
         }
     };
-    if !meta.file_type().is_file() || meta.len() > cap {
+    if !meta.file_type().is_file() || meta.len() > cap || crate::fs_entry::is_database_path(path) {
         return Ok(None);
     }
     let mut file = fs::File::open(path)
@@ -2108,8 +2082,37 @@ pub fn compute_worktree_dirty_nodes_readonly(
     let diff_changes = if deltas.is_empty() {
         None
     } else {
-        collect_worktree_diff_changes(&repo, base_head_sha.as_deref())
+        super::collect_worktree_diff_changes(&repo, base_head_sha.as_deref()).ok()
     };
+    seed_dirty_nodes(
+        deltas,
+        diff_changes.as_ref(),
+        store,
+        &csr_lookup,
+        |rel_path| {
+            read_bounded_file(&repo.join(rel_path), MAX_OVERLAY_FILE_BYTES)
+                .ok()
+                .flatten()
+        },
+        &mut dirty,
+    );
+    Ok(DirtyNodeScan {
+        dirty_nodes: dirty,
+        truncated,
+    })
+}
+
+/// Adds the graph nodes each changed file touches to `dirty`: only the symbols
+/// its changed lines overlap where they are known, else every symbol of the
+/// file. `read` gives a modified file's new content.
+fn seed_dirty_nodes(
+    deltas: Vec<(String, DeltaKind)>,
+    diff_changes: Option<&std::collections::BTreeMap<String, dc_regress::change::FileChange>>,
+    store: &Store,
+    csr_lookup: &CsrDigestLookup,
+    mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+    dirty: &mut devmap_query::RoaringBitmap,
+) {
     for (rel_path, kind) in deltas {
         let indexed_rows: Vec<devmap_store::StoredSymbol> = store
             .latest_symbols_for_file(&rel_path)
@@ -2120,17 +2123,13 @@ pub fn compute_worktree_dirty_nodes_readonly(
 
         let hunk_attributed = if kind == DeltaKind::Modified {
             diff_changes
-                .as_ref()
                 .and_then(|map| map.get(&rel_path))
                 .filter(|fc| {
                     matches!(fc.status, dc_regress::change::ChangeStatus::Modified)
                         && !fc.ranges.is_empty()
                 })
                 .and_then(|fc| {
-                    let full_path = repo.join(&rel_path);
-                    let bytes = read_bounded_file(&full_path, MAX_OVERLAY_FILE_BYTES)
-                        .ok()
-                        .flatten()?;
+                    let bytes = read(&rel_path)?;
                     let text = std::str::from_utf8(&bytes).ok()?;
                     hunk_overlapping_symbol_names(text, &indexed_rows, &fc.ranges)
                 })
@@ -2155,6 +2154,79 @@ pub fn compute_worktree_dirty_nodes_readonly(
             }
         }
     }
+}
+
+/// What `commit` changes, as graph nodes of `anchor`'s index: the scan
+/// [`compute_worktree_dirty_nodes_readonly`] makes of a clean checkout of
+/// `commit` that has no index of its own, made from the object store alone.
+///
+/// An error where nothing can be compared (the index records no commit), so
+/// that it is not read as a commit that touches nothing.
+pub(crate) fn compute_ref_dirty_nodes(
+    anchor: &Path,
+    commit: &str,
+) -> Result<DirtyNodeScan, CommandError> {
+    if !crate::engine::git_writer::is_full_oid(commit) {
+        return Err(CommandError::from(format!("not a commit id: {commit:?}")));
+    }
+    let repo = crate::engine::validate_repo_git_safe(&anchor.to_string_lossy())?;
+    refuse_legacy_base_store_ref(&repo)?;
+    // This reads local objects only, so a partial clone is refused.
+    crate::engine::object_quarantine::refuse_partial_clone(&repo)?;
+    let store = super::open_local_indexed_store(&repo)?;
+    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
+        return Err(CommandError::from(
+            "the index has no call graph to compare with",
+        ));
+    };
+    let Some(base) = store
+        .latest_generation_head_sha()
+        .ok()
+        .flatten()
+        .filter(|sha| crate::engine::git_writer::is_full_oid(sha))
+    else {
+        return Err(CommandError::from(
+            "the index records no commit, so what this ref changes is unknown",
+        ));
+    };
+
+    let run = git_captured(&repo, &["diff", "--name-status", "-z", &base, commit, "--"])?;
+    if run.status_code != 0 {
+        return Err(CommandError::from(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )));
+    }
+    let run = run.require_complete("git diff --name-status")?;
+    let (deltas, truncated) = bounded_deltas(
+        parse_nul_diff_name_status(&run.stdout)
+            .into_iter()
+            .collect(),
+    );
+    let diff_changes = if deltas.is_empty() {
+        None
+    } else {
+        super::collect_commit_diff_changes(&repo, &base, commit).ok()
+    };
+
+    let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
+    let mut dirty = devmap_query::RoaringBitmap::new();
+    seed_dirty_nodes(
+        deltas,
+        diff_changes.as_ref(),
+        &store,
+        &csr_lookup,
+        |rel_path| {
+            let spec = format!("{commit}:{rel_path}");
+            let cap = usize::try_from(MAX_OVERLAY_FILE_BYTES).unwrap_or(usize::MAX);
+            match crate::engine::git_cli::git_bytes_capped(&repo, &["cat-file", "blob", &spec], cap)
+            {
+                Ok((bytes, None)) => Some(bytes),
+                _ => None,
+            }
+        },
+        &mut dirty,
+    );
     Ok(DirtyNodeScan {
         dirty_nodes: dirty,
         truncated,
@@ -2224,6 +2296,17 @@ mod tests {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn a_database_is_not_read_for_the_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, read) in [("a.rs", true), ("state.sqlite", false), ("a.db-wal", false)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            let bytes = read_bounded_file(&path, 10).unwrap();
+            assert_eq!(bytes.is_some(), read, "{name}");
+        }
     }
 
     #[test]

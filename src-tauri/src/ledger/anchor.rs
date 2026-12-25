@@ -14,8 +14,11 @@
 //! # Identity
 //!
 //! A repository is identified by what lives in its common dir, never by where
-//! it sits: its **root commit oids** (all of them, over every ref) and its
-//! **configured remotes** (normalised, credentials stripped). The identity is
+//! it sits: its **root commit oids** and its **configured remotes** (normalised,
+//! credentials stripped). The roots recorded are those of the repository's own
+//! history: a root that only the stash list or a ref Waylode keeps for itself
+//! ([`TRANSIENT_REFS`]) leads to is left out, because it goes away when the
+//! stash or the ref does. The identity is
 //! written into the ledger as an append-only record ([`ANCHOR`], and
 //! [`REANCHOR`] when the path changed) while the ledger is at home, because a
 //! ledger that never recorded who it belongs to cannot be told apart from one
@@ -36,10 +39,13 @@
 //! ([`settle`]):
 //!
 //! 1. the ledger carries an identity record, and this repository's identity can
-//!    be read (a repository with no commit has no root and is refused);
-//! 2. every recorded root commit is still a root of this repository
-//!    (`recorded ⊆ current`: new roots may appear, a rewritten root is a
-//!    different repository);
+//!    be read (a repository with no history of its own has no root and is
+//!    refused, and no record is ever written for it);
+//! 2. every recorded root commit is still a root of this repository, over every
+//!    ref (`recorded ⊆ current`: new roots may appear, a rewritten root is a
+//!    different repository). An older version also recorded the transient
+//!    roots; such a record holds while they are there and is written again
+//!    without them at home;
 //! 3. the remotes do not contradict: when both sides name any, they share at
 //!    least one (a remote added after the move is fine, a fork that points
 //!    `origin` elsewhere is not);
@@ -135,7 +141,15 @@ const ADOPT: &str = "ledger.adopt";
 /// What a site refusal tells the person to do. The words are the label of the
 /// action in the Activity history panel (`ADOPT_LEDGER_LABEL`).
 pub(crate) const ADOPT_HINT: &str = "If this checkout is the repository that was moved or copied here, use \"Adopt this ledger\" in Activity history to keep recording into it.";
-/// Bound on the one `git rev-list` that reads the roots.
+/// What a refusal over a missing root tells the person to do. At its earlier
+/// path the ledger is at home, and is given the roots the repository has now.
+/// Waylode is quit first because [`settle`] reads the roots of a place it has
+/// settled only once while it runs.
+const ROOTS_HINT: &str = "If this repository was moved here, quit Waylode, move it back to where it was, start Waylode and open it there, then quit Waylode and move it again.";
+/// The refs whose commits are no lasting part of a repository, as patterns for
+/// `git rev-list --exclude`: the stash list and what Waylode keeps for itself.
+const TRANSIENT_REFS: [&str; 3] = ["refs/stash", "refs/gitpulse/*", "refs/waylode/*"];
+/// Bound on each `git rev-list` that reads roots.
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What a repository is, independent of where it is.
@@ -145,24 +159,51 @@ pub(crate) struct Identity {
     pub remotes: BTreeSet<String>,
 }
 
-impl Identity {
-    /// The identity of the trusted repository at `repo_path`. `Err` for one
-    /// that is untrusted, unreadable, or has no commit (and so no root).
-    fn read(repo_path: &str) -> Result<Identity, CommandError> {
-        use crate::engine::git_cli;
-        let repo = git_cli::validate_repo(repo_path)?;
-        let roots: BTreeSet<String> = git_cli::git_text_with_timeout(
-            &repo,
-            &["rev-list", "--max-parents=0", "--all"],
-            READ_TIMEOUT,
-        )?
+/// The arguments that make `rev-list` walk every ref but [`TRANSIENT_REFS`].
+/// `--exclude` counts for the next `--all` only.
+fn lasting_refs() -> Vec<String> {
+    TRANSIENT_REFS
+        .iter()
+        .map(|pattern| format!("--exclude={pattern}"))
+        .chain(["--all".to_string()])
+        .collect()
+}
+
+/// The commits without a parent among those `revisions` selects.
+fn roots_of(repo: &Path, revisions: &[String]) -> Result<BTreeSet<String>, CommandError> {
+    let mut args = vec!["rev-list", "--max-parents=0"];
+    args.extend(revisions.iter().map(String::as_str));
+    let listed = crate::engine::git_cli::git_text_with_timeout(repo, &args, READ_TIMEOUT)?;
+    Ok(listed
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_string)
-        .collect();
+        .collect())
+}
+
+/// The roots only [`TRANSIENT_REFS`] lead to: with [`Identity::read`]'s, every
+/// root of the repository.
+fn transient_roots(repo_path: &str) -> Result<BTreeSet<String>, CommandError> {
+    let repo = crate::engine::git_cli::validate_repo(repo_path)?;
+    let mut revisions = vec!["--all".to_string(), "--not".to_string()];
+    revisions.extend(lasting_refs());
+    roots_of(&repo, &revisions)
+}
+
+impl Identity {
+    /// The identity to record for the trusted repository at `repo_path`. `Err`
+    /// for one that is untrusted, unreadable, or has no root commit of its own:
+    /// an identity without a root is never made, so none is ever recorded.
+    fn read(repo_path: &str) -> Result<Identity, CommandError> {
+        use crate::engine::git_cli;
+        let repo = git_cli::validate_repo(repo_path)?;
+        let roots = roots_of(&repo, &lasting_refs())?;
         if roots.is_empty() {
-            return Err("the repository has no commit, so no root commit to identify it by".into());
+            return Err(
+                "the repository has no commit of its own, so no root commit to identify it by"
+                    .into(),
+            );
         }
         let config = git_cli::git_text(&repo, &["config", "--local", "--list"])?;
         Ok(Identity {
@@ -329,16 +370,34 @@ struct Recorded {
 
 /// What this process reads of the repository before it touches the ledger.
 struct Observed {
+    /// What is recorded about the repository.
     identity: Result<Identity, CommandError>,
+    /// The roots it also has and that are never recorded ([`transient_roots`]).
+    transient: BTreeSet<String>,
     site: Option<Site>,
 }
 
 impl Observed {
     fn read(repo_path: &str) -> Observed {
+        let read = Identity::read(repo_path)
+            .and_then(|identity| Ok((identity, transient_roots(repo_path)?)));
+        let (identity, transient) = match read {
+            Ok((identity, transient)) => (Ok(identity), transient),
+            Err(e) => (Err(e), BTreeSet::new()),
+        };
         Observed {
-            identity: Identity::read(repo_path),
+            identity,
+            transient,
             site: site_of(Path::new(&canonical_repo(repo_path))),
         }
+    }
+
+    /// `identity` with every root of the repository: what a record is compared
+    /// with, since an older one may name a transient root.
+    fn with_every_root(&self, identity: &Identity) -> Identity {
+        let mut whole = identity.clone();
+        whole.roots.extend(self.transient.iter().cloned());
+        whole
     }
 }
 
@@ -505,9 +564,9 @@ fn same_repository(recorded: &Identity, current: &Identity) -> Result<(), String
         return Err("the recorded identity names no root commit".into());
     }
     if !recorded.roots.is_subset(&current.roots) {
-        return Err(
-            "a root commit the ledger was recorded under is not a root of this repository".into(),
-        );
+        return Err(format!(
+            "a root commit the ledger was recorded under is not a root of this repository. {ROOTS_HINT}"
+        ));
     }
     if !recorded.remotes.is_empty()
         && !current.remotes.is_empty()
@@ -1203,7 +1262,7 @@ fn reconcile(
             "it records no repository identity, so a moved or copied repository cannot be told from a foreign one",
         )
     })?;
-    same_repository(&recorded.identity, identity).map_err(mismatch)?;
+    same_repository(&recorded.identity, &seen.with_every_root(identity)).map_err(mismatch)?;
     let anchored = recorded.binding.as_ref().and_then(|b| b.site.as_ref());
     if let (false, Some(anchored)) = (mode.waives_site(), anchored) {
         match &seen.site {
@@ -1439,6 +1498,7 @@ mod tests {
     fn seen(recorded: &Identity) -> Observed {
         Observed {
             identity: Ok(recorded.clone()),
+            transient: BTreeSet::new(),
             site: None,
         }
     }
@@ -1978,6 +2038,7 @@ mod tests {
     fn observed_at(site: Option<Site>) -> Observed {
         Observed {
             identity: Ok(identity(&["r1"], &[])),
+            transient: BTreeSet::new(),
             site,
         }
     }
@@ -2082,6 +2143,7 @@ mod tests {
 
             let grown = Observed {
                 identity: Ok(identity(&["r1", "r2"], &[])),
+                transient: BTreeSet::new(),
                 site: None,
             };
             judge(conn, &repo, &grown, &prober).unwrap();
@@ -2621,6 +2683,7 @@ mod tests {
             old_binary_anchor(conn, &repo, &identity(&["r1", "r2"], &[]));
             let grown = Observed {
                 identity: Ok(identity(&["r1", "r2"], &[])),
+                transient: BTreeSet::new(),
                 site: Some(Site::new(1, 2)),
             };
             judge(conn, &repo, &grown, &real_prober()).unwrap();
@@ -2643,6 +2706,7 @@ mod tests {
             row_of(conn, &gone("/gone"));
             let copy = Observed {
                 identity: Ok(identity(&["r1"], &["h:a/b"])),
+                transient: BTreeSet::new(),
                 site: Some(Site::new(1, 99)),
             };
             let out = judge(conn, &repo, &copy, &real_prober());
@@ -2835,6 +2899,190 @@ mod tests {
         mover();
         crate::test_support::trust_repo(&crate::engine::process::canonicalize_plain(new).unwrap());
         (before, settle(&new.to_string_lossy()))
+    }
+
+    /// Points `refname` at a new commit without a parent, and returns it.
+    fn root_at(repo: &str, refname: &str) -> String {
+        let root = Path::new(repo);
+        let tree = crate::test_support::git_stdout(root, &["write-tree"]);
+        let commit =
+            crate::test_support::git_stdout(root, &["commit-tree", tree.trim(), "-m", refname]);
+        let commit = commit.trim().to_string();
+        crate::test_support::git_in(root, &["update-ref", refname, &commit]);
+        commit
+    }
+
+    /// Stashes one untracked file, which git keeps in a commit without a parent.
+    fn stash_untracked(repo: &str) {
+        let root = Path::new(repo);
+        std::fs::write(root.join("new.txt"), "new").unwrap();
+        crate::test_support::git_in(root, &["stash", "push", "-u", "-q", "--", "new.txt"]);
+    }
+
+    fn drop_stash(repo: &str) {
+        crate::test_support::git_in(Path::new(repo), &["stash", "drop", "-q"]);
+    }
+
+    fn all_roots(repo: &str) -> BTreeSet<String> {
+        crate::test_support::git_stdout(Path::new(repo), &["rev-list", "--max-parents=0", "--all"])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn recorded_roots(repo: &str) -> Option<BTreeSet<String>> {
+        super::super::with_conn(repo, latest_identity)
+            .unwrap()
+            .map(|recorded| recorded.identity.roots)
+    }
+
+    /// The record an older version leaves: every root, the transient ones too.
+    fn record_every_root(repo: &str) {
+        let mut every = Identity::read(repo).unwrap();
+        every.roots = all_roots(repo);
+        super::super::with_conn(repo, |conn| {
+            old_binary_anchor(conn, repo, &every);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Renames the directory of a repository while Waylode is closed.
+    fn move_closed(from: &str, to: &str) {
+        super::super::tests_support::reset_registry_for(from);
+        forget(from);
+        std::fs::rename(from, to).unwrap();
+        forget(to);
+        crate::test_support::trust_repo(Path::new(to));
+    }
+
+    /// A settled repository, a free place beside it to move it to, and the
+    /// spelling its rows name it by.
+    fn repo_and_new_place() -> (tempfile::TempDir, String, String, String) {
+        let (dir, parent) = home();
+        let place = |name: &str| Path::new(&parent).join(name).to_string_lossy().into_owned();
+        let (old, new) = (place("old"), place("new"));
+        let stored = real_repo_at(Path::new(&old));
+        (dir, old, new, stored)
+    }
+
+    #[test]
+    fn only_the_roots_of_a_repositorys_own_history_are_recorded() {
+        let (_dir, repo, _, _) = repo_and_new_place();
+        let own = all_roots(&repo);
+        assert_eq!(own.len(), 1);
+        let kept: BTreeSet<String> = [
+            root_at(&repo, "refs/gitpulse/turns/a/1"),
+            root_at(&repo, "refs/waylode/pr/7/head"),
+        ]
+        .into();
+        stash_untracked(&repo);
+        assert_eq!(all_roots(&repo).len(), 4);
+        let seen = Observed::read(&repo);
+        let identity = seen.identity.as_ref().unwrap();
+        assert_eq!(identity.roots, own);
+        assert!(seen.transient.is_superset(&kept));
+        assert_eq!(seen.with_every_root(identity).roots, all_roots(&repo));
+
+        // A root a branch leads to as well belongs to the history.
+        let shared = kept.first().unwrap();
+        crate::test_support::git_in(Path::new(&repo), &["branch", "also", shared]);
+        let orphan = root_at(&repo, "refs/heads/orphan");
+        let grown = Identity::read(&repo).unwrap().roots;
+        let mut expected = own;
+        expected.extend([shared.clone(), orphan]);
+        assert_eq!(grown, expected);
+    }
+
+    #[test]
+    fn a_stash_dropped_before_a_move_does_not_cost_the_ledger() {
+        let (_dir, old, new, stored) = repo_and_new_place();
+        let own = recorded_roots(&old).unwrap();
+        stash_untracked(&old);
+        forget(&old);
+        assert_eq!(settle(&old).unwrap(), None);
+        assert_eq!(recorded_roots(&old).unwrap(), own);
+        drop_stash(&old);
+        move_closed(&old, &new);
+        assert_eq!(settle(&new).unwrap(), Some(vec![stored]));
+    }
+
+    #[test]
+    fn an_older_record_holds_while_its_stash_is_there_and_is_renewed_without_it() {
+        let (_dir, old, new, stored) = repo_and_new_place();
+        let own = recorded_roots(&old).unwrap();
+        stash_untracked(&old);
+        record_every_root(&old);
+        assert_eq!(recorded_roots(&old).unwrap().len(), 2);
+        move_closed(&old, &new);
+        assert_eq!(settle(&new).unwrap(), Some(vec![stored]));
+        assert_eq!(recorded_roots(&new).unwrap(), own);
+    }
+
+    #[test]
+    fn an_older_record_whose_stash_is_gone_is_refused_and_heals_at_its_old_place() {
+        let (_dir, old, new, stored) = repo_and_new_place();
+        let own = recorded_roots(&old).unwrap();
+        stash_untracked(&old);
+        record_every_root(&old);
+        drop_stash(&old);
+        move_closed(&old, &new);
+        let refused = settle(&new).unwrap_err();
+        assert_eq!(refused.code, "repository_mismatch");
+        assert!(refused.message.contains(ROOTS_HINT), "{refused:?}");
+
+        // What the refusal says to do.
+        move_closed(&new, &old);
+        assert_eq!(settle(&old).unwrap(), None);
+        assert_eq!(recorded_roots(&old).unwrap(), own);
+        move_closed(&old, &new);
+        assert_eq!(settle(&new).unwrap(), Some(vec![stored]));
+    }
+
+    #[test]
+    fn a_missing_root_of_the_history_still_refuses() {
+        let (_dir, old, new, _) = repo_and_new_place();
+        root_at(&old, "refs/heads/orphan");
+        forget(&old);
+        settle(&old).unwrap();
+        assert_eq!(recorded_roots(&old).unwrap().len(), 2);
+        crate::test_support::git_in(Path::new(&old), &["branch", "-q", "-D", "orphan"]);
+        move_closed(&old, &new);
+        let refused = settle(&new).unwrap_err();
+        assert_eq!(refused.code, "repository_mismatch");
+        assert!(refused.message.contains("a root commit"), "{refused:?}");
+    }
+
+    /// A list without a root would hold for every repository. None is recorded
+    /// for one whose only commits are transient, and such a ledger vouches for
+    /// nothing.
+    #[test]
+    fn a_repository_with_only_transient_roots_is_unknown_and_records_nothing() {
+        let (_dir, repo) = home();
+        crate::test_support::git_in(Path::new(&repo), &["init", "-b", "main"]);
+        root_at(&repo, "refs/gitpulse/turns/a/1");
+        root_at(&repo, "refs/waylode/pr/7/head");
+        root_at(&repo, "refs/stash");
+        assert_eq!(all_roots(&repo).len(), 3);
+        assert!(Identity::read(&repo).is_err());
+        assert_eq!(settle(&repo).unwrap(), None);
+        assert_eq!(recorded_roots(&repo), None);
+
+        super::super::with_conn(&repo, |conn| {
+            row_of(conn, &gone("/gone/other"));
+            Ok(())
+        })
+        .unwrap();
+        forget(&repo);
+        let refused = settle(&repo).unwrap_err();
+        assert_eq!(refused.code, "repository_mismatch");
+        assert!(refused.message.contains("could not be read"), "{refused:?}");
+        assert_eq!(recorded_roots(&repo), None);
+
+        // And a list that is empty all the same holds for no repository.
+        let nothing = identity(&[], &[]);
+        assert!(same_repository(&nothing, &identity(&["r1"], &[])).is_err());
+        assert!(same_repository(&nothing, &nothing).is_err());
     }
 
     #[test]

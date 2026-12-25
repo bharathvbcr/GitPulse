@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "./popover";
+import { POPOVER_PAGE, popover, popoverExit, restoreFocusTo, type PopoverOptions } from "./popover";
 
 /**
  * A window that remembers exactly which listeners are attached, on which
@@ -220,6 +221,85 @@ describe("popover dismissal", () => {
       win.dispatch("resize", {});
     }
     expect(seen).toEqual(["scroll", "resize", "scroll", "resize", "scroll", "resize", "scroll", "resize"]);
+    handle.destroy();
+  });
+
+  it("closes on a scroll only of what holds its anchor element", () => {
+    // The anchor moving out from under the panel is the reason a scroll
+    // dismisses, and only a scroller holding the anchor can move it. The
+    // terminal pill's hover menu was closed, before anything in it had focus,
+    // by the dock's tab strip scrolling a tab into view: a scroller that does
+    // not contain the pill (harness G5b, Chrome, 12-07).
+    const win = fakeWindow();
+    const anchor = anchorElement({ left: 40, bottom: 30, top: 8 });
+    const unrelated = { nodeType: 1, contains: (other: unknown) => other === unrelated };
+    const holder = { nodeType: 1, contains: (other: unknown) => other === holder || other === anchor };
+    const doc = { nodeType: 9, contains: (other: unknown) => other === anchor || other === holder || other === unrelated };
+    const { seen, options } = dismissals({
+      anchor: { kind: "element", element: anchor, gap: 6 },
+      dismiss: { scroll: true },
+    });
+    const handle = popover(fakeNode(), options as PopoverOptions);
+    win.dispatch("scroll", { target: unrelated }, true);
+    expect(seen).toEqual([]);
+    win.dispatch("scroll", { target: holder }, true);
+    expect(seen).toEqual(["scroll"]);
+    win.dispatch("scroll", { target: doc }, true);
+    expect(seen).toEqual(["scroll", "scroll"]);
+    // A target that is not a node (the window itself) cannot be judged: it closes.
+    win.dispatch("scroll", { target: win }, true);
+    expect(seen).toEqual(["scroll", "scroll", "scroll"]);
+    handle.destroy();
+  });
+
+  it("closes on any outside scroll once its anchor element has left the document", () => {
+    const win = fakeWindow();
+    const anchor = Object.assign(anchorElement({ left: 40, bottom: 30, top: 8 }), { isConnected: false });
+    const unrelated = { nodeType: 1, contains: () => false };
+    const { seen, options } = dismissals({ anchor: { kind: "element", element: anchor, gap: 6 }, dismiss: { scroll: true } });
+    const handle = popover(fakeNode(), options as PopoverOptions);
+    win.dispatch("scroll", { target: unrelated }, true);
+    expect(seen).toEqual(["scroll"]);
+    handle.destroy();
+  });
+
+  it("closes on any outside scroll while its anchor element is missing", () => {
+    // Nothing to test containment against, so it cannot rule the scroll out.
+    for (const element of [null, undefined]) {
+      const win = fakeWindow();
+      const unrelated = { nodeType: 1, contains: () => false };
+      const { seen, options } = dismissals({ anchor: { kind: "element", element, gap: 6 }, dismiss: { scroll: true } });
+      const handle = popover(fakeNode(), options as PopoverOptions);
+      win.dispatch("scroll", { target: unrelated }, true);
+      expect(seen).toEqual(["scroll"]);
+      handle.destroy();
+    }
+  });
+
+  it("judges a scroll against the anchor element an update swapped in", () => {
+    const win = fakeWindow();
+    const first = anchorElement({ left: 40, bottom: 30, top: 8 });
+    const second = anchorElement({ left: 80, bottom: 30, top: 8 });
+    const holdsFirst = { nodeType: 1, contains: (other: unknown) => other === first };
+    const holdsSecond = { nodeType: 1, contains: (other: unknown) => other === second };
+    const { seen, options } = dismissals({ anchor: { kind: "element", element: first, gap: 6 }, dismiss: { scroll: true } });
+    const handle = popover(fakeNode(), options as PopoverOptions);
+    handle.update({ ...options, anchor: { kind: "element", element: second, gap: 6 } } as PopoverOptions);
+    win.dispatch("scroll", { target: holdsFirst }, true);
+    expect(seen).toEqual([]);
+    win.dispatch("scroll", { target: holdsSecond }, true);
+    expect(seen).toEqual(["scroll"]);
+    handle.destroy();
+  });
+
+  it("keeps closing a point-anchored panel on any outside scroll", () => {
+    // A point has no element to test: the content under it may have moved.
+    const win = fakeWindow();
+    const unrelated = { nodeType: 1, contains: () => false };
+    const { seen, options } = dismissals({ anchor: { kind: "point", x: 10, y: 10 }, dismiss: { scroll: true } });
+    const handle = popover(fakeNode(), options as PopoverOptions);
+    win.dispatch("scroll", { target: unrelated }, true);
+    expect(seen).toEqual(["scroll"]);
     handle.destroy();
   });
 
@@ -860,7 +940,7 @@ describe("popover menuKeyboard mode", () => {
     expect(escWhileExiting.preventDefault).not.toHaveBeenCalled();
     expect(onDismiss).not.toHaveBeenCalled();
 
-    // If Svelte aborts the outro and re-opens the same node, introstart re-enables keyboard handling.
+    // A two-way transition that reverses its outro says so with introstart.
     for (const h of nodeListeners.get("introstart") ?? []) h({} as Event);
     const downAfterReopen = keyEvent("ArrowDown");
     win.dispatch("keydown", downAfterReopen.event, true);
@@ -876,5 +956,89 @@ describe("popover menuKeyboard mode", () => {
     expect(a.focus).not.toHaveBeenCalled();
 
     handle.destroy();
+  });
+
+  it("listens again when the panel is reopened during its exit, which Svelte reports only by lifting inert", () => {
+    const win = fakeWindow();
+    const menu = fakeMenuNode(() => []);
+    const onDismiss = vi.fn();
+    const handle = popover(menu.node, { dismiss: { escape: "capture", pointer: "pointerdown" }, onDismiss });
+
+    // transitions.js `out()`: inert first, then the transition function.
+    menu.node.inert = true;
+    popoverExit(menu.node);
+    win.dispatch("keydown", keyEvent("Escape").event, true);
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    // `in()` on an `out:`-only transition: inert is restored and no event is dispatched.
+    menu.node.inert = false;
+    win.dispatch("keydown", keyEvent("Escape").event, true);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onDismiss).toHaveBeenLastCalledWith("escape");
+
+    // And the exit that follows silences it again.
+    menu.node.inert = true;
+    popoverExit(menu.node);
+    win.dispatch("keydown", keyEvent("Escape").event, true);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    handle.destroy();
+  });
+});
+
+describe("a popover of a page that is hidden", () => {
+  /** Observers that a test sets off, as a browser does when a box changes and once at the start. */
+  function observers() {
+    const live = new Map<object, { run: () => void; on: unknown }>();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly run: () => void) {}
+      observe(on: unknown) { live.set(this, { run: this.run, on }); }
+      disconnect() { live.delete(this); }
+    });
+    return { report: (on: unknown) => { for (const one of [...live.values()]) if (one.on === on) one.run(); }, count: () => live.size };
+  }
+  function pageWithMenu() {
+    const page = { boxes: 1, getClientRects: () => ({ length: page.boxes }) };
+    const parent = { closest: (selector: string) => (selector === "[data-popover-page]" ? page : null) };
+    return { page, node: Object.assign(fakeNode(), { parentElement: parent }) as unknown as MeasurableNode };
+  }
+
+  it("closes when the page loses its box, and not while it has one", () => {
+    fakeWindow();
+    const seen = observers(), { page, node } = pageWithMenu(), onDismiss = vi.fn();
+    const handle = popover(node, { onDismiss });
+    seen.report(page);
+    expect(onDismiss).not.toHaveBeenCalled();
+    page.boxes = 0;
+    seen.report(page);
+    expect(onDismiss.mock.calls).toEqual([["hidden"]]);
+    handle.destroy();
+    expect(seen.count()).toBe(0);
+  });
+
+  it("closes when it opens for a page that is hidden already, which WebKit's observer does not report", () => {
+    fakeWindow();
+    observers();
+    const frames: Array<() => void> = [];
+    Object.assign(window, { requestAnimationFrame: (run: () => void) => frames.push(run) });
+    const { page, node } = pageWithMenu(), onDismiss = vi.fn();
+    page.boxes = 0;
+    popover(node, { onDismiss });
+    expect(onDismiss, "a page that comes up in the same task keeps its menu").not.toHaveBeenCalled();
+    for (const run of frames) run();
+    expect(onDismiss.mock.calls).toEqual([["hidden"]]);
+  });
+
+  it("watches nothing for one outside every page", () => {
+    fakeWindow();
+    const seen = observers();
+    popover(fakeNode(), {});
+    expect(seen.count()).toBe(1);
+  });
+
+  it("has every page of the app marked that is hidden while another shows", () => {
+    const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
+    const hidden = app.match(/<div[^>]*class:hidden=\{(?:(?:\$interfaceStore\.)?globalSurface !== |!fleetOpen)[^\n]*/g) ?? [];
+    expect(hidden).toHaveLength(4);
+    for (const root of hidden) expect(root).toContain(POPOVER_PAGE);
   });
 });

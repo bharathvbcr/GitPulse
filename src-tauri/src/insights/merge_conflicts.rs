@@ -27,13 +27,19 @@ use crate::lru_map::LruMap;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Maximum number of `(oid_a, oid_b)` pairwise merge verdicts held in memory.
-const MERGE_VERDICT_CACHE_CAP: usize = 4096;
+/// Maximum number of `(oid_a, oid_b)` pairwise merge verdicts held in memory:
+/// two calls' worth, so a second repository does not push out the first.
+const MERGE_VERDICT_CACHE_CAP: usize = 2 * DEFAULT_FLEET_MERGE_PAIRS;
 
-/// Bounded, thread-safe LRU cache keyed by canonical `(min(oid_a, oid_b), max(oid_a, oid_b))`.
+/// Most conflicted paths a remembered verdict carries. A longer one is worked out
+/// again, so that the cache stays within some tens of megabytes.
+const MAX_CACHED_PATHS: usize = 50;
+
+/// Bounded, thread-safe LRU cache keyed by canonical `(min(oid_a, oid_b), max(oid_a, oid_b))`,
+/// the first prefixed with the digest of [`merge_settings`].
 /// Stores only deterministic `Clean` and `Conflict` outcomes; `Unknown` is never cached.
 static MERGE_VERDICT_CACHE: OnceLock<Mutex<LruMap<(String, String), MergeCandidate>>> =
     OnceLock::new();
@@ -42,16 +48,14 @@ static MERGE_VERDICT_CACHE: OnceLock<Mutex<LruMap<(String, String), MergeCandida
 static MERGE_TREE_EXECUTIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-fn merge_verdict_cache() -> &'static Mutex<LruMap<(String, String), MergeCandidate>> {
-    MERGE_VERDICT_CACHE.get_or_init(|| Mutex::new(LruMap::new(MERGE_VERDICT_CACHE_CAP)))
+/// Counts one git process or stream step that merged something.
+#[cfg(test)]
+pub(super) fn note_merge_tree_execution() {
+    MERGE_TREE_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn canonical_pair_key(oid_a: &str, oid_b: &str) -> (String, String) {
-    if oid_a <= oid_b {
-        (oid_a.to_string(), oid_b.to_string())
-    } else {
-        (oid_b.to_string(), oid_a.to_string())
-    }
+fn merge_verdict_cache() -> &'static Mutex<LruMap<(String, String), MergeCandidate>> {
+    MERGE_VERDICT_CACHE.get_or_init(|| Mutex::new(LruMap::new(MERGE_VERDICT_CACHE_CAP)))
 }
 
 fn cached_verdict(key: &(String, String)) -> Option<MergeCandidate> {
@@ -60,29 +64,42 @@ fn cached_verdict(key: &(String, String)) -> Option<MergeCandidate> {
 }
 
 fn store_cached_verdict(key: (String, String), verdict: &MergeCandidate) {
-    if matches!(
-        verdict,
-        MergeCandidate::Clean { .. } | MergeCandidate::Conflict { .. }
-    ) {
+    let keep = match verdict {
+        MergeCandidate::Clean { .. } => true,
+        MergeCandidate::Conflict { paths, .. } => paths.len() <= MAX_CACHED_PATHS,
+        MergeCandidate::Unknown { .. } => false,
+    };
+    if keep {
         if let Ok(mut guard) = merge_verdict_cache().lock() {
             guard.insert(key, verdict.clone());
         }
     }
 }
 
-/// Most candidate pairs one call merges by default (configurable via
-/// `fleet_limits.max_merge_pairs`). After the changed-file inverted-index
-/// pre-filter removes provably path-disjoint pairs relative to a verified common
-/// base, only overlapping or unfilterable pairs consume this budget; past this
-/// the call says so (`ok: false`, `truncated: true`) and reports the totals.
+/// Most pairs one call merges whole, for the reads that merge every pair they
+/// look at. Past this they say so and report the totals.
 pub const MAX_MERGE_PAIRS: usize = 1024;
+
+/// Default of `fleet_limits.max_merge_pairs`, the cap of this read: every pair
+/// of [`MAX_MERGE_WORKTREES`] checkouts. [`super::merge_matrix`] answers most of
+/// them without a merge each, so it is above what [`MAX_MERGE_PAIRS`] allows the
+/// reads that merge every pair.
+pub(crate) const DEFAULT_FLEET_MERGE_PAIRS: usize =
+    MAX_MERGE_WORKTREES * (MAX_MERGE_WORKTREES - 1) / 2;
+
+/// The reason given for a pair the clock left no time to begin.
+const NOT_TRIED: &str = "the deadline passed before a merge of this pair was begun";
+
+/// Most git streams one call merges whole pairs with at a time.
+const MERGE_STREAMS: usize = 4;
 
 /// Most worktrees one call considers by default (configurable via
 /// `fleet_limits.max_merge_worktrees`), aligned with the snapshot cap.
 pub(crate) const MAX_MERGE_WORKTREES: usize = 128;
 
-/// Wall-clock for the whole call, and for one pair's merge inside it.
+/// Wall-clock for the whole call.
 const TOTAL_BUDGET: Duration = Duration::from_secs(25);
+/// Wall-clock for one pair in the reads of committed divergence.
 const PAIR_BUDGET: Duration = Duration::from_secs(5);
 
 /// Cap per lane for `diff-tree --name-only` path sets used to pre-filter and
@@ -105,9 +122,8 @@ pub struct PairVerdict {
     pub b_path: String,
     pub a_head: String,
     pub b_head: String,
-    /// `state` is `clean` (the merged tree exists only in the quarantine that
-    /// has been deleted), `conflict` (with `paths` and `paths_total`) or
-    /// `unknown` (with `reason`).
+    /// `state` is `conflict` (with `paths` and `paths_total`) or `unknown` (with
+    /// `reason`).
     pub verdict: MergeCandidate,
 }
 
@@ -125,8 +141,11 @@ pub struct MergeConflicts {
     /// Pairs of those whose HEADs differ: the pairs a merge can say anything
     /// about.
     pub pairs_total: u32,
-    /// How many of those were merged via ODB `git merge-tree` (and are in `items`).
+    /// How many of those were looked at: `clean`, `conflict` and `unknown` add up
+    /// to it.
     pub pairs_checked: u32,
+    /// How many of `unknown` no merge was begun for: time ran out first.
+    pub not_tried: u32,
     /// Distinct-HEAD pairs proven path-disjoint relative to a verified common
     /// base commit and therefore skipped before ODB `git merge-tree`.
     pub disjoint_skipped: u32,
@@ -139,6 +158,10 @@ pub struct MergeConflicts {
     /// listing was cut at the worktree cap: `items` and the counts are a floor,
     /// not the whole.
     pub truncated: bool,
+    /// The pairs that conflict and the ones that are unknown, most important
+    /// first. Clean pairs are only counted: a hundred checkouts make thousands
+    /// of them. So a pair that is not here merges cleanly only if `truncated` is
+    /// false.
     pub items: Vec<PairVerdict>,
 }
 
@@ -150,6 +173,7 @@ impl MergeConflicts {
             worktrees: 0,
             pairs_total: 0,
             pairs_checked: 0,
+            not_tried: 0,
             disjoint_skipped: 0,
             same_head_pairs: 0,
             clean: 0,
@@ -192,13 +216,25 @@ pub(crate) fn merge_conflicts_within(
 }
 
 /// Discovers locally fetched PR refs (`refs/waylode/pr/*/head` and
-/// `refs/remotes/pr/*`) as optional read-only lanes for conflict radar scans.
+/// `refs/remotes/pr/*`) as optional read-only lanes for conflict radar scans:
+/// newest first, since a call considers only so many lanes, and without those
+/// the default branch already contains, here or as last fetched.
 fn discover_pr_ref_lanes(repo: &Path) -> Vec<WorktreeInfo> {
-    let Ok(pr_refs) = crate::github::orchestrate::discover_local_pr_refs(repo) else {
+    let default = default_base(repo);
+    let base = default.base.as_ref().map(|(_, oid)| oid.as_str());
+    let bases: Vec<&str> = base
+        .into_iter()
+        .chain(default.remote_head.as_deref())
+        .collect();
+    let found = crate::github::orchestrate::discover_unmerged_pr_refs(repo, &bases)
+        // A base that no longer resolves must not hide every PR.
+        .or_else(|_| crate::github::orchestrate::discover_local_pr_refs(repo));
+    let Ok(pr_refs) = found else {
         return Vec::new();
     };
     pr_refs
         .into_iter()
+        .rev()
         .map(|(pr_num, (ref_name, oid))| WorktreeInfo {
             path: ref_name.clone(),
             name: format!("pr-{pr_num}"),
@@ -219,8 +255,8 @@ fn discover_pr_ref_lanes(repo: &Path) -> Vec<WorktreeInfo> {
         .collect()
 }
 
-/// Computes pairwise committed merge conflicts across `lanes` inside `repo`
-/// using one [`ObjectQuarantine::open_stream`].
+/// Computes pairwise committed merge conflicts across `lanes` inside `repo`.
+/// The pairs left after the filter below go to [`verdicts`].
 ///
 /// Builds a changed-file inverted index from one batched `git diff-tree`
 /// relative to a verified common base commit (`git rev-list --parents`),
@@ -230,8 +266,7 @@ fn discover_pr_ref_lanes(repo: &Path) -> Vec<WorktreeInfo> {
 /// `(i, j)` tie-breaking, so likely-conflicting pairs consume `max_pairs` first.
 /// Lanes that exceed `MAX_DIFF_PATHS_PER_LANE`, do not share the verified
 /// common base (for example, stacked or rebased branches), or whose `diff-tree`
-/// fails/times out are conservatively marked unfilterable and checked via ODB
-/// `git merge-tree`. Skipped-due-to-cap pairs are never marked `Clean`;
+/// fails/times out are conservatively marked unfilterable and checked. Skipped-due-to-cap pairs are never marked `Clean`;
 /// `truncated` is set when `pairs_checked + disjoint_skipped < pairs_total` or
 /// `lanes.len() > max_merge_worktrees`.
 pub fn merge_conflicts_from_lanes(
@@ -299,42 +334,14 @@ pub fn merge_conflicts_from_lanes(
     }
 
     let selected: Vec<(usize, usize)> = pairs.into_iter().take(max_pairs).collect();
-    if !selected.is_empty() {
-        let mut stream: Option<Result<MergeTreeStream, String>> = None;
-        for (ai, bi) in selected {
-            let a = valid_lanes[ai];
-            let b = valid_lanes[bi];
-            let key = canonical_pair_key(&a.head, &b.head);
-            if Instant::now() < overall {
-                if let Some(cached) = cached_verdict(&key) {
-                    record_verdict(&mut out, a, b, cached);
-                    continue;
-                }
-            }
-            let stream_res = stream.get_or_insert_with(|| {
-                ObjectQuarantine::open_stream(repo, overall).map_err(|err| err.to_string())
-            });
-            let verdict = match stream_res {
-                Ok(active_stream) => {
-                    let pair_deadline = Instant::now()
-                        .checked_add(PAIR_BUDGET)
-                        .unwrap_or(overall)
-                        .min(overall);
-                    #[cfg(test)]
-                    MERGE_TREE_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let computed =
-                        active_stream.merge_candidate_until(&a.head, &b.head, pair_deadline);
-                    store_cached_verdict(key, &computed);
-                    computed
-                }
-                Err(reason) => MergeCandidate::Unknown {
-                    reason: reason.clone(),
-                },
-            };
-            record_verdict(&mut out, a, b, verdict);
-        }
+    let heads: Vec<(&str, &str)> = selected
+        .iter()
+        .map(|&(a, b)| (valid_lanes[a].head.as_str(), valid_lanes[b].head.as_str()))
+        .collect();
+    for (&(a, b), verdict) in selected.iter().zip(verdicts(repo, &heads, overall)) {
+        record_verdict(&mut out, valid_lanes[a], valid_lanes[b], verdict);
     }
-    out.pairs_checked = out.items.len() as u32;
+    out.pairs_checked = out.clean + out.conflict + out.unknown;
     let capped = (out.pairs_checked as usize) < candidate_total;
     out.truncated = capped || cut_listing;
     if capped {
@@ -377,14 +384,323 @@ pub fn merge_conflicts_from_lanes(
                 .join("; ")
         } else {
             format!(
-                "{} of {} pairs could not be merged (unknown): {}",
+                "{} of {} pairs could not be merged (unknown), {} of them never tried: {}",
                 out.unknown,
                 out.pairs_checked,
+                out.not_tried,
                 reasons.first().copied().unwrap_or_default()
             )
         };
     }
     out
+}
+
+/// The verdict of each pair of commit names, in order: from memory, then from
+/// [`super::merge_matrix`] when there are enough of them, then from git merging
+/// the pair whole.
+fn verdicts(repo: &Path, pairs: &[(&str, &str)], overall: Instant) -> Vec<MergeCandidate> {
+    // With nothing to vouch for what was remembered, nothing is recalled.
+    let settings = merge_settings(repo, overall);
+    // Which side is which is part of the question: with some renames git names
+    // other paths when the two are turned round.
+    let key = |(a, b): (&str, &str)| {
+        let digest = &settings.as_ref()?.digest;
+        Some((format!("{digest} {a}"), b.to_string()))
+    };
+    let mut found: Vec<Option<MergeCandidate>> = pairs
+        .iter()
+        .map(|&pair| {
+            (Instant::now() < overall)
+                .then(|| cached_verdict(&key(pair)?))
+                .flatten()
+        })
+        .collect();
+    let missing = |found: &[Option<MergeCandidate>]| -> Vec<usize> {
+        (0..found.len()).filter(|&at| found[at].is_none()).collect()
+    };
+
+    let mut deferred = None;
+    let open = missing(&found);
+    if open.len() >= super::merge_matrix::MIN_PAIRS && Instant::now() < overall {
+        let asked: Vec<(&str, &str)> = open.iter().map(|&at| pairs[at]).collect();
+        match super::merge_matrix::answer(repo, &asked, overall) {
+            Ok(answers) => {
+                for (at, verdict) in open.into_iter().zip(answers) {
+                    found[at] = verdict;
+                }
+            }
+            // Git is asked about every pair instead, and its own failure is what
+            // the caller hears, unless there is no time left to ask.
+            Err(reason) => {
+                deferred = Some(reason)
+                    .filter(|reason| crate::engine::process::is_deferred_under_load(reason));
+            }
+        }
+    }
+
+    let open = missing(&found);
+    let merged = merge_whole_pairs(repo, pairs, &open, overall);
+    let mut keep = vec![true; pairs.len()];
+    for (at, mut verdict) in open.into_iter().zip(merged) {
+        if let (MergeCandidate::Unknown { reason }, Some(deferral)) = (&mut verdict, &deferred) {
+            if reason == NOT_TRIED {
+                reason.clone_from(deferral);
+            }
+        }
+        found[at] = Some(verdict);
+        keep[at] = settings
+            .as_ref()
+            .is_some_and(|settings| settings.keeps_whole_merge(pairs[at]));
+    }
+    pairs
+        .iter()
+        .zip(found)
+        .zip(keep)
+        .map(|((&pair, verdict), keep)| {
+            let verdict = verdict.unwrap_or_else(|| MergeCandidate::Unknown {
+                reason: NOT_TRIED.to_string(),
+            });
+            if let Some(key) = key(pair).filter(|_| keep) {
+                store_cached_verdict(key, &verdict);
+            }
+            verdict
+        })
+        .collect()
+}
+
+/// What besides two commits decides their merge.
+struct MergeSettings {
+    /// Of the settings, and of every attributes file a merge reads.
+    digest: String,
+    /// Whether a merge driver is set, or files are rewritten before they are merged.
+    /// The programs that do it may change, so nothing they may have had a say in is
+    /// remembered.
+    runs_programs: bool,
+    /// Whether each tree met so far has a submodule anywhere below it.
+    submodules: std::cell::RefCell<HashMap<gix::ObjectId, bool>>,
+    repo: gix::Repository,
+}
+
+impl MergeSettings {
+    /// Whether what git says of a pair it merged whole can be remembered. Not when a
+    /// program may have run, nor when a side has submodules, whose merge hangs on
+    /// which of their commits have been fetched. The pairs
+    /// [`super::merge_matrix`] answers involve neither.
+    fn keeps_whole_merge(&self, (a, b): (&str, &str)) -> bool {
+        !self.runs_programs && !self.may_have_submodules(a) && !self.may_have_submodules(b)
+    }
+
+    /// Whether a commit has a submodule, or cannot be read.
+    fn may_have_submodules(&self, commit: &str) -> bool {
+        let root = || {
+            let id = gix::ObjectId::from_hex(commit.as_bytes()).ok()?;
+            let commit = self.repo.find_commit(id).ok()?;
+            Some(commit.tree_id().ok()?.detach())
+        };
+        root().is_none_or(|root| self.tree_may_have_submodules(root, 0))
+    }
+
+    fn tree_may_have_submodules(&self, id: gix::ObjectId, depth: usize) -> bool {
+        const MAX_DEPTH: usize = 512;
+        if let Some(known) = self.submodules.borrow().get(&id) {
+            return *known;
+        }
+        let look = || {
+            let tree = self.repo.find_tree(id).ok()?;
+            let mut below = Vec::new();
+            for entry in tree.iter() {
+                let entry = entry.ok()?;
+                if entry.mode().is_commit() {
+                    return Some(true);
+                }
+                if entry.mode().is_tree() {
+                    below.push(entry.oid().to_owned());
+                }
+            }
+            let found = |id| self.tree_may_have_submodules(id, depth + 1);
+            Some(below.into_iter().any(found))
+        };
+        let found = depth > MAX_DEPTH || look().unwrap_or(true);
+        self.submodules.borrow_mut().insert(id, found);
+        found
+    }
+}
+
+/// [`MergeSettings`] of a checkout, or `None` when something could not be asked or
+/// is not covered here, and nothing may be remembered: replaced objects, a bare
+/// repository, and a git before 2.42, which does not tell where it looks for
+/// attributes. Attributes are looked for beside every file in the index. A file of
+/// them in a directory the index does not have, which was never added, is missed.
+fn merge_settings(repo: &Path, overall: Instant) -> Option<MergeSettings> {
+    use super::merge_matrix::{renormalizes, setting, settings};
+    let git = crate::engine::gix_pool::open_repo(repo, "gix merge settings").ok()??;
+    if git.workdir().is_none() || crate::engine::gix_pool::has_replacements(&git) {
+        return None;
+    }
+    let common = git.common_dir().to_path_buf();
+    let ask = |args: &[&str]| {
+        let left = overall.saturating_duration_since(Instant::now());
+        let run = git_captured_with_stdin_timeout(repo, args, b"", left).ok()?;
+        let run = run.require_complete("git").ok()?;
+        run.success.then_some(run.stdout)
+    };
+    let mut bytes = settings(repo, overall).ok()?;
+    let has_driver = bytes.split(|b| *b == 0).any(|entry| {
+        let name = entry.split(|b| *b == b'\n').next().unwrap_or_default();
+        name.starts_with(b"merge.") && (name.ends_with(b".driver") || name == b"merge.default")
+    });
+    let runs_programs = has_driver || renormalizes(&bytes);
+    let attributes_tree = match setting(&bytes, "attr.tree") {
+        Some(name) => {
+            let name = format!("{}^{{tree}}", std::str::from_utf8(name).ok()?);
+            Some(ask(&["rev-parse", "--verify", "--end-of-options", &name])?)
+        }
+        None => None,
+    };
+
+    // Shallow and grafted histories have other merge bases.
+    let mut files = vec![
+        common.join("shallow"),
+        common.join("info").join("grafts"),
+        common.join("info").join("attributes"),
+    ];
+    let places = ask(&["var", "-l"])?;
+    let places = String::from_utf8_lossy(&places);
+    let place = |name: &str| {
+        places
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix(name))
+    };
+    // A relative one is git's to find from the repository.
+    files.push(repo.join(place("GIT_ATTR_GLOBAL=")?));
+    files.extend(place("GIT_ATTR_SYSTEM=").map(|path| repo.join(path)));
+
+    let listing = ask(&["ls-files", "-z"])?;
+    let mut directories = std::collections::BTreeSet::from([""]);
+    let listing = std::str::from_utf8(&listing).ok()?;
+    for path in listing.split_terminator('\0') {
+        let mut at = path;
+        while let Some((parent, _)) = at.rsplit_once('/') {
+            if !directories.insert(parent) {
+                break;
+            }
+            at = parent;
+        }
+    }
+    let beside = |directory: &&str| repo.join(directory).join(".gitattributes");
+    files.extend(directories.iter().map(beside));
+
+    bytes.extend(attributes_tree.unwrap_or_default());
+    for file in files {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match std::fs::read(&file) {
+            Ok(content) => {
+                bytes.push(0);
+                bytes.extend_from_slice(file.as_os_str().as_encoded_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(content.len().to_string().as_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(&content);
+            }
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {}
+            Err(_) => return None,
+        }
+    }
+    let digest = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes);
+    Some(MergeSettings {
+        digest: digest.ok()?.to_string(),
+        runs_programs,
+        submodules: std::cell::RefCell::default(),
+        repo: git,
+    })
+}
+
+/// Has git merge each of `pairs[open]` whole, a few at a time. One pair may use
+/// all the time there is: stopping it early loses the work and the pair, and the
+/// other streams go on beside it.
+pub(super) fn merge_whole_pairs(
+    repo: &Path,
+    pairs: &[(&str, &str)],
+    open: &[usize],
+    overall: Instant,
+) -> Vec<MergeCandidate> {
+    merge_with_streams(pairs, open, overall, &|| {
+        ObjectQuarantine::open_stream(repo, overall).map_err(|err| err.to_string())
+    })
+}
+
+/// [`merge_whole_pairs`] over streams from `open_stream`. A worker takes a pair
+/// only once it holds a stream, so one that is refused leaves the pairs to the
+/// others; what is left when none remains has the reason of the first refusal.
+fn merge_with_streams(
+    pairs: &[(&str, &str)],
+    open: &[usize],
+    overall: Instant,
+    open_stream: &(dyn Fn() -> Result<MergeTreeStream, String> + Sync),
+) -> Vec<MergeCandidate> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let refusal: Mutex<Option<String>> = Mutex::new(None);
+    let merged: Mutex<Vec<Option<MergeCandidate>>> = Mutex::new(vec![None; open.len()]);
+    let work = || {
+        let mut held: Option<MergeTreeStream> = None;
+        let cancelled = || {
+            let request = crate::engine::process::read_cancel::current();
+            request.is_some_and(|request| request.is_cancelled())
+        };
+        while next.load(Ordering::Relaxed) < open.len() && Instant::now() < overall && !cancelled()
+        {
+            let mut stream = match held.take().map_or_else(open_stream, Ok) {
+                Ok(stream) => stream,
+                Err(reason) => {
+                    let mut refusal = refusal.lock().unwrap_or_else(PoisonError::into_inner);
+                    refusal.get_or_insert(reason);
+                    return;
+                }
+            };
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&pair) = open.get(at) else { return };
+            #[cfg(test)]
+            note_merge_tree_execution();
+            let verdict = stream.merge_candidate_until(pairs[pair].0, pairs[pair].1, overall);
+            merged.lock().unwrap_or_else(PoisonError::into_inner)[at] = Some(verdict);
+            held = (!stream.is_spent()).then_some(stream);
+        }
+    };
+    // One slot of this class stays free for whatever else is being asked.
+    let streams = crate::engine::process::class_slots()
+        .saturating_sub(1)
+        .clamp(1, MERGE_STREAMS)
+        .min(open.len());
+    if streams < 2 {
+        work();
+    } else {
+        let caller = crate::engine::process::read_cancel::CallerScope::capture();
+        std::thread::scope(|scope| {
+            for _ in 0..streams {
+                scope.spawn(|| caller.run(work));
+            }
+        });
+    }
+    // Out of time is the reason, unless the host was what took the time.
+    let left = refusal
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .filter(|reason| {
+            Instant::now() < overall || crate::engine::process::is_deferred_under_load(reason)
+        })
+        .unwrap_or_else(|| NOT_TRIED.to_string());
+    merged
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .into_iter()
+        .map(|verdict| {
+            verdict.unwrap_or_else(|| MergeCandidate::Unknown {
+                reason: left.clone(),
+            })
+        })
+        .collect()
 }
 
 fn record_verdict(
@@ -394,9 +710,18 @@ fn record_verdict(
     verdict: MergeCandidate,
 ) {
     match &verdict {
-        MergeCandidate::Clean { .. } => out.clean += 1,
+        MergeCandidate::Clean { .. } => {
+            out.clean += 1;
+            return;
+        }
         MergeCandidate::Conflict { .. } => out.conflict += 1,
-        MergeCandidate::Unknown { .. } => out.unknown += 1,
+        MergeCandidate::Unknown { reason } => {
+            out.unknown += 1;
+            // One the host was too busy for was not begun either.
+            let not_begun =
+                reason == NOT_TRIED || crate::engine::process::is_deferred_under_load(reason);
+            out.not_tried += u32::from(not_begun);
+        }
     }
     out.items.push(PairVerdict {
         a_path: a.path.clone(),
@@ -409,7 +734,13 @@ fn record_verdict(
 
 #[derive(Default)]
 struct DiffTreePaths {
+    /// Every file path the lane added, removed or changed.
     paths: HashSet<String>,
+    /// The subset of `paths` the lane added.
+    added: HashSet<String>,
+    /// Directories of the base that are gone at the lane's HEAD. Git reads one
+    /// as renamed when the lane added its files somewhere else.
+    removed_dirs: HashSet<String>,
     hit_cap: bool,
 }
 
@@ -419,8 +750,18 @@ struct DiffTreePaths {
 /// Only pairs where BOTH lanes are verified to descend exclusively from
 /// `base_oid` (no shared intermediate commits with any other distinct lane),
 /// where `collect_diff_tree_paths` succeeded and neither lane hit
-/// `MAX_DIFF_PATHS_PER_LANE`, and where neither exact changed paths nor
-/// file/directory prefixes collide may be skipped as provably disjoint.
+/// `MAX_DIFF_PATHS_PER_LANE`, and where neither exact changed paths,
+/// file/directory prefixes, nor a possible directory rename collide may be
+/// skipped as provably disjoint.
+///
+/// Those three are enough. Git's merge takes a path that only one side changed
+/// from that side. A rename has a say only where the other side changed or lost
+/// the file that was renamed, or added one of the same new name, which is a
+/// shared path; or where it makes a directory count as renamed, which needs the
+/// directory gone from the side that renamed it and a file added under it on the
+/// other. A file in the way of a directory is a shared prefix. With
+/// `merge.renames` or `merge.directoryRenames` set, git does less of this and
+/// not more, so a skipped pair stays clean.
 fn build_candidate_pairs(
     repo: &Path,
     lanes: &[&WorktreeInfo],
@@ -455,6 +796,8 @@ fn build_candidate_pairs(
     let mut unfilterable: Vec<usize> = Vec::new();
     let mut file_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut ancestor_dir_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut added_dir_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut removed_dir_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
 
     for (idx, lane) in lanes.iter().enumerate() {
         if !verified_heads.contains(lane.head.as_str()) {
@@ -479,6 +822,25 @@ fn build_candidate_pairs(
                         list.push(idx);
                     }
                     prefix = parent;
+                }
+            }
+            for path in &entry.added {
+                let mut prefix = path.as_str();
+                while let Some((parent, _)) = prefix.rsplit_once('/') {
+                    let list = added_dir_to_lanes.entry(parent).or_default();
+                    if list.last().copied() != Some(idx) {
+                        list.push(idx);
+                    }
+                    prefix = parent;
+                }
+            }
+            // A directory is renamed only if its files went somewhere.
+            if !entry.added.is_empty() {
+                for dir in &entry.removed_dirs {
+                    removed_dir_to_lanes
+                        .entry(dir.as_str())
+                        .or_default()
+                        .push(idx);
                 }
             }
         }
@@ -512,6 +874,18 @@ fn build_candidate_pairs(
         if let Some(dir_lanes) = ancestor_dir_to_lanes.get(path) {
             for &i in file_lanes {
                 for &j in dir_lanes {
+                    emit(i, j);
+                }
+            }
+        }
+    }
+
+    // Directory renames: one lane moved `a/` to `b/` and another added `a/new`.
+    // They share no path, and git still reports `CONFLICT (file location)`.
+    for (dir, renaming) in &removed_dir_to_lanes {
+        if let Some(adding) = added_dir_to_lanes.get(dir) {
+            for &i in renaming {
+                for &j in adding {
                     emit(i, j);
                 }
             }
@@ -695,8 +1069,10 @@ fn prioritize_pairs(
     });
 }
 
-/// Runs one `git diff-tree --stdin -r --name-only -z` to map each lane's HEAD
-/// OID to the paths it changed relative to `base_oid`.
+/// Runs one `git diff-tree --stdin -r -t --raw -z` to map each lane's HEAD OID
+/// to the paths it changed relative to `base_oid`. `-t` lists directories too,
+/// which is how a directory that is gone at the lane's HEAD is known.
+/// Submodules are listed whatever `.gitmodules` says.
 ///
 /// Returns `None` if the command fails, times out, or produces incomplete
 /// output so callers fail closed and verify pairs explicitly. When a single
@@ -740,9 +1116,26 @@ fn collect_diff_tree_paths(
         return Some(HashMap::new());
     }
     let args: &[&str] = if base_oid.is_some() {
-        &["diff-tree", "--stdin", "-r", "--name-only", "-z"]
+        &[
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "-t",
+            "--raw",
+            "-z",
+            "--ignore-submodules=none",
+        ]
     } else {
-        &["diff-tree", "--stdin", "--root", "-r", "--name-only", "-z"]
+        &[
+            "diff-tree",
+            "--stdin",
+            "--root",
+            "-r",
+            "-t",
+            "--raw",
+            "-z",
+            "--ignore-submodules=none",
+        ]
     };
     let run = git_captured_with_stdin_timeout(repo, args, stdin.as_bytes(), remaining).ok()?;
     if !run.success || run.incomplete.is_some() {
@@ -750,26 +1143,43 @@ fn collect_diff_tree_paths(
     }
     let mut out: HashMap<String, DiffTreePaths> = HashMap::new();
     let mut current: Option<String> = None;
-    for token in run.stdout.split(|&b| b == 0) {
-        if token.is_empty() {
-            continue;
-        }
+    let mut tokens = run.stdout.split(|&b| b == 0).filter(|t| !t.is_empty());
+    while let Some(token) = tokens.next() {
         let text = String::from_utf8_lossy(token);
-        if asked.contains(text.as_ref()) {
+        let Some(change) = text.strip_prefix(':') else {
+            // Either a commit header, or output this parser does not know.
+            if !asked.contains(text.as_ref()) {
+                return None;
+            }
             current = Some(text.into_owned());
             continue;
-        }
-        if let Some(head) = &current {
-            let entry = out.entry(head.clone()).or_default();
-            if entry.paths.len() < MAX_DIFF_PATHS_PER_LANE {
-                entry.paths.insert(text.into_owned());
-            } else {
-                entry.hit_cap = true;
+        };
+        // `:<old mode> <new mode> <old oid> <new oid> <status>`, then the path.
+        let mut fields = change.split(' ');
+        let (old_mode, new_mode) = (fields.next()?, fields.next()?);
+        let status = fields.nth(2)?;
+        let path = String::from_utf8_lossy(tokens.next()?).into_owned();
+        let entry = out.entry(current.clone()?).or_default();
+        if old_mode == TREE_MODE || new_mode == TREE_MODE {
+            if status == "D" {
+                entry.removed_dirs.insert(path);
             }
+            continue;
         }
+        if entry.paths.len() >= MAX_DIFF_PATHS_PER_LANE {
+            entry.hit_cap = true;
+            continue;
+        }
+        if status == "A" {
+            entry.added.insert(path.clone());
+        }
+        entry.paths.insert(path);
     }
     Some(out)
 }
+
+/// Git's mode for a directory entry in raw diff output.
+const TREE_MODE: &str = "040000";
 
 /// Cap on sibling worktrees checked during a single-path committed-divergence scan.
 const MAX_COMMITTED_PATH_SIBLINGS: usize = 16;
@@ -1413,6 +1823,7 @@ fn diff_tree_paths_batch(
             "--name-only",
             "-z",
             "--always",
+            "--ignore-submodules=none",
         ],
         stdin.as_bytes(),
         remaining,
@@ -1953,6 +2364,100 @@ mod stream_tests {
         );
     }
 
+    /// One lane renames a directory, another adds a file inside it. The lanes
+    /// share no changed path, and git still conflicts (`file location`), so the
+    /// prefilter must not count the pair as disjoint. A lane that only deletes
+    /// a directory, or adds beside it, stays filtered.
+    #[test]
+    fn a_directory_rename_against_a_file_added_inside_it_is_not_skipped() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        for n in 0..3 {
+            write(
+                &root,
+                &format!("a/sub/f{n}"),
+                &format!("file {n} of the directory\n"),
+            );
+            write(&root, &format!("b/f{n}"), &format!("kept {n}\n"));
+        }
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let head = || {
+            crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let base_oid = head();
+        let lane = |name: &str, change: &dyn Fn()| {
+            git_in(&root, &["checkout", "-q", "-b", name, &base_oid]);
+            change();
+            git_in(&root, &["add", "-A"]);
+            git_in(&root, &["commit", "-q", "-m", name]);
+            make_synthetic_wt(&root, name, head(), false)
+        };
+        let renames = lane("renames", &|| git_in(&root, &["mv", "a", "moved"]));
+        let adds_inside = lane("adds-inside", &|| write(&root, "a/sub/new", "new\n"));
+        let adds_beside = lane("adds-beside", &|| write(&root, "b/new", "new\n"));
+        git_in(&root, &["checkout", "-q", "main"]);
+
+        let refs = [&renames, &adds_inside, &adds_beside];
+        let report = merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, TOTAL_BUDGET);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.conflict, 1, "{report:?}");
+        assert_eq!(report.disjoint_skipped, 2, "{report:?}");
+        assert_eq!(report.items[0].a_path, renames.path);
+        assert_eq!(report.items[0].b_path, adds_inside.path);
+    }
+
+    /// Two lanes move one submodule to different commits: that is a shared path,
+    /// whatever `.gitmodules` says.
+    #[test]
+    fn a_submodule_that_diffs_ignore_is_not_skipped() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        let text = |args: &[&str]| {
+            crate::engine::git_cli::git_text(&root, args)
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let submodule_at = |digit: &str| {
+            let entry = format!("160000,{},sub", digit.repeat(40));
+            git_in(&root, &["update-index", "--add", "--cacheinfo", &entry]);
+        };
+        write(
+            &root,
+            ".gitmodules",
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+        );
+        git_in(&root, &["add", ".gitmodules"]);
+        submodule_at("1");
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let base_oid = text(&["rev-parse", "HEAD"]);
+        let lane = |name: &str, digit: &str| {
+            submodule_at(digit);
+            let tree = text(&["write-tree"]);
+            let head = text(&["commit-tree", &tree, "-p", &base_oid, "-m", name]);
+            make_synthetic_wt(&root, name, head, false)
+        };
+        let two = lane("two", "2");
+        let three = lane("three", "3");
+        submodule_at("1");
+
+        let refs = [&two, &three];
+        let report = merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, TOTAL_BUDGET);
+        assert_eq!(report.disjoint_skipped, 0, "{report:?}");
+        assert_eq!(report.conflict, 1, "{report:?}");
+        assert_eq!(
+            report.items[0].verdict,
+            MergeCandidate::Conflict {
+                paths: vec!["sub".into()],
+                paths_total: 1,
+            }
+        );
+    }
+
     #[test]
     fn prioritize_pairs_ranks_overlapping_feature_pair_ahead_of_disjoint_default_pair() {
         let main = git_repo();
@@ -2168,13 +2673,19 @@ mod stream_tests {
             "expected main + 2 PR ref lanes, got {first:?}"
         );
         assert_eq!(first.conflict, 1, "{first:?}");
+        // Lanes are named as Git lists them, without the `\\?\` `canonicalize` adds.
+        let main = crate::engine::process::canonicalize_plain(&root).unwrap();
+        let main = main.to_str().unwrap();
         let pr42_conflict = first
             .items
             .iter()
             .find(|item| {
-                item.a_path == "refs/waylode/pr/42/head" || item.b_path == "refs/waylode/pr/42/head"
+                // PR 42 is also paired with PR 43, which merges cleanly.
+                let pr42 = "refs/waylode/pr/42/head";
+                (item.a_path == main && item.b_path == pr42)
+                    || (item.a_path == pr42 && item.b_path == main)
             })
-            .expect("conflict involving refs/waylode/pr/42/head");
+            .expect("main paired with refs/waylode/pr/42/head");
         assert_eq!(
             pr42_conflict.verdict,
             MergeCandidate::Conflict {
@@ -2199,14 +2710,10 @@ mod stream_tests {
     }
 
     #[test]
-    fn merge_verdict_cache_never_stores_unknown_and_is_order_independent() {
-        let key_ab = canonical_pair_key("aaaa", "bbbb");
-        let key_ba = canonical_pair_key("bbbb", "aaaa");
-        assert_eq!(key_ab, key_ba);
-
-        let unknown_key = canonical_pair_key(
-            "1111111111111111111111111111111111111111",
-            "2222222222222222222222222222222222222222",
+    fn merge_verdict_cache_never_stores_unknown() {
+        let unknown_key = (
+            "1111111111111111111111111111111111111111".to_string(),
+            "2222222222222222222222222222222222222222".to_string(),
         );
         store_cached_verdict(
             unknown_key.clone(),
@@ -2495,7 +3002,10 @@ mod stream_tests {
             "expected 1 batched rev-list spawn across 8 siblings, got {rev_list_spawns}: {path_labels:?}"
         );
 
-        // 2. Single-path scan on untouched path: 1 rev-list spawn, 0 merge-tree spawns.
+        // 2. Single-path scan on untouched path: 1 rev-list spawn, 0 merge-tree
+        // spawns, whatever the number of siblings. The two `git config` reads
+        // tell a partial clone, where a walk or a merge would make git fetch;
+        // git itself answers them because it decides what a boolean is.
         let (clean_path, clean_labels) = crate::engine::process::spawn_labels_during(|| {
             committed_divergence_for_path_with_worktrees(
                 main_str,
@@ -2507,9 +3017,9 @@ mod stream_tests {
         });
         assert!(clean_path.ok && clean_path.diverged.is_empty());
         assert_eq!(
-            clean_labels.len(),
-            1,
-            "clean path scan should spawn only 1 rev-list process, got {clean_labels:?}"
+            clean_labels,
+            ["git config", "git config", "git rev-list"],
+            "clean path scan should spawn only the partial-clone check and 1 rev-list"
         );
 
         // 3. Repo-wide scan parity + O(1) spawns (unfiltered and filtered).

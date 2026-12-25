@@ -13,6 +13,7 @@ import { currentSessionLimit, MAX_TERMINAL_SESSIONS } from "./sessionLimit";
 import { isImeComposition } from "../keyboard/imeGuard";
 import { clean, stripTitleSpinner } from "./sessionActivity";
 import type { PermissionMode } from "./agentDefaults";
+import type { TerminalSpawned } from "./runResult";
 
 export { stripTitleSpinner };
 
@@ -103,8 +104,13 @@ export interface TerminalTab {
   userNamed?: boolean;
   /** Supplied as a literal agent CLI argument when this tab starts. */
   initialPrompt?: string;
-  /** One-shot shell command written once when a fresh shell PTY starts (never persisted). */
+  /**
+   * One-shot shell command run once when a fresh shell PTY starts (never persisted). Only a command
+   * Waylode was given as such, never one read back from a screen: that is `insertCommand`.
+   */
   initialCommand?: string;
+  /** Text put on the command line of a fresh shell once, for the person to read and send with Enter. */
+  insertCommand?: string;
   /**
    * Repository-relative directory this tab's process starts in, copied from
    * the session it was opened beside. Absent means the repository root.
@@ -124,6 +130,13 @@ export interface TerminalTab {
    * takes over (`cmd_terminal_attach`) instead of starting a process.
    */
   attachSessionId?: string;
+  /**
+   * The acknowledgement of a session whose output is already bound on the PTY
+   * bus (a remote runner started or reconnected from `RunnersPanel`), so
+   * `TerminalSession` adopts it as it is: `cmd_terminal_attach` refuses a
+   * session a view still holds. Set together with `attachSessionId`.
+   */
+  attachSpawned?: TerminalSpawned;
   /**
    * Parent backend PTY session ID when this tab is an Option A child session
    * spawned via `gitpulse_terminal_spawn` / `gitpulse-hook term spawn`.
@@ -185,6 +198,8 @@ export interface ResumeLaunch {
   mode: PermissionMode | null;
   /** Durable backend session ledger row id when reopened after quit/crash. */
   ledgerRowId?: string;
+  /** The person confirmed the reopen though no host could say whether the session still runs. */
+  acknowledgeUncertain?: true;
   /** True when resuming as a distinct forked Claude session (`--fork-session`). */
   fork?: boolean;
   /**
@@ -630,6 +645,8 @@ export function openAttachedChildTab(
   state: TabState,
   options: {
     sessionId: string;
+    /** See `TerminalTab.attachSpawned`. */
+    spawned?: TerminalSpawned;
     parentSessionId?: string | null;
     launcher?: string | null;
     title?: string | null;
@@ -673,6 +690,7 @@ export function openAttachedChildTab(
     LAUNCHERS.find((candidate) => candidate.kind === options.launcher)?.kind ?? "shell";
   const tab = createTab(kind);
   tab.attachSessionId = sessionId;
+  if (options.spawned) tab.attachSpawned = options.spawned;
   if (parentId) tab.parentSessionId = parentId;
   if (alias) tab.childAlias = alias;
   if (options.checkout?.trim()) tab.checkout = options.checkout.trim();
@@ -813,6 +831,12 @@ export function setTabInitialCommand(state: TabState, id: string, initialCommand
   const trimmed = initialCommand?.trim() ?? "";
   if (!trimmed || !state.tabs.some((tab) => tab.id === id)) return state;
   return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, initialCommand: trimmed } : tab)) };
+}
+
+/** Puts one line of text on a fresh shell's command line, without running it. */
+export function setTabInsertCommand(state: TabState, id: string, insertCommand: string): TabState {
+  if (!state.tabs.some((tab) => tab.id === id)) return state;
+  return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, insertCommand } : tab)) };
 }
 
 /** Pre-arms quiescent peer auto-wake on an unattended kickoff tab. */

@@ -110,3 +110,26 @@ describe("re-adopting an attached child tab", () => {
     expect(activeTab(again.state).id).toBe(activeTab(first.state).id);
   });
 });
+
+describe("a tab on a session whose output is already bound (a remote runner's)", () => {
+  it("carries the session's acknowledgement beside its id, with the launcher and title it was given", () => {
+    const spawned = { id: "term-runner-7", shell: "ssh", cwd: "/repo" };
+    const opened = openAttachedChildTab(initialState(), {
+      sessionId: spawned.id,
+      spawned,
+      launcher: "codex",
+      title: "codex · Mac mini",
+      focus: true,
+    });
+    expect(opened.opened).toBe(true);
+    const tab = opened.state.tabs.find((t) => t.id === opened.id)!;
+    expect(tab.attachSessionId).toBe("term-runner-7");
+    expect(tab.attachSpawned).toEqual(spawned);
+    expect(tab.launcher).toBe("codex");
+    expect(tab.name).toBe("codex · Mac mini");
+    expect(opened.state.activeId).toBe(opened.id);
+    // An ordinary adoption has none: its tab attaches through the host.
+    const plain = openAttachedChildTab(initialState(), { sessionId: "term-5-child" });
+    expect(plain.state.tabs.find((t) => t.id === plain.id)!.attachSpawned).toBeUndefined();
+  });
+});

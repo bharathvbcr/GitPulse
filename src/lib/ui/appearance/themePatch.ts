@@ -49,10 +49,23 @@ export function sameTheme(a: GitPulseTheme | null, b: GitPulseTheme | null): boo
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-/** The preference changes importing `theme` makes. The palette stays in `customTheme`. */
-export function themeToPatch(theme: GitPulseTheme): Partial<AppearancePrefs> {
+/**
+ * The preference changes importing `theme` makes. The palette stays in
+ * `customTheme` and in the slot for its appearance, which is the one
+ * `planAppearance` reads first: without it a theme picked earlier for the same
+ * appearance would stay in force. Pass `current` to keep the opposite slot.
+ */
+export function themeToPatch(
+  theme: GitPulseTheme,
+  current?: Pick<AppearancePrefs, "customThemeByAppearance">,
+): Partial<AppearancePrefs> {
   return {
     customTheme: theme,
+    customThemeByAppearance: {
+      dark: current?.customThemeByAppearance?.dark ?? null,
+      light: current?.customThemeByAppearance?.light ?? null,
+      [theme.appearance]: theme,
+    },
     // The theme brings its own accent; a leftover custom accent would hide it.
     customAccent: "",
     ...(theme.shape === undefined ? {} : { radiusScale: theme.shape.radiusScale }),

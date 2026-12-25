@@ -94,11 +94,11 @@ const GENERATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// stems fail closed and get no file; [`LOG_DIR_ENV`] opts anything in.
 const LOGGED_BINARIES: [&str; 6] = [
     "waylode",
-    "wl",
     "wayloded",
     "waylode-mcp",
     "waylode-hook",
     "waylode-ptyd",
+    "wl",
 ];
 
 /// Lines of panic backtrace kept.

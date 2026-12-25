@@ -37,6 +37,7 @@ const TS_ROOT = fileURLToPath(new URL("../src/", import.meta.url));
  * fine" — if a UI starts comparing these strings, it needs the named type.
  */
 const NO_TS_MIRROR = new Map<string, string>([
+  ["RadarGateDecision", "written into the radar report by `waylode-worktree radar` and read back by `radar-publish`; the app never receives it"],
   [
     "TranscriptRead",
     "internally tagged enum, not a unit enum; `parseSavedTranscript` in src/lib/terminal/savedTranscript.ts refuses any `state` but the five it knows, pinned by savedTranscript.test.ts and the proto round-trip test",
@@ -397,67 +398,63 @@ const NO_TS_MIRROR = new Map<string, string>([
   ],
   [
     "LabsEntitlementState",
-    "parsed from the Labs entitlement broker's HTTP answer and the signed token (desktop/updater.rs) and consulted inside the updater commands, which take `entitlement_token` and return a refusal only as an error message; no command or event payload carries the state",
+    "internally tagged enum (`state`) parsed from the entitlement broker's reply and the stored entitlement (desktop/updater.rs, desktop/labs_entitlement.rs); no command returns it, and a denial reaches the frontend as the message in UpdateCheck's error",
   ],
   [
     "DowngradeReason",
-    "built inside `cmd_updater_check` from its `confirm_labs_to_oss_downgrade` boolean or a revoked entitlement and passed to the updater as a function argument; no command or event payload carries it",
+    "carried only inside DowngradePolicy, which cmd_updater_check builds in Rust from its confirm_labs_to_oss_downgrade flag; it never crosses IPC",
   ],
   [
     "DowngradePolicy",
-    "built inside `cmd_updater_check` from its `confirm_labs_to_oss_downgrade` boolean and passed to the updater as a function argument; no struct field holds it, so no command or event payload carries it",
+    "an argument between Rust functions in desktop/updater.rs; the frontend sends the boolean confirm_labs_to_oss_downgrade and never this enum",
   ],
   [
     "DevmapAstCheckKind",
-    "the Study 009 research prototype (engine/research_semantic_collision), compiled only with the research-semantic-collision Cargo feature, gated behind WAYLODE_RESEARCH_SEMANTIC_COLLISION=1 and used only by research_runtime soak trials; `cmd_research_runtime_status` reports per-study flags and counts, never this enum",
+    "which `devmap` CLI check a research study runs (engine/research_semantic_collision); feature-gated study code with no IPC command",
   ],
   [
     "SemanticCollisionError",
-    "the Study 009 research prototype (engine/research_semantic_collision), compiled only with the research-semantic-collision Cargo feature, gated behind WAYLODE_RESEARCH_SEMANTIC_COLLISION=1 and used only by research_runtime soak trials; no IPC command returns it",
+    "the refusal of the research-semantic-collision study when its runtime flag is off; feature-gated study code with no IPC command",
   ],
   [
     "BreakingRisk",
-    "the Study 009 research prototype (engine/research_semantic_collision), compiled only with the research-semantic-collision Cargo feature, gated behind WAYLODE_RESEARCH_SEMANTIC_COLLISION=1 and used only by research_runtime soak trials; no IPC command returns it",
+    "a field of the research-semantic-collision study's own report; feature-gated study code with no IPC command",
   ],
   [
     "ComplexityTier",
-    "the Study 010 research prototype (engine/research_task_routing), compiled only with the research-task-routing Cargo feature, gated behind WAYLODE_RESEARCH_TASK_ROUTING=1 and used only by research_runtime soak trials; no IPC command returns it",
+    "a field of the research-task-routing study's fan-out recommendation; feature-gated study code with no IPC command",
   ],
   [
     "TaskRoutingError",
-    "the Study 010 research prototype (engine/research_task_routing), compiled only with the research-task-routing Cargo feature, gated behind WAYLODE_RESEARCH_TASK_ROUTING=1; it becomes a CommandError message at its one boundary and no IPC command returns the variant",
+    "the refusal of the research-task-routing study when its runtime flag is off; feature-gated study code with no IPC command",
   ],
   [
     "AstMatchKind",
-    "returned by `ast_dedup::compare_diff_fingerprints` and matched inside github/orchestrate.rs, which turns it into a PrAdvisoryMatchKind before anything is serialized; no serialized struct holds it",
+    "the pairwise result inside github/ast_dedup.rs; orchestrate.rs matches on it to build PrAdvisoryCluster, whose match_kind the frontend reads, and never sends this enum",
   ],
   [
     "RadarCheckTarget",
-    "the collision radar PR-check publisher (github/mod.rs `publish_radar_pr_check*`) picks the GitHub endpoint with it; its RadarPublishOutcome has no caller outside github/mod.rs and its tests, so no command, event or MCP tool returns it",
-  ],
-  [
-    "SigningFormat",
-    "the host git-signing broker (isolation/git_signing_broker.rs) receives the format as a string on its lane socket and keeps the parsed enum in the backend; no command or event carries it",
+    "which GitHub endpoint the CI collision radar publishes to; it rides in the CLI's own RadarPublishOutcome and no IPC command returns it",
   ],
   [
     "GitObjectKind",
-    "the host git-signing broker (isolation/git_signing_broker.rs) classifies the payload it is asked to sign; its audit entry stores the kind as a string, and no command or event carries the enum",
+    "the kind of object the host signing broker was asked to sign (isolation/git_signing_broker.rs); it never crosses the Tauri IPC boundary",
   ],
   [
     "SigningDecision",
-    "rides in SigningAuditEntry, kept in the git-signing broker's in-memory audit ring (isolation/git_signing_broker.rs) that only tests snapshot; no command or event returns it",
+    "a field of the host signing broker's in-memory audit log (isolation/git_signing_broker.rs), which no IPC command returns",
   ],
   [
     "RunnerTransport",
-    "how a registered runner is reached (runner/provision.rs), stored in runners.json and the provisioner's Registration; `cmd_runner_list` and `cmd_provision_create` return RunnerView, which carries `target` and not the transport",
+    "how Rust reaches a runner, stored in the runner registry file (runner/registry.rs); the RunnerView the frontend gets has no transport field",
   ],
   [
     "AssetFormat",
-    "how a pinned sidecar release asset is packaged, read from the signed release manifest and lockfile (tool_install/release.rs) and applied while unpacking; tool commands report ToolStatus and never the asset format",
+    "archive format of a companion-tool release asset, read from the shipped dist manifest (tool_install/release.rs); it never crosses the Tauri IPC boundary",
   ],
   [
     "StoreKind",
-    "manifest entry kind inside the offline `waylode workspace export` / `import` archive (workspace/migrate.rs); both writer and reader are the Rust CLI (cli/workspace.rs), and no Tauri IPC command or event carries it",
+    "which store an entry of a workspace migration archive holds (workspace/migrate.rs); written to and read from the archive's manifest by the `workspace` CLI, never sent over IPC",
   ],
 ]);
 
@@ -563,12 +560,15 @@ function rustEnums(root = RUST_ROOT): Map<string, RustEnum> {
       const body = balanced(source, match.index ?? 0);
       const unit: string[] = [];
       const withData: string[] = [];
-      for (const variant of body.matchAll(/^\s*([A-Z]\w*)(\s*[({])?/gm)) {
+      for (const variant of body.matchAll(/^\s*((?:#\[[^\]]*\]\s*)*)([A-Z]\w*)(\s*[({])?/gm)) {
         // An internally tagged enum puts every variant's name in the tag
         // field as a plain string, so all of them are compared as unit
         // variants regardless of the data they carry alongside.
-        const carriesData = Boolean(variant[2]) && tag === undefined;
-        (carriesData ? withData : unit).push(serializedName(variant[1], rule));
+        const carriesData = Boolean(variant[3]) && tag === undefined;
+        (carriesData ? withData : unit).push(
+          // A name given on the variant itself wins over the enum's rule.
+          /\brename\s*=\s*"([^"]+)"/.exec(variant[1])?.[1] ?? serializedName(variant[2], rule),
+        );
       }
       found.set(match[2], { unit, withData, tag });
     }

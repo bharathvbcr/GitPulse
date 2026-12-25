@@ -9,6 +9,7 @@ import { mount, unmount, tick } from "svelte";
 import { get } from "svelte/store";
 import { themeStore } from "../src/lib/stores/themeStore";
 import { setThemeAndLand } from "./theme";
+import { restackFixtures } from "./restackFixture";
 import { repoStore } from "../src/lib/stores/repoStore";
 import { filterStore } from "../src/lib/stores/filterStore";
 import { toastStore } from "../src/lib/stores/toastStore";
@@ -27,6 +28,8 @@ const branchDeletes = [], tagDeletes = [], branchCreates = [], wtRemovals = [], 
 let hooksFile = {file:".gitpulse/hooks",content:"post_create: make setup",approved:false};
 // The long worktree's change count; null is "not scanned", which is not clean.
 let wtDirty = 12;
+// What the long worktree's submodule listing answers; null fails it, as Git does for a repository committed as a link.
+let wtSubmodules = [];
 let taskMode = "off";
 let tags = [], tagsTruncated = false, failTags = false, deleteRefusal = "", failCreate = false;
 let current = "main", failMerge = false, pendingMerge = null, operation = null, probeFailed = false, copyFailed = false;
@@ -92,6 +95,7 @@ const fixture = {
   cmd_list_worktrees: () => [
     {path:REPO,name:"GitPulse",branch:"main",head:"f".repeat(40),is_main:true,is_bare:false,is_detached:false,is_locked:false,is_prunable:false,dirty_files:1},
     {path:`${REPO}/.claude/worktrees/${LONG_WORKTREE}`,name:LONG_WORKTREE,branch:`claude/${LONG_WORKTREE}`,head:"b".repeat(40),is_main:false,is_bare:false,is_detached:false,is_locked:false,is_prunable:false,dirty_files:wtDirty}],
+  cmd_list_submodules: () => {if(wtSubmodules===null)throw Error("no submodule mapping found");return {submodules:wtSubmodules,truncated:false};},
   cmd_add_worktree: a => {wtCreates.push(a);return {output:{path:a.targetPath,cache_error:null,hook_error:null,hook_notice:null}};},
   cmd_preview_worktree_hooks: () => ({...hooksFile}),
   cmd_approve_worktree_hooks: a => {hookApprovals.push(a.content);if(a.content===hooksFile.content)hooksFile={...hooksFile,approved:true};return null;},
@@ -101,6 +105,7 @@ const fixture = {
   // read. "down": the store itself cannot be read.
   cmd_task_view: () => {if(taskMode==="down")throw Error("Fixture task store unreachable");return {available:taskMode!=="off",store_path:"",leases:[],error:""};},
   cmd_worktree_task: a => {if(taskMode==="partial"&&a.worktreePath.includes(LONG_WORKTREE))throw Error("Fixture binding unreadable");return null;},
+  ...restackFixtures,
   cmd_push: a => {transfers.push({kind:"push",branch:a.branch});return "";},
   cmd_pull: a => {transfers.push({kind:"pull",branch:a.branch});return "";},
   cmd_merge_branch: async a => {merges.push(a);if(pendingMerge)await new Promise(resolve => {pendingMerge(resolve);});if(failMerge)throw Error("Fixture merge failed");return "Merged";},
@@ -346,8 +351,16 @@ if(params.has("check")) {
       instantMs > 0 && ms(rowMotion.transitionDuration).every(d => Math.abs(d - instantMs) < 0.5));
     check("a branch row's hover is not on Tailwind's slow-start default curve",
       !rowMotion.transitionTimingFunction.includes("cubic-bezier(0.4, 0, 0.2, 1)"));
+    // An unpinned row draws no pin control at all: a hidden one still took
+    // its width, and every card's content began 21px in from where its
+    // padding ends.
+    check("an unpinned row reserves no pin slot: its glyph starts where the row's padding ends",
+      branchRows().filter(r => !r.querySelector('[aria-label="Unpin branch"]')).every(r => {
+        const glyph = r.querySelector(".flex-col")?.previousElementSibling;
+        return !r.querySelector('[aria-label="Pin branch to top"]') && glyph
+          && Math.abs(glyph.getBoundingClientRect().left - r.getBoundingClientRect().left - parseFloat(getComputedStyle(r).paddingLeft)) < 1.5;
+      }));
     const reveals = [
-      motionRow.querySelector('[aria-label="Pin branch to top"],[aria-label="Unpin branch"]'),
       motionRow.querySelector('[aria-label^="Copy branch name"]'),
       motionRow.querySelector('[aria-label="Branch actions"]'),
       motionRow.querySelector(".absolute.right-1\\.5"),
@@ -388,7 +401,7 @@ if(params.has("check")) {
     // it rewrites `title` on every focus, which later checks read.
     const tipHost = document.createElement("div");document.body.append(tipHost);
     const tip = mount(Tooltip,{target:tipHost});await settle();
-    const nameButton = name => branchRows().find(r => r.querySelector(`[aria-label="Copy branch name ${name}"]`))?.querySelectorAll(":scope > button")[1];
+    const nameButton = name => branchRows().find(r => r.querySelector(`[aria-label="Copy branch name ${name}"]`))?.querySelector(':scope > button:not([aria-label="Unpin branch"])');
     const tipShown = () => document.querySelector('[role="tooltip"]')?.textContent.trim() ?? "";
     const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
     const pointerTo = async (from,to) => {
@@ -565,12 +578,15 @@ if(params.has("check")) {
     const trash = [...(longRow?.querySelectorAll("button") ?? [])]
       .find(b => b.getAttribute("aria-label")==="Remove this worktree");
     const armedFrom = trash?.getBoundingClientRect().left;
-    trash?.click();await settle();
+    trash?.click();await waitFor(()=>!!longRow&&longRow.textContent.includes("Discard 12 changed files?"));
     check("arming the remove confirm does not move the button it asks to click again",
       !!trash && Math.abs(trash.getBoundingClientRect().left - armedFrom) < 0.5);
     check("the armed confirm names the cost, inside the row",
       !!longRow && longRow.textContent.includes("Discard 12 changed files?")
       && longRow.scrollWidth <= Math.ceil(longRow.getBoundingClientRect().width) + 1);
+    const removeNote=()=>wtHost.querySelector('[data-testid="worktree-remove-note"]')?.textContent??"";
+    check("the armed confirm says nothing of submodules when they were listed and there are none",
+      !!longRow && !/submodules/.test(longRow.textContent) && !/submodules/.test(trash?.getAttribute("aria-label")??""));
     // Arming wrote nothing; the second click on the same button removes, and
     // force is passed only for a scanned dirty tree whose cost was named.
     check("arming the remove confirm removes nothing",wtRemovals.length===0);
@@ -583,9 +599,25 @@ if(params.has("check")) {
     await waitFor(()=>[...wtHost.querySelectorAll("button")].some(b=>b.getAttribute("aria-label")==="Remove this worktree"));
     [...wtHost.querySelectorAll("button")].find(b=>b.getAttribute("aria-label")==="Remove this worktree").click();await settle();
     check("an unscanned worktree's armed confirm says it was not scanned",armed()?.getAttribute("aria-label")==="Not scanned for changes — click again to try a clean remove");
+    wtDirty=12;
     armed()?.click();await waitFor(()=>wtRemovals.length===2);
     check("an unscanned worktree is never force-removed",wtRemovals[1].force===false);
-    wtDirty=12;
+    // The row is counted again, and now has submodules; then their listing fails.
+    const removeButton=()=>[...wtHost.querySelectorAll("button")].find(b=>b.getAttribute("aria-label")==="Remove this worktree");
+    const lost="Commits in its submodules are deleted too";
+    for(const [what,answer] of [["there are submodules",[{name:"lib",path:"lib",url:null,oid:null,described:null,state:"UpToDate",orphaned:false}]],["they could not be listed",null]]){
+      await waitFor(()=>wtHost.textContent.includes("12 changed")&&removeButton());
+      wtSubmodules=answer;
+      const before=wtRemovals.length;
+      removeButton().click();await waitFor(()=>removeNote()!=="");
+      check(`the armed confirm says commits in submodules go too when ${what}`,
+        removeNote().includes(lost)&&(armed()?.getAttribute("aria-label")??"").includes(lost)&&wtRemovals.length===before);
+      check(`that sentence stays inside the row when ${what}`,
+        [...wtHost.querySelectorAll('[data-testid="worktree-remove-note"]')].every(el=>el.scrollWidth<=el.clientWidth+1));
+      armed()?.click();await waitFor(()=>wtRemovals.length===before+1);
+      check(`the removal it named is then forced when ${what}`,wtRemovals[before].force===true);
+    }
+    wtSubmodules=[];
     // Repository hooks run shell commands from a file the working tree
     // controls: off by default (build-cache sharing on), and approved only as
     // the exact text that was shown.

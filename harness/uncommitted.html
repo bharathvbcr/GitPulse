@@ -8,6 +8,7 @@
 import "../src/app.css";
 import { hostLoadStatusFixture } from "./hostLoadFixture.ts";
 import { spendSummaryFixture } from "./spendFixture.ts";
+import { restackFixtures } from "./restackFixture.ts";
 const crashes=[], unexpected=[], results=[], calls=[];
 window.addEventListener("error",event=>crashes.push(event.message));
 window.addEventListener("unhandledrejection",event=>crashes.push(String(event.reason)));
@@ -19,9 +20,10 @@ const stashWrites=[], indexWrites=[];
 const worktrees=[root,other].map((path,i)=>({path,name:path.split("/").pop(),branch:i?"feature":"main",head:"a".repeat(40),is_main:i===0,is_bare:false,is_detached:false,is_locked:false,is_prunable:false,dirty_files:3}));
 const patch=(path,text)=>`diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-previous value\n+${text}\n`;
 const fixtures={
+ ...restackFixtures,
  cmd_resolve_repo:a=>({path:a.repoPath,name:a.repoPath.split("/").pop(),is_bare:false}),
  // The diff pane's missing-tool notice: no code index, devmap not installed.
- cmd_codeintel_status:()=>({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture"}),
+ cmd_codeintel_status:()=>({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture",index_state:null,recovery_command:null}),
  cmd_tool_capability_refresh:()=>null,
  // The status bar's spend HUD reads the month's local spend on mount; this
  // fixture's ledger holds no usage, so it is the empty, armed summary.
@@ -35,10 +37,10 @@ const fixtures={
  // The tab strip's repository logo looks for one in the file listing; this
  // fixture has none, so the tab shows its initials.
  cmd_list_repo_files:()=>["src/shared.ts","notes.md"],
- cmd_codeintel_symbols_for_file:a=>({available:false,head_matches:false,file_path:a.filePath,requested_head_sha:a.headSha,items:[],reason:"no code index in this fixture"}),
+ cmd_codeintel_symbols_for_file:a=>({available:false,head_matches:false,file_path:a.filePath,requested_head_sha:a.headSha,items:[],reason:"no code index in this fixture",index_state:null,recovery_command:null}),
  cmd_apple_intelligence_status:()=>({compiled:false,state:"unsupported_os",reason:"not_compiled",detail:"Not built into this fixture."}),
  cmd_get_status:()=>files,cmd_list_branches:()=>[],cmd_list_tags:()=>({tags:[],truncated:false}),
- cmd_repo_operation:()=>null,cmd_stash_list: () => ({ entries: stashEntries, truncated: stashTruncated }),cmd_watch_repo:()=>null,cmd_unwatch_repo:()=>null,
+ cmd_repo_operation:()=>null,cmd_stash_list: () => ({ entries: stashEntries, truncated: stashTruncated }),cmd_stash_backups:()=>({backups:[],truncated:false}),cmd_watch_repo:()=>null,cmd_unwatch_repo:()=>null,
  cmd_list_remotes:()=>({remotes:[],truncated:false}),cmd_list_submodules:()=>({submodules:[],truncated:false}),
  cmd_stash_show:()=>stashPreviewPending??({text:patch("stash-file.txt","stashed modification"),truncated:true,truncation_reason:"Fixture byte limit"}),
  // `pull.rebase` unset: the backend's Option<String> None, so pull merges.
@@ -68,6 +70,10 @@ const fixtures={
  // raise the extend-trust banner over every panel in this harness.
  // The preview names the checkout it was asked about: the revoke prompt (732318016) prints preview.path.
  cmd_repository_trust:a=>({path:a.repoPath,git_dir:`${a.repoPath}/.git`,common_dir:`${a.repoPath}/.git`,identity:"fixture-identity",scope:"repository",worktrees:2}),
+ // Overview's local facets arrive in one call, assembled from the per-facet fixtures here.
+ cmd_work_snapshot:async a=>(await import("./workSnapshotFixture.ts")).workSnapshotFixture(fixtures,a),
+ // The Repository panel's config card and exclude editor: nothing set, nothing excluded.
+ cmd_list_repo_config:()=>[],cmd_read_git_exclude:()=>"",
  cmd_worktree_task:()=>null,cmd_ledger_tail:()=>[],cmd_grants_view:()=>({available:false,path:"",grants:[],error:""}),
  cmd_github_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],issues:[],releases:[],warnings:[],error:null}),
  cmd_collision_risk:()=>({ok:true,error:"",overlapping_files:0,worktrees_involved:0,scanned_worktrees:2,unscanned_worktrees:0,failed_worktrees:0,truncated:false,items:[],shared_worktree_files:0,shared_worktrees:[],sessions_ok:true,sessions_error:""}),
@@ -456,8 +462,10 @@ async function run(){
    const name=path.split("/").pop();
    const shell=[...surface.querySelectorAll('[data-tab-shell-index]')].find(node=>node.querySelector('[role="tab"]')?.textContent.includes(name));
    shell.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,clientX:30,clientY:30}));await tick();
-   const action=[...document.querySelectorAll('[data-repo-menu] [role="menuitem"]')].find(node=>node.textContent.trim()==="Revoke repository trust…");
-   action.click();
+   // The tab menus are their own chunk: the first open draws once it lands.
+   const action=()=>[...document.querySelectorAll('[data-repo-menu] [role="menuitem"]')].find(node=>node.textContent.trim()==="Revoke repository trust…");
+   await until(action,"repository tab menu");
+   action().click();
    await until(()=>get(promptState)?.options.title==="Revoke repository trust?","repository revocation confirmation");
    check("revocation retains the selected repository after its menu closes",get(promptState).options.message.includes(path)&&!document.querySelector('[data-repo-menu]'));
   };
