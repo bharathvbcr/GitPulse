@@ -10,8 +10,8 @@
 //!
 //! 1. symlink (or on Windows, hard-link / copy) both binaries plus legacy
 //!    `gitpulse-mcp` / `gitpulse-hook` compat links into `~/.local/bin` (never
-//!    overwriting a regular file or a link that points somewhere else;
-//!    idempotent when correct);
+//!    overwriting a link that points somewhere else, or a regular file other
+//!    than a copy it installed itself; idempotent when correct);
 //! 2. register the `waylode` server and clean any legacy `gitpulse` server or
 //!    plugin registration across each detected agent:
 //!    - Claude Code (`claude mcp get/add/remove`, `claude plugin list --json`)
@@ -618,6 +618,69 @@ fn same_installed_file(installed: &Path, source: &Path) -> std::io::Result<bool>
         && std::fs::read(installed)? == std::fs::read(source)?)
 }
 
+/// The receipt [`install_copy`] leaves beside a binary: the SHA-256 of what it
+/// installed. A file that still matches is Connect's own, so a later release may
+/// replace it; anything else at that path is the person's.
+#[cfg(any(windows, test))]
+fn copy_receipt_path(dest: &Path) -> PathBuf {
+    let mut path = dest.as_os_str().to_os_string();
+    path.push(".waylode-receipt");
+    PathBuf::from(path)
+}
+
+/// The digest of a regular file, or `None` for a link, a directory, nothing, or
+/// a file that cannot be read.
+#[cfg(any(windows, test))]
+fn regular_file_digest(path: &Path) -> Option<String> {
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    crate::tool_install::release::file_sha256_hex(path).ok()
+}
+
+/// Whether the file at `dest` is, unchanged, the one Connect installed there.
+#[cfg(any(windows, test))]
+fn is_own_copy(dest: &Path) -> bool {
+    let receipt = copy_receipt_path(dest);
+    // A receipt is one digest; do not read whatever else has that name.
+    if !std::fs::symlink_metadata(&receipt).is_ok_and(|m| m.is_file() && m.len() <= 256) {
+        return false;
+    }
+    std::fs::read_to_string(&receipt)
+        .is_ok_and(|recorded| regular_file_digest(dest).is_some_and(|now| now == recorded.trim()))
+}
+
+/// Records the file at `dest` as the one Connect installed.
+#[cfg(any(windows, test))]
+fn record_own_copy(dest: &Path) -> Result<(), String> {
+    let digest =
+        regular_file_digest(dest).ok_or_else(|| format!("could not read {}", dest.display()))?;
+    let receipt = copy_receipt_path(dest);
+    std::fs::write(&receipt, digest)
+        .map_err(|e| format!("could not write {}: {e}", receipt.display()))
+}
+
+/// What a regular file at `dest` that is not this app's binary is: an older copy
+/// Connect may replace, or a file to leave alone.
+#[cfg(any(windows, test))]
+fn inspect_other_copy(dest: &Path, source: &Path) -> (ConnectActionState, String) {
+    if is_own_copy(dest) {
+        return (
+            ConnectActionState::Todo,
+            format!(
+                "Replaces the copy an earlier Waylode installed with {}. {PATH_NOTE}",
+                source.display()
+            ),
+        );
+    }
+    (
+        ConnectActionState::Blocked,
+        "Left alone: Waylode has no record of installing this file. If it is an older copy of \
+         Waylode, delete it and connect again."
+            .into(),
+    )
+}
+
 /// What a link at `dest` to `source` is now, without touching anything, plus
 /// the line that would repoint a link Connect leaves alone.
 pub(crate) fn inspect_link(
@@ -711,13 +774,16 @@ fn inspect_link_state(dest: &Path, source: &Path) -> (ConnectActionState, String
                 format!("could not read the link {}: {e}", dest.display()),
             ),
         },
-        Ok(_) => {
+        Ok(_meta) => {
             #[cfg(windows)]
-            if same_program(dest, source) {
-                return (
-                    ConnectActionState::Done,
-                    format!("Already installed for this app. {PATH_NOTE}"),
-                );
+            if _meta.is_file() {
+                if same_program(dest, source) {
+                    return (
+                        ConnectActionState::Done,
+                        format!("Already installed for this app. {PATH_NOTE}"),
+                    );
+                }
+                return inspect_other_copy(dest, source);
             }
             (
                 ConnectActionState::Blocked,
@@ -3289,6 +3355,65 @@ pub(crate) fn hard_link_or_copy(source: &Path, dest: &Path) -> Result<(), String
     }
 }
 
+/// Puts `source` at `dest` as [`hard_link_or_copy`] does and records it, so
+/// Connect can replace it once a later release has another binary. The new file
+/// is staged beside `dest` and renamed over it: writing through an existing file
+/// would also change whatever it is hard-linked to.
+///
+/// Whether a file already at `dest` may be replaced is the caller's question;
+/// Connect asks [`inspect_link_state`].
+#[cfg(any(windows, test))]
+fn install_copy(source: &Path, dest: &Path) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COPY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let existing = regular_file_digest(dest);
+    if existing.is_some() && existing == regular_file_digest(source) {
+        return record_own_copy(dest);
+    }
+    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name().and_then(|n| n.to_str())) else {
+        return Err(format!("{} is not a file path", dest.display()));
+    };
+    let old_prefix = format!(".{name}.waylode-old-");
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        COPY_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let staged = dir.join(format!(".{name}.waylode-new-{unique}"));
+    if let Err(e) = hard_link_or_copy(source, &staged) {
+        // A copy that ran out of disk leaves part of a file behind.
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    if let Err(refused) = std::fs::rename(&staged, dest) {
+        // Windows does not replace a program that is running (an agent's MCP
+        // server), but lets it be renamed. Only a regular file is moved aside.
+        let aside = dir.join(format!("{old_prefix}{unique}"));
+        let replaced = existing.is_some()
+            && std::fs::rename(dest, &aside).is_ok()
+            && (std::fs::rename(&staged, dest).is_ok() || {
+                let _ = std::fs::rename(&aside, dest);
+                false
+            });
+        if !replaced {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("could not replace {}: {refused}", dest.display()));
+        }
+    }
+    // A copy moved aside goes once nothing runs it: now, or at a later update.
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(&old_prefix))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    record_own_copy(dest)
+}
+
 pub(crate) fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)
@@ -3337,7 +3462,7 @@ pub(crate) fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        hard_link_or_copy(source, dest)
+        install_copy(source, dest)
     }
     #[cfg(all(not(unix), not(windows)))]
     {
@@ -3356,6 +3481,13 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
     for action in &plan.actions {
         if action.kind == ConnectActionKind::Plugin {
             continue;
+        }
+        // A hard link follows an installer that rewrites the app's binary in
+        // place, and earlier releases left no receipt: when Connect runs for other
+        // work, record what is there now, so the next release can replace it.
+        #[cfg(windows)]
+        if action.kind == ConnectActionKind::Link && action.state == ConnectActionState::Done {
+            let _ = record_own_copy(Path::new(&action.target));
         }
         let result = match action.state {
             ConnectActionState::Done => ActionResult {
