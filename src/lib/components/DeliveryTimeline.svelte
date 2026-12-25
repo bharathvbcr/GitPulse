@@ -27,7 +27,10 @@
    * strip, and the bar scale stay on the full `rows` — a collapsed preview
    * that also shrank the rate would lie about the repository.
    */
-  import { CircleAlert, Radio, PauseCircle, GitCommitHorizontal } from "@lucide/svelte";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import Radio from "@lucide/svelte/icons/radio";
+  import PauseCircle from "@lucide/svelte/icons/pause-circle";
+  import GitCommitHorizontal from "@lucide/svelte/icons/git-commit-horizontal";
   import { keyedList } from "../ui/eachKeys";
   import { previewSlice } from "../ui/previewList";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";

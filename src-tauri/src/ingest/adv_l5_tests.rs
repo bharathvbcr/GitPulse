@@ -258,6 +258,11 @@ fn adv_walk_unicode_and_very_long_names() {
 #[cfg(unix)]
 #[test]
 fn adv_permission_denied_directory_is_incomplete_and_forgets_nothing() {
+    if !crate::test_support::mode_000_denies(
+        "adv_permission_denied_directory_is_incomplete_and_forgets_nothing",
+    ) {
+        return;
+    }
     let (_repo_dir, repo) = seeded_repo();
     let root = tempfile::tempdir().unwrap();
     let keep = write_at(
@@ -430,11 +435,10 @@ fn catch_up_under(root: &std::path::Path, repo: &str) -> CatchUp {
     with_transcript_root(root, || catch_up_into_bounded(repo, repo, None))
 }
 
+/// Whether mode bits fail to deny this process (root, `CAP_DAC_OVERRIDE`).
 #[cfg(unix)]
 fn running_as_root() -> bool {
-    let probe = tempfile::NamedTempFile::new().unwrap();
-    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
-    std::fs::File::open(probe.path()).is_ok()
+    !crate::test_support::permission_denial_is_enforced()
 }
 
 #[cfg(unix)]

@@ -3,7 +3,10 @@
 
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
-  import { FolderGit2, Plug, RefreshCw, X } from "@lucide/svelte";
+  import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
+  import Plug from "@lucide/svelte/icons/plug";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import X from "@lucide/svelte/icons/x";
   import {
     previewWorkspaceImport,
     type WorkspaceImportPreview,

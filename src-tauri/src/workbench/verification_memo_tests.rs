@@ -445,6 +445,11 @@ fn a_rollback_journal_store_answers_what_was_last_committed() {
 #[cfg(unix)]
 #[test]
 fn a_store_the_memo_cannot_open_is_read_through_the_callers_connection() {
+    if !crate::test_support::mode_000_denies(
+        "a_store_the_memo_cannot_open_is_read_through_the_callers_connection",
+    ) {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let (_d, path) = profile();
     let store = fixture_store(&path);

@@ -6,7 +6,11 @@
 </script>
 
 <script lang="ts">
-  import { Grid3x3, Image, Moon, Sun, TriangleAlert } from "@lucide/svelte";
+  import Grid3x3 from "@lucide/svelte/icons/grid-3x3";
+  import Image from "@lucide/svelte/icons/image";
+  import Moon from "@lucide/svelte/icons/moon";
+  import Sun from "@lucide/svelte/icons/sun";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import { themeStore } from "../stores/themeStore";
   import { isSvgFile } from "../files/svgPreview";
   import EmptyState from "./EmptyState.svelte";

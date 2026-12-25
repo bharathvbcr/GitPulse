@@ -27,7 +27,9 @@
 </script>
 
 <script lang="ts">
-  import { EyeOff, ChevronDown, ChevronRight } from "@lucide/svelte";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import { interfaceStore } from "../stores/interfaceStore";
 
   /**

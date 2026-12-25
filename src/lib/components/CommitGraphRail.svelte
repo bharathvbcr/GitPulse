@@ -57,7 +57,17 @@
 
   // Nothing here costs IPC: the graph store already holds every row it drew.
   const rows = $derived($graphStore.rows);
-  const refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  // Every store field handed to the graph is read through a strictly-equal
+  // derived. A member read passed as a prop (`headId={$graphStore.headId}`) is
+  // not memoized: DiffHistoryGraph's paint effect reads it, so the canvas
+  // repainted, and the ref map was rebuilt, on every graph or repo publish.
+  const graphRefs = $derived($graphStore.refs);
+  const repoTags = $derived($repoStore.tags);
+  const headId = $derived($graphStore.headId);
+  const mainlineName = $derived($graphStore.mainlineName);
+  const workingTreeCount = $derived($repoStore.statuses.length);
+  const freshnessByRevision = $derived($freshnessStore.byRevision);
+  const refsByCommit = $derived(buildRefsByCommit(graphRefs, repoTags));
   const closeTargets = $derived(buildCloseTargets(rows));
   const authorCounts = $derived(countCommitsByAuthor(rows));
   const hasMore = $derived($graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null);
@@ -136,17 +146,17 @@
   {closeTargets}
   {authorCounts}
   {idPrefix}
-  headId={$graphStore.headId}
-  mainlineName={$graphStore.mainlineName}
+  {headId}
+  {mainlineName}
   {hasMore}
   {loadingMore}
   {loadError}
   {selectedCommitId}
   {compareBase}
-  workingTreeCount={$repoStore.statuses.length}
+  {workingTreeCount}
   {width}
   hover={$commitHover}
-  freshness={$freshnessStore.byRevision}
+  freshness={freshnessByRevision}
   onHover={hoverCommit}
   onVisible={visible}
   onLoadMore={() => void loadOlderHistory()}

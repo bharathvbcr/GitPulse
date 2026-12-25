@@ -16,7 +16,7 @@
    * defaults panel must not produce.
    */
   import { onMount } from "svelte";
-  import { AlertTriangle } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import {
     agentDefaultsStore,
     loadAgentDefaults,

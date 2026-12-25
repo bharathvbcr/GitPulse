@@ -18,7 +18,10 @@
    */
   import { onMount } from "svelte";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
-  import { Archive, CloudDownload, GitPullRequest, Layers } from "@lucide/svelte";
+  import Archive from "@lucide/svelte/icons/archive";
+  import CloudDownload from "@lucide/svelte/icons/cloud-download";
+  import GitPullRequest from "@lucide/svelte/icons/git-pull-request";
+  import Layers from "@lucide/svelte/icons/layers";
   import { repoStore } from "../stores/repoStore";
   import { agentPlaneStore } from "../agents/store";
   import { probeFor } from "../agents/repoAttention";

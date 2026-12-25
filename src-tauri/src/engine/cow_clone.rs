@@ -2687,6 +2687,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_unreadable_file_fails_the_copy_and_leaves_nothing() {
+        if !crate::test_support::mode_000_denies(
+            "an_unreadable_file_fails_the_copy_and_leaves_nothing",
+        ) {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let temp = tempdir().unwrap();
         let src = temp.path().join("src");
@@ -2742,6 +2747,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failed_cache_copy_is_retried_by_the_next_sync() {
+        if !crate::test_support::mode_000_denies("a_failed_cache_copy_is_retried_by_the_next_sync")
+        {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let (main, _parent, worktree) = anchor_and_worktree(&["node_modules"]);
         let anchor = main.path().canonicalize().unwrap();

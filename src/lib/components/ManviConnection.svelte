@@ -17,15 +17,13 @@
   import { manviSectionId } from "../ui/manviFocus";
   import { harnessPermissionMode, harnessPermissionSummary, harnessPostureLabel } from "../harness/availability";
   import { NOTICE_TONE, scopedRunnerPresentation } from "../harness/policyPresentation";
-  import {
-    RefreshCw,
-    ShieldCheck,
-    ShieldAlert,
-    SquareTerminal,
-    Wrench,
-    Percent,
-    Gauge,
-  } from "@lucide/svelte";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import Wrench from "@lucide/svelte/icons/wrench";
+  import Percent from "@lucide/svelte/icons/percent";
+  import Gauge from "@lucide/svelte/icons/gauge";
   import { openSetupWizard } from "../tools/onboardingStore";
   import BrandMark from "./BrandMark.svelte";
 

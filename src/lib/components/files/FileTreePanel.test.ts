@@ -411,4 +411,9 @@ describe("FileTreePanel source contracts", () => {
       ["ExplorerRail.svelte", "FileViewer.svelte", "SidebarExplorerPane.svelte", "TerminalFilePane.svelte", "TerminalPanel.svelte"],
     );
   });
+
+  it("shows a flagged row's counts even when they are zero", () => {
+    expect(source).toContain("{@const churnTitle = understatedChurnTitle(status)}");
+    expect(source).toContain("{#if status.additions > 0 || status.deletions > 0 || churnTitle}");
+  });
 });

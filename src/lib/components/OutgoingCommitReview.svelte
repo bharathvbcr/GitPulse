@@ -45,7 +45,9 @@
 </script>
 
 <script lang="ts">
-  import { AlertTriangle, CheckCircle2, ScanSearch } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import ScanSearch from "@lucide/svelte/icons/scan-search";
   import { invoke } from "../ipc/invoke";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { currentRepoPath, repoStore } from "../stores/repoStore";

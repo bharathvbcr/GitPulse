@@ -17,6 +17,9 @@
 
   let width = $state(0);
 
+  // Compared by value: passed as `{$repoStore.selectedCommitId}` the prop was a
+  // whole-store read, and the graph's paint effect repainted on every publish.
+  const selectedCommitId = $derived($repoStore.selectedCommitId);
   const compareBase = $derived(
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
   );
@@ -40,7 +43,7 @@
     consumer="sidebar-graph"
     idPrefix="sidebar-graph"
     {width}
-    selectedCommitId={$repoStore.selectedCommitId}
+    {selectedCommitId}
     {compareBase}
     onOpenCommit={picks.openCommit}
     onCompare={picks.compare}

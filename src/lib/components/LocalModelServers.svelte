@@ -25,7 +25,9 @@
   import { manviSectionId } from "../ui/manviFocus";
   import Skeleton from "./Skeleton.svelte";
   import ManviClaudeModel from "./ManviClaudeModel.svelte";
-  import { RefreshCw, Server, Check } from "@lucide/svelte";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Server from "@lucide/svelte/icons/server";
+  import Check from "@lucide/svelte/icons/check";
 
   let ai = $derived($harnessStore.ai);
   let preferred = $derived($harnessStore.preferred);

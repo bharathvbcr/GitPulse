@@ -558,6 +558,9 @@ fn only_an_exact_no_hooks_found_answer_is_no_hooks() {
 #[cfg(unix)]
 #[test]
 fn an_unreadable_hooks_dir_fails_closed() {
+    if !crate::test_support::mode_000_denies("an_unreadable_hooks_dir_fails_closed") {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let (dir, lane) = diverged_fixture();
     let hooks = dir.path().join(".git/hooks");

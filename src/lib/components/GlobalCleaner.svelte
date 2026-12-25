@@ -6,7 +6,11 @@
   import { invoke } from "../ipc/invoke";
   import { hostPlatform } from "../stores/platformStore";
   import { closedAppSchedulingReason } from "../ui/platformCopy";
-  import { FolderPlus, RefreshCw, Clock, ShieldCheck, X } from "@lucide/svelte";
+  import FolderPlus from "@lucide/svelte/icons/folder-plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Clock from "@lucide/svelte/icons/clock";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import X from "@lucide/svelte/icons/x";
   import type { CleanerConfig, CleanerInventory, CleanerState, CloneBudget, ReclaimScopes } from "../storage/hygiene/globalTypes";
   import { anyScopeOn, cloneBudgetOf, scopeLabel, scopesOf } from "../storage/hygiene/reclaimConfig";
   import { cleanupAllowed, coverageNotice, itemStatusLabel, runRowsSummary, scheduledWaitNotice } from "../storage/hygiene/globalEligibility";
