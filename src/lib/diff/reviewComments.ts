@@ -8,12 +8,23 @@
  * diff or PR, displays anchored counts/pills, and formats them into a bounded
  * prompt dispatched through Waylode's agent bridge (`sendToAgentFromPage` or
  * `composeMaviThread`).
+ *
+ * The queue is kept in `localStorage`, so a reload or restart does not lose
+ * notes that were not sent yet.
  */
 
 import { get, writable } from "svelte/store";
+import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import { movedPathKey } from "../repos/pathKey";
 import { safeText } from "../terminal/agentPromptText";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
+
+export const REVIEW_COMMENTS_STORAGE_KEY = "waylode.diff.review-comments.v1";
+export const MAX_STORED_REVIEW_COMMENT_SCOPES = 64;
+export const MAX_STORED_REVIEW_COMMENTS = 300;
+/** Serialized characters; snippets are repository code, and the quota is shared with every other store. */
+export const MAX_STORED_REVIEW_COMMENT_CHARS = 512 * 1024;
+const PERSIST_DELAY_MS = 120;
 
 export type ReviewCommentSide = "old" | "new" | "ctx";
 
@@ -47,9 +58,115 @@ function nextId(): string {
   }
 }
 
-function createReviewCommentsStore() {
-  const byScope = new Map<string, ReviewComment[]>();
-  const { subscribe, set } = writable<Record<string, ReviewComment[]>>({});
+export type ReviewCommentStorage = Pick<Storage, "getItem" | "setItem">;
+
+function resolveLocalStorage(): ReviewCommentStorage | null {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function parseStoredComment(raw: unknown, scopeKey: string): ReviewComment | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const { id, filePath, startLine, endLine, side, snippet, note, createdAt } = raw as Record<string, unknown>;
+  if (typeof id !== "string" || !id || typeof filePath !== "string" || !filePath) return null;
+  if (typeof note !== "string" || !note.trim()) return null;
+  if (!Number.isInteger(startLine) || (startLine as number) < 1) return null;
+  const start = startLine as number;
+  return {
+    id,
+    scopeKey,
+    filePath,
+    startLine: start,
+    endLine: Number.isInteger(endLine) ? Math.max(start, endLine as number) : start,
+    side: side === "old" || side === "ctx" ? side : "new",
+    snippet: typeof snippet === "string" ? snippet : "",
+    note,
+    createdAt: typeof createdAt === "number" && Number.isFinite(createdAt) ? createdAt : 0,
+  };
+}
+
+/** The stored comments by scope, least recently changed scope first; corrupt entries are skipped. */
+function readStoredComments(storage: ReviewCommentStorage | null): Map<string, ReviewComment[]> {
+  const out = new Map<string, ReviewComment[]>();
+  try {
+    const parsed: unknown = JSON.parse(storage?.getItem(REVIEW_COMMENTS_STORAGE_KEY) ?? "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return out;
+    for (const [scopeKey, entries] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!scopeKey || !Array.isArray(entries)) continue;
+      const list = entries.map((e) => parseStoredComment(e, scopeKey)).filter((c): c is ReviewComment => c !== null);
+      if (list.length > 0) out.set(scopeKey, list);
+    }
+  } catch {
+    /* corrupt or restricted storage: start with an empty queue */
+  }
+  return out;
+}
+
+/** What fits the storage caps, preferring the scopes changed last and their newest comments. */
+function withinStorageCaps(scopes: Map<string, ReviewComment[]>): Record<string, ReviewComment[]> {
+  let count = 0;
+  let chars = 0;
+  const kept: [string, ReviewComment[]][] = [];
+  for (const [scopeKey, list] of [...scopes].reverse()) {
+    if (kept.length >= MAX_STORED_REVIEW_COMMENT_SCOPES) break;
+    const fits = [...list].reverse().filter((comment) => {
+      const size = JSON.stringify(comment).length;
+      if (count >= MAX_STORED_REVIEW_COMMENTS || chars + size > MAX_STORED_REVIEW_COMMENT_CHARS) return false;
+      count += 1;
+      chars += size;
+      return true;
+    });
+    if (fits.length > 0) kept.push([scopeKey, fits.reverse()]);
+  }
+  return Object.fromEntries(kept.reverse());
+}
+
+export function createReviewCommentsStore(storage: ReviewCommentStorage | null = resolveLocalStorage()) {
+  const byScope = readStoredComments(storage);
+  const { subscribe, set } = writable<Record<string, ReviewComment[]>>(Object.fromEntries(byScope));
+  /** Comments added, reworded or removed since the last save, by scope. */
+  const unsaved = new Map<string, Set<string>>();
+
+  /**
+   * Saves only this window's own changes over what is stored now: a popped-out
+   * diff has a queue of its own, and neither window may erase the other's.
+   * The caps bound what is stored, never the queue on screen.
+   */
+  function save() {
+    if (!storage) return;
+    const stored = readStoredComments(storage);
+    for (const [scopeKey, ids] of unsaved) {
+      const mine = new Map((byScope.get(scopeKey) ?? []).map((c) => [c.id, c]));
+      const before = stored.get(scopeKey) ?? [];
+      const known = new Set(before.map((c) => c.id));
+      const next = [
+        ...before.flatMap((c) => (ids.has(c.id) ? (mine.get(c.id) ?? []) : c)),
+        ...[...mine.values()].filter((c) => ids.has(c.id) && !known.has(c.id)),
+      ];
+      stored.delete(scopeKey);
+      if (next.length > 0) stored.set(scopeKey, next);
+    }
+    try {
+      storage.setItem(REVIEW_COMMENTS_STORAGE_KEY, JSON.stringify(withinStorageCaps(stored)));
+      unsaved.clear();
+    } catch {
+      /* storage unavailable or full: the queue stays in memory and the next change tries again */
+    }
+  }
+  const pendingSave = createDeferredWrite(save, PERSIST_DELAY_MS);
+  flushOnPageHide(() => pendingSave.flush());
+
+  function changed(scopeKey: string, comments: readonly Pick<ReviewComment, "id">[]) {
+    const ids = unsaved.get(scopeKey) ?? new Set<string>();
+    for (const { id } of comments) ids.add(id);
+    // Re-inserted last, so scopes are saved in the order they were last changed.
+    unsaved.delete(scopeKey);
+    unsaved.set(scopeKey, ids);
+    pendingSave.schedule();
+  }
 
   function publish() {
     const out: Record<string, ReviewComment[]> = {};
@@ -82,6 +199,7 @@ function createReviewCommentsStore() {
       };
       const existing = byScope.get(input.scopeKey) ?? [];
       byScope.set(input.scopeKey, [...existing, comment]);
+      changed(input.scopeKey, [comment]);
       publish();
       return comment;
     },
@@ -97,6 +215,7 @@ function createReviewCommentsStore() {
         scopeKey,
         list.map((c) => (c.id === id ? { ...c, note: trimmed } : c)),
       );
+      changed(scopeKey, [{ id }]);
       publish();
     },
     remove(scopeKey: string, id: string): void {
@@ -105,6 +224,7 @@ function createReviewCommentsStore() {
       const next = list.filter((c) => c.id !== id);
       if (next.length === 0) byScope.delete(scopeKey);
       else byScope.set(scopeKey, next);
+      changed(scopeKey, [{ id }]);
       publish();
     },
     /** Takes the comments of a repository whose folder moved to its new path. */
@@ -114,12 +234,16 @@ function createReviewCommentsStore() {
         if (scopeKey === null) continue;
         byScope.delete(key);
         byScope.set(scopeKey, [...(byScope.get(scopeKey) ?? []), ...list.map((c) => ({ ...c, scopeKey }))]);
+        changed(key, list);
+        changed(scopeKey, list);
       }
       publish();
     },
     clearScope(scopeKey: string): void {
-      if (!byScope.has(scopeKey)) return;
+      const list = byScope.get(scopeKey);
+      if (!list) return;
       byScope.delete(scopeKey);
+      changed(scopeKey, list);
       publish();
     },
   };
