@@ -474,7 +474,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // sessions open any website or local addresses only).
     // 553 with cmd_add_to_gitignore (one rule for the checkout's .gitignore).
     // 555 with cmd_discard_selective_patch and cmd_undo_selective_discard.
-    expect(found.size).toBe(555);
+    // 556 with cmd_open_popout_window.
+    expect(found.size).toBe(556);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

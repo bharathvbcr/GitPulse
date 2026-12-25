@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 
 export type PopoutKind = "diff" | "terminal";
@@ -76,25 +77,14 @@ export async function openPopoutWindow(
 
   if (inTauri) {
     try {
+      const width = kind === "diff" ? 1180 : 960;
+      const height = kind === "diff" ? 820 : 620;
       if (deps.createWebviewWindow) {
-        await deps.createWebviewWindow(label, {
-          url,
-          title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
-        });
+        await deps.createWebviewWindow(label, { url, title, width, height });
       } else {
-        const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-        const win = new WebviewWindow(label, {
-          url,
-          title,
-          width: kind === "diff" ? 1180 : 960,
-          height: kind === "diff" ? 820 : 620,
-        });
-        await new Promise<void>((resolve, reject) => {
-          void win.once("tauri://created", () => resolve());
-          void win.once("tauri://error", (err) => reject(err));
-        });
+        // Opened by the backend: on Windows the new webview must be given the
+        // main window's browser arguments, which only it knows.
+        await invoke("cmd_open_popout_window", { label, kind, repoPath, title, width, height });
       }
       return { opened: true, mode: "tauri", label, url };
     } catch (err) {

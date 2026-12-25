@@ -19,6 +19,7 @@ pub mod launch_agent;
 mod menu;
 pub mod peer_wake;
 pub mod permissions;
+pub mod popout;
 pub mod popover;
 pub mod pressure;
 pub mod shell;
