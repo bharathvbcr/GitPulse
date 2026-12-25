@@ -290,6 +290,7 @@
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import WrapText from "@lucide/svelte/icons/wrap-text";
   import { openPopoutWindow } from "../windowing/popout";
+  import { popoutSelectionFrom } from "../windowing/popoutSelection";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
   import { pageSearchScope, registerPageSearch } from "../search/pageSearch.svelte";
@@ -3193,7 +3194,8 @@
           data-testid="diff-popout-btn"
           title="Pop out DiffViewer into a separate window"
           aria-label="Pop out DiffViewer"
-          onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
+          onclick={() =>
+            void openPopoutWindow("diff", $currentRepoPath, { selection: popoutSelectionFrom($repoStore) })}
         >
           <PictureInPicture2 size={13} />
         </button>

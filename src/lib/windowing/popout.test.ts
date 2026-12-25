@@ -50,6 +50,25 @@ describe("popout window through the backend command", () => {
     expect(backend.calls[1].args).toMatchObject({ kind: "terminal", repoPath: null, title: "Waylode Terminal", width: 960, height: 620 });
   });
 
+  it("carries the selected diff to the backend, and never to a terminal window", async () => {
+    const selection = {
+      kind: "compare" as const,
+      filePath: "src/a b.ts",
+      commitId: "feat",
+      parentIndex: null,
+      compareBase: "main",
+      staged: false,
+    };
+    const deps = { tauri: true, baseHref: "http://localhost/", selection };
+    const diff = await openPopoutWindow("diff", "/work/app", deps);
+    expect(backend.calls[0].args.selection).toEqual(selection);
+    expect(parsePopoutQuery(new URL(diff.url).search)).toEqual({ kind: "diff", repoPath: "/work/app", selection });
+
+    const terminal = await openPopoutWindow("terminal", "/work/app", deps);
+    expect(backend.calls[1].args.selection).toBeUndefined();
+    expect(terminal.url).toBe("http://localhost/?popout=terminal&repo=%2Fwork%2Fapp");
+  });
+
   it("reports the window as not opened, with the backend's reason, when creation fails", async () => {
     backend.failure = new Error("a window with that label already exists");
     const failed = await openPopoutWindow("terminal", "/work/app", { tauri: true, baseHref: "http://localhost/" });

@@ -8,8 +8,11 @@
   import PromptModal from "./PromptModal.svelte";
   import ToastContainer from "./ToastContainer.svelte";
   import Tooltip from "./Tooltip.svelte";
+  import { whenMainReady } from "../boot/bootReady";
+  import { diagnostics } from "../diagnostics/diagnostics";
   import { repoStore } from "../stores/repoStore";
   import { parsePopoutQuery } from "../windowing/popout";
+  import { openPopoutSelection } from "../windowing/popoutSelection";
 
   const loadDiffViewer: ViewLoader = () => import("./DiffViewer.svelte");
   const loadTerminalPanel: ViewLoader = () => import("./TerminalPanel.svelte");
@@ -19,7 +22,20 @@
   );
 
   onMount(() => {
-    const repoPath = target?.repoPath;
+    const repoPath = target?.repoPath ?? null;
+    const selection = target?.selection;
+    if (selection) {
+      let cancelled = false;
+      openPopoutSelection(repoStore, selection, {
+        repoPath,
+        currentPath: () => $repoStore.currentPath,
+        ready: whenMainReady,
+        cancelled: () => cancelled,
+      }).catch((error) => diagnostics.warn("popout:selection", error));
+      return () => {
+        cancelled = true;
+      };
+    }
     if (repoPath && $repoStore.currentPath !== repoPath) {
       void repoStore.openRepo(repoPath);
     }

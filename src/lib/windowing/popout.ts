@@ -3,12 +3,15 @@
 
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
+import { readSelectionParams, writeSelectionParams, type PopoutDiffSelection } from "./popoutSelection";
 
 export type PopoutKind = "diff" | "terminal";
 
 export interface PopoutTarget {
   kind: PopoutKind;
   repoPath: string | null;
+  /** The diff a detached diff window opens on; absent when nothing was selected. */
+  selection?: PopoutDiffSelection;
 }
 
 export interface PopoutOpenResult {
@@ -28,10 +31,16 @@ export function parsePopoutQuery(search: string): PopoutTarget | null {
   if (rawKind !== "diff" && rawKind !== "terminal") return null;
   const rawRepo = params.get("repo");
   const repoPath = rawRepo && rawRepo.trim() ? rawRepo.trim() : null;
-  return { kind: rawKind, repoPath };
+  const selection = rawKind === "diff" ? readSelectionParams(params) : null;
+  return { kind: rawKind, repoPath, ...(selection ? { selection } : {}) };
 }
 
-export function buildPopoutUrl(kind: PopoutKind, repoPath: string | null, baseHref?: string): string {
+export function buildPopoutUrl(
+  kind: PopoutKind,
+  repoPath: string | null,
+  baseHref?: string,
+  selection?: PopoutDiffSelection | null,
+): string {
   const origin =
     baseHref ??
     (typeof window !== "undefined" && window.location?.href
@@ -44,6 +53,7 @@ export function buildPopoutUrl(kind: PopoutKind, repoPath: string | null, baseHr
   } else {
     url.searchParams.delete("repo");
   }
+  if (kind === "diff" && selection) writeSelectionParams(url.searchParams, selection);
   return url.toString();
 }
 
@@ -62,6 +72,8 @@ export interface PopoutWindowDeps {
   ) => Promise<void> | void;
   openBrowserWindow?: (url: string, label: string) => unknown;
   baseHref?: string;
+  /** The diff on screen, for the detached diff to open on. */
+  selection?: PopoutDiffSelection | null;
 }
 
 export async function openPopoutWindow(
@@ -71,7 +83,8 @@ export async function openPopoutWindow(
 ): Promise<PopoutOpenResult> {
   popoutCounter += 1;
   const label = `waylode-popout-${kind}-${popoutCounter}`;
-  const url = buildPopoutUrl(kind, repoPath, deps.baseHref);
+  const selection = kind === "diff" ? (deps.selection ?? undefined) : undefined;
+  const url = buildPopoutUrl(kind, repoPath, deps.baseHref, selection);
   const title = popoutWindowTitle(kind, repoPath);
   const inTauri = deps.tauri ?? isTauri();
 
@@ -84,7 +97,15 @@ export async function openPopoutWindow(
       } else {
         // Opened by the backend: on Windows the new webview must be given the
         // main window's browser arguments, which only it knows.
-        await invoke("cmd_open_popout_window", { label, kind, repoPath, title, width, height });
+        await invoke("cmd_open_popout_window", {
+          label,
+          kind,
+          repoPath,
+          selection,
+          title,
+          width,
+          height,
+        });
       }
       return { opened: true, mode: "tauri", label, url };
     } catch (err) {

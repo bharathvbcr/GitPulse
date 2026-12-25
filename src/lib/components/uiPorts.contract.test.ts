@@ -128,6 +128,14 @@ describe("detached windows", () => {
       expect(shell).toContain(host);
     }
   });
+
+  it("opens a detached diff on the diff it was popped out of", () => {
+    const button = between(read("DiffViewer.svelte"), 'data-testid="diff-popout-btn"', "</button>");
+    expect(button).toContain("selection: popoutSelectionFrom($repoStore)");
+    const shell = read("PopoutShell.svelte");
+    expect(shell).toContain("openPopoutSelection(repoStore, selection, {");
+    expect(shell).toContain("ready: whenMainReady,");
+  });
 });
 
 describe("Mavi rail Enter", () => {
