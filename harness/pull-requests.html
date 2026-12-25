@@ -418,6 +418,47 @@
           check("a detached HEAD cannot open one", () =>
             detachedCreate().textContent.includes("HEAD is detached") && !button(detachedCreate(), "Open pull request…"));
 
+          // --- ready, edit, update, close, reopen ------------------------------
+          check("a draft offers to be marked ready, an open one to become a draft", () =>
+            !!button(pane(8), "Mark ready for review…") && !button(pane(8), "Convert to draft…") &&
+            !!button(open, "Convert to draft…") && !button(open, "Mark ready for review…"));
+          check("only a closed pull request can be reopened", () => !!button(pane(9), "Reopen…") && !button(open, "Reopen…"));
+          let sentBefore = sent.length;
+          await set(open.querySelector('textarea[aria-label="Review comment for #7"]'), "A review not sent yet");
+          button(open, "Close…").click();
+          await until(() => !!prompt());
+          check("closing asks first and says the branch is kept", () =>
+            sent.length === sentBefore && prompt().options.destructive === true && prompt().options.message.includes("is kept"));
+          completePrompt(false); await wait(); await tick();
+          check("a cancelled close sends nothing", () => sent.length === sentBefore);
+          button(open, "Close…").click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => sent.length === sentBefore + 1 && !button(open, "Close…").disabled);
+          check("a confirmed close names only the pull request", () =>
+            JSON.stringify(sent.at(-1)) === '{"kind":"close","number":7}');
+          check("and keeps a review that was not sent", () =>
+            open.querySelector('textarea[aria-label="Review comment for #7"]').value === "A review not sent yet");
+          await set(open.querySelector('textarea[aria-label="Review comment for #7"]'), "");
+          button(pane(9), "Reopen…").click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => sent.at(-1).kind === "reopen" && sent.at(-1).number === 9);
+          button(open, "Edit").click(); await tick();
+          const editForm = open.querySelector('[data-testid="pr-edit-form"]');
+          check("an edit that changes nothing can't be saved", () => button(editForm, "Save changes…").disabled);
+          await set(editForm.querySelector('input[aria-label="Base branch of #7"]'), "develop");
+          button(editForm, "Save changes…").click();
+          await until(() => !!prompt());
+          check("a new base branch is named before it is sent", () => prompt().options.message.includes("main → develop"));
+          completePrompt(true);
+          await until(() => sent.at(-1).kind === "edit" && !open.querySelector('[data-testid="pr-edit-form"]'));
+          check("and only the base is sent", () => JSON.stringify(sent.at(-1)) === '{"kind":"edit","number":7,"base":"develop"}');
+          button(pane(8), "Edit").click(); await tick();
+          check("a description that was cut can't be edited here", () =>
+            pane(8).textContent.includes("can only be edited on GitHub") && !pane(8).querySelector('textarea[aria-label="Description of #8"]'));
+          button(pane(8), "Cancel").click(); await tick();
+
           // --- checkout stays in place; a worktree is a separate action ------
           const sentBeforeCheckout = sent.length;
           button(pane(9), "Checkout in place").click();

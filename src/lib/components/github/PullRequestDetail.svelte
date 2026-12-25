@@ -24,6 +24,7 @@
     type PrTriageReport,
   } from "../../stores/lappiStore";
   import Skeleton from "../Skeleton.svelte";
+  import PullRequestEditForm from "./PullRequestEditForm.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { verdictLabel } from "../../stores/harnessStore";
   import {
@@ -32,6 +33,7 @@
     describePrWorktree,
     mapReviewCommentsToGitHub,
     openPullRequestWorktree,
+    prActionFailure,
     withVerdict,
   } from "../../github/prActions";
   import type {
@@ -146,6 +148,7 @@
   let deleteBranch = $state(false);
   let overridePreflight = $state(false);
   let overrideReason = $state("");
+  let editing = $state(false);
   let inflight: AsyncGuard | null = null;
 
   // Per-check annotations & cached Actions job logs (loaded on demand when a failing check is expanded)
@@ -429,6 +432,7 @@
     void detailKey;
     overridePreflight = false;
     overrideReason = "";
+    editing = false;
     expandedCheckKey = null;
     annotationsByCheck = {};
     logsByCheck = {};
@@ -514,7 +518,8 @@
         // effect is left to drop the draft: reopening would offer it again.
         composerDraftStore.delete(commentKeyAtSubmit);
         if (commentDraftKey === commentKeyAtSubmit) commentBody = "";
-      } else if (action.kind !== "toggle_checklist_item") reviewBody = "";
+      } else if (action.kind === "review" || action.kind === "merge") reviewBody = "";
+      if (action.kind === "edit") editing = false;
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
@@ -529,13 +534,8 @@
         await load();
       }
     } catch (error) {
-      const baseError = action.kind === "merge"
-        ? failure("merge", `#${number}`, error)
-        : action.kind === "comment"
-          ? failure("post", "the comment", error)
-          : action.kind === "toggle_checklist_item"
-            ? failure("update", "the checklist", error)
-            : failure("submit", "the review", error);
+      const { verb, object } = prActionFailure(action);
+      const baseError = failure(verb, object, error);
       if (submittedInline) {
         actionError = `${baseError} Local inline comments were kept. If the pull request has changed, refresh its diff and try again.`;
       } else {
@@ -852,8 +852,8 @@
       await loadThreads(true);
       return true;
     } catch (error) {
-      const verb = action.kind === "reply_thread" ? "reply to" : action.resolved ? "resolve" : "unresolve";
-      actionError = failure(verb, "the review thread", error);
+      const { verb, object } = prActionFailure(action);
+      actionError = failure(verb, object, error);
       return false;
     } finally {
       busy = false;
@@ -1924,6 +1924,29 @@
           onclick={() => void merge()}
         >Merge…</button>
       </div>
+      {#if editing}
+        <PullRequestEditForm
+          {detail}
+          disabled={busy || locked}
+          onSave={(action) => void run(action, `Saved the changes to #${number}.`)}
+          onCancel={() => (editing = false)}
+        />
+      {/if}
+      <div class="flex flex-wrap gap-1.5" data-testid="pr-lifecycle">
+        {#if !editing}
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => (editing = true)}>Edit</button>
+        {/if}
+        {#if detail.is_draft}
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number }, `Marked #${number} ready for review.`)}>Mark ready for review…</button>
+        {:else}
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number, undo: true }, `Converted #${number} to a draft.`)}>Convert to draft…</button>
+        {/if}
+        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Merge {detail.base_ref} into {detail.head_ref} on GitHub" onclick={() => void run({ kind: "update_branch", number }, `Updated the branch of #${number}.`)}>Update branch…</button>
+        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Rebase {detail.head_ref} onto {detail.base_ref} on GitHub" onclick={() => void run({ kind: "update_branch", number, rebase: true }, `Rebased the branch of #${number}.`)}>Rebase branch…</button>
+        <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "close", number }, `Closed #${number}.`)}>Close…</button>
+      </div>
+    {:else if detail.state === "CLOSED"}
+      <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "reopen", number }, `Reopened #${number}.`)}>Reopen…</button>
     {/if}
     {/if}
   {/if}

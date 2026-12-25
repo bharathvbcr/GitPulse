@@ -765,7 +765,14 @@ export type PrAction =
       item_label: string;
     }
   | { kind: "reply_thread"; number: number; thread_id: string; body: string }
-  | { kind: "resolve_thread"; number: number; thread_id: string; resolved: boolean };
+  | { kind: "resolve_thread"; number: number; thread_id: string; resolved: boolean }
+  /** Out of draft, or back into it with `undo`. */
+  | { kind: "ready"; number: number; undo?: boolean }
+  /** Only the fields that are set change. `body` needs the `expected_body` it was edited from. */
+  | { kind: "edit"; number: number; title?: string; body?: string; expected_body?: string; base?: string }
+  | { kind: "close"; number: number }
+  | { kind: "reopen"; number: number }
+  | { kind: "update_branch"; number: number; rebase?: boolean };
 
 /** Mirrors `GitHubRemoteOption` in src-tauri/src/github/remote_choice.rs. */
 export interface GitHubRemoteOption {

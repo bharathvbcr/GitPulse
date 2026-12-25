@@ -508,8 +508,8 @@ pub async fn cmd_github_pr_threads(
     off_thread(move || crate::github::fetch_pull_request_threads(&repo_path, number)).await
 }
 
-/// Creates, reviews, comments on, edits checklist items in, answers review
-/// threads of, or merges a pull request through gh. Each is published on
+/// Creates, reviews, comments on, edits, answers review threads of, closes,
+/// reopens, updates or merges a pull request through gh. Each is published on
 /// GitHub, so the frontend confirms first. The argv is built once, judged, and
 /// that same argv is what runs.
 #[tauri::command(async)]
@@ -536,6 +536,24 @@ pub async fn cmd_github_pr_action(
                     *expected_checked,
                 )?;
                 crate::github::pr_edit_body_argv(&remote, *number, &patched)?
+            }
+            crate::github::PrAction::Edit {
+                number,
+                title,
+                body: Some(body),
+                expected_body: Some(expected_body),
+                base,
+            } => {
+                let current = crate::github::fetch_pr_body(&repo_path, &remote, *number)?;
+                let merged = crate::github::merge_edited_pr_body(&current, expected_body, body)?;
+                let edit = crate::github::PrAction::Edit {
+                    number: *number,
+                    title: title.clone(),
+                    body: Some(merged),
+                    expected_body: Some(expected_body.clone()),
+                    base: base.clone(),
+                };
+                crate::github::pr_action_argv(&remote, &edit, None)?
             }
             crate::github::PrAction::Create { .. } => {
                 let head = GitReader::current_branch(&repo_path)?
@@ -582,7 +600,12 @@ pub async fn cmd_github_pr_action(
             | crate::github::PrAction::Comment { .. }
             | crate::github::PrAction::ToggleChecklistItem { .. }
             | crate::github::PrAction::ReplyThread { .. }
-            | crate::github::PrAction::ResolveThread { .. } => {}
+            | crate::github::PrAction::ResolveThread { .. }
+            | crate::github::PrAction::Ready { .. }
+            | crate::github::PrAction::Edit { .. }
+            | crate::github::PrAction::Close { .. }
+            | crate::github::PrAction::Reopen { .. }
+            | crate::github::PrAction::UpdateBranch { .. } => {}
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;

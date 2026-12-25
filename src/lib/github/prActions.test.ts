@@ -9,6 +9,8 @@ import {
   mapReviewCommentSide,
   mapReviewCommentsToGitHub,
   openPullRequestWorktree,
+  prActionFailure,
+  pullRequestEdit,
   withVerdict,
   type PrWorktreeOpened,
 } from "./prActions";
@@ -183,6 +185,60 @@ describe("describePrAction", () => {
     expect(toggle.message).toContain('Check off "Verify tests" in #7 Add search?');
     expect(toggle.message).toContain("refuses to save if it changed on GitHub");
     expect(toggle.destructive).toBe(false);
+  });
+});
+
+describe("a pull request's lifecycle actions", () => {
+  const ask = (action: Parameters<typeof describePrAction>[0]) =>
+    describePrAction(action, "acme/gitpulse", { pr });
+
+  it("asks before each, naming the pull request and where it is published", () => {
+    for (const [action, says] of [
+      [{ kind: "ready", number: 7 }, "Mark #7 Add search ready for review?"],
+      [{ kind: "ready", number: 7, undo: true }, "Convert #7 Add search back to a draft?"],
+      [{ kind: "reopen", number: 7 }, "Reopen #7 Add search?"],
+      [{ kind: "update_branch", number: 7 }, "Merge main into feat/search on GitHub?"],
+      [{ kind: "edit", number: 7, base: "develop" }, "Base branch: main → develop"],
+    ] as const) {
+      const confirmation = ask(action);
+      expect(confirmation.message).toContain(says);
+      expect(confirmation.message).toContain("published on GitHub (acme/gitpulse)");
+      expect(confirmation.destructive).toBe(false);
+    }
+  });
+
+  it("marks closing and rebasing destructive, and says that closing keeps the branch", () => {
+    const close = ask({ kind: "close", number: 7 });
+    expect(close.destructive).toBe(true);
+    expect(close.message).toContain("Close #7 Add search without merging it?");
+    expect(close.message).toContain("The branch feat/search is kept");
+    const rebase = ask({ kind: "update_branch", number: 7, rebase: true });
+    expect(rebase.destructive).toBe(true);
+    expect(rebase.message).toContain("rewrites the commits of feat/search");
+  });
+
+  it("sends only what an edit changed, and the description it was edited from", () => {
+    const before = { ...pr, body: "One\r\nTwo" };
+    const form = { title: pr.title, base: pr.base_ref, body: "One\nTwo" };
+    expect(pullRequestEdit(before, form)).toBeNull();
+    expect(pullRequestEdit(before, { ...form, title: " " })).toBeNull();
+    expect(pullRequestEdit(before, { ...form, base: "" })).toBeNull();
+    expect(pullRequestEdit(before, { ...form, title: "Search " })).toEqual({ kind: "edit", number: 7, title: "Search" });
+    expect(pullRequestEdit(before, { ...form, body: "Three" })).toEqual({
+      kind: "edit",
+      number: 7,
+      body: "Three",
+      expected_body: "One\r\nTwo",
+    });
+    expect(pullRequestEdit(before, { ...form, body: "One\nThree" })?.body).toBe("One\r\nThree");
+    // A description cut for display would lose its end.
+    expect(pullRequestEdit({ ...before, body_truncated: true }, { ...form, body: "Three" })).toBeNull();
+  });
+
+  it("names what did not go through", () => {
+    expect(prActionFailure({ kind: "close", number: 7 })).toEqual({ verb: "close", object: "#7" });
+    expect(prActionFailure({ kind: "ready", number: 7 })).toEqual({ verb: "mark", object: "#7 ready for review" });
+    expect(prActionFailure({ kind: "update_branch", number: 7 })).toEqual({ verb: "update", object: "the branch of #7" });
   });
 });
 

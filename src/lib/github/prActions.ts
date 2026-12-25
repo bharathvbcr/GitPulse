@@ -120,6 +120,65 @@ export async function confirmAndRunPrAction(
   }
 }
 
+/**
+ * The edit that turns `before` into what the form holds, or `null` when it
+ * changes nothing or would leave no title or base. A description that was cut
+ * for display is never sent back: saving it would drop the rest.
+ */
+export function pullRequestEdit(
+  before: Pick<PullRequestDetail, "number" | "title" | "base_ref" | "body" | "body_truncated">,
+  form: { title: string; base: string; body: string },
+): Extract<PrAction, { kind: "edit" }> | null {
+  const title = form.title.trim();
+  const base = form.base.trim();
+  if (!title || !base) return null;
+  // A text field turns `\r\n` into `\n`; that alone is not an edit.
+  const lines = (text: string) => text.replaceAll("\r\n", "\n");
+  const bodyChanged = !before.body_truncated && lines(form.body) !== lines(before.body);
+  // Lines nobody touched keep the endings GitHub has for them.
+  const body = before.body.includes("\r\n") ? lines(form.body).replaceAll("\n", "\r\n") : form.body;
+  if (title === before.title.trim() && base === before.base_ref && !bodyChanged) return null;
+  return {
+    kind: "edit",
+    number: before.number,
+    ...(title !== before.title.trim() ? { title } : {}),
+    ...(base !== before.base_ref ? { base } : {}),
+    ...(bodyChanged ? { body, expected_body: before.body } : {}),
+  };
+}
+
+/** "Couldn't <verb> <object>" for an action that did not go through. */
+export function prActionFailure(action: PrAction): { verb: string; object: string } {
+  switch (action.kind) {
+    case "create":
+      return { verb: "open", object: "the pull request" };
+    case "review":
+      return { verb: "submit", object: "the review" };
+    case "merge":
+      return { verb: "merge", object: `#${action.number}` };
+    case "comment":
+      return { verb: "post", object: "the comment" };
+    case "toggle_checklist_item":
+      return { verb: "update", object: "the checklist" };
+    case "reply_thread":
+      return { verb: "reply to", object: "the review thread" };
+    case "resolve_thread":
+      return { verb: action.resolved ? "resolve" : "unresolve", object: "the review thread" };
+    case "ready":
+      return action.undo
+        ? { verb: "convert", object: `#${action.number} to a draft` }
+        : { verb: "mark", object: `#${action.number} ready for review` };
+    case "edit":
+      return { verb: "edit", object: `#${action.number}` };
+    case "close":
+      return { verb: "close", object: `#${action.number}` };
+    case "reopen":
+      return { verb: "reopen", object: `#${action.number}` };
+    case "update_branch":
+      return { verb: "update", object: `the branch of #${action.number}` };
+  }
+}
+
 export interface PrActionConfirmation {
   title: string;
   message: string;
@@ -298,6 +357,74 @@ export function describePrAction(
         message: [`${verb} this review thread on ${subject}?`, published].join("\n\n"),
         confirmLabel: verb,
         destructive: false,
+      };
+    }
+    case "ready": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: action.undo ? "Convert to Draft" : "Mark Ready for Review",
+        message: [
+          action.undo ? `Convert ${subject} back to a draft?` : `Mark ${subject} ready for review?`,
+          action.undo ? "It can't be merged until it is marked ready again." : "GitHub then asks any code owners to review it.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: action.undo ? "Convert to Draft" : "Mark Ready",
+        destructive: false,
+      };
+    }
+    case "edit": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const lines = [`Save these changes to ${subject}?`];
+      if (action.title !== undefined) lines.push(`New title: ${action.title.trim()}`);
+      if (action.base !== undefined) {
+        lines.push(`Base branch: ${context.pr ? `${context.pr.base_ref} → ` : ""}${action.base}`);
+      }
+      if (action.body !== undefined) {
+        lines.push(
+          action.body.trim() ? "The description is replaced with your text." : "The description is removed.",
+          "Waylode reads the description again first and refuses to save if it changed on GitHub.",
+        );
+      }
+      lines.push(published);
+      return { title: "Edit Pull Request", message: lines.join("\n\n"), confirmLabel: "Save Changes", destructive: false };
+    }
+    case "close": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Close Pull Request",
+        message: [
+          `Close ${subject} without merging it?`,
+          `The branch${context.pr ? ` ${context.pr.head_ref}` : ""} is kept, and the pull request can be reopened.`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Close Pull Request",
+        destructive: true,
+      };
+    }
+    case "reopen": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Reopen Pull Request",
+        message: [`Reopen ${subject}?`, published].join("\n\n"),
+        confirmLabel: "Reopen",
+        destructive: false,
+      };
+    }
+    case "update_branch": {
+      const pr = context.pr;
+      const head = pr ? pr.head_ref : `the branch of #${action.number}`;
+      const base = pr ? pr.base_ref : "its base branch";
+      return {
+        title: action.rebase ? "Rebase Pull Request Branch" : "Update Pull Request Branch",
+        message: [
+          action.rebase
+            ? `Rebase ${head} onto ${base} on GitHub? This rewrites the commits of ${head}.`
+            : `Merge ${base} into ${head} on GitHub?`,
+          "Local copies of the branch are not changed: pull before you commit to it again.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: action.rebase ? "Rebase Branch" : "Update Branch",
+        destructive: action.rebase === true,
       };
     }
   }

@@ -4813,7 +4813,10 @@ pub enum PrAction {
         override_reason: Option<String>,
     },
     /// Posts a standalone discussion comment on the pull request (`gh pr comment`).
-    Comment { number: u64, body: String },
+    Comment {
+        number: u64,
+        body: String,
+    },
     /// Toggles one Markdown task-list checkbox in the pull request description
     /// after re-fetching the body: one that is no longer `expected_body` is
     /// refused rather than overwritten.
@@ -4836,6 +4839,40 @@ pub enum PrAction {
         number: u64,
         thread_id: String,
         resolved: bool,
+    },
+    /// Takes a pull request out of draft, or back into it with `undo`.
+    Ready {
+        number: u64,
+        #[serde(default)]
+        undo: bool,
+    },
+    /// Changes the title, description or base branch: only the fields that are
+    /// set. A description goes with the `expected_body` it was edited from, and
+    /// is refused when GitHub no longer has that one.
+    Edit {
+        number: u64,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        expected_body: Option<String>,
+        #[serde(default)]
+        base: Option<String>,
+    },
+    /// Closes without merging. The branch is always kept.
+    Close {
+        number: u64,
+    },
+    Reopen {
+        number: u64,
+    },
+    /// Brings the head branch up to its base on GitHub, with a merge commit or
+    /// with `rebase`, which rewrites the head branch.
+    UpdateBranch {
+        number: u64,
+        #[serde(default)]
+        rebase: bool,
     },
 }
 
@@ -5442,6 +5479,74 @@ fn checkbox_state_offsets(body: &str, checked: bool) -> Vec<usize> {
 /// one render of the description.
 const MAX_CHECKBOX_CANDIDATES: usize = 256;
 
+/// Refuses to overwrite a description that is no longer the one the reader was
+/// shown. `expected_body` is that shown text, with hidden characters stripped.
+pub fn ensure_pr_body_unchanged(
+    remote_body: &str,
+    expected_body: &str,
+) -> Result<(), CommandError> {
+    if sanitize_gh_body(remote_body) == expected_body {
+        return Ok(());
+    }
+    Err(
+        "Conflict: the pull request description changed on GitHub since you loaded it. Reload the pull request and try again."
+            .into(),
+    )
+}
+
+/// The description to save for an edit of `expected_body` into `edited`,
+/// refusing when GitHub no longer has `expected_body`.
+///
+/// The reader edits a copy without the hidden characters, among them the
+/// joiners that hold an emoji together. Those outside the changed part are put
+/// back; bidirectional overrides and control characters stay out.
+pub fn merge_edited_pr_body(
+    remote_body: &str,
+    expected_body: &str,
+    edited: &str,
+) -> Result<String, CommandError> {
+    ensure_pr_body_unchanged(remote_body, expected_body)?;
+    let before: Vec<char> = expected_body.chars().collect();
+    let after: Vec<char> = edited.chars().collect();
+    let head = before
+        .iter()
+        .zip(&after)
+        .take_while(|(old, new)| old == new)
+        .count();
+    let tail = before[head..]
+        .iter()
+        .rev()
+        .zip(after[head..].iter().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let tail_start = before.len() - tail;
+    let (mut start, mut end) = (String::new(), String::new());
+    // Characters of `expected_body` passed so far.
+    let mut shown = 0;
+    for c in remote_body.chars() {
+        if is_unsafe_gh_control_or_bidi(c, true) {
+            if c.is_control() || BIDI_OVERRIDE_CHARS.contains(&c) {
+                continue;
+            }
+            if shown < head {
+                start.push(c);
+            } else if shown > tail_start {
+                end.push(c);
+            }
+            continue;
+        }
+        if shown < head {
+            start.push(c);
+        } else if shown >= tail_start {
+            end.push(c);
+        }
+        shown += 1;
+    }
+    start.extend(&after[head..after.len() - tail]);
+    start.push_str(&end);
+    Ok(start)
+}
+
 /// Toggles the `item_index`-th task checkbox of `remote_body`, refusing when
 /// the description is no longer the `expected_body` the reader was looking at.
 ///
@@ -5458,13 +5563,8 @@ pub fn patch_checklist_item_body(
     item_index: usize,
     expected_checked: bool,
 ) -> Result<String, CommandError> {
+    ensure_pr_body_unchanged(remote_body, expected_body)?;
     let shown = sanitize_gh_body(remote_body);
-    if shown != expected_body {
-        return Err(
-            "Conflict: the pull request description changed on GitHub since you loaded it. Reload the pull request and try again."
-                .into(),
-        );
-    }
     let mut wanted = rendered_task_states(&shown)?;
     match wanted.get_mut(item_index) {
         Some(state) if *state == expected_checked => *state = !expected_checked,
@@ -5552,6 +5652,13 @@ fn thread_mutation_argv(
     }
     args.extend(api_host_flags(remote));
     args
+}
+
+fn pr_number_arg(number: u64) -> Result<String, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    Ok(number.to_string())
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -5743,6 +5850,52 @@ pub fn pr_action_argv(
                 UNRESOLVE_THREAD_MUTATION
             };
             return Ok(thread_mutation_argv(remote, mutation, thread_id, None));
+        }
+        PrAction::Ready { number, undo } => {
+            args.extend(["ready".to_string(), pr_number_arg(*number)?]);
+            if *undo {
+                args.push("--undo".into());
+            }
+        }
+        PrAction::Edit {
+            number,
+            title,
+            body,
+            expected_body,
+            base,
+        } => {
+            args.extend(["edit".to_string(), pr_number_arg(*number)?]);
+            if title.is_none() && body.is_none() && base.is_none() {
+                return Err("The edit changes nothing".into());
+            }
+            if let Some(title) = title {
+                validate_gh_title("Pull request", title)?;
+                args.extend(["--title".to_string(), title.trim().to_string()]);
+            }
+            if let Some(body) = body {
+                if expected_body.is_none() {
+                    return Err("A new description needs the one it was edited from".into());
+                }
+                validate_gh_body("Pull request", body)?;
+                args.extend(["--body".to_string(), body.clone()]);
+            }
+            if let Some(base) = base {
+                crate::engine::git_writer::validate_ref_name(base)
+                    .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+                args.extend(["--base".to_string(), base.clone()]);
+            }
+        }
+        PrAction::Close { number } => {
+            args.extend(["close".to_string(), pr_number_arg(*number)?]);
+        }
+        PrAction::Reopen { number } => {
+            args.extend(["reopen".to_string(), pr_number_arg(*number)?]);
+        }
+        PrAction::UpdateBranch { number, rebase } => {
+            args.extend(["update-branch".to_string(), pr_number_arg(*number)?]);
+            if *rebase {
+                args.push("--rebase".into());
+            }
         }
     }
     args.extend(gh_repo_flags(remote));
@@ -7295,6 +7448,135 @@ mod tests {
     }
 
     #[test]
+    fn pr_action_argv_renders_the_lifecycle_actions_exactly() {
+        let edit = |title: Option<&str>, body: Option<&str>, base: Option<&str>| PrAction::Edit {
+            number: 12,
+            title: title.map(String::from),
+            body: body.map(String::from),
+            expected_body: body.map(|_| "Before".to_string()),
+            base: base.map(String::from),
+        };
+        for (action, expected) in [
+            (
+                PrAction::Ready {
+                    number: 12,
+                    undo: false,
+                },
+                vec!["ready", "12"],
+            ),
+            (
+                PrAction::Ready {
+                    number: 12,
+                    undo: true,
+                },
+                vec!["ready", "12", "--undo"],
+            ),
+            (PrAction::Close { number: 12 }, vec!["close", "12"]),
+            (PrAction::Reopen { number: 12 }, vec!["reopen", "12"]),
+            (
+                PrAction::UpdateBranch {
+                    number: 12,
+                    rebase: false,
+                },
+                vec!["update-branch", "12"],
+            ),
+            (
+                PrAction::UpdateBranch {
+                    number: 12,
+                    rebase: true,
+                },
+                vec!["update-branch", "12", "--rebase"],
+            ),
+            (
+                edit(None, None, Some("feat/base")),
+                vec!["edit", "12", "--base", "feat/base"],
+            ),
+            (
+                edit(Some(" New title "), Some("-- not a flag"), None),
+                vec![
+                    "edit",
+                    "12",
+                    "--title",
+                    "New title",
+                    "--body",
+                    "-- not a flag",
+                ],
+            ),
+        ] {
+            let mut wanted = vec!["gh", "pr"];
+            wanted.extend(expected);
+            wanted.extend(["--repo", "acme/gitpulse"]);
+            let argv = pr_action_argv(&acme(), &action, None).unwrap();
+            assert_eq!(argv, wanted);
+            assert!(!validate_pr_action_argv(&argv, false).unwrap());
+            assert!(pr_action_stdin(&action).unwrap().is_none());
+        }
+        for refused in [
+            edit(None, None, None),
+            edit(Some("  "), None, None),
+            edit(None, Some("x\u{0007}"), None),
+            edit(None, None, Some("-evil")),
+            PrAction::Edit {
+                number: 12,
+                title: None,
+                body: Some("After".into()),
+                expected_body: None,
+                base: None,
+            },
+            PrAction::Ready {
+                number: 0,
+                undo: false,
+            },
+            PrAction::Close { number: 0 },
+            PrAction::Reopen { number: 0 },
+            PrAction::UpdateBranch {
+                number: 0,
+                rebase: false,
+            },
+        ] {
+            assert!(
+                pr_action_argv(&acme(), &refused, None).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_pull_request_body_is_not_overwritten() {
+        assert!(ensure_pr_body_unchanged("\u{202E}Before", "Before").is_ok());
+        assert!(ensure_pr_body_unchanged("Edited meanwhile", "Before")
+            .unwrap_err()
+            .contains("Conflict"));
+    }
+
+    #[test]
+    fn an_edited_pull_request_body_keeps_the_hidden_characters_around_the_edit() {
+        // A joined emoji on each side of the edit, and an override that stays out.
+        let coder = "\u{1F469}\u{200D}\u{1F4BB}";
+        let remote = format!("{coder} one\u{202E}\ntwo\nthree {coder}");
+        let shown = sanitize_gh_body(&remote);
+        assert_ne!(shown, remote);
+        for (old, new) in [("two", "2"), ("two\n", ""), ("two", "two and a half")] {
+            assert_eq!(
+                merge_edited_pr_body(&remote, &shown, &shown.replace(old, new)).unwrap(),
+                format!("{coder} one\ntwo\nthree {coder}").replace(old, new)
+            );
+        }
+        // Half of an emoji taken away leaves no joiner behind.
+        assert_eq!(
+            merge_edited_pr_body(coder, &sanitize_gh_body(coder), "\u{1F469}").unwrap(),
+            "\u{1F469}"
+        );
+        assert_eq!(
+            merge_edited_pr_body(coder, &sanitize_gh_body(coder), "").unwrap(),
+            ""
+        );
+        assert!(merge_edited_pr_body("Edited meanwhile", "Before", "After")
+            .unwrap_err()
+            .contains("Conflict"));
+    }
+
+    #[test]
     fn pr_action_argv_refuses_what_would_prompt_or_mislead() {
         let create = |title: &str, base: &str| PrAction::Create {
             title: title.into(),
@@ -7815,6 +8097,42 @@ mod tests {
             resolve,
             PrAction::ResolveThread { resolved: true, .. }
         ));
+        for (json, expected) in [
+            (
+                r#"{"kind":"ready","number":4}"#,
+                PrAction::Ready {
+                    number: 4,
+                    undo: false,
+                },
+            ),
+            (
+                r#"{"kind":"edit","number":4,"base":"main"}"#,
+                PrAction::Edit {
+                    number: 4,
+                    title: None,
+                    body: None,
+                    expected_body: None,
+                    base: Some("main".into()),
+                },
+            ),
+            (
+                r#"{"kind":"close","number":4}"#,
+                PrAction::Close { number: 4 },
+            ),
+            (
+                r#"{"kind":"reopen","number":4}"#,
+                PrAction::Reopen { number: 4 },
+            ),
+            (
+                r#"{"kind":"update_branch","number":4,"rebase":true}"#,
+                PrAction::UpdateBranch {
+                    number: 4,
+                    rebase: true,
+                },
+            ),
+        ] {
+            assert_eq!(serde_json::from_str::<PrAction>(json).unwrap(), expected);
+        }
     }
 
     #[test]
