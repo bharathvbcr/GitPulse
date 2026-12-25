@@ -125,6 +125,7 @@ export const CONTRACTS = Object.freeze([
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },
   { label: "coverage", rustPath: DEFAULT_RUST_SOURCE, tsPath: DEFAULT_TS_SOURCE, structs: CHECKED_STRUCTS },
+  { label: "diff-coverage", rustPath: rust("analyzer", "diff_coverage.rs"), tsPath: DEFAULT_TS_SOURCE, structs: ["ChangedFileCoverage", "DiffCoverageSummary"] },
   { label: "terminal", rustPath: TERMINAL_RUST_SOURCE, tsPath: TERMINAL_TS_SOURCE, structs: TERMINAL_STRUCTS },
   // Whether Claude Code saved a hosted conversation (`cmd_terminal_conversations`):
   // Resume is offered only when `transcript` reads "found".
@@ -379,6 +380,7 @@ export const CONTRACTS = Object.freeze([
   { label: "submodules", rustPath: rust("engine", "submodules.rs"), tsPath: ts("repos", "submodules.ts"), structs: ["SubmoduleInfo", "SubmoduleList"] },
   // Events are a second wire surface: emitted payloads, not command returns.
   { label: "repo-events", rustPath: rust("watcher", "mod.rs"), tsPath: ts("repos", "events.ts"), structs: ["RepoChangedPayload", "RepoChange"] },
+  { label: "coverage-artifact-events", rustPath: rust("watcher", "coverage_watch.rs"), tsPath: ts("repos", "events.ts"), structs: ["CoverageArtifactsChangedPayload"] },
   { label: "native-menu-state", rustPath: rust("desktop", "state.rs"), tsPath: ts("desktop", "menuState.ts"), structs: ["MenuState", "MenuLabel", "MenuRepository", "StatusCard", "MenuAgentRequest"] },
   { label: "awake", rustPath: rust("desktop", "awake", "model.rs"), tsPath: ts("awake", "types.ts"), structs: ["AwakeConfig", "WaitingAudioDevice", "RunningAppInfo", "ThrottledBrowserInfo", "SudoersSetupInfo", "AwakeSummary", "AwakeSnapshot"] },
   { label: "accessibility-display", rustPath: rust("desktop", "accessibility.rs"), tsPath: ts("ui", "transparencyPreference.ts"), structs: ["AccessibilityDisplay"] },

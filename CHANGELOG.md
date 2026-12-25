@@ -13,6 +13,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Coverage of the lines you changed.** Insights → Coverage → **Changed files**
+  marks each tracked file with uncommitted edits as covered, partial, stale
+  (edited after its report was written) or unmeasured. Untracked files are not
+  checked. The page also shows when the newest report was written, and rescans by
+  itself when a report is written, gitignored ones included.
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →
   Browser → Only open local addresses** brings the old limit back, on every plan.

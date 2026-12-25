@@ -23,7 +23,8 @@ Go coverprofiles, Istanbul/NYC JSON, JaCoCo and Clover for their supported langu
 families. Prefer the paths shown for the specific repository; monorepo outputs
 must preserve each suite's data and resolve source paths inside the checkout.
 
-When the agent finishes, press **Rescan**. Confirm the expected artifacts and file
+When the agent writes a report, the page rescans by itself; **Rescan** does the
+same on demand. Confirm the expected artifacts and file
 rows appear. A successful test command alone does not establish usable coverage.
 Missing tools, failed tests and partial module coverage should remain visible in
 the agent's result instead of being represented as a complete measurement.
@@ -56,10 +57,33 @@ selected file, its measured totals and up to 100 available missed blocks. Missin
 or partial line details remain explicit. Uncheck **Focus on …** to return to the
 repository task. Changing selection updates the focused prompt.
 
+## Changed lines
+
+**Changed files** in the gaps filter lists the tracked source files that differ
+from `HEAD` and looks up each added or modified line in the reports:
+
+- **Covered**: every changed line a report measured was hit.
+- **Partial**: at least one of them was not.
+- **Stale**: the file was edited after its report was written. The counts from
+  before the edit are shown for comparison only, never as a result.
+- **Unmeasured**: no report measured any of the changed lines.
+
+The header totals the measured changed lines. Selecting a file marks its changed
+lines beside the gutter. **Untracked files are not checked**, because they are in
+no `git diff`: stage a new file to include it. When the diff cannot be read (no
+commit yet, for instance), nothing is claimed about the edits.
+
+After the first scan of an open repository, Waylode watches the folders the
+scanner reads reports from, gitignored ones included, and rescans coverage when a
+report is written. It watches at most 32 folders per repository, and on Linux
+fewer when the shared inotify budget is spent; **Rescan** still reads the rest.
+Swift and nested Dart report folders are created by the test run itself, so the
+first report in a new one needs a **Rescan**.
+
 The status strip distinguishes measured, unmeasured, partial and failed scans.
-**Last scanned** is when Waylode read the report. Artifact generation timestamps
-and test outcomes are unavailable to the scanner, so it explicitly shows
-**Artifact age unknown**. A failed rescan retains the previous snapshot with a
+**Last scanned** is when Waylode read the report. **Newest report** is when the
+newest report file was last written, or **Artifact age unknown** when the file
+system gives no time. Test outcomes are unavailable to the scanner. A failed rescan retains the previous snapshot with a
 stale label and **Try again** action.
 
 The launch syntax uses the interactive positional prompt supported by
