@@ -212,6 +212,9 @@ describe("the app version is never retyped in source", () => {
         if (/agent-plugins\.org\/schemas\/|Agent Plugins 1\.0\.0/i.test(line)) return;
         // External scanner or tool protocols (e.g. govulncheck protocol_version)
         if (/protocol_version|scanner_name|govulncheck/i.test(line)) return;
+        // A shell script on a host with no checkout cannot call appVersion(). The bump
+        // moves this one line, and check-release-assets.mjs fails when it is behind.
+        if (relPath === "scripts/cloud/cloud-init.yaml" && line.trim() === `WAYLODE_VERSION="\${WAYLODE_VERSION:-v${VERSION}}"`) return;
         // UI placeholder for tag creation input
         if (/placeholder:\s*["']v?1\.0\.0["']/i.test(line)) return;
         // Test files and test fixtures testing semver logic, third-party crates, or mock git tags,

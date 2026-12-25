@@ -223,13 +223,19 @@ if(params.has("check")) {
     // Clipping is the last resort and it must cost the attribution first,
     // never a count — a half-drawn "+27" reads as a smaller number. Line two
     // has the full row now, so this fixture only overflows on a narrower
-    // sidebar: measure there, then put the 320px stage back.
-    sidebarEl.style.width = "280px";
+    // sidebar, and how narrow depends on the font: 280px is not enough for
+    // Segoe UI. Walk down until it does, then put the 320px stage back.
+    let twoLineClipAt = 0;
+    for (const w of [280, 270, 260, 250, 240]) {
+      sidebarEl.style.width = `${w}px`;
+      if (busy.scrollWidth > busy.clientWidth) {twoLineClipAt = w;break;}
+    }
     const paintedWidth = (el,line) => {
       const b = el.getBoundingClientRect(), edge = line.getBoundingClientRect().right;
       return Math.max(0, Math.min(b.right, edge) - b.left);
     };
-    check("at 280px line two clips rather than overflowing",busy.scrollWidth > busy.clientWidth);
+    check(`line two clips rather than overflowing (${twoLineClipAt ? `from ${twoLineClipAt}px` : `not at any tried width, line ${busy.scrollWidth}/${busy.clientWidth}px`})`,
+      twoLineClipAt > 0);
     check("clipping takes the author first — it paints nothing",paintedWidth(authorEl,busy)===0);
     check("clipping never touches a count",
       busy.querySelector('[aria-label*="additions"]').getBoundingClientRect().right
