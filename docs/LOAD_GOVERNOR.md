@@ -757,8 +757,10 @@ run`, `env`, `mod` or `version`, a nested call (`WAYLODE_LEASE_HELD` / `GITPULSE
 
 **Who is routed through it.** Every agent the app starts on this computer: an
 agent terminal, and a Mavi thread or best-of-N candidate on Claude Code, Codex
-or ACP (`sysload::lease::agent_launch_env`, one rule for all of them). A plain
-shell tab is a person's own, and a thread on an ssh host builds on that host.
+or ACP (`sysload::lease::agent_launch_env`, one rule for all of them). So is
+the Manvi that runs the workbench's work, with the settings in force when it
+starts; the one that only judges commands builds nothing. A plain shell tab is
+a person's own, and a thread on an ssh host builds on that host.
 
 **A link points only at a lease wrapper.** Before the app links `cargo` and `go`
 to its `waylode-hook`, and before anything routes a session through the links
