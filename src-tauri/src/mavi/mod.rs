@@ -733,16 +733,22 @@ fn start_inner(
             keys,
         }
     };
-    let id = format!(
-        "mavi-{}-{}",
-        session::now_ms(),
-        state.counter.fetch_add(1, Ordering::Relaxed)
-    );
     let mode = request.mode.trim().to_owned();
     let model = request.model.clone().filter(|m| !m.trim().is_empty());
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
+    // The same gate a terminal agent's PTY waits at, once the start is known to
+    // be allowed otherwise. An agent on an ssh host does not load this machine.
+    if let MaviTarget::Local { root } = &target {
+        crate::sysload::admit(crate::sysload::Site::AgentSpawn, root)
+            .map_err(|refused| CommandError::plain(refused.message()))?;
+    }
+    let id = format!(
+        "mavi-{}-{}",
+        session::now_ms(),
+        state.counter.fetch_add(1, Ordering::Relaxed)
+    );
 
     let session = match request.backend {
         MaviBackend::Claude => {
@@ -1713,6 +1719,63 @@ mod tests {
             .unwrap();
         assert!(command.contains(&*hook.to_string_lossy()), "{command}");
         assert!(command.ends_with("command-gate"), "{command}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_local_thread_is_refused_under_the_pressure_that_refuses_a_terminal() {
+        use crate::sysload::{GovernorInput, Level};
+        use std::os::unix::fs::PermissionsExt as _;
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", root.join("config").to_str().unwrap());
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        crate::test_support::trust_repo(&repo);
+        let ran = root.join("ran");
+        let program = root.join("agent");
+        std::fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = MaviState::default();
+        let start = |backend: MaviBackend| {
+            let mut req = request("ask", false);
+            req.repo_path = Some(repo.to_string_lossy().into_owned());
+            req.backend = backend;
+            state.start_with_options(
+                req,
+                Arc::new(|_, _| {}),
+                Some(program.to_string_lossy().into_owned()),
+                Some(&crate::isolation::policy::IsolationPolicy::default()),
+            )
+        };
+
+        let pressed =
+            crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
+        for backend in [MaviBackend::Claude, MaviBackend::Codex] {
+            let refusal = start(backend).unwrap_err();
+            assert!(
+                refusal
+                    .message()
+                    .contains("Agent launch refused (agent_spawn)"),
+                "{refusal:?}"
+            );
+        }
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+        assert!(!ran.exists(), "a refused agent ran");
+        drop(pressed);
+
+        // Refused, not spent: the same thread starts once the pressure clears.
+        let _calm = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Normal));
+        let summary = start(MaviBackend::Claude).expect("start");
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(20),
+            || ran.exists()
+        ));
+        state.stop_session(&summary.id);
     }
 
     #[test]

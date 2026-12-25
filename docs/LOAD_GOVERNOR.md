@@ -458,8 +458,10 @@ the same way by cards 3 and 4. The two callers are thin:
 
 - **1b, `sysload::admit`.** Called before an agent launch's checkout probes
   (`terminal_launch::prepare_in`), before its capacity check and worktree
-  build (`ensure_room`), and before an agent CLI's PTY opens
-  (`terminal::spawn_session_inner`; the user's own shell is never gated).
+  build (`ensure_room`), before an agent CLI's PTY opens
+  (`terminal::spawn_session_inner`; the user's own shell is never gated), and
+  before a local agent outside a terminal starts (`mavi::start_inner`: Mavi
+  threads and best-of-N candidates; a thread on an ssh host is not gated).
   `tests/governor_sites.rs` pins those places by function name.
 - **1c, `sysload::shed`.** Read by the spawn gate (`process::gate::acquire_until`)
   and nowhere else. A shed spawn is refused at once with the existing
