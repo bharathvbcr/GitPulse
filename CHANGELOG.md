@@ -13,6 +13,16 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
+  headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
+  commits, its tasks, ledger, terminal history and code index, and the agent versions
+  it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
+  offline except for the agents, and can be run again. Approvals, sign-ins and remote
+  passwords are not carried. See [Portable
+  environments](docs/PORTABLE_ENVIRONMENTS.md).
+- `wl workspace import --no-replace` refuses when the profile already has tasks or
+  terminal history, so a script cannot replace those of a profile that is in use.
+- The headless container image and `bootstrap.sh --from-source` include `wl`.
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →
   Browser → Only open local addresses** brings the old limit back, on every plan.
@@ -254,6 +264,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- A server set up with the generated cloud-init file got neither your SSH key nor the
+  setup script, because the file's nesting was lost.
+- `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not
+  exist. It now follows the version of the tree it is in.
 - **A file linked from a Markdown note opens in the pane that shows the note.** In the terminal dock's file pane the click changed the Code page instead, and the pane stayed where it was. A link to a line (`#L12`) opens at that line, a link to a folder or a missing file says so, and the notes listed as linking here can be clicked.
 - One unreadable line in the old terminal session list no longer keeps every new session from being saved, and Waylode tells you when it can't open the list.
 - On Linux your own Git hooks no longer stop after you log out in a repository where Waylode's pre-push check is installed. For a check installed by an earlier build, Waylode brings them back when it starts; run `waylode-hook install-pre-push` once more to keep them through every logout. Where they can't be found any more, Waylode says so and how to set them again.

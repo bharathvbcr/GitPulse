@@ -32,6 +32,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Terminal](TERMINAL.md) · [Terminal host](TERMINAL_HOST.md) | Sessions, split panes, search, export, `waylode-ptyd` host & crash survival |
 | [Coverage](COVERAGE.md) | Report formats, generation, missing toolchains, diagnostics |
 | [Cloud, SSH and Remote Control sessions](CLOUD_SESSIONS.md) | What works off-Mac, DevMap setup script, what is unavailable |
+| [Portable environments](PORTABLE_ENVIRONMENTS.md) | Move or rebuild the suite, a repository and its Waylode state on any Linux host, VM or container |
 | [Repository hygiene](REPOSITORY_HYGIENE.md) | Storage scopes, cleanup previews, scheduling |
 | [Logs](LOGS.md) | Plain-text logs, 7-day retention, Diagnostics → Log files |
 | [Load governor](LOAD_GOVERNOR.md) | Admission, build slots, pressure relief, leased-build defaults |

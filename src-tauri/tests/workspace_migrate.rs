@@ -595,6 +595,7 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
         archive_path: archive_path.clone(),
         repo_root: canon_b.clone(),
         config_dir: vm_b_cfg.clone(),
+        no_replace: false,
     })
     .expect("import should verify checksums and SQLite integrity");
     assert!(import_rep.ok);
@@ -835,6 +836,7 @@ fn same_path_vm_rebuild_refreshes_stack_lease_stamps_and_asks_again() {
         archive_path: archive,
         repo_root: canon.clone(),
         config_dir: cfg.clone(),
+        no_replace: false,
     })
     .unwrap();
 
@@ -897,6 +899,7 @@ fn truncated_or_corrupt_archive_aborts_without_modifying_destination() {
         archive_path: truncated,
         repo_root: repo_b,
         config_dir: cfg_b,
+        no_replace: false,
     })
     .expect_err("truncated archive must be rejected");
     assert!(err.contains("truncated") || err.contains("EOF"), "{err}");
@@ -1057,6 +1060,7 @@ fn import_and_rebind_leave_every_approval_exactly_as_it_was() {
             archive_path: archive.clone(),
             repo_root: canon.clone(),
             config_dir: config_dir.to_path_buf(),
+            no_replace: false,
         })
         .unwrap()
     };
@@ -1162,6 +1166,7 @@ fn an_import_does_not_write_through_a_link() {
             archive_path: exported.archive.clone(),
             repo_root: repo.canonicalize().unwrap(),
             config_dir: cfg,
+            no_replace: false,
         })
         .expect_err(link);
         assert!(err.contains("symbolic link"), "{link}: {err}");
@@ -1229,6 +1234,7 @@ fn legacy_format2_lane_still_exports_imports_and_rebinds() {
         archive_path: archive,
         repo_root: canon_b.clone(),
         config_dir: cfg_b.clone(),
+        no_replace: false,
     })
     .expect("a format-2 archive must still import");
     rebind_workspace(&RebindOptions {
@@ -1479,6 +1485,7 @@ fn assert_import_refused_untouched(archive: &Path, tmp: &Path, expect: &str) {
         archive_path: archive.to_path_buf(),
         repo_root: canon_b.clone(),
         config_dir: cfg_b.clone(),
+        no_replace: false,
     })
     .expect_err("a bad format-3 stack lease must refuse the import");
     assert!(err.contains(expect), "expected {expect:?} in: {err}");
@@ -1522,6 +1529,7 @@ fn format3_import_errors_fire_before_any_live_file_is_touched() {
             archive_path: archive,
             repo_root: canon_b.clone(),
             config_dir: cfg_b,
+            no_replace: false,
         })
         .expect("the unedited archive imports");
         let lease = StackLease::read_from(&stack_lease_path(&canon_b)).unwrap();
@@ -1605,6 +1613,7 @@ fn format3_import_errors_fire_before_any_live_file_is_touched() {
             archive_path: archive,
             repo_root: canon_b.clone(),
             config_dir: cfg_b.clone(),
+            no_replace: false,
         })
         .expect_err("a conflicting published blob must refuse the import");
         assert!(err.contains("refusing to replace a blob"), "{err}");
@@ -1626,6 +1635,7 @@ fn imported_format3_destination(exported: &ExportedWorkspace, name: &str) -> (Pa
         archive_path: exported.archive.clone(),
         repo_root: canon_b.clone(),
         config_dir: cfg_b.clone(),
+        no_replace: false,
     })
     .unwrap();
     (canon_b, cfg_b)
@@ -1785,6 +1795,7 @@ fn sqlite_session_ledger_export_import_and_rebind_round_trip() {
         archive_path: archive,
         repo_root: canon_b.clone(),
         config_dir: cfg_b.clone(),
+        no_replace: false,
     })
     .unwrap();
     assert!(import_rep
@@ -1814,4 +1825,44 @@ fn sqlite_session_ledger_export_import_and_rebind_round_trip() {
         Some(canon_b.join("packages/app").to_string_lossy().as_ref())
     );
     assert_eq!(offer.cwd, canon_b.join("packages/app").to_string_lossy());
+}
+
+/// A profile's task board and terminal history hold every repository's rows, so a
+/// setup script must be able to ask that an import never replaces them.
+#[test]
+fn no_replace_refuses_a_profile_in_use_and_accepts_an_empty_one() {
+    common::unmetered_spawns();
+    let exported = exported_format3_workspace();
+    let tmp = TempDir::new().unwrap();
+    let import = |repo_root: &Path, config_dir: &Path| {
+        import_workspace(&ImportOptions {
+            archive_path: exported.archive.clone(),
+            repo_root: repo_root.to_path_buf(),
+            config_dir: config_dir.to_path_buf(),
+            no_replace: true,
+        })
+    };
+
+    let (repo, cfg) = destination_with_live_state(tmp.path());
+    let before = snapshot_tree(&[&repo, &cfg]);
+    let err = import(&repo, &cfg).expect_err("a store that exists must stop the import");
+    assert!(err.contains("already exists"), "{err}");
+    assert_eq!(snapshot_tree(&[&repo, &cfg]), before);
+
+    let fresh = tmp.path().join("fresh");
+    create_minimal_git_repo(&fresh);
+    let fresh = fresh.canonicalize().unwrap();
+
+    // Where an earlier build kept them: this one still reads both, so neither profile
+    // is empty.
+    for name in ["terminal-sessions.v1.jsonl", "workbench.sqlite"] {
+        let old = tmp.path().join(format!("old-{name}"));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join(name), "").unwrap();
+        let err = import(&fresh, &old).expect_err(name);
+        assert!(err.contains(name), "{err}");
+    }
+
+    let report = import(&fresh, &tmp.path().join("fresh-cfg")).unwrap();
+    assert!(report.ok);
 }

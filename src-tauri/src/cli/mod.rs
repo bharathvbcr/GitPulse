@@ -526,13 +526,15 @@ mod tests {
                 "workspace",
                 "import",
                 "--archive=/tmp/ws.tar",
-                "--repo=/vm-b/repo"
+                "--repo=/vm-b/repo",
+                "--no-replace"
             ])),
             Some(Ok(CliCommand::Workspace(
                 workspace::WorkspaceCommand::Import {
                     archive: "/tmp/ws.tar".into(),
                     repo: Some("/vm-b/repo".into()),
                     config_dir: None,
+                    no_replace: true,
                     json: false,
                 }
             )))

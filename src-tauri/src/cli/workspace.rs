@@ -19,7 +19,7 @@ USAGE:
     waylode workspace pack --out <archive> [--repo <path>] [--profile-dir <dir>] [--include-refs] [--json]
     waylode workspace unpack --in <archive> [--repo <path>] [--profile-dir <dir>] [--force] [--json]
     waylode workspace export --output <archive> [--repo <path>] [--config-dir <dir>] [--json]
-    waylode workspace import --archive <archive> [--repo <path>] [--config-dir <dir>] [--json]
+    waylode workspace import --archive <archive> [--repo <path>] [--config-dir <dir>] [--no-replace] [--json]
     waylode workspace rebind --old-root <path> --new-root <path> [--config-dir <dir>] [--json]
 
 SUBCOMMANDS:
@@ -40,6 +40,8 @@ OPTIONS:
     --force              Allow overwriting an existing live workspace during `unpack`
     --output <archive>   Output archive path for `export`
     --archive <archive>  Input archive path for `import`
+    --no-replace         Refuse `import` when the profile has tasks or terminal history,
+                         or a store it would write already exists
     --old-root <path>    Previous absolute repository root path for `rebind`
     --new-root <path>    Destination absolute repository root path for `rebind`
     --config-dir <dir>   Override Waylode profile directory (defaults to host profile dir)
@@ -73,6 +75,7 @@ pub enum WorkspaceCommand {
         archive: String,
         repo: Option<String>,
         config_dir: Option<String>,
+        no_replace: bool,
         json: bool,
     },
     Rebind {
@@ -270,6 +273,7 @@ fn parse_import(args: &[OsString]) -> Result<WorkspaceCommand, String> {
     let mut archive = None;
     let mut repo = None;
     let mut config_dir = None;
+    let mut no_replace = false;
     let mut json = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -280,6 +284,8 @@ fn parse_import(args: &[OsString]) -> Result<WorkspaceCommand, String> {
             return Ok(WorkspaceCommand::Help(WORKSPACE_USAGE));
         } else if arg == "--json" {
             json = true;
+        } else if arg == "--no-replace" {
+            no_replace = true;
         } else if arg == "--archive" || arg == "-a" {
             archive = Some(take_value(args, &mut i, arg)?);
         } else if let Some(val) = strip_eq_value(arg, "--archive=")? {
@@ -305,6 +311,7 @@ fn parse_import(args: &[OsString]) -> Result<WorkspaceCommand, String> {
         archive,
         repo,
         config_dir,
+        no_replace,
         json,
     })
 }
@@ -537,6 +544,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
             archive,
             repo,
             config_dir,
+            no_replace,
             json,
         } => {
             let repo_root = match resolve_repo_root(repo.as_deref()) {
@@ -551,6 +559,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                 archive_path: PathBuf::from(archive),
                 repo_root,
                 config_dir,
+                no_replace,
             }) {
                 Ok(report) => {
                     if json {

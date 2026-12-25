@@ -893,7 +893,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(existsSync(path.join(badBin, "wayloded"))).toBe(false);
   });
 
-  it("bootstrap.sh --from-source builds all 10 headless binaries including manvi-proxy-bridge", () => {
+  it("bootstrap.sh --from-source builds all 11 headless binaries including wl and manvi-proxy-bridge", () => {
     const s = sandbox();
     const cargoLog = path.join(s.dir, "cargo.log");
     const goLog = path.join(s.dir, "go.log");
@@ -927,6 +927,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     });
     expect(res.status, res.stderr).toBe(0);
     for (const bin of [
+      "wl",
       "wayloded",
       "waylode-mcp",
       "waylode-hook",
@@ -1016,6 +1017,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     }
     for (const bin of [
       "git",
+      "/usr/local/bin/wl",
       "wayloded",
       "waylode-mcp",
       "waylode-hook",
