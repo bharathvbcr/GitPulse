@@ -485,6 +485,7 @@ describe("onboardingStore", () => {
     expect(invoke).toHaveBeenCalledWith(
       "cmd_tool_config_save",
       expect.objectContaining({
+        base: saved.config,
         config: expect.objectContaining({
           onboarding: expect.objectContaining({ dismissed: true }),
         }),
@@ -515,6 +516,26 @@ describe("onboardingStore", () => {
         }),
       }),
     );
+  });
+
+  it("names the copy a save was made from, also when the file cannot be read again", async () => {
+    const { refreshToolConfig } = await import("./onboardingStore");
+    // Without it Rust would save what an organization policy held in that copy.
+    const read = {
+      config: { version: 1, devmap: {}, manvi: {}, onboarding: { skipped_tools: [] as string[], dismissed: false } },
+      path: "/tmp/tools.json",
+      stale: [],
+    };
+    vi.mocked(invoke).mockResolvedValue(read);
+    await refreshToolConfig();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_tool_config_get") throw new Error("busy");
+      return read;
+    });
+    await markOnboardingComplete();
+    await dismissFirstRun();
+    const saves = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_tool_config_save");
+    expect(saves.slice(-2).map(([, args]) => (args as { base: unknown }).base)).toEqual([read.config, read.config]);
   });
 
   it("dismissFirstRun catches config-write failures, sets actionError, and clears it on retry", async () => {

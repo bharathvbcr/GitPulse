@@ -152,9 +152,14 @@ pub async fn cmd_tool_config_get() -> Result<crate::tool_config::ToolConfigView,
 #[tauri::command(async)]
 pub async fn cmd_tool_config_save(
     config: crate::tool_config::ToolConfig,
+    base: Option<crate::tool_config::ToolConfig>,
 ) -> Result<crate::tool_config::ToolConfigView, IpcError> {
     off_thread(move || {
-        crate::tool_config::save_confirmed(&config, &crate::desktop::confirm::native)?;
+        crate::tool_config::save_confirmed_from(
+            &config,
+            base.as_ref(),
+            &crate::desktop::confirm::native,
+        )?;
         crate::tool_config::view().map_err(CommandError::from)
     })
     .await

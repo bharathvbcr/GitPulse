@@ -1290,8 +1290,15 @@ fn nothing_but_the_app_reaches_the_restack_or_its_setting() {
             "save_confirmed(",
             &[
                 "tool_config.rs",
-                "commands/app.rs",
                 "engine/land_queue.rs",
+                "enterprise_policy/locks_tests.rs",
+            ][..],
+        ),
+        (
+            "save_confirmed_from(",
+            &[
+                "tool_config.rs",
+                "commands/app.rs",
                 "enterprise_policy/locks_tests.rs",
             ][..],
         ),

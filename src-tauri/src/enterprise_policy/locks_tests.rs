@@ -278,6 +278,35 @@ fn a_whole_config_save_keeps_the_persons_value_under_a_lock() {
     });
 }
 
+/// Setup reads the config while a lock is in force and saves after it is lifted.
+#[test]
+fn a_lock_lifted_before_a_whole_config_save_leaves_the_persons_value() {
+    let own = r#"{"version":1,"shared_checkout_guard":"off","mcp":{"terminal":true},
+        "features":{"disabled":["view:mavi"]}}"#;
+    with_file(own, |path| {
+        let base = with_policy(
+            &policy(json!({
+                "shared_checkout_guard":"enforce",
+                "mcp":{"terminal":false},
+                "features":{"disabled":["surface:fleet"]},
+            })),
+            || config::load().unwrap(),
+        );
+        assert!(!base.mcp.terminal, "read under the lock");
+        let mut next = base.clone();
+        next.onboarding.dismissed = true;
+        next.mcp.tasks = !base.mcp.tasks;
+        config::save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+        let saved = stored(path);
+        assert_eq!(saved["shared_checkout_guard"], json!("off"));
+        assert_eq!(saved["mcp"]["terminal"], json!(true));
+        assert_eq!(saved["features"]["disabled"], json!(["view:mavi"]));
+        // What the page did change is saved.
+        assert_eq!(saved["onboarding"]["dismissed"], json!(true));
+        assert_eq!(saved["mcp"]["tasks"], json!(next.mcp.tasks));
+    });
+}
+
 /// With a rejected policy the locks are unknown: what the policy could lock
 /// stays as it is, and the rest can still be changed.
 #[test]

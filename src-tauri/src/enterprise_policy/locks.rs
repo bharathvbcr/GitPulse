@@ -360,6 +360,22 @@ impl ActiveLocks {
         }
     }
 
+    /// Keeps the person's own value of every lockable setting a page did not
+    /// change from the `base` it read. That copy holds what a policy enforced at
+    /// the time, and the policy may be gone by the save.
+    pub(crate) fn keep_unedited(next: &mut ToolConfig, base: &ToolConfig, own: &ToolConfig) {
+        for lockable in LOCKABLE {
+            if !(lockable.unchanged)(base, next) {
+                continue;
+            }
+            if lockable.path == FEATURES {
+                next.features = own.features.clone();
+            } else {
+                (lockable.restore)(next, own, &Value::Null);
+            }
+        }
+    }
+
     /// Whether a save has to be compared with the person's file first.
     pub(crate) fn guards_saves(&self) -> bool {
         !self.locks.is_empty() || matches!(self.source, Source::Rejected { .. })

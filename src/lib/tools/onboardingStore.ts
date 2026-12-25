@@ -454,7 +454,8 @@ export async function cancelInstall() {
 
 export async function dismissFirstRun(): Promise<boolean> {
   actionError.set(null);
-  const current = (await savedToolConfig()) ?? get(config)?.config ?? {
+  const base = (await savedToolConfig()) ?? get(config)?.config ?? null;
+  const current = base ?? {
     version: 1,
     devmap: {},
     manvi: {},
@@ -468,7 +469,7 @@ export async function dismissFirstRun(): Promise<boolean> {
         dismissed: true,
         skipped_tools: current.onboarding.skipped_tools ?? [],
       },
-    });
+    }, base);
     config.set(next);
     return true;
   } catch (e) {
@@ -495,7 +496,7 @@ export async function markOnboardingComplete() {
       dismissed: true,
       skipped_tools: current.onboarding.skipped_tools ?? [],
     },
-  });
+  }, current);
   config.set(next);
 }
 

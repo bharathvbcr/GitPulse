@@ -5034,6 +5034,16 @@ pub fn save_confirmed(
     config: &ToolConfig,
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<PathBuf, String> {
+    save_confirmed_from(config, None, confirm)
+}
+
+/// [`save_confirmed`] for a page that sends back the whole config it read as
+/// `base`: lockable settings it did not change keep the person's own value.
+pub fn save_confirmed_from(
+    config: &ToolConfig,
+    base: Option<&ToolConfig>,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<PathBuf, String> {
     let current = load().unwrap_or_default();
     confirm_executable_changes(&current, config, confirm)?;
     if !confirm_automatic_restack(
@@ -5044,6 +5054,9 @@ pub fn save_confirmed(
         return Err("Automatic restacking was not turned on: the change was not confirmed".into());
     }
     save_with(config, |path, next| {
+        if let (Some(base), Ok(own)) = (base, read_disk(path)) {
+            policy_locks::ActiveLocks::keep_unedited(next, base, &own);
+        }
         next.browser =
             read_disk(path).map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
     })
