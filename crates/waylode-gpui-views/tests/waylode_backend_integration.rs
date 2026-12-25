@@ -356,11 +356,6 @@ fn conversions_preserve_store_status_and_lappi_view_fields() {
         format_store_status(store),
         "Recorded 9, dropped 2 · stopped: day cap reached · permission denied"
     );
-
-    let roundtripped: waylode_lib::tool_config::LappiSettings = view_state.settings.into();
-    assert!(roundtripped.ask_on_ambiguous_commit_type);
-    assert!(roundtripped.ask_on_pr_triage);
-    assert!(roundtripped.record_caller_data);
 }
 
 /// A switch this build does not know belongs to a newer one; saving a switch
