@@ -42,6 +42,24 @@ pub struct Lockable {
     restore: fn(&mut ToolConfig, &ToolConfig, &Value),
 }
 
+impl Lockable {
+    /// The values a policy can lock this to; none for the list of features,
+    /// which is not a choice of one.
+    pub fn choices(&self) -> Vec<Value> {
+        [
+            Value::Bool(true),
+            Value::Bool(false),
+            "off".into(),
+            "ask".into(),
+            "suggest".into(),
+            "enforce".into(),
+        ]
+        .into_iter()
+        .filter(|value| (self.validate)(value).is_ok())
+        .collect()
+    }
+}
+
 fn typed<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
     T::deserialize(value).map_err(|e| e.to_string())
 }

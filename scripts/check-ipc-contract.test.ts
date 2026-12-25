@@ -474,7 +474,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // sessions open any website or local addresses only).
     // 554 with cmd_enterprise_policy_status and cmd_isolation_signing_log (what an
     // organization's policy decides, and what the signer was asked to sign).
-    expect(found.size).toBe(554);
+    // 555 with cmd_enterprise_console_open (the policy console, in the browser).
+    expect(found.size).toBe(555);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

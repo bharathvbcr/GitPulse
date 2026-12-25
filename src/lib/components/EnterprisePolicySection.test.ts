@@ -59,6 +59,13 @@ describe("EnterprisePolicySection", () => {
     expect(shown).not.toContain("Locked");
   });
 
+  it.each([policyStatus(), policyStatus({ state: "unsupported", searched_paths: [] }), new Error("reader stopped")])(
+    "offers the browser page whatever the policy is, so one can be written or fixed",
+    async (status) => {
+      expect(await section(status)).toContain("Open more controls in browser");
+    },
+  );
+
   it("never shows a failed read, or one not made yet, as no policy", async () => {
     expect(text(render(EnterprisePolicySection, { props: {} }).body)).toContain("has not been read yet");
     const shown = await section(new Error("reader stopped"));

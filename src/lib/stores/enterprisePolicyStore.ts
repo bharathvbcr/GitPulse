@@ -61,3 +61,8 @@ export function loadEnterprisePolicy(): Promise<void> {
   }
   return pending;
 }
+
+/** Opens the policy console, which Waylode serves on this machine, in the browser. */
+export function openEnterpriseConsole(): Promise<void> {
+  return invoke<void>("cmd_enterprise_console_open");
+}

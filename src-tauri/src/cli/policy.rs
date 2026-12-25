@@ -3,11 +3,13 @@
 
 //! `waylode policy status` and `waylode policy check`: what an organization's
 //! managed files decide on this machine, and whether a policy file is valid
-//! before it is rolled out. Both are local and read-only.
+//! before it is rolled out. `waylode policy console` serves the page to write one.
+//! All are local and change nothing.
 
 use crate::enterprise_policy::{
-    locks::{ActiveLocks, LockedSetting, LOCKABLE},
-    parse_policy, policy_problems, PolicyLoadOutcome,
+    check_policy,
+    locks::{LockedSetting, LOCKABLE},
+    parse_policy, read_policy_text, PolicyCheck,
 };
 use crate::enterprise_status::{current, EnterprisePolicyState, EnterprisePolicyStatus};
 use serde::Serialize;
@@ -20,6 +22,7 @@ use std::path::{Path, PathBuf};
 pub enum PolicyCommand {
     Status { json: bool },
     Check { file: PathBuf, json: bool },
+    Console,
     Help,
 }
 
@@ -29,12 +32,15 @@ waylode policy — Show and check the organization policy (policy.json)
 USAGE:
     waylode policy status [--json]
     waylode policy check <file> [--json]
+    waylode policy console
 
 SUBCOMMANDS:
     status           Show whether this machine is managed, what is locked, and every
                      policy entry that is not in force
     check <file>     Validate a policy file before installing it. File ownership is
                      not checked, since the file is not installed yet
+    console          Serve a page on this machine to write a policy file in a
+                     browser. It changes nothing, and stops when unused
 
 OPTIONS:
     --json           Emit machine-readable JSON
@@ -65,12 +71,16 @@ pub fn parse(args: &[OsString]) -> Result<PolicyCommand, String> {
     match words.as_slice() {
         [] => Ok(PolicyCommand::Help),
         [sub] if *sub == "status" => Ok(PolicyCommand::Status { json }),
+        [sub] if *sub == "console" && !json => Ok(PolicyCommand::Console),
+        [sub] if *sub == "console" => {
+            Err("`--json` does not apply to `waylode policy console`".into())
+        }
         [sub] if *sub == "check" => Err("`waylode policy check` requires a <file>".into()),
         [sub, file] if *sub == "check" => Ok(PolicyCommand::Check {
             file: PathBuf::from(file),
             json,
         }),
-        [sub, ..] if *sub == "status" || *sub == "check" => Err(format!(
+        [sub, ..] if *sub == "status" || *sub == "check" || *sub == "console" => Err(format!(
             "too many arguments for `waylode policy {}`",
             sub.to_string_lossy()
         )),
@@ -81,40 +91,12 @@ pub fn parse(args: &[OsString]) -> Result<PolicyCommand, String> {
     }
 }
 
-/// The verdict on a policy file that is not installed.
-#[derive(Debug, Serialize)]
-struct PolicyCheck {
-    ok: bool,
-    error: Option<String>,
-    locked_settings: Vec<LockedSetting>,
-    problems: Vec<String>,
-}
-
 /// The same limit an installed policy is read under.
 fn check_file(file: &Path) -> PolicyCheck {
-    let parsed = crate::enterprise_policy::read_policy_text(file)
-        .and_then(|text| parse_policy(&text).map_err(|e| format!("'{}': {e}", file.display())));
-    match parsed {
-        Ok(policy) => {
-            let problems = policy_problems(&policy);
-            let outcome = PolicyLoadOutcome::Loaded {
-                policy,
-                path: file.to_path_buf(),
-            };
-            PolicyCheck {
-                ok: problems.is_empty(),
-                error: None,
-                locked_settings: ActiveLocks::from_outcome(&outcome).settings(),
-                problems,
-            }
-        }
-        Err(error) => PolicyCheck {
-            ok: false,
-            error: Some(error),
-            locked_settings: Vec::new(),
-            problems: Vec::new(),
-        },
-    }
+    check_policy(
+        read_policy_text(file)
+            .and_then(|text| parse_policy(&text).map_err(|e| format!("'{}': {e}", file.display()))),
+    )
 }
 
 fn push_list(out: &mut String, title: &str, lines: impl ExactSizeIterator<Item = String>) {
@@ -235,6 +217,18 @@ pub fn run(command: PolicyCommand) -> i32 {
             let _ = std::io::stdout().lock().write_all(help().as_bytes());
             true
         }
+        PolicyCommand::Console => {
+            let served = crate::enterprise_console::serve_here(|address| {
+                let _ = writeln!(
+                    std::io::stdout().lock(),
+                    "Open this address in a browser on this machine. It works once, for two minutes:\n\n  {address}\n\nPress Ctrl+C to stop."
+                );
+            });
+            if let Err(error) = &served {
+                eprintln!("{error}");
+            }
+            served.is_ok()
+        }
         PolicyCommand::Status { json } => {
             let status = current();
             emit(&status, json, render_status);
@@ -270,11 +264,14 @@ mod tests {
                 json: false
             })
         );
+        assert_eq!(parsed(&["console"]), Ok(PolicyCommand::Console));
         assert_eq!(parsed(&[]), Ok(PolicyCommand::Help));
         for bad in [
             &["check"][..],
             &["status", "extra"],
             &["bogus"],
+            &["console", "extra"],
+            &["console", "--json"],
             &["status", "--yaml"],
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");

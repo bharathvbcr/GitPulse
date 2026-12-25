@@ -173,6 +173,7 @@
     "allow-cmd-docs-graph",
     "allow-cmd-docs-refresh",
     "allow-cmd-docs-search",
+    "allow-cmd-enterprise-console-open",
     "allow-cmd-enterprise-policy-status",
     "allow-cmd-exit-app",
     "allow-cmd-exit-request-answer",

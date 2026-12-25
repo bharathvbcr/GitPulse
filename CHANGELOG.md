@@ -20,6 +20,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   show what is locked and every entry that is not in force. `locked_tool_config`
   was accepted before and did nothing. See
   [Organization policy](docs/ORGANIZATION_POLICY.md).
+- **Open more controls in browser**, under **Organization policy**, opens a page
+  Waylode serves on this machine only. An administrator can write a `policy.json`
+  with every setting it can lock, have it checked as they type, compare it with the
+  installed one, and search and export the isolation logs. It changes nothing on the
+  machine: you install the file. `wl policy console` serves it without the app.
 - **Settings → Updates** says when your organization manages updates, and why. A
   policy that could not be verified showed a default channel there instead.
 - A log of what Waylode's signer was asked to sign for sandboxed sessions, beside

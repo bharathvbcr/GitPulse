@@ -32,6 +32,9 @@ pub const ENTERPRISE_POLICY_FILE: &str = "policy.json";
 /// Supported `policy.json` schema version.
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
 
+/// The channels `pinned_channel` can name, without the legacy names it also takes.
+pub const PINNABLE_CHANNELS: &[&str] = &["oss-stable", "oss-beta", "labs-stable", "labs-beta"];
+
 /// Maximum bytes read from `policy.json` (1 MiB) to bound startup I/O.
 const MAX_POLICY_BYTES: u64 = 1024 * 1024;
 
@@ -210,6 +213,40 @@ pub fn read_policy_text(path: &Path) -> Result<String, String> {
 /// does once the file's ownership has been checked.
 pub fn parse_policy(text: &str) -> Result<EnterprisePolicy, String> {
     validate_policy(serde_json::from_str(text).map_err(|err| format!("malformed JSON: {err}"))?)
+}
+
+/// The verdict on a policy that is not installed.
+#[derive(Debug, Serialize)]
+pub struct PolicyCheck {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub locked_settings: Vec<locks::LockedSetting>,
+    pub problems: Vec<String>,
+}
+
+/// What [`parse_policy`]'s answer would mean once installed.
+pub fn check_policy(parsed: Result<EnterprisePolicy, String>) -> PolicyCheck {
+    match parsed {
+        Ok(policy) => {
+            let problems = policy_problems(&policy);
+            let outcome = PolicyLoadOutcome::Loaded {
+                policy,
+                path: PathBuf::new(),
+            };
+            PolicyCheck {
+                ok: problems.is_empty(),
+                error: None,
+                locked_settings: locks::ActiveLocks::from_outcome(&outcome).settings(),
+                problems,
+            }
+        }
+        Err(error) => PolicyCheck {
+            ok: false,
+            error: Some(error),
+            locked_settings: Vec::new(),
+            problems: Vec::new(),
+        },
+    }
 }
 
 /// Every entry of `policy` that is not in force, with the reason.

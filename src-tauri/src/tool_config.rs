@@ -1942,14 +1942,20 @@ pub const KNOWN_VIEW_FEATURES: &[&str] = &[
 /// Whether this build has a feature with this id. An id it does not know is kept
 /// in `tools.json` but turns nothing off.
 pub fn is_known_feature(id: &str) -> bool {
+    known_features().any(|known| known == id)
+}
+
+/// Every feature this build can turn off.
+pub fn known_features() -> impl Iterator<Item = &'static str> {
     [
-        KNOWN_BACKGROUND_FEATURES,
-        KNOWN_SURFACE_FEATURES,
-        KNOWN_HIDE_FEATURES,
         KNOWN_VIEW_FEATURES,
+        KNOWN_SURFACE_FEATURES,
+        KNOWN_BACKGROUND_FEATURES,
+        KNOWN_HIDE_FEATURES,
     ]
-    .iter()
-    .any(|known| known.contains(&id))
+    .into_iter()
+    .flatten()
+    .copied()
 }
 
 /// Ids that can never be turned off: Work and each view's landing section, so

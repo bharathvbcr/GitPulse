@@ -3,17 +3,38 @@
 
 <script lang="ts">
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
   import Lock from "@lucide/svelte/icons/lock";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import { untrack } from "svelte";
   import { postureLabel } from "../enterprise/types";
-  import { enterprisePolicyStore, loadEnterprisePolicy } from "../stores/enterprisePolicyStore";
+  import {
+    enterprisePolicyStore,
+    loadEnterprisePolicy,
+    openEnterpriseConsole,
+  } from "../stores/enterprisePolicyStore";
+  import { formatError } from "../ui/formatError";
 
   let { active = false }: { active?: boolean } = $props();
 
   const view = $derived($enterprisePolicyStore);
   const status = $derived(view.status);
   const floor = $derived(status?.floor ?? null);
+
+  let opening = $state(false);
+  let openError = $state<string | null>(null);
+
+  async function openConsole() {
+    opening = true;
+    openError = null;
+    try {
+      await openEnterpriseConsole();
+    } catch (error) {
+      openError = formatError(error);
+    } finally {
+      opening = false;
+    }
+  }
 
   // Read again on every visit: an administrator changes the file, not this app.
   $effect(() => {
@@ -168,5 +189,26 @@
     {:else if status.state === "managed"}
       <p class="text-micro text-textMuted">No minimum isolation level is set.</p>
     {/if}
+  {/if}
+
+  <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
+    <p class="text-micro text-textMuted min-w-0 flex-1 basis-60">
+      For administrators: write and check a policy file, and search and export the isolation logs. The page is served
+      by Waylode on this machine only.
+    </p>
+    <button
+      type="button"
+      class="gp-btn inline-flex items-center gap-1.5 shrink-0"
+      data-size="sm"
+      data-testid="enterprise-console-open"
+      disabled={opening}
+      onclick={() => void openConsole()}
+    >
+      <ExternalLink size={11} aria-hidden="true" />
+      {opening ? "Opening…" : "Open more controls in browser"}
+    </button>
+  </div>
+  {#if openError}
+    <p class="text-micro text-danger break-words" role="alert">{openError}</p>
   {/if}
 </div>

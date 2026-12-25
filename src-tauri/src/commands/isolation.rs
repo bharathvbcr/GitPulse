@@ -386,7 +386,7 @@ fn audit_limit(limit: Option<usize>) -> usize {
 /// The egress and signing logs of this process and of the terminal host, which
 /// runs the brokers of every terminal session. A host that cannot answer is an
 /// error: its sessions' entries would be missing without a word.
-fn isolation_audit(
+pub(super) fn isolation_audit(
     sessions: &TerminalSessions,
     limit: Option<usize>,
 ) -> Result<IsolationAudit, String> {

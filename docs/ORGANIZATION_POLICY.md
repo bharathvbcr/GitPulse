@@ -113,6 +113,27 @@ the policy is shown.
 wl policy check ./policy.json && wl policy status --json
 ```
 
+## Write a policy in the browser
+
+**Open more controls in browser**, under **Organization policy** in Settings, opens a
+page with more room than Settings has. On a machine without the app,
+`wl policy console` serves the same page, without the logs.
+
+- **This machine** shows what is in force, as Settings does.
+- **Policy editor** has a control for every key and every setting you can lock. It
+  starts from the installed policy, a file you open, or nothing. Waylode checks the
+  policy as you edit, with the reader that will load it, and lists what differs from
+  the installed one. Keys it has no control for are kept.
+- **Activity** searches the egress and signing logs and exports them as CSV or JSON.
+
+The page never changes the machine. A policy has to belong to root, so you download
+the file and install it with your management tool, or with the commands shown.
+
+It is served by Waylode on `127.0.0.1` and needs no network. The address works once
+and for two minutes, other sites and other names for this machine are refused, and
+it stops after 30 minutes without use or when Waylode quits. While you keep the page open, a
+program running as you could read what it shows.
+
 ## The isolation floor
 
 The floor is a separate file, signed with Ed25519 and verified against

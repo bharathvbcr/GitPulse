@@ -417,6 +417,11 @@
             };
           }
           if (cmd === "cmd_mcp_info") return mcpInfo;
+          if (cmd === "cmd_enterprise_console_open") {
+            if (window.__gpPolicy.console === "throw") throw "Could not open a browser: none is installed";
+            window.__gpConsoleOpened = (window.__gpConsoleOpened ?? 0) + 1;
+            return null;
+          }
           if (cmd === "cmd_enterprise_policy_status") {
             if (window.__gpPolicy.state === "throw") throw "the policy reader stopped";
             return structuredClone(policyAnswers[window.__gpPolicy.state]);

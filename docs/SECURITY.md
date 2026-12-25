@@ -1076,6 +1076,24 @@ duplication from malformed wikilinks such as `[[a|]]`) and `RUSTSEC-2026-0433`
 lockfile ever resolves an older 0.13 release. Pictures beside a note are read only from inside its
 repository, through the same containment check as `cmd_get_file_blob`.
 
+### Policy Console: A Local Page That Changes Nothing
+
+**Open more controls in browser** and `wl policy console` start a small web server
+(`src-tauri/src/enterprise_console.rs`) for the [organization policy](ORGANIZATION_POLICY.md)
+page. Nothing listens until someone opens it.
+
+- It binds `127.0.0.1` on a port the system picks, and stops after 30 minutes without use.
+- It has no request that changes anything. It answers with the policy status, a check of
+  a policy it is sent, and the isolation logs.
+- The address holds a random code after `#`. It works once and for two minutes; the page
+  trades it for a random token it sends in a header. There are no cookies.
+- A `Host` header other than its own address is refused (DNS rebinding), and so is an
+  `Origin` of another site.
+- The page loads only its own files (`default-src 'none'`), cannot be framed, and shows
+  log entries as text, because a sandboxed program chose what is in them.
+- It is not a boundary against your own programs: one running as you, outside a
+  sandbox, can already read these files.
+
 ### Browser Sessions: Pages With No Route to Waylode
 
 A Browser session in the terminal dock (macOS) shows a web page

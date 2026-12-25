@@ -7,6 +7,7 @@ import { policyStatus } from "../enterprise/testStatus";
 import {
   enterprisePolicyStore,
   loadEnterprisePolicy,
+  openEnterpriseConsole,
   resetEnterprisePolicyStore,
 } from "./enterprisePolicyStore";
 
@@ -56,5 +57,13 @@ describe("enterprisePolicyStore", () => {
     host.tauri = false;
     await loadEnterprisePolicy();
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("opens the policy console, and passes on why it could not", async () => {
+    invoke.mockResolvedValueOnce(null);
+    await openEnterpriseConsole();
+    expect(invoke.mock.calls).toEqual([["cmd_enterprise_console_open"]]);
+    invoke.mockRejectedValueOnce(new Error("no browser"));
+    await expect(openEnterpriseConsole()).rejects.toThrow("no browser");
   });
 });
