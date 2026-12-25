@@ -171,10 +171,10 @@ describe("CodeViewer", () => {
   });
 
   it("draws a line past the highlight limit as one plain span and still colours the lines after it", () => {
+    // Svelte's server output puts a marker on each side of a token's text.
     const spansOf = (content: string) =>
       [...render(CodeViewer, { props: { filePath: "bundle.js", content, readOnly: true } }).body
-        .replace(/<!--.*?-->/g, "")
-        .matchAll(/<span class="(text-[^"]*?) *">([^<]*)<\/span>/g)]
+        .matchAll(/<span class="(text-[^"]*?) *"><!--\[-1-->([^<]*)<!--\]--><\/span>/g)]
         .map(([, classes, text]) => ({ classes, text }));
     // Padded so the whole line, opener included, is exactly `length` characters.
     const lineOf = (length: number) => "const a=1;".repeat(400).slice(0, length - 3) + " /*";
