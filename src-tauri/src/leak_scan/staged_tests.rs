@@ -545,3 +545,61 @@ fn a_nested_submodule_diff_in_the_users_configuration_cannot_add_sections() {
     let scan = scan_staged(dir.path(), &[]).expect("scan runs");
     assert!(scan.tally.is_clean(), "{:?}", scan.tally);
 }
+
+#[test]
+fn a_token_in_the_commit_message_blocks_every_commit_path() {
+    let dir = repo_with_commit();
+    let path = path_of(&dir);
+    let token = github_pat();
+    let message = format!("fix: auth\n\nuses {token}");
+    write(dir.path(), "a.txt", "nothing secret\n");
+    git_in(dir.path(), &["add", "a.txt"]);
+    let before = head(&dir);
+    for refused in [
+        GitWriter::commit(&path, &message, false),
+        GitWriter::commit(&path, &message, true),
+        GitWriter::quick_commit(&path, &message),
+        GitWriter::commit_files(&path, &message, &["a.txt".to_string()]),
+    ] {
+        let err = refused.expect_err("blocked");
+        assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
+        assert!(
+            err.message().contains("commit message:3"),
+            "{}",
+            err.message()
+        );
+        assert!(!err.message().contains(&token[..10]), "{}", err.message());
+        assert_eq!(head(&dir), before, "nothing was committed");
+    }
+    GitWriter::commit_with_policy(&path, &message, false, Policy::HumanOverride, false)
+        .expect("a person can commit past the refusal");
+    assert_ne!(head(&dir), before);
+}
+
+#[test]
+fn a_token_in_a_tag_message_blocks_the_tag() {
+    let dir = repo_with_commit();
+    let path = path_of(&dir);
+    let token = github_pat();
+    let message = format!("release with {token}");
+    let err =
+        GitWriter::create_tag(&path, "v1", None, Some(&message), false, None).expect_err("blocked");
+    assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
+    assert!(err.message().contains("tag:v1:1"), "{}", err.message());
+    assert!(!err.message().contains(&token[..10]), "{}", err.message());
+    assert!(out(dir.path(), &["tag", "--list"]).is_empty());
+
+    GitWriter::create_tag(&path, "v1", None, Some("release"), false, None)
+        .expect("a clean message tags");
+    GitWriter::create_tag_with_policy(
+        &path,
+        "v2",
+        None,
+        Some(&message),
+        false,
+        None,
+        Policy::HumanOverride,
+    )
+    .expect("a person can publish past the refusal");
+    assert_eq!(out(dir.path(), &["tag", "--list"]), "v1\nv2");
+}

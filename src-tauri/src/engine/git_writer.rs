@@ -22,8 +22,10 @@ use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
-use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
 pub use crate::leak_scan::staged::Policy as SecretPolicy;
+use crate::leak_scan::staged::{
+    guard_commit_with_message as guard_staged_secrets, guard_tag_message,
+};
 use crate::stack::{ParsedStackConfig, StackBranchMeta};
 use crate::storage::commit_graph::{CommitGraphWriteOutcome, CommitGraphWritePlan};
 use serde::{Deserialize, Serialize};
@@ -2574,7 +2576,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
             let _guard = _wt_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard_staged_secrets(&repo, &[], secrets)?;
+            // An empty message leaves git to reuse one that is already in
+            // history; the push gate reads it there.
+            let written = Some(effective_message.as_str()).filter(|m| !m.is_empty());
+            guard_staged_secrets(&repo, &[], written, secrets)?;
             let output = Self::commit_inner(
                 &repo,
                 &effective_message,
@@ -2727,7 +2732,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             return Err("Resolve merge conflicts before committing.".into());
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
-        guard_staged_secrets(repo, &[], secrets)?;
+        guard_staged_secrets(repo, &[], Some(message), secrets)?;
         Self::commit_inner(repo, message, false, no_verify, None, None)
     }
 
@@ -2785,8 +2790,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
             // reads exactly these paths: the same `:(literal)` strings the commit
             // is handed, so the two cannot match different files. Programmatic
             // callers have no person to override a refusal.
-            guard_staged_secrets(&repo, &paths, SecretPolicy::Enforce)?;
             let effective_message = apply_provenance_trailers(&repo, message, session);
+            guard_staged_secrets(
+                &repo,
+                &paths,
+                Some(&effective_message),
+                SecretPolicy::Enforce,
+            )?;
             let output = git_with_stdin(
                 &repo,
                 &[
@@ -5555,12 +5565,37 @@ Unset the local override with `git config --local --unset-all user.name` and \
         sign: bool,
         signing_key: Option<&str>,
     ) -> Result<(), CommandError> {
+        Self::create_tag_with_policy(
+            repo_path,
+            tag_name,
+            commit_id,
+            message,
+            sign,
+            signing_key,
+            SecretPolicy::Enforce,
+        )
+    }
+
+    /// [`Self::create_tag`] with the policy of the secret scan of its message
+    /// named: a tag's message is pushed with the tag.
+    pub fn create_tag_with_policy(
+        repo_path: &str,
+        tag_name: &str,
+        commit_id: Option<&str>,
+        message: Option<&str>,
+        sign: bool,
+        signing_key: Option<&str>,
+        secrets: SecretPolicy,
+    ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::create_tag_argv(tag_name, commit_id, message, sign, signing_key)?;
+        if let Some(message) = message {
+            guard_tag_message(tag_name, message, secrets)?;
+        }
         // An annotated or signed tag records the configured identity as its tagger.
         if message.is_some() || sign || signing_key.is_some() {
             Self::refuse_fixture_identity(&repo, false)?;

@@ -79,6 +79,14 @@ fn diff_args<'a>(extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
     args
 }
 
+/// Scan a commit or tag message line by line, reported under `label`.
+pub(super) fn scan_message(label: &str, message: &[u8], tally: &mut Tally) {
+    for (index, line) in message.split(|b| *b == b'\n').enumerate() {
+        let line_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        tally.scan_line(label, line_no, line);
+    }
+}
+
 /// Scan what the next commit would add, limited to `pathspec` when it is not
 /// empty. Pass the exact pathspec strings the commit itself is given, so the
 /// scan and the commit cannot select different files.
@@ -285,9 +293,15 @@ pub enum Policy {
 /// Rows named in the refusal's text; the detail carries the full lists.
 const NAMED_IN_MESSAGE: usize = 5;
 
-/// The commit gate. `Ok` means the staged changes were scanned and are clean,
-/// or a person overrode the gate.
-pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<(), CommandError> {
+/// The commit gate. `Ok` means the staged changes, and `message` when the
+/// commit is given one, were scanned and are clean, or a person overrode the
+/// gate.
+pub fn guard_commit_with_message(
+    repo: &Path,
+    pathspec: &[String],
+    message: Option<&str>,
+    policy: Policy,
+) -> Result<(), CommandError> {
     if policy == Policy::HumanOverride {
         log::warn!(
             target: "leak_scan",
@@ -295,7 +309,13 @@ pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<
         );
         return Ok(());
     }
-    match scan_staged(repo, pathspec) {
+    let scan = scan_staged(repo, pathspec).map(|mut scan| {
+        if let Some(message) = message {
+            scan_message("commit message", message.as_bytes(), &mut scan.tally);
+        }
+        scan
+    });
+    match scan {
         Ok(scan) if scan.tally.is_clean() => {
             log::info!(
                 target: "leak_scan",
@@ -312,6 +332,30 @@ pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<
     }
 }
 
+/// The annotated tag gate. `Ok` means `message` was scanned and is clean, or a
+/// person overrode the gate.
+pub fn guard_tag_message(
+    tag_name: &str,
+    message: &str,
+    policy: Policy,
+) -> Result<(), CommandError> {
+    if policy == Policy::HumanOverride {
+        log::warn!(
+            target: "leak_scan",
+            "tag creation proceeds past the secret scan on a person's explicit override"
+        );
+        return Ok(());
+    }
+    let mut tally = Tally::default();
+    scan_message(&format!("tag:{tag_name}"), message.as_bytes(), &mut tally);
+    note_scan_completed();
+    if tally.is_clean() {
+        Ok(())
+    } else {
+        Err(refusal(Gate::Tag, Some(&tally), None))
+    }
+}
+
 /// A path as it may appear in a refusal: file names are text an agent wrote,
 /// so they pass the same redaction as everything else that is displayed.
 fn shown(path: &str) -> String {
@@ -319,14 +363,16 @@ fn shown(path: &str) -> String {
 }
 
 /// Which git write a refusal stops. The scan and its report are the same for
-/// both; what was stopped, and what fixing it takes, are not.
+/// all; what was stopped, and what fixing it takes, are not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
-    /// A commit of the staged changes ([`guard_commit`]).
+    /// A commit of the staged changes ([`guard_commit_with_message`]).
     Commit,
     /// A push of the commits the remote does not have
     /// ([`super::range::guard_push`]).
     Push,
+    /// The creation of an annotated tag ([`guard_tag_message`]).
+    Tag,
 }
 
 impl Gate {
@@ -336,15 +382,22 @@ impl Gate {
                 name: "commit",
                 stopped: "Commit blocked by the secret scan. Nothing was committed.",
                 unread: "The staged changes could not be scanned",
-                remedy: "A credential committed to history stays there after the file is fixed: remove it from the staged changes.",
+                remedy: "A credential committed to history stays there after the file is fixed: remove it from the staged changes or the commit message.",
                 inputs: "staged file",
             },
             Self::Push => GateWording {
                 name: "push",
                 stopped: "Push blocked by the secret scan. Nothing was pushed.",
                 unread: "The commits this push would send could not be scanned",
-                remedy: "Each of these is in a commit the push would send, and a later commit that deletes it does not take it out of history: rewrite the commits that added it (an interactive rebase, for example) before pushing.",
+                remedy: "Each of these is in a commit the push would send, and a later commit that deletes it does not take it out of history: rewrite the commits that added it (an interactive rebase, for example) before pushing. A tag message is replaced by deleting the tag and creating it again.",
                 inputs: "input the push would send",
+            },
+            Self::Tag => GateWording {
+                name: "tag",
+                stopped: "Tag blocked by the secret scan. Nothing was tagged.",
+                unread: "The tag message could not be scanned",
+                remedy: "An annotated tag's message is pushed with the tag: remove the credential from the message.",
+                inputs: "tag message",
             },
         }
     }
