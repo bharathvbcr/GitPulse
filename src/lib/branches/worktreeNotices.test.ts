@@ -65,4 +65,11 @@ describe("what a worktree operation left undone", () => {
     expect(worktreeSetupNotices({ clone_budget: budget }, "create")).toEqual([budget]);
     expect(worktreeSetupNotices({ clone_budget: budget }, "merge")).toEqual([]);
   });
+
+  it("after a removal, names the pre-remove hook and not the post-merge one", () => {
+    expect(worktreeSetupNotices({ hook_error: "exit 4", hook_notice: "not approved" }, "remove")).toEqual([
+      "The worktree was removed, but its pre-remove hook did not finish, so what it takes down may still be there: exit 4",
+      "not approved",
+    ]);
+  });
 });

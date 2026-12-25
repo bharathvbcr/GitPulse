@@ -365,6 +365,8 @@ struct PruneOutcome {
     /// shells, supervisor-owned launches), still working in the worktree.
     spared: Vec<i32>,
     cleanup_error: Option<String>,
+    /// A `pre_remove` hook that failed or was not approved.
+    hook_note: Option<String>,
 }
 
 impl PruneOutcome {
@@ -377,6 +379,7 @@ impl PruneOutcome {
             reaped: Vec::new(),
             spared: Vec::new(),
             cleanup_error: None,
+            hook_note: None,
         }
     }
 }
@@ -528,7 +531,16 @@ fn prune_one(
         out.reaped = reaped;
         return out;
     }
-    let removal = match crate::engine::worktree::remove_worktree(repo_path, &wt.path, force) {
+    // Asked again last: a `pre_remove` hook can run for minutes in between.
+    let removal = match crate::engine::worktree::remove_worktree_after_check(
+        repo_path,
+        &wt.path,
+        force,
+        &mut |at| match crate::engine::worktree::live_process_refusal(std::path::Path::new(at)) {
+            Some(why) => Err(format!("The worktree was kept: {why}").into()),
+            None => Ok(()),
+        },
+    ) {
         Ok(r) => r,
         Err(e) => {
             let mut out = PruneOutcome::new("failed", Some(e.into_message()));
@@ -539,6 +551,7 @@ fn prune_one(
     let mut out = PruneOutcome::new("removed", None);
     out.reaped = reaped;
     out.cleanup_error = removal.cleanup_error;
+    out.hook_note = removal.hook_error.or(removal.hook_notice);
     if let Some(br) = wt.branch.as_deref() {
         match delete_pruned_branch(repo_path, ctx, route, br, &mut out.backup_ref) {
             Ok(later) => {
@@ -4223,7 +4236,8 @@ fn build_tools() -> Vec<Value> {
                                 "backup_ref": { "type": ["string", "null"], "description": "The ref that keeps the commit of a deleted branch whose commit is not in the default branch's history" },
                                 "reaped_pids": { "type": "array", "items": { "type": "integer" } },
                                 "spared_pids": { "type": "array", "items": { "type": "integer" }, "description": "Processes the reaper leaves running (agent sessions, interactive shells, supervisor-owned launches) that still work in the worktree; any of them keeps the worktree and its branch" },
-                                "cleanup_error": { "type": ["string", "null"] }
+                                "cleanup_error": { "type": ["string", "null"] },
+                                "hook_note": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in a worktree that was removed" }
                             },
                             "required": ["worktree_path", "status"]
                         }
@@ -7599,7 +7613,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "backup_ref": outcome.backup_ref,
                     "reaped_pids": outcome.reaped,
                     "spared_pids": outcome.spared,
-                    "cleanup_error": outcome.cleanup_error
+                    "cleanup_error": outcome.cleanup_error,
+                    "hook_note": outcome.hook_note
                 }));
             }
             Ok(json!({
@@ -10080,6 +10095,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                                         Ok(_) => match crate::engine::worktree::remove_worktree_after_check(
                                             &a.repo_path,
                                             wt_path,
+                                            false,
                                             &mut |at| {
                                                 let at = std::path::Path::new(at);
                                                 match crate::engine::worktree::live_process_refusal(at) {

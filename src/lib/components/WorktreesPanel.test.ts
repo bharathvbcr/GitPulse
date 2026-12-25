@@ -193,6 +193,14 @@ describe("WorktreesPanel removal safety", () => {
     expect(fn).toMatch(/repoStore\.targetIsActive\(target\)\) return;\s*await load\(\)/);
   });
 
+  it("offers to go past a failed pre_remove hook, and forces only once that is agreed to", () => {
+    const fn = source.slice(source.indexOf("async function offerPastFailedHook"), source.indexOf("async function remove("));
+    expect(fn).toContain('if (outcome.ok || ipcErrorKind(outcome.cause) !== "pre_remove_hook_failed") return outcome;');
+    expect(fn).toMatch(/await askConfirm\([\s\S]*?if \(!agreed \|\| !repoStore\.targetIsActive\(target\)\) return outcome;\s*return repoStore\.removeWorktree\(targetPath, true, target, true\);/);
+    const removeFn = source.slice(source.indexOf("async function remove("), source.indexOf("function open"));
+    expect(removeFn).toContain("force ? outcome : await offerPastFailedHook(outcome, targetPath, target)");
+  });
+
   it("routes every worktree mutation through repoStore with the target captured before the first await", () => {
     // The store journals (kind, label, ok), counts the call for the quit guard
     // and queues it per repository, so the panel keeps none of that itself.

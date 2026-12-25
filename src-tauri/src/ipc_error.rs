@@ -112,12 +112,15 @@ pub enum IpcErrorKind {
     /// The path is a directory that is not a Git repository. The folder picker
     /// offers to initialize one there.
     NotAGitRepository,
+    /// A worktree was kept because the repository's `pre_remove` hook failed.
+    /// The Worktrees panel offers to remove it anyway, which only force does.
+    PreRemoveHookFailed,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -134,6 +137,7 @@ impl IpcErrorKind {
         Self::RestoreWouldOverwrite,
         Self::RemoteCancelled,
         Self::NotAGitRepository,
+        Self::PreRemoveHookFailed,
     ];
 }
 

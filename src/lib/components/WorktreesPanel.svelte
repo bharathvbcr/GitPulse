@@ -20,13 +20,13 @@
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
+  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRemoval, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import { askConfirm } from "../stores/modalStore";
   import type { TaskScope, TaskView } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
   import { loadTaskScopes } from "../tasks/scopes";
-  import { invoke } from "../ipc/invoke";
+  import { invoke, ipcErrorKind } from "../ipc/invoke";
   import { reportPanelError } from "../diagnostics/report";
   import { currentRepoPath, repoStore, type MutationOutcome, type MutationTarget } from "../stores/repoStore";
   import { repoScope } from "../repos/repoScope.svelte";
@@ -772,6 +772,27 @@
       : "Click again to remove";
   }
 
+  /**
+   * A worktree whose `pre_remove` hook keeps failing could otherwise never be
+   * removed here, since a clean one is never forced. Any other failure, and a
+   * declined offer, come back as they are.
+   */
+  async function offerPastFailedHook(
+    outcome: MutationOutcome<WorktreeRemoval>,
+    targetPath: string,
+    target: MutationTarget,
+  ): Promise<MutationOutcome<WorktreeRemoval>> {
+    if (outcome.ok || ipcErrorKind(outcome.cause) !== "pre_remove_hook_failed") return outcome;
+    const agreed = await askConfirm({
+      title: "Remove the worktree anyway?",
+      message: `${outcome.error}\n\nThe hook runs once more, and the worktree is removed even if it fails again. Files that are not committed there are deleted too.`,
+      confirmLabel: "Remove anyway",
+      destructive: true,
+    });
+    if (!agreed || !repoStore.targetIsActive(target)) return outcome;
+    return repoStore.removeWorktree(targetPath, true, target, true);
+  }
+
   async function remove(wt: WorktreeInfo) {
     const targetPath = wt.path;
     // Two-step confirm: the first click arms, the second removes. No native
@@ -829,9 +850,10 @@
       return;
     }
     const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
-    if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
+    const done = force ? outcome : await offerPastFailedHook(outcome, targetPath, target);
+    if (!done.ok) return showFailure(done, "Couldn't remove the worktree", epoch);
     // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
+    for (const notice of worktreeSetupNotices(done.output ?? {}, "remove")) toastStore.warning(notice);
     // T-F09: a tab on the removed directory is stranded on a deleted path,
     // active or not. Only the active one used to close; a background tab
     // stayed open, held a tab slot, and was re-reported by every workspace
@@ -1500,7 +1522,7 @@
             <p>This repository has no hooks file.</p>
           {:else}
             <p>
-              {hooksPreview.file} runs these as shell commands in the new worktree and when merging:
+              {hooksPreview.file} runs these as shell commands in the new worktree, when merging, and before a worktree is removed:
             </p>
             <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
             {#if hooksPreview.approved}

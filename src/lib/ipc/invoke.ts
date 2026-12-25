@@ -33,6 +33,7 @@ export const IPC_ERROR_KINDS = [
   "restore_would_overwrite",
   "remote_cancelled",
   "not_a_git_repository",
+  "pre_remove_hook_failed",
 ] as const;
 
 export type IpcErrorKind = (typeof IPC_ERROR_KINDS)[number];

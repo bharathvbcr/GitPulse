@@ -27,7 +27,7 @@ use crate::engine::process::{
 use crate::engine::worktree_undo::{refuse_if_worked_in, undo_new_worktree, MadeWorktree};
 use crate::harness::removal::{remove_unchanged, Absent};
 use crate::harness::{GateArgv, HostCommand, HostRoute};
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::lru_map::LruMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -675,7 +675,7 @@ const DIRTY_SCAN_FAN_OUT: usize = 4;
 
 use crate::engine::cow_clone::clone_ignored_caches;
 use crate::engine::portless::{detect_worktree_routes, PortlessSnapshot, WorktreeRouteInfo};
-use crate::engine::worktree_hooks::run_repo_hooks;
+use crate::engine::worktree_hooks::{lists_hook, run_repo_hooks};
 
 /// Diff stats for uncommitted changes in a worktree (`HEAD±`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -6665,8 +6665,9 @@ pub(crate) fn merge_and_teardown_configured(
     // own parent. Held before the repository lock and the merge, the first
     // irreversible step, so a refusal leaves the lane unmerged and intact and a
     // refresh that needs the lock cannot deadlock with the wait.
-    let _no_refresh =
-        crate::devmap::live::quiesce_for_removal(&plain_path_text(&worktree.to_string_lossy()))?;
+    let mut no_refresh = Some(crate::devmap::live::quiesce_for_removal(&plain_path_text(
+        &worktree.to_string_lossy(),
+    ))?);
 
     // Steps 3-6 hold one lock: the checks that the worktree is clean and that
     // the branch is what will be merged, the merge, and the removal and branch
@@ -6758,8 +6759,32 @@ pub(crate) fn merge_and_teardown_configured(
 
     // 5. Remove worktree, unless its branch may not be deleted: the lane stays
     // whole then.
-    let after_error =
+    let mut after_error =
         after_error.or_else(|| crate::harness::branch_protection::lane_hold(&repo, &branch));
+    // A `pre_remove` hook runs in the lane and may take minutes, so neither the
+    // repository's lock nor the lane's index lock is held meanwhile, as for the
+    // pre-merge hooks. The removal below checks again that the lane is what was
+    // merged. The gate is asked first, so that a removal it refuses runs no hook.
+    let mut guard = Some(guard);
+    if after_error.is_none() && !matches!(lists_hook(&repo, "pre_remove"), Ok(false)) {
+        drop(guard.take());
+        drop(no_refresh.take());
+        let mut prepare = || -> Result<PreRemoveNotes, CommandError> {
+            gate(&remove_worktree_argv(&worktree_text, true).args())?;
+            let notes = run_pre_remove_hook(&repo, &worktree_text, false, &mut |_| {
+                unchanged_since_merge(&repo, true)
+            })?;
+            no_refresh = Some(crate::devmap::live::quiesce_for_removal(&plain_path_text(
+                &worktree_text,
+            ))?);
+            guard = Some(repo_lock.lock()?);
+            Ok(notes)
+        };
+        match prepare() {
+            Ok(notes) => hook_notices.extend(notes.error.into_iter().chain(notes.notice)),
+            Err(kept) => after_error = Some(kept.into_message()),
+        }
+    }
     // The gate is asked about `worktree remove --force <wt>` and not about the
     // rename: the effect is the same (the lane is gone from the checkout and
     // from git's list) and no new git verb runs.
@@ -9346,6 +9371,103 @@ pub struct WorktreeRemoval {
     /// [`MergeTeardownResult::sweep_problems`].
     #[serde(default)]
     pub sweep_problems: Vec<String>,
+    /// The `pre_remove` hook of a forced removal failed, or the hooks file
+    /// could not be read to tell whether there is one. What the hook takes
+    /// down may still be there.
+    #[serde(default)]
+    pub hook_error: Option<String>,
+    /// The repository lists a `pre_remove` hook that was not approved, so it
+    /// did not run.
+    #[serde(default)]
+    pub hook_notice: Option<String>,
+}
+
+/// What a `pre_remove` hook left to say about a removal that goes on.
+#[derive(Debug, Default)]
+pub(crate) struct PreRemoveNotes {
+    pub(crate) error: Option<String>,
+    pub(crate) notice: Option<String>,
+}
+
+/// Runs the repository's approved `pre_remove` hook in the worktree at
+/// `target_path`, which is about to be removed. Nothing runs for a removal that
+/// is refused anyway (a locked worktree, one `check` keeps, and without `force`
+/// one with changes), so a worktree that stays keeps what the hook would take
+/// down. The checks of the removal itself come after it all the same.
+///
+/// A hook that fails keeps the worktree ([`IpcErrorKind::PreRemoveHookFailed`]),
+/// since it cannot be tried again once the files are gone. With `force` the
+/// removal goes on and the failure is reported. The caller holds no lock.
+pub(crate) fn run_pre_remove_hook(
+    repo: &Path,
+    target_path: &str,
+    force: bool,
+    check: &mut dyn FnMut(&str) -> Result<(), CommandError>,
+) -> Result<PreRemoveNotes, CommandError> {
+    let mut notes = PreRemoveNotes::default();
+    match lists_hook(repo, "pre_remove") {
+        Ok(true) => {}
+        Ok(false) => return Ok(notes),
+        // A typo there does not make a worktree impossible to remove.
+        Err(e) => {
+            log::warn!("no pre_remove hook ran for {target_path}: {}", e.message());
+            notes.error = Some(e.into_message());
+            return Ok(notes);
+        }
+    }
+    let identity = lane_identity(Path::new(&plain_path_text(target_path)));
+    let Some(entry) = read_worktree_entries(repo)?
+        .into_iter()
+        .skip(1)
+        .find(|entry| lane_identity(Path::new(&entry.path)) == identity)
+    else {
+        return Ok(notes);
+    };
+    let worktree = Path::new(&entry.path);
+    if entry.is_locked || !worktree.is_dir() {
+        return Ok(notes);
+    }
+    if !force {
+        let (changed, _) = changed_paths_before_removal(&entry.path).map_err(|e| {
+            e.wrap(|e| {
+                format!("The worktree was kept, because it could not be checked for changes: {e}")
+            })
+        })?;
+        if !changed.is_empty() || refuse_submodule_work(repo, &entry.path).is_err() {
+            return Ok(notes);
+        }
+    }
+    check(&entry.path)?;
+    let branch = entry.branch.as_deref().unwrap_or("");
+    let ran = run_repo_hooks(
+        repo,
+        worktree,
+        "pre_remove",
+        &[
+            ("WAYLODE_BRANCH", branch),
+            ("WAYLODE_WORKTREE_PATH", &entry.path),
+            ("GITPULSE_BRANCH", branch),
+            ("GITPULSE_WORKTREE_PATH", &entry.path),
+        ],
+    );
+    match ran {
+        Ok(outcome) => notes.notice = outcome.skipped,
+        Err(e) if force => notes.error = Some(e.into_message()),
+        Err(e) => {
+            return Err(CommandError::typed(
+                IpcErrorKind::PreRemoveHookFailed,
+                format!(
+                    "The worktree was kept, because its pre_remove hook failed: {}",
+                    e.message()
+                ),
+            ))
+        }
+    }
+    // Not every caller has somewhere to show it.
+    for said in notes.error.iter().chain(&notes.notice) {
+        log::warn!("{} is being removed, but: {said}", entry.path);
+    }
+    Ok(notes)
 }
 
 /// Removes a linked worktree. Git refuses the main worktree itself.
@@ -9374,24 +9496,29 @@ pub fn remove_worktree_with(
         repo_path,
         target_path,
         force,
+        true,
         &mut |_| Ok(()),
         &mut |_| Ok(()),
         delete_aside,
     )
 }
 
-/// An unforced [`remove_worktree`]. `check` is asked with the worktree's path,
-/// still in its place, under the repository lock and as the last thing before
-/// the removal begins. Its error keeps the worktree.
+/// [`remove_worktree`] for a caller with something of its own to be sure of.
+/// `check` is asked with the worktree's path, still in its place, under the
+/// repository lock and as the last thing before the removal begins. Its error
+/// keeps the worktree, forced or not. It is also asked before a `pre_remove`
+/// hook runs, which can take minutes: what the caller found before is old then.
 pub(crate) fn remove_worktree_after_check(
     repo_path: &str,
     target_path: &str,
+    force: bool,
     check: &mut dyn FnMut(&str) -> Result<(), CommandError>,
 ) -> Result<WorktreeRemoval, CommandError> {
     remove_worktree_inner(
         repo_path,
         target_path,
-        false,
+        force,
+        true,
         check,
         &mut |_| Ok(()),
         &mut delete_dir_tree,
@@ -9401,7 +9528,8 @@ pub(crate) fn remove_worktree_after_check(
 /// [`remove_worktree`] for a caller that has saved what is in the worktree and
 /// has to know that nothing was added since: see [`LastLook`]. An error from
 /// `last_look` is returned with the worktree still there, or, if it could not be
-/// put back, saying where its files are.
+/// put back, saying where its files are. It runs no `pre_remove` hook: the caller
+/// has, with [`run_pre_remove_hook`], since what the hook changes is saved too.
 pub(crate) fn remove_worktree_after_look(
     repo_path: &str,
     target_path: &str,
@@ -9412,6 +9540,7 @@ pub(crate) fn remove_worktree_after_look(
         repo_path,
         target_path,
         force,
+        false,
         &mut |_| Ok(()),
         last_look,
         &mut delete_dir_tree,
@@ -9422,6 +9551,7 @@ fn remove_worktree_inner(
     repo_path: &str,
     target_path: &str,
     force: bool,
+    pre_remove: bool,
     check: &mut dyn FnMut(&str) -> Result<(), CommandError>,
     last_look: &mut LastLook<'_>,
     delete_aside: &mut dyn FnMut(&Path) -> std::io::Result<()>,
@@ -9441,6 +9571,12 @@ fn remove_worktree_inner(
             .to_string()
             .into());
     }
+    // Before the locks: a hook may take minutes, and may itself want them.
+    let hook = if pre_remove {
+        run_pre_remove_hook(&repo, target_path, force, check)?
+    } else {
+        PreRemoveNotes::default()
+    };
     // A seeded background index refresh may still be writing into the target;
     // hold its writer slot, bounded, before anything is renamed or deleted.
     let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_path_text(target_path))?;
@@ -9464,6 +9600,8 @@ fn remove_worktree_inner(
             return Ok(WorktreeRemoval {
                 cleanup_error: None,
                 sweep_problems,
+                hook_error: hook.error,
+                hook_notice: hook.notice,
             });
         }
         let target = validate_repo(target_path)?;
@@ -9481,6 +9619,8 @@ fn remove_worktree_inner(
     Ok(WorktreeRemoval {
         cleanup_error: finish_teardown(aside, delete_aside),
         sweep_problems,
+        hook_error: hook.error,
+        hook_notice: hook.notice,
     })
 }
 
@@ -10773,13 +10913,14 @@ fn remove_merged_worktree(
         return Err(why);
     }
     let mut late = None;
-    let removed = remove_worktree_after_check(anchor, wt_path, &mut |at| match to_keep(at) {
-        None => Ok(()),
-        Some(why) => {
-            late = Some(why.clone());
-            Err(CommandError::plain(why))
-        }
-    });
+    let removed =
+        remove_worktree_after_check(anchor, wt_path, false, &mut |at| match to_keep(at) {
+            None => Ok(()),
+            Some(why) => {
+                late = Some(why.clone());
+                Err(CommandError::plain(why))
+            }
+        });
     let removal = removed
         .map_err(|e| late.unwrap_or_else(|| format!("git did not remove it: {}", e.message())))?;
     if let Some(left) = removal.cleanup_error {
@@ -20617,6 +20758,213 @@ some-future-field whatever
             "{result:?}"
         );
         assert!(ran.exists(), "the post-merge hook never ran");
+    }
+
+    /// A `pre_remove` hook list with one command, and the marker it leaves when
+    /// it runs for the fixture's lane with the worktree still in its place.
+    #[cfg(unix)]
+    fn pre_remove_marker() -> (tempfile::TempDir, PathBuf, String) {
+        let marker_dir = tempfile::tempdir().unwrap();
+        let ran = marker_dir.path().join("torn-down");
+        let command = format!(
+            "test \"$WAYLODE_BRANCH\" = feature-x && test -e .git && touch {}",
+            ran.display()
+        );
+        let hooks = serde_json::json!({"worktree": {"pre_remove": [command]}}).to_string();
+        (marker_dir, ran, hooks)
+    }
+
+    #[cfg(unix)]
+    fn remove_lane(
+        dir: &tempfile::TempDir,
+        wt: &tempfile::TempDir,
+        force: bool,
+    ) -> Result<WorktreeRemoval, CommandError> {
+        remove_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            force,
+        )
+    }
+
+    /// A container or database the worktree's setup made outlived it: nothing
+    /// ran before the files were gone.
+    #[cfg(unix)]
+    #[test]
+    fn an_approved_pre_remove_hook_runs_in_the_worktree_before_it_goes() {
+        let (_marker, ran, hooks) = pre_remove_marker();
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let removal = remove_lane(&dir, &wt, false).expect("removed");
+        assert_eq!(removal, WorktreeRemoval::default());
+        assert!(ran.exists(), "the hook never ran");
+        assert!(!wt.path().exists() && !is_listed(dir.path(), wt.path()));
+    }
+
+    /// Once the files are gone the hook cannot be tried again, so a failure
+    /// keeps the worktree; only force goes past it, and says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_pre_remove_hook_keeps_the_worktree_unless_forced() {
+        let (dir, wt) = teardown_fixture(Some(
+            r#"{"worktree":{"pre_remove":["echo compose broke >&2; exit 4"]}}"#,
+        ));
+        let kept = remove_lane(&dir, &wt, false).expect_err("kept");
+        // What the Worktrees panel offers to go past the hook on.
+        assert_eq!(kept.kind(), IpcErrorKind::PreRemoveHookFailed, "{kept:?}");
+        assert!(kept.contains("compose broke"), "{kept:?}");
+        assert!(wt.path().is_dir() && is_listed(dir.path(), wt.path()));
+
+        let removal = remove_lane(&dir, &wt, true).expect("forced");
+        let said = removal.hook_error.expect("the failure is reported");
+        assert!(said.contains("compose broke"), "{said}");
+        assert!(!wt.path().exists());
+    }
+
+    /// A removal that is refused anyway leaves the worktree with what the hook
+    /// would have taken down.
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_that_stays_keeps_what_its_pre_remove_hook_takes_down() {
+        let (_marker, ran, hooks) = pre_remove_marker();
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let (repo, lane) = (dir.path().to_str().unwrap(), wt.path().to_str().unwrap());
+        for force in [false, true] {
+            let kept = remove_worktree_after_check(repo, lane, force, &mut |_| {
+                Err("somebody works in it".into())
+            })
+            .expect_err("the check keeps it");
+            assert!(kept.contains("somebody works in it"), "{kept:?}");
+        }
+        lock_worktree(repo, lane, None).expect("lock");
+        remove_worktree(repo, lane, false).expect_err("a locked worktree stays");
+        unlock_worktree(repo, lane).expect("unlock");
+        std::fs::write(wt.path().join("unsaved.txt"), "work\n").unwrap();
+        remove_worktree(repo, lane, false).expect_err("unsaved work stays");
+        assert!(!ran.exists(), "the hook ran for a worktree that stayed");
+        remove_worktree(repo, lane, true).expect("forced");
+        assert!(ran.exists());
+    }
+
+    /// A hook takes minutes, and what the caller knew of the worktree before it
+    /// is old by then: somebody can have started to work there meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_caller_checks_is_asked_again_after_the_pre_remove_hook() {
+        let (_marker, ran, hooks) = pre_remove_marker();
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let (repo, lane) = (dir.path().to_str().unwrap(), wt.path().to_str().unwrap());
+        let kept = remove_worktree_after_check(repo, lane, true, &mut |_| {
+            if ran.exists() {
+                return Err("somebody works in it now".into());
+            }
+            Ok(())
+        })
+        .expect_err("kept");
+        assert!(kept.contains("somebody works in it now"), "{kept:?}");
+        assert!(ran.exists(), "the hook never ran");
+        assert!(wt.path().is_dir() && is_listed(dir.path(), wt.path()));
+    }
+
+    /// Neither consent that was not given nor a file that does not parse makes
+    /// a worktree impossible to remove, and neither passes in silence.
+    #[cfg(unix)]
+    #[test]
+    fn a_pre_remove_hook_that_may_not_run_is_said_and_the_worktree_goes() {
+        let (_marker, ran, hooks) = pre_remove_marker();
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let file = dir.path().join(".gitpulse/hooks.json");
+        std::fs::write(&file, format!("{hooks} ")).unwrap();
+        let removal = remove_lane(&dir, &wt, false).expect("removed");
+        let said = removal.hook_notice.expect("the skip is reported");
+        assert!(said.contains("not been approved"), "{said}");
+        assert_eq!(removal.hook_error, None);
+        assert!(!ran.exists() && !wt.path().exists());
+
+        let other = second_lane(dir.path());
+        std::fs::write(&file, "{ not json").unwrap();
+        let removal = remove_lane(&dir, &other, false).expect("removed");
+        let said = removal.hook_error.expect("the unread file is reported");
+        assert!(said.contains("Invalid .gitpulse/hooks.json"), "{said}");
+        assert!(!other.path().exists());
+    }
+
+    /// The landing's own teardown runs the hook too, with the repository free
+    /// meanwhile, and not at all when the gate refuses the removal.
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_teardown_runs_the_pre_remove_hook_after_the_merge() {
+        let (_marker, ran, hooks) = pre_remove_marker();
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let refused = merge_and_teardown_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut |argv: &GateArgv<'_>| {
+                if argv.join(" ").contains("worktree remove") {
+                    return Err("not this one".into());
+                }
+                Ok(())
+            },
+        )
+        .expect("merged");
+        assert!(
+            refused.merged && !refused.worktree_removed && !refused.branch_deleted,
+            "{refused:?}"
+        );
+        assert!(!ran.exists(), "the hook ran for a refused removal");
+
+        let (dir, wt) = teardown_fixture(Some(&hooks));
+        let merged = merge_and_teardown_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut allow_all,
+        )
+        .expect("merged");
+        assert!(
+            merged.worktree_removed && merged.branch_deleted && merged.hook_notice.is_none(),
+            "{merged:?}"
+        );
+        assert!(ran.exists(), "the hook never ran");
+    }
+
+    /// The merge stands; the lane whose hook failed is kept with the reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_pre_remove_hook_keeps_a_merged_lane() {
+        let (dir, wt) = teardown_fixture(Some(
+            r#"{"worktree":{"pre_remove":["echo compose broke >&2; exit 4"]}}"#,
+        ));
+        let result = merge_and_teardown_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut allow_all,
+        )
+        .expect("merged");
+        assert!(
+            result.merged && !result.worktree_removed && !result.branch_deleted,
+            "{result:?}"
+        );
+        let kept = result.removal_error.expect("why it was kept");
+        assert!(
+            kept.contains("pre_remove hook failed") && kept.contains("compose broke"),
+            "{kept}"
+        );
+        assert!(wt.path().is_dir());
+        // The repository's lock was given back.
+        lock_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            None,
+        )
+        .expect("the repository is free");
     }
 
     /// Windows hooks run through `cmd /C`, and the command gate refuses an

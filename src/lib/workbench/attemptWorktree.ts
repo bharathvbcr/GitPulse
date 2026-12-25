@@ -799,6 +799,8 @@ export async function discardAttemptWorktree(run: AttemptRef): Promise<WorktreeA
   const parts = ["The worktree was removed."];
   if (removed.output?.cleanup_error) parts.push(removed.output.cleanup_error);
   if (removed.output?.sweep_problems?.length) parts.push(`Leftovers of earlier removals were not cleared: ${removed.output.sweep_problems.join("; ")}`);
+  if (removed.output?.hook_error) parts.push(`Its pre-remove hook did not finish: ${removed.output.hook_error}`);
+  if (removed.output?.hook_notice) parts.push(removed.output.hook_notice);
   if (own.branch?.startsWith(ATTEMPT_BRANCH_PREFIX)) {
     const deleted = await repoStore.deleteBranch(own.branch, false, mutationTarget, true);
     parts.push(deleted.ok ? `Its branch ${own.branch} was deleted.` : `Its branch ${own.branch} was kept: ${deleted.error ?? "it did not complete."}`);

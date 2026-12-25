@@ -74,5 +74,9 @@
   {
     "kind": "not_a_git_repository",
     "message": "Not a Git repository: /work/notes"
+  },
+  {
+    "kind": "pre_remove_hook_failed",
+    "message": "The worktree was kept, because its pre_remove hook failed: worktree hook 'make down' exited with code 2"
   }
 ]
