@@ -210,3 +210,10 @@ describe("HealthPanel report text", () => {
     expect(source).toContain('agentAction === "deps" ? renderedReport() : null');
   });
 });
+
+describe("HealthPanel AI plan text", () => {
+  it("renders a plan without steps as Markdown, never as its source", () => {
+    expect(source).toContain("<MarkdownBody source={plan.text}");
+    expect(source).not.toContain(">{plan.text}<");
+  });
+});

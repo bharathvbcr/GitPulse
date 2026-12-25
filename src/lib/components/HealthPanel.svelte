@@ -114,6 +114,7 @@
   import { vulnerabilityEmptyMessage, type SectionCount } from "../health/counts";
   import { withoutTrailingPeriod } from "../format";
   import { keyedList } from "../ui/eachKeys";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import HealthSection from "./health/HealthSection.svelte";
   import HealthTable from "./health/HealthTable.svelte";
   import HostLoadSection from "./health/HostLoadSection.svelte";
@@ -1702,7 +1703,9 @@
                   {/each}
                 </div>
               {:else}
-                <div class="whitespace-pre-wrap leading-relaxed text-textMuted">{plan.text}</div>
+                <div class="leading-relaxed text-textMuted" data-testid="health-plan-text">
+                  <MarkdownBody source={plan.text} class="select-text" />
+                </div>
               {/if}
 
               <div class="pt-2 flex items-center justify-between gap-2 text-textMuted text-meta">

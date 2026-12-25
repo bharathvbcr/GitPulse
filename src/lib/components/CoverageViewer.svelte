@@ -92,6 +92,7 @@
   } from "../terminal/runResult";
   import VirtualList from "./VirtualList.svelte";
   import EmptyState from "./EmptyState.svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import PageHeader from "./PageHeader.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
@@ -2346,7 +2347,11 @@
                 {/each}
               </ul>
             {/if}
-            <div class="whitespace-pre-wrap select-all leading-relaxed text-textMuted">{aiGeneration.text}</div>
+            <!-- `select-all` stays on the wrapper, so one click still selects the
+                 whole analysis; the empty class drops MarkdownBody's own `select-text`. -->
+            <div class="select-all leading-relaxed text-textMuted" data-testid="coverage-ai-text">
+              <MarkdownBody source={aiGeneration.text} class="" />
+            </div>
             <div class="flex justify-end">
               <button type="button" onclick={copyGeneration} class="gp-btn" data-size="sm" title="Copy the analysis">
                 <Clipboard size={12} />

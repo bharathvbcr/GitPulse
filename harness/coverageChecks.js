@@ -159,6 +159,13 @@ export async function runCoverageChecks(ctx) {
     ok("a completed analysis is journaled as a success",
       () => journal("coverage-report").length === reportJournal + 1 && journal("coverage-report").at(-1).ok === true
         && journal("coverage-report").at(-1).label === "AI coverage analysis");
+    knobs.aiHandler = () => aiResult("**Coverage is low.**\n\n1. Run the first: `npm run cov-one`");
+    byText("Generate AI report").click();
+    const aiText = () => region().querySelector('[data-testid="coverage-ai-text"]');
+    await until(() => !!aiText()?.querySelector("strong")).catch(() => {});
+    ok("the analysis renders its Markdown, and one click still selects all of it",
+      () => aiText()?.querySelector(".gp-markdown strong")?.textContent === "Coverage is low." && !aiText().textContent.includes("**")
+        && getComputedStyle(aiText()).userSelect === "all" && getComputedStyle(aiText().querySelector("strong")).userSelect !== "text");
     knobs.aiHandler = () => { throw new Error("Fixture model down"); };
     byText("Generate AI report").click();
     await until(() => region().textContent.includes("Couldn't analyze coverage."));

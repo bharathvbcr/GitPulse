@@ -179,6 +179,15 @@ export async function runHealthChecks(ctx) {
     await settle();
     check("the plan's Rescan health rescans", () => scanCalls(REPO) === scansBeforeRescan + 1);
     check("a rescan supersedes the plan it was written against", () => !section("plan"));
+    // A plan with no numbered steps is shown whole, as the Markdown it is.
+    knobs.fixHandler = () => aiResult("**Nothing to update.** The report lists no fixes.");
+    button("Fix with Manvi").click();
+    const planText = () => section("plan")?.querySelector('[data-testid="health-plan-text"]');
+    await until(() => !!planText()?.querySelector("strong")).catch(() => {});
+    check("a plan without steps renders its Markdown instead of showing the source", () =>
+      flat(planText()?.querySelector(".gp-markdown strong")) === "Nothing to update." && !has(planText(), "**"));
+    button("Rescan health").click();
+    await settle();
 
     // ---- Coding-agent launch: the shared channel, the dock, and cancellation ---
     repoStore.setTerminalOpen(false);
