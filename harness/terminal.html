@@ -421,7 +421,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
       // The live limit (the default here, as nothing stored changes it), read
       // rather than transcribed: a literal fills short and times out instead.
-      const { currentSessionLimit, setTerminalSessionLimit } = await import("../src/lib/terminal/sessionLimit.ts");
+      const { currentSessionLimit, MAX_TERMINAL_SESSIONS, setTerminalSessionLimit } = await import("../src/lib/terminal/sessionLimit.ts");
       const SESSION_LIMIT = currentSessionLimit();
       const { TERMINAL_DOCK_MAX_HEIGHT } = await import("../src/lib/terminal/dockMetrics.ts");
       const Host = (await import("./TerminalHost.svelte")).default;
@@ -5999,7 +5999,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         try {
           const REPO = "/fixture/Many", ids = Array.from({ length: 8 }, (_, i) => `many-${i + 1}`);
           const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return !!predicate(); };
-          setTerminalSessionLimit(limitBefore + 16);
+          // The sections before leave their terminals open, about 40 of them: a limit that counts from the start of the page
+          // turns off "New Shell session" as soon as one of them opens one more.
+          setTerminalSessionLimit(MAX_TERMINAL_SESSIONS);
           interfaceStore.setTerminalGpu(true);
           ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n`); });
           localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
