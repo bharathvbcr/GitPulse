@@ -1537,7 +1537,7 @@ fn validate_pr_search(search: &str) -> Result<&str, String> {
     }
     if names_search_scope(search) {
         return Err(
-            "The search already looks in this repository only; leave out repo:, org: and user:"
+            "The search already looks in this repository only; leave out repo:, org:, user: and owner:"
                 .into(),
         );
     }
@@ -1552,7 +1552,7 @@ fn names_search_scope(search: &str) -> bool {
         .split(|c: char| c.is_whitespace() || c == '(')
         .map(|word| word.trim_start_matches('"').to_ascii_lowercase())
         .any(|word| {
-            ["repo:", "org:", "user:"]
+            ["repo:", "org:", "user:", "owner:"]
                 .iter()
                 .any(|scope| word.len() > scope.len() && word.starts_with(scope))
         })
@@ -10392,12 +10392,16 @@ mod tests {
             "repo:other/app crash",
             "crash REPO:\"other/app\"",
             "(org:other OR user:ada) crash",
+            "crash owner:other",
+            "(owner:other) crash",
         ] {
             let refusal = validate_pr_search(scoped).unwrap_err();
             assert!(refusal.contains("this repository only"), "{scoped}");
         }
         for fine in [
             "-repo:other/app x",
+            "-owner:other x",
+            "code owner: missing",
             "user-review-requested:@me",
             "fix user: login",
         ] {
