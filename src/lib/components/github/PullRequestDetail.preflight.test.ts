@@ -136,10 +136,4 @@ describe("PullRequestDetail merge consent across an in-place reload", () => {
     expect(effect).toContain("overridePreflight = false;");
     expect(effect).toContain('overrideReason = "";');
   });
-
-  it("reads a superseded preflight as not checked, never as not blocked", () => {
-    const merge = source.slice(source.indexOf("async function merge()"), source.indexOf("const hasConflict ="));
-    expect(merge).toContain("if (!latestPreflight && !preflightError) latestPreflight = await loadPreflight();");
-    expect(merge).toMatch(/if \(!latestPreflight && !preflightError\) \{\n\s+actionError = [^\n]+\n\s+return;/);
-  });
 });

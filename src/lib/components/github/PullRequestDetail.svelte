@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { preflightForMerge } from "./mergePreflight";
   import Checkbox from "../Checkbox.svelte";
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
@@ -532,21 +533,21 @@
   async function merge() {
     if (!detail || busy) return;
     actionError = null;
-    let latestPreflight = preflight;
-    if (!latestPreflight) {
-      latestPreflight = await loadPreflight();
-      // No report and no error means another read (an in-place reload for a
-      // moved listing) superseded this one: that is "not checked yet", not
-      // "not blocked". Ask once more, and stop if it is superseded again.
-      if (!latestPreflight && !preflightError) latestPreflight = await loadPreflight();
-      if (!latestPreflight && !preflightError) {
-        actionError = "The preflight check was still being refreshed. Try Merge again.";
-        return;
-      }
+    const checked = await preflightForMerge({
+      current: () => (detail ? { repoPath, number, headOid: detail.head_oid } : null),
+      loaded: preflight,
+      load: loadPreflight,
+      failed: () => preflightError !== null,
+    });
+    if (busy) return;
+    if (!checked.ok) {
+      actionError = checked.reason;
+      return;
     }
+    const { target, report: latestPreflight } = checked;
     const hasConflict = latestPreflight?.mergeability.state === "conflict";
     const hasStaleHead =
-      Boolean(latestPreflight?.head_oid) && latestPreflight?.head_oid !== detail.head_oid;
+      Boolean(latestPreflight?.head_oid) && latestPreflight?.head_oid !== target.headOid;
     const isBlocked =
       latestPreflight?.verdict === "blocked" ||
       hasConflict ||
@@ -555,7 +556,7 @@
       latestPreflight?.ci_note.status === "failed";
     if (isBlocked && !overridePreflight) {
       if (hasStaleHead) {
-        actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(detail.head_oid)}). Refresh the PR or check "Override preflight".`;
+        actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(target.headOid)}). Refresh the PR or check "Override preflight".`;
       } else if (latestPreflight?.blockers.length) {
         actionError = `Preflight blocked merge: ${latestPreflight.blockers.join("; ")}. Resolve blockers or check "Override preflight".`;
       } else {
@@ -567,14 +568,14 @@
     void run(
       {
         kind: "merge",
-        number,
+        number: target.number,
         method: mergeMethod,
         delete_branch: deleteBranch,
-        head_oid: detail.head_oid,
+        head_oid: target.headOid,
         override_preflight: overridePreflight,
         ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
       },
-      `Merged #${number}.`,
+      `Merged #${target.number}.`,
     );
   }
   let activeTab = $state<"overview" | "files">("overview");
