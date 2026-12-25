@@ -13,6 +13,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
+  headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
+  commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
+  offline except for the agents, and can be run again. Approvals, sign-ins and remote
+  passwords are not carried. See [Portable
+  environments](docs/PORTABLE_ENVIRONMENTS.md).
+- `wl workspace import --no-replace` refuses when the profile already has tasks or
+  terminal history, so a script cannot replace those of a profile that is in use.
+- `wl workspace export --no-index` leaves out the code index, which can be rebuilt and
+  can be too large for the archive.
+- The headless container image and `bootstrap.sh --from-source` include `wl`.
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →
   Browser → Only open local addresses** brings the old limit back, on every plan.
@@ -313,6 +324,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   as if it were complete. It now looks for a path made only of links that strong.
   When there is none, it says whether weaker links connect the two, or that it
   could not tell.
+- A server set up with the generated cloud-init file got neither your SSH key nor the
+  setup script, because the file's nesting was lost.
+- `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not
+  exist. It now follows the version of the tree it is in.
 - **Styles added at run time show in release builds.** Tauri added a nonce to the
   page's `style-src`, which made the webview ignore `'unsafe-inline'` and refuse
   a Mermaid diagram's stylesheet, a mod's CSS and inline styles in the HTML
