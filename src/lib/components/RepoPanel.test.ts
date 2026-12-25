@@ -259,6 +259,28 @@ describe("RepoPanel stash of staged changes only", () => {
   });
 });
 
+describe("RepoPanel bringing a stash back", () => {
+  it("offers the staged state for apply and pop, off until it is ticked", () => {
+    expect(source).toContain("let restoreIndex = $state(false);");
+    expect(source).toContain('label="Restore staged state (--index)"');
+    expect(source).toContain('restoreIndex && action !== "drop" ? { restoreIndex } : {}');
+  });
+
+  it("names the branch before it makes one, and says what that does", () => {
+    const form = source.slice(source.indexOf("{#if branchingKey === stashEntryKey(entry)}"), source.indexOf("{#if previewKey === stashEntryKey(entry)}"));
+    expect(form).toContain('stashActionConsequence("branch")');
+    expect(form).toContain("disabled={busy !== null || !stashBranchName.trim()}");
+    expect(source).toContain('repoStore.stashAction("branch", entry, { branchName })');
+  });
+
+  it("forgets both when the repository changes", () => {
+    const reset = source.slice(source.indexOf("function resetForRepository"), source.indexOf("if (!path)"));
+    for (const line of ["restoreIndex = false;", "branchingKey = null;", 'stashBranchName = "";']) {
+      expect(reset).toContain(line);
+    }
+  });
+});
+
 describe("RepoPanel clearing the stash list", () => {
   const clearing = source.slice(source.indexOf("async function clearStashes"), source.indexOf("async function bringBack"));
 

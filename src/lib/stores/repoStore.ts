@@ -48,7 +48,7 @@ import { autoInit } from "../codeintel/autoInit";
 import { liveIndex } from "../codeintel/liveIndex";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
-import { parseStashList, type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
+import { parseStashList, type StashAction, type StashActionOptions, type StashEntry, type StashSaveOptions } from "../repos/stash";
 import type { MergeMode } from "../branches/mergeSelection";
 import type { StashBackups, StashesBroughtBack, StashesCleared } from "../repos/stashBackup";
 import type { MovedByHand, Relocation } from "../worktrees/relocate";
@@ -1256,13 +1256,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_delete_branch", { repoPath: path, branchName, force }),
         { target, facet: "branches", expected: handled ? () => true : undefined },
       ),
-    stashAction: async (action: StashAction, entry: StashEntry) =>
+    stashAction: async (action: StashAction, entry: StashEntry, options: StashActionOptions = {}) =>
       runMutating(`stash-${action}`, entry.selector, (path) =>
         invokeFn("cmd_stash_action", {
           repoPath: path,
           action,
           index: entry.index,
           expectedOid: entry.oid,
+          ...options,
         }),
       ),
     /** Clears the list exactly as `entries` showed it, after a backup. */

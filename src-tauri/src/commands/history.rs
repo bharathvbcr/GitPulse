@@ -196,7 +196,10 @@ pub async fn cmd_stash_show(repo_path: String, oid: String) -> Result<DiffPayloa
     off_thread(move || crate::engine::stash::show(&repo_path, &oid)).await
 }
 
-/// Applies, pops, or drops a stash entry.
+/// Applies, pops, or drops a stash entry, or makes a branch from it.
+///
+/// `restore_index` brings staged changes back staged, for apply and pop;
+/// `branch_name` is what the branch is called.
 ///
 /// `expected_oid` is what the client believed `index` held. The engine
 /// re-resolves the index under the repository lock and refuses on a mismatch,
@@ -209,13 +212,20 @@ pub async fn cmd_stash_action(
     action: StashAction,
     index: usize,
     expected_oid: String,
+    restore_index: Option<bool>,
+    branch_name: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let (policy, output) = crate::engine::stash::run_action_with(
+        let options = crate::engine::stash::StashActionOptions {
+            restore_index: restore_index.unwrap_or(false),
+            branch_name,
+        };
+        let (policy, output) = crate::engine::stash::run_action_with_options(
             &repo_path,
             action,
             index,
             &expected_oid,
+            &options,
             |argv| guard_argv(&repo_path, argv).map_err(CommandError::from),
         )?;
         Ok(Guarded { policy, output })

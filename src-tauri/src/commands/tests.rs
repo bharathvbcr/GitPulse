@@ -291,6 +291,8 @@ fn one_file_is_discarded_into_a_stash_entry_and_popping_it_undoes_that() {
         crate::engine::stash::StashAction::Pop,
         0,
         done.stash_oid.unwrap(),
+        None,
+        None,
     ))
     .unwrap();
     assert_eq!(std::fs::read(dir.path().join("fresh.txt")).unwrap(), new);

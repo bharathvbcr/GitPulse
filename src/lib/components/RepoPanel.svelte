@@ -136,6 +136,11 @@
   /** Stash only the ticked paths instead of the whole working tree. */
   let stashSelectedOnly = $state(false);
   let stashPaths = $state<string[]>([]);
+  /** Bring staged changes back staged on Apply and Pop. Off is what Git does. */
+  let restoreIndex = $state(false);
+  /** The entry whose new-branch form is open. */
+  let branchingKey = $state<string | null>(null);
+  let stashBranchName = $state("");
   /** Selection lists past this are not rendered; stash the whole tree instead. */
   const STASH_PICKER_LIMIT = 500;
   type PullStrategy = "config" | "merge" | "rebase";
@@ -225,6 +230,9 @@
     stagedOnly = false;
     stashSelectedOnly = false;
     stashPaths = [];
+    restoreIndex = false;
+    branchingKey = null;
+    stashBranchName = "";
     stashBackups = { backups: [], truncated: false };
     stashBackupsError = null;
     pullStrategy = "config";
@@ -528,7 +536,25 @@
       armed = { kind: "stash", key, action, entryKey };
       return;
     }
-    void run(key, () => repoStore.stashAction(action, entry));
+    void run(key, () => repoStore.stashAction(action, entry, restoreIndex && action !== "drop" ? { restoreIndex } : {}));
+  }
+
+  function toggleStashBranch(entry: StashEntry) {
+    const entryKey = stashEntryKey(entry);
+    armed = null;
+    branchingKey = branchingKey === entryKey ? null : entryKey;
+    stashBranchName = "";
+  }
+
+  async function branchFromStash(entry: StashEntry) {
+    const branchName = stashBranchName.trim();
+    const entryKey = stashEntryKey(entry);
+    if (!branchName) return;
+    await run(`stash-branch-${entryKey}`, async () => {
+      const outcome = await repoStore.stashAction("branch", entry, { branchName });
+      if (outcome.ok && branchingKey === entryKey) branchingKey = null;
+      return outcome;
+    });
   }
 
   function remoteActionKey(change: RemoteChange): string {
@@ -1267,7 +1293,7 @@
         {/if}
         <p class="text-meta text-textMuted">
           {#if stagedOnly}
-            Unstaged and untracked changes stay. Apply or Pop brings the stashed changes back unstaged; new files stay staged.
+            Unstaged and untracked changes stay. Apply or Pop brings the stashed changes back unstaged; new files stay staged. "Restore staged state" brings them back staged.
           {:else}
             {keepIndex ? "Staged changes remain ready to commit. " : ""}Ignored files stay in the working tree.
           {/if}
@@ -1287,6 +1313,9 @@
       {:else if stashEntries.length === 0}
         <EmptyState icon={Archive} title="No stashed changes" compact />
       {:else}
+        <div class="mb-2 text-meta text-textMuted">
+          <Checkbox label="Restore staged state (--index)" checked={restoreIndex} disabled={busy !== null} onchange={(next) => (restoreIndex = next)} />
+        </div>
         <ul class="space-y-2">
           {#each stashEntries as entry (stashEntryKey(entry))}
             <li class="rounded-xl border border-edgeSoft px-3 py-2">
@@ -1313,6 +1342,7 @@
                     <span>{isArmed ? `Confirm: ${stashActionLabel(action)}` : stashActionLabel(action)}</span>
                   </button>
                 {/each}
+                <button type="button" class="gp-btn" data-size="sm" disabled={busy !== null} aria-expanded={branchingKey === stashEntryKey(entry)} title={stashActionConsequence("branch")} onclick={() => toggleStashBranch(entry)}>{stashActionLabel("branch")}</button>
                 {#if armed?.kind === "stash" && armed.entryKey === stashEntryKey(entry)}
                   <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
                     Cancel
@@ -1323,6 +1353,19 @@
                 <p class="mt-1.5 text-meta leading-relaxed text-danger">
                   {stashActionConsequence(armed.action)}
                 </p>
+              {/if}
+              {#if branchingKey === stashEntryKey(entry)}
+                <form class="mt-2 space-y-1.5" onsubmit={(event) => { event.preventDefault(); void branchFromStash(entry); }}>
+                  <p class="text-meta leading-relaxed text-textMuted">{stashActionConsequence("branch")}</p>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <input class="gp-field min-w-40 flex-1" bind:value={stashBranchName} maxlength={256} placeholder="New branch name" aria-label="New branch name" disabled={busy !== null} />
+                    <button type="submit" class="gp-btn" data-size="sm" data-variant="primary" disabled={busy !== null || !stashBranchName.trim()}>
+                      {#if busy === `stash-branch-${stashEntryKey(entry)}`}<Loader2 size={11} class="animate-spin" />{/if}
+                      <span>Create</span>
+                    </button>
+                    <button type="button" class="gp-btn" data-size="sm" disabled={busy !== null} onclick={() => toggleStashBranch(entry)}>Cancel</button>
+                  </div>
+                </form>
               {/if}
               {#if previewKey === stashEntryKey(entry)}
                 <div class="mt-3" aria-label="Stash preview">

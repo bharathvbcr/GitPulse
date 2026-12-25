@@ -38,6 +38,7 @@ const CHANGING: &[&str] = &[
     "rm",
     "sparse-checkout",
     "stash apply",
+    "stash branch",
     "stash drop",
     "stash pop",
     "stash push",

@@ -4540,6 +4540,28 @@ describe("repoStore stash actions", () => {
     });
   });
 
+  it("sends the staged-state option and the branch name, and neither unasked", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_stash_action: async (_cmd, args) => {
+          calls.push(args ?? {});
+          return { policy: null, output: "ok" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.stashAction("apply", entry);
+    await store.stashAction("pop", entry, { restoreIndex: true });
+    await store.stashAction("branch", entry, { branchName: "feat/from-stash" });
+    const sent = { repoPath: "/r/a", index: 2, expectedOid: "deadbeef" };
+    expect(calls).toEqual([
+      { ...sent, action: "apply" },
+      { ...sent, action: "pop", restoreIndex: true },
+      { ...sent, action: "branch", branchName: "feat/from-stash" },
+    ]);
+  });
+
   it("pops the listed top entry by object id, never stash@{0} sight-unseen", async () => {
     const calls: Record<string, unknown>[] = [];
     const { store } = makeStore(

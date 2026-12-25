@@ -403,7 +403,7 @@ async function run(){
   stashEntries=[stash(0),stash(1)];stashTruncated=true;
   await repoStore.refresh();await show("RepoPanel");
   const button=(name)=>[...surface.querySelectorAll("button")].find(b=>b.textContent.trim()===name);
-  check("duplicate stash objects render as distinct stack entries",surface.querySelectorAll('button[aria-expanded="false"]').length===2);
+  check("duplicate stash objects render as distinct stack entries",[...surface.querySelectorAll('button[aria-expanded="false"]')].filter(b=>b.textContent.trim()==="Preview").length===2);
   check("stash listing identifies a limited result",surface.textContent.includes("limited stash list"));
   button("Preview").click();
   await until(()=>surface.textContent.includes("stashed modification"),"stash preview");
@@ -428,6 +428,18 @@ async function run(){
   destructive[0].click();await tick();
   check("duplicate object IDs do not arm another stash entry",[...surface.querySelectorAll("button")].filter(b=>b.textContent.trim().startsWith("Confirm:")).length===1);
   button("Cancel").click();await tick();
+  button("Apply").click();
+  await until(()=>stashWrites.length===2&&!button("Apply").disabled,"plain apply");
+  check("a plain apply asks for nothing extra",stashWrites[1].action==="apply"&&!("restoreIndex" in stashWrites[1]));
+  toggle("Restore staged state (--index)").click();await tick();button("Apply").click();
+  await until(()=>stashWrites.length===3&&!button("Apply").disabled,"apply with the staged state");
+  check("apply asks for the staged state when it is ticked",stashWrites[2].restoreIndex===true);
+  button("Create branch").click();await tick();
+  const branchField=surface.querySelector('input[aria-label="New branch name"]');
+  check("only the chosen entry asks for a branch name",surface.querySelectorAll('input[aria-label="New branch name"]').length===1&&button("Create").disabled);
+  branchField.value=" rescue ";branchField.dispatchEvent(new Event("input",{bubbles:true}));await tick();button("Create").click();
+  await until(()=>stashWrites.length===4&&!surface.querySelector('input[aria-label="New branch name"]'),"branch from a stash");
+  check("a branch is made from the entry with the typed name",stashWrites[3].action==="branch"&&stashWrites[3].branchName==="rescue"&&stashWrites[3].index===0);
   let settlePreview;stashPreviewPending=new Promise(resolve=>{settlePreview=resolve;});
   button("Preview").click();await tick();
   await repoStore.openRepo(root);await tick();
