@@ -29,6 +29,9 @@ Waylode's cells come from reading the source and tracing each feature to somethi
 - A vendor's preview feature counts, with the preview named in the evidence, except on the platform rows, where a beta is `partial`.
 - Recovery through the reflog without an undo command is `partial`, for Waylode as for the others.
 - Agents on a machine the user supplies are `partial` for "run with the computer off".
+- An app that relays another vendor's permission requests with its own allow and deny buttons is `partial` for "command and policy guard". Rules have to be enforced by the app, or by the agent its vendor ships.
+- A list that covers only some agents, such as the vendor's own or those in the open repository, is still `yes` for "finds agents it did not start", with the limit named. Waylode's list is limited too.
+- A feature found on one of a product's platforms counts, with the platform named.
 
 ## Files
 

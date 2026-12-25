@@ -135,6 +135,14 @@
         "download"
       ]
     },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "Repository tabs keep several repositories open in one window.",
+      "quote": "Added repository tabs, to have multiple repositories open in a single window",
+      "sources": [
+        "download"
+      ]
+    },
     "graph.lanes": {
       "status": "yes",
       "note": "Commits are drawn as a graph whose coloured lines show the topology.",
@@ -211,6 +219,10 @@
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or changelog."
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
     "agents.cloud": {
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or changelog."
@@ -220,6 +232,14 @@
       "note": "No coding-agent feature was found in the docs or changelog."
     },
     "agents.batch_land": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.discover": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.guard": {
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or changelog."
     },

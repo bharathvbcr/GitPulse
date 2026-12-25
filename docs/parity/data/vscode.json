@@ -220,6 +220,18 @@
       "title": "VS Code 1.94 release notes",
       "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes/v1_94.md",
       "checked": "2026-12-25"
+    },
+    "hooks": {
+      "kind": "web",
+      "title": "Configure agent hooks",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agent-customization/hooks.md",
+      "checked": "2026-12-25"
+    },
+    "sandbox": {
+      "kind": "web",
+      "title": "Agent sandboxing",
+      "url": "https://raw.githubusercontent.com/microsoft/vscode-docs/main/docs/agents/run/agent-sandboxing.md",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -282,6 +294,15 @@
       "sources": [
         "r103",
         "gh"
+      ]
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "The Source Control Repositories view shows several repositories at once, and the Agents window lists sessions from different projects together.",
+      "quote": "can display multiple repositories (including worktrees) simultaneously",
+      "sources": [
+        "aw",
+        "wtgit"
       ]
     },
     "graph.lanes": {
@@ -399,6 +420,10 @@
         "r101"
       ]
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "Agents can start other sessions, schedule a later request and create automations, which are runs and not tasks left for someone to pick up; an agent adding to a task list that outlives its turn was not found in the tools, sessions and automations docs."
+    },
     "agents.cloud": {
       "status": "yes",
       "note": "Cloud sessions run the Copilot agent on hosted machines; they are experimental and need a GitHub account with access to the service and a repository.",
@@ -418,6 +443,24 @@
     "agents.batch_land": {
       "status": "unverified",
       "note": "The parallel tasks guide merges worktree branches one at a time and has the user rerun the tests afterwards."
+    },
+    "agents.discover": {
+      "status": "partial",
+      "note": "Recent local sessions from Copilot CLI, the GitHub Copilot app, Claude Code and Codex are listed and can be opened, with an experimental setting for which ones appear; the docs do not say the list shows which of them are running.",
+      "quote": "to choose which discovered sessions appear",
+      "sources": [
+        "sess"
+      ]
+    },
+    "agents.guard": {
+      "status": "partial",
+      "note": "Hooks can deny a Copilot agent's tool call before it runs, and an optional sandbox, off by default, limits its commands' file and network access; Claude and Codex sessions use their own hook implementations.",
+      "quote": "Tool calls denied by a hook show the reason and are identified as blocked by hooks",
+      "sources": [
+        "hooks",
+        "appr",
+        "sandbox"
+      ]
     },
     "chat.timeline": {
       "status": "yes",

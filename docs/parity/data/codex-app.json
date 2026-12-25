@@ -130,6 +130,30 @@
       "title": "Developer settings",
       "url": "https://learn.chatgpt.com/docs/developer-settings.md",
       "checked": "2026-12-25"
+    },
+    "projects": {
+      "kind": "web",
+      "title": "Projects and chats",
+      "url": "https://learn.chatgpt.com/docs/projects.md",
+      "checked": "2026-12-25"
+    },
+    "rules": {
+      "kind": "web",
+      "title": "Rules",
+      "url": "https://learn.chatgpt.com/docs/agent-configuration/rules.md",
+      "checked": "2026-12-25"
+    },
+    "hooks": {
+      "kind": "web",
+      "title": "Hooks",
+      "url": "https://learn.chatgpt.com/docs/hooks.md",
+      "checked": "2026-12-25"
+    },
+    "intro": {
+      "kind": "web",
+      "title": "Introducing the Codex app",
+      "url": "https://openai.com/index/introducing-the-codex-app/",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -173,6 +197,15 @@
     },
     "git.submodules_lfs": {
       "status": "unverified"
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "The sidebar holds several projects, each with its own folders, and work continues while moving between them.",
+      "quote": "Move between projects and long-running work without losing context",
+      "sources": [
+        "inst",
+        "projects"
+      ]
     },
     "graph.lanes": {
       "status": "unverified",
@@ -253,6 +286,10 @@
     "agents.board": {
       "status": "unverified"
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "The projects, scheduled tasks, prompting and changelog pages were read; an agent adding a follow-up to a task list in the app was not found."
+    },
     "agents.cloud": {
       "status": "yes",
       "note": "Tasks can run remotely in a hosted workspace.",
@@ -271,6 +308,24 @@
     },
     "agents.batch_land": {
       "status": "unverified"
+    },
+    "agents.discover": {
+      "status": "partial",
+      "note": "The app picks up saved Codex CLI sessions and can import recent chats from Claude Code, Claude Cowork and Cursor; a list of agents running outside the app was not found.",
+      "quote": "recent work from another agent into the ChatGPT desktop app",
+      "sources": [
+        "imp",
+        "intro"
+      ]
+    },
+    "agents.guard": {
+      "status": "yes",
+      "note": "Command rules, which are experimental, can forbid a command outright, and hooks reviewed in the app's settings can deny a tool call; a hook that fails can let the call run.",
+      "quote": "Block the request without prompting",
+      "sources": [
+        "rules",
+        "hooks"
+      ]
     },
     "chat.timeline": {
       "status": "yes",

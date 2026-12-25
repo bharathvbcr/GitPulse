@@ -544,6 +544,54 @@
       "title": "Interface settings and defaults",
       "path": "src/lib/stores/interfaceStore.ts",
       "checked": "2026-12-25"
+    },
+    "repotabs": {
+      "kind": "repo",
+      "title": "Repository tab strip",
+      "path": "src/lib/components/RepoTabBar.svelte",
+      "checked": "2026-12-25"
+    },
+    "tabmodel": {
+      "kind": "repo",
+      "title": "Open repository tabs model",
+      "path": "src/lib/repos/tabModel.ts",
+      "checked": "2026-12-25"
+    },
+    "intake": {
+      "kind": "repo",
+      "title": "Task board intake for agents",
+      "path": "src-tauri/src/workbench/intake.rs",
+      "checked": "2026-12-25"
+    },
+    "hostload": {
+      "kind": "repo",
+      "title": "Host load section in Health",
+      "path": "src/lib/components/health/HostLoadSection.svelte",
+      "checked": "2026-12-25"
+    },
+    "procscan": {
+      "kind": "repo",
+      "title": "Agent process scan",
+      "path": "src-tauri/src/sysload/procscan.rs",
+      "checked": "2026-12-25"
+    },
+    "plughooks": {
+      "kind": "repo",
+      "title": "Claude Code plugin hooks",
+      "path": "plugins/waylode/hooks/hooks.json",
+      "checked": "2026-12-25"
+    },
+    "policy": {
+      "kind": "repo",
+      "title": "Policy verdicts from Manvi",
+      "path": "src-tauri/src/harness/policy.rs",
+      "checked": "2026-12-25"
+    },
+    "isolation": {
+      "kind": "repo",
+      "title": "Sandbox levels for launched agents",
+      "path": "src-tauri/src/isolation/policy.rs",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -623,6 +671,15 @@
         "lib"
       ],
       "unreleased": true
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "Repositories open as tabs in one window, and switching tabs leaves the others open; one repository is shown at a time in the main views.",
+      "sources": [
+        "repotabs",
+        "tabmodel",
+        "app"
+      ]
     },
     "graph.lanes": {
       "status": "yes",
@@ -756,6 +813,15 @@
         "app"
       ]
     },
+    "agents.file_tasks": {
+      "status": "yes",
+      "note": "An agent connected to the app's MCP server can add a card to the shared task board; the repository has to be trusted first, and a likely duplicate is refused until reviewed.",
+      "sources": [
+        "mcp",
+        "intake",
+        "board"
+      ]
+    },
     "agents.cloud": {
       "status": "partial",
       "note": "Claude Code or Codex can keep running in a persistent session on an SSH host the user owns; the vendor offers no hosted machines, and the AWS option needs a helper program that is not in this repository.",
@@ -785,6 +851,25 @@
         "landq"
       ],
       "unreleased": true
+    },
+    "agents.discover": {
+      "status": "yes",
+      "note": "The Health view lists running Claude Code, Codex, Antigravity, DevCouncil and Manvi processes and marks those started elsewhere; it recognises known programs only and shows them without taking them over.",
+      "sources": [
+        "hostload",
+        "procscan",
+        "mcp"
+      ]
+    },
+    "agents.guard": {
+      "status": "partial",
+      "note": "Only Claude Code sessions with the app's plugin installed are covered. Hard rules, such as force push or a path outside the checkout, refuse the command; unless the checkout is bound to a task scope, any other command outside the allowlist, `rm -rf /` included, runs with no notice. Most rules need the Manvi program and are skipped with a notice when it is missing, and Claude Code's bypass mode turns most refusals into reports. An optional sandbox level for launched agents, off by default, is on main and not in a published release.",
+      "sources": [
+        "hooks",
+        "plughooks",
+        "policy",
+        "isolation"
+      ]
     },
     "chat.timeline": {
       "status": "yes",

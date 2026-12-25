@@ -4,6 +4,13 @@
 
 Newest first. Each re-check adds an entry, including one that changed nothing.
 
+## 2026-12-25: four rows added
+
+- Several repositories in one window, agents filing follow-up tasks, finding agents the app did not start, and a command and policy guard: 68 cells, of which 46 have a source and 22 are unverified. The matrix is now 67 criteria and 1,139 cells: 675 with a source, 464 unverified. This closes P6.
+- Waylode is ◐ for the guard. The old table said the same, but not how narrow it is: without a task scope, a command outside the allowlist runs without a notice. Why Waylode now says so.
+- Compared with the old tables, the guard moves from ◐ to ✅ for Cursor and the Codex app, whose hooks or rules can refuse a command, and from ✅ to ◐ for Zed, whose rules cover its built-in agent only.
+- Three rules for close calls were added to [About this matrix](README.md).
+
 ## 2026-12-25: VS Code and Zed added
 
 - Both are in a new "Code editors" group, read and then refuted by the same rules as the others. The matrix is now 16 products and Waylode: 1071 cells, of which 629 have a source and 442 are unverified. All 572 competitor cells that make a claim carry a quote that was found on the cited page.
@@ -19,6 +26,6 @@ Newest first. Each re-check adds an entry, including one that changed nothing.
 - Waylode's cells were read from the source at `f6c00e7f`. 15 of them rest on work that is in no published release and carry a †.
 - Vendor news that affects the table: Cursor's documentation now redirects to Grok Build Desktop, and Vibe Kanban is maintained by its community since the company behind it closed.
 
-The comparison tables in [Why Waylode](../WHY_WAYLODE.md) are now drawn from this matrix instead of being kept by hand. VS Code, Zed (both added later that day) and five rows that had no quoted source were not carried over; see P6 in [Gaps and owners](GAPS.md).
+The comparison tables in [Why Waylode](../WHY_WAYLODE.md) are now drawn from this matrix instead of being kept by hand. VS Code, Zed and five rows that had no quoted source were not carried over. All but the app runtime were added later that day.
 
 The same day, the sentences in our own documentation that the matrix had shown to be wrong were corrected. No cell changed.

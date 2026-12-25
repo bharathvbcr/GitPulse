@@ -46,12 +46,9 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
   - `docs/WHY_WAYLODE.md` had its own comparison tables, kept by hand since November. They are now drawn from this matrix, and always show every row where Waylode is behind.
 - **Done when:** met when the pull request with these changes is merged.
 
-### P6. The matrix leaves out four things the old tables compared
+### P6. The matrix left out two products and five things it used to compare
 
-- **Status:** VS Code and Zed were added on 2026-12-25. The four rows are open.
-- **Evidence:** the hand-kept tables in `docs/WHY_WAYLODE.md` also compared: several repositories in one window, finding agents the app did not start, a command or policy guard, agents filing follow-up tasks, and the app runtime. They were not carried over, because no dated source with a quote stands behind those cells.
-- **Spec:** add the first four as rows, each filled from sources by the same rules as the rest. The runtime is a fact about a product, not a capability, so it stays in the text.
-- **Done when:** the four rows are filled or marked unverified for every product.
+- **Status:** closed 2026-12-25 in [#2417](https://github.com/bharathvbcr/GitPulse/pull/2417). VS Code, Zed and four rows were added: several repositories in one window, finding agents the app did not start, a command and policy guard, and agents filing follow-up tasks. The app runtime is a fact about a product, not a capability, so it stays in the text.
 
 ## Agent sessions
 
@@ -80,6 +77,12 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 - **Evidence:** the queue in `src/lib/mavi/store.svelte.ts` sends when the turn ends. There is also no "allow for this session" answer on an approval, and no reasoning-effort choice in the chat.
 - **Spec:** add "send now" where the agent's protocol accepts input mid-turn. Add a session-scoped allow limited to the exact tool and scope shown, that ends with the session and is listed and revocable.
 - **Done when:** a message sent now reaches the running turn, and a session allow never applies to another thread or a wider command.
+
+### S5. The command gate covers one agent and lets most commands through
+
+- **Evidence:** Claude Code desktop, the Codex app and Cursor are ✅. In Waylode only Claude Code sessions with the plugin are checked, and outside a task scope a command that is not on the allowlist runs without a notice (a comment in `src-tauri/src/hooks/mod.rs` records this for `rm -rf /`). No setting for a person's own deny rules was found in the app.
+- **Spec:** let a person write deny rules that refuse a command in every posture, and apply them to each agent whose hooks allow it. Show, per agent, whether its commands are checked.
+- **Done when:** a test proves that a user's deny rule refuses a command with no task scope bound, for every agent the panel shows as covered.
 
 ## Parallel agents
 

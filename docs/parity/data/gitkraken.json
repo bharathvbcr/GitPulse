@@ -210,6 +210,14 @@
         "lfs"
       ]
     },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "Repositories are opened as tabs in one window, and each profile keeps its own set of tabs.",
+      "quote": "Switch between multiple repositories using tabs",
+      "sources": [
+        "interface"
+      ]
+    },
     "graph.lanes": {
       "status": "yes",
       "note": "The commit graph draws branches as columns and merges as connecting lines.",
@@ -323,6 +331,10 @@
         "agents"
       ]
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "The coding agents page and the 11.x and 12.x release notes describe starting agents from issues, not an agent adding an item to a list in the app; the GitKraken MCP server can create tracker issues, but it is installed through GitLens or GitKraken CLI."
+    },
     "agents.cloud": {
       "status": "unverified",
       "note": "The pages read describe agent CLIs running in the embedded terminal; hosted runs are not mentioned."
@@ -334,6 +346,22 @@
     "agents.batch_land": {
       "status": "unverified",
       "note": "The agent merge guide describes merging branches one at a time into an integration branch by hand."
+    },
+    "agents.discover": {
+      "status": "yes",
+      "note": "A session started in an outside terminal appears on its worktree's card in the Agents view, which covers the open repository's worktrees; live status needs that agent's status plugin and is not reported for Cursor CLI.",
+      "quote": "When you start an agent outside GitKraken Desktop, such as in your own terminal",
+      "sources": [
+        "agents"
+      ]
+    },
+    "agents.guard": {
+      "status": "partial",
+      "note": "When Claude Code, Codex CLI or Copilot CLI asks for permission, the Agents view shows the request with allow and deny buttons; the agent decides when to ask, and a deny rule applied by the app itself is not described.",
+      "quote": "To see the description and the exact command the agent wants to run, click the request",
+      "sources": [
+        "agents"
+      ]
     },
     "chat.timeline": {
       "status": "unverified",

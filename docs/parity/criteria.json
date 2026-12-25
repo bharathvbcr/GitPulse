@@ -83,6 +83,11 @@
           "id": "git.submodules_lfs",
           "label": "Submodules and Git LFS",
           "test": "Both handled in the app. One only is partial."
+        },
+        {
+          "id": "git.multi_repo",
+          "label": "Several repositories in one window",
+          "test": "Two or more repositories are open together in one window (tabs, sidebar or workspace), and moving between them closes none. A list to pick from that shows one repository at a time is partial."
         }
       ]
     },
@@ -178,6 +183,11 @@
           "test": "A board or task list that agents are started from."
         },
         {
+          "id": "agents.file_tasks",
+          "label": "Agents file follow-up tasks",
+          "test": "An agent can add a task to the app's own board or task list, where a person or another agent can pick it up. Only through an external tracker is partial. An agent's to-do list for its own turn does not count."
+        },
+        {
           "id": "agents.cloud",
           "label": "Run with the computer off",
           "test": "Agents continue on hosted machines."
@@ -191,6 +201,16 @@
           "id": "agents.batch_land",
           "label": "Land several branches together",
           "test": "Merges several agent branches as one checked batch, locally."
+        },
+        {
+          "id": "agents.discover",
+          "label": "Finds agents it did not start",
+          "test": "Lists coding agents running on the computer that were started outside the app, such as in another terminal. Finding only their saved sessions, to open or import, is partial."
+        },
+        {
+          "id": "agents.guard",
+          "label": "Command and policy guard",
+          "test": "The app checks an agent's command against rules before it runs and can refuse it without asking. Approval prompts only, or rules for only some of the agents it runs, is partial. The settings of another vendor's agent do not count."
         }
       ]
     },
@@ -436,6 +456,7 @@
       "criteria": [
         "git.conflict_editor",
         "git.stacked_branches",
+        "git.multi_repo",
         "graph.lanes",
         "pr.create",
         "pr.review",
@@ -447,8 +468,11 @@
         "agents.messaging",
         "agents.collision",
         "agents.board",
+        "agents.file_tasks",
         "agents.load",
         "agents.batch_land",
+        "agents.discover",
+        "agents.guard",
         "terminal.persist",
         "terminal.browser",
         "code.graph",
@@ -473,6 +497,7 @@
         "git.worktrees",
         "git.stacked_branches",
         "git.blame_history",
+        "git.multi_repo",
         "graph.lanes",
         "graph.search",
         "graph.actions",
@@ -502,6 +527,7 @@
         "git.worktrees",
         "git.stacked_branches",
         "git.blame_history",
+        "git.multi_repo",
         "graph.lanes",
         "pr.create",
         "pr.review",
@@ -513,8 +539,11 @@
         "agents.messaging",
         "agents.collision",
         "agents.board",
+        "agents.file_tasks",
         "agents.load",
         "agents.batch_land",
+        "agents.discover",
+        "agents.guard",
         "terminal.persist",
         "terminal.browser",
         "code.graph",

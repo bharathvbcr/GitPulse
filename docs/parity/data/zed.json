@@ -214,6 +214,12 @@
       "title": "Zed 1.33.0 LICENSE-GPL",
       "url": "https://raw.githubusercontent.com/zed-industries/zed/v1.33.0/LICENSE-GPL",
       "checked": "2026-12-25"
+    },
+    "wins": {
+      "kind": "web",
+      "title": "Windows & Projects, Zed docs",
+      "url": "https://zed.dev/docs/windows-and-projects",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -270,6 +276,14 @@
     "git.submodules_lfs": {
       "status": "unverified",
       "note": "A release note mentions commits that update submodules in the Git Graph; handling submodules or LFS in the app was not found."
+    },
+    "git.multi_repo": {
+      "status": "yes",
+      "note": "Several projects, each with its own Git state, stay open in one window's sidebar.",
+      "quote": "Each project has its own file tree, git state, and search scope",
+      "sources": [
+        "wins"
+      ]
     },
     "graph.lanes": {
       "status": "yes",
@@ -374,6 +388,10 @@
       "status": "unverified",
       "note": "The Threads Sidebar lists threads by project; a task board that agents are started from was not found."
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "The built-in agent can start subagents, and a tool for starting new threads sits behind a feature flag; neither is filing a task, and a tool that adds to a task list was not found in the tools docs or the 1.33.0 tool list."
+    },
     "agents.cloud": {
       "status": "unverified",
       "note": "Hosted models and remote projects on the user's own server are described; agents running on hosted machines were not found."
@@ -385,6 +403,25 @@
     "agents.batch_land": {
       "status": "unverified",
       "note": "The docs say to merge an agent's changes through the normal Git workflow."
+    },
+    "agents.discover": {
+      "status": "partial",
+      "note": "Saved threads of configured external agents can be imported into Thread History, for agents that support it; finding agents running outside the app was not found.",
+      "quote": "Zed will detect whether you have existing threads and invite you to import them into Zed",
+      "sources": [
+        "par",
+        "ext"
+      ]
+    },
+    "agents.guard": {
+      "status": "partial",
+      "note": "Deny patterns and built-in rules block the built-in agent's commands without asking; the native tool permissions of external agents depend on the agent, and terminal threads are not covered automatically.",
+      "quote": "blocked even when tool_permissions.default is set to",
+      "sources": [
+        "perm",
+        "ext",
+        "tt"
+      ]
     },
     "chat.timeline": {
       "status": "yes",

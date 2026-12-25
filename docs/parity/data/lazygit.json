@@ -128,6 +128,14 @@
         "keys"
       ]
     },
+    "git.multi_repo": {
+      "status": "partial",
+      "note": "A menu of recent repositories switches the view to another one; one repository is shown at a time.",
+      "quote": "Switch to a recent repo",
+      "sources": [
+        "keys"
+      ]
+    },
     "graph.lanes": {
       "status": "yes",
       "note": "The commits view draws a commit graph coloured by author.",
@@ -219,6 +227,10 @@
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or keybindings list."
     },
+    "agents.file_tasks": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
     "agents.cloud": {
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or keybindings list."
@@ -228,6 +240,14 @@
       "note": "No coding-agent feature was found in the docs or keybindings list."
     },
     "agents.batch_land": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.discover": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.guard": {
       "status": "unverified",
       "note": "No coding-agent feature was found in the docs or keybindings list."
     },

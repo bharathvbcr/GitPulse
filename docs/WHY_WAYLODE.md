@@ -26,7 +26,7 @@ Claude Code, Codex, Antigravity, T3 Code, VS Code and Cursor are agents, or edit
 
 1. **You lose the map (*Whale Pod* · Fleet & Agents Tree).** Which agent is in which repository and worktree, and which one is waiting for you? Waylode shows the live sessions it can detect, including Claude Code, Codex, Antigravity (CLI and IDE), DevCouncil and Manvi sessions it did not launch (not Grok), in one collapsible tree beside Fleet (`⌘⇧F`). If a crash or reboot cuts sessions off, an app-wide notice lists them and "Reopen all" relaunches the Claude Code and Antigravity ones with resume, parents before children (on `main`, not in beta.1).
 2. **Agents collide (*Whale Song* · A2A Peer Bus & 3-Layer Radar).** Two agents edit the same file in different worktrees. The 3-layer CSR/ODB collision radar (on demand, via `waylode_worktree_radar`), file claims, and the Claude Code `PreToolUse` edit hook flag it before the merge does. Agents message each other over a peer bus for Claude Code, Antigravity, Codex, Cursor and Manvi-managed runs (`waylode_agent_*`), with structured asks (`waylode_inbox_*`, any MCP client), worktree lane messages, and **Send to agent** (a live Claude Code or Antigravity session, or a Manvi managed run).
-3. **Agents do damage.** They run commands outside their checkout, commit secrets or force a reset. For Claude Code sessions, Manvi's command gate (eight statuses in Waylode), the edit hook and Signal Guard apply; Waylode's Antigravity plugin registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes), so Antigravity runs without the command gate and edit hook; the Codex plugin names Waylode's shared hooks file (on `main`), which delivers peer messages (`peer-inbox`), and Grok and Cursor get none. Person-granted inode-bound repository trust and the `dc-redact` secret gate on commits and pushes Waylode makes (not an agent's own raw `git commit`) are not tied to one agent. CAS pre-operation undo snapshots (`refs/gitpulse/ops/`) cover Claude Code's gated git commands (macOS only, best effort; a missed deadline is logged as unsnapshotted) and a few of Waylode's own operations: force-moving a branch, creating an orphan branch, resolving conflicts in bulk, restacking and restoring a checkpoint.
+3. **Agents do damage.** They run commands outside their checkout, commit secrets or force a reset. For Claude Code sessions, Manvi's command gate (eight statuses in Waylode), the edit hook and Signal Guard apply (the gate refuses hard rules such as force push or a path outside the checkout; unless the checkout is bound to a task scope, other commands outside its allowlist, `rm -rf /` included, run without a notice); Waylode's Antigravity plugin registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes), so Antigravity runs without the command gate and edit hook; the Codex plugin names Waylode's shared hooks file (on `main`), which delivers peer messages (`peer-inbox`), and Grok and Cursor get none. Person-granted inode-bound repository trust and the `dc-redact` secret gate on commits and pushes Waylode makes (not an agent's own raw `git commit`) are not tied to one agent. CAS pre-operation undo snapshots (`refs/gitpulse/ops/`) cover Claude Code's gated git commands (macOS only, best effort; a missed deadline is logged as unsnapshotted) and a few of Waylode's own operations: force-moving a branch, creating an orphan branch, resolving conflicts in bulk, restacking and restoring a checkpoint.
 4. **Agents do not know the code (*Whale Sonic* · DevMap Code Graph).** For the worktrees Waylode creates for agents, `StackedStore` (`stack_lease.json` + sealed `0444` `base.sqlite` + lazy Tree-sitter `delta.sqlite` overlays; shipped in beta.1) lets DevMap give them and you layered blast radius (flagging unattributed calls via `walk_incomplete`), backward regression suspects, confidence-tiered dead symbols (`0.9` act-on vs `0.4` unconfirmed; the `0.9` tier is earned only for Go, Rust and TS/TSX, other languages cap at `0.4`), and affected tests with scoped `CI:local`. Reads run in-process; building the index and the `delta.sqlite` overlays needs the separately installed `devmap` CLI.
 5. **The laptop melts.** Several parallel `cargo build`s at once leave you a beachball. The Host-Load Governor refuses a terminal or task agent launch (it is not queued; Mavi threads are not checked yet) under memory pressure, swap, compressor or low disk by default, with a human-only **Admit anyway** (it lasts two minutes, after a system dialog), queues heavy cargo/go builds for slots (the lease wrapper is in sessions Waylode launched and in Claude Code sessions with Waylode's hook; Unix), parks idle Claude Code and Antigravity sessions Waylode launched, and isolates background spawns under macOS QoS. A load-gate hook also refuses heavy cargo, go and test commands in any Claude Code session whenever the governor would refuse a launch (even in bypass mode). On `main`, pressure relief also lowers the priority of running agent process trees and, if memory keeps worsening, pauses the heaviest build subtree of a Waylode-launched session in a trusted repo, resuming it when memory recovers.
 6. **You still need Git.** The lane-solved commit graph, `git replay` branch stack tree (on `main`, from the Work view's stack viewer), diffs, 3-way conflicts, an AIMD batched Land Queue (`git merge-tree --stdin`; Worktrees panel, CLI and `waylode_worktree_merge_batch` MCP tool on `main`), opt-in turn checkpoints (macOS), reflog, pull requests and Actions are in the same window, not a second app.
@@ -82,6 +82,7 @@ The tables are shorter than the matrix, but they always include every row where 
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Git workflows** | Built-in conflict editor | ✅ | ? | ✅ | ◐ | ◐ | ? | ? | ◐ | ? |
 |  | Stacked branches | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ? |
+|  | Several repositories in one window | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **Commit graph** | Multi-branch commit graph | ✅ | ? | ? | ? | ? | ? | ? | ? | ? |
 | **Pull request review** | Create a pull request | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Review in the app | ✅ | ✅ | ✅ | ✅ | ◐ | ? | ✅ | ◐ | ? |
@@ -94,9 +95,12 @@ The tables are shorter than the matrix, but they always include every row where 
 |  | Agents message each other | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ✅ |
 |  | Warn before edits collide | ✅ | ? | ? | ? | ? | ? | ? | ? | ? |
 |  | Task board | ✅ | ? | ✅ | ◐ | ✅ | ◐ | ? | ✅ | ? |
+|  | Agents file follow-up tasks | ✅ | ◐ | ✅ | ? | ✅ | ◐ | ? | ✅ | ? |
 |  | Run with the computer off | ◐† | ◐ | ◐ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ |
 |  | Launch gate on machine load | ✅ | ? | ? | ? | ? | ◐ | ◐ | ? | ◐ |
 |  | Land several branches together | ✅† | ? | ? | ? | ? | ? | ? | ? | ? |
+|  | Finds agents it did not start | ✅ | ◐ | ◐ | ◐ | ? | ✅ | ◐ | ? | ? |
+|  | Command and policy guard | ◐ | ◐ | ◐ | ◐ | ✅ | ✅ | ✅ | ◐ | ◐ |
 | **Agent chat and session experience** | Structured timeline | ✅† | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Approve actions in the app | ✅† | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Queue or steer while running | ✅† | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -138,6 +142,7 @@ The tables are shorter than the matrix, but they always include every row where 
 |  | Stacked branches | ✅ | ✅ | ✅ | ◐ | ? | ? | ✅ |
 |  | Blame and file history | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ◐ |
 |  | Submodules and Git LFS | ✅† | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
+|  | Several repositories in one window | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
 | **Commit graph** | Multi-branch commit graph | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
 |  | Search or filter commits | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
 |  | Act from the graph | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -174,6 +179,7 @@ The tables are shorter than the matrix, but they always include every row where 
 |  | Worktree management | ✅ | ✅ | ✅ |
 |  | Stacked branches | ✅ | ◐ | ? |
 |  | Blame and file history | ✅ | ✅ | ✅ |
+|  | Several repositories in one window | ✅ | ✅ | ✅ |
 | **Commit graph** | Multi-branch commit graph | ✅ | ✅ | ✅ |
 | **Pull request review** | Create a pull request | ✅ | ✅ | ◐ |
 |  | Review in the app | ✅ | ✅ | ? |
@@ -186,9 +192,12 @@ The tables are shorter than the matrix, but they always include every row where 
 |  | Agents message each other | ✅ | ✅ | ? |
 |  | Warn before edits collide | ✅ | ? | ? |
 |  | Task board | ✅ | ◐ | ? |
+|  | Agents file follow-up tasks | ✅ | ? | ? |
 |  | Run with the computer off | ◐† | ✅ | ? |
 |  | Launch gate on machine load | ✅ | ◐ | ? |
 |  | Land several branches together | ✅† | ? | ? |
+|  | Finds agents it did not start | ✅ | ◐ | ◐ |
+|  | Command and policy guard | ◐ | ◐ | ◐ |
 | **Agent chat and session experience** | Structured timeline | ✅† | ✅ | ✅ |
 |  | Approve actions in the app | ✅† | ✅ | ✅ |
 |  | Queue or steer while running | ✅† | ✅ | ✅ |
