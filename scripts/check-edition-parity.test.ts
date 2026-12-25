@@ -378,6 +378,32 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(domainRow.detail).toContain("labs-domain");
   });
 
+  it("fails the primary run on a Labs tree moved to a new parent or an unreviewed top-level directory", () => {
+    const layout = (repo: string) =>
+      collect({ repoRoot: repo, mode: "primary" }).rows.find((row) => row.reader === "Primary directory layout");
+    const repo = makeTempDir("primary-layout-");
+    writeFile(repo, "src/lib/app.ts", "export const ok = true;\n");
+    writeFile(repo, "scripts/cloud/setup.sh", "true\n");
+    expect(layout(repo)?.verdict).toBe("match");
+
+    writeFile(repo, "src/vendor/portal/index.html", "<p>x</p>\n");
+    expect(layout(repo)?.verdict).toBe("stale");
+    expect(layout(repo)?.detail).toContain("src/vendor/portal (Labs directory name)");
+
+    rmSync(path.join(repo, "src/vendor"), { recursive: true });
+    writeFile(repo, "internal/server/x.go", "package server\n");
+    expect(layout(repo)?.verdict).toBe("stale");
+    expect(layout(repo)?.detail).toContain("internal (unreviewed top-level directory)");
+  });
+
+  it("scans Go, script and packaged sources for Labs symbols, not only the app's Rust and TypeScript", () => {
+    for (const rel of ["go/tool/main.go", "packages/x/index.tsx", "plugins/x/run.py", "src-tauri/tests/x.rs"]) {
+      const repo = makeTempDir("primary-sym-ext-");
+      writeFile(repo, rel, "// https://relay.waylode.dev\n");
+      expect(checkPrimaryLabsSymbolScan(repo).verdict, rel).toBe("stale");
+    }
+  });
+
   it("detects unlisted Labs-only paths and stale denylist entries in checkLabsDenylistCoverage", () => {
     const primary = makeTempDir("cov-primary-");
     const labs = makeTempDir("cov-labs-");

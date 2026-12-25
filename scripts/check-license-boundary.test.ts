@@ -58,4 +58,24 @@ describe("check-license-boundary.sh", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects every proprietary Waylode license id, in SPDX headers, manifests and LICENSES", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-boundary-variant-"));
+    const variant = ["LicenseRef", "Waylode", "Labs", "Proprietary"].join("-");
+    try {
+      mkdirSync(path.join(dir, "LICENSES"), { recursive: true });
+      writeFileSync(path.join(dir, "LICENSES", `${variant}.txt`), "Proprietary\n");
+      writeFileSync(path.join(dir, "leaked.rs"), `// ${SPDX_KEY}: ${variant}\n`);
+      writeFileSync(path.join(dir, "Cargo.toml"), `[package]\nlicense = "${variant}"\n`);
+      writeFileSync(path.join(dir, "package.json"), `{\n  "license": "${variant}"\n}\n`);
+      const res = spawnSync("bash", [SCRIPT, "--root", dir], { encoding: "utf8" });
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain(`FORBIDDEN proprietary license file: LICENSES/${variant}.txt`);
+      for (const rel of ["leaked.rs", "Cargo.toml", "package.json"]) {
+        expect(res.stderr).toContain(`FORBIDDEN proprietary SPDX annotation in: ${rel}`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
