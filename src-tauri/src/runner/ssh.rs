@@ -1339,17 +1339,12 @@ mod tests {
             "Permission denied (publickey,keyboard-interactive). token={secret}"
         ));
         assert_eq!(auth.code, Code::SshAuthFailed);
-        assert!(
-            auth.message
-                .contains("OpenSSH said: Permission denied (publickey,keyboard-interactive)."),
-            "{}",
-            auth.message
-        );
-        assert!(
-            !auth.message.contains(secret),
-            "credentials are masked: {}",
-            auth.message
-        );
+        // No message text in these failures: it is tainted by the credential
+        // (CodeQL rust/cleartext-logging).
+        assert!(auth
+            .message
+            .contains("OpenSSH said: Permission denied (publickey,keyboard-interactive)."));
+        assert!(!auth.message.contains(secret), "credentials are not masked");
     }
 
     #[test]

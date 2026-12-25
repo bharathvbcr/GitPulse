@@ -531,14 +531,13 @@ fn a_prompt_holding_a_secret_never_leaves_for_a_cloud_model() {
     );
     let message = error.message();
     assert!(message.contains("Nothing was sent to Claude API via Manvi"));
-    assert!(
-        message.contains("github personal access token at prompt line 3"),
-        "{message}"
-    );
-    assert!(message.contains("choose a local model"), "{message}");
+    // No message text in these failures: it is tainted by the token (CodeQL
+    // rust/cleartext-logging).
+    assert!(message.contains("github personal access token at prompt line 3"));
+    assert!(message.contains("choose a local model"));
     let wire = crate::ipc_error::run_command(|| Err::<(), _>(error.clone())).unwrap_err();
     let wire = serde_json::to_string(&wire).unwrap();
-    assert!(wire.contains("\"gate\":\"ai_prompt\""), "{wire}");
+    assert!(wire.contains("\"gate\":\"ai_prompt\""));
     assert!(!wire.contains(&secret), "the refusal echoed the secret");
 }
 
@@ -562,11 +561,7 @@ fn a_secret_in_the_system_prompt_is_refused_too() {
     .expect_err("a secret in the system prompt must be refused");
 
     assert_eq!(calls.lock().unwrap().len(), 1);
-    assert!(
-        error.message().contains("at system prompt line 2"),
-        "{}",
-        error.message()
-    );
+    assert!(error.message().contains("at system prompt line 2"));
     assert!(!error.message().contains(&secret));
 }
 
@@ -621,11 +616,7 @@ fn a_commit_message_with_a_staged_secret_is_refused_not_written_from_the_patch()
         error.kind(),
         crate::ipc_error::IpcErrorKind::SecretScanBlocked
     );
-    assert!(
-        error.message().contains("github personal access token"),
-        "{}",
-        error.message()
-    );
+    assert!(error.message().contains("github personal access token"));
     assert!(!error.message().contains(&secret));
     let calls = calls.lock().unwrap();
     assert!(
