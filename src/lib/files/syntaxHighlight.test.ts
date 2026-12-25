@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { expectWithinBudget, STRESS_TIMEOUT_MS } from "../__tests__/perfBudget";
-import { detectLanguageFromPath, tokenizeLine, tokenClass } from "./syntaxHighlight";
+import { detectLanguageFromPath, detectLanguageHintFromPath, tokenizeLine, tokenClass } from "./syntaxHighlight";
 
 describe("syntaxHighlight", () => {
   it("detects languages accurately from file extensions", () => {
@@ -19,6 +19,29 @@ describe("syntaxHighlight", () => {
     expect(detectLanguageFromPath("query.sql")).toBe("sql");
     expect(detectLanguageFromPath("Dockerfile")).toBe("shell");
     expect(detectLanguageFromPath("unknown.xyz")).toBe("plaintext");
+  });
+
+  it("names languages only the Rust highlighter knows, and changes no answer there already was", () => {
+    const hints: Record<string, string> = {
+      "src/Main.java": "java",
+      "src/App.kt": "kotlin",
+      "build.gradle.kts": "kotlin",
+      "Sources/View.swift": "swift",
+      "lib/tasks.rb": "ruby",
+      Gemfile: "ruby",
+      "win\\path\\Rakefile": "ruby",
+      "win\\path\\Model.CS": "csharp",
+      "public/index.php": "php",
+      "Dockerfile": "shell",
+      "src/app.tsx": "typescript",
+      "fix.patch": "diff",
+    };
+    for (const [path, hint] of Object.entries(hints)) {
+      expect(detectLanguageHintFromPath(path), path).toBe(hint);
+    }
+    for (const path of ["", "LICENSE", "notes.txt", "server.log", "data.csv", "pkg.java/README", "bin/php", "r"]) {
+      expect(detectLanguageHintFromPath(path), path).toBe("plaintext");
+    }
   });
 
   it("tokenizes typescript / javascript keywords and types", () => {
