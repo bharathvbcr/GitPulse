@@ -457,6 +457,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
     library compile beside two more), so the job lost its runner. Cargo now
     runs two jobs at a time.
 
+  - `watcher` stopped at its first check: it still expected 8 planned
+    watches on a `.git` folder after linked-worktree folders became watched
+    too (3 more in its fixture). It now expects 11, and its later checks run.
+
   macOS, which only compares counters, builds without LTO: its fully
   optimised build of the PTY helper alone took 71-80 minutes there. Linux
   still measures the shipped release profile.
