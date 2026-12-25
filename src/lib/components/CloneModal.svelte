@@ -3,7 +3,7 @@
 
 <script lang="ts">
   import Checkbox from "./Checkbox.svelte";
-  import { invoke } from "../ipc/invoke";
+  import { invoke, ipcErrorKind } from "../ipc/invoke";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { guardedDismiss } from "./modalGuard";
   import { fade, scale } from "svelte/transition";
@@ -38,6 +38,13 @@
   let depthText = $state("");
   let recurseSubmodules = $state(false);
   let progress = $state<{ phase: string; percent: number | null } | null>(null);
+  /** The clone git is running now; null before it starts and once it has ended. */
+  let runningCloneId = $state<string | null>(null);
+  let isCancelling = $state(false);
+  /** The person asked for the running clone to stop, whether or not it was found. */
+  let cancelAsked = false;
+  /** What became of a clone the person cancelled. */
+  let cancelNote = $state<string | null>(null);
 
   const MAX_CLONE_DEPTH = 1_000_000;
   /** Empty is a full clone; anything else must be a whole number in range. */
@@ -67,6 +74,8 @@
     if (!url.trim() || !targetDir.trim() || depth === "invalid") return;
     isCloning = true;
     errorMsg = null;
+    cancelNote = null;
+    cancelAsked = false;
     progress = null;
     // The id ties progress events to this clone, not another window's.
     const progressId = `clone-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -81,6 +90,7 @@
       unlisten = null;
     }
     try {
+      runningCloneId = progressId;
       const clonedPath = await invoke<string>("cmd_clone_repo", {
         url: url.trim(),
         targetDir: targetDir.trim(),
@@ -91,14 +101,43 @@
         },
         progressId,
       });
+      runningCloneId = null;
+      if (cancelAsked) {
+        // Not opened: the person asked for it to stop. Named, not deleted.
+        cancelNote = `The clone finished before it was cancelled. It is in ${clonedPath}.`;
+        return;
+      }
       await repoStore.openRepo(clonedPath);
       onClose?.();
     } catch (err: unknown) {
-      errorMsg = reportPanelError("clone", err);
+      if (ipcErrorKind(err) === "remote_cancelled") cancelNote = "Clone cancelled.";
+      else errorMsg = reportPanelError("clone", err);
     } finally {
       unlisten?.();
+      runningCloneId = null;
+      isCancelling = false;
       isCloning = false;
       progress = null;
+    }
+  }
+
+  /** Asks the backend to stop the running clone; `handleClone` reports how it ended. */
+  async function cancelClone() {
+    const id = runningCloneId;
+    if (!id || isCancelling) return;
+    isCancelling = true;
+    cancelAsked = true;
+    errorMsg = null;
+    try {
+      const found = await invoke<boolean>("cmd_cancel_clone", { progressId: id });
+      // Not running yet: the backend holds the request for a few seconds. The
+      // button comes back so a clone that starts later can still be cancelled.
+      if (!found && runningCloneId === id) isCancelling = false;
+    } catch (err: unknown) {
+      if (runningCloneId !== id) return;
+      isCancelling = false;
+      cancelAsked = false;
+      errorMsg = reportPanelError("clone", err);
     }
   }
 
@@ -139,6 +178,10 @@
           <div role="alert" class="p-2 bg-danger/10 border border-danger/35 rounded-xl text-danger text-xs">
             {errorMsg}
           </div>
+        {/if}
+
+        {#if cancelNote}
+          <p role="status" class="text-meta text-textMuted break-words">{cancelNote}</p>
         {/if}
 
         <div>
@@ -208,7 +251,11 @@
       </div>
 
       <div class="p-4 gp-section-edge bg-surfaceHover/30 flex justify-end gap-2">
-        <button onclick={requestClose} disabled={isCloning} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">Cancel</button>
+        {#if isCloning}
+          <button onclick={cancelClone} disabled={!runningCloneId || isCancelling} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">{isCancelling ? "Cancelling…" : "Cancel clone"}</button>
+        {:else}
+          <button onclick={requestClose} class="gp-btn">Cancel</button>
+        {/if}
         <button
           onclick={handleClone}
           disabled={!url.trim() || !targetDir.trim() || isCloning || depth === "invalid"}

@@ -121,12 +121,25 @@ pub async fn cmd_clone_repo(
                 }
             }
         };
-        let cloned_path =
-            GitWriter::clone_repo_with(&url, &target_dir, &options, &mut on_progress)?;
+        let cloned_path = GitWriter::clone_repo_cancellable(
+            &url,
+            &target_dir,
+            &options,
+            progress_id.as_deref(),
+            &mut on_progress,
+        )?;
         spawn_background_trailer_hydration(cloned_path.clone());
         Ok(cloned_path)
     })
     .await
+}
+
+/// Stops the clone started with `progress_id` and removes what it had fetched.
+/// Returns whether that clone was running; one that is about to start is
+/// stopped too, though this answers `false`.
+#[tauri::command(async)]
+pub async fn cmd_cancel_clone(progress_id: String) -> Result<bool, IpcError> {
+    off_thread(move || Ok(GitWriter::cancel_clone(&progress_id))).await
 }
 
 /// Whether a usable git is installed: missing, older than 2.36, or broken,

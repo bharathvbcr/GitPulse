@@ -485,7 +485,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 566 with cmd_runner_quarantine_list, _review, _accept and _reject (work brought
     // back from a runner).
     // 567 with cmd_github_set_default_remote (which GitHub repository a fork checkout uses).
-    expect(found.size).toBe(567);
+    // 568 with cmd_cancel_clone (stops a running clone).
+    expect(found.size).toBe(568);
+    expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

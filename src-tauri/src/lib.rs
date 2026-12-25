@@ -1031,6 +1031,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_deadbranch_list_backups,
             cmd_deadbranch_restore,
             cmd_clone_repo,
+            cmd_cancel_clone,
             cmd_conflict_snapshot,
             cmd_save_conflict,
             cmd_auto_resolve_conflict,
