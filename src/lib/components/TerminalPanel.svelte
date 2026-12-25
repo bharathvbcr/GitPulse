@@ -95,6 +95,7 @@
     splitRecipesStore,
     type SavedSplitRecipe,
   } from "../terminal/splitRecipes";
+  import { broadcastRecipients } from "../terminal/broadcastInput";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -906,6 +907,20 @@
       : [],
   );
   const broadcastTargets = $derived(broadcastInput ? broadcastEligible : []);
+  /**
+   * The targets that wait for an answer right now, skipped until they have one.
+   * Both sources are asked: an agent's own "working" status must not hide a
+   * permission prompt its hooks announced.
+   */
+  const broadcastWaiting = $derived.by(() => {
+    const activity = $sessionActivity;
+    return new Set(broadcastTargets.filter((id) => {
+      if (tabStatuses[id] === "exited") return false;
+      if (tabAgentStatuses[id]?.state === "blocked") return true;
+      const backendId = backendSessionIdByTabId[id];
+      return Boolean(backendId) && activityToAgentStatus(activity.get(backendId))?.state === "blocked";
+    }));
+  });
 
   // Broadcast turns off once fewer than two panes could receive it. The effect
   // never reads `broadcastInput` (it writes it, so a tracked read would make it
@@ -920,8 +935,7 @@
     // xterm's own focus, cursor, attribute and mouse reports answer the program
     // in this pane; typed into another pane's program they are stray input.
     if (!broadcastInput || !splitRoot || binary || isTerminalReplyOnly(data)) return;
-    for (const targetId of broadcastTargets) {
-      if (targetId === sourceTabId) continue;
+    for (const targetId of broadcastRecipients(broadcastTargets, broadcastWaiting, sourceTabId)) {
       sessions[targetId]?.sendRawInput(data, binary);
     }
   }
@@ -7597,7 +7611,15 @@
         >
           <span class="flex items-center gap-1.5 font-semibold">
             <AlertTriangle size={12} class="shrink-0" />
-            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
+            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length - broadcastWaiting.size} panes in this split group</span>
+            {#if broadcastWaiting.size > 0}
+              <span
+                class="gp-chip shrink-0 tabular-nums"
+                data-tone="warn"
+                data-testid="terminal-broadcast-waiting"
+                title="A pane that waits for your answer gets no broadcast input, and what you type in it stays there."
+              >{broadcastWaiting.size} waiting for an answer, skipped</span>
+            {/if}
           </span>
           <button
             type="button"

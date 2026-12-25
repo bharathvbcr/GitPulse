@@ -1757,9 +1757,10 @@
       // reporting sends xterm replies continuously, which must not keep it open.
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
       if (!isTerminalReplyOnly(data)) firstCommand.typed();
+      // Before the ask below is marked answered: an answer typed here is not broadcast.
+      onPtyInput?.(data, false);
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
-      onPtyInput?.(data, false);
     });
     created.onBinary((data) => {
       lifecycle?.write(data, true);

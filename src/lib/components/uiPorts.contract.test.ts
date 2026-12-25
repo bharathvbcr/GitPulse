@@ -53,6 +53,22 @@ describe("split broadcast input", () => {
     const fanOut = between(panel, "function handlePanePtyInput(", "let recipeBranchSeq");
     expect(fanOut).toMatch(/binary \|\| isTerminalReplyOnly\(data\)\) return;/);
   });
+
+  it("skips panes that wait for an answer, and shows how many", () => {
+    const panel = read("TerminalPanel.svelte");
+    const waiting = between(panel, "const broadcastWaiting = ", "// Broadcast turns off once");
+    expect(waiting).toContain('tabAgentStatuses[id]?.state === "blocked"');
+    expect(waiting).toContain('activityToAgentStatus(activity.get(backendId))?.state === "blocked"');
+    expect(between(panel, "function handlePanePtyInput(", "let recipeBranchSeq"))
+      .toContain("of broadcastRecipients(broadcastTargets, broadcastWaiting, sourceTabId)");
+    expect(panel).toContain("{broadcastWaiting.size} waiting for an answer, skipped");
+  });
+
+  it("asks who receives an answer before the answered pane stops waiting", () => {
+    const typed = between(read("TerminalSession.svelte"), "created.onData((data) => {", "created.onBinary(");
+    expect(typed.indexOf("onPtyInput?.(data, false)")).toBeGreaterThan(-1);
+    expect(typed.indexOf("onPtyInput?.(data, false)")).toBeLessThan(typed.indexOf("sessionActivity.input("));
+  });
 });
 
 describe("task board card reads", () => {
