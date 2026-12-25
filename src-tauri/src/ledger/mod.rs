@@ -1715,6 +1715,45 @@ fn checked_state_file_metadata(
     path: &Path,
     allowed_root: Option<&Path>,
 ) -> Result<Option<std::fs::Metadata>, LedgerError> {
+    checked_state_file_metadata_with(path, allowed_root, |path| std::fs::canonicalize(path))
+}
+
+/// `resolve` is `canonicalize`, passed in so a test can change the file between
+/// the look at it and its resolution.
+fn checked_state_file_metadata_with(
+    path: &Path,
+    allowed_root: Option<&Path>,
+    mut resolve: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+) -> Result<Option<std::fs::Metadata>, LedgerError> {
+    // SQLite removes `-wal` and `-shm` when the last connection closes, which
+    // can fall between the look and the resolution. The file is then looked at
+    // again from the start: gone is absent, and whatever took its place gets
+    // the same validation. The bound is for a file that never settles.
+    const LOOKS: usize = 8;
+    for _ in 0..LOOKS {
+        match look_at_state_file(path, allowed_root, &mut resolve)? {
+            StateFileLook::Seen(metadata) => return Ok(metadata),
+            StateFileLook::Vanished => {}
+        }
+    }
+    Err(LedgerError::new(
+        "state_path_changed",
+        format!("state file keeps disappearing: {}", path.display()),
+    ))
+}
+
+enum StateFileLook {
+    /// The validated file, or `None` when there is none.
+    Seen(Option<std::fs::Metadata>),
+    /// It was there, and was gone before it could be resolved.
+    Vanished,
+}
+
+fn look_at_state_file(
+    path: &Path,
+    allowed_root: Option<&Path>,
+    resolve: &mut impl FnMut(&Path) -> std::io::Result<PathBuf>,
+) -> Result<StateFileLook, LedgerError> {
     let parent = path.parent().ok_or_else(|| {
         LedgerError::new(
             "state_path_invalid",
@@ -1722,12 +1761,14 @@ fn checked_state_file_metadata(
         )
     })?;
     if checked_state_directory(parent, allowed_root, false)?.is_none() {
-        return Ok(None);
+        return Ok(StateFileLook::Seen(None));
     }
 
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StateFileLook::Seen(None))
+        }
         Err(error) => {
             return Err(LedgerError::new(
                 "state_path_unreadable",
@@ -1754,12 +1795,18 @@ fn checked_state_file_metadata(
                 format!("resolve {}: {error}", root.display()),
             )
         })?;
-        let resolved = std::fs::canonicalize(path).map_err(|error| {
-            LedgerError::new(
-                "state_path_unreadable",
-                format!("resolve {}: {error}", path.display()),
-            )
-        })?;
+        let resolved = match resolve(path) {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StateFileLook::Vanished)
+            }
+            Err(error) => {
+                return Err(LedgerError::new(
+                    "state_path_unreadable",
+                    format!("resolve {}: {error}", path.display()),
+                ))
+            }
+        };
         if !resolved.starts_with(&root) {
             return Err(LedgerError::new(
                 "state_path_escape",
@@ -1771,7 +1818,7 @@ fn checked_state_file_metadata(
             ));
         }
     }
-    Ok(Some(metadata))
+    Ok(StateFileLook::Seen(Some(metadata)))
 }
 
 fn same_file(before: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
