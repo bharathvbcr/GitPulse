@@ -45,6 +45,7 @@
     filterRepoFiles,
     filterSlashCommands,
     formatAgentCatalogError,
+    triggerOptionId,
     type AgentModelOption,
     type SlashCommandItem,
     type TriggerKind,
@@ -260,6 +261,10 @@
   let effectiveSelectedIndex = $derived(
     itemCount > 0 ? Math.min(selectedIndex, itemCount - 1) : 0,
   );
+  // The message box is a combobox only while the menu is open: at any other time it is a
+  // plain multi-line text box, and is announced as one.
+  const uid = $props.id();
+  const triggerListId = `${uid}-trigger`;
 
   let lastTriggerSignature = "";
   $effect(() => {
@@ -797,6 +802,7 @@
     <div class="relative">
       <MaviTriggerMenu
         trigger={activeTrigger}
+        listboxId={triggerListId}
         commands={slashCommands}
         commandsError={leadingSlash ? projectCommandsError : null}
         files={matchedFiles}
@@ -853,6 +859,12 @@
           class="mavi-input {textClass} text-textPrimary"
           {placeholder}
           aria-label="Message to the agent"
+          role={activeTrigger ? "combobox" : undefined}
+          aria-haspopup={activeTrigger ? "listbox" : undefined}
+          aria-autocomplete={activeTrigger ? "list" : undefined}
+          aria-expanded={activeTrigger ? true : undefined}
+          aria-controls={activeTrigger ? triggerListId : undefined}
+          aria-activedescendant={activeTrigger && itemCount > 0 ? triggerOptionId(triggerListId, effectiveSelectedIndex) : undefined}
           {disabled}
           onkeydown={onKeydown}
           onkeyup={syncCaret}

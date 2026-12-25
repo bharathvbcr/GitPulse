@@ -24,10 +24,16 @@
   import X from "@lucide/svelte/icons/x";
   import { LAYERS } from "../../ui/layers";
   import LauncherIcon from "../LauncherIcon.svelte";
-  import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";
+  import {
+    triggerOptionId,
+    type ActiveTrigger,
+    type AgentModelOption,
+    type SlashCommandItem,
+  } from "../../mavi/composerTriggers";
 
   let {
     trigger,
+    listboxId,
     commands,
     commandsError = null,
     files,
@@ -47,6 +53,8 @@
     onClose,
   }: {
     trigger: ActiveTrigger | null;
+    /** Names the list for the message box's `aria-controls`, and prefixes its options' ids. */
+    listboxId: string;
     commands: readonly SlashCommandItem[];
     commandsError?: string | null;
     files: readonly string[];
@@ -185,6 +193,7 @@
 
     <div
       bind:this={listEl}
+      id={listboxId}
       class="mavi-trigger-list"
       role="listbox"
       aria-label={categoryTitle}
@@ -197,6 +206,7 @@
             {@const Icon = COMMAND_ICONS[cmd.id] ?? Sparkles}
             <button
               type="button"
+              id={triggerOptionId(listboxId, i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}
@@ -234,6 +244,7 @@
             {@const parts = splitPath(path)}
             <button
               type="button"
+              id={triggerOptionId(listboxId, i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}
@@ -264,6 +275,7 @@
           {#each agentModels as opt, i (opt.id)}
             <button
               type="button"
+              id={triggerOptionId(listboxId, i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}

@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
-import { agentSlashCommands, buildAgentModelOptions } from "../../mavi/composerTriggers";
+import { agentSlashCommands, buildAgentModelOptions, triggerOptionId } from "../../mavi/composerTriggers";
 
 const triggerMenuSource = readFileSync(new URL("./MaviTriggerMenu.svelte", import.meta.url), "utf8");
 const composerSource = readFileSync(new URL("./MaviComposer.svelte", import.meta.url), "utf8");
@@ -18,6 +18,7 @@ describe("MaviTriggerMenu", () => {
   it("renders inline filesError with Try again and hides empty-filter copy when @ listing fails", () => {
     const html = render(MaviTriggerMenu, {
       props: {
+        listboxId: "menu",
         trigger: { kind: "@", query: "", start: 0, end: 1 },
         commands: [],
         files: [],
@@ -46,6 +47,7 @@ describe("MaviTriggerMenu", () => {
   it("shows a project's command as text with what it is, and says when they couldn't be read", () => {
     const html = render(MaviTriggerMenu, {
       props: {
+        listboxId: "menu",
         trigger: { kind: "/", query: "", start: 0, end: 1 },
         commands: agentSlashCommands([{ name: "deploy", description: "<img src=x> to staging", skill: true }], null),
         commandsError: "That folder does not exist.",
@@ -80,6 +82,7 @@ describe("MaviTriggerMenu", () => {
   it("keeps cached files visible below the warning row when a forced refresh fails", () => {
     const html = render(MaviTriggerMenu, {
       props: {
+        listboxId: "menu",
         trigger: { kind: "@", query: "app", start: 0, end: 4 },
         commands: [],
         files: ["src/app.css", "src/App.svelte"],
@@ -108,6 +111,7 @@ describe("MaviTriggerMenu", () => {
     const fallbackModels = buildAgentModelOptions({});
     const html = render(MaviTriggerMenu, {
       props: {
+        listboxId: "menu",
         trigger: { kind: "&", query: "", start: 0, end: 1 },
         commands: [],
         files: [],
@@ -228,5 +232,77 @@ describe("MaviTriggerMenu", () => {
       expect(guard).toBeLessThan(handler.indexOf("event.key"));
       expect(guard).toBeLessThan(handler.indexOf("if (activeTrigger)"));
     }
+  });
+});
+
+describe("what a screen reader is told about the trigger menu", () => {
+  const menu = (trigger: { kind: "/" | "@" | "&"; query: string; start: number; end: number }) =>
+    render(MaviTriggerMenu, {
+      props: {
+        trigger,
+        listboxId: "menu",
+        commands: agentSlashCommands([
+          { name: "deploy", description: "", skill: false },
+          { name: "review", description: "", skill: true },
+        ], null),
+        files: ["a.ts", "b.ts"],
+        agentModels: buildAgentModelOptions({}).slice(0, 2),
+        selectedIndex: 1,
+        onSelectCommand: vi.fn(),
+        onSelectFile: vi.fn(),
+        onSelectAgentModel: vi.fn(),
+        onHoverIndex: vi.fn(),
+        onClose: vi.fn(),
+      },
+    }).body;
+
+  it("gives the list and each option the ids the message box names", () => {
+    for (const kind of ["/", "@", "&"] as const) {
+      const html = menu({ kind, query: "", start: 0, end: 1 });
+      expect(html).toMatch(/<div id="menu"[^>]*role="listbox"/);
+      const options = [...html.matchAll(/<button[^>]*role="option"[^>]*>/g)].map((m) => m[0]);
+      expect(options.map((o) => /\bid="([^"]*)"/.exec(o)?.[1])).toEqual([triggerOptionId("menu", 0), triggerOptionId("menu", 1)]);
+      expect(options[1]).toContain('aria-selected="true"');
+    }
+  });
+
+  it("makes both message boxes a combobox while the menu is open, and a plain text box otherwise", () => {
+    for (const [source, count, index] of [
+      [composerSource, "itemCount", "effectiveSelectedIndex"],
+      [newThreadSource, "menuCount", "activeMenuIndex"],
+    ]) {
+      expect(source).toContain("listboxId={triggerListId}");
+      expect(source).toContain('role={activeTrigger ? "combobox" : undefined}');
+      expect(source).toContain("aria-expanded={activeTrigger ? true : undefined}");
+      expect(source).toContain("aria-controls={activeTrigger ? triggerListId : undefined}");
+      expect(source).toContain(
+        `aria-activedescendant={activeTrigger && ${count} > 0 ? triggerOptionId(triggerListId, ${index}) : undefined}`,
+      );
+    }
+  });
+});
+
+describe("keyboard focus in Mavi's portalled dialogs", () => {
+  const read = (name: string) => readFileSync(new URL(`./${name}.svelte`, import.meta.url), "utf8");
+
+  it("moves focus into every dialog popover, onto the current choice where there is one", () => {
+    for (const name of ["MaviModePicker", "MaviNewThread", "MaviCustomizePopover", "MaviShareContext"]) {
+      expect(read(name), name).toContain("dialogKeyboard:");
+    }
+    expect(read("MaviModePicker")).toContain('panel.querySelector<HTMLElement>(`[data-mode="${modeInfo.id}"]`)');
+  });
+
+  it("puts focus back once after a mode is chosen, when its trigger can take it", () => {
+    const source = read("MaviModePicker");
+    const pick = source.slice(source.indexOf("async function pick("), source.indexOf("async function confirmBypass("));
+    const sending = pick.slice(pick.indexOf("submitting = true;"));
+    expect(sending).toMatch(/submitting = false;\s*returnFocus\(\);/);
+    // The one direct call is the branch that sends nothing.
+    expect(pick.match(/restoreFocusTo\(/g)).toHaveLength(1);
+  });
+
+  it("puts focus back on the agent pill after each choice that closes its dialog", () => {
+    const source = read("MaviNewThread");
+    expect(source.match(/openPopover = null;\s*restoreFocusTo\(agentTriggerEl\);/g)).toHaveLength(3);
   });
 });

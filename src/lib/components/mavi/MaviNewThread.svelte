@@ -47,6 +47,7 @@
     filterRepoFiles,
     filterSlashCommands,
     formatAgentCatalogError,
+    triggerOptionId,
     type AgentModelOption,
     type SlashCommandItem,
     type TriggerKind,
@@ -251,6 +252,7 @@
         escape: "capture",
         resize: true,
       },
+      dialogKeyboard: { initialFocus: (panel) => panel.querySelector<HTMLElement>('[aria-pressed="true"]') },
       onDismiss: (reason) => {
         if (openPopover === kind) openPopover = null;
         if (reason === "escape") restoreFocusTo(anchorEl);
@@ -426,6 +428,9 @@
           : 0,
   );
   let activeMenuIndex = $derived(menuCount > 0 ? Math.min(selectedIndex, menuCount - 1) : 0);
+  // The message box is a combobox only while the menu is open: at any other time it is a
+  // plain multi-line text box, and is announced as one.
+  const triggerListId = `${uid}-trigger`;
 
   let pickerModelsForActiveAgent = $derived(
     agent === "codex"
@@ -1036,6 +1041,7 @@
   >
     <MaviTriggerMenu
       trigger={activeTrigger}
+      listboxId={triggerListId}
       placement="below"
       commands={slashCommands}
       commandsError={leadingSlash ? projectCommandsError : null}
@@ -1084,6 +1090,12 @@
       class="mavi-hero-input text-sm text-textPrimary leading-relaxed"
       placeholder="Ask for a change…  / commands · @ files · & agents"
       aria-label="First message"
+      role={activeTrigger ? "combobox" : undefined}
+      aria-haspopup={activeTrigger ? "listbox" : undefined}
+      aria-autocomplete={activeTrigger ? "list" : undefined}
+      aria-expanded={activeTrigger ? true : undefined}
+      aria-controls={activeTrigger ? triggerListId : undefined}
+      aria-activedescendant={activeTrigger && menuCount > 0 ? triggerOptionId(triggerListId, activeMenuIndex) : undefined}
       oninput={() => {
         fit();
         syncCaret();
@@ -1180,6 +1192,7 @@
                         onclick={() => {
                           switchAgent("acp", profile.id);
                           openPopover = null;
+                          restoreFocusTo(agentTriggerEl);
                         }}
                       >
                         <span class="min-w-0 flex-1 inline-flex items-center gap-1.5">
@@ -1222,6 +1235,7 @@
                         agentChosen = true;
                         model = "";
                         openPopover = null;
+                        restoreFocusTo(agentTriggerEl);
                       }}
                     >
                       <span class="text-xs text-textPrimary">Default</span>
@@ -1248,6 +1262,7 @@
                           agentChosen = true;
                           model = opt.model ?? "";
                           openPopover = null;
+                          restoreFocusTo(agentTriggerEl);
                         }}
                       >
                         <span class="min-w-0 flex-1 truncate text-xs font-mono text-textPrimary">{opt.label}</span>

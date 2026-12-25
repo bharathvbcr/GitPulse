@@ -724,3 +724,8 @@ export function createRepoFileTriggerLoader(deps: RepoFileTriggerLoaderDeps) {
     getState: (): RepoFileTriggerState => state,
   };
 }
+
+/** The id of the trigger menu's option at `index`, which the message box names as the active one. */
+export function triggerOptionId(listboxId: string, index: number): string {
+  return `${listboxId}-${index}`;
+}

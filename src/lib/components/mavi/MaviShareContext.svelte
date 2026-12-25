@@ -34,6 +34,7 @@
       escape: "capture",
       resize: true,
     },
+    dialogKeyboard: true,
     onDismiss: (reason) => {
       open = false;
       if (reason === "escape") restoreFocusTo(triggerEl);
