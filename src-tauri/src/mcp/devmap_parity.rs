@@ -129,6 +129,23 @@ tool_args! {
 }
 
 tool_args! {
+    pub(super) struct ClonesArgs {
+        repo_path: String = repo_spec(),
+        budget: Option<u32> = budget_spec(),
+        kind: Option<String> = Spec::one_of(
+            "Only this kind: `exact` (the same code), `structural` (the same shape, other names) or `near` (small edits apart). Omit for all.",
+            &["exact", "structural", "near"],
+        ),
+        min_nodes: Option<u32> = Spec::int(
+            "Leave out groups whose smallest member has fewer syntax nodes than this",
+            1,
+            u64::from(u32::MAX),
+        ),
+        path: Option<String> = path_spec("Only groups holding a symbol from this repository-relative file or directory; one the index does not hold is refused"),
+    }
+}
+
+tool_args! {
     pub(super) struct PreviewArgs {
         repo_path: String = repo_spec(),
         file: String = path_spec("Repository-relative path being edited"),
@@ -263,11 +280,59 @@ fn envelope_schema(item: Value) -> Value {
             "shown": { "type": "integer", "minimum": 0 },
             "truncated": { "type": "boolean" },
             "walk_incomplete": { "type": "string" },
+            "note": { "type": "string" },
             "rungs": { "type": "object" },
             "scope": { "type": "object" }
         },
         "required": ["source_freshness", "available", "items", "total", "shown", "truncated"]
     })
+}
+
+/// `envelope` with the fields only one query sets.
+fn with_fields(mut envelope: Value, fields: Value) -> Value {
+    if let (Some(properties), Value::Object(fields)) =
+        (envelope["properties"].as_object_mut(), fields)
+    {
+        properties.extend(fields);
+    }
+    envelope
+}
+
+/// `devmap_impact`: the callers found, and the call sites that may be callers.
+fn impact_output_schema() -> Value {
+    with_fields(
+        envelope_schema(edge_schema()),
+        json!({
+            "unresolved_namesakes": {
+                "type": "object",
+                "description": "Call sites that name the target and could not be bound to it. Candidates to check before calling it unused, not callers. `names` were looked up; `names_not_checked` and `sites_omitted` count what is not listed.",
+                "properties": {
+                    "generation_id": { "type": "integer", "minimum": 0 },
+                    "names": { "type": "array", "items": { "type": "string" } },
+                    "names_not_checked": { "type": "integer", "minimum": 0 },
+                    "sites": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source_file": { "type": "string" },
+                                "source_symbol": { "type": "string" },
+                                "callee_name": { "type": "string" },
+                                "receiver": { "type": "string" },
+                                "classification": { "type": "string" },
+                                "withheld": { "type": "string" }
+                            },
+                            "required": ["source_file", "source_symbol", "callee_name", "classification"]
+                        }
+                    },
+                    "sites_omitted": { "type": "integer", "minimum": 0 },
+                    "other_language_sites": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" }
+                },
+                "required": ["generation_id", "names", "sites", "truncated"]
+            }
+        }),
+    )
 }
 
 fn edge_schema() -> Value {
@@ -386,17 +451,76 @@ fn search_output_schema() -> Value {
 }
 
 fn dead_symbols_output_schema() -> Value {
-    envelope_schema(json!({
+    let rows = envelope_schema(json!({
         "type": "object",
         "properties": {
             "symbol_name": { "type": "string" },
             "file_path": { "type": "string" },
             "confidence": { "type": "number" },
             "is_exempt": { "type": "boolean" },
-            "exemption_reason": { "type": ["string", "null"] }
+            "exemption_reason": { "type": ["string", "null"] },
+            "evidence": {
+                "type": "object",
+                "description": "Unresolved call sites naming the symbol: the row may be live code.",
+                "properties": {
+                    "sites": { "type": "integer", "minimum": 0 },
+                    "first_path": { "type": "string" },
+                    "first_byte": { "type": "integer", "minimum": 0 },
+                    "first_line": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["sites"]
+            },
+            "test_reachability": { "type": "string", "enum": ["unreferenced", "tested_only"], "description": "`tested_only`: tests still reach it, so deleting it breaks them." },
+            "test_caller_count": { "type": "integer", "minimum": 0 }
         },
         "required": ["symbol_name", "file_path", "confidence", "is_exempt"]
-    }))
+    }));
+    with_fields(
+        rows,
+        json!({
+            "dead_clusters": {
+                "type": "array",
+                "description": "Groups of symbols that reference only each other. Empty: the scan found none; absent: it did not run (`dead_clusters_incomplete` says why).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "cluster_id": { "type": "integer", "minimum": 0 },
+                        "members": { "type": "array", "items": { "type": "string" } },
+                        "size": { "type": "integer", "minimum": 0, "description": "The real member count; `members` is capped." },
+                        "confidence": { "type": "number" },
+                        "reason": { "type": "string" },
+                        "test_reachability": { "type": "string" },
+                        "test_caller_count": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["cluster_id", "members", "size", "confidence", "reason"]
+                }
+            },
+            "dead_clusters_truncated": { "type": "integer", "minimum": 0, "description": "Clusters found and not listed." },
+            "dead_clusters_incomplete": { "type": "string" },
+            "excluded": {
+                "type": "object",
+                "description": "Uncalled symbols not listed, counted by language and reason: `not_examined` were spared for being exported or public, `exempt` for evidence that something reaches them. A short list is not a clean one while these are high.",
+                "properties": {
+                    "not_examined": { "type": "integer", "minimum": 0 },
+                    "exempt": { "type": "integer", "minimum": 0 },
+                    "languages": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "language": { "type": "string" },
+                                "not_examined": { "type": "integer", "minimum": 0 },
+                                "exempt": { "type": "integer", "minimum": 0 },
+                                "by_reason": { "type": "object" }
+                            },
+                            "required": ["language", "not_examined", "exempt", "by_reason"]
+                        }
+                    }
+                },
+                "required": ["not_examined", "exempt", "languages"]
+            }
+        }),
+    )
 }
 
 fn clones_output_schema() -> Value {
@@ -642,7 +766,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Downstream blast radius / affected callers for a symbol or file.",
             ImpactArgs::properties(),
             &ImpactArgs::required(),
-            with_repository_output(envelope_schema(edge_schema())),
+            with_repository_output(impact_output_schema()),
         ),
         tool(
             "devmap_trace",
@@ -663,7 +787,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_dead_symbols",
             "DevMap dead symbols",
-            "Unreferenced symbols. Unavailable is reported; an empty list never means the check did not run.",
+            "Unreferenced symbols, the groups that only reference each other, and counts of what was not listed. Read `evidence` and `excluded` before deleting. Unavailable is reported; an empty list never means the check did not run.",
             BudgetArgs::properties(),
             &BudgetArgs::required(),
             with_repository_output(dead_symbols_output_schema()),
@@ -671,9 +795,9 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_clones",
             "DevMap clones",
-            "Duplicate and structurally similar code groups.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
+            "Duplicate and structurally similar code groups, optionally of one kind, size or path.",
+            ClonesArgs::properties(),
+            &ClonesArgs::required(),
             with_repository_output(clones_output_schema()),
         ),
         tool(
@@ -827,10 +951,16 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
             ))
         }
         "devmap_clones" => {
-            let a: BudgetArgs = parse(name, arguments)?;
+            let a: ClonesArgs = parse(name, arguments)?;
             Ok(attributed(
                 &a.repo_path,
-                json!(crate::codeintel::clones(&a.repo_path, a.budget)),
+                json!(crate::codeintel::clones(
+                    &a.repo_path,
+                    a.budget,
+                    a.kind.as_deref(),
+                    a.min_nodes,
+                    a.path.as_deref()
+                )),
             ))
         }
         "devmap_preview" => {
@@ -2075,5 +2205,171 @@ mod tests {
                 .map(super::super::validate::Violation::render)
                 .collect();
         assert!(violations.is_empty(), "{violations:?}\n{out}");
+    }
+
+    fn assert_meets(schema: Value, out: &Value) {
+        let violations: Vec<String> =
+            super::super::validate::validate(out, &with_repository_output(schema))
+                .iter()
+                .map(super::super::validate::Violation::render)
+                .collect();
+        assert!(violations.is_empty(), "{violations:?}\n{out}");
+    }
+
+    #[test]
+    fn dead_symbols_say_what_was_left_out_and_why_a_row_may_be_live() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        conn.execute(
+            "INSERT INTO generation_dead_symbols
+               (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
+                exemption_reason, evidence_sites, evidence_path, evidence_byte,
+                test_reachability, test_caller_count)
+             VALUES (1, 0, 'src/callee.rs', 'probe_callee', 0.4, 0,
+                     'unresolved_namesake', 2, 'src/caller.rs', 4, 'tested_only', 3),
+                    (1, 1, 'src/island.rs', 'probe_island', 0.0, 1, NULL, NULL, NULL, NULL,
+                     NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE generations SET analysis_json = json_set(analysis_json, '$.dead_clusters', json(?1))",
+            [json!({
+                "clusters": [{
+                    "cluster_id": 0,
+                    "members": ["probe_callee", "probe_island"],
+                    "size": 2,
+                    "confidence": 0.5,
+                    "reason": "reached by nothing outside the component"
+                }],
+                "unreachable_files": [],
+                "truncated_clusters": 1,
+                "refused_oversized_graph": false
+            })
+            .to_string()],
+        )
+        .unwrap();
+        conn.close().unwrap();
+
+        let out = ask("devmap_dead_symbols", json!({ "repo_path": root }));
+        assert_eq!(out["items"][0]["evidence"]["sites"], 2, "{out}");
+        assert_eq!(
+            out["items"][0]["evidence"]["first_path"], "src/caller.rs",
+            "{out}"
+        );
+        assert_eq!(out["items"][0]["test_reachability"], "tested_only", "{out}");
+        assert_eq!(out["items"][0]["test_caller_count"], 3, "{out}");
+        assert_eq!(out["dead_clusters"][0]["size"], 2, "{out}");
+        assert_eq!(out["dead_clusters_truncated"], 1, "{out}");
+        assert_eq!(out["excluded"]["languages"][0]["language"], "rust", "{out}");
+        assert_eq!(out["excluded"]["not_examined"], 1, "{out}");
+        assert_meets(dead_symbols_output_schema(), &out);
+    }
+
+    #[test]
+    fn impact_lists_the_call_sites_that_may_be_callers() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        conn.execute(
+            "INSERT INTO unresolved_texts (text) VALUES ('uninferred_receiver')
+             ON CONFLICT(text) DO NOTHING",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO unresolved_rows
+               (source_file_id, source_symbol, callee_name, reason_id, classification_id,
+                receiver, valid_from, valid_to)
+             SELECT 3, 'probe_island', 'probe_caller', id, id, 'job', 1, NULL
+               FROM unresolved_texts WHERE text = 'uninferred_receiver'",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+
+        let out = ask(
+            "devmap_impact",
+            json!({ "repo_path": root, "target": "probe_caller" }),
+        );
+        let namesakes = &out["unresolved_namesakes"];
+        assert_eq!(namesakes["names"], json!(["probe_caller"]), "{out}");
+        assert_eq!(
+            namesakes["sites"][0]["source_symbol"], "probe_island",
+            "{out}"
+        );
+        assert_meets(impact_output_schema(), &out);
+    }
+
+    #[test]
+    fn clones_are_narrowed_by_kind_size_and_path() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        // The same body in all three files: one exact group of 40 nodes.
+        conn.execute(
+            "UPDATE payload_nodes SET body_exact = 7, body_structural = 7, body_nodes = 40",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let groups = |filter: Value| {
+            let mut arguments = json!({ "repo_path": root });
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(filter.as_object().unwrap().clone());
+            let out = ask("devmap_clones", arguments);
+            assert_meets(clones_output_schema(), &out);
+            out
+        };
+        let shown = |filter: Value| {
+            let out = groups(filter);
+            assert_eq!(out["available"], true, "{out}");
+            out["groups"]["items"].as_array().unwrap().len()
+        };
+        assert_eq!(shown(json!({})), 1);
+        assert_eq!(shown(json!({ "kind": "exact", "min_nodes": 40 })), 1);
+        assert_eq!(shown(json!({ "kind": "structural" })), 0);
+        assert_eq!(shown(json!({ "min_nodes": 41 })), 0);
+        assert_eq!(shown(json!({ "path": "src/island.rs" })), 1);
+
+        let nowhere = groups(json!({ "path": "lib/absent" }));
+        assert_eq!(nowhere["available"], false, "{nowhere}");
+        assert!(
+            handle(
+                "devmap_clones",
+                &json!({ "repo_path": root, "kind": "similar" })
+            )
+            .is_err(),
+            "an unknown kind is refused, not answered unfiltered"
+        );
+    }
+
+    #[test]
+    fn a_clone_answer_says_when_near_comparison_was_skipped() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        // More symbols with one sketch than a bucket is compared pair by pair for.
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 257)
+             INSERT INTO payload_nodes
+               (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end,
+                is_exported, body_exact, body_structural, body_nodes, body_sketch)
+             SELECT 1, 1000 + i, 'alike_' || i, 'alike_' || i, 'Function', i * 10, i * 10 + 5,
+                    0, 1000 + i, 5000 + i, 40, zeroblob(128)
+               FROM n",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let gap = |arguments: Value| {
+            let out = ask("devmap_clones", arguments);
+            assert_eq!(out["available"], true, "{out}");
+            assert_meets(clones_output_schema(), &out);
+            out["groups"]["walk_incomplete"].to_string()
+        };
+        let all = gap(json!({ "repo_path": root }));
+        assert!(all.contains("257 symbol(s)"), "{all}");
+        let exact = gap(json!({ "repo_path": root, "kind": "exact" }));
+        assert!(!exact.contains("too alike"), "{exact}");
     }
 }

@@ -3198,6 +3198,10 @@ fn codeintel_output() -> Value {
             "total": { "type": "integer" },
             "shown": { "type": "integer" },
             "truncated": { "type": "boolean" },
+            "note": { "type": ["string", "null"] },
+            "dead_clusters": { "type": ["array", "null"], "description": "Dead symbols only: groups of symbols that reference only each other. Empty: the scan found none; absent: it did not run (`dead_clusters_incomplete` says why)." },
+            "excluded": { "type": ["object", "null"], "description": "Dead symbols only: uncalled symbols not listed, counted by language and reason. A short list is not a clean one while these are high." },
+            "unresolved_namesakes": { "type": ["object", "null"], "description": "Impact only: call sites that name the target and could not be bound to it. Candidates to check before calling it unused, not callers." },
             "overlay_note": { "type": ["string", "null"], "description": "Present when uncommitted-overlay symbols were included by a fallback scan, or the overlay or live change list was unreadable, failed or capped: the answer is then not a plain index read. Not an early stop (that is `walk_incomplete`)." }
         },
         "required": ["available", "source_freshness", "items", "total", "shown", "truncated"]
@@ -13182,10 +13186,6 @@ mod tests {
             "no list in any payload this test reaches",
         ),
         (
-            "waylode_codeintel_impact",
-            "the one-generation fixture has no callers",
-        ),
-        (
             "waylode_codeintel_dependencies",
             "the one-generation fixture has no edges",
         ),
@@ -13201,7 +13201,6 @@ mod tests {
             "devmap_dependencies",
             "the one-generation fixture has no edges",
         ),
-        ("devmap_impact", "the one-generation fixture has no callers"),
         ("devmap_trace", "the one-generation fixture has no path"),
         (
             "devmap_dead_symbols",
@@ -18785,7 +18784,7 @@ mod tests {
             ("devmap_trace", dm::TraceArgs),
             ("devmap_neighbors", dm::NeighborsArgs),
             ("devmap_dead_symbols", BudgetArgs),
-            ("devmap_clones", BudgetArgs),
+            ("devmap_clones", dm::ClonesArgs),
             ("devmap_preview", dm::PreviewArgs),
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
@@ -18956,7 +18955,7 @@ mod tests {
                 ("devmap_trace", dm::TraceArgs),
                 ("devmap_neighbors", dm::NeighborsArgs),
                 ("devmap_dead_symbols", BudgetArgs),
-                ("devmap_clones", BudgetArgs),
+                ("devmap_clones", dm::ClonesArgs),
                 ("devmap_preview", dm::PreviewArgs),
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),

@@ -236,6 +236,49 @@ describe("parseCodeintelResponse folds walk_incomplete at the boundary", () => {
   });
 });
 
+describe("parseCodeintelResponse disclosures", () => {
+  const answer = {
+    available: true,
+    items: [],
+    total: 0,
+    shown: 0,
+    truncated: false,
+    source_freshness: { fresh: true },
+  };
+
+  it("keeps what the answer excluded and could not resolve", () => {
+    const disclosed = {
+      note: "a file and a symbol share this name",
+      dead_clusters: [
+        { cluster_id: 0, members: ["a", "b"], size: 2, confidence: 0.5, reason: "isolated" },
+      ],
+      dead_clusters_truncated: 3,
+      excluded: {
+        not_examined: 10,
+        exempt: 2,
+        languages: [
+          { language: "rust", not_examined: 10, exempt: 2, by_reason: { exported: 10 } },
+        ],
+      },
+      unresolved_namesakes: { generation_id: 1, names: ["a"], sites: [], truncated: false },
+    };
+    expect(parseCodeintelResponse({ ...answer, ...disclosed })).toMatchObject(disclosed);
+    expect(parseCodeintelResponse(answer)).not.toHaveProperty("dead_clusters");
+  });
+
+  it.each([
+    ["note", 1],
+    ["dead_clusters", {}],
+    ["dead_clusters_truncated", "3"],
+    ["excluded", {}],
+    ["unresolved_namesakes", { names: [] }],
+  ])("refuses a corrupt %s instead of dropping it", (field, bad) => {
+    expect(() => parseCodeintelResponse({ ...answer, [field]: bad })).toThrow(
+      new RegExp(`corrupt ${field}`),
+    );
+  });
+});
+
 describe("parseCodeintelStatus", () => {
   it("keeps what says the map is in another format", () => {
     const parsed = parseCodeintelStatus({

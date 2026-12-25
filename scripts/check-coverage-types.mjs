@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 219 contracts over
- * 589 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 221 contracts over
+ * 595 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -398,7 +398,9 @@ export const CONTRACTS = Object.freeze([
   // The query envelope's freshness object lives in the vendored query model
   // and is serialized as-is. Listing it here is what stops a field rename
   // from looking like a verified bool on the TypeScript side.
-  { label: "codeintel-freshness", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "devmap-query", "src", "model.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["SourceFreshness"] },
+  { label: "codeintel-freshness", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "devmap-query", "src", "model.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["SourceFreshness", "UnresolvedNamesakes", "UnresolvedSite"] },
+  { label: "codeintel-exclusions", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "devmap-analyze", "src", "model.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["DeadEvidence", "ExcludedPopulation", "ExcludedLanguage"] },
+  { label: "codeintel-dead-clusters", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "devmap-analyze", "src", "dead_clusters.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["DeadClusterReport"] },
   { label: "provenance", rustPath: rust("engine", "provenance.rs"), tsPath: ts("provenance", "types.ts"), structs: ["VerificationNote", "SessionEpisodeNote", "ProvenanceFreshness"] },
   // The durable log's self-report. `degraded` is the field that must not
   // drift: drop it and an incomplete log renders as a complete one.

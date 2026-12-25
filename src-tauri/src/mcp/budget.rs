@@ -488,8 +488,11 @@ fn cut_list(
     if keep == before {
         return removed_bytes;
     }
+    // In a code-map envelope the counts are of `items`. A list cut beside it, such
+    // as `dead_clusters`, is named in the marker and must not restate them.
+    let counted = key == "items" || !parent.get("items").is_some_and(Value::is_array);
     for count in ["shown", "returned"] {
-        if parent.get(count).is_some_and(Value::is_number) {
+        if counted && parent.get(count).is_some_and(Value::is_number) {
             parent.insert(count.into(), json!(keep));
         }
     }
@@ -619,6 +622,26 @@ mod tests {
         assert_eq!(cut["arrays"][0]["total"], 100);
         assert!(cut["original_bytes"].as_u64().unwrap() > 100_000);
         assert!(compact_len(&structured) <= 40_000 - escaped_len(&fitted.text));
+    }
+
+    #[test]
+    fn cutting_a_list_beside_items_leaves_the_count_of_items() {
+        let payload = json!({
+            "items": rows(3, 100),
+            "shown": 3,
+            "total": 3,
+            "truncated": false,
+            "dead_clusters": rows(100, 1000),
+        });
+        let structured = fit(true, payload, 40_000).unwrap().structured.unwrap();
+        assert!(structured["dead_clusters"].as_array().unwrap().len() < 100);
+        assert_eq!(structured["items"].as_array().unwrap().len(), 3);
+        assert_eq!(structured["shown"], 3, "three items are still shown");
+        assert_eq!(structured["truncated"], true);
+        assert_eq!(
+            structured[TRUNCATION_KEY]["arrays"][0]["pointer"],
+            "/dead_clusters"
+        );
     }
 
     #[test]
