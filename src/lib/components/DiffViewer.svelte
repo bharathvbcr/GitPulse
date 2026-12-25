@@ -413,7 +413,7 @@
   import { composeMaviThread, continueMaviThread } from "../mavi/navigate";
   import { maviSummary } from "../mavi/summaryFacade.svelte";
   import { contextLines, contextSourceFor } from "../diff/contextSource";
-  import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
+  import { shownContentIds, stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
     NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
@@ -1156,8 +1156,22 @@
   let collapseViewed = $state(false);
 
   function setFileViewed(path: string, viewed: boolean): void {
-    viewedFilesStore.setViewed(viewedScopeKey, path, viewed);
+    viewedFilesStore.setViewed(viewedScopeKey, path, viewed, viewedContentIds.get(path));
   }
+
+  // Only uncommitted changes move under their marks; a commit's never do. A
+  // diff still being read is the previous selection's, so it is not compared,
+  // nor is one that Code left behind when it selected another file.
+  const viewedContentIds = $derived.by(() =>
+    selectionKind === "file" && currentCommitId === null && !pending && outline.files.every((f) => f.path === currentFilePath)
+      ? shownContentIds(lines, outline)
+      : new Map<string, string>(),
+  );
+  $effect(() => {
+    const ids = viewedContentIds;
+    const scope = viewedScopeKey;
+    untrack(() => viewedFilesStore.reconcile(scope, ids));
+  });
 
   const reviewScopeKey = $derived(
     `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
