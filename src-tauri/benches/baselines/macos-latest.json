@@ -2193,7 +2193,7 @@
           "time_gated": false,
           "min_ns": 1,
           "counters": {
-            "payload_bytes": 3053587
+            "payload_bytes": 3053386
           }
         },
         "gitpulse lane_solve": {
@@ -2220,7 +2220,7 @@
           "time_gated": false,
           "min_ns": 1,
           "counters": {
-            "payload_bytes": 3053587,
+            "payload_bytes": 3053386,
             "rows": 5000
           }
         },
@@ -2280,7 +2280,7 @@
           "time_gated": false,
           "min_ns": 1,
           "counters": {
-            "payload_bytes": 16308068
+            "payload_bytes": 16309454
           }
         },
         "oss_100k lane_solve": {
@@ -2307,7 +2307,7 @@
           "time_gated": false,
           "min_ns": 1,
           "counters": {
-            "payload_bytes": 16308068,
+            "payload_bytes": 16309454,
             "rows": 27415
           }
         },

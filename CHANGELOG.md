@@ -460,6 +460,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   - `watcher` stopped at its first check: it still expected 8 planned
     watches on a `.git` folder after linked-worktree folders became watched
     too (3 more in its fixture). It now expects 11, and its later checks run.
+  - `real_repo_commit_graph` measured this repository at whatever commit was
+    checked out. In CI that was a one-commit shallow clone, so its GitPulse
+    rows walked 1 commit instead of 5,000, and on a full clone every new
+    commit would have changed its counts. It now fetches a pinned commit
+    (the one its baselines were taken at) the way it already fetches its
+    pinned 100k-commit repository, and stops if fewer than 5,000 commits come
+    back.
 
   macOS, which only compares counters, builds without LTO: its fully
   optimised build of the PTY helper alone took 71-80 minutes there. Linux
