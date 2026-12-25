@@ -637,6 +637,11 @@ jobs:
     name: Rust Tests (Linux, doctests and one-off checks)
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      # As in coverage.yml: this job builds six workspaces and then every test
+      # program of the app, and with debug info they fill the runner's disk. Set
+      # on the job, so every step shares one build and the cache key names it.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
