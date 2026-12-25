@@ -1,0 +1,407 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Which GitHub repository a checkout with several remotes works with.
+//!
+//! In a fork checkout `origin` is the fork and the pull requests and issues
+//! live in the parent. `gh` already records that answer, as the git setting
+//! `remote.<name>.gh-resolved`: `gh repo fork --clone` and `gh repo clone` of a
+//! fork write it, and so does `gh repo set-default`. Every GitHub feature asks
+//! here, so all of them and `gh` itself agree. Without that setting `origin`
+//! stays the default.
+
+use super::{
+    parse_github_remote_url, pick_named_github_remote_with, ssh_alias, trusted_github_remote,
+    GitHubRepoRef, NamedGitHubRemote,
+};
+use crate::engine::git_cli::{git_captured, git_text};
+use crate::ipc_error::CommandError;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// The read of every remote's `gh-resolved` setting, words after `git`.
+pub(crate) const CHOICE_ARGS: [&str; 4] =
+    ["config", "--get-regexp", "-z", r"^remote\..*\.gh-resolved$"];
+
+type Resolve<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// The recorded answers, as (remote name, value). The value is `base` for the
+/// remote itself, or the `owner/repo` that remote stands for.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteChoice(Vec<(String, String)>);
+
+impl RemoteChoice {
+    /// Parses `git config --get-regexp -z` output: `key\nvalue` records, each
+    /// ended by a NUL. A remote's name may hold dots, so only the fixed ends of
+    /// the key are removed.
+    pub(crate) fn parse(raw: &str) -> Self {
+        Self(
+            raw.split('\0')
+                .filter_map(|record| {
+                    let (key, value) = record.split_once('\n')?;
+                    let name = key.strip_prefix("remote.")?.strip_suffix(".gh-resolved")?;
+                    let value = value.trim();
+                    (!name.is_empty() && !value.is_empty())
+                        .then(|| (name.to_string(), value.to_string()))
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The remotes of `git remote -v` that are fetched from, as (name, URL).
+fn fetch_remotes(remote_v: &str) -> impl Iterator<Item = (&str, &str)> {
+    remote_v.lines().filter_map(|line| {
+        let mut parts = line.split_whitespace();
+        let (name, url) = (parts.next()?, parts.next()?);
+        (!matches!(parts.next(), Some("(push)"))).then_some((name, url))
+    })
+}
+
+/// Whether there is anything to choose: more than one remote is fetched from.
+/// The usual checkout has one, and costs no second git.
+pub(crate) fn has_a_choice(remote_v: &str) -> bool {
+    let mut names = fetch_remotes(remote_v).map(|(name, _)| name);
+    let Some(first) = names.next() else {
+        return false;
+    };
+    names.any(|name| name != first)
+}
+
+/// Runs [`CHOICE_ARGS`]. git exits 1 and says nothing when no key matches: an
+/// honest "nothing recorded". Any other failure is an error, because guessing
+/// here would aim a comment or a merge at another repository.
+pub(crate) fn read_choice(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
+    let run = git_captured(repo, args)?;
+    if run.incomplete.is_none() && run.success {
+        return Ok(String::from_utf8_lossy(&run.stdout).into_owned());
+    }
+    if run.incomplete.is_none() && run.status_code == 1 && run.stderr.is_empty() {
+        return Ok(String::new());
+    }
+    Err(format!(
+        "Couldn't read which remote GitHub uses: {}",
+        match &run.incomplete {
+            Some(reason) => format!("git config {}", reason.describe()),
+            None => String::from_utf8_lossy(&run.stderr).trim().to_string(),
+        }
+    )
+    .into())
+}
+
+/// `git remote -v` and the recorded choice, for a repository already validated.
+pub(crate) fn read(repo: &Path) -> Result<(String, RemoteChoice), CommandError> {
+    let remote_v = git_text(repo, &["remote", "-v"])?;
+    let choice = if has_a_choice(&remote_v) {
+        RemoteChoice::parse(&read_choice(repo, &CHOICE_ARGS)?)
+    } else {
+        RemoteChoice::default()
+    };
+    Ok((remote_v, choice))
+}
+
+/// The recorded remote when it is a GitHub remote of this checkout, else the
+/// default rule of [`super::pick_named_github_remote`].
+pub(crate) fn pick(remote_v: &str, choice: &RemoteChoice) -> Option<NamedGitHubRemote> {
+    pick_with(remote_v, choice, &ssh_alias::resolve_ssh_host)
+}
+
+pub(crate) fn pick_with(
+    remote_v: &str,
+    choice: &RemoteChoice,
+    resolve: Resolve<'_>,
+) -> Option<NamedGitHubRemote> {
+    choice
+        .0
+        .iter()
+        .find_map(|(chosen, value)| {
+            fetch_remotes(remote_v).find_map(|(name, url)| {
+                // A repository named by `owner/repo` counts only when a remote
+                // points at it: git has nothing to fetch its refs from otherwise.
+                let named = if value == "base" {
+                    name == chosen
+                } else {
+                    parse_github_remote_url(url)
+                        .is_some_and(|parsed| parsed.slug().eq_ignore_ascii_case(value))
+                };
+                let github = named
+                    .then(|| trusted_github_remote(url, resolve))
+                    .flatten()?;
+                Some(NamedGitHubRemote {
+                    name: name.to_string(),
+                    github,
+                })
+            })
+        })
+        .or_else(|| pick_named_github_remote_with(remote_v, resolve))
+}
+
+/// Every GitHub remote that is fetched from.
+fn github_remotes(remote_v: &str, resolve: Resolve<'_>) -> Vec<NamedGitHubRemote> {
+    fetch_remotes(remote_v)
+        .filter_map(|(name, url)| {
+            Some(NamedGitHubRemote {
+                name: name.to_string(),
+                github: trusted_github_remote(url, resolve)?,
+            })
+        })
+        .collect()
+}
+
+fn same_repository(a: &GitHubRepoRef, b: &GitHubRepoRef) -> bool {
+    a.host.eq_ignore_ascii_case(&b.host) && a.slug().eq_ignore_ascii_case(&b.slug())
+}
+
+/// One GitHub remote the person can work with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubRemoteOption {
+    pub name: String,
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    pub selected: bool,
+}
+
+/// The remotes to offer; empty when they name fewer than two repositories.
+pub(crate) fn options(
+    remote_v: &str,
+    choice: &RemoteChoice,
+    resolve: Resolve<'_>,
+) -> Vec<GitHubRemoteOption> {
+    let found = github_remotes(remote_v, resolve);
+    let several = found
+        .iter()
+        .any(|remote| !same_repository(&remote.github, &found[0].github));
+    let Some(selected) = pick_with(remote_v, choice, resolve).filter(|_| several) else {
+        return Vec::new();
+    };
+    found
+        .into_iter()
+        .map(|remote| GitHubRemoteOption {
+            selected: remote.name == selected.name,
+            name: remote.name,
+            host: remote.github.host,
+            owner: remote.github.owner,
+            repo: remote.github.name,
+        })
+        .collect()
+}
+
+/// The GitHub remote called `name`.
+pub(crate) fn by_name(remote_v: &str, name: &str, resolve: Resolve<'_>) -> Option<GitHubRepoRef> {
+    fetch_remotes(remote_v)
+        .find(|(remote, _)| *remote == name)
+        .and_then(|(_, url)| trusted_github_remote(url, resolve))
+}
+
+/// The remote whose repository is `slug` (`owner/repo`).
+pub(crate) fn by_slug(remote_v: &str, slug: &str, resolve: Resolve<'_>) -> Option<GitHubRepoRef> {
+    github_remotes(remote_v, resolve)
+        .into_iter()
+        .map(|remote| remote.github)
+        .find(|github| github.slug().eq_ignore_ascii_case(slug))
+}
+
+/// How a pull request into `base` names its head branch. A branch pushed to
+/// another owner's repository is `owner:branch`; without the owner, GitHub
+/// looks for it in `base` and finds nothing. `push_remote` is the remote git
+/// pushes the branch to, empty when none is configured.
+pub(crate) fn pull_request_head(
+    remote_v: &str,
+    base: &GitHubRepoRef,
+    branch: &str,
+    push_remote: &str,
+    resolve: Resolve<'_>,
+) -> String {
+    let push_remote = if push_remote.is_empty() {
+        "origin"
+    } else {
+        push_remote
+    };
+    match by_name(remote_v, push_remote, resolve) {
+        Some(head)
+            if head.host.eq_ignore_ascii_case(&base.host)
+                && !head.owner.eq_ignore_ascii_case(&base.owner) =>
+        {
+            format!("{}:{branch}", head.owner)
+        }
+        _ => branch.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORK: &str = "origin\thttps://github.com/me/app.git (fetch)\n\
+                        origin\thttps://github.com/me/app.git (push)\n\
+                        upstream\thttps://github.com/acme/app.git (fetch)\n\
+                        upstream\thttps://github.com/acme/app.git (push)\n";
+
+    fn no_alias(_: &str) -> Option<String> {
+        None
+    }
+
+    fn picked(remote_v: &str, config: &str) -> Option<(String, String)> {
+        pick_with(remote_v, &RemoteChoice::parse(config), &no_alias)
+            .map(|remote| (remote.name, remote.github.slug()))
+    }
+
+    fn pair(name: &str, slug: &str) -> Option<(String, String)> {
+        Some((name.to_string(), slug.to_string()))
+    }
+
+    #[test]
+    fn origin_stays_the_default_until_a_remote_is_chosen() {
+        assert_eq!(picked(FORK, ""), pair("origin", "me/app"));
+        assert_eq!(
+            picked(FORK, "remote.upstream.gh-resolved\nbase\0"),
+            pair("upstream", "acme/app")
+        );
+        assert_eq!(
+            picked(FORK, "remote.origin.gh-resolved\nbase\0"),
+            pair("origin", "me/app")
+        );
+    }
+
+    #[test]
+    fn a_choice_named_by_repository_needs_a_remote_that_points_at_it() {
+        assert_eq!(
+            picked(FORK, "remote.origin.gh-resolved\nAcme/App\0"),
+            pair("upstream", "acme/app")
+        );
+        assert_eq!(
+            picked(FORK, "remote.origin.gh-resolved\nother/app\0"),
+            pair("origin", "me/app")
+        );
+    }
+
+    /// A chosen remote is held to the same host rule as any other, and a push
+    /// URL can no more be chosen than it can be the default.
+    #[test]
+    fn a_choice_cannot_select_an_untrusted_or_push_only_url() {
+        let lookalike = "origin\thttps://github.com/me/app.git (fetch)\n\
+                         evil\thttps://github.com.evil.example/acme/app.git (fetch)\n\
+                         evil\thttps://github.com/acme/app.git (push)\n";
+        assert_eq!(
+            picked(lookalike, "remote.evil.gh-resolved\nbase\0"),
+            pair("origin", "me/app")
+        );
+        assert_eq!(
+            picked(FORK, "remote.gone.gh-resolved\nbase\0"),
+            pair("origin", "me/app")
+        );
+    }
+
+    #[test]
+    fn a_dotted_remote_name_is_read_whole() {
+        assert_eq!(
+            RemoteChoice::parse("remote.my.fork.gh-resolved\nbase\0remote.x.url\nu\0broken\0"),
+            RemoteChoice(vec![("my.fork".to_string(), "base".to_string())])
+        );
+    }
+
+    #[test]
+    fn one_remote_is_no_choice() {
+        assert!(!has_a_choice(""));
+        assert!(!has_a_choice(
+            "origin\thttps://github.com/me/app.git (fetch)\n\
+             origin\thttps://github.com/me/app.git (push)\n"
+        ));
+        assert!(has_a_choice(FORK));
+    }
+
+    #[test]
+    fn the_options_mark_the_remote_in_use() {
+        let choice = RemoteChoice::parse("remote.upstream.gh-resolved\nbase\0");
+        let options = options(FORK, &choice, &no_alias);
+        let seen: Vec<(&str, &str, bool)> = options
+            .iter()
+            .map(|option| (option.name.as_str(), option.owner.as_str(), option.selected))
+            .collect();
+        assert_eq!(seen, [("origin", "me", false), ("upstream", "acme", true)]);
+    }
+
+    #[test]
+    fn two_remotes_of_one_repository_offer_nothing() {
+        let same = "origin\thttps://github.com/me/app.git (fetch)\n\
+                    ssh\tgit@github.com:Me/App.git (fetch)\n";
+        assert!(options(same, &RemoteChoice::default(), &no_alias).is_empty());
+        assert!(options("", &RemoteChoice::default(), &no_alias).is_empty());
+    }
+
+    #[test]
+    fn a_branch_on_the_fork_is_named_with_its_owner() {
+        let base = by_slug(FORK, "acme/app", &no_alias).expect("the parent is a remote");
+        let head = |push_remote: &str, base: &GitHubRepoRef| {
+            pull_request_head(FORK, base, "feat/x", push_remote, &no_alias)
+        };
+        assert_eq!(head("", &base), "me:feat/x");
+        assert_eq!(head("origin", &base), "me:feat/x");
+        assert_eq!(head("upstream", &base), "feat/x");
+        assert_eq!(head("gone", &base), "feat/x");
+        let fork = by_name(FORK, "origin", &no_alias).expect("the fork is a remote");
+        assert_eq!(head("origin", &fork), "feat/x");
+    }
+
+    /// `git switch -c topic upstream/main`, then `git push origin topic`: the
+    /// parent is the branch's configured remote, and the branch is on the fork.
+    #[test]
+    fn a_branch_started_from_the_parent_is_found_on_the_fork() {
+        let dir = crate::test_support::git_repo();
+        let root = dir.path();
+        let git = |args: &[&str]| crate::test_support::git_in(root, args);
+        git(&["remote", "add", "origin", "https://github.com/me/app.git"]);
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/acme/app.git",
+        ]);
+        git(&["commit", "--allow-empty", "-m", "base"]);
+        git(&["branch", "topic"]);
+        git(&["config", "branch.topic.remote", "upstream"]);
+        git(&["config", "branch.topic.merge", "refs/heads/main"]);
+        let path = root.to_str().unwrap();
+        let base = by_slug(FORK, "acme/app", &no_alias).expect("the parent is a remote");
+        let head = || crate::github::pull_request_head(path, &base, "topic").unwrap();
+        assert_eq!(head(), "topic");
+        git(&["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        assert_eq!(head(), "me:topic");
+        git(&["update-ref", "refs/remotes/upstream/topic", "HEAD"]);
+        assert_eq!(head(), "topic");
+    }
+
+    /// End to end through git: the setting `gh repo set-default` writes is what
+    /// every discovery reads.
+    #[test]
+    fn every_discovery_follows_the_recorded_remote() {
+        let dir = crate::test_support::git_repo();
+        let root = dir.path();
+        let git = |args: &[&str]| crate::test_support::git_in(root, args);
+        git(&["remote", "add", "origin", "https://github.com/me/app.git"]);
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/acme/app.git",
+        ]);
+        let path = root.to_str().unwrap();
+        let slug = || {
+            crate::github::discover_github_remote(path)
+                .unwrap()
+                .map(|remote| remote.slug())
+        };
+        assert_eq!(slug().as_deref(), Some("me/app"));
+        git(&["config", "remote.upstream.gh-resolved", "base"]);
+        assert_eq!(slug().as_deref(), Some("acme/app"));
+        let forge = crate::github::forge::discover_named_forge_remote(path)
+            .unwrap()
+            .expect("a forge remote");
+        assert_eq!(forge.remote_name, "upstream");
+        assert_eq!(
+            (forge.repo.owner, forge.repo.name),
+            ("acme".into(), "app".into())
+        );
+    }
+}

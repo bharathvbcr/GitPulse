@@ -2908,7 +2908,7 @@ tool_args! {
     struct PrSyncArgs {
         repo_path: String = repo_spec(),
         remote: Option<String> = path_spec(
-            "Optional Git remote name to fetch PR refs from (default: origin)",
+            "Optional Git remote name to fetch PR refs from (default: the remote pull requests are read from)",
         ),
         pr_numbers: Option<Vec<String>> = Spec::bytes_array(
             "Optional subset of pull request numbers as decimal strings to fetch",
@@ -8887,6 +8887,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .map_err(CommandError::into_message)?
                 .ok_or_else(|| "No GitHub remote configured".to_string())?;
             let head = crate::engine::git_reader::GitReader::current_branch(&a.repo_path)
+                .map_err(CommandError::into_message)?
+                .map(|branch| crate::github::pull_request_head(&a.repo_path, &remote, &branch))
+                .transpose()
                 .map_err(CommandError::into_message)?;
             let draft = a.draft.unwrap_or(false);
             let override_preflight = a.override_preflight.unwrap_or(false);

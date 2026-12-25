@@ -69,6 +69,7 @@ const LIST: Record<string, Row[]> = {
     ["cmd_github_trigger_workflow", "guard", 1, "own", "gh workflow run."],
     ["cmd_github_rerun_run", "guard", 1, "own", "gh run rerun."],
     ["cmd_github_cancel_run", "guard", 1, "own", "gh run cancel."],
+    ["cmd_github_set_default_remote", "guard", 1, "own", "gh repo set-default."],
     ["cmd_firebase_backends", "guard", 1, "either-way", "firebase, not git."],
     ["cmd_firebase_rollouts", "guard", 1, "either-way", "firebase, not git."],
     ["cmd_firebase_create_rollout", "guard", 1, "either-way", "firebase, not git."],
@@ -162,7 +163,7 @@ const LIST: Record<string, Row[]> = {
     ["guard", "guard_command", 1, "either-way", "gh, not git: a plan from the app's panel, from wl pr execute or from an agent's tool."],
   ],
   "github/pr_worktree.rs": [
-    ["open_pull_request_worktree", "plain_args", 1, "own", "git remote -v."],
+    ["open_pull_request_worktree", "plain_args", 2, "own", "git remote -v, then the git config read of the chosen remote."],
     ["update_in_worktree", "plain_args", 2, "own", "git fetch, then git merge --ff-only FETCH_HEAD."],
     ["fetch_staging", "plain_args", 1, "own", "git fetch."],
     ["view_pull_request", "plain_line", 1, "own", "gh pr view."],

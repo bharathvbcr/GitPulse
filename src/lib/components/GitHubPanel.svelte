@@ -30,7 +30,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
-  import { readGitHubContext } from "../ipc/githubContext";
+  import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
   import GitPullRequest from "@lucide/svelte/icons/git-pull-request";
   import ExternalLink from "@lucide/svelte/icons/external-link";
@@ -51,6 +51,7 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import GitHubRemotePicker from "./github/GitHubRemotePicker.svelte";
   import PrOrchestrationPanel from "./github/PrOrchestrationPanel.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
@@ -86,7 +87,7 @@
   } from "../github/runActions";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { formatReleaseDate } from "../ops/model";
-  import { pullRequestCreateUrl } from "../github/compareUrl";
+  import { compareHead, pullRequestCreateUrl } from "../github/compareUrl";
   import {
     checkoutPullRequestInPlace,
     describePrWorktree,
@@ -245,9 +246,12 @@
     pullRequestCreateUrl(
       ctx?.html_url ?? "",
       $repoStore.defaultBranch ?? "main",
-      $repoStore.currentBranch ?? "",
+      compareHead($repoStore.currentBranch ?? "", ctx?.remotes),
     ),
   );
+  let choosingRemote = $state(false);
+  /** Raised when another remote is chosen; a read begun before that is about the other repository. */
+  let remoteEpoch = 0;
   let loading = $state(false);
   /** A background refresh is out; kept apart from `loading` so it never spins or disables anything. */
   let quietRefreshing = false;
@@ -557,9 +561,11 @@
    * another's name.
    */
   async function pollRunsOnce(repo: string): Promise<boolean> {
+    const epoch = remoteEpoch;
     try {
       const report = await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
       if ($repoStore.currentPath !== repo) return false;
+      if (epoch !== remoteEpoch) return false;
       liveRuns = report;
       if (report.checked) {
         // Which runs just went red is the native observer's call, the one the
@@ -815,8 +821,10 @@
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
     if (prsPageLoading) return;
     quietRefreshing = true;
+    const epoch = remoteEpoch;
     try {
       const next = await readGitHubContext<GitHubContext>(repo, { force: false });
+      if (epoch !== remoteEpoch) return;
       // The glance's pull-request read is per repository, so it is recorded
       // even when the screen has moved on; a failed read is not recorded.
       notePullRequests(repo, next);
@@ -843,7 +851,7 @@
       velocityNow = Date.now();
       ctxCache.set(repo, next);
     } catch (err) {
-      if ($repoStore.currentPath === repo) {
+      if ($repoStore.currentPath === repo && epoch === remoteEpoch) {
         backgroundError = `Couldn't refresh GitHub in the background. ${formatError(err)}`;
       }
     } finally {
@@ -1227,6 +1235,46 @@
     }
   }
 
+  async function chooseRemote(name: string) {
+    const repo = $repoStore.currentPath;
+    if (!repo || choosingRemote) return;
+    choosingRemote = true;
+    actionError = null;
+    actionNotice = null;
+    try {
+      const result = await invoke<Guarded<string>>("cmd_github_set_default_remote", {
+        repoPath: repo,
+        name,
+      });
+      fileVerdict(result, repo);
+      remoteEpoch += 1;
+      invalidateGitHubContext(repo);
+      ctxCache.clear();
+      workflowsCache.clear();
+      if ($repoStore.currentPath !== repo) return;
+      // Nothing on screen is about the chosen repository, and a failed reload
+      // keeps what it finds: drop it first.
+      ctx = null;
+      workflows = null;
+      liveRuns = null;
+      prPageInflight?.cancel();
+      prState = "open";
+      prOverride = null;
+      prsPageLoading = false;
+      prsStateLoading = false;
+      prsPageError = null;
+      expandedPr = null;
+      pinnedPrNumber = null;
+      failureNotice = null;
+      creatingPr = false;
+      await reloadThenNotice(actionMessage(result, `Now using ${name}.`));
+    } catch (err: unknown) {
+      if ($repoStore.currentPath === repo) actionError = failure("switch to", name, err);
+    } finally {
+      choosingRemote = false;
+    }
+  }
+
   async function runCiLocally() {
     const repo = $repoStore.currentPath;
     if (!repo || ciRunning) return;
@@ -1269,6 +1317,11 @@
           <span class="text-meta text-textMuted font-mono truncate">{ctx.owner}/{ctx.repo}</span>
         {/if}
       {/if}
+      <GitHubRemotePicker
+        remotes={ctx?.remotes ?? []}
+        disabled={choosingRemote || loading}
+        onChoose={(name) => void chooseRemote(name)}
+      />
       <!-- How old what is on screen is. A listing carrying no timestamp reads
            as current however long it has been sitting there. -->
       {#if fetchedAgo}

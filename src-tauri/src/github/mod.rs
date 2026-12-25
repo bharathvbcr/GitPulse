@@ -19,6 +19,7 @@ pub mod pr_coordinator;
 pub mod pr_order;
 pub mod pr_preflight;
 pub mod pr_worktree;
+mod remote_choice;
 mod ssh_alias;
 pub use pr_coordinator::{
     fetch_check_run_logs_cached, CheckRunLogsReport, FailedCheckStep, PrCoordinator, PrGatePolicy,
@@ -27,6 +28,7 @@ pub use pr_coordinator::{
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) mod upstream;
 use outcome::RunOutcome;
+pub use remote_choice::GitHubRemoteOption;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -231,6 +233,10 @@ pub struct GitHubContext {
     /// shape change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The GitHub remotes to choose from. Absent unless the checkout has
+    /// remotes for more than one GitHub repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<GitHubRemoteOption>,
 }
 
 /// Just the workflow-run listing, for the live poll.
@@ -820,19 +826,132 @@ pub fn pick_github_remote(remote_v_output: &str) -> Option<GitHubRepoRef> {
 
 pub fn discover_github_remote(repo_path: &str) -> Result<Option<GitHubRepoRef>, CommandError> {
     let repo = validate_repo(repo_path)?;
-    let stdout = git_text(&repo, &["remote", "-v"])?;
-    Ok(pick_github_remote(&stdout))
+    Ok(find_named_github_remote(&repo)?.map(|named| named.github))
+}
+
+/// The GitHub remote every feature works with: the one chosen with
+/// `gh repo set-default`, else the default of [`pick_named_github_remote`].
+/// `repo` is already validated.
+pub(crate) fn find_named_github_remote(
+    repo: &Path,
+) -> Result<Option<NamedGitHubRemote>, CommandError> {
+    let (remote_v, choice) = remote_choice::read(repo)?;
+    Ok(remote_choice::pick(&remote_v, &choice))
+}
+
+/// The GitHub remotes a person can choose between; empty when there is nothing
+/// to choose.
+pub fn github_remote_options(repo_path: &str) -> Result<Vec<GitHubRemoteOption>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let (remote_v, choice) = remote_choice::read(&repo)?;
+    if !remote_choice::has_a_choice(&remote_v) {
+        return Ok(Vec::new());
+    }
+    Ok(remote_choice::options(
+        &remote_v,
+        &choice,
+        &ssh_alias::resolve_ssh_host,
+    ))
+}
+
+/// The remote of this checkout that points at `slug` (`owner/repo`): what a
+/// record linked to one repository needs, whichever remote is chosen.
+pub(crate) fn github_remote_by_slug(
+    repo_path: &str,
+    slug: &str,
+) -> Result<Option<GitHubRepoRef>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let remote_v = git_text(&repo, &["remote", "-v"])?;
+    Ok(remote_choice::by_slug(
+        &remote_v,
+        slug,
+        &ssh_alias::resolve_ssh_host,
+    ))
+}
+
+/// The line that makes the remote called `name` the one GitHub features use:
+/// gh's own setting, so gh in a terminal agrees.
+pub fn set_default_remote_argv(repo_path: &str, name: &str) -> Result<Vec<String>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let remote_v = git_text(&repo, &["remote", "-v"])?;
+    let github = remote_choice::by_name(&remote_v, name, &ssh_alias::resolve_ssh_host)
+        .ok_or_else(|| format!("{name:?} is not a GitHub remote of this repository"))?;
+    Ok(default_repo_argv(&github))
+}
+
+fn default_repo_argv(github: &GitHubRepoRef) -> Vec<String> {
+    vec![
+        "gh".to_string(),
+        "repo".to_string(),
+        "set-default".to_string(),
+        gh_repo_flag_value(github),
+    ]
+}
+
+/// Runs the line [`set_default_remote_argv`] built.
+pub fn set_default_remote(repo_path: &str, argv: &[String]) -> Result<String, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let refs: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    let stdout = run_command_in("gh", &refs, Duration::from_secs(60), Some(&repo))
+        .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+/// The `--head` of a pull request from `branch` into `base`: `owner:branch`
+/// when the branch is pushed to another owner's repository, as in a fork
+/// checkout whose chosen remote is the parent.
+pub fn pull_request_head(
+    repo_path: &str,
+    base: &GitHubRepoRef,
+    branch: &str,
+) -> Result<String, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let remote_v = git_text(&repo, &["remote", "-v"])?;
+    if !remote_choice::has_a_choice(&remote_v) {
+        return Ok(branch.to_string());
+    }
+    let refname = format!("refs/heads/{branch}");
+    let push_remote = git_text(
+        &repo,
+        &["for-each-ref", "--format=%(push:remotename)", &refname],
+    )?;
+    let mut push_remote = push_remote.trim();
+    if !push_remote.is_empty() && push_remote != "origin" {
+        // A branch started from `upstream/main` has the parent as its remote
+        // and is still pushed to the fork: where the branch was last seen
+        // decides then.
+        let configured = format!("refs/remotes/{push_remote}/{branch}");
+        let origin = format!("refs/remotes/origin/{branch}");
+        let seen = git_text(
+            &repo,
+            &["for-each-ref", "--format=%(refname)", &configured, &origin],
+        )?;
+        let has = |wanted: &str| seen.lines().any(|line| line.trim() == wanted);
+        if has(&origin) && !has(&configured) {
+            push_remote = "origin";
+        }
+    }
+    Ok(remote_choice::pull_request_head(
+        &remote_v,
+        base,
+        branch,
+        push_remote,
+        &ssh_alias::resolve_ssh_host,
+    ))
 }
 
 /// Read-only variant of [`discover_github_remote`] that accepts inert
-/// repositories (such as fresh CI checkouts) because it only runs `git remote -v`,
-/// and for an SSH host alias `ssh -G` with the person's own configuration.
+/// repositories (such as fresh CI checkouts) because it only runs `git remote -v`
+/// and a `git config` read, and for an SSH host alias `ssh -G` with the person's
+/// own configuration.
 pub fn discover_github_remote_git_safe(
     repo_path: &str,
 ) -> Result<Option<GitHubRepoRef>, CommandError> {
     let repo = validate_repo_git_safe(repo_path)?;
-    let stdout = git_text(&repo, &["remote", "-v"])?;
-    Ok(pick_github_remote(&stdout))
+    Ok(find_named_github_remote(&repo)?.map(|named| named.github))
 }
 
 #[derive(Debug, Deserialize)]
@@ -5458,7 +5577,12 @@ pub fn pr_action_argv(
                 .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
             let head =
                 head_branch.ok_or("A pull request is opened from a branch; HEAD is detached")?;
-            crate::engine::git_writer::validate_ref_name(head)
+            // `owner:branch` names a branch of a fork; no ref name holds a `:`.
+            let branch = match head.split_once(':') {
+                Some((owner, branch)) if is_valid_repo_component(owner) => branch,
+                _ => head,
+            };
+            crate::engine::git_writer::validate_ref_name(branch)
                 .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
             if head == base {
                 return Err(format!("The head and base branch are both {head}").into());
@@ -5927,6 +6051,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
+                remotes: Vec::new(),
             };
         }
         Err(e) => {
@@ -5953,6 +6078,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
+                remotes: Vec::new(),
             };
         }
     };
@@ -5981,6 +6107,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
+            remotes: Vec::new(),
         };
     }
 
@@ -6131,6 +6258,7 @@ fn assemble_github_context(
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,
+        remotes: Vec::new(),
     }
 }
 
@@ -6705,6 +6833,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_default_remote_is_set_with_the_repository_gh_expects() {
+        assert_eq!(
+            default_repo_argv(&acme()),
+            ["gh", "repo", "set-default", "acme/gitpulse"]
+        );
+        let ghes = GitHubRepoRef {
+            host: "acme.ghe.com".into(),
+            owner: "acme".into(),
+            name: "alpha".into(),
+        };
+        assert_eq!(default_repo_argv(&ghes)[3], "acme.ghe.com/acme/alpha");
+    }
+
     /// The empty host that used to be special-cased is covered by the
     /// component rule, and so is an owner-less or name-less path.
     #[test]
@@ -7180,6 +7322,17 @@ mod tests {
         assert!(pr_action_argv(&acme(), &comment, None)
             .unwrap_err()
             .contains("needs a body"));
+        // A fork's branch is named with its owner; nothing else gets a colon.
+        let from_fork = pr_action_argv(&acme(), &create("t", "main"), Some("me:main")).unwrap();
+        assert!(from_fork
+            .windows(2)
+            .any(|pair| pair == ["--head", "me:main"]));
+        for head in [":main", "a/b:main", "me:", "me:a:b", "-x:main"] {
+            assert!(
+                pr_action_argv(&acme(), &create("t", "main"), Some(head)).is_err(),
+                "{head}"
+            );
+        }
         let zero = PrAction::Review {
             number: 0,
             verdict: PrReviewVerdict::Approve,

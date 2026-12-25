@@ -12,33 +12,40 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
     // `load_github_context` shells out to `gh` (up to 45s per call), so it
     // must not occupy an async worker thread. A pool failure surfaces the
     // same degraded context a missing CLI would.
-    off_thread(move || Ok::<_, String>(load_github_context(&repo_path)).map_err(CommandError::from))
-        .await
-        .map_err(|e| e.message)
-        .unwrap_or_else(|e| GitHubContext {
-            available: false,
-            cli_present: false,
-            host: String::new(),
-            owner: String::new(),
-            repo: String::new(),
-            html_url: String::new(),
-            pull_requests: Vec::new(),
-            prs_truncated: false,
-            prs_end_cursor: None,
-            prs_total_count: None,
-            prs_error: None,
-            workflow_runs: Vec::new(),
-            runs_error: None,
-            runs_truncated: false,
-            error: Some(e),
-            issues: Vec::new(),
-            issues_error: None,
-            issues_truncated: false,
-            releases: Vec::new(),
-            releases_error: None,
-            releases_truncated: false,
-            warnings: Vec::new(),
-        })
+    off_thread(move || {
+        let mut context = load_github_context(&repo_path);
+        // Offered whatever the listings said: choosing the other remote is how
+        // a person leaves one that cannot be read. A failed read offers nothing.
+        context.remotes = crate::github::github_remote_options(&repo_path).unwrap_or_default();
+        Ok::<_, CommandError>(context)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| GitHubContext {
+        available: false,
+        cli_present: false,
+        host: String::new(),
+        owner: String::new(),
+        repo: String::new(),
+        html_url: String::new(),
+        pull_requests: Vec::new(),
+        prs_truncated: false,
+        prs_end_cursor: None,
+        prs_total_count: None,
+        prs_error: None,
+        workflow_runs: Vec::new(),
+        runs_error: None,
+        runs_truncated: false,
+        error: Some(e),
+        issues: Vec::new(),
+        issues_error: None,
+        issues_truncated: false,
+        releases: Vec::new(),
+        releases_error: None,
+        releases_truncated: false,
+        warnings: Vec::new(),
+        remotes: Vec::new(),
+    })
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
@@ -531,7 +538,9 @@ pub async fn cmd_github_pr_action(
                 crate::github::pr_edit_body_argv(&remote, *number, &patched)?
             }
             crate::github::PrAction::Create { .. } => {
-                let head = GitReader::current_branch(&repo_path)?;
+                let head = GitReader::current_branch(&repo_path)?
+                    .map(|branch| crate::github::pull_request_head(&repo_path, &remote, &branch))
+                    .transpose()?;
                 crate::github::pr_action_argv(&remote, &action, head.as_deref())?
             }
             _ => crate::github::pr_action_argv(&remote, &action, None)?,
@@ -579,6 +588,23 @@ pub async fn cmd_github_pr_action(
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::run_pr_action(&repo_path, &argv, stdin.as_deref())?;
         crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Makes the remote called `name` the one every GitHub feature uses, through
+/// `gh repo set-default`, so gh in a terminal works with the same repository.
+#[tauri::command(async)]
+pub async fn cmd_github_set_default_remote(
+    repo_path: String,
+    name: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = crate::github::set_default_remote_argv(&repo_path, &name)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::set_default_remote(&repo_path, &argv)?;
         Ok(Guarded { policy, output })
     })
     .await

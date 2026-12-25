@@ -12,10 +12,11 @@ pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
 
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::validate_repo;
 use crate::github::{
-    bounded_pr_page_size, is_github_host, outcome, ssh_alias, validate_gh_body, GitHubContext,
-    IssueInfo, PrState, PullRequestInfo, PullRequestPage, WorkflowRunInfo, PR_PAGE_DEFAULT_SIZE,
+    bounded_pr_page_size, is_github_host, outcome, remote_choice, ssh_alias, validate_gh_body,
+    GitHubContext, IssueInfo, PrState, PullRequestInfo, PullRequestPage, WorkflowRunInfo,
+    PR_PAGE_DEFAULT_SIZE,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -423,10 +424,39 @@ pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
 
 /// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
 pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
+    Ok(discover_named_forge_remote(repo_path)?.map(|named| named.repo))
+}
+
+/// [`discover_forge_remote`] with the name of the git remote it was read from.
+pub(crate) fn discover_named_forge_remote(
+    repo_path: &str,
+) -> Result<Option<NamedForgeRemote>, CommandError> {
     let repo = validate_repo(repo_path)?;
-    let stdout = git_text(&repo, &["remote", "-v"])?;
+    let (remote_v, choice) = remote_choice::read(&repo)?;
     let extra_hosts = configured_self_hosted_gitlab_hosts();
-    Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+    let picked = pick_forge_remote(&remote_v, &extra_hosts);
+    // On GitHub, the choice every GitHub feature follows decides which remote.
+    // It never moves a checkout off the GitLab or Bitbucket remote it is on.
+    match picked {
+        Some(named) if named.repo.kind == ForgeKind::GitHub => {
+            let chosen = remote_choice::pick(&remote_v, &choice)
+                .filter(|chosen| chosen.name != named.remote_name);
+            Ok(Some(match chosen {
+                Some(chosen) => NamedForgeRemote {
+                    remote_name: chosen.name,
+                    repo: ForgeRepoRef {
+                        kind: ForgeKind::GitHub,
+                        full_path: chosen.github.slug(),
+                        host: chosen.github.host.to_ascii_lowercase(),
+                        owner: chosen.github.owner,
+                        name: chosen.github.name,
+                    },
+                },
+                None => named,
+            }))
+        }
+        picked => Ok(picked),
+    }
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
@@ -458,6 +488,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 releases_error: None,
                 error: Some("Use GitHub provider for GitHub remotes".to_string()),
                 warnings: Vec::new(),
+                remotes: Vec::new(),
             };
         }
     };
@@ -525,6 +556,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         releases_error: None,
         error: top_error,
         warnings,
+        remotes: Vec::new(),
     }
 }
 

@@ -1164,6 +1164,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_trigger_workflow,
             cmd_github_rerun_run,
             cmd_github_cancel_run,
+            cmd_github_set_default_remote,
             cmd_ci_local,
             cmd_watch_repo,
             cmd_unwatch_repo,

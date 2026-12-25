@@ -748,6 +748,17 @@ export type PrAction =
   | { kind: "reply_thread"; number: number; thread_id: string; body: string }
   | { kind: "resolve_thread"; number: number; thread_id: string; resolved: boolean };
 
+/** Mirrors `GitHubRemoteOption` in src-tauri/src/github/remote_choice.rs. */
+export interface GitHubRemoteOption {
+  /** The git remote's name. */
+  name: string;
+  host: string;
+  owner: string;
+  repo: string;
+  /** The remote every GitHub feature uses now. */
+  selected: boolean;
+}
+
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`
  * grew `extends` resolution and could read it here, next to the base whose
@@ -770,4 +781,6 @@ export interface GitHubContext extends GitHubContextBase {
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
   issues_error?: string | null;
+  /** The remotes to choose from; absent unless they name two or more repositories. */
+  remotes?: GitHubRemoteOption[];
 }

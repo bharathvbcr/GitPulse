@@ -224,6 +224,7 @@
     "allow-cmd-git-identity",
     "allow-cmd-git-preflight",
     "allow-cmd-github-cancel-run",
+    "allow-cmd-github-set-default-remote",
     "allow-cmd-github-checkout-pr",
     "allow-cmd-github-code-scanning-alerts",
     "allow-cmd-github-context",
