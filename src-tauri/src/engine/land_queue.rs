@@ -78,6 +78,7 @@ pub const DEFAULT_SPECULATIVE_TRAIN_DEPTH: usize = 2;
 pub const MAX_SPECULATIVE_TRAIN_DEPTH: usize = 4;
 pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_TICKET_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_VERIFIED_TICKET_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Default wall-clock budget in milliseconds for DevMap merge-queue planning inside a landing lane.
 pub const DEFAULT_PLAN_BUDGET_MS: u64 = 2_000;
 /// Tauri event name emitted on Land Queue speculative merge-train transitions.
@@ -451,6 +452,14 @@ pub struct LandQueueConfig {
     pub speculative_lookahead: bool,
     /// Post-land stack restack policy (`off`, `suggest`, `auto`). Defaults to `suggest`.
     pub post_land_restack: PostLandRestackMode,
+    /// How long a land ticket outlives its last renewal. A held ticket is
+    /// renewed in the background, so this only bounds what a stuck holder keeps.
+    pub ticket_ttl: Duration,
+    /// How long a landing without scratch verification waits for its ticket.
+    pub ticket_wait_timeout: Duration,
+    /// How long a landing with scratch verification waits for its ticket: the
+    /// holder ahead of it may be running the repository's CI steps.
+    pub verified_ticket_wait_timeout: Duration,
 }
 
 impl Default for LandQueueConfig {
@@ -472,11 +481,22 @@ impl Default for LandQueueConfig {
             parallel_bisect_min_free_bytes: LOW_DISK_FLOOR,
             speculative_lookahead: false,
             post_land_restack: PostLandRestackMode::Suggest,
+            ticket_ttl: DEFAULT_TICKET_TTL,
+            ticket_wait_timeout: DEFAULT_TICKET_WAIT_TIMEOUT,
+            verified_ticket_wait_timeout: DEFAULT_VERIFIED_TICKET_WAIT_TIMEOUT,
         }
     }
 }
 
 impl LandQueueConfig {
+    fn ticket_wait(&self, verifies: bool) -> Duration {
+        if verifies {
+            self.verified_ticket_wait_timeout
+        } else {
+            self.ticket_wait_timeout
+        }
+    }
+
     /// Resolves the effective [`ScratchVerificationPolicy`] for `(repo, target_branch)`.
     ///
     /// Precedence:
@@ -2524,7 +2544,7 @@ impl LandQueueRegistry {
             LandRequest::new(&req.repo, &target_branch, &target_branch, &req.tree_oid);
         ticket_req.branch_wide_ticket = true;
         ticket_req.cancel = req.cancel.clone();
-        let ticket_guard = acquire_single_ticket(&req.repo, &key, &ticket_req)?;
+        let ticket_guard = acquire_single_ticket(&req.repo, &key, &ticket_req, &self.config)?;
 
         let pkg = read_proposal_by_ref(&req.repo, &req.proposal_ref)
             .map_err(|e| LandError::Failed {
@@ -4419,35 +4439,36 @@ impl LandQueueRegistry {
                 }
 
                 // Acquire per-batch hot-file FIFO ticket if any remaining item requests one.
-                let ticket_guard = match acquire_batch_ticket(&repo, key, &batch, &sub.indices) {
-                    Ok(guard) => guard,
-                    Err(LandError::Canceled) => {
-                        let mut canceled_any = false;
-                        sub.indices.retain(|&idx| {
-                            if batch[idx].is_canceled() {
-                                final_outcomes[idx] = Some(Err(LandError::Canceled));
-                                canceled_any = true;
-                                false
-                            } else {
-                                true
+                let ticket_guard =
+                    match acquire_batch_ticket(&repo, key, &batch, &sub.indices, &self.config) {
+                        Ok(guard) => guard,
+                        Err(LandError::Canceled) => {
+                            let mut canceled_any = false;
+                            sub.indices.retain(|&idx| {
+                                if batch[idx].is_canceled() {
+                                    final_outcomes[idx] = Some(Err(LandError::Canceled));
+                                    canceled_any = true;
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            if !canceled_any {
+                                for idx in sub.indices.drain(..) {
+                                    final_outcomes[idx] = Some(Err(LandError::Canceled));
+                                }
+                            } else if !sub.indices.is_empty() {
+                                pending.push_front(sub);
                             }
-                        });
-                        if !canceled_any {
+                            continue;
+                        }
+                        Err(err) => {
                             for idx in sub.indices.drain(..) {
-                                final_outcomes[idx] = Some(Err(LandError::Canceled));
+                                final_outcomes[idx] = Some(Err(err.clone()));
                             }
-                        } else if !sub.indices.is_empty() {
-                            pending.push_front(sub);
+                            continue;
                         }
-                        continue;
-                    }
-                    Err(err) => {
-                        for idx in sub.indices.drain(..) {
-                            final_outcomes[idx] = Some(Err(err.clone()));
-                        }
-                        continue;
-                    }
-                };
+                    };
 
                 let tip = match read_target_tip(&repo, &key.target_branch) {
                     Ok(tip) => tip,
@@ -5821,7 +5842,7 @@ impl LandQueueRegistry {
         #[cfg(test)]
         self.parallel_bisect_runs.fetch_add(1, Ordering::AcqRel);
 
-        let ticket_guard = match acquire_batch_ticket(repo, key, batch, members) {
+        let ticket_guard = match acquire_batch_ticket(repo, key, batch, members, &self.config) {
             Ok(guard) => guard,
             Err(LandError::Canceled) => {
                 let mut left_active = Vec::new();
@@ -10586,8 +10607,54 @@ pub struct LandTicketStore {
     db_path: PathBuf,
 }
 
-/// Held FIFO hot-file ticket guard. Automatically releases all held ticket rows
-/// on drop. Supports deadlock-free [`Self::upgrade`] (release-before-upgrade).
+/// Renews a held ticket until it is dropped. Scratch verification runs the
+/// repository's CI steps under the ticket, which takes longer than the TTL.
+struct TicketHeartbeat {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TicketHeartbeat {
+    /// `None` when the thread could not start: the ticket then lasts one TTL.
+    fn start(db_path: PathBuf, holder_id: String, ttl: Duration) -> Option<Self> {
+        let interval = (ttl / 3).max(Duration::from_millis(10));
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let renew = move || {
+            // Anything but a timeout means that the guard let go of `stop`.
+            while matches!(
+                stopped.recv_timeout(interval),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                if let Err(err) = renew_ticket_ttl(&db_path, &holder_id, ttl) {
+                    log::warn!(target: "land_queue", "a held land ticket was not renewed: {err}");
+                }
+            }
+        };
+        match crate::supervisor::spawn_one_of_many("land-ticket", "land-queue", renew) {
+            Ok(thread) => Some(Self {
+                stop: Some(stop),
+                thread: Some(thread),
+            }),
+            Err(err) => {
+                log::warn!(target: "land_queue", "a held land ticket will not be renewed: {err}");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for TicketHeartbeat {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Held FIFO hot-file ticket guard. Renews its tickets in the background while
+/// it is held, and automatically releases all held ticket rows on drop. Supports
+/// deadlock-free [`Self::upgrade`] (release-before-upgrade).
 pub struct LandTicketGuard {
     db_path: PathBuf,
     repo_key: String,
@@ -10596,6 +10663,7 @@ pub struct LandTicketGuard {
     keys: Vec<String>,
     branch_wide: bool,
     released: bool,
+    heartbeat: Option<TicketHeartbeat>,
 }
 
 impl LandTicketGuard {
@@ -10632,7 +10700,12 @@ impl LandTicketGuard {
         cancel: Option<&AtomicBool>,
     ) -> Result<(), LandError> {
         if self.covers(paths, branch_wide) {
-            return renew_ticket_ttl(&self.db_path, &self.holder_id, ttl);
+            // Ended before the renewal, so a last beat cannot put the old TTL back.
+            self.heartbeat = None;
+            let renewed = renew_ticket_ttl(&self.db_path, &self.holder_id, ttl);
+            // Still held when the renewal failed, so the next beat tries again.
+            self.start_heartbeat(ttl);
+            return renewed;
         }
         // Release-before-upgrade invariant: drop all held keys first so no
         // partial-hold cycle can ever form.
@@ -10660,12 +10733,17 @@ impl LandTicketGuard {
         Ok(())
     }
 
+    fn start_heartbeat(&mut self, ttl: Duration) {
+        self.heartbeat = TicketHeartbeat::start(self.db_path.clone(), self.holder_id.clone(), ttl);
+    }
+
     /// Releases all ticket rows owned by this guard immediately.
     pub fn release(&mut self) {
         if self.released {
             return;
         }
         self.released = true;
+        self.heartbeat = None;
         let _ = delete_holder_tickets(&self.db_path, &self.holder_id);
     }
 }
@@ -10804,8 +10882,13 @@ impl LandTicketStore {
             keys: sorted_keys.clone(),
             branch_wide: actual_branch_wide,
             released: false,
+            heartbeat: None,
         };
 
+        // Each look is a write transaction, so a long wait looks less often. A
+        // look also renews this waiter's own place, well within the TTL.
+        let mut pause = Duration::from_millis(5);
+        let longest_pause = (ttl / 3).clamp(pause, Duration::from_millis(100));
         loop {
             if is_canceled() {
                 guard.release();
@@ -10862,6 +10945,7 @@ impl LandTicketStore {
             })?;
 
             if all_head {
+                guard.start_heartbeat(ttl);
                 return Ok(guard);
             }
             if Instant::now() >= deadline {
@@ -10873,7 +10957,8 @@ impl LandTicketStore {
                     ),
                 });
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(longest_pause);
         }
     }
 }
@@ -10899,14 +10984,17 @@ fn acquire_batch_ticket(
     key: &LaneKey,
     batch: &[Arc<QueueEntry>],
     remaining: &[usize],
+    config: &LandQueueConfig,
 ) -> Result<Option<LandTicketGuard>, LandError> {
     let mut paths = Vec::new();
     let mut branch_wide = false;
+    let mut verifies = false;
     for &idx in remaining {
         let req = &batch[idx].req;
         if req.branch_wide_ticket {
             branch_wide = true;
         }
+        verifies |= req.verify_in_scratch;
         paths.extend(req.hot_files.iter().cloned());
     }
     if !branch_wide && paths.is_empty() {
@@ -10925,8 +11013,8 @@ fn acquire_batch_ticket(
         &key.target_branch,
         &paths,
         branch_wide,
-        DEFAULT_TICKET_TTL,
-        DEFAULT_TICKET_WAIT_TIMEOUT,
+        config.ticket_ttl,
+        config.ticket_wait(verifies),
         || remaining.iter().any(|&idx| batch[idx].is_canceled()),
     )?;
     Ok(Some(guard))
@@ -10936,6 +11024,7 @@ fn acquire_single_ticket(
     repo: &Path,
     key: &LaneKey,
     req: &LandRequest,
+    config: &LandQueueConfig,
 ) -> Result<Option<LandTicketGuard>, LandError> {
     if !req.branch_wide_ticket && req.hot_files.is_empty() {
         return Ok(None);
@@ -10946,8 +11035,8 @@ fn acquire_single_ticket(
         &key.target_branch,
         &req.hot_files,
         req.branch_wide_ticket,
-        DEFAULT_TICKET_TTL,
-        DEFAULT_TICKET_WAIT_TIMEOUT,
+        config.ticket_ttl,
+        config.ticket_wait(req.verify_in_scratch),
         req.cancel.as_deref(),
     )?;
     Ok(Some(guard))
@@ -12701,6 +12790,93 @@ mod tests {
             base,
             "target branch must not move when policy gate refuses"
         );
+    }
+
+    /// Scratch verification runs CI steps under the ticket. The ticket used to
+    /// expire under it, and the next process then landed alongside.
+    #[test]
+    fn a_held_ticket_outlives_its_ttl_until_it_is_released() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let store = LandTicketStore::for_repo(repo).unwrap();
+        let ttl = Duration::from_secs(2);
+        let ask = |timeout: Duration| {
+            store.acquire(repo, "main", &["hot.txt".into()], false, ttl, timeout, None)
+        };
+
+        let mut held = ask(Duration::from_secs(5)).unwrap();
+        let refused = ask(ttl * 3 / 2).err().expect("the ticket is still held");
+        assert!(refused.to_string().contains("timed out"), "{refused}");
+
+        // Covered already, so the same tickets stay and go on being renewed.
+        held.upgrade(&["hot.txt".into()], false, ttl, ttl, None)
+            .unwrap();
+        ask(ttl * 3 / 2)
+            .err()
+            .expect("the ticket is held after the upgrade");
+
+        held.release();
+        ask(Duration::from_secs(5)).expect("a released ticket is free");
+    }
+
+    #[test]
+    fn a_verified_landing_waits_for_the_ticket_longer_than_an_unverified_one() {
+        let defaults = LandQueueConfig::default();
+        assert_eq!(defaults.ticket_wait(false), DEFAULT_TICKET_WAIT_TIMEOUT);
+        assert_eq!(
+            defaults.ticket_wait(true),
+            DEFAULT_VERIFIED_TICKET_WAIT_TIMEOUT
+        );
+
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        // `main` is protected, so an unverified landing never asks for its ticket.
+        let target = "scratch/dev";
+        git(repo, &["branch", target, &base]);
+        let oid = make_branch_commit(repo, "waits", "hot.txt", "w\n", &base);
+        let store = LandTicketStore::for_repo(repo).unwrap();
+        let long = Duration::from_secs(60);
+        let mut held = store
+            .acquire(repo, target, &["hot.txt".into()], false, long, long, None)
+            .unwrap();
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                ticket_wait_timeout: Duration::ZERO,
+                verified_ticket_wait_timeout: long,
+                ..LandQueueConfig::default()
+            },
+            passing_scratch_verifier(),
+        ));
+        let mut request = app_request(repo, "waits", target, oid);
+        request.hot_files = vec!["hot.txt".into()];
+
+        let mut unverified = request.clone();
+        unverified.verify_in_scratch = false;
+        let refused = registry
+            .submit(unverified)
+            .expect_err("an unverified landing gives up first");
+        assert!(refused.to_string().contains("timed out"), "{refused}");
+
+        assert!(request.verify_in_scratch);
+        let landing = std::thread::spawn(move || registry.submit(request));
+        let conn = open_tickets_db(&store.db_path).unwrap();
+        assert!(
+            crate::test_support::wait_until(long, || {
+                let queued: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM land_tickets", [], |row| row.get(0))
+                    .unwrap();
+                queued == 2
+            }),
+            "the verified landing never queued behind the holder"
+        );
+        held.release();
+        landing
+            .join()
+            .unwrap()
+            .expect("lands once the ticket is free");
+        assert_eq!(git(repo, &["show", "scratch/dev:hot.txt"]), "w");
     }
 
     #[test]
