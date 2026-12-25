@@ -363,6 +363,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - A menu closes, or does not open, when Tasks, Agents or Fleet comes up over the page
   it belongs to. A terminal's menu could stand over the other page and paste into the
   hidden terminal.
+- A bash, zsh or fish prompt stands there once after a pane changes its width, also with
+  a text of several lines typed or pasted, on both terminal engines. Shell integration
+  must be on.
 - **A handoff no longer blocks its own launch.** After a claim was transferred to the
   agent being kicked off, `waylode_kickoff_agent` refused the launch because of that
   same claim, held as `run:<agent>`. The target's own claim no longer counts; any

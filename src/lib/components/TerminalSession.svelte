@@ -408,6 +408,7 @@
   import { createCellSizeWatch, proposeGrid, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { pinCellAdvance } from "../terminal/cellAdvance";
+  import { followPromptRepaints } from "../terminal/promptRepaint";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { giveUpRustEngine, rustTerminalRefusal, terminalPort } from "../terminal/rust/connection";
   import { diagnostics } from "../diagnostics/diagnostics";
@@ -1887,6 +1888,7 @@
       return true;
     });
     // After the handler of 133 above, which takes the sequence. The Rust engine does this itself.
+    if (created instanceof XTerm) followPromptRepaints(created);
     created.parser.registerOscHandler(7501, (payload) => {
       const parsed = parseOsc7501(payload);
       if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);
