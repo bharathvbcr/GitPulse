@@ -121,6 +121,19 @@ impl OperationAction {
     }
 }
 
+/// Why an operation is parked, when the control files say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PauseReason {
+    /// Files are conflicted.
+    Conflict,
+    /// A rebase stopped where its plan said `edit`: the commit is applied and
+    /// can be amended.
+    Edit,
+    /// An `exec` line of a rebase failed. Waylode plans none, but it meets
+    /// rebases that were started elsewhere.
+    ExecFailed,
+}
+
 /// A parked operation and everything the UI needs to describe and escape it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoOperation {
@@ -144,6 +157,9 @@ pub struct RepoOperation {
     pub conflicted_total: usize,
     /// Actions git will accept for this operation right now.
     pub available: Vec<OperationAction>,
+    /// Why it is parked; `None` when nothing recorded says.
+    #[serde(default)]
+    pub pause_reason: Option<PauseReason>,
     /// Probes that failed while assembling this report. A degraded field is
     /// never allowed to read as an honest empty one.
     #[serde(default)]
@@ -213,6 +229,7 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
     let incoming_ref = incoming_ref_for(repo, kind, &paths, &mut warnings);
     let (conflicted_paths, conflicted_total) = conflicted_files(repo, &mut warnings);
     let available = available_actions(kind, conflicted_total);
+    let pause_reason = pause_reason_for(kind, marker, conflicted_total, &mut warnings);
 
     Ok(Some(RepoOperation {
         kind,
@@ -223,6 +240,7 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         conflicted_paths,
         conflicted_total,
         available,
+        pause_reason,
         warnings,
     }))
 }
@@ -719,6 +737,34 @@ fn conflicted_files(repo: &Path, warnings: &mut Vec<String>) -> (Vec<String>, us
             ));
             (Vec::new(), 0)
         }
+    }
+}
+
+/// Why the operation is parked. Only the merge backend of a rebase records
+/// more than conflicts: its `done` ends with the step it stopped at. An `edit`
+/// that conflicted has no `amend` file, and one that was resolved is still a
+/// conflict to continue from, so the file is asked for as well.
+fn pause_reason_for(
+    kind: OperationKind,
+    marker: &Path,
+    conflicted_total: usize,
+    warnings: &mut Vec<String>,
+) -> Option<PauseReason> {
+    if conflicted_total > 0 {
+        return Some(PauseReason::Conflict);
+    }
+    if kind != OperationKind::Rebase {
+        return None;
+    }
+    let done = read_control(&marker.join("done"), warnings)?;
+    let last = done
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty() && !line.starts_with('#'))?;
+    match last.split_whitespace().next()? {
+        "edit" | "e" if marker.join("amend").exists() => Some(PauseReason::Edit),
+        "exec" | "x" => Some(PauseReason::ExecFailed),
+        _ => None,
     }
 }
 

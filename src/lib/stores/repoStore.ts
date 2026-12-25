@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { AgreedRestack, RestackRecord, StackRestack } from "../workbench/postLandRestack";
-import type { RebaseRangeCommit, RebaseStep } from "../rebase/planner";
+import type { RebaseOutcome, RebaseRangeCommit, RebaseStep } from "../rebase/planner";
 import type { CommitSignatureCheck } from "../pulse/types";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
 import { invoke, ipcErrorKind } from "../ipc/invoke";
@@ -1683,7 +1683,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       steps: RebaseStep[],
       updateRefs: boolean = false,
     ) =>
-      runMutating("rebase", ontoCommit, (path) =>
+      runMutating<RebaseOutcome>("rebase", ontoCommit, (path) =>
         invokeFn("cmd_rebase_interactive", {
           repoPath: path,
           ontoCommit,

@@ -104,14 +104,15 @@ pub use git_reader::{
 };
 pub use git_writer::{
     CommitSessionContext, GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary,
-    OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
+    OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind, RebaseOutcome,
+    RebaseOutcomeStatus, RebaseStep, ResetMode,
 };
 pub use provenance::{
     hydrate_trailer_session_notes, write_session_note, ProvenanceFreshness, SessionEpisodeNote,
     TrailerHydrationReport, VerificationNote,
 };
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};
-pub use repo_op::{OperationAction, OperationKind, RepoOperation};
+pub use repo_op::{OperationAction, OperationKind, PauseReason, RepoOperation};
 pub use stash::{StashAction, StashEntry};
 pub use submodules::{SubmoduleChange, SubmoduleInfo, SubmoduleList, SubmoduleState};
 pub use worktree::{

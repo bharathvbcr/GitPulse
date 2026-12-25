@@ -155,6 +155,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   drawn as Markdown, and its checklist items can be ticked: Waylode reads the description again first and refuses if
   it changed on GitHub.
 
+- **An interactive rebase can stop.** The rebase dialog has an **edit** step: the rebase
+  stops at that commit so you can amend it, and Overview offers to continue, skip or
+  abort. A conflict stops it too, where it used to undo the whole rebase. Git runs the
+  plan itself, so a stopped rebase survives a restart and a terminal can finish it.
+  New messages for later commits are kept, and stacked branches move only at the end.
+  Moving stacked branches this way needs Git 2.38 or newer.
+
 ### Changed
 
 - The runners panel says that its AWS option needs a separate `gitpulse-cloud`
