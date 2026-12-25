@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::conflict_resolver::{resolve_conflict_file_within, DevMapFallbackBudget};
 use crate::engine::git_cli::{
-    git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
+    git_captured, git_spawn_quarantined_streaming, git_supports, resolve_git_common_dir,
+    without_lazy_fetch, MERGE_TREE_STDIN_ANSWERS,
 };
 use crate::engine::git_writer::{
     apply_provenance_trailers, apply_provenance_trailers_with_enabled, is_full_oid,
@@ -52,8 +53,8 @@ use crate::engine::merge_tree::{
     IntegrateFailure, ScratchReport, DEFAULT_SCRATCH_POOL_CAPACITY,
 };
 use crate::engine::object_quarantine::{
-    parse_merge_tree_output, refuse_partial_clone, MergeOutcome, ObjectQuarantine, QuarantineError,
-    MAX_STREAM_RESPAWNS,
+    parse_merge_tree_output, refuse_partial_clone, render_path, MergeOutcome, ObjectQuarantine,
+    QuarantineError, MAX_STREAM_RESPAWNS,
 };
 use crate::engine::process::{BoundedRun, StreamingChild, DEFAULT_TIMEOUT};
 use crate::engine::provenance::{
@@ -9834,6 +9835,8 @@ struct QuarantineSession {
     deadline: Instant,
     stream: Option<QuarantinedMergeStream>,
     respawns: usize,
+    /// One process per merge: this git takes no `--stdin`, or holds its answers
+    /// back until the input ends ([`MERGE_TREE_STDIN_ANSWERS`]).
     single_shot: bool,
     gix: Option<QuarantineGix>,
 }
@@ -9894,7 +9897,7 @@ impl QuarantineSession {
             deadline,
             stream: None,
             respawns: 0,
-            single_shot: false,
+            single_shot: !git_supports(MERGE_TREE_STDIN_ANSWERS),
             gix,
         })
     }
@@ -10096,14 +10099,27 @@ impl QuarantineSession {
 
     fn merge_tree(&mut self, ours: &str, theirs: &str) -> Result<MergeOutcome, LandError> {
         if self.single_shot {
-            return self
-                .quarantine
-                .merge_tree(&self.repo, ours, theirs, self.deadline)
-                .map_err(|e| LandError::Failed {
-                    message: e.to_string(),
-                });
+            return self.merge_tree_alone(ours, theirs);
         }
         without_lazy_fetch(|| self.merge_tree_streamed(ours, theirs))
+    }
+
+    /// One merge in a process of its own, with the verdict the stream gives: a
+    /// conflict that names no file is a conflict, not a failure.
+    fn merge_tree_alone(&self, ours: &str, theirs: &str) -> Result<MergeOutcome, LandError> {
+        match self
+            .quarantine
+            .merge_tree(&self.repo, ours, theirs, self.deadline)
+        {
+            Err(QuarantineError::UnnamedConflict { tree }) => Ok(MergeOutcome::Conflicted {
+                tree,
+                paths: Vec::new(),
+                paths_total: 0,
+            }),
+            answer => answer.map_err(|e| LandError::Failed {
+                message: e.to_string(),
+            }),
+        }
     }
 
     /// One `git merge-tree` answers every merge of the session. It holds a
@@ -10236,12 +10252,7 @@ impl QuarantineSession {
             )
         {
             self.single_shot = true;
-            return self
-                .quarantine
-                .merge_tree(&self.repo, ours, theirs, self.deadline)
-                .map_err(|e| LandError::Failed {
-                    message: e.to_string(),
-                });
+            return self.merge_tree_alone(ours, theirs);
         }
         self.respawns += 1;
         let msg = if !stderr_text.is_empty() {
@@ -10417,7 +10428,7 @@ fn read_quarantine_stream_record(
         }
         paths_total += 1;
         if paths.len() < crate::engine::object_quarantine::MAX_CONFLICT_PATHS {
-            paths.push(String::from_utf8_lossy(&field).into_owned());
+            paths.push(render_path(&field));
         }
     }
 
@@ -23062,7 +23073,9 @@ exit 0
                 let stream = session.stream.as_ref().expect("the stream stays open");
                 stream.child.id()
             };
-            let first = process(&session);
+            // One process per merge where git holds a stream's answers back.
+            let streams = git_supports(MERGE_TREE_STDIN_ANSWERS);
+            let first = streams.then(|| process(&session));
             let MergeOutcome::Clean { tree } = merged else {
                 panic!("expected a clean merge, got {merged:?}");
             };
@@ -23086,8 +23099,96 @@ exit 0
                 ),
                 "the same stream reads the commit just written"
             );
-            assert_eq!(process(&session), first, "one process did every merge");
+            assert_eq!(
+                streams.then(|| process(&session)),
+                first,
+                "one process did every merge"
+            );
+            assert_eq!(session.stream.is_some(), streams);
         });
+    }
+
+    /// Git before 2.49 gives a `merge-tree --stdin` no answer until its input
+    /// ends, so a landing that waited for each one ran to its deadline and
+    /// landed nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_landing_merges_with_a_git_that_holds_its_answers_back() {
+        use crate::engine::process::{leak_gate, with_gate_for_test, SpawnGate};
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let one = make_branch_commit(repo, "held-one", "one.txt", "one\n", &base);
+        let two = make_branch_commit(repo, "held-two", "two.txt", "two\n", &base);
+        let clash = make_branch_commit(repo, "held-clash", "one.txt", "other\n", &base);
+        let odd = ["mine\n", "yours\n"].map(|text| {
+            make_branch_commit(
+                repo,
+                &format!("odd-{}", text.trim()),
+                "a\\b.txt",
+                text,
+                &base,
+            )
+        });
+        // One side splits a folder, the other adds to it: a conflict that names
+        // no file.
+        std::fs::create_dir_all(repo.join("old")).unwrap();
+        for name in ["one", "two"] {
+            let text = format!("{name} first\n{name} second\n{name} third\n");
+            std::fs::write(repo.join("old").join(name), text).unwrap();
+        }
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "a folder of two files"]);
+        git(repo, &["checkout", "-q", "-b", "held-adds"]);
+        std::fs::write(repo.join("old/new"), "new\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "add to the folder"]);
+        let adds = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "-q", "-b", "held-splits", "HEAD~1"]);
+        for (from, to) in [("old/one", "left"), ("old/two", "right")] {
+            std::fs::create_dir_all(repo.join(to)).unwrap();
+            git(repo, &["mv", from, to]);
+        }
+        git(repo, &["commit", "-q", "-m", "split the folder"]);
+        let splits = git(repo, &["rev-parse", "HEAD"]);
+        crate::engine::git_cli::with_git_that_holds_merge_answers(|| {
+            with_gate_for_test(leak_gate(SpawnGate::new(1)), || {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let mut session = QuarantineSession::open(repo, deadline).unwrap();
+                let MergeOutcome::Clean { tree } = session.merge_tree(&one, &two).unwrap() else {
+                    panic!("one and two change different files");
+                };
+                let tip = session
+                    .commit_tree(&tree, &one, Some(&two), "both")
+                    .expect("commit_tree");
+                let MergeOutcome::Conflicted { paths, .. } =
+                    session.merge_tree(&tip, &clash).unwrap()
+                else {
+                    panic!("both changed one.txt");
+                };
+                assert_eq!(paths, ["one.txt"]);
+                let MergeOutcome::Conflicted { paths, .. } =
+                    session.merge_tree(&odd[0], &odd[1]).unwrap()
+                else {
+                    panic!("both added the file");
+                };
+                assert_eq!(paths, ["a\\\\b.txt"], "a backslash is doubled");
+                let unnamed = session.merge_tree(&splits, &adds).unwrap();
+                assert!(
+                    matches!(&unnamed, MergeOutcome::Conflicted { paths, .. } if paths.is_empty()),
+                    "{unnamed:?}"
+                );
+                assert!(session.stream.is_none());
+            });
+        });
+        // This machine's git says the same, in its stream if it has one.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut session = QuarantineSession::open(repo, deadline).unwrap();
+        let MergeOutcome::Conflicted { paths, .. } = session.merge_tree(&odd[0], &odd[1]).unwrap()
+        else {
+            panic!("both added the file");
+        };
+        assert_eq!(paths, ["a\\\\b.txt"]);
     }
 
     /// The open merge stream takes a slot again before each merge: with the

@@ -313,6 +313,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   a Mermaid diagram's stylesheet, a mod's CSS and inline styles in the HTML
   preview. The style policy now ships as written; scripts are still restricted.
 - **A file linked from a Markdown note opens in the pane that shows the note.** In the terminal dock's file pane the click changed the Code page instead, and the pane stayed where it was. A link to a line (`#L12`) opens at that line, a link to a folder or a missing file says so, and the notes listed as linking here can be clicked.
+- **Landing branches, predicting merges and the pre-push check work with Git
+  2.39 to 2.48.** Those versions hold back the answers Waylode waited for, so each
+  of these ran until its time limit and then failed. Waylode now starts one Git
+  process for each merge there. Git 2.49 or newer still does them all in one.
 - One unreadable line in the old terminal session list no longer keeps every new session from being saved, and Waylode tells you when it can't open the list.
 - On Linux your own Git hooks no longer stop after you log out in a repository where Waylode's pre-push check is installed. For a check installed by an earlier build, Waylode brings them back when it starts; run `waylode-hook install-pre-push` once more to keep them through every logout. Where they can't be found any more, Waylode says so and how to set them again.
 - Settings no longer offers to apply an update in place, except on the headless Linux suite; everywhere else it links to the release page.

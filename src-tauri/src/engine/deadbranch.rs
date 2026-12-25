@@ -2542,6 +2542,17 @@ mod tests {
         });
     }
 
+    /// One stream for them all, or one process each where git holds a stream's
+    /// answers back.
+    fn merge_processes_for(branches: usize) -> usize {
+        use crate::engine::git_cli::{git_supports, MERGE_TREE_STDIN_ANSWERS};
+        if git_supports(MERGE_TREE_STDIN_ANSWERS) {
+            1
+        } else {
+            branches
+        }
+    }
+
     /// Fifty squash-merged branches: one worktree listing and a constant
     /// number of default-branch resolutions for the whole clean, and no
     /// per-branch fan-out beyond the merge-tree that picks `-d`/`-D` and the
@@ -2600,7 +2611,8 @@ mod tests {
             default_symrefs, 0,
             "the symref is read in-process: {used:#?}"
         );
-        assert_eq!(merge_trees, 1, "single merge-tree stream: {used:#?}");
+        let merges = merge_processes_for(BRANCHES);
+        assert_eq!(merge_trees, merges, "merge-tree processes: {used:#?}");
         assert_eq!(deletes, BRANCHES);
         // 16 plus the two `git config` reads that tell a partial clone once
         // for the whole scan (a merge there would make git fetch blobs), plus
@@ -2613,7 +2625,7 @@ mod tests {
         // ledger and spawn nothing. Without it this clean spawned 71.
         const CONSTANT: usize = 24;
         assert!(
-            used.len() <= BRANCHES + CONSTANT,
+            used.len() < BRANCHES + CONSTANT + merges,
             "{} spawns for {BRANCHES} branches: {used:#?}",
             used.len()
         );
@@ -2656,8 +2668,9 @@ mod tests {
             .iter()
             .all(|v| matches!(v, TreeMerge::Merged)));
         assert_eq!(
-            merge_trees, 1,
-            "expected 1 merge-tree stream spawn for 20 branches: {used:#?}"
+            merge_trees,
+            merge_processes_for(BRANCHES),
+            "merge-tree processes for 20 branches: {used:#?}"
         );
     }
 
