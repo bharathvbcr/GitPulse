@@ -266,6 +266,35 @@ describe("maviStore", () => {
     expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["notice"]);
   });
 
+  it("shows a thread's first replay all at once, not a line at a time", async () => {
+    const store = await freshStore();
+    const record = { target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" } as const;
+    let key = "";
+    let seen: number[] = [];
+    // Each line, as it is read, notes how much of the thread the page has so far.
+    const lines = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        seq: i + 1,
+        get line() {
+          key ||= store.records[0]!.key;
+          seen.push(store.timelines[key]?.items.length ?? 0);
+          return line({ type: "mavi_user", text: `m${i}`, turn: i + 1 });
+        },
+      }));
+    host.replays.set("s1", { entries: lines(4) });
+    await store.create(record);
+    expect(seen).toEqual([0, 0, 0, 0]);
+    expect(store.timelines[key]!.items).toHaveLength(4);
+
+    // A resumed conversation is built again from the new session's replay.
+    host.status!(summary("s1", { phase: "ended", conversation_id: "c-1" }));
+    seen = [];
+    host.replays.set("s2", { entries: lines(3) });
+    await store.resume(key);
+    expect(seen).toEqual([0, 0, 0]);
+    expect(store.timelines[key]!.items).toHaveLength(3);
+  });
+
   it("adopts a terminal's conversation under its first prompt's title, and reuses the thread it came from", async () => {
     const store = await freshStore();
     host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "Refactor the parser", turn: 1 }) }] });

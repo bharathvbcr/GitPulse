@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { applyAll, applyLine, continueInNewSession, emptyThread, MAX_ITEMS, openApprovals } from "./reduce";
+import { applyAll, applyLine, carryScratch, continueInNewSession, emptyThread, MAX_ITEMS, openApprovals } from "./reduce";
 import { toRows, summarize } from "./rows";
 import { allTurnTotals, collectChanges, hunksFromInput, describeCode } from "./changes";
 import type { ThreadState, ToolItem } from "./types";
@@ -437,6 +437,24 @@ describe("mavi_user attachments", () => {
         sizeBytes: null,
       },
     ]);
+  });
+});
+
+describe("carryScratch", () => {
+  const event = (value: unknown) => JSON.stringify({ type: "stream_event", event: value });
+  const delta = (text: string) => event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+
+  it("lets a copy go on with a message under way, leaving the original as it was", () => {
+    const state = applyAll(emptyThread(), [
+      event({ type: "message_start", message: { id: "m1" } }),
+      event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "hello " } }),
+    ]);
+    const copy = structuredClone(state);
+    carryScratch(state, copy);
+    applyAll(copy, [delta("copy"), event({ type: "message_start", message: { id: "m2" } })]);
+    applyLine(state, delta("original"));
+    expect(copy.items).toMatchObject([{ text: "hello copy" }]);
+    expect(state.items).toMatchObject([{ text: "hello original" }]);
   });
 });
 
