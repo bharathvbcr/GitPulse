@@ -6163,10 +6163,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       async function runPromptAndPage() {
         const { results, check, stopped } = createChecks();
         const app = document.querySelector("#app");
-        let appRoot = null, rootStyle = null;
+        let appRoot = null, rootStyle = null, dockBefore = null;
         try {
           const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return !!predicate(); };
+          const { get } = await import("svelte/store");
           // An earlier block can leave the dock at the side and the page narrow: the pane has to start wider than the prompt.
+          dockBefore = get(interfaceStore).terminalDockPosition;
           interfaceStore.setTerminalDockPosition("bottom");
           appRoot = document.querySelector(".h-screen");
           rootStyle = { maxWidth: appRoot.style.maxWidth, width: appRoot.style.width };
@@ -6250,6 +6252,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           app.style.width = app.style.display = "";
           if (appRoot) { appRoot.style.maxWidth = rootStyle.maxWidth; appRoot.style.width = rootStyle.width; }
           app.removeAttribute("data-popover-page");
+          if (dockBefore) interfaceStore.setTerminalDockPosition(dockBefore);
         }
         return results;
       }
