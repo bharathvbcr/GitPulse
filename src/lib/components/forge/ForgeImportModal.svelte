@@ -31,6 +31,7 @@
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
+  import { guardedDismiss, modalDismiss } from "../modalGuard";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
@@ -226,10 +227,16 @@
       busy = false;
     }
   }
+
+  const dismiss = modalDismiss(() => guardedDismiss(busy, onClose));
 </script>
 
 {#if isOpen}
   <div
+    role="presentation"
+    onpointerdown={dismiss.onpointerdown}
+    onclick={dismiss.onclick}
+    onkeydown={dismiss.onkeydown}
     class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
     style:z-index={LAYERS.MODAL}
     in:fade={backdropFade()}
@@ -239,6 +246,7 @@
       use:trapFocus
       role="dialog"
       aria-modal="true"
+      tabindex="-1"
       aria-labelledby="forge-import-modal-title"
       class="gp-card w-full max-w-3xl max-h-[85vh] flex flex-col bg-surface shadow-float overflow-hidden"
       in:scale={cardScale()}

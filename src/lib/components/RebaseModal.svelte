@@ -15,6 +15,7 @@
   import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, autosquashRebasePlan, type PlannerAction, type RebaseStep } from "../rebase/planner";
   import Checkbox from "./Checkbox.svelte";
   import { trapFocus } from "../ui/focusTrap";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
@@ -300,7 +301,7 @@
     aria-labelledby="rebase-modal-title"
     tabindex="-1"
     onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
+    onkeydown={(e) => isDialogEscape(e) && requestClose()}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
     class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
