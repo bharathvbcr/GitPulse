@@ -1717,6 +1717,45 @@ fn a_restore_over_a_clean_tree_is_undone() {
     assert_eq!(read(root, "tracked.txt"), "committed since\n");
 }
 
+/// Once unstaged, what the restore wrote is untracked and in the way of what the
+/// snapshot kept: at its path, or as a file where it needs a folder. Git would
+/// stop over that with the tracked files already changed.
+#[test]
+fn an_undo_refuses_an_untracked_file_where_the_snapshot_kept_one() {
+    for (kept, restored_file) in [("new.txt", "new.txt"), ("d/inner", "d")] {
+        let dir = init();
+        let root = dir.path();
+        let rig = rig(2_000_000);
+        std::fs::write(root.join(restored_file), "turn one\n").unwrap();
+        let checkpoint_ref = take(&dir, &rig.cfg).ref_name.unwrap();
+        std::fs::remove_file(root.join(restored_file)).unwrap();
+        std::fs::create_dir_all(root.join(kept).parent().unwrap()).unwrap();
+        std::fs::write(root.join(kept), "turn two\n").unwrap();
+        std::fs::write(root.join("tracked.txt"), "edited\n").unwrap();
+
+        let restored = restore_turn_checkpoint(root, root, &checkpoint_ref, true).unwrap();
+        git_ok(root, &["reset", "-q"]);
+        let text = root.to_str().unwrap();
+        let mut plan = GitWriter::prepare_op_undo(text, restored.op_snapshot_seq).unwrap();
+        plan.confirm_dirty = true;
+        let error = GitWriter::undo_op_snapshot_with_gate(text, &plan, &mut |_| Ok(()))
+            .unwrap_err()
+            .into_message();
+        assert!(
+            error.contains(&format!("include {restored_file}, and an untracked file")),
+            "{error}"
+        );
+        assert!(error.ends_with("Nothing was changed."), "{error}");
+        assert_eq!(read(root, restored_file), "turn one\n");
+        assert_eq!(read(root, "tracked.txt"), "base\n");
+
+        std::fs::remove_file(root.join(restored_file)).unwrap();
+        undo(root, restored.op_snapshot_seq);
+        assert_eq!(read(root, kept), "turn two\n");
+        assert_eq!(read(root, "tracked.txt"), "edited\n");
+    }
+}
+
 /// What a checkpoint would not take, the undo snapshot does not either.
 #[test]
 fn restore_refuses_what_the_snapshot_cannot_hold() {

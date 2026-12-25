@@ -175,26 +175,39 @@ fn transact(
     ))
 }
 
-/// The files `stash` brings that are not in `commit` and are in the working
-/// tree untracked, so that applying it there would be refused.
+/// What is in the working tree untracked where `stash` brings files that are not
+/// in `commit`, so that applying it there would be refused. The untracked files
+/// a stash keeps are in its third parent, when it has one.
 fn in_the_stashs_way(repo: &Path, commit: &str, stash: &str) -> Result<Vec<String>, CommandError> {
-    let added = git_text(
-        repo,
-        &[
-            "diff",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--diff-filter=A",
-            commit,
-            stash,
-        ],
-    )?;
-    let there: Vec<String> = added
-        .split('\0')
-        .filter(|path| !path.is_empty() && std::fs::symlink_metadata(repo.join(path)).is_ok())
-        .map(|path| format!(":(literal){path}"))
-        .collect();
+    let untracked = format!("{stash}^3");
+    let mut brings = vec![stash];
+    if git_captured(repo, &["rev-parse", "--verify", "-q", &untracked])?.success {
+        brings.push(&untracked);
+    }
+    let mut there = Vec::new();
+    for tree in brings {
+        let added = git_text(
+            repo,
+            &[
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--diff-filter=A",
+                commit,
+                tree,
+            ],
+        )?;
+        there.extend(
+            added
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .filter_map(|path| at_or_above(repo, path))
+                .map(|path| format!(":(literal){path}")),
+        );
+    }
+    there.sort_unstable();
+    there.dedup();
     untracked_among(repo, &there, &[])
 }
 
