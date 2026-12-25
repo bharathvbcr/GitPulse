@@ -3,7 +3,8 @@
 
 <script lang="ts">
   import { describeTerminalEngines, terminalEngineStatus } from "../terminal/engineStatus";
-  import { Check, RotateCcw } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { hostPlatform } from "../stores/platformStore";

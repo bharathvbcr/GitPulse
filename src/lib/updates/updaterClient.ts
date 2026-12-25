@@ -59,6 +59,7 @@ export interface UpdaterChannelStatus {
   ptyd_preserves_terminals: boolean;
   install_kind: InstallKind;
   self_swap_supported: boolean;
+  /** Absent, never null, when nothing is staged (`skip_serializing_if`). */
   staged_version?: string;
 }
 
@@ -103,6 +104,7 @@ export interface ApplySwapOutcome {
   install_target: string;
   backup_path: string;
   gatekeeper_preserved: boolean;
+  /** Present only for a Windows installer swap. */
   windows_metadata?: WindowsInstallerMetadata;
   ptyd_preserves_terminals: boolean;
 }

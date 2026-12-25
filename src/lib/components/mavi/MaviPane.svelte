@@ -23,23 +23,21 @@
    * (`MaviView`), which points them at the focused pane.
    */
   import { onMount, tick, type Snippet } from "svelte";
-  import {
-    ArrowRightLeft,
-    Columns2,
-    Laptop,
-    MessagesSquare,
-    PanelLeftClose,
-    PanelLeftOpen,
-    PanelRightOpen,
-    Paperclip,
-    Play,
-    RotateCcw,
-    Server,
-    Sparkles,
-    Square,
-    SquareTerminal,
-    X,
-  } from "@lucide/svelte";
+  import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
+  import Columns2 from "@lucide/svelte/icons/columns-2";
+  import Laptop from "@lucide/svelte/icons/laptop";
+  import MessagesSquare from "@lucide/svelte/icons/messages-square";
+  import PanelLeftClose from "@lucide/svelte/icons/panel-left-close";
+  import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
+  import PanelRightOpen from "@lucide/svelte/icons/panel-right-open";
+  import Paperclip from "@lucide/svelte/icons/paperclip";
+  import Play from "@lucide/svelte/icons/play";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Server from "@lucide/svelte/icons/server";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import Square from "@lucide/svelte/icons/square";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import X from "@lucide/svelte/icons/x";
   import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";

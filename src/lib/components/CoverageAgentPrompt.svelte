@@ -3,7 +3,11 @@
 
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { Check, Clipboard, LoaderCircle, Terminal, RefreshCw } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import { formatCoverageAgentPrompt, type CoverageExclusionNotice, type CoverageAgentFocus } from "../coverage/report";
   import type { CoverageReport } from "../coverage/types";
   import { copyText } from "../desktop/clipboard";

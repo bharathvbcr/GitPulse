@@ -7,14 +7,12 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import {
-    AlertTriangle,
-    CheckCircle2,
-    ChevronRight,
-    GitBranch,
-    Tag,
-    Trash2,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import Tag from "@lucide/svelte/icons/tag";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { askConfirm } from "../stores/modalStore";
   import { offerBranchUndo } from "../repos/branchUndo";

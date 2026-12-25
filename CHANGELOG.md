@@ -260,6 +260,44 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the plan then names what it ignores. An approval holds for exactly one plan,
   named by its whole hash.
 
+- **Panels stop redoing work on every keystroke and status poll.** The repository
+  store publishes on every commit-message keystroke and every ~6 s status poll,
+  and the interface store on every preference write. Effects that read one field
+  of either re-ran on each of those: GitHub reloaded its pull-request triage and
+  merge order and restarted its refresh timers, an open pull request reloaded and
+  reset its Files tab, the commit graph repainted and re-requested its rows, the
+  task board re-registered and re-fetched its catalog, and the terminal dock and
+  sessions re-ran their hosting effects. Each now reacts only to the fields it
+  uses. An open pull request still picks up new CI results: it reloads in place
+  when its row in the list changes.
+
+- **Icons load one module each.** Every file that used an icon imported the whole
+  `@lucide/svelte` package, so tests, the dev server and the build processed all
+  ~1,700 icon components. The shipped bundle is the same size; a build now
+  processes 1,809 modules instead of 5,970 (15.2 s to 13.0 s here), and component
+  tests run about twice as fast.
+
+- **The Code and History views load in idle time after the first paint**, so the
+  first switch to either does not wait for its code.
+
+- **Fewer git processes for reviews, rebases and conflicts.** Review landing checks
+  attempt tips in process and then in one `rev-list`; the rebase preflight accepts
+  listed commit ids without a `rev-parse` per step; and the conflict editor reads a
+  file's sides in two `cat-file` batches instead of up to six processes. The ledger
+  prepares its per-row statements once per connection.
+
+- **Desktop commands that wait on disk, a process or a dialog run on the blocking
+  pool.** The folder picker, open/reveal in the file manager, the repository-root
+  lookup, daemon status, the diagnostic log tail, the trusted-repository list and the
+  macOS permission checks ran on the async workers every other command shares;
+  an open folder dialog held one for as long as it was open.
+
+- **Development builds optimize dependencies (`opt-level = 1`).** Tests that lean on
+  SQLite, tree-sitter or gix run about 3× faster (the ledger tests 190 s to 61 s);
+  an edit still rebuilds the app crate unoptimized, in the same time. A cold
+  dependency build takes about 6 minutes longer, once per lockfile or toolchain
+  change.
+
 ### Fixed
 
 - **Styles added at run time show in release builds.** Tauri added a nonce to the
@@ -400,6 +438,27 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Lee"; label and severity filters ignore case and accents. The archive no longer sends
   stopwords to the store, which made "crash in the login" demand words starting "in" and
   "the", and it finds "dependency" for "dependencies".
+
+- **The nightly benchmark job finishes inside its time limit again.** It
+  built each benchmark in its own `cargo bench` call, so 55 of its 67 minutes
+  on Linux were spent compiling and the job was cut off before the last
+  benchmark ran. Every benchmark is now built in one call before any runs,
+  and the PTY helper comes out of that same build instead of a separate
+  28-minute release build; the measured code is unchanged.
+
+- **A release tag named `undefined` no longer counts as the release of every
+  untagged commit** in the DORA lead-time report.
+
+- **A file whose lines could not be counted no longer looks unchanged.** An
+  untracked file past the per-refresh line-count budget, unreadable or too large is
+  reported at 0 lines with a reason. The file tree hid such a row's counts, and the
+  live dashboard and the sidebar totals ignored the reason. All of them now show the
+  count amber with a `~` and say why on hover; a total that includes such a file is
+  marked as a lower bound.
+
+- **Typing a custom editor command in Settings is no longer overwritten** by the
+  saved one while you type, and **an armed Firebase deploy is no longer disarmed**
+  by unrelated activity in the window.
 
 - **The land queue no longer leaves out tests of code that is new on the target.** The
   tests for a landing were picked from the code map of the checkout, which may not be

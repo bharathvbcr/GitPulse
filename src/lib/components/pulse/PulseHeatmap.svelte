@@ -7,7 +7,7 @@
   import { repoStore } from "../../stores/repoStore";
   import { filterStore } from "../../stores/filterStore";
   import SettingSegment from "../SettingSegment.svelte";
-  import { Activity } from "@lucide/svelte";
+  import Activity from "@lucide/svelte/icons/activity";
 
   let {
     commits = [],

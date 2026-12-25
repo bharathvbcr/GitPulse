@@ -84,6 +84,7 @@
     onCheckedOut,
     onWorktreeOpened,
     onBusyChange,
+    revision = undefined,
   }: {
     repoPath: string;
     number: number;
@@ -108,6 +109,12 @@
     onWorktreeOpened?: (message: string) => void;
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
+    /**
+     * The listing row's version (its `updated_at` and CI status). When the
+     * parent's background refresh sees it move, the detail reloads in place
+     * (checks, reviews, preflight) without resetting what the reader has open.
+     */
+    revision?: string;
   } = $props();
 
   const initialReviewDraftKey = untrack(() => prReviewDraftKey(repoPath, number));
@@ -367,8 +374,18 @@
     }
   }
 
+  /**
+   * What the detail is of, compared by value. Props are getters: a parent
+   * that passes a store member (`repoPath={$store.field}`) hands down a read
+   * of the whole store, which re-ran these effects — a reload, a reset Files
+   * tab, cleared preflight — on every unrelated publish. The effects key on
+   * this, and `load()` (which reads both props before its first await) runs
+   * untracked.
+   */
+  const detailKey = $derived(`${repoPath}:${number}`);
+
   $effect(() => {
-    void number;
+    void detailKey;
     overridePreflight = false;
     overrideReason = "";
     expandedCheckKey = null;
@@ -378,12 +395,36 @@
     preflightError = null;
     prOrder = null;
     prOrderError = null;
-    void load();
+    untrack(() => void load());
     return () => {
       inflight?.cancel();
       preflightGuard?.cancel();
       prOrderGuard?.cancel();
     };
+  });
+
+  // A moved listing revision reloads in place: no reset of the open tab, the
+  // expanded check or a typed override reason. `load()` cancels its own
+  // predecessor, so this needs no teardown, and the first run (the mount the
+  // effect above already loads for) is skipped.
+  let loadedRevision = untrack(() => revision);
+  $effect(() => {
+    const next = revision;
+    if (next === loadedRevision) return;
+    loadedRevision = next;
+    untrack(() => void load());
+  });
+
+  // An override is consent to merge past one head's preflight. When the
+  // reviewed head moves (an in-place reload after a push), the consent and
+  // its reason do not carry over to commits the reader has not seen.
+  const detailHead = $derived(detail?.head_oid ?? "");
+  $effect(() => {
+    void detailHead;
+    untrack(() => {
+      overridePreflight = false;
+      overrideReason = "";
+    });
   });
 
   const open = $derived(detail?.state === "OPEN");
@@ -494,6 +535,14 @@
     let latestPreflight = preflight;
     if (!latestPreflight) {
       latestPreflight = await loadPreflight();
+      // No report and no error means another read (an in-place reload for a
+      // moved listing) superseded this one: that is "not checked yet", not
+      // "not blocked". Ask once more, and stop if it is superseded again.
+      if (!latestPreflight && !preflightError) latestPreflight = await loadPreflight();
+      if (!latestPreflight && !preflightError) {
+        actionError = "The preflight check was still being refreshed. Try Merge again.";
+        return;
+      }
     }
     const hasConflict = latestPreflight?.mergeability.state === "conflict";
     const hasStaleHead =
@@ -643,7 +692,7 @@
   }
 
   $effect(() => {
-    void `${repoPath}:${number}`;
+    void detailKey;
     diffGuard?.cancel();
     triageGuard?.cancel();
     activeTab = "overview";

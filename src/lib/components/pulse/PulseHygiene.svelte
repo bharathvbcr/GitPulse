@@ -4,7 +4,11 @@
 <script lang="ts">
   import { computeHygiene } from "../../pulse/metrics";
   import type { PulseCommitSummary } from "../../pulse/types";
-  import { CheckCircle2, GitMerge, KeyRound, Scale, Users } from "@lucide/svelte";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import KeyRound from "@lucide/svelte/icons/key-round";
+  import Scale from "@lucide/svelte/icons/scale";
+  import Users from "@lucide/svelte/icons/users";
 
   let {
     commits = [],

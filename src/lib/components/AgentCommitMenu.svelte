@@ -12,17 +12,15 @@
 
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
-  import {
-    AlertTriangle,
-    Bot,
-    Check,
-    ChevronDown,
-    Code,
-    Copy,
-    Sparkles,
-    Terminal,
-    X,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Bot from "@lucide/svelte/icons/bot";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import Code from "@lucide/svelte/icons/code";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import X from "@lucide/svelte/icons/x";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { copyText } from "../desktop/clipboard";
   import { portal } from "../dom/portal";

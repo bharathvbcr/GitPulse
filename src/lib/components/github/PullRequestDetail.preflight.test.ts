@@ -91,3 +91,55 @@ describe("PullRequestDetail preflight, checks, annotations, logs, and cross-PR o
     expect(orchSource).toContain('data-testid="pr-plan-blocked-by"');
   });
 });
+
+describe("PullRequestDetail reload keys", () => {
+  const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+
+  it("reloads and resets only when the repository or number changes, not per parent store publish", () => {
+    // Props are getters; a parent passing `repoPath={$store.field}` hands down
+    // a whole-store read. The effects key on a strictly-equal derived and the
+    // load (which reads both props before its first await) runs untracked.
+    expect(source).toContain("const detailKey = $derived(`${repoPath}:${number}`);");
+    const reload = source.slice(source.indexOf("    void detailKey;\n    overridePreflight = false;"));
+    expect(reload.slice(0, reload.indexOf("\n  });\n"))).toContain("untrack(() => void load());");
+    const reset = source.slice(source.indexOf("    void detailKey;\n    diffGuard?.cancel();"));
+    expect(reset.slice(0, reset.indexOf("\n  });\n"))).toContain('activeTab = "overview";');
+  });
+});
+
+describe("PullRequestDetail background freshness", () => {
+  const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+  const panel = readFileSync(new URL("../GitHubPanel.svelte", import.meta.url), "utf8");
+
+  it("reloads in place when the listing row's version moves, without a reset", () => {
+    // It used to reload on every repoStore publish by accident, which is what
+    // kept its CI status fresh. The listing's own refresh now says when.
+    expect(panel).toContain("revision={`${pr.updated_at}\\u0000${pr.ci_status}`}");
+    const start = source.indexOf("let loadedRevision = untrack(() => revision);");
+    expect(start).toBeGreaterThan(-1);
+    const effect = source.slice(start, source.indexOf("\n  });\n", start));
+    expect(effect).toContain("if (next === loadedRevision) return;");
+    expect(effect).toContain("untrack(() => void load());");
+    for (const reset of ['activeTab = "overview"', "overrideReason = \"\"", "expandedCheckKey = null"]) {
+      expect(effect).not.toContain(reset);
+    }
+  });
+});
+
+describe("PullRequestDetail merge consent across an in-place reload", () => {
+  const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+
+  it("drops a ticked override when the reviewed head moves", () => {
+    expect(source).toContain('const detailHead = $derived(detail?.head_oid ?? "");');
+    const start = source.indexOf("void detailHead;");
+    const effect = source.slice(start, source.indexOf("\n  });\n", start));
+    expect(effect).toContain("overridePreflight = false;");
+    expect(effect).toContain('overrideReason = "";');
+  });
+
+  it("reads a superseded preflight as not checked, never as not blocked", () => {
+    const merge = source.slice(source.indexOf("async function merge()"), source.indexOf("const hasConflict ="));
+    expect(merge).toContain("if (!latestPreflight && !preflightError) latestPreflight = await loadPreflight();");
+    expect(merge).toMatch(/if \(!latestPreflight && !preflightError\) \{\n\s+actionError = [^\n]+\n\s+return;/);
+  });
+});

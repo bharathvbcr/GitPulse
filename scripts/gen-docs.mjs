@@ -525,8 +525,10 @@ export function getTargetsForRepo(repoName, manifest) {
  * @param {string} repoName
  * @param {string} root
  * @param {StackManifest} manifest
+ * @returns {string[]}
  */
 export function checkStaleClaims(repoName, root, manifest) {
+  /** @type {string[]} */
   const issues = [];
   const s = manifest.schemas;
   const dc = manifest.repos.DevCouncil;
@@ -762,7 +764,9 @@ export function renderStackDocsForRoot({
 export function runStackDocsCli(argv) {
   let check = false;
   let root = DEFAULT_ROOT;
+  /** @type {string | null} */
   let manifestRoot = null;
+  /** @type {string | null} */
   let repoName = null;
 
   for (let i = 0; i < argv.length; i += 1) {

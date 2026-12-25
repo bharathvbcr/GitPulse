@@ -3,7 +3,8 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
-  import { Maximize2, SquareTerminal } from "@lucide/svelte";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import {
     clearExplorerBrowseFolder,
@@ -52,6 +53,10 @@
     const repo = $currentRepoPath;
     untrack(() => syncBrowseFolderWithRepo(repo));
   });
+
+  // Compared by value: passed as `{$repoStore.selectedFilePath}` the prop is a
+  // whole-store read, re-evaluated down the tree on every keystroke and poll.
+  const selectedFile = $derived($repoStore.selectedFilePath);
 
   async function handleOpenRepo(repoRoot: string, relativePath: string | null) {
     clearExplorerBrowseFolder();
@@ -191,7 +196,7 @@
   <div class="flex-1 min-h-0 overflow-hidden">
     <ExplorerRail
       repoPath={baseRepoPath}
-      selectedFile={$repoStore.selectedFilePath}
+      {selectedFile}
       revealRequest={$treeRevealRequest}
       onSelectFile={(path, line, col) => void handleOpenFile(path, line ?? null, col ?? null)}
       onPinFile={(path) => void handleOpenFile(path, null, null, true)}

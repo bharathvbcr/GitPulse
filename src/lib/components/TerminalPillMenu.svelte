@@ -9,7 +9,13 @@
   import { describeError } from "../ui/copy/describeFailure";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
-  import { ChevronDown, ChevronUp, MessagesSquare, Plus, Search, SquareTerminal, X } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import MessagesSquare from "@lucide/svelte/icons/messages-square";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Search from "@lucide/svelte/icons/search";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import X from "@lucide/svelte/icons/x";
   import { interfaceStore } from "../stores/interfaceStore";
   import { onDestroy, tick } from "svelte";
   import { portal } from "../dom/portal";

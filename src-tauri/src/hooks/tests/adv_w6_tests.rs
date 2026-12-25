@@ -251,6 +251,11 @@ fn w6_BREAK_a_file_inside_a_nested_repository_another_worktree_modified_is_not_s
 #[cfg(unix)]
 #[test]
 fn w6_an_unreadable_or_vanished_worktree_is_a_notice_not_silence() {
+    if !crate::test_support::mode_000_denies(
+        "w6_an_unreadable_or_vanished_worktree_is_a_notice_not_silence",
+    ) {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let farm = farm_bound(false, false, 2);
     // sibling-0 vanishes while locked: git keeps a locked worktree on

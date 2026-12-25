@@ -242,7 +242,9 @@ describe("CommitRow branch creation contract", () => {
 
 describe("CommitRow copy SHA control keyboard access", () => {
   it("reveals the hover-only copy icon on keyboard focus and names the button", () => {
-    const start = source.indexOf("<!-- Short SHA with interactive Copy Button, or Supernode expand pill -->");
+    // The marker comment grew a supernode branch; anchor on the copy button itself.
+    const start = source.indexOf("<button", source.indexOf("<!-- Short SHA with interactive Copy Button"));
+    expect(start).toBeGreaterThan(-1);
     const button = source.slice(start, source.indexOf("</button>", start));
     expect(button).toContain("group-hover/sha:opacity-100 group-focus-within/sha:opacity-100");
     expect(button).toContain('aria-label="Copy full SHA {row.id}"');

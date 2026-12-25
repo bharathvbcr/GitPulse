@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { KeyRound } from "@lucide/svelte";
+  import KeyRound from "@lucide/svelte/icons/key-round";
   import Toggle from "../Toggle.svelte";
   import {
     signinAccountNameError,

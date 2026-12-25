@@ -15,7 +15,17 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
+  import FileCode2 from "@lucide/svelte/icons/file-code-2";
+  import FilePlus2 from "@lucide/svelte/icons/file-plus-2";
+  import FileMinus2 from "@lucide/svelte/icons/file-minus-2";
+  import ShieldQuestion from "@lucide/svelte/icons/shield-question";
+  import Ban from "@lucide/svelte/icons/ban";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import GitCompareArrows from "@lucide/svelte/icons/git-compare-arrows";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";

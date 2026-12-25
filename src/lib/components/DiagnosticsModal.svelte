@@ -115,7 +115,16 @@
   import Checkbox from "./Checkbox.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
   import Toggle from "./Toggle.svelte";
-  import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug } from "@lucide/svelte";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ClipboardCopy from "@lucide/svelte/icons/clipboard-copy";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Activity from "@lucide/svelte/icons/activity";
+  import Check from "@lucide/svelte/icons/check";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import Bug from "@lucide/svelte/icons/bug";
 
   let {
     isOpen = false,
