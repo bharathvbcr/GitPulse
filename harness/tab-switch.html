@@ -279,8 +279,6 @@
           runs: [], runs_truncated: false, error: "",
         }),
         cmd_worktree_task: () => null,
-        // The terminal dock reads the saved custom launchers when it opens; there are none here.
-        cmd_custom_launchers_list: () => [],
         // The view's local facets arrive in one call, assembled from the per-facet fixtures here.
         cmd_work_snapshot: async (a) => (await import("./workSnapshotFixture.ts")).workSnapshotFixture(fixtures, a),
         cmd_collision_risk: () => ({
