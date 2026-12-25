@@ -65,6 +65,30 @@ describe("production advisory floors (bun audit --prod)", () => {
     }
   });
 
+  it("has no minimatch in the affected 11.0.6 to 11.0.9 range (GHSA-3924-r96c-gp9w)", () => {
+    for (const v of locked.get("minimatch") ?? []) {
+      const affected = atLeast(v, "11.0.6") && !atLeast(v, "11.0.10");
+      expect(affected, `minimatch@${v}`).toBe(false);
+    }
+  });
+
+  it("has no cross-spawn 7.x below 7.1.1 (GHSA-w3gc-668g-rf8f)", () => {
+    for (const v of locked.get("cross-spawn") ?? []) {
+      const affected = Number(v.split(".")[0]) === 7 && !atLeast(v, "7.1.1");
+      expect(affected, `cross-spawn@${v}`).toBe(false);
+    }
+  });
+
+  it("has no semver 7.x below 7.8.6 (GHSA-rfgr-cjwv-66j6)", () => {
+    // semver 6.x (Babel) sits below the affected range.
+    const versions = locked.get("semver") ?? [];
+    expect(versions.length).toBeGreaterThan(0);
+    for (const v of versions) {
+      const affected = Number(v.split(".")[0]) === 7 && !atLeast(v, "7.8.6");
+      expect(affected, `semver@${v}`).toBe(false);
+    }
+  });
+
   it("has no cross-spawn in the affected 7.0.0 to 7.1.0 range (GHSA-ghv9-86vm-4v8m)", () => {
     // First patched release is 7.1.0; the advisory also covers everything below 6.0.7.
     const versions = locked.get("cross-spawn") ?? [];

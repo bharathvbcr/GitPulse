@@ -1,5 +1,6 @@
-# cargo-deny policy for the src-tauri graph. CI runs it from
-# .github/workflows/bun-audit.yml on push, pull request and the weekly cron;
+# cargo-deny policy for the src-tauri graph and the companion crates that carry
+# their own Cargo.lock. CI runs it from .github/workflows/bun-audit.yml on push,
+# pull request and the weekly cron;
 # locally: `cargo deny --manifest-path src-tauri/Cargo.toml check`.
 #
 # The local framework ports (framework/*) are path dependencies, so the

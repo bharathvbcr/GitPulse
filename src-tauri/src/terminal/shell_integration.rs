@@ -115,7 +115,7 @@ if [[ -o interactive && "$__gp_shell_integration" != "0" && -z "${__GITPULSE_OSC
     fi
     local REPLY=""
     __gitpulse_urlencode_pwd
-    # redraw=1: zsh draws its whole prompt again when the window changes size (see crates/waylode-term/vt/src/prompt.rs).
+    # redraw=1 tells a terminal that zsh draws its whole prompt again on a new size. Waylode's own need only the mark.
     builtin printf '\e]7;file://%s%s\a\e]133;A;redraw=1\a' "${HOST:-localhost}" "$REPLY"
     if [[ -n "${__gp_prompt_key:-}" ]]; then
       builtin printf '\e]6973;prompt;%s\a' "$__gp_prompt_key"

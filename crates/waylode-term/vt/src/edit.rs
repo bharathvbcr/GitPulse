@@ -42,6 +42,9 @@ impl Screen {
 
     /// CUU, and CUD with a negative `count`: stops at the margin it comes to first.
     pub(crate) fn move_rows(&mut self, count: usize, up: bool) {
+        if self.move_old_rows(count, up) {
+            return self.restrict(self.cols - 1);
+        }
         let (y, top, bottom) = (self.buf.y, self.buf.top, self.buf.bottom);
         let room = if up {
             y.checked_sub(top)
@@ -253,12 +256,7 @@ impl Screen {
         }
         if !self.alt {
             let origin = self.origin();
-            let prompt = self.anchors.prompt;
             self.anchors.erase(origin + from as u64..origin + to as u64);
-            // Cleared for the shell to draw it here.
-            self.anchors.prompt = prompt
-                .filter(|row| *row == origin + self.buf.y as u64)
-                .or(self.anchors.prompt);
         }
     }
 
@@ -266,9 +264,6 @@ impl Screen {
     pub(crate) fn erase_display(&mut self, how: i32, selective: bool) {
         self.restrict(self.cols);
         let (x, y, rows) = (self.buf.x, self.buf.y, self.rows);
-        if how == 2 || how == 0 && x == 0 {
-            self.prompt_drawn();
-        }
         match how {
             0 => {
                 self.erase_line(0, selective);
@@ -420,6 +415,7 @@ impl Screen {
         if self.alt == on {
             return;
         }
+        self.repaint_begins();
         let (x, y) = (self.buf.x, self.buf.y);
         std::mem::swap(&mut self.buf, &mut self.other);
         self.alt = on;

@@ -2,30 +2,47 @@ name: Dependency audit
 
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alerts or security PRs for transitive JS dependencies. The bun job covers
-# that. cargo-deny covers src-tauri: RustSec advisories (including unsound,
-# unmaintained and yanked crates), licences and sources, under
-# src-tauri/deny.toml. The weekly run catches advisories published against an
-# unchanged lockfile.
+# that, for the root lockfile and the two companion packages that carry their
+# own. cargo-deny covers src-tauri and the companion crates that carry their
+# own Cargo.lock: RustSec advisories (including unsound, unmaintained and
+# yanked crates), licences and sources, under src-tauri/deny.toml. The weekly
+# run catches advisories published against an unchanged lockfile.
 on:
   push:
     paths:
       - "package.json"
       - "bun.lock"
+      - "apps/mobile/package.json"
+      - "apps/mobile/bun.lock"
+      - "packages/waylode-core/package.json"
+      - "packages/waylode-core/bun.lock"
       - "src-tauri/Cargo.toml"
       - "src-tauri/Cargo.lock"
       - "src-tauri/deny.toml"
       - "src-tauri/framework/**/Cargo.toml"
       - "src-tauri/vendored/**/Cargo.toml"
+      - "src-tauri/crates/**/Cargo.toml"
+      - "src-tauri/crates/**/Cargo.lock"
+      - "crates/**/Cargo.toml"
+      - "crates/**/Cargo.lock"
       - ".github/workflows/bun-audit.yml"
   pull_request:
     paths:
       - "package.json"
       - "bun.lock"
+      - "apps/mobile/package.json"
+      - "apps/mobile/bun.lock"
+      - "packages/waylode-core/package.json"
+      - "packages/waylode-core/bun.lock"
       - "src-tauri/Cargo.toml"
       - "src-tauri/Cargo.lock"
       - "src-tauri/deny.toml"
       - "src-tauri/framework/**/Cargo.toml"
       - "src-tauri/vendored/**/Cargo.toml"
+      - "src-tauri/crates/**/Cargo.toml"
+      - "src-tauri/crates/**/Cargo.lock"
+      - "crates/**/Cargo.toml"
+      - "crates/**/Cargo.lock"
       - ".github/workflows/bun-audit.yml"
   schedule:
     - cron: "0 6 * * 1"
@@ -58,6 +75,14 @@ jobs:
       # scripts/bun-audit-ignores-contract.test.ts fails after that date.
       - name: bun audit
         run: bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf
+      # The companion packages resolve through their own bun.lock, which the
+      # root audit never reads. Nothing is ignored in either.
+      - name: bun audit (apps/mobile)
+        working-directory: apps/mobile
+        run: bun audit
+      - name: bun audit (packages/waylode-core)
+        working-directory: packages/waylode-core
+        run: bun audit
 
   cargo-deny:
     name: cargo deny (src-tauri)
@@ -75,3 +100,45 @@ jobs:
           manifest-path: src-tauri/Cargo.toml
           command: check
           arguments: --all-features
+
+  # Each of these is its own workspace with its own Cargo.lock, so the job
+  # above never resolves it. They are held to the same src-tauri/deny.toml.
+  # waylode-protocol and waylode-core-lib are members of src-tauri/crates and
+  # resolve through that workspace's lockfile.
+  # Not here yet: the three crates/waylode-gpui-* prototypes. Their graphs hold
+  # ttf-parser (RUSTSEC-2026-0192, unmaintained, no fixed release) through gpui
+  # 0.3, so they fail until deny.toml carries a reasoned exception for it.
+  cargo-deny-companions:
+    name: cargo deny (${{ matrix.manifest }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest:
+          - crates/waylode-cred-broker
+          - crates/waylode-gate-proxy
+          - crates/waylode-term
+          - crates/waylode-worktree
+          - src-tauri/crates
+          - src-tauri/crates/waylode-vt
+        checks: [""]
+        include:
+          # The fuzz targets never ship, and libfuzzer-sys is
+          # `(MIT OR Apache-2.0) AND NCSA`. Allowing NCSA for one unshipped
+          # crate would allow it in the app too, so its licences are not
+          # checked; advisories, bans and sources still are.
+          - manifest: src-tauri/crates/waylode-protocol/fuzz
+            checks: advisories bans sources
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: cargo deny check
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: ${{ matrix.manifest }}/Cargo.toml
+          command: check
+          # --config is a global option in the cargo-deny this action pins.
+          arguments: --all-features --config src-tauri/deny.toml
+          command-arguments: ${{ matrix.checks }}

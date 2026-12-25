@@ -40,6 +40,7 @@
 
 import type { TransitionConfig } from "svelte/transition";
 import { clampMenuPosition } from "../branches/menuPosition";
+import { renderedIn } from "../dom/portal";
 import { shouldDismissOverlay } from "./dismiss";
 import { headerTransition } from "./headerMotion";
 
@@ -81,7 +82,14 @@ export const popoverExit = (node?: Element, _params?: unknown, _options?: unknow
 
 /** Why the popover was asked to close. Call sites that treat every reason
  *  alike can ignore it; those that restore focus only for Escape cannot. */
-export type DismissReason = "pointer" | "contextmenu" | "escape" | "scroll" | "resize";
+export type DismissReason = "pointer" | "contextmenu" | "escape" | "scroll" | "resize" | "hidden";
+
+/**
+ * Marks the root of a page that is hidden, not unmounted, while another one shows (`App.svelte`).
+ * A popover moved to `<body>` is not hidden with it: it would stand over the other page and act on the
+ * hidden one, so it closes with reason `"hidden"`. Whoever switches the page need not know of it.
+ */
+export const POPOVER_PAGE = "data-popover-page";
 
 export type PopoverAnchor =
   /** A point in viewport coordinates — a right-click, or a keyboard menu key. */
@@ -604,6 +612,22 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     resizeObserver.observe(node);
   }
 
+  // A page that is hidden loses its box, which an observer reports. One that had none at the start it does
+  // not report in WebKit, so a popover that opened for a page already hidden is looked at once in the next frame.
+  const page = renderedIn(node)?.closest(`[${POPOVER_PAGE}]`) ?? null;
+  let pageObserver: ResizeObserver | null = null;
+  let pageFrame = 0;
+  if (page) {
+    const look = () => {
+      if (!isInactive() && page.getClientRects().length === 0) fire("hidden");
+    };
+    if (typeof ResizeObserver !== "undefined") {
+      pageObserver = new ResizeObserver(look);
+      pageObserver.observe(page);
+    }
+    if (typeof window.requestAnimationFrame === "function") pageFrame = window.requestAnimationFrame(look);
+  }
+
   return {
     update(next: PopoverOptions) {
       config = next;
@@ -626,6 +650,9 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
       }
       resizeObserver?.disconnect();
       resizeObserver = null;
+      if (pageFrame && typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(pageFrame);
+      pageObserver?.disconnect();
+      pageObserver = null;
       for (const remove of active.values()) remove();
       active.clear();
     },

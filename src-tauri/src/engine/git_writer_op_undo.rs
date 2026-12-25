@@ -339,7 +339,12 @@ impl GitWriter {
         if !changes.forward.is_empty() {
             steps.refs = Some(HostCommand::git(["update-ref", "--stdin"]));
         }
-        if before != to || (plan.confirm_dirty && payload.stash_oid.is_some()) {
+        // A turn checkpoint restore rewrites the files and leaves `HEAD` alone,
+        // and from a clean tree it keeps no stash: the files are all there is
+        // to put back.
+        let files_changed =
+            payload.stash_oid.is_some() || payload.command == "turn_checkpoint.restore";
+        if before != to || (plan.confirm_dirty && files_changed) {
             let commit = reachable_target(&to, &payload, elsewhere)?;
             if let Some(why) = to.symbolic.as_ref().and_then(|on| changes.held.get(on)) {
                 return Err(format!(

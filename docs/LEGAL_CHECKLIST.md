@@ -86,7 +86,9 @@ requests without requiring contributors to sign heavyweight legal forms:
   repositories. Both repositories enforce this boundary in CI via
   `bun run check:edition-parity` (`scripts/check-edition-parity.mjs`), which
   blocks proprietary Labs directories (`cloud/`, `src-tauri/src/account/`,
-  `src-tauri/src/team/`) in public `GitPulse` and blocks root OSS license
+  `src-tauri/src/team/`) in public `GitPulse`, any Labs directory name under a
+  new parent, and any top-level directory not listed in
+  `PRIMARY_TOP_LEVEL_DIRS`; and blocks root OSS license
   files or `"MIT OR Apache-2.0"` manifest metadata in private `GitPulse-labs`.
 - **Privacy & Telemetry Disclosures:** Maintain root [PRIVACY.md](../PRIVACY.md)
   and [TELEMETRY.md](../TELEMETRY.md) accurately scoped to each branch/product
