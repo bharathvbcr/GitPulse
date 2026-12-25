@@ -692,6 +692,100 @@ fn ownership_deadline() -> Duration {
     deadline_for(Bound::Ownership, OWNERSHIP_DEADLINE)
 }
 
+/// Most `git blame`s one ownership report runs at once: enough that a sample
+/// fits in [`OWNERSHIP_DEADLINE`] on a larger repository, few enough to leave
+/// spawn slots and cores for everything else being asked.
+const OWNERSHIP_BLAME_STREAMS: usize = 4;
+
+/// Runs `blame` on each of `files`, on up to `streams` threads that work as the
+/// calling one, and starts none after `deadline`. The answers are in the order
+/// of `files` whichever finished first; `None` is a file that was not started.
+fn blame_sample<T: Send>(
+    files: &[String],
+    streams: usize,
+    deadline: Instant,
+    blame: impl Fn(&str) -> T + Sync,
+) -> Vec<Option<T>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let answers: Mutex<Vec<Option<T>>> = Mutex::new(files.iter().map(|_| None).collect());
+    let work = || {
+        while Instant::now() <= deadline {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = files.get(at) else { return };
+            let answer = blame(file);
+            answers.lock().unwrap_or_else(PoisonError::into_inner)[at] = Some(answer);
+        }
+    };
+    let streams = streams.min(files.len());
+    if streams < 2 {
+        work();
+    } else {
+        let caller = process::read_cancel::CallerScope::capture();
+        std::thread::scope(|scope| {
+            for _ in 0..streams {
+                scope.spawn(|| caller.run(work));
+            }
+        });
+    }
+    answers.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What an ownership report keeps of one file's blame. Made where the blame
+/// ran, so the lines themselves are dropped before the next file is read.
+struct FileOwnership {
+    author_lines: HashMap<(String, String), usize>,
+    latest_timestamp: i64,
+    line_ages_days: Vec<u32>,
+    /// The blame was cut off at its byte cap or its deadline: a prefix of the
+    /// file, so every count built from it is a lower bound.
+    cut_short: bool,
+}
+
+/// Blames one file of an ownership sample. `None` when the blame failed.
+fn blame_ownership(
+    repo: &Path,
+    head: &str,
+    file_path: &str,
+    blame_cap: usize,
+    now_secs: i64,
+) -> Option<FileOwnership> {
+    let mut args = vec!["blame", "--porcelain", "-w"];
+    args.extend(mailmap_flag("blame"));
+    args.extend([head, "--", file_path]);
+    let (stdout, incomplete) = git_text_capped(repo, &args, blame_cap).ok()?;
+    let cut_short = incomplete.is_some();
+    // A prefix is kept as a lower bound (flagged); anything else the parser
+    // refuses is a failed blame, never a partial one.
+    let lines = parse_blame_porcelain(&stdout, cut_short).ok()?;
+    let mut file = FileOwnership {
+        author_lines: HashMap::new(),
+        latest_timestamp: 0,
+        line_ages_days: Vec::with_capacity(lines.len()),
+        cut_short,
+    };
+    for line in lines {
+        file.latest_timestamp = file.latest_timestamp.max(line.timestamp);
+        let age_days = ((now_secs.saturating_sub(line.timestamp)).max(0) / 86400) as u32;
+        file.line_ages_days.push(age_days);
+        *file
+            .author_lines
+            .entry((line.author_name, line.author_email))
+            .or_insert(0) += 1;
+    }
+    Some(file)
+}
+
+/// The author of the most lines. A tie goes to the first by name, then email:
+/// the map's own order differs from run to run.
+fn leading_author(
+    author_lines: HashMap<(String, String), usize>,
+) -> Option<((String, String), usize)> {
+    author_lines
+        .into_iter()
+        .min_by(|(a, a_lines), (b, b_lines)| b_lines.cmp(a_lines).then_with(|| a.cmp(b)))
+}
+
 /// Maximum commits a single pickaxe (`-S`/`-G`) walk requests before stopping.
 pub const PICKAXE_MAX_COMMITS: usize = 500;
 
@@ -3357,73 +3451,44 @@ impl GitReader {
 
         let deadline = started + ownership_deadline();
         let mut author_lines: HashMap<(String, String), usize> = HashMap::new();
-        let mut author_last_seen: HashMap<String, i64> = HashMap::new();
         let mut line_ages_days: Vec<u32> = Vec::new();
         let mut age_dist = CodeAgeDistribution::default();
         let mut orphaned_files: Vec<OrphanedFile> = Vec::new();
         let mut scanned_files = 0;
-        // A blame cut off at its byte cap or its deadline is a prefix of the
-        // file, so every count built from it is a lower bound.
         let mut blame_cut_short = false;
         let mut scanned_lines = 0;
         let mut deadline_hit = false;
         let mut blame_failed = false;
 
-        for file_path in selected_files {
-            if Instant::now() > deadline {
+        // One slot of this class stays free for whatever else is being asked.
+        let streams = process::class_slots()
+            .saturating_sub(1)
+            .clamp(1, OWNERSHIP_BLAME_STREAMS);
+        let blamed = blame_sample(&selected_files, streams, deadline, |file_path| {
+            blame_ownership(repo, head, file_path, blame_cap, now_secs)
+        });
+
+        for (file_path, answer) in selected_files.into_iter().zip(blamed) {
+            let Some(answer) = answer else {
                 deadline_hit = true;
-                break;
-            }
-
-            let mut args = vec!["blame", "--porcelain", "-w"];
-            args.extend(mailmap_flag("blame"));
-            args.extend([head, "--", file_path.as_str()]);
-
-            let (stdout, cut) = match git_text_capped(repo, &args, blame_cap) {
-                Ok((out, incomplete)) => {
-                    blame_cut_short |= incomplete.is_some();
-                    (out, incomplete.is_some())
-                }
-                Err(_) => {
-                    blame_failed = true;
-                    continue;
-                }
+                continue;
             };
-
-            // A prefix is kept as a lower bound (flagged above); anything else
-            // the parser refuses is a failed blame, never a partial one.
-            let Ok(lines) = parse_blame_porcelain(&stdout, cut) else {
+            let Some(file) = answer else {
                 blame_failed = true;
                 continue;
             };
-            if lines.is_empty() {
+            blame_cut_short |= file.cut_short;
+            if file.line_ages_days.is_empty() {
                 continue;
             }
 
             scanned_files += 1;
-            scanned_lines += lines.len();
+            scanned_lines += file.line_ages_days.len();
 
-            let mut file_author_lines: HashMap<(String, String), usize> = HashMap::new();
-            let mut file_latest_ts = 0i64;
-
-            for line in lines {
-                let author_key = (line.author_name.clone(), line.author_email.clone());
-                *author_lines.entry(author_key.clone()).or_insert(0) += 1;
-                *file_author_lines.entry(author_key).or_insert(0) += 1;
-
-                let last = author_last_seen
-                    .entry(line.author_email.clone())
-                    .or_insert(0);
-                if line.timestamp > *last {
-                    *last = line.timestamp;
-                }
-                if line.timestamp > file_latest_ts {
-                    file_latest_ts = line.timestamp;
-                }
-
-                let age_days = ((now_secs.saturating_sub(line.timestamp)).max(0) / 86400) as u32;
-                line_ages_days.push(age_days);
-
+            for (author, count) in &file.author_lines {
+                *author_lines.entry(author.clone()).or_insert(0) += count;
+            }
+            for &age_days in &file.line_ages_days {
                 age_dist.total_lines += 1;
                 if age_days < 30 {
                     age_dist.fresh_lines += 1;
@@ -3437,18 +3502,17 @@ impl GitReader {
                     age_dist.ancient_lines += 1;
                 }
             }
+            line_ages_days.extend(file.line_ages_days);
 
-            if let Some(((p_name, p_email), count)) =
-                file_author_lines.into_iter().max_by_key(|(_, c)| *c)
-            {
-                let days_since_commit = (now_secs.saturating_sub(file_latest_ts)) / 86400;
+            if let Some(((p_name, p_email), count)) = leading_author(file.author_lines) {
+                let days_since_commit = (now_secs.saturating_sub(file.latest_timestamp)) / 86400;
                 if days_since_commit >= 180 {
                     orphaned_files.push(OrphanedFile {
                         path: file_path,
                         primary_author: p_name,
                         author_email: p_email,
                         lines_count: count,
-                        last_commit_timestamp: file_latest_ts,
+                        last_commit_timestamp: file.latest_timestamp,
                     });
                 }
             }
@@ -3471,7 +3535,11 @@ impl GitReader {
             })
             .collect();
 
-        primary_authors.sort_by_key(|a| std::cmp::Reverse(a.lines_owned));
+        primary_authors.sort_by(|a, b| {
+            (b.lines_owned.cmp(&a.lines_owned))
+                .then_with(|| a.author_name.cmp(&b.author_name))
+                .then_with(|| a.author_email.cmp(&b.author_email))
+        });
 
         let mut bus_factor = 0;
         let mut cumulative = 0;
@@ -20420,6 +20488,84 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                 });
                 assert_eq!(blame_spawns(&root), 42, "one blame per file, not two");
             });
+        }
+
+        /// Blamed one file at a time, a larger sample ran into the deadline.
+        #[test]
+        fn a_sample_is_blamed_several_files_at_once_as_the_caller() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let files: Vec<String> = (0..9).map(|n| format!("f{n}")).collect();
+            let running = AtomicUsize::new(0);
+            let deadline = Instant::now() + UNHURRIED;
+            let answers = process::run_as_user_action(|| {
+                blame_sample(&files, 3, deadline, |file| {
+                    running.fetch_add(1, Ordering::SeqCst);
+                    // Three starts are only seen by the first file if the
+                    // second and third were started before it finished.
+                    let together = crate::test_support::wait_until(Duration::from_secs(20), || {
+                        running.load(Ordering::SeqCst) >= 3
+                    });
+                    (
+                        file.to_string(),
+                        together,
+                        process::current_admission() == process::Admission::Interactive,
+                    )
+                })
+            });
+            let expected: Vec<_> = files
+                .iter()
+                .map(|file| Some((file.clone(), true, true)))
+                .collect();
+            assert_eq!(answers, expected, "in the order asked");
+        }
+
+        #[test]
+        fn a_sample_starts_no_blame_after_its_deadline() {
+            let files: Vec<String> = (0..9).map(|n| format!("f{n}")).collect();
+            let passed = Instant::now();
+            // Past the instant itself, on a clock that may tick coarsely.
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(20),
+                || Instant::now() > passed
+            ));
+            let answers = blame_sample(&files, 3, passed, |_| panic!("started a blame"));
+            assert_eq!(answers, vec![None::<()>; 9]);
+        }
+
+        /// Authors with the same number of lines were listed in the order of a
+        /// hash map, which differs from one run to the next.
+        #[test]
+        fn authors_with_equal_lines_are_listed_by_name() {
+            let dir = init_repo_with_remotes(&[], "main");
+            let names = ["Hal", "Bea", "Gus", "Ann", "Fay", "Cal", "Eve", "Dan"];
+            let mut tied = HashMap::new();
+            for name in names {
+                write(dir.path(), &format!("{name}.rs"), &lines(3, name));
+                commit_as(
+                    dir.path(),
+                    "feat: x",
+                    &format!("{name} <{name}@example.com>"),
+                );
+                tied.insert((name.to_string(), format!("{name}@example.com")), 3);
+            }
+            let report =
+                unhurried(|| GitReader::knowledge_report(dir.path().to_str().unwrap(), None))
+                    .expect("report");
+            let mut sorted = names;
+            sorted.sort_unstable();
+            let listed: Vec<&str> = report
+                .primary_authors
+                .iter()
+                .map(|a| a.author_name.as_str())
+                .collect();
+            assert_eq!(listed, sorted, "{report:?}");
+            assert_eq!((report.scanned_files, report.scanned_lines), (8, 24));
+
+            let ((leader, _), count) = leading_author(tied.clone()).expect("a leader");
+            assert_eq!((leader.as_str(), count), ("Ann", 3));
+            tied.insert(("Zoe".to_string(), String::new()), 4);
+            let ((leader, _), count) = leading_author(tied).expect("a leader");
+            assert_eq!((leader.as_str(), count), ("Zoe", 4));
         }
 
         /// More than OWNERSHIP_CHURN_COMMITS commits: a file that was busy
