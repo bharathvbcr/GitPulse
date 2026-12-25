@@ -666,9 +666,12 @@ describe("BranchList menu keyboard accessibility", () => {
   });
 });
 
-describe("BranchList tree container a11y", () => {
-  it("labels the role=tree region while keeping the deliberate design comment", () => {
-    expect(source).toMatch(/role="tree"\s*aria-label="Branches"/s);
+describe("BranchList container a11y", () => {
+  it("is a labelled region, not a tree without tree items, and keeps the design comment", () => {
+    expect(source).toMatch(/role="region"\s*aria-label="Branches"/s);
+    expect(source).not.toMatch(/role="tree(item)?"/);
+    // Arrow keys still start from the container itself.
+    expect(source).toMatch(/aria-label="Branches"\s*tabindex="0"\s*onkeydown=\{handleKeydown\}/s);
     // The non-ARIA-tree rationale must survive the change.
     expect(source).toContain("Deliberately NOT a strict ARIA tree");
   });
