@@ -4,11 +4,13 @@
 /**
  * Timeline items → display rows. Consecutive tool calls collapse into one
  * group row with a verb summary ("Read 3 files · Edited 2 files"), so a turn
- * reads as what the agent did rather than a wall of calls. Three rules keep
+ * reads as what the agent did rather than a wall of calls. Four rules keep
  * the collapse honest:
  * - a call waiting for permission is never folded: it is its own row;
  * - a failed or denied call marks the group, and the mark survives collapse;
- * - edits are never invisible: the group carries the files it edited.
+ * - edits are never invisible: the group carries the files it edited;
+ * - a subagent's calls sit under the call that started it, at any depth, and
+ *   their failures and edits mark the group too.
  */
 import { isQuestionTool } from "./questions";
 import type { TimelineItem, ToolItem } from "./types";
@@ -21,6 +23,8 @@ export type Row =
       readonly kind: "tools";
       readonly key: string;
       readonly tools: readonly ToolItem[];
+      /** A subagent's calls, by the id of the call that started it. */
+      readonly childrenByParent: ReadonlyMap<string, readonly ToolItem[]>;
       readonly summary: string;
       readonly failed: number;
       readonly running: ToolItem | null;
@@ -154,6 +158,14 @@ export function describeTool(tool: ToolItem, root: string | null): string {
   }
 }
 
+const MAX_INPUT_CHARS = 3000;
+
+/** What a call was given, as far as it has arrived; "" when that is nothing and its output says the rest. */
+export function toolInputText(tool: Pick<ToolItem, "input" | "partialInput" | "result">): string {
+  const text = Object.keys(tool.input).length ? JSON.stringify(tool.input, null, 2) : tool.partialInput || (tool.result ? "" : "{}");
+  return text.length > MAX_INPUT_CHARS ? `${text.slice(0, MAX_INPUT_CHARS)}\n…` : text;
+}
+
 function lastRunning(tools: readonly ToolItem[]): ToolItem | null {
   for (let i = tools.length - 1; i >= 0; i--) {
     const tool = tools[i]!;
@@ -176,7 +188,10 @@ type ToolFacts = Pick<ToolItem, "name" | "input" | "status" | "background">;
  * result in an old turn still replaces its row.
  */
 const itemRows = new WeakMap<TimelineItem, ItemRow>();
-const toolRows = new WeakMap<ToolItem, { row: ToolsRow; root: string | null; facts: readonly ToolFacts[] }>();
+const toolRows = new WeakMap<
+  ToolItem,
+  { row: ToolsRow; root: string | null; all: readonly ToolItem[]; facts: readonly ToolFacts[] }
+>();
 
 function itemRow(item: ItemRow["item"]): ItemRow {
   let row = itemRows.get(item);
@@ -187,17 +202,51 @@ function itemRow(item: ItemRow["item"]): ItemRow {
   return row;
 }
 
-function toolsRow(key: string, tools: readonly ToolItem[], root: string | null): ToolsRow {
+/** Subagent calls by the call that started them, leaving out open requests and calls whose starter is not in the list. */
+function nestedCalls(items: readonly TimelineItem[]): ReadonlyMap<string, readonly ToolItem[]> {
+  const nested = new Map<string, ToolItem[]>();
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (item.kind !== "tool" || item.approval?.state === "open") continue;
+    // A call always comes after the one that started it, so this cannot loop.
+    if (item.parentId && seen.has(item.parentId)) {
+      const siblings = nested.get(item.parentId);
+      if (siblings) siblings.push(item);
+      else nested.set(item.parentId, [item]);
+    }
+    if (!isQuestionTool(item)) seen.add(item.id);
+  }
+  return nested;
+}
+
+function toolsRow(
+  key: string,
+  tools: readonly ToolItem[],
+  nested: ReadonlyMap<string, readonly ToolItem[]>,
+  root: string | null,
+): ToolsRow {
+  // The group's own calls first, then everything below them.
+  const all = [...tools];
+  const childrenByParent = new Map<string, readonly ToolItem[]>();
+  if (nested.size) {
+    for (const tool of all) {
+      const children = nested.get(tool.id);
+      if (!children) continue;
+      childrenByParent.set(tool.id, children);
+      all.push(...children);
+    }
+  }
   const kept = toolRows.get(tools[0]!);
   if (
     kept &&
     kept.root === root &&
     kept.row.key === key &&
-    kept.facts.length === tools.length &&
-    tools.every((tool, i) => {
+    kept.row.tools.length === tools.length &&
+    kept.all.length === all.length &&
+    all.every((tool, i) => {
       const was = kept.facts[i]!;
       return (
-        kept.row.tools[i] === tool &&
+        kept.all[i] === tool &&
         was.status === tool.status &&
         was.background === tool.background &&
         was.input === tool.input &&
@@ -208,7 +257,7 @@ function toolsRow(key: string, tools: readonly ToolItem[], root: string | null):
     return kept.row;
   }
   const edited: string[] = [];
-  for (const tool of tools) {
+  for (const tool of all) {
     const path = toolPath(tool);
     if (path && isEditTool(tool.name)) {
       const short = shortPath(path, root);
@@ -219,21 +268,26 @@ function toolsRow(key: string, tools: readonly ToolItem[], root: string | null):
     kind: "tools",
     key,
     tools,
+    childrenByParent,
     summary: summarize(tools),
-    failed: tools.filter((t) => t.status === "error" || t.status === "denied").length,
+    failed: all.filter((t) => t.status === "error" || t.status === "denied").length,
     running: lastRunning(tools),
     editedFiles: edited,
   };
   toolRows.set(tools[0]!, {
     row,
     root,
-    facts: tools.map(({ name, input, status, background }) => ({ name, input, status, background })),
+    all,
+    facts: all.map(({ name, input, status, background }) => ({ name, input, status, background })),
   });
   return row;
 }
 
 /** Items → rows. Thinking with no visible text folds into its neighbours' flow as its own small row. */
 export function toRows(items: readonly TimelineItem[], root: string | null): Row[] {
+  const nested = nestedCalls(items);
+  const attached = new Set<ToolItem>();
+  for (const calls of nested.values()) for (const call of calls) attached.add(call);
   const rows: Row[] = [];
   let group: ToolItem[] = [];
   // A group's key names the message row before it and its place after that
@@ -243,7 +297,7 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
   let nth = 0;
   const close = () => {
     if (!group.length) return;
-    rows.push(toolsRow(`g:${anchor}:${nth++}`, group, root));
+    rows.push(toolsRow(`g:${anchor}:${nth++}`, group, nested, root));
     group = [];
   };
   for (const item of items) {
@@ -255,8 +309,9 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
         rows.push({ kind: "approval", key: `a:${item.id}`, tool: item });
         continue;
       }
-      // Other subagent calls belong to their Task row, not the main flow.
-      if (item.parentId) continue;
+      // Other subagent calls belong to their Task row, not the main flow. One
+      // whose Task is gone from the list stays in the flow, or it would be lost.
+      if (attached.has(item)) continue;
       // A question and its answer are the conversation, not tool noise.
       if (isQuestionTool(item)) {
         close();

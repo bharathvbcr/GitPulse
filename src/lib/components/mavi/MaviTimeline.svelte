@@ -495,6 +495,7 @@
           <div class="mavi-row">
             <MaviToolGroup
               tools={row.tools}
+              childrenByParent={row.childrenByParent}
               summary={row.summary}
               failed={row.failed}
               running={row.running}
