@@ -26,7 +26,7 @@ vi.mock("../platform", async (importOriginal) => ({
 }));
 
 const path = "/etc/waylode/policy.json";
-const text = (body: string) => body.replace(/<!--[^>]*-->/g, "").replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+const text = (body: string) => body.split(/<!--[^>]*-->/).join("").split(/<[^>]+>/).join(" ").replace(/&amp;/g, "&").replace(/\s+/g, " ");
 /** The opening tag of the first element matching `marker`. */
 const tag = (body: string, marker: string) => {
   const at = body.indexOf(marker);

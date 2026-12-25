@@ -191,7 +191,9 @@ mod tests {
         );
         let unmanaged = report(&dirs(), &absent, no_floor());
         assert_eq!(unmanaged.state, EnterprisePolicyState::Unmanaged);
-        assert_eq!(unmanaged.searched_paths, ["/etc/waylode/policy.json"]);
+        // Joined as the platform joins it: Windows has a different separator.
+        let expected = dirs()[0].join(ENTERPRISE_POLICY_FILE);
+        assert_eq!(unmanaged.searched_paths, [expected.display().to_string()]);
         assert!(unmanaged.is_healthy());
     }
 

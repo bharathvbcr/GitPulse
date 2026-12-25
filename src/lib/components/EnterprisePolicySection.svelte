@@ -2,7 +2,9 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { AlertTriangle, Lock, RefreshCw } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Lock from "@lucide/svelte/icons/lock";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import { untrack } from "svelte";
   import { postureLabel } from "../enterprise/types";
   import { enterprisePolicyStore, loadEnterprisePolicy } from "../stores/enterprisePolicyStore";
