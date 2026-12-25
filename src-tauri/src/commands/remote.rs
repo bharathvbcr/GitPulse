@@ -373,15 +373,15 @@ pub async fn cmd_pull(
 /// harness's `command.force_push` hard rule catches.
 ///
 /// The commits the push would send are scanned for credentials first
-/// ([`crate::leak_scan::range`]); `allow_secrets` is the person's "Push
-/// anyway" after that scan refused (see `secret_policy`).
+/// ([`crate::leak_scan::range`]); `shown_findings` is what the person
+/// read before "Push anyway", after that scan refused (see `secret_policy`).
 #[tauri::command(async)]
 pub async fn cmd_push(
     repo_path: String,
     remote: Option<String>,
     branch: Option<String>,
     force: Option<bool>,
-    allow_secrets: Option<bool>,
+    shown_findings: Option<crate::engine::git_writer::ShownFindings>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let force = force.unwrap_or(false);
@@ -402,7 +402,7 @@ pub async fn cmd_push(
         let output = GitWriter::push_planned_with_policy(
             &repo_path,
             &args,
-            super::staging::secret_policy(allow_secrets),
+            super::staging::secret_policy(shown_findings),
         )?;
         Ok(Guarded { policy, output })
     })

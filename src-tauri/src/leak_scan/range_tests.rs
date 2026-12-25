@@ -6,7 +6,7 @@
 //! could not read everything the push sends never reads as clean.
 
 use super::super::staged::Policy;
-use super::super::tests::{aws_key_id, github_pat};
+use super::super::tests::{aws_key_id, github_pat, go_on_past};
 use super::super::{scans_completed, SkipReason};
 use super::{
     guard_land, guard_land_within, guard_push_within, lands_clean, resolve_push, scan_range,
@@ -374,11 +374,55 @@ fn only_the_human_override_pushes_past_a_refusal() {
     let pair = Pair::new();
     let tip = pair.commit("k.env", &format!("AWS={}\n", aws_key_id()), "key");
     let args = GitWriter::plan_push(&pair.path(), None, None, false).unwrap();
-    GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::Enforce)
+    let refused = GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::Enforce)
         .expect_err("enforced");
-    GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::HumanOverride)
+    GitWriter::push_planned_with_policy(&pair.path(), &args, go_on_past(refused))
         .expect("a person chose to push anyway");
     assert_eq!(pair.remote_main(), tip);
+}
+
+#[test]
+fn an_override_does_not_push_a_secret_committed_after_the_refusal() {
+    let pair = Pair::new();
+    let pushed = pair.remote_main();
+    let plant = format!("AWS={}\n", aws_key_id());
+    pair.commit("k.env", &plant, "key");
+    let args = GitWriter::plan_push(&pair.path(), None, None, false).unwrap();
+    let push = |policy| GitWriter::push_planned_with_policy(&pair.path(), &args, policy);
+    let approved = go_on_past(push(Policy::Enforce).expect_err("enforced"));
+
+    let late = pair.commit("late.env", &plant, "another key");
+    let again = push(approved).expect_err("not what was shown");
+    assert_eq!(again.kind(), IpcErrorKind::SecretScanBlocked);
+    assert!(again.message().contains("you were not shown"));
+    assert!(again
+        .message()
+        .contains(&format!("{}:late.env:1", short(&late))));
+    assert_eq!(pair.remote_main(), pushed, "nothing was pushed");
+    push(go_on_past(again)).expect("shown both, a person can still push");
+    assert_eq!(pair.remote_main(), late);
+}
+
+#[test]
+fn a_push_whose_scan_ran_out_of_time_can_still_be_pushed_past() {
+    let pair = Pair::new();
+    pair.commit("a.txt", "one\n", "one");
+    let guard = |policy| {
+        guard_push_within(
+            pair.work.path(),
+            None,
+            PushRefs::Branch(None),
+            policy,
+            RangeLimits {
+                time: Duration::ZERO,
+                ..RangeLimits::DEFAULT
+            },
+        )
+    };
+    let approved = go_on_past(guard(Policy::Enforce).expect_err("nothing was read"));
+    // The scan stops at another commit now; the person already accepted that.
+    pair.commit("b.txt", "two\n", "two");
+    guard(approved).expect("the same unread push");
 }
 
 #[test]

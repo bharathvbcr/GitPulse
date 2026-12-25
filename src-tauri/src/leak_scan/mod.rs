@@ -27,7 +27,7 @@ pub mod staged;
 pub mod worktree;
 pub mod worktree_include;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -59,7 +59,7 @@ pub struct Hit {
 
 /// Why an input was not read. Each one is a hole in the scan, and a hole is
 /// reported, never folded into "clean".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     /// Larger than the per-file cap.

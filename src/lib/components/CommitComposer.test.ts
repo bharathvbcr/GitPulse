@@ -77,7 +77,7 @@ describe("CommitComposer", () => {
   // a conflict disables Commit and the chord sends nothing.
   it("passes the amend, skip-hooks, and session attribution choices through the staged-only commit", () => {
     // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets, skipHooks, sessionContext)");
+    expect(source).toContain("repoStore.commit(message, isAmending, shown, skipHooks, sessionContext)");
   });
 
   it("lets only the secret-scan refusal's own button commit past the scan", () => {
@@ -86,14 +86,16 @@ describe("CommitComposer", () => {
       source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
     );
     expect(branch).toContain("Commit anyway");
-    expect(branch).toContain("handleCommit(lastAttemptQuick, true)");
-    // Every other call leaves the override at its default, false.
+    expect(branch).toContain("handleCommit(lastAttemptQuick, shown)");
+    // Every other call leaves the override at its default, null.
     const calls = source.match(/handleCommit\([^)]*\)/g) ?? [];
-    const overriding = calls.filter((call) => /,\s*true\)$/.test(call));
-    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, true)"]);
+    const overriding = calls.filter((call) => /,\s*shown\)$/.test(call));
+    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, shown)"]);
+    // And it hands back what this refusal showed, not a bare "yes".
+    expect(source).toContain("shown: shownFindings(outcome.cause),");
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
-    expect(source).toContain("repoStore.quickCommit(message, allowSecrets, skipHooks, sessionContext)");
+    expect(source).toContain("repoStore.quickCommit(message, shown, skipHooks, sessionContext)");
   });
 
   it("starts no second commit while one runs in this repository, by button or by keyboard", () => {
@@ -116,7 +118,7 @@ describe("CommitComposer", () => {
     expect(body).toContain("Unattributed");
     expect(source).toContain("repoStore.setSelectedCommitSession");
     expect(source).toContain("resolveCommitSession(selectedCommitSession, $terminalSessions, $currentRepoPath)");
-    expect(source).toContain("repoStore.commit(message, false, allowSecrets, skipHooks, sessionContext, targetOpts)");
+    expect(source).toContain("repoStore.commit(message, false, shown, skipHooks, sessionContext, targetOpts)");
   });
   it("leaves an IME composition's Enter to the composition", () => {
     expect(source).toContain("isImeComposition");

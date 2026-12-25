@@ -273,14 +273,14 @@ pub async fn cmd_delete_tag(repo_path: String, tag_name: String) -> Result<Guard
 /// The tag's message is scanned for credentials before the tag is created, and
 /// the commits the tag would send before the push. A refusal of the message
 /// creates nothing, a refusal of the push leaves the tag local, and either
-/// comes back as the secret scan's own typed error; `allow_secrets` is the
-/// person's "Publish anyway".
+/// comes back as the secret scan's own typed error; `shown_findings` is what
+/// the person read there before "Publish anyway".
 #[tauri::command(async)]
 pub async fn cmd_publish_release(
     repo_path: String,
     tag: String,
     message: String,
-    allow_secrets: Option<bool>,
+    shown_findings: Option<crate::engine::git_writer::ShownFindings>,
     sign: Option<bool>,
     signing_key: Option<String>,
 ) -> Result<Guarded<ReleasePublishResult>, IpcError> {
@@ -302,7 +302,7 @@ pub async fn cmd_publish_release(
         let push_argv = GitWriter::push_tag_argv(&plan.remote, &plan.tag)?;
         let push_policy = guard(&repo_path, &GitWriter::argv_refs(&push_argv))?;
 
-        let secrets = super::staging::secret_policy(allow_secrets);
+        let secrets = super::staging::secret_policy(shown_findings);
         if plan.create_tag {
             GitWriter::create_tag_with_policy(
                 &repo_path,
@@ -311,7 +311,7 @@ pub async fn cmd_publish_release(
                 Some(&plan.message),
                 sign,
                 signing_key.as_deref(),
-                secrets,
+                secrets.clone(),
             )?;
         }
         let output = GitWriter::push_tag_with_policy(

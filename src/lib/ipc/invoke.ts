@@ -87,6 +87,32 @@ export function ipcErrorKind(error: unknown): IpcErrorKind {
   return readIpcError(error)?.kind ?? "unclassified";
 }
 
+/**
+ * What a secret-scan refusal showed the person: the part of its detail that
+ * "Commit anyway", "Push anyway" and "Publish anyway" hand back, so the
+ * backend can refuse again when it now finds something they were not shown.
+ * Mirrors `ShownFindings` in src-tauri/src/leak_scan/staged.rs, and holds
+ * shapes, paths and lines, never a value.
+ */
+export interface ShownFindings {
+  hits: { rule: string; path: string; line: number }[];
+  hits_total: number;
+  skipped: { path: string; reason: string; bytes: number | null }[];
+  skipped_total: number;
+  failure: string | null;
+}
+
+/**
+ * The findings of a `secret_scan_blocked` rejection, or null for any other. A
+ * refusal with no detail gives back an empty object, which the backend reads
+ * as "shown nothing".
+ */
+export function shownFindings(error: unknown): ShownFindings | null {
+  const refused = readIpcError(error);
+  if (refused?.kind !== "secret_scan_blocked") return null;
+  return (refused.detail ?? {}) as ShownFindings;
+}
+
 /** True when the rejection is the backend declining to start git under load. */
 function isDeferred(error: unknown): boolean {
   return ipcErrorKind(error) === "deferred_under_load";

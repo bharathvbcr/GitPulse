@@ -62,7 +62,9 @@
 //! fetched from a promisor remote: a commit whose objects are not all here
 //! fails the scan.
 
-use super::staged::{refusal, scan_blobs, scan_diff, scan_message, Gate, Policy, ScanFailure};
+use super::staged::{
+    refusal, refuse_unless_shown, scan_blobs, scan_diff, scan_message, Gate, Policy, ScanFailure,
+};
 use super::{
     note_scan_completed, pair_sections, parse_patch, parse_raw, Paired, RawEntry, SkipReason,
     Tally, ENGINE,
@@ -877,9 +879,9 @@ pub fn scan_range(
 }
 
 /// The push gate. `Ok` means every commit the push would send, and every tag
-/// message it is known to, was scanned and is clean, or a person overrode the gate. Run it under the repository
-/// lock, just before the push, so GitPulse's own writes cannot move the refs
-/// in between.
+/// message it is known to, was scanned and is clean, or holds only what a
+/// person was shown and let through. Run it under the repository lock, just
+/// before the push, so GitPulse's own writes cannot move the refs in between.
 pub fn guard_push(
     repo: &Path,
     remote: Option<&str>,
@@ -897,13 +899,6 @@ pub fn guard_push_within(
     policy: Policy,
     limits: RangeLimits,
 ) -> Result<(), CommandError> {
-    if policy == Policy::HumanOverride {
-        log::warn!(
-            target: "leak_scan",
-            "push proceeds past the secret scan on a person's explicit override"
-        );
-        return Ok(());
-    }
     let scan = resolve_push(repo, remote, refs).and_then(|range| scan_range(repo, &range, limits));
     match scan {
         Ok(scan) if scan.tally.is_clean() => {
@@ -918,8 +913,8 @@ pub fn guard_push_within(
             );
             Ok(())
         }
-        Ok(scan) => Err(refusal(Gate::Push, Some(&scan.tally), None)),
-        Err(failure) => Err(refusal(Gate::Push, None, Some(&failure))),
+        Ok(scan) => refuse_unless_shown(Gate::Push, &policy, Some(&scan.tally), None),
+        Err(failure) => refuse_unless_shown(Gate::Push, &policy, None, Some(&failure)),
     }
 }
 

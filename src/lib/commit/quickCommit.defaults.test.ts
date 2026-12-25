@@ -38,7 +38,7 @@ const fakeRepoStore = Object.assign(
     quickCommit: vi.fn(
       async (
         _message: string,
-        _allowSecrets?: boolean,
+        _shown?: unknown,
         _noVerify?: boolean,
         _sessionContext?: unknown,
       ) => ({ ok: true }) as const,
@@ -146,7 +146,7 @@ describe("the real dependencies behind Quick Commit", () => {
     ]);
 
     await promptQuickCommit();
-    expect(fakeRepoStore.quickCommit).toHaveBeenCalledWith("feat: typed", false, false, {
+    expect(fakeRepoStore.quickCommit).toHaveBeenCalledWith("feat: typed", null, false, {
       sessionId: "sess-quick-1",
       actorKind: "claude",
       summary: "add feature",
@@ -155,7 +155,7 @@ describe("the real dependencies behind Quick Commit", () => {
     fakeRepoStore.quickCommit.mockClear();
     state.update((s) => ({ ...s, selectedCommitSession: "sess-quick-2" }));
     await promptQuickCommit();
-    expect(fakeRepoStore.quickCommit).toHaveBeenCalledWith("feat: typed", false, false, {
+    expect(fakeRepoStore.quickCommit).toHaveBeenCalledWith("feat: typed", null, false, {
       sessionId: "sess-quick-2",
       actorKind: "codex",
       summary: "fix tests",

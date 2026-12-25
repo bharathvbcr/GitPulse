@@ -786,6 +786,13 @@ flowchart TD
   record; a scan it marks partial, or one that carries no audit, is never
   shown as clean.
 
+### Going On Past the Secret Scan
+- "Commit anyway", "Push anyway" and "Publish anyway" cover the findings the
+  refusal showed, not whatever is there when the button is pressed. The scan runs
+  again, and a finding that was not shown (a file an agent staged in the
+  meantime) refuses again with the new list. A scan that cannot finish can still
+  be gone past.
+
 ### Secret Scan as Git Hooks
 - The commit and push gate stands in front of what Waylode runs itself. A person
   can put the same scan in a repository's Git hooks, for commits and pushes made

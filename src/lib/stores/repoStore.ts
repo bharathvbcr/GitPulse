@@ -5,7 +5,7 @@ import type { AgreedRestack, RestackRecord, StackRestack } from "../workbench/po
 import type { RebaseOutcome, RebaseRangeCommit, RebaseStep } from "../rebase/planner";
 import type { CommitSignatureCheck } from "../pulse/types";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
-import { invoke, ipcErrorKind } from "../ipc/invoke";
+import { invoke, ipcErrorKind, shownFindings, type ShownFindings } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
 import { interfaceStore } from "./interfaceStore";
 import { applyFeatureClamp } from "../features/clamp";
@@ -767,19 +767,29 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
    * A push the secret scan refused, offered once more past the scan. The
    * toast carries the refusal (shape, commit, path and line, never a value);
    * its "Push anyway" button is the only caller of `again`, which pushes the
-   * repository that was refused, not whichever tab is active by then. No
-   * member takes the override from a caller, so no other path can send it.
+   * repository that was refused, not whichever tab is active by then, past the
+   * findings that toast showed. No member takes the override from a caller, so
+   * no other path can send it.
    */
   function offerPushPastSecretScan(
     outcome: MutationOutcome,
-    again: () => Promise<MutationOutcome>,
+    again: (shown: ShownFindings) => Promise<MutationOutcome>,
   ): MutationOutcome {
-    if (outcome.ok || !secretScanRefused(outcome.cause)) return outcome;
+    const shown = outcome.ok ? null : shownFindings(outcome.cause);
+    if (!shown) return outcome;
     // Sticky (duration 0): an action toast otherwise expires, and this one is
     // the only place the refusal's findings are shown.
     toastStore.error(
       outcome.error ?? "Push blocked by the secret scan.",
-      { label: "Push anyway", onClick: async () => (await again()).ok },
+      {
+        label: "Push anyway",
+        onClick: async () => {
+          const next = await again(shown);
+          // Refused again for findings this toast did not show: `again` raised
+          // one that does, so this one goes.
+          return next.ok || secretScanRefused(next.cause);
+        },
+      },
       0,
     );
     return { ...outcome, surfaced: true };
@@ -1101,12 +1111,13 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           expected: (err) => err instanceof RestoreNeedsConfirmation,
         },
       ),
-    // `allowSecrets` is the person's "Commit anyway" after the secret scan
-    // refused this commit (`secret_scan_blocked`); nothing else passes it.
+    // `shown` is what the secret scan's refusal of this commit
+    // (`secret_scan_blocked`) showed the person who then chose "Commit anyway";
+    // nothing else passes it.
     commit: async (
       message: string,
       amend: boolean = false,
-      allowSecrets: boolean = false,
+      shown: ShownFindings | null = null,
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
       target?: { fixupTarget?: string | null; squashTarget?: string | null } | null,
@@ -1127,7 +1138,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           repoPath: path,
           message,
           amend,
-          allowSecrets,
+          ...(shown ? { shownFindings: shown } : {}),
           noVerify,
           ...(sessionContext ? { sessionContext } : {}),
           ...(fixupTarget ? { fixupTarget } : {}),
@@ -1137,7 +1148,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     },
     quickCommit: async (
       message: string,
-      allowSecrets: boolean = false,
+      shown: ShownFindings | null = null,
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
     ) =>
@@ -1145,7 +1156,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         invokeFn("cmd_quick_commit", {
           repoPath: path,
           message,
-          allowSecrets,
+          ...(shown ? { shownFindings: shown } : {}),
           noVerify,
           ...(sessionContext ? { sessionContext } : {}),
         }),
@@ -1869,8 +1880,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       const session = target === undefined ? activeSession() : undefined;
       const refused: MutationTarget | null =
         target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
-      const run = (allowSecrets: boolean, at: MutationTarget | null | undefined) =>
-        runMutating(
+      const run = async (
+        shown: ShownFindings | null,
+        at: MutationTarget | null | undefined,
+      ): Promise<MutationOutcome> => {
+        const outcome = await runMutating(
           force ? "push-force" : "push",
           [remote, branch].filter(Boolean).join(" ") || "upstream",
           (path) =>
@@ -1879,14 +1893,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               remote,
               branch,
               force,
-              ...(allowSecrets ? { allowSecrets } : {}),
+              ...(shown ? { shownFindings: shown } : {}),
             }).then(dropGitHubContext(path)),
           {
             target: at,
-            expected: (err) => remoteCancelled(err) || (!allowSecrets && secretScanRefused(err)),
+            expected: (err) => remoteCancelled(err) || secretScanRefused(err),
           },
-        ).then((outcome) => noteRemoteCancelled("Push", outcome));
-      return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
+        );
+        return offerPushPastSecretScan(noteRemoteCancelled("Push", outcome), (seen) => run(seen, refused));
+      };
+      return run(null, target);
     },
     reportIssue: async (
       title: string,
@@ -1917,12 +1933,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         return { ok: false, error: describeError(err, "repo") };
       }
     },
-    // `allowSecrets` only from the release pane's "Publish anyway" button,
-    // under a `secret_scan_blocked` refusal of this tag's push.
+    // `shown` only from the release pane's "Publish anyway" button, under the
+    // `secret_scan_blocked` refusal of this tag's push it is taken from.
     publishRelease: async (
       tag: string,
       message: string,
-      allowSecrets: boolean = false,
+      shown: ShownFindings | null = null,
       signOptions?: TagSignOptions,
     ) => {
       const sign = signOptions?.sign === true;
@@ -1932,7 +1948,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           repoPath: path,
           tag,
           message,
-          ...(allowSecrets ? { allowSecrets } : {}),
+          ...(shown ? { shownFindings: shown } : {}),
           ...(sign ? { sign: true } : {}),
           ...(signingKey ? { signingKey } : {}),
         }),

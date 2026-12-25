@@ -5,7 +5,9 @@
 
 use super::*;
 use crate::diff::IndexEntry;
-use crate::engine::git_writer::{CommitSessionContext, PatchDirection, SecretPolicy};
+use crate::engine::git_writer::{
+    CommitSessionContext, PatchDirection, SecretPolicy, ShownFindings,
+};
 use crate::engine::{discard, discard_lines};
 use crate::ipc_error::CommandError;
 
@@ -147,16 +149,12 @@ pub async fn cmd_undo_selective_discard(
 }
 
 /// The secret gate's policy for a commit or push the webview asked for.
-/// `allow_secrets` is sent only by the commit view's "Commit anyway" button
-/// and the "Push anyway" / "Publish anyway" actions on a push refusal, which
-/// a person sees after the scan refused; it is no MCP tool's argument, so an
-/// agent cannot set it.
-pub(super) fn secret_policy(allow_secrets: Option<bool>) -> SecretPolicy {
-    if allow_secrets == Some(true) {
-        SecretPolicy::HumanOverride
-    } else {
-        SecretPolicy::Enforce
-    }
+/// `shown_findings` is sent only by the commit view's "Commit anyway" button
+/// and the "Push anyway" / "Publish anyway" actions on a push refusal, and is
+/// that refusal's own detail: what the person read before going on. It is no
+/// MCP tool's argument, so an agent cannot set it.
+pub(super) fn secret_policy(shown_findings: Option<ShownFindings>) -> SecretPolicy {
+    shown_findings.map_or(SecretPolicy::Enforce, SecretPolicy::HumanOverride)
 }
 
 /// Commits the index, after the harness's command gate has judged the exact
@@ -169,7 +167,7 @@ pub async fn cmd_commit(
     repo_path: String,
     message: String,
     amend: bool,
-    allow_secrets: Option<bool>,
+    shown_findings: Option<ShownFindings>,
     no_verify: Option<bool>,
     session_context: Option<CommitSessionContext>,
     fixup_target: Option<String>,
@@ -189,7 +187,7 @@ pub async fn cmd_commit(
             &repo_path,
             &message,
             amend,
-            secret_policy(allow_secrets),
+            secret_policy(shown_findings),
             skip_hooks,
             session_context.as_ref(),
             fixup,
@@ -214,7 +212,7 @@ pub async fn cmd_commit(
 pub async fn cmd_quick_commit(
     repo_path: String,
     message: String,
-    allow_secrets: Option<bool>,
+    shown_findings: Option<ShownFindings>,
     no_verify: Option<bool>,
     session_context: Option<CommitSessionContext>,
 ) -> Result<Guarded<String>, IpcError> {
@@ -231,7 +229,7 @@ pub async fn cmd_quick_commit(
         let output = GitWriter::quick_commit_with_session(
             &repo_path,
             &message,
-            secret_policy(allow_secrets),
+            secret_policy(shown_findings),
             skip_hooks,
             session_context.as_ref(),
         )?;

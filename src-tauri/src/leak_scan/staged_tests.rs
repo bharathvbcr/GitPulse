@@ -5,9 +5,10 @@
 //! through, and that a scan which could not finish never reads as clean.
 
 use super::staged::{
-    scan_staged, Policy, BATCH_BLOB_BYTES, BATCH_BUDGET_BYTES, STREAM_BUDGET_BYTES,
+    scan_staged, ShownFindings, ShownHit, ShownSkip, BATCH_BLOB_BYTES, BATCH_BUDGET_BYTES,
+    STREAM_BUDGET_BYTES,
 };
-use super::tests::{aws_key_id, github_pat};
+use super::tests::{aws_key_id, github_pat, go_on_past};
 use super::{scans_completed, SkipReason};
 use crate::engine::git_writer::GitWriter;
 use crate::ipc_error::IpcErrorKind;
@@ -117,12 +118,12 @@ fn a_person_can_commit_past_the_refusal() {
         &format!("AWS_ACCESS_KEY_ID={}\n", aws_key_id()),
     );
     git_in(dir.path(), &["add", "fixture.env"]);
-    assert!(GitWriter::commit(&path_of(&dir), "test: fixture", false).is_err());
+    let refused = GitWriter::commit(&path_of(&dir), "test: fixture", false).expect_err("blocked");
     GitWriter::commit_with_policy(
         &path_of(&dir),
         "test: fixture",
         false,
-        Policy::HumanOverride,
+        go_on_past(refused),
         false,
     )
     .expect("the override commits");
@@ -130,6 +131,91 @@ fn a_person_can_commit_past_the_refusal() {
         out(dir.path(), &["log", "-1", "--format=%s"]),
         "test: fixture"
     );
+}
+
+#[test]
+fn an_override_does_not_cover_a_secret_staged_after_the_refusal() {
+    let dir = repo_with_commit();
+    let path = path_of(&dir);
+    let plant = format!("AWS_ACCESS_KEY_ID={}\n", aws_key_id());
+    write(dir.path(), "fixture.env", &plant);
+    git_in(dir.path(), &["add", "fixture.env"]);
+    let refused = GitWriter::commit(&path, "test: fixture", false).expect_err("blocked");
+    let approved = go_on_past(refused);
+
+    // Another agent stages a second one before the person presses the button.
+    write(dir.path(), "late.env", &plant);
+    git_in(dir.path(), &["add", "late.env"]);
+    let before = head(&dir);
+    for again in [
+        GitWriter::commit_with_policy(&path, "test: fixture", false, approved.clone(), false),
+        GitWriter::quick_commit_with_policy(&path, "test: fixture", approved.clone(), false),
+    ] {
+        let err = again.expect_err("not what was shown");
+        assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
+        assert!(err.message().contains("you were not shown"));
+        assert!(err.message().contains("late.env:1"));
+        assert_eq!(head(&dir), before, "nothing was committed");
+    }
+
+    // A change that adds no finding, and one that takes the new finding away,
+    // leave the approval standing.
+    write(dir.path(), "late.env", "nothing here\n");
+    git_in(dir.path(), &["add", "late.env"]);
+    GitWriter::commit_with_policy(&path, "test: fixture", false, approved, false)
+        .expect("only what was shown is left");
+}
+
+#[test]
+fn an_override_covers_what_was_shown_and_nothing_else() {
+    let hit = |path: &str| ShownHit {
+        rule: "a rule".into(),
+        path: path.into(),
+        line: 1,
+    };
+    let skip = |path: &str, reason| ShownSkip {
+        path: path.into(),
+        reason,
+        bytes: None,
+    };
+    let of = |hits: Vec<ShownHit>, skipped: Vec<ShownSkip>| ShownFindings {
+        hits_total: hits.len() as u64,
+        skipped_total: skipped.len() as u64,
+        hits,
+        skipped,
+        failure: None,
+    };
+    let shown = of(
+        vec![hit("a"), hit("b")],
+        vec![skip("big", SkipReason::Oversized)],
+    );
+    assert!(shown.covers(&shown));
+    assert!(shown.covers(&of(vec![hit("b")], vec![])), "fewer");
+    assert!(!shown.covers(&of(vec![hit("c")], vec![])), "another");
+    assert!(!shown.covers(&of(vec![], vec![skip("c", SkipReason::Oversized)])));
+    assert!(!shown.covers(&ShownFindings {
+        hits_total: 3,
+        ..shown.clone()
+    }));
+    // An empty approval is not a blank one.
+    assert!(!ShownFindings::default().covers(&shown));
+
+    // Out of time at another commit: still the skip the person accepted.
+    let late = |path: &str, total| ShownFindings {
+        skipped_total: total,
+        ..of(vec![hit("a")], vec![skip(path, SkipReason::TimeLimit)])
+    };
+    assert!(late("3 commits from x on", 3).covers(&late("9 commits from y on", 9)));
+    assert!(!shown.covers(&late("9 commits from y on", 9)));
+
+    // A scan that fails every time can still be gone past.
+    let failed = |why: &str| ShownFindings {
+        failure: Some(why.into()),
+        ..Default::default()
+    };
+    assert!(failed("git failed").covers(&failed("git failed otherwise")));
+    assert!(!failed("git failed").covers(&shown), "now it can say what");
+    assert!(!shown.covers(&failed("git failed")));
 }
 
 #[test]
@@ -149,7 +235,7 @@ fn quick_commit_scans_what_add_all_staged() {
     GitWriter::quick_commit_with_policy(
         &path_of(&dir),
         "chore: everything",
-        Policy::HumanOverride,
+        go_on_past(err),
         false,
     )
     .expect("override commits");
@@ -306,7 +392,8 @@ fn removing_a_committed_token_is_not_blocked() {
         &format!("token={}\nkeep\n", github_pat()),
     );
     git_in(dir.path(), &["add", "old.cfg"]);
-    GitWriter::commit_with_policy(&path_of(&dir), "old", false, Policy::HumanOverride, false)
+    let refused = GitWriter::commit(&path_of(&dir), "old", false).expect_err("blocked");
+    GitWriter::commit_with_policy(&path_of(&dir), "old", false, go_on_past(refused), false)
         .unwrap();
     write(dir.path(), "old.cfg", "keep\n");
     git_in(dir.path(), &["add", "old.cfg"]);
@@ -567,7 +654,8 @@ fn a_token_in_the_commit_message_blocks_every_commit_path() {
         assert!(!err.message().contains(&token[..10]));
         assert_eq!(head(&dir), before, "nothing was committed");
     }
-    GitWriter::commit_with_policy(&path, &message, false, Policy::HumanOverride, false)
+    let refused = GitWriter::commit(&path, &message, false).expect_err("blocked");
+    GitWriter::commit_with_policy(&path, &message, false, go_on_past(refused), false)
         .expect("a person can commit past the refusal");
     assert_ne!(head(&dir), before);
 }
@@ -587,6 +675,8 @@ fn a_token_in_a_tag_message_blocks_the_tag() {
 
     GitWriter::create_tag(&path, "v1", None, Some("release"), false, None)
         .expect("a clean message tags");
+    let refused =
+        GitWriter::create_tag(&path, "v2", None, Some(&message), false, None).expect_err("blocked");
     GitWriter::create_tag_with_policy(
         &path,
         "v2",
@@ -594,7 +684,7 @@ fn a_token_in_a_tag_message_blocks_the_tag() {
         Some(&message),
         false,
         None,
-        Policy::HumanOverride,
+        go_on_past(refused),
     )
     .expect("a person can publish past the refusal");
     assert_eq!(out(dir.path(), &["tag", "--list"]), "v1\nv2");
