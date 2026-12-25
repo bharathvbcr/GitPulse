@@ -268,7 +268,8 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  check("Stage Selected marks only the selected line as the one to stage",()=>stagingCalls[0].kind==="stage"&&selectedIn(stagingCalls[0]).join()==="old two");
  stagingCalls.length=0;
  check("a diff that does not say which content it shows offers no discard",()=>hunkButtons("Discard hunk").length===0);
- await open({text:twoHunks().replace("\n","\nindex 422c2b7..19ad5dd 100644\n"),truncated:false});
+ const [diffLine,...restOfDiff]=twoHunks().split("\n");
+ await open({text:[diffLine,"index 422c2b7..19ad5dd 100644",...restOfDiff].join("\n"),truncated:false});
  hunkButtons("Discard hunk")[1].click();await until(()=>stagingCalls.length===1,"hunk discard");
  check("Discard Hunk sends exactly that hunk's changed lines and the content the diff shows",()=>stagingCalls[0].kind==="discard"&&stagingCalls[0].worktreeId==="19ad5dd"&&selectedIn(stagingCalls[0]).join()==="old forty,new forty");
  stagingCalls.length=0;

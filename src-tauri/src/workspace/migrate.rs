@@ -62,6 +62,10 @@ pub struct ExportOptions {
     pub repo_root: PathBuf,
     pub config_dir: PathBuf,
     pub output_archive: PathBuf,
+    /// Whether to carry the code index (the DevMap store, and a stacked worktree's base
+    /// and delta). It can be rebuilt from the repository, and a large repository's is
+    /// over the archive's limit for one file.
+    pub include_index: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,6 +83,12 @@ pub struct ImportOptions {
     pub archive_path: PathBuf,
     pub repo_root: PathBuf,
     pub config_dir: PathBuf,
+    /// Refuse the whole import when a store it would write is already there, or when
+    /// the profile has a task board or terminal history, carried or not. Those two hold
+    /// every repository's rows: replacing them drops the others', and the rebind that
+    /// follows an import would move the rows of this host's repository at the old path.
+    /// A failed import then takes back what it wrote, so it can be run again.
+    pub no_replace: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -324,7 +334,7 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
     // 4. stack_lease.json + its base (base.sqlite, the CSR sidecar when the lease
     //    declares one, and for Format 3 the blob's manifest.json), optional delta.sqlite
     let lease_src = stack_lease_path(&repo_root);
-    if lease_src.is_file() {
+    if opts.include_index && lease_src.is_file() {
         let lease = read_stack_lease(&lease_src)?;
         let base = locate_stack_base(&lease, &lease_src, &repo_root)?;
         let live = LiveStackBase::find(&lease, &base)?;
@@ -426,7 +436,11 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
     }
 
     // 5. devmap.sqlite
-    if let Some((devmap_src, rel_posix)) = find_devmap_sqlite(&repo_root) {
+    let index = opts
+        .include_index
+        .then(|| find_devmap_sqlite(&repo_root))
+        .flatten();
+    if let Some((devmap_src, rel_posix)) = index {
         let staged = staging.path().join("devmap.sqlite");
         snapshot_sqlite(&devmap_src, &staged)?;
         devmap_store::seed::verify_staged_integrity(&staged)
@@ -674,6 +688,35 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
     if let Some(shared) = &shared_base {
         shared.check()?;
     }
+    if opts.no_replace {
+        // The last two are where earlier builds kept them; this one still reads both.
+        let profile = [
+            crate::workbench::board_adoption::board_in(&opts.config_dir),
+            opts.config_dir
+                .join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE),
+            opts.config_dir.join("workbench.sqlite"),
+            opts.config_dir
+                .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE),
+        ];
+        let destinations = install_plan
+            .iter()
+            .map(|(_, dst, _, _)| dst)
+            .chain(stack_lease_install.iter().map(|(_, dst)| dst))
+            .chain(&profile);
+        for dst in destinations {
+            // Not `exists()`: a place that cannot be looked at is not an empty one.
+            match fs::symlink_metadata(dst) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot look at {}: {e}", dst.display())),
+                Ok(_) => {
+                    return Err(format!(
+                        "{} already exists; nothing was imported (--no-replace)",
+                        dst.display()
+                    ))
+                }
+            }
+        }
+    }
 
     // 5. Commit phase, under the shared bases lock for a Format-3 base: the
     //    blob goes first, then the other stores, then, in devmap's provision
@@ -685,18 +728,24 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
     if let Some(shared) = &shared_base {
         shared.publish()?;
     }
-    for (staged_path, dst_path, mode, is_sqlite) in &install_plan {
-        install_store_file(&repo_root, &opts.config_dir, staged_path, dst_path, *mode)?;
-        if *is_sqlite {
-            remove_sqlite_sidecars(dst_path);
+    let finish = || {
+        if let Some(shared) = &shared_base {
+            shared.register()?;
         }
-    }
-    if let Some(shared) = &shared_base {
-        shared.register()?;
-    }
-    if let Some((staged_lease, lease_dst)) = &stack_lease_install {
-        install_store_file(&repo_root, &opts.config_dir, staged_lease, lease_dst, None)?;
-    }
+        match &stack_lease_install {
+            Some((staged, dst)) => {
+                install_store_file(&repo_root, &opts.config_dir, staged, dst, None)
+            }
+            None => Ok(()),
+        }
+    };
+    install_stores(
+        &repo_root,
+        &opts.config_dir,
+        &install_plan,
+        opts.no_replace,
+        finish,
+    )?;
 
     Ok(ImportReport {
         ok: true,
@@ -2625,6 +2674,37 @@ fn check_store_file(repo_root: &Path, config_dir: &Path, dst: &Path) -> Result<(
     crate::fs_entry::check_inside(&store_folder(repo_root, config_dir, dst), dst).map(drop)
 }
 
+/// Installs every store in `plan`, then runs `finish`. With `take_back`, set when none of
+/// the destinations existed, a failure removes the ones already installed; without it they
+/// may have replaced a file, and what that held is gone.
+fn install_stores(
+    repo_root: &Path,
+    config_dir: &Path,
+    plan: &[(PathBuf, PathBuf, Option<u32>, bool)],
+    take_back: bool,
+    finish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut installed: Vec<&Path> = Vec::new();
+    let install = || {
+        for (staged_path, dst_path, mode, is_sqlite) in plan {
+            install_store_file(repo_root, config_dir, staged_path, dst_path, *mode)?;
+            installed.push(dst_path);
+            if *is_sqlite {
+                remove_sqlite_sidecars(dst_path);
+            }
+        }
+        finish()
+    };
+    let result = install();
+    if let (Err(error), true) = (&result, take_back) {
+        for path in installed {
+            fs::remove_file(path)
+                .map_err(|e| format!("{error}; and cannot take back {}: {e}", path.display()))?;
+        }
+    }
+    result
+}
+
 /// Installs one staged file, through the write `workspace unpack` shares.
 fn install_store_file(
     repo_root: &Path,
@@ -2875,7 +2955,30 @@ pub fn verify_persisted_trust_at(
 
 #[cfg(test)]
 mod tests {
-    use super::MAX_SUPPORTED_WORKBENCH_VERSION;
+    use super::{install_stores, MAX_SUPPORTED_WORKBENCH_VERSION};
+
+    /// Or the next run of the same import would meet its own files and refuse.
+    #[test]
+    fn an_import_that_replaces_nothing_takes_back_what_it_wrote_when_a_later_step_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let staged = root.join("staged");
+        std::fs::write(&staged, "rows").unwrap();
+        let first = root.join("first.sqlite");
+        let run = |second: &str, take_back, finish: Result<(), String>| {
+            let plan = [
+                (staged.clone(), first.clone(), None, true),
+                (root.join(second), root.join("second.sqlite"), None, true),
+            ];
+            install_stores(&root, &root, &plan, take_back, || finish)
+        };
+        run("missing", true, Ok(())).unwrap_err();
+        assert!(!first.exists());
+        run("staged", true, Err("lease".into())).unwrap_err();
+        assert!(!first.exists() && !root.join("second.sqlite").exists());
+        run("missing", false, Ok(())).unwrap_err();
+        assert!(first.exists(), "it may have replaced one");
+    }
 
     #[test]
     fn a_vendored_workbench_schema_is_one_this_rebind_has_reviewed() {
