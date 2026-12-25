@@ -6607,9 +6607,29 @@ impl LandQueueRegistry {
         })?;
         // Before the quarantine opens: its deadline is already running then, and
         // its git stream holds a spawn slot these scans would wait for.
-        for &idx in remaining {
-            if is_full_oid(&batch[idx].req.source_oid) {
-                batch[idx].secret_refusal(target_branch);
+        let unscanned: Vec<&QueueEntry> = remaining
+            .iter()
+            .map(|&idx| batch[idx].as_ref())
+            .filter(|entry| {
+                is_full_oid(&entry.req.source_oid) && entry.secret_refusal.get().is_none()
+            })
+            .collect();
+        // One scan for the whole batch; only when it is not clean, one for each.
+        let sources: Vec<&str> = unscanned
+            .iter()
+            .map(|entry| entry.req.source_oid.as_str())
+            .collect();
+        let all_clean = sources.len() > 1
+            && crate::leak_scan::range::lands_clean(
+                repo,
+                &sources,
+                &format!("refs/heads/{target_branch}"),
+            );
+        for entry in unscanned {
+            if all_clean {
+                let _ = entry.secret_refusal.set(None);
+            } else {
+                entry.secret_refusal(target_branch);
             }
         }
         let mut quarantine = QuarantineSession::open_with_parent_quarantines(
