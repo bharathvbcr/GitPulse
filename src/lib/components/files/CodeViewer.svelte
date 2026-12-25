@@ -1219,6 +1219,7 @@
       <!-- Inline Code Editor Mode -->
       <textarea
         bind:this={editorTextareaEl}
+        aria-label="Edit {filePath}"
         value={editDraft}
         oninput={onEditInput}
         disabled={isSaving}

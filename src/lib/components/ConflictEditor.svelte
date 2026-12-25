@@ -1848,6 +1848,7 @@
         {#if proposalItems.length > 0}
           <select
             class="gp-select"
+            aria-label="Conflict proposal"
             data-testid="proposal-ref-select"
             bind:value={selectedProposalRef}
           >
@@ -1863,6 +1864,7 @@
           class="gp-field min-w-56 flex-1 font-mono text-meta"
           data-testid="proposal-ref-input"
           bind:value={selectedProposalRef}
+          aria-label="Proposal ref"
           placeholder="refs/gitpulse/proposals/…"
         />
         <button
@@ -1902,6 +1904,7 @@
                 class="gp-field w-44 font-mono text-meta"
                 data-testid="proposal-target-branch-input"
                 bind:value={proposalTargetBranch}
+                aria-label="Target branch"
                 placeholder="Target branch (e.g. main)"
               />
             {/if}

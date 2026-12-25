@@ -1491,6 +1491,7 @@
     >
       <input
         bind:value={newPath}
+        aria-label="Worktree path"
         placeholder="/absolute/path for the worktree"
         required
         class="gp-field w-full font-mono"
@@ -1535,11 +1536,13 @@
         <div class="flex gap-1.5">
           <input
             bind:value={newBranch}
+            aria-label="New branch name"
             placeholder="new branch (optional)"
             class="gp-field flex-1 min-w-0 font-mono"
           />
           <input
             bind:value={startPoint}
+            aria-label="Start point"
             placeholder="start point"
             class="gp-field flex-1 min-w-0 font-mono"
           />
