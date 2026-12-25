@@ -1429,17 +1429,19 @@ impl SeededRetry {
                 return;
             }
             // A probe still running is waited for, whatever the limit.
-            let idle = matches!(
-                outcome.decision,
-                LiveRefreshDecision::SkipDeferred | LiveRefreshDecision::SkipUnavailable
-            ) && !outcome.probe_pending;
-            if idle && began.elapsed() >= limit {
-                log::warn!(
-                    target: "devmap",
-                    "seeded worktree {repo}: index refresh still deferred after {}s; it keeps the seeded index until something asks again ({})",
-                    began.elapsed().as_secs(),
-                    outcome.reason.as_deref().unwrap_or("no reason given")
-                );
+            if !outcome.probe_pending && began.elapsed() >= limit {
+                // A build this try started, or found running, goes on.
+                if matches!(
+                    outcome.decision,
+                    LiveRefreshDecision::SkipDeferred | LiveRefreshDecision::SkipUnavailable
+                ) {
+                    log::warn!(
+                        target: "devmap",
+                        "seeded worktree {repo}: index refresh still deferred after {}s; it keeps the seeded index until something asks again ({})",
+                        began.elapsed().as_secs(),
+                        outcome.reason.as_deref().unwrap_or("no reason given")
+                    );
+                }
                 return;
             }
         }
@@ -1460,8 +1462,8 @@ impl Drop for SeededRetry {
 /// slow status probe, or one build shed after it was started, left it on the
 /// main checkout's index.
 ///
-/// New tries stop after `limit`. A probe or build already running then is
-/// waited for, and each has its own deadline, so the thread ends. It also ends
+/// New tries stop after `limit`. A probe already running then is waited for,
+/// and has its own deadline, so the thread ends. It also ends
 /// once the folder is gone or is another one: a moved worktree is not followed.
 fn ask_again_for_seeded(path: &str, limit: Duration) {
     let Some(retry) =
@@ -5153,6 +5155,39 @@ exit 2
                 repo.path().join("built").exists()
             });
         }
+    }
+
+    /// The limit also holds when every build is shed and another asker collects
+    /// each outcome first, so that the retry only ever sees builds start.
+    #[test]
+    #[cfg(unix)]
+    fn a_seeded_retry_keeps_its_limit_when_others_collect_the_shed_builds() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository(BUILT_STUB);
+        let _release = ReleaseStub(repo.path().to_path_buf());
+        bound.set_status(stale_status());
+        let path = repo.path().to_string_lossy().into_owned();
+        let canon = canonical_repo_path(repo.path());
+        let shed_builds = || {
+            TEST_SHED_BUILDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        shed_builds().extend(std::iter::repeat_n(path.clone(), 100));
+        ask_again_for_seeded(&path, Duration::ZERO);
+        wait_for("the retry went on past its limit", || {
+            lock_finished_builds().remove(&path);
+            retries_for(&canon) == 0
+        });
+        // That one try's build thread may still be about to be shed.
+        wait_for("no build was shed", || shed_builds().len() < 100);
+        assert_eq!(shed_builds().len(), 99, "one try, then the limit");
+        shed_builds().clear();
+        assert!(!repo.path().join("built").exists());
     }
 
     /// A worktree removed while its refresh is being repeated: the removal
