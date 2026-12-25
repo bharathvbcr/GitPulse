@@ -153,7 +153,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
-          git add protocols/ packages/shared-contracts/ README.md docs/ contracts/ src-tauri/src/tool_install/release.rs waylode-dist-manifest.json
+          git add protocols/ packages/shared-contracts/ README.md docs/ wiki/Installation.md contracts/ src-tauri/src/tool_install/release.rs waylode-dist-manifest.json
           git commit -s -m "chore(release-train): sync stack contracts and docs for ${UPSTREAM_REPO} ${UPSTREAM_TAG}"
           auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git -c "http.https://github.com/.extraheader=${auth_header}" push origin "HEAD:refs/heads/${branch}"
