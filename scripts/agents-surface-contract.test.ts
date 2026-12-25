@@ -65,7 +65,7 @@ describe("Agents is swapped by hiding, never by unmounting", () => {
     const pane = app.slice(agents, agents + 500);
     expect(pane).toContain("gp-workspace");
     expect(pane).toContain("bg-background");
-    expect(pane).toContain('class:hidden={$interfaceStore.globalSurface !== "agents"}');
+    expect(pane).toContain('class:hidden={globalSurface !== "agents"}');
     expect(app).not.toMatch(/\{#if\s+agentsOpen\}[\s\S]{0,400}\{:(else|else if)/);
   });
 });

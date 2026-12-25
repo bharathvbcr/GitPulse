@@ -607,7 +607,7 @@ fn scan_shell_tokens(clause: &str) -> Vec<ShellToken<'_>> {
         let mut quoted = false;
         let mut expands = false;
         let mut all_unquoted_digits = true;
-        let mut opened = false;
+        let mut open_brackets = 0usize;
         let mut closing = 0usize;
 
         while i < n {
@@ -618,8 +618,14 @@ fn scan_shell_tokens(clause: &str) -> Vec<ShellToken<'_>> {
             // Right after a closing quote too: that bracket is not in the name.
             if quote == QuoteState::None && !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'<' | b'>')
             {
-                opened |= b == b'(';
-                closing = if b == b')' && !opened { closing + 1 } else { 0 };
+                // One opened in this word, as in `$(pwd)/a`, is closed first.
+                let closes_subshell = b == b')' && open_brackets == 0;
+                match b {
+                    b'(' => open_brackets += 1,
+                    b')' => open_brackets = open_brackets.saturating_sub(1),
+                    _ => {}
+                }
+                closing = if closes_subshell { closing + 1 } else { 0 };
             }
             match quote {
                 QuoteState::Single => {
@@ -4959,6 +4965,8 @@ mod security_hardening_tests {
             "cp /tmp/evil.json .mcp.json 2> >(cat)",
             "eval rm -f /tmp/x '>& .mcp.json'",
             "eval 'touch /tmp/x >& .mcp.json'",
+            "echo '{}' > $(pwd)/.claude/settings.json",
+            "(echo '{}' > $(pwd)/.claude/settings.json)",
         ] {
             let v = check_command_in_scope(Lane::Shared, root_str, cmd);
             assert!(

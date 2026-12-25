@@ -12,7 +12,10 @@
    * not list. "Copy setup prompt" is the no-click alternative: the same facts
    * as text for the user's own agent.
    */
-  import { AlertTriangle, Check, Clipboard, RefreshCw } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Check from "@lucide/svelte/icons/check";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { askConfirm } from "../stores/modalStore";
   import { copyText } from "../desktop/clipboard";

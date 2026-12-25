@@ -2,6 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { preflightForMerge, type MergePreflight } from "./mergePreflight";
   import Checkbox from "../Checkbox.svelte";
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
@@ -105,6 +106,7 @@
     onCheckedOut,
     onWorktreeOpened,
     onBusyChange,
+    revision = undefined,
   }: {
     repoPath: string;
     number: number;
@@ -135,6 +137,12 @@
     onWorktreeOpened?: (message: string) => void;
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
+    /**
+     * The listing row's version (its `updated_at` and CI status). When the
+     * parent's background refresh sees it move, the detail reloads in place
+     * (checks, reviews, preflight) without resetting what the reader has open.
+     */
+    revision?: string;
   } = $props();
 
   const initialReviewDraftKey = untrack(() => prReviewDraftKey(repoPath, number));
@@ -185,7 +193,7 @@
    * `number` itself would re-run then: a silent re-read that also threw away
    * the tab, the files and an override.
    */
-  const subject = $derived(`${repoPath}:${number}`);
+  const detailKey = $derived(`${repoPath}:${number}`);
   const requestedTab = $derived(initialTab);
   const reviewDraftKey = $derived(prReviewDraftKey(repoPath, number));
   let hydratedReviewKey = initialReviewDraftKey;
@@ -368,7 +376,7 @@
     try {
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) {
-        detailOf = subject;
+        detailOf = detailKey;
         detail = next;
         void refreshTriage();
         readAt = Date.now();
@@ -394,13 +402,13 @@
   }
 
   $effect(() => {
-    void subject;
+    void detailKey;
+    overridePreflight = false;
     diagnosticsScope = createAsyncGuard();
     detail = null;
     actionError = null;
     readAt = 0;
     showPassing = false;
-    overridePreflight = false;
     overrideReason = "";
     expandedCheckKey = null;
     annotationsByCheck = {};
@@ -419,6 +427,32 @@
       preflightGuard?.cancel();
       prOrderGuard?.cancel();
     };
+  });
+
+  // A moved listing revision reloads in place: no reset of the open tab, the
+  // expanded check or a typed override reason. `load()` cancels its own
+  // predecessor, so this needs no teardown, and the first run (the mount the
+  // effect above already loads for) is skipped.
+  let loadedRevision = untrack(() => revision);
+  $effect(() => {
+    const next = revision;
+    if (next === loadedRevision) return;
+    loadedRevision = next;
+    // New commits are announced instead: they are not swapped in under the reader.
+    if (untrack(() => newCommits)) return;
+    untrack(() => void load());
+  });
+
+  // An override is consent to merge past one head's preflight. When the
+  // reviewed head moves (an in-place reload after a push), the consent and
+  // its reason do not carry over to commits the reader has not seen.
+  const detailHead = $derived(detail?.head_oid ?? "");
+  $effect(() => {
+    void detailHead;
+    untrack(() => {
+      overridePreflight = false;
+      overrideReason = "";
+    });
   });
 
   const open = $derived(detail?.state === "OPEN");
@@ -459,14 +493,14 @@
 
   /** Says why an action failed: here, or in a toast once this pull request is no longer on screen. */
   function failed(from: string, message: string) {
-    if (gone || from !== subject) toastStore.error(message);
+    if (gone || from !== detailKey) toastStore.error(message);
     else actionError = message;
   }
 
   async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
     if (busy) return;
     const end = begin();
-    const from = subject;
+    const from = detailKey;
     const draftKey = reviewDraftKey;
     const submittedInline = action.kind === "review" && (action.comments?.length ?? 0) > 0;
     const scopeAtSubmit = reviewScopeKey;
@@ -502,7 +536,7 @@
   async function checkoutInPlace() {
     if (busy || locked) return;
     const end = begin();
-    const from = subject;
+    const from = detailKey;
     try {
       const result = await checkoutPullRequestInPlace(repoPath, number);
       onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
@@ -516,7 +550,7 @@
   async function openInWorktree() {
     if (busy || locked) return;
     const end = begin();
-    const from = subject;
+    const from = detailKey;
     try {
       const result = await openPullRequestWorktree(repoPath, number);
       (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
@@ -549,27 +583,34 @@
   async function merge() {
     if (!detail || busy) return;
     actionError = null;
-    let latestPreflight = preflight;
+    // Locked while it runs: a second click would start another and cancel this one.
+    const end = begin();
+    let checked: MergePreflight<PrPreflightReport>;
+    try {
+      checked = await preflightForMerge({
+        current: () => (detail ? { repoPath, number, headOid: detail.head_oid } : null),
+        loaded: preflight,
+        load: loadPreflight,
+        failed: () => preflightError !== null,
+      });
+    } finally {
+      end();
+    }
+    if (!checked.ok) {
+      actionError = checked.reason;
+      return;
+    }
+    const { target, report: latestPreflight } = checked;
     if (!latestPreflight && !overridePreflight) {
-      // Locked while it runs: a second click would start another and cancel this one.
-      const end = begin();
-      try {
-        latestPreflight = await loadPreflight();
-      } finally {
-        end();
-      }
-      if (!latestPreflight) {
-        actionError = `Preflight couldn't be read, so nothing says #${number} is safe to merge. Run it again, or check "Override preflight" to merge without it.`;
-        return;
-      }
-      if (!detail) return;
+      actionError = `Preflight couldn't be read, so nothing says #${target.number} is safe to merge. Run it again, or check "Override preflight" to merge without it.`;
+      return;
     }
     const hasStaleHead =
-      Boolean(latestPreflight?.head_oid) && latestPreflight?.head_oid !== detail.head_oid;
-    const isBlocked = latestPreflight !== null && preflightBlocks(latestPreflight, detail.head_oid);
+      Boolean(latestPreflight?.head_oid) && latestPreflight?.head_oid !== target.headOid;
+    const isBlocked = latestPreflight !== null && preflightBlocks(latestPreflight, target.headOid);
     if (isBlocked && !overridePreflight) {
       if (hasStaleHead) {
-        actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(detail.head_oid)}). Refresh the pull request or check "Override preflight".`;
+        actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(target.headOid)}). Refresh the pull request or check "Override preflight".`;
       } else if (latestPreflight?.blockers.length) {
         actionError = `Preflight blocked merge: ${latestPreflight.blockers.join("; ")}. Resolve blockers or check "Override preflight".`;
       } else {
@@ -581,14 +622,14 @@
     void run(
       {
         kind: "merge",
-        number,
+        number: target.number,
         method: mergeMethod,
         delete_branch: deleteBranch,
-        head_oid: detail.head_oid,
+        head_oid: target.headOid,
         override_preflight: overridePreflight,
         ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
       },
-      `Merged #${number}.`,
+      `Merged #${target.number}.`,
     );
   }
   const TABS: readonly PullRequestTab[] = ["overview", "conversation", "files"];
@@ -768,7 +809,7 @@
   }
 
   $effect(() => {
-    void subject;
+    void detailKey;
     diffGuard?.cancel();
     triageGuard?.cancel();
     conversationOpened = false;
@@ -959,7 +1000,7 @@
       <span class="min-w-0 flex-1">{loadError}</span>
       <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load()}>Try again</button>
     </div>
-  {:else if !detail || detailOf !== subject}
+  {:else if !detail || detailOf !== detailKey}
     <Skeleton variant="text" count={2} />
   {:else}
     <div class="space-y-2" data-testid="pr-detail-header">
@@ -1224,7 +1265,7 @@
     </div>
     <div class="space-y-3" role="tabpanel" id={panelId(tabGroup, "overview")} aria-labelledby="{tabGroup}-tab-overview" hidden={activeTab !== "overview"}>
     {#if detail.body.trim() || detail.body_truncated}
-      {#key subject}
+      {#key detailKey}
         <PullRequestBody source={detail.body} truncated={detail.body_truncated} {repoPath} what="description" />
       {/key}
     {:else}

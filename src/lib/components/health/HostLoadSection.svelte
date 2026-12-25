@@ -17,7 +17,7 @@
    * that it is still the same orphan before it signals anything.
    */
   import { onDestroy, onMount } from "svelte";
-  import { RefreshCw } from "@lucide/svelte";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import { keyedList } from "../../ui/eachKeys";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
   import BrandMark from "../BrandMark.svelte";

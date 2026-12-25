@@ -2,16 +2,14 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import {
-    CalendarClock,
-    Cloud,
-    Compass,
-    GitBranch,
-    GitCommit,
-    GitMerge,
-    GitPullRequest,
-    Tag,
-  } from "@lucide/svelte";
+  import CalendarClock from "@lucide/svelte/icons/calendar-clock";
+  import Cloud from "@lucide/svelte/icons/cloud";
+  import Compass from "@lucide/svelte/icons/compass";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import GitPullRequest from "@lucide/svelte/icons/git-pull-request";
+  import Tag from "@lucide/svelte/icons/tag";
   import type { Snippet } from "svelte";
   import type { GraphHitKind, VisualCommitRow } from "../canvas/GraphRenderer";
   import type { TooltipPlacement } from "../canvas/graphInteraction";

@@ -1,0 +1,587 @@
+{
+  "schema": 1,
+  "id": "conductor",
+  "name": "Conductor",
+  "version": "0.107.1 (21 December 2026)",
+  "checked": "2026-12-25",
+  "sources": {
+    "brand": {
+      "kind": "web",
+      "title": "Conductor brand assets",
+      "url": "https://www.conductor.build/brandkit",
+      "checked": "2026-12-25"
+    },
+    "terms": {
+      "kind": "web",
+      "title": "Conductor terms of service",
+      "url": "https://www.conductor.build/terms",
+      "checked": "2026-12-25"
+    },
+    "install": {
+      "kind": "web",
+      "title": "Install (Conductor docs)",
+      "url": "https://www.conductor.build/docs/installation",
+      "checked": "2026-12-25"
+    },
+    "workflow": {
+      "kind": "web",
+      "title": "Workflow (Conductor docs)",
+      "url": "https://www.conductor.build/docs/concepts/workflow",
+      "checked": "2026-12-25"
+    },
+    "wt": {
+      "kind": "web",
+      "title": "Git worktrees (Conductor docs)",
+      "url": "https://www.conductor.build/docs/concepts/git-worktrees",
+      "checked": "2026-12-25"
+    },
+    "cloudfaq": {
+      "kind": "web",
+      "title": "Cloud FAQ (Conductor docs)",
+      "url": "https://www.conductor.build/docs/cloud/faq",
+      "checked": "2026-12-25"
+    },
+    "mcp": {
+      "kind": "web",
+      "title": "Conductor MCP server (Conductor docs)",
+      "url": "https://www.conductor.build/docs/api/mcp",
+      "checked": "2026-12-25"
+    },
+    "checks": {
+      "kind": "web",
+      "title": "Checks (Conductor docs)",
+      "url": "https://www.conductor.build/docs/reference/checks",
+      "checked": "2026-12-25"
+    },
+    "diff": {
+      "kind": "web",
+      "title": "Diff viewer (Conductor docs)",
+      "url": "https://www.conductor.build/docs/reference/diff-viewer",
+      "checked": "2026-12-25"
+    },
+    "remote": {
+      "kind": "web",
+      "title": "Remote control (Conductor docs)",
+      "url": "https://www.conductor.build/docs/reference/remote-control",
+      "checked": "2026-12-25"
+    },
+    "sec": {
+      "kind": "web",
+      "title": "Security and permissions (Conductor docs)",
+      "url": "https://www.conductor.build/docs/reference/security-and-permissions",
+      "checked": "2026-12-25"
+    },
+    "btm": {
+      "kind": "web",
+      "title": "Big Terminal Mode (Conductor docs)",
+      "url": "https://www.conductor.build/docs/reference/big-terminal-mode",
+      "checked": "2026-12-25"
+    },
+    "issue": {
+      "kind": "web",
+      "title": "From issue to PR (Conductor docs)",
+      "url": "https://www.conductor.build/docs/guides/issue-to-pr",
+      "checked": "2026-12-25"
+    },
+    "settings": {
+      "kind": "web",
+      "title": "Configure settings (Conductor docs)",
+      "url": "https://www.conductor.build/docs/guides/configure-settings",
+      "checked": "2026-12-25"
+    },
+    "c45": {
+      "kind": "web",
+      "title": "Conductor 0.45.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.45.0-file-previews-codex-personalities",
+      "checked": "2026-12-25"
+    },
+    "c52": {
+      "kind": "web",
+      "title": "Conductor 0.52.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.52.0-sounds-colors",
+      "checked": "2026-12-25"
+    },
+    "c14": {
+      "kind": "web",
+      "title": "Conductor 0.14.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.14.0-command-palette",
+      "checked": "2026-12-25"
+    },
+    "c73": {
+      "kind": "web",
+      "title": "Conductor 0.73.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.73.0-pr-page",
+      "checked": "2026-12-25"
+    },
+    "c80": {
+      "kind": "web",
+      "title": "Conductor 0.80.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.80.0-stacks",
+      "checked": "2026-12-25"
+    },
+    "c84": {
+      "kind": "web",
+      "title": "Conductor 0.84.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.84.0-edit-files-directly-in-diffs",
+      "checked": "2026-12-25"
+    },
+    "c87": {
+      "kind": "web",
+      "title": "Conductor 0.87.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.87.0-search-across-files-opencode-2-0",
+      "checked": "2026-12-25"
+    },
+    "c89": {
+      "kind": "web",
+      "title": "Conductor 0.89.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.89.0-sign-in-with-chatgpt",
+      "checked": "2026-12-25"
+    },
+    "c95": {
+      "kind": "web",
+      "title": "Conductor 0.95.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.95.0-agents-that-manage-your-local-workspaces",
+      "checked": "2026-12-25"
+    },
+    "c101": {
+      "kind": "web",
+      "title": "Conductor 0.101.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.101.0-multi-repo-workspaces",
+      "checked": "2026-12-25"
+    },
+    "c104": {
+      "kind": "web",
+      "title": "Conductor 0.104.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.104.0-free-muse-ember-1-1-through-conductor",
+      "checked": "2026-12-25"
+    },
+    "c106": {
+      "kind": "web",
+      "title": "Conductor 0.106.0 changelog",
+      "url": "https://www.conductor.build/changelog/0.106.0-remote-control",
+      "checked": "2026-12-25"
+    },
+    "c107": {
+      "kind": "web",
+      "title": "Conductor 0.107.1 changelog",
+      "url": "https://www.conductor.build/changelog/0.107.1-claude-opus-5-6-and-sonnet-5-6",
+      "checked": "2026-12-25"
+    },
+    "c105": {
+      "kind": "web",
+      "title": "0.105.0: GPT-6.3 Astra | Conductor Changelog",
+      "url": "https://www.conductor.build/changelog/0.105.0-gpt-6-3-astra",
+      "checked": "2026-12-25"
+    },
+    "harness": {
+      "kind": "web",
+      "title": "Overview (harnesses) | Conductor Docs",
+      "url": "https://www.conductor.build/docs/reference/harnesses",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "unverified"
+    },
+    "git.interactive_rebase": {
+      "status": "unverified"
+    },
+    "git.conflict_editor": {
+      "status": "partial",
+      "note": "Conflicted files are listed first with accept buttons in the diff; a full merge editor is not described.",
+      "quote": "conflicted files sorted to top of git panel, accept buttons in diff view",
+      "sources": [
+        "c45"
+      ]
+    },
+    "git.undo": {
+      "status": "unverified"
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "Each workspace is a worktree that the app creates and archives.",
+      "quote": "When you create a workspace, Conductor creates a Git worktree for that workspace",
+      "sources": [
+        "wt"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "yes",
+      "note": "Workspaces on a GitHub pull request stack show the stack and move between its layers.",
+      "quote": "Workspaces on a GitHub PR stack now show the current PR",
+      "sources": [
+        "c80"
+      ]
+    },
+    "git.blame_history": {
+      "status": "unverified"
+    },
+    "git.submodules_lfs": {
+      "status": "unverified",
+      "note": "Changelog fixes mention both, but no page read describes handling them in the app."
+    },
+    "graph.lanes": {
+      "status": "unverified"
+    },
+    "graph.search": {
+      "status": "unverified"
+    },
+    "graph.actions": {
+      "status": "unverified"
+    },
+    "graph.compare": {
+      "status": "unverified"
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "Creates a pull request from the workspace.",
+      "quote": "Use those actions to create a pull request, respond to feedback, fix checks, and merge",
+      "sources": [
+        "diff"
+      ]
+    },
+    "pr.review": {
+      "status": "yes",
+      "note": "Shows the diff and the pull request's comments, and a pull request can be approved in the app; writing new line comments to the host is not described.",
+      "quote": "line counts and the merge, approve or fix action for any PR",
+      "sources": [
+        "c105",
+        "c73",
+        "diff"
+      ]
+    },
+    "pr.checks": {
+      "status": "yes",
+      "note": "The Checks tab lists CI and status checks.",
+      "quote": "The Checks tab collects the state you need before merging a workspace",
+      "sources": [
+        "checks"
+      ]
+    },
+    "pr.merge": {
+      "status": "yes",
+      "note": "Merges from the pull request page.",
+      "quote": "edit the title and description, and merge",
+      "sources": [
+        "c73"
+      ]
+    },
+    "pr.hosts": {
+      "status": "unverified",
+      "note": "Cloud workspaces support GitHub repositories only; pull request support for other hosts in local workspaces is not stated."
+    },
+    "agents.parallel": {
+      "status": "yes",
+      "note": "Runs several agents at once in workspaces listed in the sidebar.",
+      "quote": "Conductor is a Mac app for running coding agents in parallel",
+      "sources": [
+        "brand"
+      ]
+    },
+    "agents.isolation": {
+      "status": "yes",
+      "note": "Every workspace has its own worktree and branch.",
+      "quote": "Each workspace gets its own branch, git worktree, run environment, and shared context folder",
+      "sources": [
+        "brand"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "yes",
+      "note": "Runs Claude Code, Codex, Cursor, OpenCode, Muse Code and Antigravity.",
+      "quote": "Use Claude Code, Codex, Cursor, OpenCode, Muse Code, or Antigravity directly in Conductor",
+      "sources": [
+        "workflow"
+      ]
+    },
+    "agents.messaging": {
+      "status": "yes",
+      "note": "Agents in local workspaces can chat with another agent and wait for its reply.",
+      "quote": "start a chat with another agent, wait for its reply, and send follow-ups",
+      "sources": [
+        "c95"
+      ]
+    },
+    "agents.collision": {
+      "status": "unverified"
+    },
+    "agents.board": {
+      "status": "partial",
+      "note": "A workspace starts from an issue picked in a dialog; the sidebar groups workspaces by status but is not a board of unstarted tasks.",
+      "quote": "Choose a GitHub issue or Linear issue",
+      "sources": [
+        "issue"
+      ]
+    },
+    "agents.cloud": {
+      "status": "yes",
+      "note": "Cloud workspaces keep running with the app closed; they need a paid plan.",
+      "quote": "so it can continue working if you close the Conductor app",
+      "sources": [
+        "cloudfaq"
+      ]
+    },
+    "agents.load": {
+      "status": "unverified",
+      "note": "A 0.96.0 fix note mentions agents failing to start under memory pressure, but no page read documents a launch hold."
+    },
+    "agents.batch_land": {
+      "status": "unverified"
+    },
+    "chat.timeline": {
+      "status": "yes",
+      "note": "Tool calls and subagents are collapsible items in the chat.",
+      "quote": "tool calls and subagents expand and collapse",
+      "sources": [
+        "c101"
+      ]
+    },
+    "chat.approvals": {
+      "status": "yes",
+      "note": "Tool calls can ask for approval before the agent continues.",
+      "quote": "Some tool calls may ask for approval before the agent continues",
+      "sources": [
+        "sec"
+      ]
+    },
+    "chat.steer": {
+      "status": "yes",
+      "note": "Messages can steer a running agent or wait in an editable queue.",
+      "quote": "You can edit and reorder queued messages again",
+      "sources": [
+        "c106"
+      ]
+    },
+    "chat.resume": {
+      "status": "yes",
+      "note": "Chats are saved, and an archived workspace returns with its chat history.",
+      "quote": "restore it from there, including its chat history",
+      "sources": [
+        "workflow"
+      ]
+    },
+    "chat.attachments": {
+      "status": "yes",
+      "note": "Images and videos can be attached to a message.",
+      "quote": "Click an attached image or video to open it in a full-screen viewer",
+      "sources": [
+        "c101"
+      ]
+    },
+    "chat.rewind": {
+      "status": "partial",
+      "note": "Reset chat was removed in 0.104.0; a chat can still be forked from an earlier turn, which covers the conversation only.",
+      "quote": "You can still fork a chat from any turn",
+      "sources": [
+        "c104"
+      ]
+    },
+    "chat.model": {
+      "status": "yes",
+      "note": "A default model is set in Settings and a picker changes it per chat.",
+      "quote": "pick the model new chats start with",
+      "sources": [
+        "settings"
+      ]
+    },
+    "chat.diff": {
+      "status": "yes",
+      "note": "Comments on changed lines go back to the agent.",
+      "quote": "Comments can point at changed lines, so the agent gets more precise context",
+      "sources": [
+        "diff"
+      ]
+    },
+    "chat.remote": {
+      "status": "yes",
+      "note": "An iPhone app works in the Mac's local workspaces.",
+      "quote": "Remote control lets you use the Conductor iOS app to work in the local workspaces on your Mac",
+      "sources": [
+        "remote"
+      ]
+    },
+    "terminal.builtin": {
+      "status": "yes",
+      "note": "Big Terminal Mode gives a full terminal in the centre panel; it is enabled under Experimental settings.",
+      "quote": "replaces the center panel with a full terminal",
+      "sources": [
+        "btm"
+      ]
+    },
+    "terminal.splits": {
+      "status": "partial",
+      "note": "Terminal tabs are documented; an experimental Split tabs setting exists, but the pages read do not say it covers terminals.",
+      "quote": "Open as many chat, terminal, and browser tabs as you like in a workspace",
+      "sources": [
+        "c95"
+      ]
+    },
+    "terminal.persist": {
+      "status": "partial",
+      "note": "Terminal sessions are restored after a restart, but the sessions end when the app closes.",
+      "quote": "Terminal sessions restore after restart",
+      "sources": [
+        "btm",
+        "cloudfaq"
+      ]
+    },
+    "terminal.browser": {
+      "status": "yes",
+      "note": "Browser tabs open inside a workspace.",
+      "quote": "Open as many chat, terminal, and browser tabs as you like in a workspace",
+      "sources": [
+        "c95"
+      ]
+    },
+    "code.graph": {
+      "status": "unverified"
+    },
+    "code.search": {
+      "status": "yes",
+      "note": "Searches file contents in local and cloud workspaces.",
+      "quote": "in any local or cloud workspace to search file contents",
+      "sources": [
+        "c87"
+      ]
+    },
+    "code.editor": {
+      "status": "yes",
+      "note": "Changed files can be edited directly in the diff.",
+      "quote": "Changed files now open and edit directly in diffs by default",
+      "sources": [
+        "c84"
+      ]
+    },
+    "code.mcp_server": {
+      "status": "yes",
+      "note": "A hosted MCP server, in beta, lets other clients manage cloud workspaces; local workspaces are not covered.",
+      "quote": "hosted Model Context Protocol (MCP) server lets ChatGPT, Claude, Codex, and other MCP clients manage your cloud workspaces",
+      "sources": [
+        "mcp"
+      ]
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "unverified"
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "Cmd+K opens the command palette.",
+      "quote": "to open the command palette",
+      "sources": [
+        "c14"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "yes",
+      "note": "Shortcuts are set in Settings.",
+      "quote": "Set your own keyboard shortcuts in Settings",
+      "sources": [
+        "c95"
+      ]
+    },
+    "a11y.vision": {
+      "status": "yes",
+      "note": "Colour-blind friendly colour options in the Appearance settings.",
+      "quote": "Conductor now includes colorblind-friendly, accessible color options in Settings",
+      "sources": [
+        "c52"
+      ]
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "Released for macOS.",
+      "quote": "Conductor is available for macOS",
+      "sources": [
+        "install"
+      ]
+    },
+    "platform.windows": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The install page says there is no Windows version yet.",
+      "quote": "Conductor is not available for Windows or Linux yet",
+      "sources": [
+        "install"
+      ]
+    },
+    "platform.linux": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The install page says there is no Linux version yet.",
+      "quote": "Conductor is not available for Windows or Linux yet",
+      "sources": [
+        "install"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "partial",
+      "note": "Model loadouts sync in cloud organizations; syncing of other settings is not stated.",
+      "quote": "In cloud organizations, loadout changes sync across your devices",
+      "sources": [
+        "c89"
+      ]
+    },
+    "platform.import": {
+      "status": "yes",
+      "note": "Onboarding imports recent Claude Code and Codex sessions as chats.",
+      "quote": "Onboarding can now import your recent Claude Code and Codex sessions as chats",
+      "sources": [
+        "c107"
+      ]
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "The app is free; cloud workspaces need a paid plan whose price was not on the pages read.",
+      "quote": "Conductor is free to use. We do not bill or resell model usage",
+      "sources": [
+        "harness",
+        "cloudfaq"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "yes",
+      "note": "The terms allow the Mac app for internal business purposes and the docs describe it as free to use.",
+      "quote": "Such use is limited to Customer's personal or internal business purposes",
+      "sources": [
+        "terms",
+        "harness"
+      ]
+    },
+    "licence.no_account": {
+      "status": "unverified",
+      "note": "The app has a sign-in screen; no page read says whether local use works without an account."
+    },
+    "licence.open_source": {
+      "status": "no",
+      "basis": "structural",
+      "note": "The terms grant a licence that cannot be passed on, limited to internal or personal use, which rules out an open-source licence.",
+      "quote": "non-sublicensable license during the Subscription Period to install and use the Client-Side Software",
+      "sources": [
+        "terms"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "unverified",
+      "note": "The privacy page says that analytics are collected; a way to turn them off was not found."
+    }
+  }
+}

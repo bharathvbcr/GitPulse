@@ -1,0 +1,505 @@
+{
+  "schema": 1,
+  "id": "codex-app",
+  "name": "Codex app (ChatGPT desktop app)",
+  "version": "26.1209 (2026-12-10)",
+  "checked": "2026-12-25",
+  "sources": {
+    "rev": {
+      "kind": "web",
+      "title": "Code review",
+      "url": "https://learn.chatgpt.com/docs/code-review.md",
+      "checked": "2026-12-25"
+    },
+    "wt": {
+      "kind": "web",
+      "title": "Git worktrees",
+      "url": "https://learn.chatgpt.com/docs/environments/git-worktrees.md",
+      "checked": "2026-12-25"
+    },
+    "modes": {
+      "kind": "web",
+      "title": "Environment modes",
+      "url": "https://learn.chatgpt.com/docs/environments/modes.md",
+      "checked": "2026-12-25"
+    },
+    "sub": {
+      "kind": "web",
+      "title": "Subagents",
+      "url": "https://learn.chatgpt.com/docs/agent-configuration/subagents.md",
+      "checked": "2026-12-25"
+    },
+    "perm": {
+      "kind": "web",
+      "title": "Permission modes",
+      "url": "https://learn.chatgpt.com/docs/permission-modes.md",
+      "checked": "2026-12-25"
+    },
+    "prompt": {
+      "kind": "web",
+      "title": "Prompting",
+      "url": "https://learn.chatgpt.com/docs/prompting.md",
+      "checked": "2026-12-25"
+    },
+    "cl": {
+      "kind": "web",
+      "title": "Codex changelog",
+      "url": "https://learn.chatgpt.com/docs/changelog",
+      "checked": "2026-12-25"
+    },
+    "cmd": {
+      "kind": "web",
+      "title": "Commands",
+      "url": "https://learn.chatgpt.com/docs/reference/commands.md",
+      "checked": "2026-12-25"
+    },
+    "img": {
+      "kind": "web",
+      "title": "Image inputs",
+      "url": "https://learn.chatgpt.com/docs/image-inputs.md",
+      "checked": "2026-12-25"
+    },
+    "remote": {
+      "kind": "web",
+      "title": "Remote connections",
+      "url": "https://learn.chatgpt.com/docs/remote-connections.md",
+      "checked": "2026-12-25"
+    },
+    "term": {
+      "kind": "web",
+      "title": "Integrated terminal",
+      "url": "https://learn.chatgpt.com/docs/integrated-terminal.md",
+      "checked": "2026-12-25"
+    },
+    "browser": {
+      "kind": "web",
+      "title": "Browser",
+      "url": "https://learn.chatgpt.com/docs/browser.md",
+      "checked": "2026-12-25"
+    },
+    "set": {
+      "kind": "web",
+      "title": "Settings",
+      "url": "https://learn.chatgpt.com/docs/reference/settings.md",
+      "checked": "2026-12-25"
+    },
+    "inst": {
+      "kind": "web",
+      "title": "ChatGPT desktop app",
+      "url": "https://learn.chatgpt.com/docs/app.md",
+      "checked": "2026-12-25"
+    },
+    "qs": {
+      "kind": "web",
+      "title": "Quickstart",
+      "url": "https://learn.chatgpt.com/docs/quickstart.md",
+      "checked": "2026-12-25"
+    },
+    "linux": {
+      "kind": "web",
+      "title": "ChatGPT desktop app for Linux",
+      "url": "https://learn.chatgpt.com/docs/linux/linux-app.md",
+      "checked": "2026-12-25"
+    },
+    "imp": {
+      "kind": "web",
+      "title": "Import",
+      "url": "https://learn.chatgpt.com/docs/import.md",
+      "checked": "2026-12-25"
+    },
+    "cfg": {
+      "kind": "web",
+      "title": "Advanced configuration",
+      "url": "https://learn.chatgpt.com/docs/config-file/config-advanced.md",
+      "checked": "2026-12-25"
+    },
+    "pricehtml": {
+      "kind": "web",
+      "title": "Pricing",
+      "url": "https://learn.chatgpt.com/docs/pricing",
+      "checked": "2026-12-25"
+    },
+    "bedrock": {
+      "kind": "web",
+      "title": "Use ChatGPT and Codex with Amazon Bedrock",
+      "url": "https://learn.chatgpt.com/docs/amazon-bedrock.md",
+      "checked": "2026-12-25"
+    },
+    "dev": {
+      "kind": "web",
+      "title": "Developer settings",
+      "url": "https://learn.chatgpt.com/docs/developer-settings.md",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "partial",
+      "note": "The review pane stages, unstages or reverts a file or a hunk; single lines are not mentioned.",
+      "quote": "Stage, unstage, or revert a single hunk",
+      "sources": [
+        "rev"
+      ]
+    },
+    "git.interactive_rebase": {
+      "status": "unverified",
+      "note": "Not found in the app docs or changelog."
+    },
+    "git.conflict_editor": {
+      "status": "unverified"
+    },
+    "git.undo": {
+      "status": "unverified",
+      "note": "Reverting uncommitted changes is documented; undo of Git operations was not found."
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "The app creates worktrees for chats, reopens them, and deletes or cleans them up.",
+      "quote": "Codex creates a Git worktree based on the branch you selected",
+      "sources": [
+        "wt"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "yes",
+      "note": "Dependent pull requests are shown as a stack.",
+      "quote": "For changes split across dependent pull requests, use",
+      "sources": [
+        "rev"
+      ]
+    },
+    "git.blame_history": {
+      "status": "unverified"
+    },
+    "git.submodules_lfs": {
+      "status": "unverified"
+    },
+    "graph.lanes": {
+      "status": "unverified",
+      "note": "No commit graph found in the app docs or changelog."
+    },
+    "graph.search": {
+      "status": "unverified"
+    },
+    "graph.actions": {
+      "status": "unverified"
+    },
+    "graph.compare": {
+      "status": "unverified",
+      "note": "The review pane shows one commit or a branch against its base; choosing any two commits was not found."
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "A worktree's changes can be committed, pushed and opened as a GitHub pull request.",
+      "quote": "open a pull request on GitHub",
+      "sources": [
+        "wt"
+      ]
+    },
+    "pr.review": {
+      "status": "yes",
+      "note": "A review can be submitted as a comment, approval or change request.",
+      "quote": "Use Submit review to choose Comment, Approve, or Request changes",
+      "sources": [
+        "rev"
+      ]
+    },
+    "pr.checks": {
+      "status": "yes",
+      "note": "The pull request view includes the pull request's checks.",
+      "quote": "The Code Review plugin shows a pull request's description, changed files, comments, and checks",
+      "sources": [
+        "rev"
+      ]
+    },
+    "pr.merge": {
+      "status": "unverified",
+      "note": "Merging from the app was not found."
+    },
+    "pr.hosts": {
+      "status": "yes",
+      "note": "GitHub, plus GitLab merge requests in preview.",
+      "quote": "GitLab merge request support in Code Review is in preview",
+      "sources": [
+        "rev"
+      ]
+    },
+    "agents.parallel": {
+      "status": "yes",
+      "note": "Several chats run at once in one project and are listed in the sidebar.",
+      "quote": "Worktrees let Codex run multiple independent chats in the same project",
+      "sources": [
+        "wt"
+      ]
+    },
+    "agents.isolation": {
+      "status": "yes",
+      "note": "A chat can run in its own Git worktree.",
+      "quote": "Codex creates a Git worktree based on the branch you selected",
+      "sources": [
+        "wt"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "unverified"
+    },
+    "agents.messaging": {
+      "status": "unverified"
+    },
+    "agents.collision": {
+      "status": "unverified",
+      "note": "The docs advise keeping chats off the same files; a warning was not found."
+    },
+    "agents.board": {
+      "status": "unverified"
+    },
+    "agents.cloud": {
+      "status": "yes",
+      "note": "Tasks can run remotely in a hosted workspace.",
+      "quote": "run a remote task in its own workspace",
+      "sources": [
+        "modes"
+      ]
+    },
+    "agents.load": {
+      "status": "partial",
+      "note": "A setting caps how many subagent threads are open at once in a session; no check of memory or CPU was found.",
+      "quote": "Cap concurrently open spawned-agent threads, excluding the primary",
+      "sources": [
+        "sub"
+      ]
+    },
+    "agents.batch_land": {
+      "status": "unverified"
+    },
+    "chat.timeline": {
+      "status": "yes",
+      "note": "Command output and subagent activity appear as items in the chat, with a setting for how much output is shown.",
+      "quote": "how much command output appears in chats",
+      "sources": [
+        "dev",
+        "sub"
+      ]
+    },
+    "chat.approvals": {
+      "status": "yes",
+      "note": "Permission requests can be reviewed by the user in the app.",
+      "quote": "Choose Ask for approval to review requests yourself",
+      "sources": [
+        "perm"
+      ]
+    },
+    "chat.steer": {
+      "status": "yes",
+      "note": "A message can be added to the current run or queued for the next one.",
+      "quote": "adds the message to the current run",
+      "sources": [
+        "prompt"
+      ]
+    },
+    "chat.resume": {
+      "status": "yes",
+      "note": "Interrupted local chats resume when the app is reopened.",
+      "quote": "Codex now automatically resumes eligible local chats",
+      "sources": [
+        "cl"
+      ]
+    },
+    "chat.attachments": {
+      "status": "yes",
+      "note": "Images can be added to a prompt.",
+      "quote": "Drag an image into the prompt composer while holding",
+      "sources": [
+        "img"
+      ]
+    },
+    "chat.rewind": {
+      "status": "partial",
+      "note": "A new chat can be forked from an earlier message; the original chat and the files are not rewound.",
+      "quote": "You can now fork a conversation from an earlier message, not just the latest turn",
+      "sources": [
+        "cl"
+      ]
+    },
+    "chat.model": {
+      "status": "yes",
+      "note": "Commands open the model list and the effort choice.",
+      "quote": "Select effort | ⌃+⇧+M | | Open recent models",
+      "sources": [
+        "cmd"
+      ]
+    },
+    "chat.diff": {
+      "status": "yes",
+      "note": "Comments on diff lines guide Codex's next changes.",
+      "quote": "Inline comments let you attach feedback directly to specific lines in the diff",
+      "sources": [
+        "rev"
+      ]
+    },
+    "chat.remote": {
+      "status": "yes",
+      "note": "Work on a connected computer can be followed and steered from another device.",
+      "quote": "Send follow-up instructions, answer questions, and steer active work",
+      "sources": [
+        "remote"
+      ]
+    },
+    "terminal.builtin": {
+      "status": "yes",
+      "note": "Each chat has a terminal in its project or worktree.",
+      "quote": "includes a terminal scoped to its current project or worktree",
+      "sources": [
+        "term"
+      ]
+    },
+    "terminal.splits": {
+      "status": "partial",
+      "note": "Terminal tabs are documented; splitting the terminal was not found.",
+      "quote": "Added terminal tabs per thread",
+      "sources": [
+        "cl"
+      ]
+    },
+    "terminal.persist": {
+      "status": "unverified"
+    },
+    "terminal.browser": {
+      "status": "yes",
+      "note": "A built-in browser opens in a tab beside the chat.",
+      "quote": "to show the chat and tab side by side",
+      "sources": [
+        "browser"
+      ]
+    },
+    "code.graph": {
+      "status": "unverified"
+    },
+    "code.search": {
+      "status": "unverified",
+      "note": "A search for files is documented; a search of file contents was not found."
+    },
+    "code.editor": {
+      "status": "yes",
+      "note": "Code and Markdown files can be edited in the app.",
+      "quote": "Edit Markdown and code directly in the app",
+      "sources": [
+        "cl"
+      ]
+    },
+    "code.mcp_server": {
+      "status": "unverified",
+      "note": "The command that hosted Codex as an MCP server was removed, but that page covers the CLI and does not mention the desktop app."
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "unverified",
+      "note": "A changelog line mentions better screen reader navigation between messages, but no named screen reader or mode was found."
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "A command menu opens from the keyboard.",
+      "quote": "opens the app command palette",
+      "sources": [
+        "term"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "yes",
+      "note": "Shortcuts can be changed or reset in the settings.",
+      "quote": "to review commands, change bindings, or reset custom",
+      "sources": [
+        "set"
+      ]
+    },
+    "a11y.vision": {
+      "status": "unverified",
+      "note": "Themes, colours and fonts are adjustable; a high-contrast, colour-blind or app-wide motion option was not found."
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "A macOS app is released.",
+      "quote": "The ChatGPT desktop app is available for macOS, Windows, and Linux",
+      "sources": [
+        "qs"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "A Windows app is released.",
+      "quote": "The ChatGPT desktop app is available for macOS, Windows, and Linux",
+      "sources": [
+        "qs"
+      ]
+    },
+    "platform.linux": {
+      "status": "partial",
+      "note": "The Linux app is a preview for some Ubuntu, Debian and Fedora versions.",
+      "quote": "The ChatGPT desktop app for Linux is available in preview",
+      "sources": [
+        "linux"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "unverified"
+    },
+    "platform.import": {
+      "status": "yes",
+      "note": "Imports settings, skills, projects and recent work from Claude Code, Claude Cowork and Cursor.",
+      "quote": "The desktop app can import from",
+      "sources": [
+        "imp"
+      ]
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "The Free plan is $0 and includes the desktop app with one model; Go is $8, Plus $20 and Pro from $100 per month.",
+      "quote": "Explore Codex capabilities on quick coding tasks. $0 /month",
+      "sources": [
+        "pricehtml"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "unverified",
+      "note": "The pricing page does not say."
+    },
+    "licence.no_account": {
+      "status": "partial",
+      "note": "The usual route is a ChatGPT sign-in; local tasks can instead use Amazon Bedrock with AWS credentials, chosen on the desktop sign-in screen.",
+      "quote": "They do not use ChatGPT sign-in",
+      "sources": [
+        "bedrock",
+        "inst"
+      ]
+    },
+    "licence.open_source": {
+      "status": "unverified",
+      "note": "The vendor's list of open components covers the CLI and app server and does not mention the desktop app."
+    },
+    "licence.telemetry": {
+      "status": "partial",
+      "note": "A config flag turns off Codex analytics and metrics; whether it covers the rest of the ChatGPT app is not stated.",
+      "quote": "To disable analytics and the built-in",
+      "sources": [
+        "cfg"
+      ]
+    }
+  }
+}

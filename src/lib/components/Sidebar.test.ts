@@ -547,6 +547,33 @@ describe("Sidebar repoStatusViewState guards", () => {
     expect(body).not.toContain("Working tree clean");
   });
 
+  it("marks the change totals as a lower bound when a row's count was flagged", () => {
+    const row = (partial: Partial<StatusLike> & Pick<StatusLike, "path" | "status_code">): StatusLike => ({
+      is_staged: false,
+      is_conflicted: false,
+      additions: 0,
+      deletions: 0,
+      ...partial,
+    });
+    Object.assign(mockRepo, {
+      currentPath: "/r/flagged",
+      currentBranch: "main",
+      hasHydrated: true,
+      statuses: [
+        row({ path: "a.ts", status_code: " M", additions: 2, deletions: 1 }),
+        row({ path: "big.bin", status_code: "??", warnings: ["untracked file not line-counted: budget spent"] }),
+      ],
+    });
+    const flagged = render(Sidebar).body;
+    expect(flagged).toContain("~+2");
+    expect(flagged).toContain("1 file couldn't be fully counted");
+
+    mockRepo.statuses = [row({ path: "a.ts", status_code: " M", additions: 2, deletions: 1 })];
+    const verified = render(Sidebar).body;
+    expect(verified).not.toContain("~+2");
+    expect(verified).toContain('title="Total added / deleted lines across all changed files"');
+  });
+
   it("renders error notices with a refresh action instead of clean copy on read failure", () => {
     Object.assign(mockRepo, {
       currentPath: "/r/error",

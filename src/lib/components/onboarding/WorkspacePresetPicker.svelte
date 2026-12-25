@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { Check } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
   import { interfaceStore } from "../../stores/interfaceStore";
   import { featureStore } from "../../features/featureStore";
   import { WORKSPACE_PRESETS, type WorkspacePresetSpec } from "../../settings/profiles";

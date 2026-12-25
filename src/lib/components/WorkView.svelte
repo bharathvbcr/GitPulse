@@ -47,26 +47,24 @@
   import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { openExternal } from "../desktop/openExternal";
-  import {
-    AlertTriangle,
-    ArrowDown,
-    ArrowUp,
-    ExternalLink,
-    GitBranch,
-    GitPullRequest,
-    LayoutGrid,
-    Play,
-    RefreshCw,
-    Search,
-    ShieldCheck,
-    Trees,
-    Bot,
-    FileDiff,
-    GitMerge,
-    ChevronRight,
-    Plug,
-    Layers,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitPullRequest from "@lucide/svelte/icons/git-pull-request";
+  import LayoutGrid from "@lucide/svelte/icons/layout-grid";
+  import Play from "@lucide/svelte/icons/play";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Search from "@lucide/svelte/icons/search";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Trees from "@lucide/svelte/icons/trees";
+  import Bot from "@lucide/svelte/icons/bot";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Plug from "@lucide/svelte/icons/plug";
+  import Layers from "@lucide/svelte/icons/layers";
   import { openPullRequest } from "../github/openPullRequest";
   import { ciFact, reviewFact } from "../github/prPresentation";
   import EmptyState from "./EmptyState.svelte";
@@ -336,8 +334,14 @@
     ];
   });
 
+  // Each input compared on its own (the arrays by identity, which the store
+  // keeps until they change), so the summary is not re-walked on every
+  // keystroke-driven repoStore publish.
+  const hereBranch = $derived($repoStore.currentBranch);
+  const hereBranches = $derived($repoStore.branches);
+  const hereStatuses = $derived($repoStore.statuses);
   const here = $derived(
-    hereSummary($repoStore.currentBranch, $repoStore.branches, $repoStore.statuses, Boolean($repoStore.currentPath) && !$repoStore.isBare),
+    hereSummary(hereBranch, hereBranches, hereStatuses, Boolean($currentRepoPath) && !isBare),
   );
   const canResolvePrimary = $derived(!isBare && ((here && here.conflicted > 0) || hasParkedOrProbeFailure));
   const PROBE_FAILED_COPY = "Couldn't check for a parked merge or rebase here — this line is not “nothing is parked”.";

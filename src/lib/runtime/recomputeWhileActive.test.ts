@@ -49,8 +49,11 @@ describe("App hands FleetView its real active state", () => {
   it("mounts Fleet with props={{ active: fleetOpen }} through LazyView, like TaskBoard", () => {
     const mount = app.match(/<LazyView load=\{loadFleetView\}[^>]*\/>/)?.[0] ?? "";
     expect(mount).toMatch(/props=\{\{\s*active:\s*fleetOpen\s*\}\}/);
-    expect(app).toMatch(/const fleetOpen = \$derived\(\$interfaceStore\.globalSurface === "fleet"\)/);
-    expect(app).toMatch(/props=\{\{\s*active:\s*\$interfaceStore\.globalSurface\s*===\s*"tasks"/);
+    // Through a strictly-equal derived of the surface: interfaceStore
+    // publishes a fresh object for every preference write.
+    expect(app).toMatch(/const globalSurface = \$derived\(\$interfaceStore\.globalSurface\)/);
+    expect(app).toMatch(/const fleetOpen = \$derived\(globalSurface === "fleet"\)/);
+    expect(app).toMatch(/props=\{\{\s*active:\s*globalSurface\s*===\s*"tasks"/);
   });
 });
 

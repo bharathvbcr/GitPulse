@@ -11,7 +11,10 @@
 </script>
 
 <script lang="ts">
-  import { ChevronRight, Folder, ImageOff, Search } from "@lucide/svelte";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Folder from "@lucide/svelte/icons/folder";
+  import ImageOff from "@lucide/svelte/icons/image-off";
+  import Search from "@lucide/svelte/icons/search";
   import { untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
   import Dialog from "./Dialog.svelte";

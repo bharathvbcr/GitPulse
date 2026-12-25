@@ -289,6 +289,7 @@ describe("GPBG binary commit-graph Rust-to-TypeScript wire parity", () => {
         0,
         undefined,
         {
+          headCommitId: null,
           rowOffset: expected.start_row,
           crossingEdges: expected.crossing_edges,
         },

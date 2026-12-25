@@ -49,7 +49,8 @@
    * window so short that the panel's own chrome overflows the cap.
    */
   import { onMount, untrack } from "svelte";
-  import { Archive, ExternalLink } from "@lucide/svelte";
+  import Archive from "@lucide/svelte/icons/archive";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -61,7 +62,7 @@
   import { MAX_DELETE_BATCH } from "../workbench/taskDelete";
   import { cardMatchesQuery, parseTaskQuery, type QueryContext } from "../workbench/taskQuery";
   import { searchCards } from "../workbench/taskRank";
-  import { words as lexiconWords } from "../workbench/taskLexicon";
+  import { storeCredited, storeText } from "../workbench/taskSearchPlan";
   import { ARCHIVE_RULE, archiveStamp, archiveSummary, refreshPages, restoreAction, type ArchiveView } from "../workbench/taskArchive";
   import {
     STATUS_LABELS, explainError, listTasks,
@@ -110,18 +111,19 @@
    * box searched for `is:bug` as the words "is" and "bug".
    */
   const parsed = $derived(parseTaskQuery(query));
-  const storeQuery = $derived(parsed.text);
+  /** Stopwords left out and each word trimmed to its stem (`storeText`): the store ANDs every word it is sent. */
+  const storeQuery = $derived(storeText(parsed));
   const queryContext = $derived<QueryContext>({ repository, nowSec: now });
   /** Loaded rows not waiting out the board's undo window. */
   const live = $derived((result?.items ?? []).filter((card) => !hiddenIds.has(card.id)));
   const passing = $derived(live.filter((card) => cardMatchesQuery(card, parsed, queryContext)));
   /**
-   * The store has already matched every word it was sent (`parsed.text`),
+   * The store has already matched every word it was sent (`storeText`),
    * descriptions included, so only what it could not be asked is checked
    * here: `OR` alternatives and phrases, read the board's way (`taskRank`).
    * Never relaxed — the archive lists matches in completion order.
    */
-  const sentWords = $derived(new Set(lexiconWords(storeQuery)));
+  const sentWords = $derived(storeCredited(parsed));
   const rows = $derived(parsed.words
     ? searchCards(passing, parsed.words, { repoName: (id) => repository(id)?.name, storeMatched: (_, word) => sentWords.has(word) }, { order: "board", relax: false }).cards.map((hit) => hit.card)
     : passing);

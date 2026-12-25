@@ -1,0 +1,395 @@
+{
+  "schema": 1,
+  "id": "fork",
+  "name": "Fork",
+  "version": "2.73 for Mac (18 December 2026); 2.24 for Windows (6 November 2026)",
+  "checked": "2026-12-25",
+  "sources": {
+    "home": {
+      "kind": "web",
+      "title": "Fork home page",
+      "url": "https://git-fork.com/",
+      "checked": "2026-12-25"
+    },
+    "mac": {
+      "kind": "web",
+      "title": "Release Notes for Mac",
+      "url": "https://git-fork.com/releasenotes",
+      "checked": "2026-12-25"
+    },
+    "win": {
+      "kind": "web",
+      "title": "Release Notes for Windows",
+      "url": "https://git-fork.com/releasenoteswin",
+      "checked": "2026-12-25"
+    },
+    "graph": {
+      "kind": "web",
+      "title": "Collapsible git graph",
+      "url": "https://git-fork.com/blog/posts/collapsible-graph/",
+      "checked": "2026-12-25"
+    },
+    "win148": {
+      "kind": "web",
+      "title": "Fork for Windows 1.48",
+      "url": "https://git-fork.com/blog/posts/forkwin-1.48/",
+      "checked": "2026-12-25"
+    },
+    "quick": {
+      "kind": "web",
+      "title": "Quick Launch view",
+      "url": "https://git-fork.com/blog/posts/quick-launch/",
+      "checked": "2026-12-25"
+    },
+    "buy": {
+      "kind": "web",
+      "title": "Buy Fork",
+      "url": "https://git-fork.com/buy",
+      "checked": "2026-12-25"
+    },
+    "licence": {
+      "kind": "web",
+      "title": "Fork License",
+      "url": "https://git-fork.com/license",
+      "checked": "2026-12-25"
+    },
+    "faq": {
+      "kind": "web",
+      "title": "Fork Docs: Frequently Asked Questions",
+      "url": "https://raw.githubusercontent.com/fork-dev/Docs/master/faq.md",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "yes",
+      "note": "Changes can be staged down to single lines.",
+      "quote": "Stage / unstage changes line-by-line",
+      "sources": [
+        "home"
+      ]
+    },
+    "git.interactive_rebase": {
+      "status": "yes",
+      "note": "A visual dialog edits, reorders, squashes, rewords and drops commits.",
+      "quote": "Edit, reorder and squash your commits using visual interactive rebase",
+      "sources": [
+        "home",
+        "mac"
+      ]
+    },
+    "git.conflict_editor": {
+      "status": "yes",
+      "note": "A built-in resolver shows the sides of a conflict and lets the user edit the result.",
+      "quote": "Improved merge conflict resolver with manual editing support",
+      "sources": [
+        "mac",
+        "win"
+      ]
+    },
+    "git.undo": {
+      "status": "partial",
+      "note": "Lost commits can be restored through the reflog; an undo command for Git operations is not described.",
+      "quote": "Restore lost commits with Reflog",
+      "sources": [
+        "home"
+      ]
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "Worktrees are listed in the sidebar and can be created, opened and deleted.",
+      "quote": "Ability to create and delete worktrees",
+      "sources": [
+        "mac",
+        "win"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "partial",
+      "note": "A rebase can move dependent branches along with it; showing them as a stack is not described.",
+      "quote": "Add option to update dependent branches during rebase",
+      "sources": [
+        "win",
+        "mac"
+      ]
+    },
+    "git.blame_history": {
+      "status": "yes",
+      "note": "Has both a blame view and a history view for files and directories.",
+      "quote": "With blame view you can find the last commit which changed a particular file line",
+      "sources": [
+        "home"
+      ]
+    },
+    "git.submodules_lfs": {
+      "status": "yes",
+      "note": "Submodules and Git LFS are both listed features, including LFS locks, status and prune.",
+      "quote": "Add ability to lock/unlock LFS files",
+      "sources": [
+        "home",
+        "mac"
+      ]
+    },
+    "graph.lanes": {
+      "status": "yes",
+      "note": "The commit list draws branches and merges as a graph whose merges can be collapsed.",
+      "quote": "expand and collapse merge commits in the commit graph",
+      "sources": [
+        "graph"
+      ]
+    },
+    "graph.search": {
+      "status": "yes",
+      "note": "Commits can be searched by text, author, file path or diff content.",
+      "quote": "Ability to search commits by diff content",
+      "sources": [
+        "mac",
+        "win"
+      ]
+    },
+    "graph.actions": {
+      "status": "yes",
+      "note": "Branches are checked out from their labels in the graph, and commits have a context menu with rebase actions.",
+      "quote": "Checkout clicked branch on label double click in graph",
+      "sources": [
+        "mac",
+        "win"
+      ]
+    },
+    "graph.compare": {
+      "status": "yes",
+      "note": "Selecting two commits, or two branches in the sidebar, compares them.",
+      "quote": "Compare two commits by selecting them in commit list",
+      "sources": [
+        "win"
+      ]
+    },
+    "pr.create": {
+      "status": "partial",
+      "note": "A pull request is started from the branch context menu; the release notes refer to a pull request URL on the host, and no form in the app is described.",
+      "quote": "Wrong GitHub-PR url created for renamed local branch",
+      "sources": [
+        "win148",
+        "win"
+      ]
+    },
+    "pr.review": {
+      "status": "unverified",
+      "note": "Release notes mention pull request lists and AI review of branches, not reading or commenting on a pull request."
+    },
+    "pr.checks": {
+      "status": "unverified"
+    },
+    "pr.merge": {
+      "status": "unverified"
+    },
+    "pr.hosts": {
+      "status": "yes",
+      "note": "Pull requests can be started for GitHub, Bitbucket, GitLab and Azure DevOps.",
+      "quote": "Ability to create pull requests for GitHub, Bitbucket, GitLab, Azure DevOps",
+      "sources": [
+        "win"
+      ]
+    },
+    "agents.parallel": {
+      "status": "unverified",
+      "note": "AI agents are described only for commit messages and code review."
+    },
+    "agents.isolation": {
+      "status": "unverified",
+      "note": "Worktrees are created by hand; using them for agents is not described."
+    },
+    "agents.multi_vendor": {
+      "status": "partial",
+      "note": "Calls Claude Code, Codex or Cursor on Mac, only for commit messages and code review; Windows notes mention Claude Code.",
+      "quote": "Add Codex support for AI commit messages and code review",
+      "sources": [
+        "mac"
+      ]
+    },
+    "agents.messaging": {
+      "status": "unverified"
+    },
+    "agents.collision": {
+      "status": "unverified"
+    },
+    "agents.board": {
+      "status": "unverified"
+    },
+    "agents.cloud": {
+      "status": "unverified"
+    },
+    "agents.load": {
+      "status": "unverified"
+    },
+    "agents.batch_land": {
+      "status": "unverified"
+    },
+    "chat.timeline": {
+      "status": "unverified"
+    },
+    "chat.approvals": {
+      "status": "unverified"
+    },
+    "chat.steer": {
+      "status": "unverified"
+    },
+    "chat.resume": {
+      "status": "unverified"
+    },
+    "chat.attachments": {
+      "status": "unverified"
+    },
+    "chat.rewind": {
+      "status": "unverified"
+    },
+    "chat.model": {
+      "status": "unverified"
+    },
+    "chat.diff": {
+      "status": "unverified"
+    },
+    "chat.remote": {
+      "status": "unverified"
+    },
+    "terminal.builtin": {
+      "status": "unverified",
+      "note": "Release notes describe opening the repository in external terminal apps."
+    },
+    "terminal.splits": {
+      "status": "unverified"
+    },
+    "terminal.persist": {
+      "status": "unverified"
+    },
+    "terminal.browser": {
+      "status": "unverified"
+    },
+    "code.graph": {
+      "status": "unverified"
+    },
+    "code.search": {
+      "status": "unverified",
+      "note": "Commit search covers diff content and file paths; searching the current files is not described."
+    },
+    "code.editor": {
+      "status": "unverified",
+      "note": "Only the merge resolver is described as editable; files open in external editors."
+    },
+    "code.mcp_server": {
+      "status": "unverified"
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "unverified",
+      "note": "Not mentioned in the Mac or Windows release notes."
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "Quick Launch opens with Ctrl or Cmd + P and searches commands, branches and files.",
+      "quote": "Quick Launch menu with command palette",
+      "sources": [
+        "quick",
+        "mac",
+        "win"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "unverified",
+      "note": "Release notes and the shortcut lists give fixed shortcuts; changing them is not described."
+    },
+    "a11y.vision": {
+      "status": "partial",
+      "note": "An option adds plus and minus marks to diffs for colour-blind users; a dedicated theme or motion setting is not described.",
+      "quote": "Option to show -+ marks in diff view which may help to people with color blindness",
+      "sources": [
+        "mac",
+        "win"
+      ]
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "Released for macOS; the home page lists OS X 10.11 and later.",
+      "quote": "Download Fork for Mac OS X 10.11+",
+      "sources": [
+        "home"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "Released for Windows; the home page lists Windows 7 and later.",
+      "quote": "Download Fork for Windows Windows 7+",
+      "sources": [
+        "home"
+      ]
+    },
+    "platform.linux": {
+      "status": "no",
+      "basis": "stated",
+      "note": "Builds are offered only for Mac and Windows, and the project FAQ says Linux support is not planned.",
+      "quote": "plan to support Linux until a decent UI library",
+      "sources": [
+        "faq",
+        "home"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "unverified"
+    },
+    "platform.import": {
+      "status": "unverified"
+    },
+    "licence.free": {
+      "status": "partial",
+      "note": "Evaluation is free with no stated time limit; a licence costs $59.99 once per user, for up to 3 machines.",
+      "quote": "You can download and evaluate the Software for free, but need to purchase a license for long-term use",
+      "sources": [
+        "licence",
+        "buy"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "no",
+      "basis": "stated",
+      "note": "There is no free tier beyond evaluation; the paid licence covers personal and commercial use.",
+      "quote": "need to purchase a license for long-term use",
+      "sources": [
+        "licence"
+      ]
+    },
+    "licence.no_account": {
+      "status": "unverified",
+      "note": "The licence and buy pages mention a licence key, not whether an account is needed."
+    },
+    "licence.open_source": {
+      "status": "no",
+      "basis": "structural",
+      "note": "The app is under a proprietary licence that forbids decompiling it.",
+      "quote": "You may not reverse engineer, decompile, or disassemble the Software",
+      "sources": [
+        "licence"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "unverified",
+      "note": "No privacy page was found on the site, and the release notes do not mention telemetry."
+    }
+  }
+}

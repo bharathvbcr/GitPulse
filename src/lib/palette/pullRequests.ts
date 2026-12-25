@@ -7,7 +7,7 @@
  * requests that number could be, and the branches mode finds them by title.
  */
 
-import { GitPullRequest } from "@lucide/svelte";
+import GitPullRequest from "@lucide/svelte/icons/git-pull-request";
 import { ciFact } from "../github/prPresentation";
 import type { PullRequestRead } from "../github/pullRequestReads";
 import type { PullRequestInfo } from "../github/types";

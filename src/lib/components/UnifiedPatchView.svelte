@@ -3,7 +3,12 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import Filter from "@lucide/svelte/icons/filter";
+  import MessageSquarePlus from "@lucide/svelte/icons/message-square-plus";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
   import {

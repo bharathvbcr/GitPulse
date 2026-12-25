@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const askText = vi.fn(async (_opts: unknown): Promise<string | null> => "core");
@@ -41,5 +42,15 @@ describe("group prompts", () => {
     const messages = askConfirm.mock.calls.map(([o]) => (o as { message: string }).message);
     expect(messages[0]).toContain("3 repository tabs");
     expect(messages[1]).toContain("1 repository tab ");
+  });
+
+  it("is what the eager tab bar's header keys call, so they work before the menu chunk loads", () => {
+    // F2, Delete and middle-click on a group header used to call functions that
+    // had moved into the lazily loaded RepoTabBarMenus: a ReferenceError.
+    for (const name of ["RepoTabBar", "RepoTabBarMenus"]) {
+      const source = readFileSync(new URL(`../components/${name}.svelte`, import.meta.url), "utf8");
+      expect(source, name).toContain('import { confirmCloseGroup, promptRenameGroup } from "../repos/groupPrompts";');
+      expect(source, name).toContain("closeGroupMenu();");
+    }
   });
 });

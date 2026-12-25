@@ -1,0 +1,423 @@
+{
+  "schema": 1,
+  "id": "sublime-merge",
+  "name": "Sublime Merge",
+  "version": "Build 2136 (9 November 2026)",
+  "checked": "2026-12-25",
+  "sources": {
+    "start": {
+      "kind": "web",
+      "title": "Getting Started with Sublime Merge",
+      "url": "https://www.sublimemerge.com/docs/getting_started",
+      "checked": "2026-12-25"
+    },
+    "download": {
+      "kind": "web",
+      "title": "Sublime Merge download and changelog",
+      "url": "https://www.sublimemerge.com/download",
+      "checked": "2026-12-25"
+    },
+    "home": {
+      "kind": "web",
+      "title": "Sublime Merge | Git client from the makers of Sublime Text",
+      "url": "https://www.sublimemerge.com/",
+      "checked": "2026-12-25"
+    },
+    "cli": {
+      "kind": "web",
+      "title": "Sublime Merge documentation: Command Line",
+      "url": "https://www.sublimemerge.com/docs/command_line",
+      "checked": "2026-12-25"
+    },
+    "faq": {
+      "kind": "web",
+      "title": "Sublime Merge documentation: FAQ",
+      "url": "https://www.sublimemerge.com/docs/faq",
+      "checked": "2026-12-25"
+    },
+    "keys": {
+      "kind": "web",
+      "title": "Sublime Merge documentation: Key Bindings",
+      "url": "https://www.sublimemerge.com/docs/key_bindings",
+      "checked": "2026-12-25"
+    },
+    "store": {
+      "kind": "web",
+      "title": "Buy Sublime Merge",
+      "url": "https://www.sublimehq.com/store/merge",
+      "checked": "2026-12-25"
+    },
+    "sales": {
+      "kind": "web",
+      "title": "Sublime HQ Sales FAQ",
+      "url": "https://www.sublimehq.com/sales_faq",
+      "checked": "2026-12-25"
+    },
+    "blog": {
+      "kind": "web",
+      "title": "Sublime Merge - Git, Done Sublime (20 September 2018)",
+      "url": "https://www.sublimetext.com/blog/articles/sublime-merge",
+      "checked": "2026-12-25"
+    },
+    "eula": {
+      "kind": "web",
+      "title": "Sublime HQ End User License Agreement",
+      "url": "https://www.sublimehq.com/eula",
+      "checked": "2026-12-25"
+    },
+    "undo": {
+      "kind": "web",
+      "title": "Sublime Merge Tips - Creating and Updating Commits",
+      "url": "https://www.sublimemerge.com/blog/sublime-merge-git-tips-creating-updating-commits",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "yes",
+      "note": "Whole files, hunks and selected lines can each be staged.",
+      "quote": "select the individual lines you wish to stage and select Stage lines",
+      "sources": [
+        "start"
+      ]
+    },
+    "git.interactive_rebase": {
+      "status": "yes",
+      "note": "The Edit Commit menu moves commits up or down, drops and squashes them, and rewrites their messages.",
+      "quote": "Multiple commits can be selected to perform bulk operations such as squashing or dropping commits",
+      "sources": [
+        "start",
+        "download"
+      ]
+    },
+    "git.conflict_editor": {
+      "status": "yes",
+      "note": "A three-column merge tool shows Ours, an editable Merged result, and Theirs.",
+      "quote": "The merge tool consists of 3 columns: Ours on the left, Merged in the middle, and Theirs on the right",
+      "sources": [
+        "start"
+      ]
+    },
+    "git.undo": {
+      "status": "yes",
+      "note": "Repository > Undo and Redo step back and forward through the reflog, covering actions such as committing and resetting.",
+      "quote": "This allows you to undo and redo actions such as committing and resetting",
+      "sources": [
+        "undo"
+      ]
+    },
+    "git.worktrees": {
+      "status": "partial",
+      "note": "Worktree management was added to the locations bar in build 2130; the changelog does not say whether creating, opening and removing are all covered.",
+      "quote": "Added worktree management to the locations bar",
+      "sources": [
+        "download"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "git.blame_history": {
+      "status": "yes",
+      "note": "Both blame and file history are available, in the app and through the smerge command.",
+      "quote": "Blame the given file in the current repository",
+      "sources": [
+        "cli",
+        "home"
+      ]
+    },
+    "git.submodules_lfs": {
+      "status": "yes",
+      "note": "Submodules can be added, initialised, updated and synced, and LFS files can be tracked, locked and unlocked.",
+      "quote": "LFS: Added ability to track files via the Files list context menu",
+      "sources": [
+        "download"
+      ]
+    },
+    "graph.lanes": {
+      "status": "yes",
+      "note": "Commits are drawn as a graph whose coloured lines show the topology.",
+      "quote": "The commit graph is drawn as a series of commit summaries connected via coloured lines",
+      "sources": [
+        "start"
+      ]
+    },
+    "graph.search": {
+      "status": "yes",
+      "note": "Search covers commit message, author, path and contents, with operators such as branch and before or after dates.",
+      "quote": "Search by commit message, author, path and contents",
+      "sources": [
+        "home"
+      ]
+    },
+    "graph.actions": {
+      "status": "yes",
+      "note": "Context menus on commits and branches in the graph run actions such as branch, merge and edit.",
+      "quote": "Open the context menu of an existing commit in the commit graph and select Create branch at commit",
+      "sources": [
+        "start"
+      ]
+    },
+    "graph.compare": {
+      "status": "yes",
+      "note": "Selecting two commits in the graph shows the diff between them.",
+      "quote": "select the two commits you wish to diff between in the commit graph",
+      "sources": [
+        "faq"
+      ]
+    },
+    "pr.create": {
+      "status": "unverified",
+      "note": "No pull request feature was found in the docs or changelog."
+    },
+    "pr.review": {
+      "status": "unverified",
+      "note": "No pull request feature was found in the docs or changelog."
+    },
+    "pr.checks": {
+      "status": "unverified",
+      "note": "No check or CI status feature was found in the docs or changelog."
+    },
+    "pr.merge": {
+      "status": "unverified",
+      "note": "No pull request feature was found in the docs or changelog."
+    },
+    "pr.hosts": {
+      "status": "unverified",
+      "note": "No pull request feature was found in the docs or changelog."
+    },
+    "agents.parallel": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.isolation": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.multi_vendor": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.messaging": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.collision": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.board": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.cloud": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.load": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "agents.batch_land": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "chat.timeline": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "chat.approvals": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "chat.steer": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "chat.resume": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "chat.attachments": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "chat.rewind": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "chat.model": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "chat.diff": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "chat.remote": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or changelog."
+    },
+    "terminal.builtin": {
+      "status": "unverified",
+      "note": "The changelog lists Open in Terminal, which starts an external terminal; no built-in one was found."
+    },
+    "terminal.splits": {
+      "status": "unverified",
+      "note": "No built-in terminal was found."
+    },
+    "terminal.persist": {
+      "status": "unverified",
+      "note": "No built-in terminal was found."
+    },
+    "terminal.browser": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "code.graph": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "code.search": {
+      "status": "partial",
+      "note": "Search by contents finds commits that add or remove text; a search of the current files was not found.",
+      "quote": "contents: operator, to find commits introducing or removing text",
+      "sources": [
+        "download"
+      ]
+    },
+    "code.editor": {
+      "status": "partial",
+      "note": "Staged file contents can be edited in the index editor and conflicts in the merge tool; other files open in an external editor.",
+      "quote": "Added ability to edit staged files directly using the index editor",
+      "sources": [
+        "download"
+      ]
+    },
+    "code.mcp_server": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "A filterable command palette opens with Ctrl+P, or Cmd+P on macOS.",
+      "quote": "The command palette presents a list of commands which can be filtered by typing",
+      "sources": [
+        "start"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "yes",
+      "note": "Shortcuts are defined in user .sublime-keymap JSON files.",
+      "quote": "Key bindings in Sublime Merge are defined by files ending in",
+      "sources": [
+        "keys"
+      ]
+    },
+    "a11y.vision": {
+      "status": "unverified",
+      "note": "Light and dark themes and custom themes are documented; no high-contrast, colour-blind or reduced-motion option was found."
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "A macOS build is offered for download.",
+      "quote": "Sublime Merge runs on Windows, Mac and Linux",
+      "sources": [
+        "blog",
+        "download"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "A Windows build is offered, with a portable version.",
+      "quote": "also available as a portable version",
+      "sources": [
+        "download"
+      ]
+    },
+    "platform.linux": {
+      "status": "yes",
+      "note": "Linux packages are offered as .deb, .rpm, .pkg.tar.xz and .tar.xz, with ARM64 builds.",
+      "quote": "Sublime Merge runs on Windows, Mac and Linux",
+      "sources": [
+        "blog",
+        "download"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "unverified",
+      "note": "Settings are files in a local data directory; no sync was found."
+    },
+    "platform.import": {
+      "status": "unverified",
+      "note": "Syntax definitions are loaded from Sublime Text; no import of repositories, settings or sessions was found."
+    },
+    "licence.free": {
+      "status": "partial",
+      "note": "The evaluation has no enforced time limit, but continued use requires a licence: $99 for a person, or $75 per user per year for a business.",
+      "quote": "There is currently no enforced time limit for the evaluation",
+      "sources": [
+        "download",
+        "store"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "no",
+      "basis": "stated",
+      "note": "There is no free tier for ongoing use, and businesses must buy a business licence.",
+      "quote": "businesses and organizations must purchase a business license",
+      "sources": [
+        "sales",
+        "store"
+      ]
+    },
+    "licence.no_account": {
+      "status": "yes",
+      "note": "The launch post says the app needs no account.",
+      "quote": "there's no time limit, no accounts, no metrics, and no tracking",
+      "sources": [
+        "blog"
+      ]
+    },
+    "licence.open_source": {
+      "status": "no",
+      "basis": "structural",
+      "note": "The software is proprietary: it is copyrighted by the vendor and may not be redistributed, apart from the Linux version.",
+      "quote": "You may not distribute or sell license keys or the SOFTWARE PRODUCT to third parties",
+      "sources": [
+        "eula"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "yes",
+      "note": "The 2018 launch post says there are no metrics and no tracking; no newer statement was found.",
+      "quote": "there's no time limit, no accounts, no metrics, and no tracking",
+      "sources": [
+        "blog"
+      ]
+    }
+  }
+}

@@ -138,4 +138,13 @@ describe("LivePulseDashboard", () => {
     expect(source).toContain("discardBatch(false)");
     expect(source).toContain("discardBatch(true)");
   });
+
+  it("shows a flagged row's counts even when they are zero, and marks the total", () => {
+    // An uncounted file (past the untracked budget, unreadable) is 0/0 with a
+    // warning; hiding it would read as "no change".
+    expect(source).toContain("{@const churnTitle = understatedChurnTitle(s)}");
+    expect(source).toContain("{#if s.additions > 0 || s.deletions > 0 || churnTitle}");
+    expect(source).toContain("let totalTitle = $derived(understatedTotalTitle(dash));");
+    expect(source).toContain("{#if totalAdditions > 0 || totalDeletions > 0 || totalTitle}");
+  });
 });

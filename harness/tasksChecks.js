@@ -436,12 +436,19 @@ mockIPC(async (cmd, args) => {
       return result;
     }
     case "items.list": {
+      // dc-store's full-text search: each word of the query a prefix of a
+      // title word, every word required (the fixture has no descriptions).
+      const storeQueryMatches = (title, query) => {
+        const split = text => String(text ?? "").toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
+        const asked = split(query), words = split(title);
+        return asked.every(word => words.some(held => held.startsWith(word)));
+      };
       listQueries.push(input.query ?? "");
       if (failList) throw {code: "store_error", message: "Fixture task storage offline"};
       // dc-store schema 11: `deleted` reads deleted tasks instead of live
       // ones, `archived` filters on the flag (omitted: both), `status` is
       // optional, and `order` picks the key the store pages on.
-      const matching = tasks.filter(task => deleted.has(task.id) === (input.deleted === true) && (input.status === undefined || task.status === input.status) && (input.archived === undefined || task.archived === input.archived) && (!input.repository_id || task.repository_ids.includes(input.repository_id)) && (!input.workspace_id || task.repository_ids.some(id => workspace.repository_ids.includes(id))) && (!input.query || task.title.toLowerCase().includes(input.query.toLowerCase())))
+      const matching = tasks.filter(task => deleted.has(task.id) === (input.deleted === true) && (input.status === undefined || task.status === input.status) && (input.archived === undefined || task.archived === input.archived) && (!input.repository_id || task.repository_ids.includes(input.repository_id)) && (!input.workspace_id || task.repository_ids.some(id => workspace.repository_ids.includes(id))) && storeQueryMatches(task.title, input.query))
         // `ORDER BY t.position,t.id`, the same key the store pages on. The
         // fixture used to page in array order, so `items.put` — which appends
         // — moved an edited task to the end of its new column and off the
@@ -1699,8 +1706,17 @@ if (params.has("check")) {
     await click("Filters"); await settle(100);
     await click("Bugs"); await settle(400);
     check("the Bugs quick filter writes is:bug into the search", search.value === "is:bug" && button("Bugs").getAttribute("aria-pressed") === "true" && root.textContent.includes("No tasks match"));
+    check("the quick filter moves the Type select with it", root.querySelector('[aria-label="Filter by type"]')?.value === "bug");
     await click("Bugs"); await settle(400);
     check("pressing a quick filter again takes it out", search.value === "" && Boolean(card("task-1")));
+    await change(root.querySelector('[aria-label="Filter by priority"]'), "1", "change"); await settle(400);
+    check("a Filters select writes its filter into the search, with a chip that removes it",
+      search.value === "priority:high" && [...root.querySelectorAll(".query-term")].some(chip => chip.textContent.includes("priority:high")));
+    await change(search, "priority:high,low"); await settle(400);
+    check("a select whose key the search holds several of is disabled, not shown as one of them",
+      root.querySelector('[aria-label="Filter by priority"]')?.disabled === true && root.querySelector('[aria-label="Filter by priority"]')?.value === "several");
+    await change(search, ""); await settle(400);
+    check("clearing the search resets the select", root.querySelector('[aria-label="Filter by priority"]')?.value === "all" && Boolean(card("task-1")));
     const repoFilter = root.querySelector('[data-testid="task-filter-repository"]');
     await change(repoFilter, "repo-1", "change"); await settle(300);
     check("the repository filter narrows the global board", Boolean(card("task-3")) && Boolean(card("task-2")) && !card("task-1"));
@@ -2045,6 +2061,12 @@ if (params.has("check")) {
     check("priority filtering only shows matching loaded tasks", [...root.querySelectorAll('[data-task-card]')].every(el=>tasks.find(task=>task.id===el.dataset.cardId).priority===1) && root.querySelectorAll("[data-task-card]").length>0);
     await change(root.querySelector('[aria-label="Filter by priority"]'),"0","change"); await change(root.querySelector('[aria-label="Filter by label"]'),"usability","change"); await settle(400);
     check("filtered empty states explain how to recover", root.textContent.includes("No tasks match") && Boolean(button("Clear filters")));
+    const relax = root.querySelector('[data-testid="task-relaxations"] button');
+    const relaxText = relax?.textContent ?? "";
+    relax?.click(); await settle(400);
+    check(`an empty result offers taking one filter out, and doing it shows the tasks it promised (${relaxText.trim()})`,
+      /Remove .+ · \d+ tasks?/.test(relaxText) && !root.textContent.includes("No tasks match")
+      && root.querySelectorAll("[data-task-card]").length === Number(/(\d+) tasks?/.exec(relaxText)?.[1]));
     await click("Clear filters"); await click("Board view");
     await selectCard("task-16"); await change(root.querySelector('[aria-label="Search tasks"]'),"Ready task"); await settle(400);
     check("changing search clears hidden selections", !root.querySelector('[aria-label="Selected task actions"]'));
@@ -2667,7 +2689,8 @@ if (params.has("check")) {
     listQueries.length = 0;
     await change(archiveSearch, "is:feature Completed task 30"); await settle(350);
     check("the archive applies filters itself and sends the store only the words",
-      archiveRows().length === 1 && listQueries.includes("Completed task 30") && !listQueries.some(query => query.includes("is:")));
+      // The words go as the store's prefixes: "complet" finds "completed", and never a filter.
+      archiveRows().length === 1 && listQueries.some(query => query.startsWith("complet") && query.endsWith("task 30")) && !listQueries.some(query => query.includes("is:")));
     await change(archiveSearch, "is:bug"); await settle(350);
     check("an archive filter nothing matches says so instead of listing everything",
       archiveRows().length === 0 && archive().textContent.includes("No archived tasks match"));
@@ -4024,7 +4047,7 @@ if (params.has("check")) {
       await change(root.querySelector('[aria-label="Filter by priority"]'), "1", "change");
       await saveAs("Owners");
       check("saving a view names it on the control and keeps it for this board", viewsToggle().textContent.trim() === "Owners"
-        && get(interfaceStore).taskBoards.global?.views.some(view => view.name === "Owners" && view.swimlane === "owner" && view.facet.priority === 1));
+        && get(interfaceStore).taskBoards.global?.views.some(view => view.name === "Owners" && view.swimlane === "owner" && view.search.split(" ").includes("priority:high")));
       // Preference saves are deferred; leaving the page flushes them, as this does.
       interfaceStore.flush();
       check("a saved view survives a reload: it is in the stored preferences", JSON.stringify({ ...localStorage }).includes("Owners"));

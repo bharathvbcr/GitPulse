@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { GitBranch } from "@lucide/svelte";
+import GitBranch from "@lucide/svelte/icons/git-branch";
 import { describe, expect, it, vi } from "vitest";
 import { pullRequestFixture as pr, readFixture as read } from "../github/pullRequestFixture";
 import { rankItems, type PaletteItem } from "./model";

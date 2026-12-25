@@ -7,7 +7,13 @@
    * Uses the shared clipboard seam (`createCopyFlash`) and `MarkdownBody`.
    */
   import { onDestroy } from "svelte";
-  import { Check, Copy, LoaderCircle, RotateCcw, Sparkles, TriangleAlert, X } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import Copy from "@lucide/svelte/icons/copy";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import X from "@lucide/svelte/icons/x";
   import MarkdownBody from "../MarkdownBody.svelte";
   import { createCopyFlash } from "../../desktop/clipboard";
   import type { ThreadWorkSummary } from "../../mavi/types";

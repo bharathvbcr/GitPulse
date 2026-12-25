@@ -55,41 +55,39 @@
   import { harnessStore } from "../stores/harnessStore";
   import { dockSection, dockSectionForChord, dockStatus, type DockSection } from "../terminal/dockSections";
   import { invoke } from "../ipc/invoke";
-  import {
-    Trash2,
-    Check,
-    AlertCircle,
-    Shield,
-    SquareTerminal,
-    X,
-    Plus,
-    Search,
-    ChevronDown,
-    Maximize2,
-    Pin,
-    PinOff,
-    Minimize2,
-    Columns2,
-    Rows2,
-    FolderTree,
-    MessagesSquare,
-    PanelLeft,
-    PanelLeftClose,
-    Send,
-    GitBranch,
-    Pencil,
-    ChevronLeft,
-    ChevronRight,
-    Eye,
-    RotateCw,
-    ListPlus,
-    Lock,
-    LockOpen,
-    Radio,
-    Bookmark,
-    BookmarkPlus,
-    AlertTriangle,
-  } from "@lucide/svelte";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Check from "@lucide/svelte/icons/check";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import Shield from "@lucide/svelte/icons/shield";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import X from "@lucide/svelte/icons/x";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Search from "@lucide/svelte/icons/search";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
+  import Pin from "@lucide/svelte/icons/pin";
+  import PinOff from "@lucide/svelte/icons/pin-off";
+  import Minimize2 from "@lucide/svelte/icons/minimize-2";
+  import Columns2 from "@lucide/svelte/icons/columns-2";
+  import Rows2 from "@lucide/svelte/icons/rows-2";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
+  import MessagesSquare from "@lucide/svelte/icons/messages-square";
+  import PanelLeft from "@lucide/svelte/icons/panel-left";
+  import PanelLeftClose from "@lucide/svelte/icons/panel-left-close";
+  import Send from "@lucide/svelte/icons/send";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Eye from "@lucide/svelte/icons/eye";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
+  import ListPlus from "@lucide/svelte/icons/list-plus";
+  import Lock from "@lucide/svelte/icons/lock";
+  import LockOpen from "@lucide/svelte/icons/lock-open";
+  import Radio from "@lucide/svelte/icons/radio";
+  import Bookmark from "@lucide/svelte/icons/bookmark";
+  import BookmarkPlus from "@lucide/svelte/icons/bookmark-plus";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import LiveSpendHud from "./LiveSpendHud.svelte";
   import {
     captureSplitRecipe,

@@ -5,7 +5,15 @@
   import { onMount, tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import { fade, scale } from "svelte/transition";
-  import { FileCode, FolderGit2, GitBranch, GitCommit, Search, X, ArrowRight, LoaderCircle, Info } from "@lucide/svelte";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
+  import Search from "@lucide/svelte/icons/search";
+  import X from "@lucide/svelte/icons/x";
+  import ArrowRight from "@lucide/svelte/icons/arrow-right";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import Info from "@lucide/svelte/icons/info";
   import { currentRepoPath, repoStore, type BranchInfo } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";

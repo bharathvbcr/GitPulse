@@ -7,7 +7,7 @@
   import { isCaseInsensitiveFs } from "../repos/paths";
   import SettingToggle from "./SettingToggle.svelte";
   import Checkbox from "./Checkbox.svelte";
-  import { X } from "@lucide/svelte";
+  import X from "@lucide/svelte/icons/x";
   import { deleteWorkspace, explainError, newID, putWorkspace, registerRepository, workspaceDraft, WorkbenchError, type Repository, type Workspace, type WorkspaceDraft } from "../workbench/client";
   import { addableOpenTabs, openMembershipCandidates, withRepositoryId, type OpenTabRef } from "../workbench/openMembership";
   let { value, repositories, openTabs = [], onSaved, onClose }: {

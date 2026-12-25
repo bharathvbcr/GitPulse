@@ -36,7 +36,7 @@ describe("onboarding integration and native permission purposes", () => {
     expect(app).toContain('onTools={() => openSetupWizard("devmap", "explain")}');
     expect(app).toContain("onTasks={() => interfaceStore.setTasksOpen(true)}");
     expect(app).toContain('repoStore.setActiveTab(view)');
-    expect(app).toContain('repositoryPath={$repoStore.currentPath}');
+    expect(app).toContain('repositoryPath={$currentRepoPath}');
     expect(app).toContain('settingsOpen={isSettingsModalOpen}');
     const repoTabs = read("src/lib/components/RepoTabBar.svelte");
     expect(repoTabs).toContain('data-tour="repository"');

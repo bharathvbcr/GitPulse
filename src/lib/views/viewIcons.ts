@@ -1,25 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import {
-  Activity,
-  Briefcase,
-  ChartNoAxesCombined,
-  Cloud,
-  CodeXml,
-  FileDiff,
-  FolderTree,
-  GitCommitHorizontal,
-  GitGraph,
-  HardDrive,
-  HeartPulse,
-  LayoutDashboard,
-  MessagesSquare,
-  ListChecks,
-  Network,
-  Search,
-  TestTube,
-} from "@lucide/svelte";
+import Activity from "@lucide/svelte/icons/activity";
+import Briefcase from "@lucide/svelte/icons/briefcase";
+import ChartNoAxesCombined from "@lucide/svelte/icons/chart-no-axes-combined";
+import Cloud from "@lucide/svelte/icons/cloud";
+import CodeXml from "@lucide/svelte/icons/code-xml";
+import FileDiff from "@lucide/svelte/icons/file-diff";
+import FolderTree from "@lucide/svelte/icons/folder-tree";
+import GitCommitHorizontal from "@lucide/svelte/icons/git-commit-horizontal";
+import GitGraph from "@lucide/svelte/icons/git-graph";
+import HardDrive from "@lucide/svelte/icons/hard-drive";
+import HeartPulse from "@lucide/svelte/icons/heart-pulse";
+import LayoutDashboard from "@lucide/svelte/icons/layout-dashboard";
+import MessagesSquare from "@lucide/svelte/icons/messages-square";
+import ListChecks from "@lucide/svelte/icons/list-checks";
+import Network from "@lucide/svelte/icons/network";
+import Search from "@lucide/svelte/icons/search";
+import TestTube from "@lucide/svelte/icons/test-tube";
 import type { ViewTab } from "../repos/persist";
 
 /**

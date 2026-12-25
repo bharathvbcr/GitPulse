@@ -46,7 +46,12 @@ describe("TerminalDock", () => {
     // A launch from a task sheet must start its agent without opening the
     // dock or showing the repository; the queued request is what asks for
     // the panel. Matched by the same identity rule the panel consumes with.
-    expect(source).toContain("awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() })");
+    expect(source).toContain("awaitedTabIds(openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() })");
+    // The set keeps its identity while unchanged: the hosting effect reads it,
+    // and a fresh Set per repoStore publish re-ran that effect per keystroke.
+    const awaited = source.slice(source.indexOf("const awaited = $derived.by("), source.indexOf("\n  });\n", source.indexOf("const awaited = $derived.by(")));
+    expect(awaited).not.toContain("$repoStore");
+    expect(awaited).toContain("return awaitedHeld;");
     expect(source).toMatch(/nextHostedTerminals\(\s*hostedIds,[\s\S]*?open,\s*awaited,?\s*\)/);
     const body = render(TerminalDock, { props: { open: false, onClose: () => {}, load: loader } }).body;
     expect(body).not.toContain("data-terminal-dock");

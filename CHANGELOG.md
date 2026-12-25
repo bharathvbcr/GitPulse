@@ -155,6 +155,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   them back. A backup stays until you remove it, and with it any password that was in
   a stash; the app shows the line that removes it. `git push --mirror` sends the
   backups to the remote as well.
+
+- **Task search: ways out of an empty result, counts in completions, and search for agents.**
+  When the filters leave nothing on the board, it offers each filter taken out on its own
+  with how many tasks that would show ("Remove `priority:high` · 4 tasks"). Value
+  completions say how many loaded tasks hold each value. The agents' `waylode_list_tasks`
+  tool takes `query` (every word, as a prefix, in a title or description) and `label` (one
+  exact label).
+
 - **Homebrew cask.** Publishing a stable or beta release runs `publish-homebrew.yml`,
   which checks that the DMG and the app are notarized and then opens a pull request
   for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
@@ -162,6 +170,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- The runners panel says that its AWS option needs a separate `gitpulse-cloud`
+  helper, which does not come with Waylode, before you fill in the forms.
 - A long command is refused if Manvi hasn't answered about it in time, with a
   request to split it.
 - **A build started outside the app is noticed sooner.** While the host-load
@@ -274,6 +284,44 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the plan then names what it ignores. An approval holds for exactly one plan,
   named by its whole hash.
 
+- **Panels stop redoing work on every keystroke and status poll.** The repository
+  store publishes on every commit-message keystroke and every ~6 s status poll,
+  and the interface store on every preference write. Effects that read one field
+  of either re-ran on each of those: GitHub reloaded its pull-request triage and
+  merge order and restarted its refresh timers, an open pull request reloaded and
+  reset its Files tab, the commit graph repainted and re-requested its rows, the
+  task board re-registered and re-fetched its catalog, and the terminal dock and
+  sessions re-ran their hosting effects. Each now reacts only to the fields it
+  uses. An open pull request still picks up new CI results: it reloads in place
+  when its row in the list changes.
+
+- **Icons load one module each.** Every file that used an icon imported the whole
+  `@lucide/svelte` package, so tests, the dev server and the build processed all
+  ~1,700 icon components. The shipped bundle is the same size; a build now
+  processes 1,809 modules instead of 5,970 (15.2 s to 13.0 s here), and component
+  tests run about twice as fast.
+
+- **The Code and History views load in idle time after the first paint**, so the
+  first switch to either does not wait for its code.
+
+- **Fewer git processes for reviews, rebases and conflicts.** Review landing checks
+  attempt tips in process and then in one `rev-list`; the rebase preflight accepts
+  listed commit ids without a `rev-parse` per step; and the conflict editor reads a
+  file's sides in two `cat-file` batches instead of up to six processes. The ledger
+  prepares its per-row statements once per connection.
+
+- **Desktop commands that wait on disk, a process or a dialog run on the blocking
+  pool.** The folder picker, open/reveal in the file manager, the repository-root
+  lookup, daemon status, the diagnostic log tail, the trusted-repository list and the
+  macOS permission checks ran on the async workers every other command shares;
+  an open folder dialog held one for as long as it was open.
+
+- **Development builds optimize dependencies (`opt-level = 1`).** Tests that lean on
+  SQLite, tree-sitter or gix run about 3× faster (the ledger tests 190 s to 61 s);
+  an edit still rebuilds the app crate unoptimized, in the same time. A cold
+  dependency build takes about 6 minutes longer, once per lockfile or toolchain
+  change.
+
 ### Fixed
 
 - The merge order in **Work → Remote** no longer stays on "Analyzing…" when the
@@ -292,7 +340,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   conversations.
 - A review comment on a line holding a code fence can no longer run on into the
   agent's instructions.
-
+- **Styles added at run time show in release builds.** Tauri added a nonce to the
+  page's `style-src`, which made the webview ignore `'unsafe-inline'` and refuse
+  a Mermaid diagram's stylesheet, a mod's CSS and inline styles in the HTML
+  preview. The style policy now ships as written; scripts are still restricted.
 - **A file linked from a Markdown note opens in the pane that shows the note.** In the terminal dock's file pane the click changed the Code page instead, and the pane stayed where it was. A link to a line (`#L12`) opens at that line, a link to a folder or a missing file says so, and the notes listed as linking here can be clicked.
 - One unreadable line in the old terminal session list no longer keeps every new session from being saved, and Waylode tells you when it can't open the list.
 - On Linux your own Git hooks no longer stop after you log out in a repository where Waylode's pre-push check is installed. For a check installed by an earlier build, Waylode brings them back when it starts; run `waylode-hook install-pre-push` once more to keep them through every logout. Where they can't be found any more, Waylode says so and how to set them again.
@@ -399,6 +450,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   in the repository in front.
 - A right-click in a terminal names the file under the pointer also after new
   output, and an open tab menu no longer closes by itself.
+- A menu closes, or does not open, when Tasks, Agents or Fleet comes up over the page
+  it belongs to. A terminal's menu could stand over the other page and paste into the
+  hidden terminal.
+- A bash, zsh or fish prompt stands there once after a pane changes its width, also with
+  a text of several lines typed or pasted, on both terminal engines. Shell integration
+  must be on.
 - **A handoff no longer blocks its own launch.** After a claim was transferred to the
   agent being kicked off, `waylode_kickoff_agent` refused the launch because of that
   same claim, held as `run:<agent>`. The target's own claim no longer counts; any
@@ -407,6 +464,41 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **`waylode_merge_queue_plan` obeys the insights switch.** It belonged to no MCP tool
   family, so nothing in `tools.json` could turn it off. Turning `insights` off now
   turns it off too.
+
+- **Task search is one state, and it finds what descriptions say.** The Filters bar's
+  priority, type, owner, label, severity, due and repository selects now read and write
+  the search, like the status select already did: a typed `priority:high` and the select
+  can no longer disagree, each choice shows as a removable chip, and quick filters move
+  their select. Saved views from before keep their choices, brought in as filters. The
+  board asks the store's full-text index for up to three of the search's words, one
+  request each, so a task whose description holds two of the words is a full match, not
+  a partial one. A new word no longer re-reads the whole board from its first page: the
+  tasks already loaded stay, and only the new word is asked for. `-ci` no longer drops
+  "Specific" (an exclusion matches whole words and their forms); `owner:pat` finds "Pat
+  Lee"; label and severity filters ignore case and accents. The archive no longer sends
+  stopwords to the store, which made "crash in the login" demand words starting "in" and
+  "the", and it finds "dependency" for "dependencies".
+
+- **The nightly benchmark job finishes inside its time limit again.** It
+  built each benchmark in its own `cargo bench` call, so 55 of its 67 minutes
+  on Linux were spent compiling and the job was cut off before the last
+  benchmark ran. Every benchmark is now built in one call before any runs,
+  and the PTY helper comes out of that same build instead of a separate
+  28-minute release build; the measured code is unchanged.
+
+- **A release tag named `undefined` no longer counts as the release of every
+  untagged commit** in the DORA lead-time report.
+
+- **A file whose lines could not be counted no longer looks unchanged.** An
+  untracked file past the per-refresh line-count budget, unreadable or too large is
+  reported at 0 lines with a reason. The file tree hid such a row's counts, and the
+  live dashboard and the sidebar totals ignored the reason. All of them now show the
+  count amber with a `~` and say why on hover; a total that includes such a file is
+  marked as a lower bound.
+
+- **Typing a custom editor command in Settings is no longer overwritten** by the
+  saved one while you type, and **an armed Firebase deploy is no longer disarmed**
+  by unrelated activity in the window.
 
 - **The land queue no longer leaves out tests of code that is new on the target.** The
   tests for a landing were picked from the code map of the checkout, which may not be
@@ -485,6 +577,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   An agent's command in a subshell, such as `(echo '{}' > .mcp.json)`, was not
   recognized as writing a protected file, because the closing bracket was read as
   part of the name. Protected branches and protected files are now read the same way.
+  This also holds for a path with a substitution in it, such as
+  `(echo '{}' > $(pwd)/.claude/settings.json)`.
 
 - **Agents' commands and protected files.** Waylode's command guard also refuses
   a copy or move into a folder where it would create a protected hook, check,

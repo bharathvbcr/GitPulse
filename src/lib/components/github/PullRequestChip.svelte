@@ -10,7 +10,7 @@
    * inside a button (a branch row): a button may not hold another. Give the
    * row its own way to open the pull request there.
    */
-  import { GitPullRequest } from "@lucide/svelte";
+  import GitPullRequest from "@lucide/svelte/icons/git-pull-request";
   import type { PullRequestInfo } from "../../github/types";
   import { ciFact, pullRequestLine } from "../../github/prPresentation";
   import { openPullRequest } from "../../github/openPullRequest";

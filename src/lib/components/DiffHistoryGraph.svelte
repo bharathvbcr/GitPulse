@@ -21,7 +21,9 @@
    * GitPulse provenance from the shared freshness table.
    */
   import { onMount } from "svelte";
-  import { GitCompareArrows, Pencil, X } from "@lucide/svelte";
+  import GitCompareArrows from "@lucide/svelte/icons/git-compare-arrows";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import X from "@lucide/svelte/icons/x";
   import Skeleton from "./Skeleton.svelte";
   import {
     GraphRenderer,

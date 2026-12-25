@@ -3,7 +3,7 @@
 
 <script lang="ts">
   /** Who wrote it and when, with the way to it on GitHub. */
-  import { ExternalLink } from "@lucide/svelte";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
   import type { Snippet } from "svelte";
   import { formatDate } from "../../format";
   import { parseTimestamp } from "../../github/prVelocity";

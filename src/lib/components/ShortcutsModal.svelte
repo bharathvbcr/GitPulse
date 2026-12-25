@@ -19,7 +19,14 @@
   import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
-  import { Keyboard, X, Search, Layers, GitBranch, LayoutGrid, FileDiff, SquareTerminal } from "@lucide/svelte";
+  import Keyboard from "@lucide/svelte/icons/keyboard";
+  import X from "@lucide/svelte/icons/x";
+  import Search from "@lucide/svelte/icons/search";
+  import Layers from "@lucide/svelte/icons/layers";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import LayoutGrid from "@lucide/svelte/icons/layout-grid";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import { terminalGuideShortcuts } from "../terminal/shortcutGuide";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { isDialogEscape } from "../keyboard/dialogEscape";
@@ -46,7 +53,9 @@
   }
 
   const customizableBindings = $derived.by(() => {
-    void $keymapStore; // tracked so rebinds re-derive this list
+    // Read for the dependency: chords come from keymapStore's methods, which
+    // the compiler cannot see, so a rebind must re-run this through the store.
+    void $keymapStore;
     const os = $hostPlatform.os;
     return UNIFIED_ACTION_CATALOG.filter(
       (spec) => !spec.feature || featureReason(spec.feature, $featureStore.disabled) === undefined,
@@ -146,7 +155,9 @@
   // rebinds and unbinds appear immediately; static entries cover only surface-local
   // or OS-level bindings outside the managed catalog.
   function shortcutCategories(os: HostOS): ShortcutCategory[] {
-    void $keymapStore; // tracked so rebinds re-derive this list
+    // Read for the dependency: chords come from keymapStore's methods, which
+    // the compiler cannot see, so a rebind must re-run this through the store.
+    void $keymapStore;
     const derivedViewRows = [
       ...viewShortcutRows(os, $featureStore.disabled),
     ].map((row) => ({

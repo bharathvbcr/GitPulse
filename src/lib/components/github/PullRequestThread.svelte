@@ -6,7 +6,8 @@
    * One inline review thread: where it is, the end of the diff it was written
    * on, and its replies. Resolved and outdated ones start folded.
    */
-  import { ChevronDown, ChevronRight } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import type { PrReviewThread } from "../../github/types";
   import { hunkTail, replyWindow, startsFolded, threadLineLabel } from "../../github/pullRequestTimeline";
   import PullRequestBody from "./PullRequestBody.svelte";

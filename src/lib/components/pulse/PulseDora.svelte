@@ -7,7 +7,10 @@
   import EmptyState from "../EmptyState.svelte";
   import Skeleton from "../Skeleton.svelte";
   import { describeFailure } from "../../ui/copy/describeFailure";
-  import { Rocket, RefreshCw, Info, TriangleAlert } from "@lucide/svelte";
+  import Rocket from "@lucide/svelte/icons/rocket";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Info from "@lucide/svelte/icons/info";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
 
   let {
     dora = null,

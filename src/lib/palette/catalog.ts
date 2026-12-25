@@ -2,7 +2,34 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { get } from "svelte/store";
-import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
+import Bot from "@lucide/svelte/icons/bot";
+import Bug from "@lucide/svelte/icons/bug";
+import Compass from "@lucide/svelte/icons/compass";
+import MessagesSquare from "@lucide/svelte/icons/messages-square";
+import CircleUserRound from "@lucide/svelte/icons/circle-user-round";
+import Download from "@lucide/svelte/icons/download";
+import FileCode from "@lucide/svelte/icons/file-code";
+import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
+import FolderOpen from "@lucide/svelte/icons/folder-open";
+import GitBranch from "@lucide/svelte/icons/git-branch";
+import GitCommit from "@lucide/svelte/icons/git-commit";
+import Keyboard from "@lucide/svelte/icons/keyboard";
+import Layers from "@lucide/svelte/icons/layers";
+import LayoutGrid from "@lucide/svelte/icons/layout-grid";
+import Lock from "@lucide/svelte/icons/lock";
+import Moon from "@lucide/svelte/icons/moon";
+import Percent from "@lucide/svelte/icons/percent";
+import Plug from "@lucide/svelte/icons/plug";
+import Plus from "@lucide/svelte/icons/plus";
+import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+import Search from "@lucide/svelte/icons/search";
+import Settings from "@lucide/svelte/icons/settings";
+import SquareArrowOutUpRight from "@lucide/svelte/icons/square-arrow-out-up-right";
+import Terminal from "@lucide/svelte/icons/terminal";
+import Trash2 from "@lucide/svelte/icons/trash-2";
+import Upload from "@lucide/svelte/icons/upload";
+import Wrench from "@lucide/svelte/icons/wrench";
+import X from "@lucide/svelte/icons/x";
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";

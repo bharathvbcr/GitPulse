@@ -1,0 +1,536 @@
+{
+  "schema": 1,
+  "id": "cursor",
+  "name": "Cursor (now Grok Build Desktop)",
+  "version": "3.35 (2026-12-16)",
+  "checked": "2026-12-25",
+  "sources": {
+    "cl": {
+      "kind": "web",
+      "title": "Grok Build changelog",
+      "url": "https://grok.com/product/build/changelog",
+      "checked": "2026-12-25"
+    },
+    "git": {
+      "kind": "web",
+      "title": "Git, Grok Build help",
+      "url": "https://docs.grok.com/build/agents-window/help/integrations/git.md",
+      "checked": "2026-12-25"
+    },
+    "wt": {
+      "kind": "web",
+      "title": "Worktrees",
+      "url": "https://docs.grok.com/build/agents-window/configuration/worktrees.md",
+      "checked": "2026-12-25"
+    },
+    "blame": {
+      "kind": "web",
+      "title": "Cursor Blame",
+      "url": "https://docs.grok.com/build/agents-window/integrations/cursor-blame.md",
+      "checked": "2026-12-25"
+    },
+    "aw": {
+      "kind": "web",
+      "title": "Agents Window",
+      "url": "https://docs.grok.com/build/agents-window/agent/agents-window.md",
+      "checked": "2026-12-25"
+    },
+    "proj": {
+      "kind": "web",
+      "title": "Projects",
+      "url": "https://docs.grok.com/build/agents-window/agent/projects.md",
+      "checked": "2026-12-25"
+    },
+    "run": {
+      "kind": "web",
+      "title": "Run modes",
+      "url": "https://docs.grok.com/build/agents-window/agent/security/run-modes.md",
+      "checked": "2026-12-25"
+    },
+    "ov": {
+      "kind": "web",
+      "title": "Agent overview",
+      "url": "https://docs.grok.com/build/agents-window/agent/overview.md",
+      "checked": "2026-12-25"
+    },
+    "prompt": {
+      "kind": "web",
+      "title": "Prompting agents",
+      "url": "https://docs.grok.com/build/agents-window/agent/prompting.md",
+      "checked": "2026-12-25"
+    },
+    "browser": {
+      "kind": "web",
+      "title": "Browser tool",
+      "url": "https://docs.grok.com/build/agents-window/agent/tools/browser.md",
+      "checked": "2026-12-25"
+    },
+    "keys": {
+      "kind": "web",
+      "title": "Keyboard shortcuts",
+      "url": "https://docs.grok.com/build/agents-window/reference/keyboard-shortcuts.md",
+      "checked": "2026-12-25"
+    },
+    "inst": {
+      "kind": "web",
+      "title": "Install Grok Build",
+      "url": "https://docs.grok.com/build/agents-window/help/getting-started/install.md",
+      "checked": "2026-12-25"
+    },
+    "vsc": {
+      "kind": "web",
+      "title": "Migrate from VS Code",
+      "url": "https://docs.grok.com/build/agents-window/configuration/migrations/vscode.md",
+      "checked": "2026-12-25"
+    },
+    "price": {
+      "kind": "web",
+      "title": "Grok pricing",
+      "url": "https://grok.com/pricing",
+      "checked": "2026-12-25"
+    },
+    "tos": {
+      "kind": "web",
+      "title": "Cursor terms of service",
+      "url": "https://cursor.com/terms-of-service",
+      "checked": "2026-12-25"
+    },
+    "data": {
+      "kind": "web",
+      "title": "Cursor data use and privacy",
+      "url": "https://cursor.com/data-use",
+      "checked": "2026-12-25"
+    },
+    "pr": {
+      "kind": "web",
+      "title": "PR Review, Build Plan in Parallel, and Split PRs",
+      "url": "https://cursor.com/changelog/05-07-26",
+      "checked": "2026-12-25"
+    },
+    "compact": {
+      "kind": "web",
+      "title": "Full-screen Tabs and Compact Chats",
+      "url": "https://cursor.com/changelog/3-4",
+      "checked": "2026-12-25"
+    },
+    "rc": {
+      "kind": "web",
+      "title": "Remote control for local agents",
+      "url": "https://cursor.com/changelog/remote-control-local-agents",
+      "checked": "2026-12-25"
+    },
+    "opr": {
+      "kind": "web",
+      "title": "Origin: Pull requests",
+      "url": "https://docs.grok.com/build/agents-window/origin/pull-requests.md",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "unverified",
+      "note": "The docs and changelog mention staging changes and folders, not hunks or lines."
+    },
+    "git.interactive_rebase": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "git.conflict_editor": {
+      "status": "partial",
+      "note": "Merge conflicts are handed to the agent from a button in the conflict view; the docs do not describe a two-sided editor.",
+      "quote": "Agent analyzes both sides and proposes a resolution",
+      "sources": [
+        "git"
+      ]
+    },
+    "git.undo": {
+      "status": "unverified",
+      "note": "Checkpoints restore files; undo of Git operations was not found."
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "The app creates a separate checkout for an agent, and a command deletes the worktree afterwards.",
+      "quote": "When you are done with the isolated checkout, use",
+      "sources": [
+        "wt"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "yes",
+      "note": "Stacked pull requests are listed in order in the pull request view.",
+      "quote": "Stacked pull requests show top to bottom in one column",
+      "sources": [
+        "cl"
+      ]
+    },
+    "git.blame_history": {
+      "status": "partial",
+      "note": "Line blame with AI attribution on the Enterprise plan; a per-file history view was not found.",
+      "quote": "extends traditional git blame with AI attribution",
+      "sources": [
+        "blame"
+      ]
+    },
+    "git.submodules_lfs": {
+      "status": "unverified",
+      "note": "Only file search inside submodules is mentioned."
+    },
+    "graph.lanes": {
+      "status": "unverified",
+      "note": "No commit graph found in the docs or changelog."
+    },
+    "graph.search": {
+      "status": "unverified"
+    },
+    "graph.actions": {
+      "status": "unverified"
+    },
+    "graph.compare": {
+      "status": "unverified"
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "A commit or pull request can be made from an agent's checkout.",
+      "quote": "create a commit or PR from that checkout",
+      "sources": [
+        "wt"
+      ]
+    },
+    "pr.review": {
+      "status": "partial",
+      "note": "The Agents Window shows diffs, review threads and comments; leaving comments and reviews is documented for the vendor's Origin web page, not confirmed for the desktop window.",
+      "quote": "comment on lines and leave reviews from the diff",
+      "sources": [
+        "opr",
+        "pr"
+      ]
+    },
+    "pr.checks": {
+      "status": "partial",
+      "note": "The Origin web page has a Checks tab; the desktop app states only whether a pull request is ready to merge.",
+      "quote": "check runs and status for the branch",
+      "sources": [
+        "opr",
+        "cl"
+      ]
+    },
+    "pr.merge": {
+      "status": "yes",
+      "note": "A pull request can be merged from the app, whose pull request view has a merge box.",
+      "quote": "Take PRs from creation to merge all in one place",
+      "sources": [
+        "pr"
+      ]
+    },
+    "pr.hosts": {
+      "status": "yes",
+      "note": "GitHub, GitLab (including self-hosted), Bitbucket and the vendor's own Origin host are covered.",
+      "quote": "Create Pull Request on a self-hosted GitLab can open the merge request for you",
+      "sources": [
+        "cl"
+      ]
+    },
+    "agents.parallel": {
+      "status": "yes",
+      "note": "The Agents Window lists and runs many agents at once.",
+      "quote": "Use the Agents Window to run and manage many agents in parallel",
+      "sources": [
+        "aw"
+      ]
+    },
+    "agents.isolation": {
+      "status": "yes",
+      "note": "Each agent can be given its own Git worktree made by the app.",
+      "quote": "Grok Build creates a separate checkout for that agent",
+      "sources": [
+        "wt"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "unverified",
+      "note": "Models from several vendors are offered; running another vendor's agent was not found."
+    },
+    "agents.messaging": {
+      "status": "yes",
+      "note": "In shared Projects, one coordinator agent can message another member's coordinator.",
+      "quote": "it messages their coordinator directly, so you don't have to relay it",
+      "sources": [
+        "proj"
+      ]
+    },
+    "agents.collision": {
+      "status": "unverified"
+    },
+    "agents.board": {
+      "status": "yes",
+      "note": "A Project has a task list and board that its coordinator starts agents from.",
+      "quote": "Everyone works from the same tasks in the Project's list and board",
+      "sources": [
+        "proj"
+      ]
+    },
+    "agents.cloud": {
+      "status": "yes",
+      "note": "Project and cloud agents run on hosted machines.",
+      "quote": "so closing your laptop doesn't stop it",
+      "sources": [
+        "proj"
+      ]
+    },
+    "agents.load": {
+      "status": "unverified"
+    },
+    "agents.batch_land": {
+      "status": "unverified"
+    },
+    "chat.timeline": {
+      "status": "yes",
+      "note": "Tool calls are separate items in the chat, with a setting for how much of them is shown.",
+      "quote": "Customize tool call density to control how much of the agent's tool activity is shown",
+      "sources": [
+        "compact"
+      ]
+    },
+    "chat.approvals": {
+      "status": "yes",
+      "note": "Actions outside the chosen run mode raise an approval prompt in the app.",
+      "quote": "Grok Build will show you an approval prompt",
+      "sources": [
+        "run"
+      ]
+    },
+    "chat.steer": {
+      "status": "yes",
+      "note": "A message can be queued, or sent into the running turn.",
+      "quote": "steers the active turn at the agent's next tool call",
+      "sources": [
+        "ov"
+      ]
+    },
+    "chat.resume": {
+      "status": "yes",
+      "note": "Local agents that were working at quit continue when the window is reopened.",
+      "quote": "Local agents that were working when you quit the Agents Window resume when you reopen it",
+      "sources": [
+        "cl"
+      ]
+    },
+    "chat.attachments": {
+      "status": "yes",
+      "note": "Images can be dragged, pasted or attached to a prompt.",
+      "quote": "Attach images to your prompt to provide visual context",
+      "sources": [
+        "prompt"
+      ]
+    },
+    "chat.rewind": {
+      "status": "yes",
+      "note": "Restores files to a checkpoint; the conversation is left as it is.",
+      "quote": "Restoring a checkpoint reverts files only; it does not remove messages from the conversation",
+      "sources": [
+        "ov"
+      ]
+    },
+    "chat.model": {
+      "status": "yes",
+      "note": "The model is chosen from a picker in the chat input.",
+      "quote": "Use the model picker dropdown at the top of the chat input to switch models",
+      "sources": [
+        "prompt"
+      ]
+    },
+    "chat.diff": {
+      "status": "partial",
+      "note": "Changes are reviewed and committed in the app; commenting on diff lines back to the agent was not found.",
+      "quote": "review and commit changes, and manage pull requests, without leaving the app",
+      "sources": [
+        "aw"
+      ]
+    },
+    "chat.remote": {
+      "status": "yes",
+      "note": "Local agents can be followed and answered from the iOS app.",
+      "quote": "see and reply to the local agents running on your computer from the Cursor iOS app",
+      "sources": [
+        "rc"
+      ]
+    },
+    "terminal.builtin": {
+      "status": "yes",
+      "note": "Terminals open as a view inside the Agents Window.",
+      "quote": "Files, changes, canvases, PRs, browsers, and terminals can expand to fill the entire working area",
+      "sources": [
+        "compact"
+      ]
+    },
+    "terminal.splits": {
+      "status": "partial",
+      "note": "Terminal tabs are documented; splitting a terminal in the Agents Window was not found.",
+      "quote": "each terminal tab shows its earlier output above a fresh shell",
+      "sources": [
+        "cl"
+      ]
+    },
+    "terminal.persist": {
+      "status": "partial",
+      "note": "After a restart the earlier output is shown, but the shell is a new one.",
+      "quote": "each terminal tab shows its earlier output above a fresh shell",
+      "sources": [
+        "cl"
+      ]
+    },
+    "terminal.browser": {
+      "status": "yes",
+      "note": "A browser opens in its own window or as an inline pane.",
+      "quote": "either in a separate window or an inline pane",
+      "sources": [
+        "browser"
+      ]
+    },
+    "code.graph": {
+      "status": "unverified",
+      "note": "Only text and file search tools are described."
+    },
+    "code.search": {
+      "status": "yes",
+      "note": "A search across all files is available in the Agents Window.",
+      "quote": "to search across all files",
+      "sources": [
+        "aw"
+      ]
+    },
+    "code.editor": {
+      "status": "yes",
+      "note": "Files can be viewed and edited in the Agents Window.",
+      "quote": "To view or edit files without leaving the Agents Window",
+      "sources": [
+        "aw"
+      ]
+    },
+    "code.mcp_server": {
+      "status": "unverified",
+      "note": "The vendor's Origin MCP server serves hosted repositories, and its page says it is open only to the vendor's own agents for now."
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "unverified",
+      "note": "The changelog says screen reader support is better, but names no screen reader or mode, which the test asks for."
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "A command palette is listed with its shortcut.",
+      "quote": "or by opening command palette Cmd Shift P",
+      "sources": [
+        "keys"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "yes",
+      "note": "Shortcuts can be remapped in the settings.",
+      "quote": "can be remapped in Keyboard Shortcuts settings",
+      "sources": [
+        "keys"
+      ]
+    },
+    "a11y.vision": {
+      "status": "unverified",
+      "note": "Only light, dark and extension themes were found."
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "A macOS app is released.",
+      "quote": "Drag Grok Build into your",
+      "sources": [
+        "inst"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "A Windows installer is released.",
+      "quote": "Run the installer and follow the prompts",
+      "sources": [
+        "inst"
+      ]
+    },
+    "platform.linux": {
+      "status": "yes",
+      "note": "Linux packages are released.",
+      "quote": "Install via your package manager",
+      "sources": [
+        "inst"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "partial",
+      "note": "The sidebar follows the user between computers; editor profiles are moved by manual export and import.",
+      "quote": "Your sidebar follows you to your other computers",
+      "sources": [
+        "cl"
+      ]
+    },
+    "platform.import": {
+      "status": "yes",
+      "note": "Imports extensions, themes, settings and shortcuts from VS Code.",
+      "quote": "Under \"VS Code Import\", click the Import button",
+      "sources": [
+        "vsc"
+      ]
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "Free tier at $0; paid tiers are Plus $8, Premium $30, Super $100 and Ultra $200 per month.",
+      "quote": "Free $0 /month Get started Plus $8 /month",
+      "sources": [
+        "price"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "unverified",
+      "note": "The terms and pricing page do not say."
+    },
+    "licence.no_account": {
+      "status": "no",
+      "basis": "stated",
+      "note": "An account and sign-in are listed as a requirement.",
+      "quote": "A Grok Build account. You sign in the first time you open either surface.",
+      "sources": [
+        "inst"
+      ]
+    },
+    "licence.open_source": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The terms reserve all rights and bar attempts to obtain the source code.",
+      "quote": "Anysphere and its licensors shall own and retain all right, title and interest",
+      "sources": [
+        "tos"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "partial",
+      "note": "Privacy Mode stops storage of code, prompts and editor actions; the terms still let the vendor process usage data, with no opt-out found.",
+      "quote": "we may use and store codebase data, prompts, editor actions",
+      "sources": [
+        "data",
+        "tos"
+      ]
+    }
+  }
+}

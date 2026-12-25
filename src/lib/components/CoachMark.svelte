@@ -4,7 +4,8 @@
 <script lang="ts">
   import { interfaceStore } from "../stores/interfaceStore";
   import { surfaceForCoachMark } from "../tools/onboardingCoordinator";
-  import { Sparkles, X } from "@lucide/svelte";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import X from "@lucide/svelte/icons/x";
   import { fade, scale } from "svelte/transition";
   import { backdropFadeOut, cardScale } from "../ui/transitions";
   import { hostPlatform } from "../stores/platformStore";

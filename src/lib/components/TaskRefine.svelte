@@ -16,7 +16,7 @@
    */
   import { untrack } from "svelte";
   import { get } from "svelte/store";
-  import { Sparkles } from "@lucide/svelte";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import { explainError, getRefinement, getTask, newID, WorkbenchError, type RefinePart, type Task } from "../workbench/client";

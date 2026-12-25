@@ -9,7 +9,11 @@
    * on screen; "Ask Mavi to read it" has the agent read the tab and say what
    * it needs, so the person need not leave the thread to find out.
    */
-  import { SquareTerminal, ShieldQuestion, CircleCheck, CircleX, X } from "@lucide/svelte";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import ShieldQuestion from "@lucide/svelte/icons/shield-question";
+  import CircleCheck from "@lucide/svelte/icons/circle-check";
+  import CircleX from "@lucide/svelte/icons/circle-x";
+  import X from "@lucide/svelte/icons/x";
   import { childTabs, type ChildCard } from "../../mavi/childTabs.svelte";
   import { sessionByNativeId, terminalSessions } from "../../terminal/sessionRegistry";
   import { focusTerminalSession } from "../../terminal/sessionFocus";

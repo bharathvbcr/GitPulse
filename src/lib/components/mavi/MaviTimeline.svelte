@@ -14,18 +14,16 @@
    * would re-parse the whole message on every token.
    */
   import { onDestroy, tick, untrack } from "svelte";
-  import {
-    ArrowDown,
-    ArrowRight,
-    Brain,
-    ChevronRight,
-    CircleCheck,
-    CircleStop,
-    CircleX,
-    Info,
-    LoaderCircle,
-    TriangleAlert,
-  } from "@lucide/svelte";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import ArrowRight from "@lucide/svelte/icons/arrow-right";
+  import Brain from "@lucide/svelte/icons/brain";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CircleCheck from "@lucide/svelte/icons/circle-check";
+  import CircleStop from "@lucide/svelte/icons/circle-stop";
+  import CircleX from "@lucide/svelte/icons/circle-x";
+  import Info from "@lucide/svelte/icons/info";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import MarkdownBody from "../MarkdownBody.svelte";
   import PullRequestText from "../github/PullRequestText.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
