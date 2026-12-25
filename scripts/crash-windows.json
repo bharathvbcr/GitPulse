@@ -22,6 +22,12 @@
   "ignoredHooks": [
     {
       "kind": "fn",
+      "name": "own_table_for_test",
+      "file": "src-tauri/src/engine/worktree.rs",
+      "reason": "gives a test a diff-stamp table of its own, so tests in one process do not count each other's entries; an in-memory cache, no durable step"
+    },
+    {
+      "kind": "fn",
       "name": "clone_repo_with",
       "file": "src-tauri/src/engine/git_writer.rs",
       "reason": "takes a progress callback, not a fault seam; cloning is none of the three write paths"
