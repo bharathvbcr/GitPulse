@@ -621,11 +621,14 @@ fn bind(
     )
 }
 
+/// What a tab was opened with, its local id, and its view when it has one.
+type OpenedTab = (TabSpec, String, Option<Arc<Tab>>);
+
 /// Opens tabs the way the app does: a stream binding for `waylode-ptyd`, a
 /// recorded command line for tmux ([`open_pty`] runs it).
 #[derive(Default)]
 struct Window {
-    tabs: Mutex<Vec<(TabSpec, String, Option<Arc<Tab>>)>>,
+    tabs: Mutex<Vec<OpenedTab>>,
 }
 
 impl Window {
