@@ -272,7 +272,7 @@
       {#if running}
         <button type="button" class="gp-btn shrink-0 px-2.5! text-meta! flex items-center gap-1" data-size="sm" onclick={cancel}><X size={12} /> Cancel</button>
         <!-- Enter submits a form of several fields only through a submit button. -->
-        <input type="submit" hidden />
+        <input type="submit" aria-label="Search" hidden />
       {:else}
         <button type="submit" class="gp-btn shrink-0 px-2.5! text-meta!" data-size="sm" disabled={!pattern}>Search</button>
       {/if}
