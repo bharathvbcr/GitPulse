@@ -195,6 +195,7 @@ pub(crate) fn by_name(remote_v: &str, name: &str, resolve: Resolve<'_>) -> Optio
 }
 
 /// The remote whose repository is `slug` (`owner/repo`).
+#[cfg(any(test, feature = "github-sync"))]
 pub(crate) fn by_slug(remote_v: &str, slug: &str, resolve: Resolve<'_>) -> Option<GitHubRepoRef> {
     github_remotes(remote_v, resolve)
         .into_iter()

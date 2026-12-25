@@ -856,6 +856,7 @@ pub fn github_remote_options(repo_path: &str) -> Result<Vec<GitHubRemoteOption>,
 
 /// The remote of this checkout that points at `slug` (`owner/repo`): what a
 /// record linked to one repository needs, whichever remote is chosen.
+#[cfg(feature = "github-sync")]
 pub(crate) fn github_remote_by_slug(
     repo_path: &str,
     slug: &str,
