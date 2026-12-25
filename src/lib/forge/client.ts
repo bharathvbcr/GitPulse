@@ -4,7 +4,7 @@
 import { invoke } from "../ipc/invoke";
 import type { GitHubContext } from "../github/types";
 import { harnessStore, type Guarded } from "../stores/harnessStore";
-import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
+import { taskWrite, WorkbenchError, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
 export type ForgeKind = "git_hub" | "git_lab" | "bitbucket";
@@ -168,16 +168,45 @@ export function buildWorkbenchTaskFromImport(
   };
 }
 
+export interface TrackerImportResult {
+  imported: Task[];
+  /** Ids already in Task storage, left exactly as they were. */
+  skipped: string[];
+  failed: Array<{ id: string; error: string }>;
+}
+
+/** Whether Task storage already holds `id`. A read that failed for any other reason throws: it is not proof the task is new. */
+async function taskExists(id: string, getTaskFn: (id: string) => Promise<unknown>): Promise<boolean> {
+  try {
+    await getTaskFn(id);
+    return true;
+  } catch (err) {
+    if (err instanceof WorkbenchError && err.code === "not_found") return false;
+    throw err;
+  }
+}
+
+/**
+ * Creates one task per tracker issue. An issue keeps the same task id on every
+ * import, so one imported before is skipped: the task may hold edits, a
+ * checklist or links the tracker knows nothing about.
+ */
 export async function importTasksToWorkbench(
   items: readonly WorkbenchImportedTask[],
   repositoryId: string,
   putTaskFn: (input: Record<string, unknown>) => Promise<Task>,
   makeRequestId: () => string,
-): Promise<{ imported: Task[]; failed: Array<{ id: string; error: string }> }> {
+  getTaskFn: (id: string) => Promise<unknown>,
+): Promise<TrackerImportResult> {
   const imported: Task[] = [];
+  const skipped: string[] = [];
   const failed: Array<{ id: string; error: string }> = [];
   for (const item of items) {
     try {
+      if (await taskExists(item.id, getTaskFn)) {
+        skipped.push(item.id);
+        continue;
+      }
       const payload = buildWorkbenchTaskFromImport(item, repositoryId, makeRequestId());
       imported.push(await putTaskFn(payload));
     } catch (err) {
@@ -187,5 +216,13 @@ export async function importTasksToWorkbench(
       });
     }
   }
-  return { imported, failed };
+  return { imported, skipped, failed };
+}
+
+/** What an import did, in one line. */
+export function trackerImportSummary({ imported, skipped, failed }: TrackerImportResult): string {
+  const kept = skipped.length > 0 ? ` ${skipped.length} imported before and left unchanged.` : "";
+  return failed.length > 0
+    ? `Imported ${imported.length} issue(s); ${failed.length} failed (${failed[0]?.error}).${kept}`
+    : `Imported ${imported.length} issue(s) onto the Task Board.${kept}`;
 }

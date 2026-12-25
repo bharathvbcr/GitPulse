@@ -22,9 +22,11 @@ import {
   importTasksToWorkbench,
   loadForgeContext,
   postForgeNote,
+  trackerImportSummary,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
+import { WorkbenchError } from "../workbench/client";
 
 describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
   beforeEach(() => {
@@ -93,29 +95,30 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     });
   });
 
-  it("maps imported tracker issues onto workbench putTask payloads", async () => {
-    const imported: WorkbenchImportedTask = {
-      id: "ext-linear-eng-1",
-      title: "[ENG-1] Fix auth",
-      description: "Details",
-      status: "in_progress",
-      priority: "urgent",
-      labels: ["auth", "tracker:linear"],
-      source_tracker: "linear",
-      external_key: "ENG-1",
-      external_id: "uuid-1",
-      external_url: "https://linear.app/acme/issue/ENG-1",
-      updated_at: "2026-11-28T00:00:00Z",
-      outbox_seed: {
-        op: "update_issue",
-        state: "pending",
-        idempotency_key: "tracker:linear:ENG-1:abc",
-        payload_digest: "a".repeat(64),
-        confirmed: false,
-        canonical_payload: { state: "open" },
-      },
-    };
+  const imported: WorkbenchImportedTask = {
+    id: "ext-linear-eng-1",
+    title: "[ENG-1] Fix auth",
+    description: "Details",
+    status: "in_progress",
+    priority: "urgent",
+    labels: ["auth", "tracker:linear"],
+    source_tracker: "linear",
+    external_key: "ENG-1",
+    external_id: "uuid-1",
+    external_url: "https://linear.app/acme/issue/ENG-1",
+    updated_at: "2026-11-28T00:00:00Z",
+    outbox_seed: {
+      op: "update_issue",
+      state: "pending",
+      idempotency_key: "tracker:linear:ENG-1:abc",
+      payload_digest: "a".repeat(64),
+      confirmed: false,
+      canonical_payload: { state: "open" },
+    },
+  };
+  const notFound = () => Promise.reject(new WorkbenchError("E_NOT_FOUND", "Not found."));
 
+  it("maps imported tracker issues onto workbench putTask payloads", async () => {
     const payload = buildWorkbenchTaskFromImport(imported, "repo-1", "req-1");
     expect(payload.id).toBe("ext-linear-eng-1");
     expect(payload.status).toBe("in_progress");
@@ -124,8 +127,33 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(payload.description).toContain("https://linear.app/acme/issue/ENG-1");
 
     const putTaskFn = vi.fn().mockResolvedValue({ id: imported.id });
-    const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");
+    const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1", notFound);
     expect(res.imported).toHaveLength(1);
+    expect(res.skipped).toEqual([]);
     expect(res.failed).toEqual([]);
+  });
+
+  it("leaves a task imported before as it is and still imports the new ones", async () => {
+    const fresh = { ...imported, id: "ext-linear-eng-2" };
+    const putTaskFn = vi.fn(async (input: Record<string, unknown>) => ({ id: input.id }) as never);
+    const getTaskFn = vi.fn((id: string) => (id === imported.id ? Promise.resolve({ id, revision: 7 }) : notFound()));
+    const res = await importTasksToWorkbench([imported, fresh], "repo-1", putTaskFn, () => "req-1", getTaskFn);
+
+    expect(putTaskFn).toHaveBeenCalledOnce();
+    expect(putTaskFn.mock.calls[0]?.[0]).toMatchObject({ id: fresh.id, expected_revision: 0 });
+    expect(res.skipped).toEqual([imported.id]);
+    expect(res.failed).toEqual([]);
+    expect(trackerImportSummary(res)).toBe(
+      "Imported 1 issue(s) onto the Task Board. 1 imported before and left unchanged.",
+    );
+  });
+
+  it("does not write when it couldn't tell whether the task exists", async () => {
+    const putTaskFn = vi.fn();
+    const busy = () => Promise.reject(new WorkbenchError("busy", "Task storage is busy."));
+    const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1", busy);
+    expect(putTaskFn).not.toHaveBeenCalled();
+    expect(res.failed).toEqual([{ id: imported.id, error: "Task storage is busy." }]);
+    expect(trackerImportSummary(res)).toBe("Imported 0 issue(s); 1 failed (Task storage is busy.).");
   });
 });

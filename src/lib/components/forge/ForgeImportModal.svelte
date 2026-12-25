@@ -21,13 +21,14 @@
     importTasksToWorkbench,
     loadForgeContext,
     postForgeNote,
+    trackerImportSummary,
     type ForgeKind,
     type ForgeNoteReceipt,
     type ForgeRepoRef,
     type WorkbenchImportedTask,
   } from "../../forge/client";
   import type { GitHubContext } from "../../github/types";
-  import { newID, putTask, type Task } from "../../workbench/client";
+  import { getTask, newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
@@ -212,15 +213,12 @@
     error = null;
     notice = null;
     try {
-      const { imported, failed } = await importTasksToWorkbench(chosen, repositoryId, putTask, newID);
-      if (imported.length > 0) {
-        onImported?.(imported);
+      const result = await importTasksToWorkbench(chosen, repositoryId, putTask, newID, getTask);
+      if (result.imported.length > 0) {
+        onImported?.(result.imported);
       }
-      if (failed.length > 0) {
-        error = `Imported ${imported.length} issue(s); ${failed.length} failed (${failed[0]?.error}).`;
-      } else {
-        notice = `Imported ${imported.length} issue(s) onto the Task Board.`;
-      }
+      if (result.failed.length > 0) error = trackerImportSummary(result);
+      else notice = trackerImportSummary(result);
     } catch (err) {
       error = formatError(err);
     } finally {
