@@ -214,6 +214,9 @@
               }
               else if (scenario === "unavailable") check("unavailable sources stay explicit", () => target.textContent.includes("PRs unavailable") && target.textContent.includes("Couldn't check overlapping files"));
             } else {
+            // The first load of a cold page can outlast one settle: a slow Windows runner had no four rows yet.
+            const rowsBy = performance.now() + 5000;
+            while (target.querySelectorAll("[data-work-row]").length < 4 && performance.now() < rowsBy) await settle();
             check("all worktrees loaded", () => target.querySelectorAll("[data-work-row]").length === 4);
             check("Conflicts header and card doors are visible and enabled without conflicts", () => {
               const headerBtn = target.querySelector('[data-testid="overview-conflicts-btn"]');
