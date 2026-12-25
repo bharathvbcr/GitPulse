@@ -95,10 +95,15 @@ impl Drop for EarlierHost {
         let _ = UnixStream::connect(&self.socket);
         let _ = self.thread.take().map(std::thread::JoinHandle::join);
         // A child another test has forked keeps a copy of the listener until
-        // its exec, and the socket answers until then.
-        crate::test_support::wait_until(std::time::Duration::from_secs(10), || {
-            UnixStream::connect(&self.socket).is_err()
-        });
+        // its exec, and the socket answers until then. Nobody accepts these
+        // connections, and on Linux a connect to a full queue blocks, so there
+        // are fewer of them than the queue holds (128).
+        for _ in 0..100 {
+            if UnixStream::connect(&self.socket).is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
 
