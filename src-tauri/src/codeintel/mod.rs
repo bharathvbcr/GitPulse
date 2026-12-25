@@ -10,8 +10,8 @@
 use crate::engine::git_cli::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
 use devmap_query::{
-    Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung, RungHistogram,
-    ScopeReport, SourceFreshness, StoreQueryEngine,
+    model::RecoveryKind, Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung,
+    RungHistogram, ScopeReport, SourceFreshness, StoreQueryEngine,
 };
 use devmap_resolve::model::ResolvedEdge;
 use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
@@ -193,7 +193,8 @@ pub struct CodeintelResponse<T> {
     /// list. Present means the answer is not a plain index read; it is not an early stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_note: Option<String>,
-    /// Population across the resolution ladder before any `min_rung` filter.
+    /// Population across the resolution ladder before any `min_rung` filter. For
+    /// a trace, which is a whole path or none, the links of the path returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rungs: Option<CodeintelRungHistogram>,
     /// The path, language and kind filters the answer was restricted to, with
@@ -2197,6 +2198,9 @@ pub fn trace_between(
 }
 
 /// Trace narrowed to a named resolution rung.
+///
+/// The answer is a whole path made only of links at or above `min_rung`, or no
+/// path. It is never a wider path with its weak links taken out.
 pub fn trace_between_at_rung(
     repo_path: &str,
     from: &str,
@@ -2232,18 +2236,97 @@ pub fn trace_between_at_rung(
         max_depth,
     };
 
-    match engine.trace_between(req) {
-        Ok(mut res) => {
-            if rung.is_some() {
-                let (kept, histogram) =
-                    devmap_query::rung::narrow(std::mem::take(&mut res.items), rung);
-                res.items = kept;
-                res.rungs = Some(histogram);
-            }
-            from_engine(res, map_edge)
-        }
+    let answer = match rung {
+        Some(rung) => trace_whole_path_at_rung(&engine, req, rung),
+        None => engine.trace_between(req).map_err(|e| e.to_string()),
+    };
+    match answer {
+        Ok(res) => from_engine(res, map_edge),
         Err(e) => CodeintelResponse::unavailable(format!("Trace between failed: {e}")),
     }
+}
+
+/// Finds a path whose every link is at or above `rung`.
+///
+/// The search over all links runs first, because it tells "nothing connects
+/// these" from "only weaker links connect them". The links are searched again at
+/// the rung's floor only when that first answer does not settle the question.
+fn trace_whole_path_at_rung(
+    engine: &StoreQueryEngine<'_>,
+    req: Request<(String, String)>,
+    rung: Rung,
+) -> Result<Response<ResolvedEdge>, String> {
+    let narrowed = Request {
+        query: req.query.clone(),
+        token_budget: req.token_budget,
+        // The engine compares confidences in thousandths, as the rungs do, so a
+        // floor of 700 survives the trip through `f32`.
+        min_confidence: req.min_confidence.max(rung.floor_millis() as f32 / 1000.0),
+        max_depth: req.max_depth,
+    };
+    let same_links = narrowed.min_confidence <= req.min_confidence;
+    let mut any = engine.trace_between(req).map_err(|e| e.to_string())?;
+    let weaker_path = match any.resolution {
+        // The rung leaves out nothing `min_confidence` had not already.
+        _ if same_links => {
+            if !any.items.is_empty() {
+                any.rungs = Some(devmap_query::rung::histogram(&any.items, Some(rung)));
+            }
+            return Ok(any);
+        }
+        ResolutionAvailability::Available => {
+            let counts = devmap_query::rung::histogram(&any.items, Some(rung));
+            // A path over budget comes back without its links, so whether they
+            // pass is not known yet.
+            if !any.truncated && counts.filtered_out == 0 {
+                any.rungs = Some(counts);
+                return Ok(any);
+            }
+            Some(any.total)
+        }
+        // A walk that hit a limit may finish over fewer links. Any other refusal
+        // holds at every rung.
+        ResolutionAvailability::Unavailable { .. } => {
+            let hit_a_limit = any
+                .recovery
+                .as_ref()
+                .is_some_and(|hint| hint.kind == RecoveryKind::PathExhausted);
+            if !hit_a_limit {
+                return Ok(any);
+            }
+            None
+        }
+    };
+
+    let mut res = engine.trace_between(narrowed).map_err(|e| e.to_string())?;
+    match &mut res.resolution {
+        ResolutionAvailability::Available => {
+            if !res.truncated {
+                res.rungs = Some(devmap_query::rung::histogram(&res.items, Some(rung)));
+            }
+        }
+        ResolutionAvailability::Unavailable { reason } => {
+            reason.push_str(&format!(
+                "; only links at min_rung {} or stronger were followed",
+                rung.label()
+            ));
+            reason.push_str(&match weaker_path {
+                Some(links) => format!(
+                    "; a path of {links} link(s) exists through weaker ones: ask without \
+                     min_rung to see it"
+                ),
+                None => "; whether weaker ones connect the two is unknown, because the search \
+                         that included them stopped at its limit"
+                    .to_string(),
+            });
+            // A walk with no strong link to follow visits nothing, so it has no
+            // unread calls to report. The wider walk saw them.
+            if res.walk_incomplete.is_none() {
+                res.walk_incomplete = any.walk_incomplete;
+            }
+        }
+    }
+    Ok(res)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

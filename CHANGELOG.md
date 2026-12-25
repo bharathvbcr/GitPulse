@@ -308,6 +308,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **An agent's call path limited to strong links is a whole path or none.**
+  `devmap_trace` with `min_rung` could return a path with its weak links missing,
+  as if it were complete. It now looks for a path made only of links that strong.
+  When there is none, it says whether weaker links connect the two, or that it
+  could not tell.
 - **Styles added at run time show in release builds.** Tauri added a nonce to the
   page's `style-src`, which made the webview ignore `'unsafe-inline'` and refuse
   a Mermaid diagram's stylesheet, a mod's CSS and inline styles in the HTML

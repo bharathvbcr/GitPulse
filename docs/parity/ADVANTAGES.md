@@ -56,6 +56,7 @@ macOS only: Linux advises and Windows has no sensor.
 | --- | --- |
 | "No map" and "not in the map" never read as "nothing calls this" | `src-tauri/src/codeintel/mod.rs` `an_unresolvable_target_and_a_target_with_genuinely_no_edges_do_not_read_alike` |
 | + An answer about several symbols says when one was not found | `src-tauri/src/mcp/devmap_parity.rs` `neighbors_says_when_one_of_several_targets_was_not_found` |
+| + A call path limited to strong links is a whole path or none, never part of a weaker one | `src-tauri/src/mcp/devmap_parity.rs` `a_trace_at_a_rung_never_returns_part_of_a_weaker_path` |
 | A map that does not match the code never narrows the tests that run | `src-tauri/src/engine/land_queue.rs` `a_map_that_does_not_describe_the_base_selects_nothing` |
 | An answer never comes from another worktree's map | `src-tauri/src/codeintel/mod.rs` `a_reader_refuses_a_store_bound_to_another_worktree` |
 
@@ -82,16 +83,9 @@ Found on 2026-12-25 by reading the code; none was reproduced in the running app.
 - **Spec:** tell the guard which worktrees belong to the same race or campaign, and have it look past those only.
 - **Done when:** two candidates of one race can edit the same file, and either is refused a file that a worktree outside the race holds.
 
-### V2. A call path filtered by confidence can stop short of its target
-
-- **Owner:** parity loop, until code intelligence has one.
-- **Evidence:** `trace_between_at_rung` in `src-tauri/src/codeintel/mod.rs` finds a path over all edges, then removes the weak ones. `devmap_trace` with `min_rung` can so return part of a path as available, with the old totals. The app does not send `min_rung` here; agents can.
-- **Spec:** apply the level before the search, as impact and dependencies do.
-- **Done when:** on a path with one weak edge, `min_rung: "high"` gives another complete path or "no such path", and the counts match the items.
-
 ### V3. The pull request preflight hides that its counts are a lower bound
 
-- **Owner:** pull requests, with V2's owner for the code map side. Not handed over.
+- **Owner:** pull requests, with the parity loop for the code map side until code intelligence has an owner. Not handed over.
 - **Evidence:** `inspect_devmap_blast` in `src-tauri/src/github/pr_preflight.rs` drops the reason the code map gives when a changed file is not in it or the walk stopped early. Agents get this report from `waylode_pr_preflight`.
 - **Spec:** carry the reason through.
 - **Done when:** a preflight with a changed file the map does not know names that in its reason.
