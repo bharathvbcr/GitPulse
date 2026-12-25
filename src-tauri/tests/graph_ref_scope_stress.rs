@@ -299,6 +299,7 @@ fn the_report_names_the_largest_namespaces_first() {
         commits: 41,
         capped: false,
         namespaces: hidden_ref_namespaces(names.iter().map(String::as_str)),
+        namespaces_truncated: false,
     };
     let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
     assert!(
@@ -315,6 +316,7 @@ fn a_single_segment_ref_is_not_described_as_a_directory() {
         commits: 2,
         capped: false,
         namespaces: hidden_ref_namespaces(["refs/stash"]),
+        namespaces_truncated: false,
     };
     let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
     assert!(warning.contains("refs/stash"), "{warning}");
@@ -387,6 +389,7 @@ fn a_probe_that_hits_its_ceiling_reports_a_floor() {
         commits: 5_000,
         capped: true,
         namespaces: hidden_ref_namespaces(["refs/cmux/a"]),
+        namespaces_truncated: false,
     };
     let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
     assert!(

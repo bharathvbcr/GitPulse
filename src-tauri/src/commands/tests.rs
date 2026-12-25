@@ -5,6 +5,8 @@ use super::*;
 use crate::graph::{MainlineHint, RefKind};
 use crate::ipc_error::CommandError;
 use crate::procguard::LockedSpawn;
+use crate::stack::StackTreeEngine;
+use std::collections::HashMap;
 
 /// `git init` + one commit, plus an untracked file on disk.
 fn repo_with_tracked_and_untracked() -> tempfile::TempDir {

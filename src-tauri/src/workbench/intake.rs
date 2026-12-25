@@ -2059,6 +2059,45 @@ pub(crate) fn get_task(
     }))
 }
 
+/// The managed runs of this repository, or of one of its tasks, newest first and a
+/// page at a time. The store does the filtering, so runs of other repositories never
+/// take a place on the page. A deleted task keeps its runs. A repository or a task the
+/// board does not have has none.
+pub(crate) fn list_runs(
+    store: &Store,
+    repo_path: &str,
+    task: Option<&str>,
+    limit: u64,
+    cursor: Option<&str>,
+) -> Result<Value, WorkbenchError> {
+    let none = || json!({"items": [], "total": 0, "has_more": false, "next_cursor": null});
+    let local = resolve_for_agent(repo_path)?;
+    let Some(repository) = find(store, &local.identity)? else {
+        return Ok(none());
+    };
+    let repository_id = repository["id"].as_str().unwrap_or_default();
+    let mut input = json!({"limit": limit.clamp(1, 200), "newest": true});
+    if let Some(task) = task {
+        let mut known = None;
+        for id in task_candidates(repository_id, task) {
+            if last_revision(store, &id)?.is_some_and(|body| links(&body, repository_id)) {
+                known = Some(id);
+                break;
+            }
+        }
+        let Some(id) = known else {
+            return Ok(none());
+        };
+        input["task_id"] = json!(id);
+    } else {
+        input["repository_id"] = json!(repository_id);
+    }
+    if let Some(cursor) = cursor {
+        input["cursor"] = json!(cursor);
+    }
+    query(store, "runs.list", &input.to_string())
+}
+
 /// A board task linked to `repository_id`, by the key it was filed with or by
 /// its board id (the id a launched agent finds in its brief).
 fn find_task(
