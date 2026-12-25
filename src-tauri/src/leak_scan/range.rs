@@ -922,6 +922,23 @@ pub fn guard_push_within(
     }
 }
 
+/// Whether one scan of everything `sources` add to `onto` is complete and finds
+/// nothing, so [`guard_land`] would refuse none of them: a batch of clean lanes
+/// then costs one scan, not one each. A finding, or input left unread, says
+/// `false` without saying whose it is; ask [`guard_land`] for each source then.
+/// A squash is covered too: the lines of its net change were added by the
+/// commits read here.
+pub fn lands_clean(repo: &Path, sources: &[&str], onto: &str) -> bool {
+    let range = PushRange {
+        remote: String::new(),
+        include: sources.iter().map(|source| source.to_string()).collect(),
+        exclude: vec![onto.to_string()],
+        non_commits: Vec::new(),
+        tags: Vec::new(),
+    };
+    scan_range(repo, &range, RangeLimits::LAND).is_ok_and(|scan| scan.tally.is_clean())
+}
+
 /// The landing gate, for merges built in the object database, where no commit
 /// hook runs. Refuses when what `source` adds to `onto` (a commit or a full
 /// ref name) holds a credential: in any of its commits, or for a squash,

@@ -9,8 +9,8 @@ use super::super::staged::Policy;
 use super::super::tests::{aws_key_id, github_pat};
 use super::super::{scans_completed, SkipReason};
 use super::{
-    guard_land, guard_land_within, guard_push_within, resolve_push, scan_range, PushRefs,
-    RangeLimits,
+    guard_land, guard_land_within, guard_push_within, lands_clean, resolve_push, scan_range,
+    PushRefs, RangeLimits,
 };
 use crate::engine::git_writer::GitWriter;
 use crate::ipc_error::IpcErrorKind;
@@ -818,4 +818,20 @@ fn a_landing_is_refused_for_a_finding_and_not_for_what_was_not_read() {
         .expect("a bound that is reached does not refuse a landing");
     guard_land(repo, &"0".repeat(40), &onto, false)
         .expect("a scan that fails does not refuse a landing");
+}
+
+#[test]
+fn a_batch_is_clean_only_when_every_source_was_read_and_none_has_a_finding() {
+    let pair = Pair::new();
+    let repo = pair.work.path();
+    let onto = pair.head();
+    let secret = pair.commit("k.env", &format!("AWS={}\n", aws_key_id()), "key");
+    let gone = pair.commit("k.env", "AWS=\n", "key deleted");
+    let first = pair.commit("a.txt", "a\n", "a");
+    let second = pair.commit("b.txt", "b\n", "b");
+    let absent = "0".repeat(40);
+
+    assert!(lands_clean(repo, &[&first, &second], &gone));
+    assert!(!lands_clean(repo, &[&second, &secret], &onto));
+    assert!(!lands_clean(repo, &[&first, &absent], &gone));
 }
