@@ -81,6 +81,8 @@ const CARGO_MANIFEST = "src-tauri/Cargo.toml";
 const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
 // Likewise its own workspace, Cargo.lock and target dir.
 const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
+// Likewise its own workspace, Cargo.lock and target dir.
+const CRED_BROKER_MANIFEST = "crates/waylode-cred-broker/Cargo.toml";
 // The workspace of the four terminal engine crates.
 const TERM_ENGINE_MANIFEST = "crates/waylode-term/Cargo.toml";
 // A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
@@ -403,6 +405,27 @@ export const GATES = [
     program: "cargo",
     args: ["test", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
+    id: "cred-broker-fmt",
+    name: "Credential broker format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", CRED_BROKER_MANIFEST, "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${CRED_BROKER_MANIFEST} -- --check`],
+  },
+  {
+    id: "cred-broker-clippy",
+    name: "Credential broker lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", CRED_BROKER_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${CRED_BROKER_MANIFEST} --locked --all-targets -- -D warnings`],
+  },
+  {
+    id: "cred-broker-tests",
+    name: "Credential broker tests",
+    program: "cargo",
+    args: ["test", "--manifest-path", CRED_BROKER_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${CRED_BROKER_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
   },
   {
     id: "term-engine-fmt",

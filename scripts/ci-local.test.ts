@@ -136,6 +136,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       "src-tauri/Cargo.toml",
       "crates/waylode-worktree/Cargo.toml",
       "crates/waylode-gate-proxy/Cargo.toml",
+      "crates/waylode-cred-broker/Cargo.toml",
       "crates/waylode-term/Cargo.toml",
       "src-tauri/crates/waylode-vt/Cargo.toml",
       "src-tauri/crates/Cargo.toml",
@@ -146,8 +147,9 @@ describe("ci:local mirrors the workflows it stands in for", () => {
   });
 
   // Before these gates nothing in CI or ci:local built the zero-copy build
-  // cache (waylode-worktree) or the remote verdict relay (waylode-gate-proxy).
-  it.each(["crates/waylode-worktree", "crates/waylode-gate-proxy", "src-tauri/crates/waylode-vt", "src-tauri/crates"])(
+  // cache (waylode-worktree), the remote verdict relay (waylode-gate-proxy) or the
+  // in-memory credential broker (waylode-cred-broker).
+  it.each(["crates/waylode-worktree", "crates/waylode-gate-proxy", "crates/waylode-cred-broker", "src-tauri/crates/waylode-vt", "src-tauri/crates"])(
     "builds and tests %s, which is not a src-tauri workspace member",
     (crateDir) => {
       const manifest = `${crateDir}/Cargo.toml`;
