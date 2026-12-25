@@ -129,6 +129,11 @@ A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (curre
     not trade the runner. Reconnecting, starting, stopping or cleaning up a
     session there takes it back, and so does the kill switch's tick after 60
     seconds when it still owes that runner a stop.
+  * Only a person's request, or a stop still owed to one, takes over. A list or
+    refresh sets `WAYLODE_CONNECT_NO_TAKEOVER=1`, and that `connect` leaves the
+    recorded one alone and says the host is in use, so opening the runners panel
+    never ends another computer's tabs. A person's request also gives up on a
+    stream that has been silent for 5 seconds and opens another.
   * When the host itself dies, its `connect` ends too, although SSH still holds
     the input open, so the app is told at once.
   * A runner with an older `waylode-ptyd` records nothing and keeps the refusal.

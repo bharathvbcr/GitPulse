@@ -39,6 +39,19 @@ export function reachLabel(code: string | null): string {
   }
 }
 
+/** "tried 5m ago", from a failed check. */
+export function triedAgo(atMs: number, nowMs: number = Date.now()): string {
+  return `tried ${formatRelativeTime(Math.floor(atMs / 1000), Math.floor(nowMs / 1000))}`;
+}
+
+/**
+ * What a slow refresh read about the runners, unless a row changed meanwhile:
+ * then the local list is read again, so an older snapshot never undoes the change.
+ */
+export async function settledRunners<T>(read: T, changed: boolean, reread: () => Promise<T>): Promise<T> {
+  return changed ? reread() : read;
+}
+
 /** "checked 3d ago", from a probe's timestamp; empty when it cannot be read. */
 export function checkedAgo(at: string, nowMs: number = Date.now()): string {
   const ms = Date.parse(at);

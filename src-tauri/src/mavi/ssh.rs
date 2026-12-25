@@ -204,7 +204,8 @@ pub(crate) struct RemoteAgent<'a> {
 /// What the agent records on a host are read and acted on with. A record is
 /// `~/.waylode-mavi/<conversation>.agent` (0600, in a 0700 directory), one
 /// line: pid, owner, host name, start identity. One line of script, like every
-/// other here, because csh takes no newline inside quotes.
+/// other here, because csh takes no newline inside quotes, and expands a `!` there
+/// unless a space or `=` follows it.
 ///
 /// A pid alone proves nothing (it may have been reused), so an agent is
 /// signalled only while the process's start identity is the recorded one,
@@ -226,7 +227,7 @@ const AGENT_RECORDS: &str = concat!(
     r#"mavi_drop() { read -r mavi_a mavi_b mavi_b mavi_c 2>/dev/null <"$mavi_f" && [ "$mavi_a $mavi_c" = "$mavi_p $mavi_i" ] && rm -f "$mavi_f"; return 0; }; "#,
     r#"mavi_wait() { mavi_k=0; while [ "$mavi_k" -lt "$1" ]; do [ "$(mavi_id "$mavi_p")" = "$mavi_i" ] || return 0; sleep 0.2 2>/dev/null || sleep 1; mavi_k=$((mavi_k+1)); done; [ "$(mavi_id "$mavi_p")" != "$mavi_i" ]; }; "#,
     r#"mavi_end() { [ "$mavi_h" = "$mavi_node" ] || return 2; kill -0 "$mavi_p" 2>/dev/null || { mavi_drop; return 0; }; mavi_now=$(mavi_id "$mavi_p"); if [ -z "$mavi_now" ] || [ -z "$mavi_i" ] || [ "$mavi_i" = unknown ]; then kill -0 "$mavi_p" 2>/dev/null && return 2; mavi_drop; return 0; fi; [ "$mavi_now" = "$mavi_i" ] || { mavi_drop; return 0; }; kill -TERM "$mavi_p" 2>/dev/null; if ! mavi_wait 15; then kill -KILL "$mavi_p" 2>/dev/null; mavi_wait 10 || return 1; fi; mavi_drop; return 0; }; "#,
-    r#"mavi_sweep() { for mavi_f in "$mavi_d"/*.agent; do [ -f "$mavi_f" ] || continue; mavi_p=; mavi_t=; mavi_h=; mavi_i=; read -r mavi_p mavi_t mavi_h mavi_i 2>/dev/null <"$mavi_f"; case "$mavi_p" in ""|0*|1|*[!0-9]*) rm -f "$mavi_f"; continue ;; esac; if [ "$mavi_f" != "$mavi_d/$mavi_conv.agent" ] && [ "$mavi_t" != "$mavi_owner" ]; then [ "$mavi_h" = "$mavi_node" ] && { kill -0 "$mavi_p" 2>/dev/null || mavi_drop; }; continue; fi; mavi_end; case $? in 1) mavi_left=1 ;; 2) mavi_unsure=1 ;; esac; done; }; "#
+    r#"mavi_sweep() { for mavi_f in "$mavi_d"/*.agent; do [ -f "$mavi_f" ] || continue; mavi_p=; mavi_t=; mavi_h=; mavi_i=; read -r mavi_p mavi_t mavi_h mavi_i 2>/dev/null <"$mavi_f"; case "$mavi_p" in ""|0*|+*|-*) mavi_p=1 ;; esac; [ "$mavi_p" -gt 1 ] 2>/dev/null || { rm -f "$mavi_f"; continue; }; if [ "$mavi_f" != "$mavi_d/$mavi_conv.agent" ] && [ "$mavi_t" != "$mavi_owner" ]; then [ "$mavi_h" = "$mavi_node" ] && { kill -0 "$mavi_p" 2>/dev/null || mavi_drop; }; continue; fi; mavi_end; case $? in 1) mavi_left=1 ;; 2) mavi_unsure=1 ;; esac; done; }; "#
 );
 
 /// The exit code of a start refused because the conversation's earlier agent
@@ -252,8 +253,7 @@ pub(crate) fn remote_agent_command(
         String::new()
     };
     let before = format!(
-        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s
-' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {up}"#,
+        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {up}"#,
         quote(agent.conversation),
         quote(agent.owner),
     );
@@ -943,6 +943,25 @@ mod tests {
             .unwrap();
         assert_eq!(out.status.code(), Some(97));
         assert!(out.stdout.is_empty());
+    }
+
+    /// A csh or tcsh login shell reads the quoted script before `sh` does: a
+    /// newline ends its quote, and a `!` before anything but these is history.
+    #[test]
+    fn the_agent_scripts_survive_a_csh_login_shell() {
+        for command in [
+            remote_agent_command("/srv/app", "claude", &[], &AGENT, true),
+            remote_end_command(AGENT.owner),
+        ] {
+            assert!(!command.contains('\n'), "{command}");
+            for (at, _) in command.match_indices('!') {
+                let next = command[at + 1..].chars().next();
+                assert!(
+                    matches!(next, Some(' ' | '=')),
+                    "history expansion at {at}: {command}"
+                );
+            }
+        }
     }
 
     #[test]

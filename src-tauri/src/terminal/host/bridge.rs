@@ -37,7 +37,8 @@ const MAX_NDJSON_LINE_BYTES: usize = proto::MAX_HEADER_BYTES + proto::MAX_PAYLOA
 
 /// Connects to the `waylode-ptyd` socket in `dir`, spawning a detached daemon
 /// if needed, and bridges process stdin/stdout to the socket. Takes the place of
-/// an earlier `connect` for `dir` ([`takeover`]).
+/// an earlier `connect` for `dir` ([`takeover`]), unless [`takeover::RESPECT_ENV`]
+/// says to leave it.
 pub fn run_connect(dir: Option<PathBuf>, idle_exit: Option<Duration>) -> i32 {
     let Some(dir) = dir.or_else(super::default_dir) else {
         eprintln!(
@@ -51,7 +52,15 @@ pub fn run_connect(dir: Option<PathBuf>, idle_exit: Option<Duration>) -> i32 {
             eprintln!("waylode-ptyd connect: {}", takeover::TAKEN_OVER);
         }
     });
-    let turn = takeover::take_turn(&dir);
+    let earlier = if std::env::var_os(takeover::RESPECT_ENV).is_some_and(|v| v == "1") {
+        takeover::Earlier::Respect
+    } else {
+        takeover::Earlier::End
+    };
+    let Ok(turn) = takeover::take_turn(&dir, earlier) else {
+        eprintln!("waylode-ptyd connect: {}", takeover::IN_USE);
+        return server::exit_code::FAILED;
+    };
     let connected = connect_or_spawn(&dir, idle_exit);
     drop(turn);
     let stream = match connected {
@@ -105,6 +114,8 @@ fn spawn_detached_daemon(dir: &Path, idle_exit: Option<Duration>) -> io::Result<
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.arg("--dir").arg(dir);
+    // This `connect`'s own; the host and its sessions outlive it.
+    cmd.env_remove(takeover::RESPECT_ENV);
     if let Some(idle) = idle_exit {
         cmd.arg("--idle-exit-ms").arg(idle.as_millis().to_string());
     }

@@ -5280,13 +5280,26 @@ fn waylode_ptyd_transport_selector_and_path_validation() {
             "expected RunnerNotReady for {bad:?}"
         );
         assert_eq!(
-            super::ssh::ptyd_connect_command(bad).unwrap_err().code,
+            super::ssh::ptyd_connect_command(bad, true)
+                .unwrap_err()
+                .code,
             Code::RunnerNotReady,
             "ptyd_connect_command must reject {bad:?}"
         );
     }
 
-    let cmd = super::ssh::ptyd_connect_command("/usr/local/bin/waylode-ptyd").unwrap();
+    let cmd = super::ssh::ptyd_connect_command("/usr/local/bin/waylode-ptyd", true).unwrap();
+    assert!(!cmd.contains("NO_TAKEOVER"), "{cmd}");
+    assert!(super::ssh::ptyd_connect_command("/w", false)
+        .unwrap()
+        .contains(crate::terminal::host::takeover::RESPECT_ENV));
+    let refresh = super::ssh::ptyd_connect_command("/usr/local/bin/waylode-ptyd", false).unwrap();
+    assert!(
+        refresh.contains(
+            "exec env WAYLODE_CONNECT_NO_TAKEOVER=1 '/usr/local/bin/waylode-ptyd' connect "
+        ),
+        "{refresh}"
+    );
     assert!(cmd.contains("umask 077"), "{cmd}");
     assert!(cmd.contains("$HOME/.waylode-runner/ptyd"), "{cmd}");
     assert!(

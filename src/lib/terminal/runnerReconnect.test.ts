@@ -30,6 +30,13 @@ describe("replacing a runner's ended tab", () => {
     expect(next.groups[0]!.activePaneId).toBe(next.id);
   });
 
+  it("keeps the person's name and pin", () => {
+    const state = strip(2);
+    Object.assign(state.tabs[1]!, { name: "prod fix", userNamed: true, pinned: true, checkout: "/r/lane" });
+    const next = replaceEndedTab(state, [], state.tabs[1]!.id, terminal, { focus: true })!;
+    expect(next.state.tabs[1]).toMatchObject({ id: next.id, name: "prod fix", userNamed: true, pinned: true, checkout: "/r/lane" });
+  });
+
   it("works in a full strip, because the ended tab's place is free", () => {
     const state = strip(MAX_STRIP_TABS);
     const next = replaceEndedTab(state, [], state.tabs[2]!.id, terminal, { focus: true })!;

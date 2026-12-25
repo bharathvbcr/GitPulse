@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import {
     Cloud,
     Cpu,
@@ -78,6 +78,7 @@
     pinInputError,
     reachFailure,
     runLimited,
+    settledRunners,
     suggestedHosts,
     type ReachFailure,
   } from "./reach";
@@ -167,9 +168,12 @@
 
   /** Switching repositories starts a new read; an older one must not draw over it. */
   let refreshTicket = 0;
+  /** Counts changes to the runners' rows, so a slow refresh does not undo one made meanwhile. */
+  let runnerEdits = 0;
 
   async function refreshAll() {
     const ticket = ++refreshTicket;
+    const edits = runnerEdits;
     loading = true;
     error = null;
     try {
@@ -180,14 +184,17 @@
         getProvisionStatus(),
         getCloudVmsConfig(),
       ]);
+      // The sessions read asks every host, which takes a while when one is down.
+      const settled = await settledRunners(nextRunners, edits !== runnerEdits, listRunners);
       if (ticket !== refreshTicket) return;
+      const labels = new Map(settled.map((r) => [r.id, r.label]));
       status = nextStatus;
-      runners = nextRunners;
-      sessions = nextSessions;
+      runners = settled;
+      sessions = nextSessions.map((s) => ({ ...s, runner_label: labels.get(s.runner_id) ?? s.runner_label }));
       budget = nextBudget;
       cloudConfig = nextCfg;
-      if (!startRunnerId && nextRunners[0]) {
-        startRunnerId = nextRunners[0].id;
+      if (!startRunnerId && settled[0]) {
+        startRunnerId = settled[0].id;
       }
       if (nextCfg) {
         cfgRegion = nextCfg.region || "us-east-1";
@@ -239,8 +246,9 @@
         ? "with the host key you pinned"
         : newHostCa.trim()
           ? "with the host CA you pinned"
-          : "with the host key from your known hosts, or the one you confirmed";
+          : "with the host key you confirmed. If the dialog said none is pinned, approving this host needs its key pasted";
       const added = await addRunner(newAlias, newLabel || null, newHostKey || null, newHostCa || null);
+      runnerEdits++;
       runners = [...runners, added];
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
@@ -255,15 +263,21 @@
     }
   }
 
+  /** The host answered since its last failed check. */
+  function clearReach(runnerId: string) {
+    const { [runnerId]: _cleared, ...rest } = reach;
+    reach = rest;
+  }
+
   /** Checks one runner and keeps the outcome on its row, so checks running together never overwrite each other. */
   async function checkRunner(runnerId: string) {
     if (probing.has(runnerId)) return null;
     probing = new Set([...probing, runnerId]);
     try {
       const probe = await probeRunner(runnerId);
+      runnerEdits++;
       runners = runners.map((r) => (r.id === runnerId ? { ...r, last_probe: probe } : r));
-      const { [runnerId]: _cleared, ...rest } = reach;
-      reach = rest;
+      clearReach(runnerId);
       return probe;
     } catch (err) {
       reach = { ...reach, [runnerId]: reachFailure(err) };
@@ -274,6 +288,7 @@
   }
 
   async function handleProbe(runnerId: string) {
+    error = null;
     notice = null;
     const probe = await checkRunner(runnerId);
     if (probe) notice = probeNotice(probe);
@@ -283,6 +298,7 @@
   async function handleCheckAll() {
     if (checkingAll) return;
     checkingAll = true;
+    error = null;
     notice = null;
     try {
       await runLimited(runners.map((r) => r.id), MAX_PARALLEL_CHECKS, async (id) => { await checkRunner(id); });
@@ -296,6 +312,24 @@
     renameLabel = runner.label;
   }
 
+  /** Closes the form and hands the keyboard back to the row's rename button. */
+  function endRename() {
+    const id = renamingId;
+    renamingId = null;
+    void tick().then(() => document.getElementById(`runner-rename-${id}`)?.focus());
+  }
+
+  function escapeRename(event: KeyboardEvent) {
+    if (event.key !== "Escape") return;
+    event.stopPropagation();
+    endRename();
+  }
+
+  function focusRename(input: HTMLInputElement) {
+    input.focus();
+    input.select();
+  }
+
   async function handleRename(event: SubmitEvent, runnerId: string) {
     event.preventDefault();
     if (!renameLabel.trim()) {
@@ -307,9 +341,10 @@
     notice = null;
     try {
       const renamed = await renameRunner(runnerId, renameLabel);
+      runnerEdits++;
       runners = runners.map((r) => (r.id === runnerId ? { ...r, label: renamed.label } : r));
       sessions = sessions.map((s) => (s.runner_id === runnerId ? { ...s, runner_label: renamed.label } : s));
-      if (renamingId === runnerId) renamingId = null;
+      if (renamingId === runnerId) endRename();
       // The approvals name the runner too.
       void refreshApprovals();
     } catch (err) {
@@ -325,6 +360,7 @@
     notice = null;
     try {
       await removeRunner(runnerId);
+      runnerEdits++;
       runners = runners.filter((r) => r.id !== runnerId);
       if (startRunnerId === runnerId) startRunnerId = runners[0]?.id ?? "";
       notice = "Removed runner.";
@@ -361,6 +397,7 @@
         // launcher or switch changed, or since removed, is not sent.
         signinAccount: startChoices.includes(startAccount) ? startAccount : null,
       });
+      clearReach(started.session.runner_id);
       sessions = [started.session, ...sessions];
       startPrompt = "";
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
@@ -399,6 +436,7 @@
     try {
       const session = sessions.find((s) => s.id === sessionId);
       const term = await reconnectRunnerSession({ sessionId });
+      if (session) clearReach(session.runner_id);
       notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
       await showTerminalTab(session, term, $currentRepoPath ?? "");
     } catch (err) {
@@ -729,17 +767,21 @@
               <div class="flex items-center justify-between gap-2">
                 <div class="min-w-0">
                   {#if renamingId === runner.id}
-                    <form class="flex items-center gap-1" onsubmit={(event) => void handleRename(event, runner.id)}>
+                    <form
+                      class="flex items-center gap-1"
+                      onsubmit={(event) => void handleRename(event, runner.id)}
+                    >
                       <input
                         type="text"
                         class="gp-field"
                         bind:value={renameLabel}
-                        onkeydown={(event) => { if (event.key === "Escape") { event.stopPropagation(); renamingId = null; } }}
+                        use:focusRename
+                        onkeydown={escapeRename}
                         aria-label={`New name for ${runner.label}`}
                         data-testid="runner-rename-input"
                       />
-                      <button type="submit" class="gp-btn" data-size="sm" disabled={busyId === `rename:${runner.id}`}>Save</button>
-                      <button type="button" class="gp-btn" data-size="sm" onclick={() => (renamingId = null)}>Cancel</button>
+                      <button type="submit" class="gp-btn" data-size="sm" onkeydown={escapeRename} disabled={busyId === `rename:${runner.id}`}>Save</button>
+                      <button type="button" class="gp-btn" data-size="sm" onkeydown={escapeRename} onclick={endRename}>Cancel</button>
                     </form>
                   {:else}
                     <div class="text-xs font-medium text-textPrimary truncate">
@@ -766,6 +808,7 @@
                     data-size="sm"
                     onclick={() => startRename(runner)}
                     aria-label={`Rename runner ${runner.label}`}
+                    id={`runner-rename-${runner.id}`}
                     data-testid="runner-rename-btn"
                   >
                     <Pencil size={12} />

@@ -33,7 +33,17 @@ const MAX_RECORD_BYTES: u64 = 512;
 const TURN_DEADLINE: Duration = Duration::from_secs(10);
 /// How long the displaced process has to leave. SIGTERM is all it is sent.
 const LEAVE_DEADLINE: Duration = Duration::from_secs(3);
+/// How long a `connect` that may not end the earlier one waits for it to leave.
+const YIELD_DEADLINE: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(25);
+
+/// Set to `1` by an app that only refreshes: this `connect` ends no other. In the
+/// environment, because an older `waylode-ptyd` refuses an argument it does not
+/// know and ignores this.
+pub const RESPECT_ENV: &str = "WAYLODE_CONNECT_NO_TAKEOVER";
+
+/// What a `connect` that may not end the earlier one writes to stderr.
+pub const IN_USE: &str = "another connection is using this terminal host";
 
 /// What the displaced `connect` writes to stderr. SSH carries it to the app
 /// that lost the runner, which looks for these words.
@@ -60,32 +70,42 @@ fn read_owner(dir: &Path) -> Option<Owner> {
     (!identity.is_empty() && lines.next().is_none()).then_some(Owner { pid, identity })
 }
 
-/// Records this process as the current `connect` and ends the one recorded
-/// before it, when that one can be verified. The returned lock is held until the
-/// caller has its connection. `None`: nothing was done, and the connection is
-/// tried without a take-over.
-pub(super) fn take_turn(dir: &Path) -> Option<DaemonLock> {
-    take_turn_as(dir, super::BINARY)
+/// What a `connect` does about a verified earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Earlier {
+    /// Ends it: a person asked for this runner.
+    End,
+    /// Leaves it the runner: only a refresh asked.
+    Respect,
 }
 
-fn take_turn_as(dir: &Path, program: &str) -> Option<DaemonLock> {
-    if let Err(error) = crate::local_socket::private_dir(dir) {
-        log::warn!(target: "terminal_host", "connect takes nothing over: {error}");
-        return None;
-    }
-    let deadline = Instant::now() + TURN_DEADLINE;
-    let lock = loop {
-        match crate::daemon_lock::acquire_named(dir, LOCK_FILE, crate::updates::CURRENT_VERSION) {
-            Acquire::Held(lock) => break lock,
-            Acquire::Occupied(_) if Instant::now() < deadline => std::thread::sleep(POLL),
-            Acquire::Occupied(_) => return None,
-            Acquire::Unavailable(error) => {
-                log::warn!(target: "terminal_host", "connect takes nothing over: {error}");
-                return None;
-            }
-        }
+/// The earlier `connect` still serves someone, and this one may not end it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct InUse;
+
+/// Records this process as the current `connect`, after ending the one recorded
+/// before it when that one can be verified. With [`Earlier::Respect`] a verified
+/// one keeps the runner and its record, and this is refused. The returned lock
+/// is held until the caller has its connection. `None`: nothing was done, and
+/// the connection is tried without a take-over.
+pub(super) fn take_turn(dir: &Path, earlier: Earlier) -> Result<Option<DaemonLock>, InUse> {
+    let Some(lock) = lock_turn(dir) else {
+        return Ok(None);
     };
     let previous = read_owner(dir);
+    if earlier == Earlier::Respect {
+        // One that is just leaving (this app's own, after a drop) is waited for.
+        let deadline = Instant::now() + YIELD_DEADLINE;
+        while previous
+            .as_ref()
+            .is_some_and(|owner| verified_start(owner, super::BINARY).is_ok())
+        {
+            if Instant::now() >= deadline {
+                return Err(InUse);
+            }
+            std::thread::sleep(POLL);
+        }
+    }
     // Written before the signal: the displaced process reads it to say why it
     // ended. Without a record of our own nothing is taken over.
     let recorded = process_birth::read(std::process::id()).and_then(|identity| {
@@ -96,13 +116,32 @@ fn take_turn_as(dir: &Path, program: &str) -> Option<DaemonLock> {
         )
     });
     match (recorded, previous) {
-        (Ok(()), Some(previous)) => displace(&previous, program),
-        (Ok(()), None) => {}
+        (Ok(()), Some(previous)) if earlier == Earlier::End => displace(&previous, super::BINARY),
+        (Ok(()), _) => {}
         (Err(error), _) => {
             log::warn!(target: "terminal_host", "connect could not record itself: {error}");
         }
     }
-    Some(lock)
+    Ok(Some(lock))
+}
+
+fn lock_turn(dir: &Path) -> Option<DaemonLock> {
+    if let Err(error) = crate::local_socket::private_dir(dir) {
+        log::warn!(target: "terminal_host", "connect takes nothing over: {error}");
+        return None;
+    }
+    let deadline = Instant::now() + TURN_DEADLINE;
+    loop {
+        match crate::daemon_lock::acquire_named(dir, LOCK_FILE, crate::updates::CURRENT_VERSION) {
+            Acquire::Held(lock) => return Some(lock),
+            Acquire::Occupied(_) if Instant::now() < deadline => std::thread::sleep(POLL),
+            Acquire::Occupied(_) => return None,
+            Acquire::Unavailable(error) => {
+                log::warn!(target: "terminal_host", "connect takes nothing over: {error}");
+                return None;
+            }
+        }
+    }
 }
 
 /// Whether `path` names `program`. An upgraded binary reads as deleted on Linux.
@@ -190,10 +229,12 @@ mod tests {
     fn a_connect_records_itself_and_only_a_later_one_displaces_it() {
         let dir = private_tempdir();
         assert!(!displaced(dir.path()), "no record is no take-over");
-        assert!(take_turn(dir.path()).is_some());
+        assert!(take_turn(dir.path(), Earlier::End).unwrap().is_some());
         let owner = read_owner(dir.path()).unwrap();
         assert_eq!(owner.pid, std::process::id());
         assert!(!displaced(dir.path()));
+        // Nobody else's: a refresh has the turn as well.
+        assert!(take_turn(dir.path(), Earlier::Respect).unwrap().is_some());
         record(
             dir.path(),
             &Owner {
@@ -356,7 +397,16 @@ mod tests {
             // Reaped on another thread: a child of this test stays a zombie
             // until it is waited for.
             let reaper = std::thread::spawn(move || old.wait().unwrap());
-            let turn = take_turn(dir.path()).expect("the turn is taken");
+            // A refresh leaves it the slot and its record; a person's request does not.
+            assert_eq!(
+                take_turn(dir.path(), Earlier::Respect).err(),
+                Some(InUse),
+                "a refresh ended another connection"
+            );
+            assert_eq!(read_owner(dir.path()), Some(owner));
+            let turn = take_turn(dir.path(), Earlier::End)
+                .unwrap()
+                .expect("the turn is taken");
             let mut second = UnixStream::connect(&socket).unwrap();
             hello(&mut second).expect("the new connect holds the slot");
             drop(turn);

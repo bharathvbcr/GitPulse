@@ -39,7 +39,15 @@ export function replaceEndedTab(
   const id = opened.id;
   if (!id) return null;
   if (!opened.opened) return { state: opened.state, groups: [...groups], id };
-  const fresh = opened.state.tabs.find((tab) => tab.id === id)!;
+  const fresh = {
+    ...opened.state.tabs.find((tab) => tab.id === id)!,
+    // What the person and the launch gave the tab, not what its process did.
+    ...(ended.name !== undefined && { name: ended.name }),
+    ...(ended.launchName !== undefined && { launchName: ended.launchName }),
+    ...(ended.userNamed !== undefined && { userNamed: ended.userNamed }),
+    ...(ended.pinned !== undefined && { pinned: ended.pinned }),
+    ...(ended.checkout !== undefined && { checkout: ended.checkout }),
+  };
   const tabs = opened.state.tabs.filter((tab) => tab.id !== id);
   tabs.splice(at, 0, fresh);
   return {

@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import { IpcError } from "../../ipc/invoke";
 import { isValidHostPublicKeyFormat, type RunnerProbe } from "../../runners/client";
 import RunnerReach from "./RunnerReach.svelte";
-import { checkedAgo, pinInputError, reachFailure, reachLabel, runLimited, runnerErrorCode, suggestedHosts } from "./reach";
+import { checkedAgo, pinInputError, reachFailure, reachLabel, runLimited, runnerErrorCode, settledRunners, suggestedHosts } from "./reach";
 
 const refusal = (code: string) => new IpcError("unclassified", `[${code}] The host said no.`);
 const probe = (at: string): RunnerProbe => ({ at, ready: true, checks: [], os: null, arch: null, free_bytes: null });
@@ -31,6 +31,7 @@ describe("a runner's reachability", () => {
     expect(body).not.toContain("Ready");
     expect(body).toContain("The host said no.");
     expect(body).toContain("last checked 21d ago");
+    expect(body).toContain("tried just now");
   });
 
   it("dates a Ready, and lets a later good probe outrank an earlier failure", () => {
@@ -39,6 +40,11 @@ describe("a runner's reachability", () => {
     const { body } = render(RunnerReach, { props: { failure: reachFailure(refusal("runner_unreachable"), Date.now() - 60_000), probe: probe(at) } });
     expect(body).toContain("Ready");
     expect(body).not.toContain("Unreachable");
+  });
+
+  it("reads the rows again only when one changed during a slow refresh", async () => {
+    expect(await settledRunners("old", false, async () => "new")).toBe("old");
+    expect(await settledRunners("old", true, async () => "new")).toBe("new");
   });
 
   it("dates nothing from a timestamp it cannot read", () => {

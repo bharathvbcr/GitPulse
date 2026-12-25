@@ -377,11 +377,17 @@ pub fn reattach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> 
     ))
 }
 
+/// `terminal::host::takeover::RESPECT_ENV`, which exists only on Unix. A test
+/// holds the two together.
+const RESPECT_ENV: &str = "WAYLODE_CONNECT_NO_TAKEOVER";
+
 /// The remote command for a runner's persistent `waylode-ptyd connect` bridge.
 /// Validates that `waylode_ptyd` is an absolute single-line path and POSIX-quotes
 /// it through [`sh_quote`], ensuring `$HOME/.waylode-runner/ptyd` exists before
-/// execing `waylode-ptyd connect --dir "$HOME/.waylode-runner/ptyd"`.
-pub fn ptyd_connect_command(waylode_ptyd: &str) -> Result<String, RunnerRefusal> {
+/// execing `waylode-ptyd connect --dir "$HOME/.waylode-runner/ptyd"`. Without
+/// `take_over` that `connect` leaves the runner to one already serving someone.
+/// `env` sets that, since the login shell may be csh or fish.
+pub fn ptyd_connect_command(waylode_ptyd: &str, take_over: bool) -> Result<String, RunnerRefusal> {
     if !waylode_ptyd.starts_with('/') || !is_remote_text(waylode_ptyd) {
         return Err(RunnerRefusal::new(
             Code::RunnerNotReady,
@@ -389,8 +395,13 @@ pub fn ptyd_connect_command(waylode_ptyd: &str) -> Result<String, RunnerRefusal>
         ));
     }
     let quoted_bin = sh_quote(waylode_ptyd)?;
+    let respect = if take_over {
+        String::new()
+    } else {
+        format!("env {}=1 ", RESPECT_ENV)
+    };
     Ok(format!(
-        "umask 077 && mkdir -p \"$HOME/{}/ptyd\" && exec {quoted_bin} connect --dir \"$HOME/{}/ptyd\"",
+        "umask 077 && mkdir -p \"$HOME/{}/ptyd\" && exec {respect}{quoted_bin} connect --dir \"$HOME/{}/ptyd\"",
         wire::RUNNER_DIR,
         wire::RUNNER_DIR,
     ))

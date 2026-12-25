@@ -69,7 +69,7 @@ mod unix_client {
     use crate::terminal::host::proto::{
         self, Envelope, Hello, HostFrame, Request, SpawnReply, PROTOCOL,
     };
-    use crate::terminal::host::takeover::TAKEN_OVER;
+    use crate::terminal::host::takeover::{IN_USE, TAKEN_OVER};
     use crate::terminal::{
         OutputSink, RemoteTerminalHandle, SessionEnded, SessionEvents, SpawnRequest,
         TerminalExitPayload, TerminalListing, TerminalSpawned,
@@ -84,6 +84,9 @@ mod unix_client {
 
     const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
     const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+    /// How long an open stream may stay silent before a person's request gives
+    /// up on it and opens another.
+    const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
     const SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
     const IO_TIMEOUT: Duration = Duration::from_secs(10);
     /// How long a stopped session's exit has to arrive after the host's reply.
@@ -147,6 +150,13 @@ mod unix_client {
             return RunnerRefusal::new(
                 Code::RunnerUnreachable,
                 "Another Waylode took over this runner's sessions.",
+            );
+        }
+        if tail.contains(IN_USE) {
+            return RunnerRefusal::new(
+                Code::RunnerUnreachable,
+                "Another connection is using this runner's sessions. Reconnect to one of them \
+                 here to move them to this app.",
             );
         }
         ssh::classify_failure(tail)
@@ -214,6 +224,8 @@ mod unix_client {
         /// Whether stderr has ended, and its waiter.
         stderr_ended: (Mutex<bool>, Condvar),
         alive: AtomicBool,
+        /// Frames received so far.
+        frames: AtomicU64,
         /// Set by [`Inner::close`]: this side ended the stream.
         closed_here: AtomicBool,
         child: Mutex<Option<ssh::StreamChild>>,
@@ -311,14 +323,17 @@ mod unix_client {
     impl RemotePtydClient {
         /// Spawns a single clean non-TTY `ssh -T` process running
         /// `waylode-ptyd connect --dir "$HOME/.waylode-runner/ptyd"` and
-        /// completes the `PROTOCOL = 6` `Request::Hello` handshake.
+        /// completes the `PROTOCOL = 6` `Request::Hello` handshake. `take_over`
+        /// ends a connection that already serves someone; without it that one
+        /// keeps the runner and this is refused.
         pub fn connect(
             env: &SshEnv,
             alias: &str,
             waylode_ptyd: &str,
+            take_over: bool,
         ) -> Result<Self, RunnerRefusal> {
             check_not_taken_over(alias, waylode_ptyd)?;
-            let remote = ssh::ptyd_connect_command(waylode_ptyd)?;
+            let remote = ssh::ptyd_connect_command(waylode_ptyd, take_over)?;
             let argv = ssh::stream_argv(env, alias, &remote)?;
             let child = ssh::spawn_stream(env, &argv)?;
             Self::from_child(child, alias, waylode_ptyd, HELLO_TIMEOUT)
@@ -368,6 +383,7 @@ mod unix_client {
                 stderr_buf: Mutex::new(Vec::new()),
                 stderr_ended: (Mutex::new(false), Condvar::new()),
                 alive: AtomicBool::new(true),
+                frames: AtomicU64::new(0),
                 closed_here: AtomicBool::new(false),
                 child: Mutex::new(Some((child, registration))),
             });
@@ -449,6 +465,7 @@ mod unix_client {
                 stderr_buf: Mutex::new(Vec::new()),
                 stderr_ended: (Mutex::new(false), Condvar::new()),
                 alive: AtomicBool::new(true),
+                frames: AtomicU64::new(0),
                 closed_here: AtomicBool::new(false),
                 child: Mutex::new(None),
             });
@@ -463,6 +480,7 @@ mod unix_client {
                 loop {
                     match proto::read_frame(&mut reader) {
                         Ok(Some((header, payload))) => {
+                            inner.frames.fetch_add(1, Ordering::Relaxed);
                             let frame: HostFrame = match proto::decode(&header) {
                                 Ok(frame) => frame,
                                 Err(err) => {
@@ -558,6 +576,19 @@ mod unix_client {
         /// Whether the underlying `waylode-ptyd connect` stream is still open.
         pub fn is_alive(&self) -> bool {
             self.inner.alive.load(Ordering::Acquire)
+        }
+
+        /// Whether the host still answers. An open stream may be dead (after a
+        /// sleep or a change of network ssh notices only a minute later). One that
+        /// is slow but still delivering is not.
+        pub fn answers(&self) -> bool {
+            self.answers_within(ANSWER_TIMEOUT)
+        }
+
+        fn answers_within(&self, timeout: Duration) -> bool {
+            let before = self.inner.frames.load(Ordering::Relaxed);
+            self.call_raw(Request::List, b"", timeout).is_ok()
+                || (self.is_alive() && self.inner.frames.load(Ordering::Relaxed) != before)
         }
 
         /// Whether this client was opened for the same host alias and binary path.
@@ -1572,6 +1603,28 @@ mod unix_client {
             assert!(check_not_taken_over("taken-over", RUNNER_BIN).is_ok());
         }
 
+        /// A link that died in a sleep: the stream is open and says nothing.
+        #[test]
+        fn an_open_stream_that_says_nothing_does_not_answer() {
+            let dir = tempfile::tempdir().unwrap();
+            let (child, _) = stream(&format!(
+                "cat '{}'; exec sleep 1000",
+                hello_file(dir.path())
+            ));
+            let client =
+                RemotePtydClient::from_child(child, "silent", RUNNER_BIN, HELLO_TIMEOUT).unwrap();
+            assert!(!client.answers_within(Duration::from_millis(200)));
+            assert!(client.is_alive(), "the caller decides what to do with it");
+        }
+
+        /// A refresh refused because another computer has the runner says so.
+        #[test]
+        fn a_runner_in_use_elsewhere_is_said_in_words() {
+            let refusal = refusal_of(&format!("waylode-ptyd connect: {IN_USE}"));
+            assert_eq!(refusal.code, Code::RunnerUnreachable);
+            assert!(refusal.message.contains("Another connection is using"));
+        }
+
         #[test]
         fn the_bridges_routine_log_lines_are_not_a_reason() {
             let logged = "2026-12-25T01:05:08Z INFO [setup] open file limit already 20000";
@@ -1619,6 +1672,7 @@ mod non_unix_client {
             _env: &SshEnv,
             _alias: &str,
             _waylode_ptyd: &str,
+            _take_over: bool,
         ) -> Result<Self, RunnerRefusal> {
             Err(RunnerRefusal::new(
                 Code::PlatformUnsupported,
@@ -1638,6 +1692,10 @@ mod non_unix_client {
         }
 
         pub fn is_alive(&self) -> bool {
+            false
+        }
+
+        pub fn answers(&self) -> bool {
             false
         }
 

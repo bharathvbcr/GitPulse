@@ -308,6 +308,14 @@ struct Shared {
     platform_forced_off: std::sync::atomic::AtomicBool,
 }
 
+/// Why a runner is being asked. Only a person's request, or a stop still owed to
+/// one, may end another computer's connection to a `waylode-ptyd` runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    ForPerson,
+    Refresh,
+}
+
 #[derive(Clone)]
 pub struct RunnerService {
     shared: Arc<Shared>,
@@ -1068,6 +1076,7 @@ impl RunnerService {
         &self,
         runner: &Runner,
         waylode_ptyd: &str,
+        asked: Asked,
     ) -> Result<Arc<RemotePtydClient>, RunnerRefusal> {
         let connect_lock = {
             let mut locks = self
@@ -1081,16 +1090,20 @@ impl RunnerService {
                 .clone()
         };
         let _guard = connect_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        {
-            let clients = self
-                .shared
-                .ptyd_clients
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(existing) = clients.get(&runner.id) {
-                if existing.is_alive() && existing.matches(&runner.alias, waylode_ptyd) {
-                    return Ok(Arc::clone(existing));
-                }
+        let existing = self
+            .shared
+            .ptyd_clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&runner.id)
+            .cloned();
+        if let Some(existing) = existing {
+            // A person is not made to wait until ssh notices a dead link.
+            if existing.is_alive()
+                && existing.matches(&runner.alias, waylode_ptyd)
+                && (asked == Asked::Refresh || existing.answers())
+            {
+                return Ok(existing);
             }
         }
         let stale = self
@@ -1102,8 +1115,9 @@ impl RunnerService {
         if let Some(old) = stale {
             old.close();
         }
+        let take_over = asked == Asked::ForPerson;
         let client = if let Some(via) = self.exec_route(runner)? {
-            let remote = ssh::ptyd_connect_command(waylode_ptyd)?;
+            let remote = ssh::ptyd_connect_command(waylode_ptyd, take_over)?;
             let spec = via.build_stream_command(&["/bin/sh".into(), "-c".into(), remote])?;
             Arc::new(RemotePtydClient::connect_transport(
                 &spec,
@@ -1116,6 +1130,7 @@ impl RunnerService {
                 &env,
                 &runner.alias,
                 waylode_ptyd,
+                take_over,
             )?)
         };
         self.shared
@@ -1190,8 +1205,13 @@ impl RunnerService {
 
     /// Lists live session ids (`<sid>` without the `wl-` prefix) held by `runner`,
     /// dispatching to either `waylode-ptyd` (`Request::List`) or `tmux list-sessions`.
-    fn list_sessions(&self, runner: &Runner, tools: &Tools) -> Result<LiveSessions, RunnerRefusal> {
-        let listed = self.ask_sessions(runner, tools);
+    fn list_sessions(
+        &self,
+        runner: &Runner,
+        tools: &Tools,
+        asked: Asked,
+    ) -> Result<LiveSessions, RunnerRefusal> {
+        let listed = self.ask_sessions(runner, tools, asked);
         match &listed {
             Ok(_) => self.clear_retry_gate(&runner.id),
             Err(refusal) => self.note_refusal(&runner.id, refusal.code),
@@ -1199,13 +1219,18 @@ impl RunnerService {
         listed
     }
 
-    fn ask_sessions(&self, runner: &Runner, tools: &Tools) -> Result<LiveSessions, RunnerRefusal> {
+    fn ask_sessions(
+        &self,
+        runner: &Runner,
+        tools: &Tools,
+        asked: Asked,
+    ) -> Result<LiveSessions, RunnerRefusal> {
         match ptyd::select_transport(tools)? {
             SessionTransport::Tmux(_) => self.list_tmux(runner, tools),
             SessionTransport::WaylodePtyd(ptyd_path) => {
                 #[cfg(unix)]
                 {
-                    let client = self.ptyd_client(runner, ptyd_path)?;
+                    let client = self.ptyd_client(runner, ptyd_path, asked)?;
                     match client.list() {
                         Ok(listings) => Ok(listings
                             .into_iter()
@@ -1227,7 +1252,7 @@ impl RunnerService {
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = ptyd_path;
+                    let _ = (ptyd_path, asked);
                     Err(refuse(
                         Code::PlatformUnsupported,
                         "waylode-ptyd remote transport is only supported on Unix.",
@@ -1341,7 +1366,7 @@ impl RunnerService {
             SessionTransport::WaylodePtyd(ptyd_path) => {
                 #[cfg(unix)]
                 {
-                    let client = match self.ptyd_client(runner, ptyd_path) {
+                    let client = match self.ptyd_client(runner, ptyd_path, Asked::ForPerson) {
                         Ok(client) => client,
                         Err(err) if err.code == Code::RunnerNotReady => return Err(err),
                         Err(err) => return Ok(StopFound::Unreachable(err)),
@@ -2659,7 +2684,7 @@ impl RunnerService {
         if !open {
             return Ok(Look::Listed(LiveSessions::new()));
         }
-        let live = match self.list_sessions(&runner, &tools) {
+        let live = match self.list_sessions(&runner, &tools, Asked::Refresh) {
             Ok(live) => live,
             Err(refusal) => return Ok(Look::Failed(refusal)),
         };
@@ -2908,7 +2933,7 @@ impl RunnerService {
                 })
             }
             SessionTransport::WaylodePtyd(ptyd_path) => {
-                let client = self.ptyd_client(runner, ptyd_path)?;
+                let client = self.ptyd_client(runner, ptyd_path, Asked::ForPerson)?;
                 let (remote_worktree, remote_start_script, create) = match tab {
                     TabKind::First => {
                         let home = self.remote_home(runner)?;
@@ -4445,18 +4470,20 @@ impl RunnerService {
         // The runner must say the session lives. When it cannot be asked the
         // answer is "unknown", never "go ahead": a tab that attached to nothing
         // would be an error there, but the person is told here, in words.
-        let live = self.list_sessions(&runner, &tools).map_err(|error| {
-            if error.code == Code::RunnerNotReady {
-                return error;
-            }
-            refuse(
-                Code::RunnerUnreachable,
-                format!(
-                    "Could not check whether that session still runs, so no tab was opened: {}",
-                    error.message
-                ),
-            )
-        })?;
+        let live = self
+            .list_sessions(&runner, &tools, Asked::ForPerson)
+            .map_err(|error| {
+                if error.code == Code::RunnerNotReady {
+                    return error;
+                }
+                refuse(
+                    Code::RunnerUnreachable,
+                    format!(
+                        "Could not check whether that session still runs, so no tab was opened: {}",
+                        error.message
+                    ),
+                )
+            })?;
         if !live.contains_key(&session.id) {
             // One miss, counted like any other: the session is ended only once
             // enough of them say so.
@@ -4904,7 +4931,7 @@ impl RunnerService {
         }
         self.person_asked(&runner);
         // Cannot tell whether it runs: refuse rather than delete under it.
-        let live = self.list_sessions(&runner, &tools)?;
+        let live = self.list_sessions(&runner, &tools, Asked::ForPerson)?;
         if live.contains_key(&session.id) {
             return Err(refuse(
                 Code::SessionRunning,

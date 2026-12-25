@@ -1003,7 +1003,7 @@ fn local_sshd_a_half_open_link_is_taken_over_and_noticed() {
         let frozen = farm.session_of("frozen", farm.connects("frozen")[0]);
         signal(frozen, libc::SIGSTOP);
         let at = Instant::now();
-        let client = RemotePtydClient::connect(&other, "frozen-b", bin)
+        let client = RemotePtydClient::connect(&other, "frozen-b", bin, true)
             .unwrap_or_else(|e| panic!("round {round}: not taken over: {}", e.message));
         let (theirs, binding) = bind(&client, &remote_id, "theirs", true);
         client.attach(&remote_id, 24, 80, binding).unwrap();
@@ -1018,6 +1018,11 @@ fn local_sshd_a_half_open_link_is_taken_over_and_noticed() {
         // session takes it back, and the other computer is told.
         assert_eq!(liveness(&w, &sid), "unknown");
         assert!(theirs.is_moving(), "a refresh took the runner back");
+        // Nor when this app was never told who has it (just started, or its link
+        // died in its sleep).
+        crate::runner::ptyd::forget_taken_over("frozen", bin);
+        assert_eq!(liveness(&w, &sid), "unknown");
+        assert!(theirs.is_moving(), "an untold refresh took the runner");
         w.service
             .reconnect(&sid, &window)
             .expect("the person's own reconnect takes the runner back");
@@ -1031,6 +1036,22 @@ fn local_sshd_a_half_open_link_is_taken_over_and_noticed() {
     );
 
     // Nobody takes it over: this computer finds out by itself.
+    // The person does not wait for that: their own reconnect gives up on the
+    // silent stream and opens another.
+    let frozen = farm.session_of("frozen", farm.connects("frozen")[0]);
+    signal(frozen, libc::SIGSTOP);
+    let at = Instant::now();
+    w.service
+        .reconnect(&sid, &window)
+        .expect("a reconnect gets past a frozen link");
+    assert!(window.tab().is_moving());
+    assert!(at.elapsed() < Duration::from_secs(12), "{:?}", at.elapsed());
+    say(&format!(
+        "the person's reconnect past a frozen link took {:.1} s",
+        at.elapsed().as_secs_f64()
+    ));
+    signal(frozen, libc::SIGKILL);
+
     let tab = window.tab();
     assert!(tab.is_moving());
     let frozen = farm.session_of("frozen", farm.connects("frozen")[0]);

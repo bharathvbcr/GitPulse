@@ -1062,7 +1062,7 @@ fn real_ssh_waylode_ptyd_tmuxless_lifecycle() {
     assert!(mkfifo.status.success());
 
     // Open ONE persistent multiplexed waylode-ptyd connect stream over real OpenSSH.
-    let client = RemotePtydClient::connect(&env, alias, &ptyd_bin_str)
+    let client = RemotePtydClient::connect(&env, alias, &ptyd_bin_str, true)
         .expect("real SSH waylode-ptyd connect + Hello succeeds");
     let remote_id = super::wire::tmux_session(sid);
 

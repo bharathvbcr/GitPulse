@@ -268,7 +268,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Runner connections end cleanly and can be taken over.** A runner tab whose link
   drops says why and offers **Reconnect** in the same place. Opening a session that
   another tab shows moves it. A computer that lost its link no longer locks you out
-  of a runner: a new connection ends the old one. Runners need the updated
+  of a runner: starting, reconnecting or stopping a session there ends the old
+  connection, and refreshing the list never does. Runners need the updated
   `waylode-ptyd` for this.
 - **Stopping a runner session holds.** The desktop app now retries a stop that could
   not reach its host, and a session stopped while it is being sent never starts its
