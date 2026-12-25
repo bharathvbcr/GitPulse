@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
-import { buildAgentModelOptions } from "../../mavi/composerTriggers";
+import { agentSlashCommands, buildAgentModelOptions } from "../../mavi/composerTriggers";
 
 const triggerMenuSource = readFileSync(new URL("./MaviTriggerMenu.svelte", import.meta.url), "utf8");
 const composerSource = readFileSync(new URL("./MaviComposer.svelte", import.meta.url), "utf8");
@@ -41,6 +41,40 @@ describe("MaviTriggerMenu", () => {
     expect(html).toContain('data-testid="mavi-trigger-retry-files"');
     expect(html).toContain("Try again");
     expect(html).not.toContain("No matching files");
+  });
+
+  it("shows a project's command as text with what it is, and says when they couldn't be read", () => {
+    const html = render(MaviTriggerMenu, {
+      props: {
+        trigger: { kind: "/", query: "", start: 0, end: 1 },
+        commands: agentSlashCommands([{ name: "deploy", description: "<img src=x> to staging", skill: true }], null),
+        commandsError: "That folder does not exist.",
+        files: [],
+        agentModels: [],
+        selectedIndex: 0,
+        onSelectCommand: vi.fn(),
+        onSelectFile: vi.fn(),
+        onSelectAgentModel: vi.fn(),
+        onHoverIndex: vi.fn(),
+        onClose: vi.fn(),
+      },
+    }).body;
+    expect(html).toContain("/deploy");
+    expect(html).toContain("&lt;img src=x> to staging");
+    expect(html).not.toContain("<img");
+    expect(html).toMatch(/data-tone="info"[^>]*>\s*Skill/);
+    expect(html).toContain("Couldn't read this repository's commands: That folder does not exist.");
+  });
+
+  it("offers the project's commands only at the start of a message, and only to Claude Code", () => {
+    const paneSource = readFileSync(new URL("./MaviPane.svelte", import.meta.url), "utf8");
+    expect(paneSource).toContain("commandRoot={runsClaude ? root : null}");
+    expect(newThreadSource).toContain('agent === "claude" && where === "local" ? $currentRepoPath : null');
+    for (const source of [composerSource, newThreadSource]) {
+      expect(source).toMatch(/let leadingSlash = \$derived\(activeTrigger\?\.kind === "\/" && !\w+\.slice\(0, activeTrigger\.start\)\.trim\(\)\);/);
+      expect(source).toContain("leadingSlash ? agentCommands : []");
+      expect(source).toContain("void syncProjectCommands(commandRoot, leadingSlash);");
+    }
   });
 
   it("keeps cached files visible below the warning row when a forced refresh fails", () => {

@@ -31,11 +31,13 @@
   import { describeError } from "../../ui/copy/describeFailure";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
-  import type { MaviModeId } from "../../mavi/client";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import { maviClient, type MaviModeId } from "../../mavi/client";
+  import type { MaviAttachmentDraft, MaviProjectCommand } from "../../mavi/types";
   import {
+    agentSlashCommands,
     applyTriggerReplacement,
     buildAgentModelOptions,
+    createProjectCommandLoader,
     createRepoFileTriggerLoader,
     detectTrigger,
     failedAgentCatalogLaunchers,
@@ -74,6 +76,8 @@
     sendKey = "enter",
     textSize = "md",
     repoPath = null,
+    commandRoot = null,
+    listedCommands = null,
     touchedFiles = [],
     pendingHandoff = null,
     onSend,
@@ -115,6 +119,10 @@
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
+    /** The checkout whose Claude Code commands and skills `/` offers; null when the agent cannot run them or it is not on this computer. */
+    commandRoot?: string | null;
+    /** What the running agent said it offers. */
+    listedCommands?: { slashCommands: readonly string[]; skills: readonly string[] } | null;
     touchedFiles?: readonly string[];
     pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
@@ -177,6 +185,17 @@
     },
   });
 
+  let projectCommands = $state<readonly MaviProjectCommand[]>([]);
+  let projectCommandsError = $state<string | null>(null);
+  const syncProjectCommands = createProjectCommandLoader({
+    list: maviClient.listCommands,
+    describeError: (err) => describeError(err, "mavi-commands"),
+    onChange: (state) => {
+      projectCommands = state.commands;
+      projectCommandsError = state.error;
+    },
+  });
+
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
   let hintText = $derived.by(() => {
@@ -215,8 +234,13 @@
     return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
   });
 
+  let agentCommands = $derived(agentSlashCommands(projectCommands, listedCommands));
+  // The agent reads a command only at the start of a message.
+  let leadingSlash = $derived(activeTrigger?.kind === "/" && !text.slice(0, activeTrigger.start).trim());
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(activeTrigger.query, { inThread: true, working }, leadingSlash ? agentCommands : [])
+      : [],
   );
   let matchedFiles = $derived(
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles) : [],
@@ -255,6 +279,10 @@
     if (activeTrigger?.kind === "@") {
       repoFileLoader.ensure(repoPath);
     }
+  });
+
+  $effect(() => {
+    void syncProjectCommands(commandRoot, leadingSlash);
   });
 
   $effect(() => {
@@ -770,6 +798,7 @@
       <MaviTriggerMenu
         trigger={activeTrigger}
         commands={slashCommands}
+        commandsError={leadingSlash ? projectCommandsError : null}
         files={matchedFiles}
         {filesLoading}
         {filesError}

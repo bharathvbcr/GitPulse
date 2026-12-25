@@ -31,6 +31,7 @@
 pub(crate) mod alerts;
 mod approval_gate;
 pub mod codex;
+pub mod commands;
 pub mod history;
 pub mod session;
 pub mod ssh;
@@ -1388,6 +1389,18 @@ pub async fn cmd_mavi_conversation_check(
         ))
     })
     .await
+}
+
+/// The Claude Code commands and skills kept in the checkout at `repo_path`,
+/// for the composer's `/` menu.
+///
+/// Not gated on repository trust, as [`cmd_mavi_history`] is not: it runs
+/// nothing in the repository and only reads the names and descriptions.
+#[tauri::command(async)]
+pub async fn cmd_mavi_list_commands(
+    repo_path: String,
+) -> Result<Vec<commands::MaviProjectCommand>, IpcError> {
+    off_thread(move || Ok(commands::list(&worktree_root(&repo_path)?))).await
 }
 
 /// The concrete hosts in `~/.ssh/config`.

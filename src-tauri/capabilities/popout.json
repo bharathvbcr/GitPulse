@@ -271,6 +271,7 @@
     "allow-cmd-mavi-file-diff",
     "allow-cmd-mavi-interrupt",
     "allow-cmd-mavi-list",
+    "allow-cmd-mavi-list-commands",
     "allow-cmd-mavi-send",
     "allow-cmd-mavi-ssh-hosts",
     "allow-cmd-mavi-ssh-probe",

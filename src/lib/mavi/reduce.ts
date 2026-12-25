@@ -50,6 +50,8 @@ export function emptyThread(): ThreadState {
     permissionMode: null,
     cwd: null,
     agentVersion: null,
+    slashCommands: [],
+    skills: [],
     activity: null,
     compacting: false,
     usageLimit: null,
@@ -590,6 +592,8 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       state.permissionMode = str(line.permissionMode) ?? state.permissionMode;
       state.cwd = str(line.cwd) ?? state.cwd;
       state.agentVersion = str(line.claude_code_version) ?? state.agentVersion;
+      if (Array.isArray(line.slash_commands)) state.slashCommands = line.slash_commands.filter((name) => typeof name === "string");
+      if (Array.isArray(line.skills)) state.skills = line.skills.filter((name) => typeof name === "string");
       break;
     case "status":
       // `status` also reports a mode change (null) and each request

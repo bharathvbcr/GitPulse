@@ -228,6 +228,8 @@ describe("MaviChanges cross-worktree actions", () => {
       permissionMode: null,
       cwd: "/other/worktree",
       agentVersion: null,
+      slashCommands: [],
+      skills: [],
       activity: null,
       compacting: false,
       usageLimit: null,

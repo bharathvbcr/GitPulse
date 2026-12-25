@@ -34,10 +34,12 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviProjectCommand } from "../../mavi/types";
   import {
+    agentSlashCommands,
     applyTriggerReplacement,
     buildAgentModelOptions,
+    createProjectCommandLoader,
     createRepoFileTriggerLoader,
     detectTrigger,
     failedAgentCatalogLaunchers,
@@ -284,6 +286,17 @@
     },
   });
 
+  let projectCommands = $state<readonly MaviProjectCommand[]>([]);
+  let projectCommandsError = $state<string | null>(null);
+  const syncProjectCommands = createProjectCommandLoader({
+    list: maviClient.listCommands,
+    describeError: (err) => describeError(err, "mavi-commands"),
+    onChange: (state) => {
+      projectCommands = state.commands;
+      projectCommandsError = state.error;
+    },
+  });
+
   function ensureRepoFiles() {
     repoFileLoader.ensure($currentRepoPath);
   }
@@ -377,8 +390,21 @@
     else if (activeTrigger.kind === "&") ensureAgentCatalogs();
   });
 
+  let agentCommands = $derived(agentSlashCommands(projectCommands, null));
+  // The agent reads a command only at the start of a message.
+  let leadingSlash = $derived(activeTrigger?.kind === "/" && !message.slice(0, activeTrigger.start).trim());
+  let commandRoot = $derived(agent === "claude" && where === "local" ? $currentRepoPath : null);
+  $effect(() => {
+    void syncProjectCommands(commandRoot, leadingSlash);
+  });
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(
+          activeTrigger.query,
+          { inThread: false, working: false },
+          leadingSlash ? agentCommands : [],
+        )
+      : [],
   );
   let matchedFiles = $derived(
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
@@ -629,7 +655,7 @@
       }
       return;
     }
-    if (cmd.kind === "prompt") {
+    if (cmd.kind !== "action") {
       await applyReplacement(cmd.insertText ?? "");
     }
   }
@@ -1012,6 +1038,7 @@
       trigger={activeTrigger}
       placement="below"
       commands={slashCommands}
+      commandsError={leadingSlash ? projectCommandsError : null}
       files={matchedFiles}
       filesLoading={repoFilesLoading}
       filesError={repoFilesError}

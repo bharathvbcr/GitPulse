@@ -1308,6 +1308,11 @@ pub(crate) const MAX_RESULT_TEXT: usize = 32 * 1024;
 /// The most hunks kept from one edit's `structuredPatch`.
 const MAX_PATCH_HUNKS: usize = 64;
 
+/// The most slash commands, and the most skills, kept from one `system/init`,
+/// and the longest name among them.
+const MAX_COMMAND_NAMES: usize = 200;
+const MAX_COMMAND_NAME_BYTES: usize = 160;
+
 fn cut_text(text: &str, max: usize) -> Option<String> {
     if text.len() <= max {
         return None;
@@ -1329,7 +1334,7 @@ fn cut_text(text: &str, max: usize) -> Option<String> {
 ///
 /// - `system/init` repeats every turn with the whole tool, skill and plugin
 ///   catalogue (~35 KB). The page needs the model, mode, cwd, version and
-///   conversation id.
+///   conversation id, and the names of its slash commands and skills.
 /// - An edit's `tool_use_result` carries `originalFile` (the whole file before
 ///   the edit); the exact hunks are in `structuredPatch`, which is kept.
 /// - A `Read` result carries the file's content twice (in `tool_result` and in
@@ -1348,7 +1353,19 @@ pub(crate) fn slim(value: &mut Value) {
             ];
             if let Some(object) = value.as_object_mut() {
                 let tools = object.get("tools").and_then(Value::as_array).map(Vec::len);
-                object.retain(|key, _| key == "type" || keep.contains(&key.as_str()));
+                object.retain(|key, value| {
+                    if let ("slash_commands" | "skills", Value::Array(names)) =
+                        (key.as_str(), value)
+                    {
+                        names.retain(|name| {
+                            name.as_str()
+                                .is_some_and(|name| name.len() <= MAX_COMMAND_NAME_BYTES)
+                        });
+                        names.truncate(MAX_COMMAND_NAMES);
+                        return true;
+                    }
+                    key == "type" || keep.contains(&key.as_str())
+                });
                 if let Some(count) = tools {
                     object.insert("tool_count".into(), json!(count));
                 }
@@ -1689,8 +1706,18 @@ mod tests {
         slim(&mut init);
         assert_eq!(
             init,
-            json!({"type":"system","subtype":"init","session_id":"s","model":"m","cwd":"/r","tool_count":2})
+            json!({"type":"system","subtype":"init","session_id":"s","model":"m","skills":["x"],"cwd":"/r","tool_count":2})
         );
+
+        let mut names: Vec<Value> = vec![json!("deploy"), json!(7), json!("n".repeat(500))];
+        names.extend((0..MAX_COMMAND_NAMES).map(|n| json!(format!("c{n}"))));
+        let mut init =
+            json!({"type":"system","subtype":"init","slash_commands":names,"skills":"all"});
+        slim(&mut init);
+        let kept = init["slash_commands"].as_array().unwrap();
+        assert_eq!(kept.len(), MAX_COMMAND_NAMES);
+        assert_eq!(kept[..2], [json!("deploy"), json!("c0")]);
+        assert!(init.get("skills").is_none(), "not a list of names");
 
         let big = "x".repeat(MAX_RESULT_TEXT * 2);
         let mut edit = json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":big}]},

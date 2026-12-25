@@ -29,6 +29,7 @@
   let {
     trigger,
     commands,
+    commandsError = null,
     files,
     filesLoading = false,
     filesError = null,
@@ -47,6 +48,7 @@
   }: {
     trigger: ActiveTrigger | null;
     commands: readonly SlashCommandItem[];
+    commandsError?: string | null;
     files: readonly string[];
     filesLoading?: boolean;
     filesError?: string | null;
@@ -129,7 +131,11 @@
       </div>
     </div>
 
-    {#if trigger.kind === "@" && filesError}
+    {#if trigger.kind === "/" && commandsError}
+      <div class="rounded-lg bg-background/50 px-2.5 py-1.5 mb-1" role="alert" data-testid="mavi-trigger-commands-error">
+        <span class="text-micro text-warn leading-snug">Couldn't read this repository's commands: {commandsError}</span>
+      </div>
+    {:else if trigger.kind === "@" && filesError}
       <div
         class="flex items-center justify-between gap-2 rounded-lg bg-background/50 px-2.5 py-1.5 mb-1"
         role="alert"
@@ -202,14 +208,16 @@
             >
               <Icon size={13} class="text-textMuted shrink-0" aria-hidden="true" />
               <span class="font-mono text-xs font-medium text-accent shrink-0">{cmd.command}</span>
-              <span class="text-xs font-medium text-textPrimary shrink-0">{cmd.label}</span>
+              {#if cmd.kind !== "agent"}
+                <span class="text-xs font-medium text-textPrimary shrink-0">{cmd.label}</span>
+              {/if}
               <span class="text-meta text-textMuted truncate flex-1 min-w-0">{cmd.description}</span>
               <span
                 class="gp-chip shrink-0"
                 data-kind="label"
-                data-tone={cmd.kind === "action" ? "neutral" : "accent"}
+                data-tone={cmd.kind === "action" ? "neutral" : cmd.kind === "agent" ? "info" : "accent"}
               >
-                {cmd.kind === "action" ? "Action" : "Prompt"}
+                {cmd.kind === "action" ? "Action" : cmd.kind === "agent" ? cmd.label : "Prompt"}
               </span>
             </button>
           {/each}

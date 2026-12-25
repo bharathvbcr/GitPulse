@@ -160,6 +160,7 @@ export const CONTRACTS = Object.freeze([
   // Asked before a terminal tab is ended to move its conversation into Mavi:
   // "elsewhere" must never read as "found", or the tab ends for nothing.
   { label: "mavi-history", rustPath: rust("mavi", "history.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviConversationCheck"] },
+  { label: "mavi-commands", rustPath: rust("mavi", "commands.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProjectCommand"] },
   { label: "mavi-summary", rustPath: rust("mavi", "summary.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviWorkSummary"] },
   { label: "ledger", rustPath: rust("ledger", "mod.rs"), tsPath: ts("ledger", "types.ts"), structs: ["LedgerEvent", "LedgerStatus", "LedgerAppended", "LedgerSync"], flattenFrom: rust("ledger", "freshness.rs") },
   // Flattened into `LedgerStatus`, and the `ledger_freshness` of a change context.

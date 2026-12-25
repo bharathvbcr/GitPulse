@@ -92,6 +92,14 @@ export interface MaviConversationCheck {
   readonly root: string | null;
 }
 
+/** `MaviProjectCommand` in mavi/commands.rs: a command or skill the repository keeps for Claude Code. */
+export interface MaviProjectCommand {
+  /** What is typed after the slash. */
+  readonly name: string;
+  readonly description: string;
+  readonly skill: boolean;
+}
+
 /** `MaviHistoryStatus` in mavi/mod.rs: whether a stopped thread's transcript could be read. */
 export type MaviHistoryStatus = "found" | "elsewhere" | "absent" | "unavailable";
 
@@ -310,6 +318,9 @@ export interface ThreadState {
   permissionMode: string | null;
   cwd: string | null;
   agentVersion: string | null;
+  /** Names Claude Code listed at its last turn, without the slash; the skills can be in both. */
+  slashCommands: string[];
+  skills: string[];
   /** The agent's one-line account of what it is doing now. */
   activity: string | null;
   /** The agent is compacting its context: it writes nothing until that is done. */

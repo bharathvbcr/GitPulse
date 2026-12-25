@@ -462,6 +462,7 @@
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let runsClaude = $derived((record?.backend ?? "claude") === "claude");
   let moved = $derived(!!record?.movedToTerminalAt);
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
@@ -885,6 +886,8 @@
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
+            commandRoot={runsClaude ? root : null}
+            listedCommands={runsClaude ? (thread ?? null) : null}
             touchedFiles={summary?.touched ?? []}
             {pendingHandoff}
             onConfirmHandoff={confirmHandoff}

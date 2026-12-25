@@ -64,6 +64,21 @@ describe("an allowed edit, then a background command (live stream)", () => {
   });
 });
 
+describe("what the agent says it offers", () => {
+  it("keeps the names from its last turn, and only names", () => {
+    const thread = emptyThread();
+    const init = (extra: object) => applyLine(thread, JSON.stringify({ type: "system", subtype: "init", ...extra }));
+    init({ slash_commands: ["compact", 7, "deploy"], skills: ["deploy"] });
+    expect(thread.slashCommands).toEqual(["compact", "deploy"]);
+    expect(thread.skills).toEqual(["deploy"]);
+    // An older host leaves them out.
+    init({ model: "m" });
+    expect(thread.slashCommands).toEqual(["compact", "deploy"]);
+    init({ slash_commands: [], skills: [] });
+    expect(thread.skills).toEqual([]);
+  });
+});
+
 describe("a denied write, then an interrupted turn", () => {
   const state = applyAll(emptyThread(), fixture("deny-interrupt.jsonl"));
 

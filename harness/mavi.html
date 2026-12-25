@@ -258,6 +258,11 @@
       case "cmd_agent_defaults_save":
         if (args?.defaults && typeof args.defaults === "object") savedAgentDefaults = args.defaults;
         return agentDefaultsView();
+      case "cmd_mavi_list_commands":
+        return [
+          { name: "release-notes", description: "Draft the notes for the next release", skill: true },
+          { name: "db:migrate", description: "Run pending migrations against the dev database", skill: false },
+        ];
       case "cmd_mavi_ssh_hosts":
         return ["devbox", "gpu-box", "build-01"];
       case "cmd_mavi_ssh_probe":
