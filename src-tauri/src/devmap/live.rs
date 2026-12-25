@@ -5067,12 +5067,7 @@ exit 2
                 deadline: cli::STATUS_DEADLINE,
             },
         );
-        bound.set_status(CliStatus {
-            available: false,
-            reason: Some(refused.message().to_string()),
-            status: None,
-            ..stale_status()
-        });
+        bound.set_status(cli::unavailable_status(refused.message()));
         let first = refresh_seeded(
             &repo.path().to_string_lossy(),
             SeededRefresh::Background,
