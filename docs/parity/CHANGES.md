@@ -4,6 +4,14 @@
 
 Newest first. Each re-check adds an entry, including one that changed nothing.
 
+## 2026-12-25: first performance results
+
+- The first [head-to-head run](runs/2026-12-25-linux.md) fills 15 cells: five measures for Waylode, Sublime Merge and lazygit. Of 1,139 cells, 690 now have a source and 449 are unverified.
+- Waylode is ◐ on all five. Sublime Merge is ✅ for scrolling and status refresh, lazygit for scrolling and memory.
+- lazygit's status refresh was measured again on one repository, because the first run always changed the file at the same point of its 10-second cycle.
+- "Time to merged result" stays unverified: it needs signed-in agents.
+- Why Waylode now gives the numbers instead of saying nothing was measured.
+
 ## 2026-12-25: three cells corrected after review
 
 - Fork's stacked branches, GitKraken's pull request review and the Codex app without an account go from ◐ to ✅. Each cell had asked for more than its test does.

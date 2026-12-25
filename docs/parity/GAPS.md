@@ -158,10 +158,41 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ## Performance
 
-**Status:** open. The measuring is with the parity loop. No performance loop was found on 2026-12-25 to take the results.
+**Status:** open. The measuring is with the parity loop. No performance loop was found on 2026-12-25, so F2 to F6 have not been handed over.
 
-### F1. Nothing is measured against another product
+### F1. Most products are still not measured
 
-- **Evidence:** every performance cell is **?**, for Waylode as for the rest.
-- **Spec:** the parity loop builds and runs the head-to-head harness; the performance loop owns any result where Waylode is behind.
-- **Done when:** each cell cites a committed run or names why the product could not be run.
+- **Status:** the first run is done ([2026-12-25, Linux](runs/2026-12-25-linux.md)): Waylode, Sublime Merge and lazygit. Its page gives the reason for every product left out.
+- **Owner:** the parity loop.
+- **Spec:** try Vibe Kanban, VS Code and Zed next, after reading their licences. Tower, Fork and GitHub Desktop need a Mac or Windows machine. Time to merged result needs signed-in agents.
+- **Done when:** each cell cites a committed run or the run's page says why the product could not be run.
+
+### F2. The commit list waits for all of history
+
+- **Evidence:** 32.5 s on the Linux kernel, against 0.61 s for Sublime Merge. The history read passes `--topo-order` (`src-tauri/src/engine/git_reader.rs`). On that clone, which has no commit-graph file, Git needed 19.5 s for the first 200 commits in that order and 0.02 s in its default order. What the other 13 s are spent on was not traced.
+- **Spec:** show the first rows from the default order at once and put them in final order when the full walk is done, without moving the row the reader is on. Offer to write a commit-graph file, as lazygit does, and never write one unasked. Then trace the rest.
+- **Done when:** the harness shows the commit list within 10% of the best app on all three repositories, and a test covers the change of order.
+
+### F3. Starting is slow on small repositories too
+
+- **Evidence:** the commit list takes 2.4 s with 2,382 commits, against 0.42 s and 0.14 s. The window itself appears after 0.3 s. The load gauge settles at about 6 s, which is what the cold start figure shows.
+- **Spec:** trace from the first window to the first commit row, and move work the first screen does not need after it. Find out why the gauge needs about 6 s for its first reading.
+- **Done when:** cold start and commit list are within 10% of the best app on ripgrep and Babel.
+
+### F4. Scrolling is slow, and rows lose their text
+
+- **Evidence:** 17 to 18 frames per second against more than 60, drawn in software. The screenshots taken as the scrolling stopped show rows with the graph and avatars but no text, on all three repositories.
+- **Spec:** first measure on a machine with a graphics card, to see how much of the rate is the test machine. The missing text is a separate fault: draw a row's text with the row.
+- **Done when:** the median rate is within 10% of the best app, and a browser test finds text in every visible row while scrolling.
+
+### F5. Memory is several times higher
+
+- **Evidence:** 694 MB on ripgrep, against 125 MB and 43 MB. On the Linux kernel, 1,464 MB against 1,793 MB and 686 MB.
+- **Spec:** split the total by process and say which part is the web view, which cannot be removed, and which is ours.
+- **Done when:** that split is written down with a target for our part, and a check fails when it is exceeded.
+
+### F6. A changed file shows after about a second
+
+- **Evidence:** 1.0 to 1.3 s, against 0.29 to 0.59 s for Sublime Merge.
+- **Spec:** trace from the file event to the updated list, and shorten the longest wait.
+- **Done when:** the harness shows it within 10% of the best app on all three repositories.

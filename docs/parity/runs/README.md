@@ -2,7 +2,11 @@
 
 [About this matrix](../README.md) · [Matrix](../MATRIX.md) · [Gaps and owners](../GAPS.md)
 
-Results of [`scripts/bench-head-to-head.mjs`](../../../scripts/bench-head-to-head.mjs), one JSON file per run. This page was written on 2026-12-25, before the first timed run, so the numbers could not shape the rules.
+Results of [`scripts/bench-head-to-head.mjs`](../../../scripts/bench-head-to-head.mjs), one JSON file per run. This page was written on 2026-12-25, before the first timed run, so the numbers could not shape the rules. What changed since is listed at the end.
+
+| Run | Apps |
+| --- | --- |
+| [2026-12-25, Linux](2026-12-25-linux.md) | Waylode, Sublime Merge, lazygit |
 
 ## How a run is done
 
@@ -33,3 +37,7 @@ There is no ❌: a slower app still works. The same rule applies to Waylode. ✅
 | Memory | `memory_bytes`, every process of the app; for a terminal app, its terminal too |
 
 An app without a graph on its first screen stays **?** for the graph row. A time that did not hold until the end of the watch is not used.
+
+## Changes since the first run
+
+- **2026-12-25:** each round now waits a different time before it changes the file. lazygit checks for changes every 10 seconds, and the first run always met it at the same point of that cycle. How a result becomes a cell did not change.

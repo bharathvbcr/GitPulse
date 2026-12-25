@@ -592,6 +592,12 @@
       "title": "Sandbox levels for launched agents",
       "path": "src-tauri/src/isolation/policy.rs",
       "checked": "2026-12-25"
+    },
+    "run-linux": {
+      "kind": "run",
+      "title": "Head-to-head run, Linux",
+      "path": "docs/parity/runs/2026-12-25-linux.json",
+      "checked": "2026-12-25"
     }
   },
   "cells": {
@@ -1025,19 +1031,39 @@
       ]
     },
     "perf.cold_start": {
-      "status": "unverified"
+      "status": "partial",
+      "note": "Whole window ready in 6.4 s on ripgrep, 6.3 s on Babel, 34.8 s on Linux. The last thing to settle is the load gauge; the commits show earlier. Measured on a build of `main`.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.graph_paint": {
-      "status": "unverified"
+      "status": "partial",
+      "note": "Commit list ready in 2.4 s on ripgrep, 3.3 s on Babel, 32.5 s on Linux. Measured on a build of `main`.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.scroll": {
-      "status": "unverified"
+      "status": "partial",
+      "note": "Median 17 fps on ripgrep, 18 fps on Babel, 17 fps on Linux, drawn in software, without a graphics card. Measured on a build of `main`.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.status": {
-      "status": "unverified"
+      "status": "partial",
+      "note": "File change shown in 1.0 s on ripgrep, 1.3 s on Babel, 1.1 s on Linux. Measured on a build of `main`.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.memory": {
-      "status": "unverified"
+      "status": "partial",
+      "note": "694 MB on ripgrep, 826 MB on Babel, 1,464 MB on Linux, all processes. Measured on a build of `main`.",
+      "sources": [
+        "run-linux"
+      ]
     },
     "perf.merged_result": {
       "status": "unverified"

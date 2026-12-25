@@ -75,7 +75,15 @@ These three tables are drawn from the [parity matrix](parity/README.md), where e
 
 ✅ yes · ◐ partial · ❌ the source rules it out · **?** not found in the pages read, which is not a no · **†** on Waylode's `main` branch but in no published release, so not available to you yet.
 
-The tables are shorter than the matrix, but they always include every row where Waylode is behind a product shown. Performance is left out because nothing has been measured side by side yet.
+The tables are shorter than the matrix, but they always include every row where Waylode is behind a product shown.
+
+On speed, Waylode is behind. We measured it on Linux against Sublime Merge and lazygit, the only two of these products we have run so far:
+
+- **Opening a repository:** Waylode's commit list took 2.4 s on a small repository and 32.5 s on the Linux kernel. Sublime Merge took 0.42 s and 0.61 s, lazygit 0.14 s and 24.5 s.
+- **Scrolling:** about 17 frames per second against more than 60, on a machine without a graphics card.
+- **Memory:** 694 MB on the small repository against 125 MB and 43 MB. On the Linux kernel it used 1.5 GB, less than Sublime Merge's 1.8 GB and more than lazygit's 0.7 GB.
+
+[The full run](parity/runs/2026-12-25-linux.md) has every number and its limits.
 
 <!-- BEGIN GENERATED: parity-workbenches -->
 | Area | Capability | [Waylode](parity/MATRIX.md#waylode) | [T3 Code](parity/MATRIX.md#t3-code) | [Orca](parity/MATRIX.md#orca) | [Conductor](parity/MATRIX.md#conductor) | [Cursor (now Grok Build Desktop)](parity/MATRIX.md#cursor) | [Claude Code Desktop](parity/MATRIX.md#claude-code-desktop) | [Codex app (ChatGPT desktop app)](parity/MATRIX.md#codex-app) | [Vibe Kanban](parity/MATRIX.md#vibe-kanban) | [Warp](parity/MATRIX.md#warp) |
@@ -158,6 +166,11 @@ The tables are shorter than the matrix, but they always include every row where 
 | **Agent chat and session experience** | Approve actions in the app | ✅† | ✅ | ❌ | ? | ? | ? | ? |
 |  | Review the agent's changes | ✅† | ◐ | ◐ | ? | ? | ? | ? |
 | **Code intelligence** | Call graph or impact queries | ✅ | ? | ? | ? | ? | ? | ? |
+| **Performance (reproduced runs only)** | Cold start | ◐ | ? | ? | ? | ◐ | ? | ◐ |
+|  | Graph first paint | ◐ | ? | ? | ? | ◐ | ? | ◐ |
+|  | Scroll frame rate | ◐ | ? | ? | ? | ✅ | ? | ✅ |
+|  | Status refresh | ◐ | ? | ? | ? | ✅ | ? | ◐ |
+|  | Memory | ◐ | ? | ? | ? | ◐ | ? | ✅ |
 | **Accessibility and keyboard** | Screen reader support | ◐ | ? | ? | ? | ? | ✅ | ? |
 |  | Rebind shortcuts | ◐† | ? | ◐ | ? | ✅ | ? | ✅ |
 | **Platforms and moving in** | macOS | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |

@@ -440,7 +440,8 @@ async function main(argv) {
       });
     }
   }
-  const git = (/** @type {string} */ cwd, /** @type {string[]} */ ...args) => spawnSync("git", args, { cwd, encoding: "utf8" }).stdout.trim();
+  // The default 1 MiB of output cuts the file list of a large repository short.
+  const git = (/** @type {string} */ cwd, /** @type {string[]} */ ...args) => spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 2 ** 28 }).stdout.trim();
   writeFileSync(
     opts.json,
     `${JSON.stringify(
