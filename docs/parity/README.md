@@ -18,7 +18,7 @@ A **†** marks a Waylode cell that rests on work on `main` that is in no publis
 
 Not finding a feature is never a ❌. Every source carries the date it was read. Competitor cells cite the vendor's own public pages. Waylode's cells cite code or tests in this repository, because our own docs are a claim like any other.
 
-A performance cell stays **?** until a reproduced head-to-head run is committed, whatever a vendor says about its speed, and whatever we say about ours.
+A performance cell stays **?** until a reproduced head-to-head run is committed, whatever a vendor says about its speed, and whatever we say about ours. [Head-to-head runs](runs/README.md) says how a result becomes a cell.
 
 Waylode's cells come from reading the source and tracing each feature to something a user can reach. The app was not run for them, so a cell says a feature is built and wired, not that it was watched working.
 
@@ -40,6 +40,7 @@ Waylode's cells come from reading the source and tracing each feature to somethi
 | `criteria.json` | Yes. The capabilities, and the test each one applies to every product |
 | `data/<product>.json` | Yes. One product's cells and sources |
 | `MATRIX.md`, and the three tables in [Why Waylode](../WHY_WAYLODE.md) | No. Run `node scripts/parity-matrix.mjs`. `summaries` in `criteria.json` picks the rows of the shorter tables; a row where Waylode is behind is added whether it is picked or not |
+| `runs/` | Only its `README.md`. The results are written by the harness |
 | `GAPS.md` | Yes. What Waylode lacks, the loop that owns it, and what done means |
 | `CHANGES.md` | Yes. What each re-check changed |
 
