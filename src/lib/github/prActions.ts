@@ -93,6 +93,18 @@ export { withVerdict };
 /** Every action others can see, so every one the person is asked about. */
 export type PublishedPrAction = Exclude<PrAction, { kind: "set_file_viewed" }>;
 
+export interface PrActionContext {
+  /** The detail the reader looked at, for a review or merge. */
+  pr?: PullRequestDetail | null;
+  headBranch?: string | null;
+  /**
+   * For a create from a branch that tracks no existing remote branch: pushes it, once
+   * the person has confirmed. Resolves false when the push did not happen, which
+   * its owner says, and then no pull request is opened.
+   */
+  publish?: () => Promise<boolean>;
+}
+
 /**
  * Sets the reader's own viewed mark on one file, through the same gate as any
  * pull-request action. Only they see it, so it is not confirmed.
@@ -125,11 +137,13 @@ export async function confirmAndRunPrAction(
   repoPath: string,
   action: PublishedPrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: PrActionContext,
 ): Promise<Guarded<string> | null> {
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
+  // Only after the yes: that dialog is where the person agreed to the push.
+  if (context.publish && !(await context.publish())) return null;
   const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
   try {
     const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
@@ -274,7 +288,7 @@ export function mapReviewCommentsToGitHub(
 export function describePrAction(
   action: PublishedPrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: PrActionContext,
 ): PrActionConfirmation {
   const published = `This is published on GitHub (${slug}) under your account.`;
   switch (action.kind) {
@@ -284,10 +298,12 @@ export function describePrAction(
         message: [
           `Open ${action.draft ? "a draft" : "a"} pull request from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
           `Title: ${action.title.trim()}`,
-          "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
+          context.publish
+            ? `${context.headBranch ?? "The branch"} does not track an existing remote branch, so Waylode pushes it first.`
+            : "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
           published,
         ].join("\n\n"),
-        confirmLabel: "Open Pull Request",
+        confirmLabel: context.publish ? "Push and Open Pull Request" : "Open Pull Request",
         destructive: false,
       };
     case "review": {

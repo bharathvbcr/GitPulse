@@ -959,6 +959,15 @@ describe("BranchList upstream and remote delete menu items", () => {
   });
 });
 
+describe("BranchList tag menu", () => {
+  it("offers pushing a tag and deleting it from a remote", () => {
+    const start = source.indexOf("{:else if menu.tag}");
+    const tagMenu = source.slice(start, source.indexOf("{/if}", start));
+    expect(tagMenu).toMatch(/runPushTag\(t\)[\s\S]*?Push tag…/);
+    expect(tagMenu).toMatch(/runDeleteRemoteTag\(t\)[\s\S]*?Delete from remote…/);
+  });
+});
+
 describe("BranchList list pipeline inputs", () => {
   it("groups and counts branches from identity-compared lists, not whole-store walks", () => {
     const list = readFileSync(new URL("./BranchList.svelte", import.meta.url), "utf8");

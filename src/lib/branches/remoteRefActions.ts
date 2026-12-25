@@ -2,17 +2,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * What a branch's menu does about its remote: which remote branch it tracks,
- * and removing one branch from a remote.
+ * What a branch's or tag's menu does about its remote: which remote branch a
+ * branch tracks, removing one branch from a remote, and putting one tag on a
+ * remote or taking it off.
  *
  * Each names its repository before any prompt (`captureTarget`), so a tab
  * switch while a dialog is open cannot redirect the change.
  */
 import { get } from "svelte/store";
-import { repoStore, type BranchInfo } from "../stores/repoStore";
+import { repoStore, type BranchInfo, type TagInfo } from "../stores/repoStore";
 import { askConfirm, askText } from "../stores/modalStore";
 import { toastStore } from "../stores/toastStore";
 import { reportFailure } from "../stores/mutationOutcome";
+import { describeError } from "../ui/copy/describeFailure";
 import { localNameFor } from "./groupBranches";
 import { mergeRef } from "./mergeSelection";
 
@@ -97,5 +99,75 @@ export async function deleteRemoteBranch(branch: BranchInfo): Promise<boolean> {
     return reportFailure({ ok: false, error: reason }, "Couldn't delete the remote branch");
   }
   toastStore.success(`Deleted "${name}" from ${remote}`);
+  return true;
+}
+
+/**
+ * The remote a tag action goes to: the only one, or the one the person names.
+ * Null when they cancel, or when there is none or the list could not be read,
+ * which is said here.
+ */
+async function askTagRemote(title: string, what: string): Promise<string | null> {
+  let names: string[];
+  let preferred: string | undefined;
+  try {
+    const { remotes } = await repoStore.listRemotes();
+    names = remotes.map((r) => r.name);
+    preferred = remotes.find((r) => r.is_default)?.name;
+  } catch (err) {
+    toastStore.error(`Couldn't list the remotes. ${describeError(err, "repo")}`);
+    return null;
+  }
+  if (names.length === 0) {
+    toastStore.info("This repository has no remotes. Add a remote first.");
+    return null;
+  }
+  if (names.length === 1) return names[0];
+  const answer = await askText({
+    title,
+    message: `${what} which remote? (${names.join(", ")})`,
+    placeholder: preferred ?? names[0],
+    initialValue: preferred ?? "",
+    confirmLabel: "Next",
+    validate: (value) => (names.includes(value.trim()) ? null : `Enter one of: ${names.join(", ")}.`),
+  });
+  return answer?.trim() || null;
+}
+
+/**
+ * Pushes one tag after a confirmation naming the remote. The store runs the
+ * secret scan on what it would send, and offers "Push anyway" on a refusal.
+ */
+export async function pushTag(tag: TagInfo): Promise<boolean> {
+  const target = repoStore.captureTarget();
+  const remote = await askTagRemote("Push tag", `Push tag "${tag.name}" to`);
+  if (!remote) return false;
+  const confirmed = await askConfirm({
+    title: "Push tag?",
+    message: `Push tag "${tag.name}" to ${remote}? Commits it points at that ${remote} does not have yet are sent with it.`,
+    confirmLabel: "Push tag",
+  });
+  if (!confirmed) return false;
+  const outcome = await repoStore.pushTag(remote, tag.name, target);
+  if (!reportFailure(outcome, "Couldn't push the tag")) return false;
+  toastStore.success(`Pushed tag "${tag.name}" to ${remote}`);
+  return true;
+}
+
+/** Deletes one tag from a remote after a confirmation naming both. The local tag stays. */
+export async function deleteRemoteTag(tag: TagInfo): Promise<boolean> {
+  const target = repoStore.captureTarget();
+  const remote = await askTagRemote("Delete remote tag", `Delete tag "${tag.name}" from`);
+  if (!remote) return false;
+  const confirmed = await askConfirm({
+    title: "Delete remote tag?",
+    message: `Delete tag "${tag.name}" from ${remote}? A release published from it loses its tag. Your local tag is not deleted.`,
+    confirmLabel: "Delete from remote",
+    destructive: true,
+  });
+  if (!confirmed) return false;
+  const outcome = await repoStore.deleteRemoteTag(remote, tag.name, target);
+  if (!reportFailure(outcome, "Couldn't delete the remote tag")) return false;
+  toastStore.success(`Deleted tag "${tag.name}" from ${remote}`);
   return true;
 }

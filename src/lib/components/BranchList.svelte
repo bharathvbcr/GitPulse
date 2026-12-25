@@ -16,6 +16,8 @@
     chooseUpstream,
     clearUpstream,
     deleteRemoteBranch,
+    deleteRemoteTag,
+    pushTag,
   } from "../branches/remoteRefActions";
   import { filterStore } from "../stores/filterStore";
   import { debounce } from "../async/debounce";
@@ -809,6 +811,16 @@
     if (!ok) return;
     const outcome = await repoStore.deleteTag(tag.name, target);
     reportFailure(outcome, "Couldn't delete the tag");
+  }
+
+  function runPushTag(tag: TagInfo) {
+    closeMenu();
+    void pushTag(tag);
+  }
+
+  function runDeleteRemoteTag(tag: TagInfo) {
+    closeMenu();
+    void deleteRemoteTag(tag);
   }
 
   async function runRename(branch: BranchInfo) {
@@ -1961,6 +1973,9 @@
       <button role="menuitem" class="gp-menu-item" onclick={() => { const name = t.name; closeMenu(); selectRef(name); }}>
         <Tag size={12} /> Filter history
       </button>
+      <button role="menuitem" class="gp-menu-item" onclick={() => runPushTag(t)}>
+        <Upload size={12} /> Push tag…
+      </button>
       <button role="menuitem" class="gp-menu-item" onclick={() => void runVerifyTagSignature(t)}>
         <ShieldCheck size={12} /> Verify signature
       </button>
@@ -1973,6 +1988,9 @@
         onclick={() => void runDeleteTag(t)}
       >
         <Trash2 size={12} /> Delete…
+      </button>
+      <button role="menuitem" class="gp-menu-item text-danger" onclick={() => runDeleteRemoteTag(t)}>
+        <Trash2 size={12} /> Delete from remote…
       </button>
     {/if}
   </div>

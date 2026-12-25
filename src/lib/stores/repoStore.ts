@@ -2002,6 +2002,52 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         return { ok: false, error: describeError(err, "repo") };
       }
     },
+    pushTag: async (
+      remote: string,
+      tagName: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome> => {
+      const session = target === undefined ? activeSession() : undefined;
+      const refused: MutationTarget | null =
+        target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
+      const run = async (
+        shown: ShownFindings | null,
+        at: MutationTarget | null | undefined,
+      ): Promise<MutationOutcome> => {
+        const outcome = await runMutating(
+          "tag-push",
+          `${remote} ${tagName}`,
+          (path) =>
+            invokeFn("cmd_push_tag", {
+              repoPath: path,
+              remote,
+              tagName,
+              ...(shown ? { shownFindings: shown } : {}),
+            }).then(dropGitHubContext(path)),
+          {
+            target: at,
+            expected: (err) => remoteCancelled(err) || secretScanRefused(err),
+          },
+        );
+        return offerPushPastSecretScan(noteRemoteCancelled("Push", outcome), (seen) => run(seen, refused));
+      };
+      return run(null, target);
+    },
+    deleteRemoteTag: async (
+      remote: string,
+      tagName: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome> =>
+      noteRemoteCancelled(
+        "Delete",
+        await runMutating(
+          "tag-delete-remote",
+          `${remote} ${tagName}`,
+          (path) =>
+            invokeFn("cmd_delete_remote_tag", { repoPath: path, remote, tagName }).then(dropGitHubContext(path)),
+          { target, expected: remoteCancelled },
+        ),
+      ),
     // `shown` only from the release pane's "Publish anyway" button, under the
     // `secret_scan_blocked` refusal of this tag's push it is taken from.
     publishRelease: async (

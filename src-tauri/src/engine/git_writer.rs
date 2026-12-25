@@ -3430,6 +3430,21 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ])
     }
 
+    /// Git's argv for deleting exactly one tag on a remote, by its
+    /// fully-qualified ref so a branch of the same name is never the one that
+    /// goes. Validated like [`Self::push_tag_argv`].
+    pub fn delete_remote_tag_argv(remote: &str, tag: &str) -> Result<Vec<String>, CommandError> {
+        validate_agent_ref_name(remote)?;
+        validate_short_ref_name(tag)?;
+        Ok(vec![
+            "git".into(),
+            "push".into(),
+            remote.into(),
+            "--delete".into(),
+            format!("refs/tags/{tag}"),
+        ])
+    }
+
     const STACKS_FILE_NAME: &'static str = "stacks.json";
     const STACKS_LOCK_NAME: &'static str = "stacks.lock";
     const STACKS_FILE_CAP: usize = 4 * 1024 * 1024;
@@ -5369,6 +5384,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         crate::engine::remotes::require_configured(&repo, remote)?;
         let argv = Self::push_tag_argv(remote, tag)?;
         guard_pushed_secrets(&repo, Some(remote), PushRefs::Tag(tag), secrets)?;
+        git_text_network(&repo, &Self::argv_refs(&argv)[1..]).map_err(explain_remote_failure)
+    }
+
+    /// Deletes exactly one tag on a configured remote. The local tag stays.
+    pub fn delete_remote_tag(
+        repo_path: &str,
+        remote: &str,
+        tag: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock.lock()?;
+        crate::engine::remotes::require_configured(&repo, remote)?;
+        let argv = Self::delete_remote_tag_argv(remote, tag)?;
         git_text_network(&repo, &Self::argv_refs(&argv)[1..]).map_err(explain_remote_failure)
     }
 
@@ -13768,6 +13797,12 @@ mod tests {
                     "push_tag",
                     forced("push", &|| GitWriter::push_tag(&path, target, "v1")),
                 ),
+                (
+                    "delete_remote_tag",
+                    forced("push", &|| {
+                        GitWriter::delete_remote_tag(&path, target, "v1")
+                    }),
+                ),
             ];
             for (what, result) in results {
                 let err = result.expect_err(what);
@@ -13782,6 +13817,54 @@ mod tests {
         }
         assert_eq!(refs_snapshot(repo.path()), before);
         assert_eq!(refs_snapshot(other.path()), other_before);
+    }
+
+    #[test]
+    fn delete_remote_tag_argv_validates_remote_and_tag() {
+        assert_eq!(
+            GitWriter::delete_remote_tag_argv("origin", "v1.2.3").unwrap(),
+            vec!["git", "push", "origin", "--delete", "refs/tags/v1.2.3"]
+        );
+        for (remote, tag) in [
+            ("origin", "refs/heads/v1"),
+            ("origin", "-f"),
+            ("origin", ""),
+            ("-origin", "v1"),
+        ] {
+            assert!(
+                GitWriter::delete_remote_tag_argv(remote, tag).is_err(),
+                "{remote:?} {tag:?}"
+            );
+        }
+    }
+
+    /// The remote also holds a branch named like the tag, and the local tag
+    /// exists: only the remote's tag goes.
+    #[test]
+    fn delete_remote_tag_removes_only_the_remote_tag() {
+        let origin = init_bare();
+        let repo = init_repo_with_commit();
+        git_in(
+            repo.path(),
+            &["remote", "add", "origin", origin.path().to_str().unwrap()],
+        );
+        git_in(repo.path(), &["tag", "v1"]);
+        git_in(
+            repo.path(),
+            &["push", "-q", "origin", "HEAD:refs/heads/v1", "refs/tags/v1"],
+        );
+        let refs = |dir: &std::path::Path| {
+            git_stdout(dir, &["for-each-ref", "--format=%(refname)"])
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert!(refs(origin.path()).contains(&"refs/tags/v1".to_string()));
+
+        GitWriter::delete_remote_tag(&repo_path(&repo), "origin", "v1").expect("delete remote tag");
+
+        assert_eq!(refs(origin.path()), vec!["refs/heads/v1".to_string()]);
+        assert!(refs(repo.path()).contains(&"refs/tags/v1".to_string()));
     }
 
     #[test]

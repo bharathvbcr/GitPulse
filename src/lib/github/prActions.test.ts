@@ -96,6 +96,14 @@ describe("describePrAction", () => {
     );
     expect(create.message).toContain("Open a draft pull request from feat/search into main?");
     expect(create.message).toContain("Waylode does not push");
+    const published = describePrAction(
+      { kind: "create", title: "Add search", body: "", base: "main", draft: false },
+      "acme/gitpulse",
+      { headBranch: "feat/search", publish: async () => true },
+    );
+    expect(published.message).toContain("feat/search does not track an existing remote branch, so Waylode pushes it first.");
+    expect(published.message).not.toContain("does not push");
+    expect(published.confirmLabel).toBe("Push and Open Pull Request");
     const review = describePrAction(
       { kind: "review", number: 7, verdict: "request_changes", body: "Please add tests" },
       "acme/gitpulse",

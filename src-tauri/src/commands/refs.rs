@@ -283,6 +283,46 @@ pub async fn cmd_delete_tag(repo_path: String, tag_name: String) -> Result<Guard
     .await
 }
 
+/// Pushes one existing tag to `remote`. The commits it would send are scanned
+/// for credentials first; `shown_findings` is what the person read before
+/// "Push anyway", after that scan refused (see `secret_policy`).
+#[tauri::command(async)]
+pub async fn cmd_push_tag(
+    repo_path: String,
+    remote: String,
+    tag_name: String,
+    shown_findings: Option<crate::engine::git_writer::ShownFindings>,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::push_tag_argv(&remote, &tag_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::push_tag_with_policy(
+            &repo_path,
+            &remote,
+            &tag_name,
+            super::staging::secret_policy(shown_findings),
+        )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Deletes one tag on `remote`. The local tag stays.
+#[tauri::command(async)]
+pub async fn cmd_delete_remote_tag(
+    repo_path: String,
+    remote: String,
+    tag_name: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::delete_remote_tag_argv(&remote, &tag_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::delete_remote_tag(&repo_path, &remote, &tag_name)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Creates (or resumes) an annotated release tag and pushes exactly that tag.
 /// Both commands are policy-checked before the first mutation, so a refusal
 /// cannot strand a tag created by a previously unchecked second step.

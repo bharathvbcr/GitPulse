@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { BranchInfo } from "./types";
+import type { BranchInfo, TagInfo } from "./types";
 
 function row(name: string, over: Partial<BranchInfo> = {}): BranchInfo {
   return { name, is_current: false, is_remote: false, is_default: false, upstream: null, ...over } as BranchInfo;
@@ -21,6 +21,9 @@ let cleaned: unknown;
 
 const setUpstream = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const deadbranchClean = vi.fn(async (..._args: unknown[]) => cleaned);
+const pushTagCall = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const deleteRemoteTagCall = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+let remotes: { name: string; is_default: boolean }[] | Error;
 
 vi.mock("../stores/repoStore", () => ({
   repoStore: {
@@ -34,6 +37,12 @@ vi.mock("../stores/repoStore", () => ({
     },
     setUpstream: (...args: unknown[]) => setUpstream(...args),
     deadbranchClean: (...args: unknown[]) => deadbranchClean(...args),
+    pushTag: (...args: unknown[]) => pushTagCall(...args),
+    deleteRemoteTag: (...args: unknown[]) => deleteRemoteTagCall(...args),
+    listRemotes: async () => {
+      if (remotes instanceof Error) throw remotes;
+      return { remotes, truncated: false };
+    },
   },
 }));
 vi.mock("../stores/modalStore", () => ({
@@ -56,8 +65,15 @@ vi.mock("../stores/toastStore", () => ({
   },
 }));
 
-const { canDeleteRemoteBranch, chooseUpstream, clearUpstream, deleteRemoteBranch, trackableBranches } =
-  await import("./remoteRefActions");
+const {
+  canDeleteRemoteBranch,
+  chooseUpstream,
+  clearUpstream,
+  deleteRemoteBranch,
+  deleteRemoteTag,
+  pushTag,
+  trackableBranches,
+} = await import("./remoteRefActions");
 
 const feat = remote("team/eu/feat/x", "team/eu");
 
@@ -70,6 +86,9 @@ beforeEach(() => {
   cleaned = { ok: true, output: { deleted: [feat.name], failed: [], backup_path: "/b", message: "" } };
   setUpstream.mockClear();
   deadbranchClean.mockClear();
+  pushTagCall.mockClear();
+  deleteRemoteTagCall.mockClear();
+  remotes = [{ name: "origin", is_default: true }];
 });
 
 describe("chooseUpstream", () => {
@@ -139,5 +158,50 @@ describe("deleteRemoteBranch", () => {
     expect(await deleteRemoteBranch(feat)).toBe(false);
     expect(toasts[0]).toMatch(/^err:Couldn't delete the remote branch.*remote rejected/i);
     expect(toasts[1]).toContain("no longer listed");
+  });
+});
+
+describe("tags on a remote", () => {
+  const tag = { name: "v1", commit_id: "a".repeat(40) } as TagInfo;
+  const both = [
+    ["pushTag", pushTag, pushTagCall],
+    ["deleteRemoteTag", deleteRemoteTag, deleteRemoteTagCall],
+  ] as const;
+
+  it.each(both)("%s confirms with the only remote named, then runs in the captured repository", async (_n, act, call) => {
+    expect(await act(tag)).toBe(true);
+    expect(order).toEqual(["capture", "ask"]);
+    expect(asked.message).toContain('"v1"');
+    expect(asked.message).toContain("origin?");
+    expect(call).toHaveBeenCalledWith("origin", "v1", TARGET);
+  });
+
+  it.each(both)("%s sends nothing without a yes", async (_n, act, call) => {
+    confirmed = false;
+    expect(await act(tag)).toBe(false);
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it.each(both)("%s asks which remote when there are several, and still confirms", async (_n, act, call) => {
+    remotes = [{ name: "origin", is_default: true }, { name: "fork", is_default: false }];
+    answer = " fork ";
+    expect(await act(tag)).toBe(true);
+    expect(order).toEqual(["capture", "ask", "ask"]);
+    expect(call).toHaveBeenCalledWith("fork", "v1", TARGET);
+    answer = null;
+    expect(await act(tag)).toBe(false);
+    expect(asked.validate!("nowhere")).toContain("origin, fork");
+    expect(asked.validate!("fork")).toBeNull();
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(both)("%s says so when there is no remote, or the list failed", async (_n, act, call) => {
+    remotes = [];
+    expect(await act(tag)).toBe(false);
+    remotes = new Error("git is busy");
+    expect(await act(tag)).toBe(false);
+    expect(toasts[0]).toContain("no remotes");
+    expect(toasts[1]).toMatch(/^err:Couldn't list the remotes\./);
+    expect(call).not.toHaveBeenCalled();
   });
 });

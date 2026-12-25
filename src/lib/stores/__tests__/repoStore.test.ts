@@ -5344,6 +5344,8 @@ describe("repoStore mutation targets", () => {
       cmd_set_upstream: track("cmd_set_upstream"),
       cmd_create_tag: track("cmd_create_tag"),
       cmd_delete_tag: track("cmd_delete_tag"),
+      cmd_push_tag: track("cmd_push_tag"),
+      cmd_delete_remote_tag: track("cmd_delete_remote_tag"),
       ...extra,
     });
     return { calls, ...makeStore(invoke) };
@@ -5474,6 +5476,8 @@ describe("repoStore mutation targets", () => {
     ["setUpstream", (s: Mutating, t: never) => s.setUpstream("x", null, t), "cmd_set_upstream"],
     ["createTag", (s: Mutating, t: never) => s.createTag("v1", undefined, undefined, t), "cmd_create_tag"],
     ["deleteTag", (s: Mutating, t: never) => s.deleteTag("v1", t), "cmd_delete_tag"],
+    ["pushTag", (s: Mutating, t: never) => s.pushTag("origin", "v1", t), "cmd_push_tag"],
+    ["deleteRemoteTag", (s: Mutating, t: never) => s.deleteRemoteTag("origin", "v1", t), "cmd_delete_remote_tag"],
   ])("%s after a pending prompt and a tab switch hits the captured repo", async (_n, run, cmd) => {
     const { store, calls } = recording();
     await store.openRepo("/r/a");
@@ -6442,6 +6446,28 @@ describe("a push the secret scan refused", () => {
     expect(await toast!.action!.onClick()).toBe(true);
     expect(pushes[1]).toEqual({ repoPath: "/r/a", remote: undefined, branch: undefined, force: false, shownFindings: detail });
     expect(pushes).toHaveLength(2);
+  });
+
+  it("offers the same for a pushed tag, to the same remote and repository", async () => {
+    const pushes: Record<string, unknown>[] = [];
+    const detail = { gate: "push", hits_total: 1 };
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push_tag: async (_cmd, args) => {
+          pushes.push({ ...(args ?? {}) });
+          if (!args?.shownFindings) throw new IpcError("secret_scan_blocked", "Push blocked by the secret scan.", detail);
+          return { policy: null, output: "pushed" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.pushTag("origin", "v1");
+    expect(outcome).toMatchObject({ ok: false, surfaced: true });
+    expect(pushes).toEqual([{ repoPath: "/r/a", remote: "origin", tagName: "v1" }]);
+    const toast = get(toastStore).find((t) => t.action?.label === "Push anyway");
+    await store.openRepo("/r/b");
+    expect(await toast!.action!.onClick()).toBe(true);
+    expect(pushes[1]).toEqual({ repoPath: "/r/a", remote: "origin", tagName: "v1", shownFindings: detail });
   });
 
   it("offers the override again when the scan finds what the first refusal did not show", async () => {

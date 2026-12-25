@@ -293,7 +293,12 @@
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
   let creatingPr = $state(false);
-  const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
+  const currentBranchInfo = $derived($repoStore.branches.find((b) => b.is_current) ?? null);
+  const currentBranch = $derived(currentBranchInfo?.name ?? null);
+  /** The checked-out branch tracks nothing, or its remote branch is gone: the form offers to push it first. */
+  const currentUnpublished = $derived(
+    currentBranchInfo !== null && (!currentBranchInfo.upstream || currentBranchInfo.is_gone),
+  );
   /** The checked-out branch name, compared by value so a status poll re-runs nothing keyed on it. */
   const checkedOutBranch = $derived($repoStore.currentBranch);
   let actionError = $state<string | null>(null);
@@ -1576,6 +1581,7 @@
               repoPath={$currentRepoPath}
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
+              unpublished={currentUnpublished}
               defaultBase={$repoStore.defaultBranch ?? "main"}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}

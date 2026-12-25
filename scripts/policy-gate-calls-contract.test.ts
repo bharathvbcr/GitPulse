@@ -102,6 +102,8 @@ const LIST: Record<string, Row[]> = {
     ["cmd_create_orphan_branch", "guard", 1, "own", "git switch --orphan."],
     ["cmd_create_tag", "guard", 1, "own", "git tag."],
     ["cmd_delete_tag", "guard", 1, "own", "git tag -d."],
+    ["cmd_push_tag", "guard", 1, "own", "git push of one tag."],
+    ["cmd_delete_remote_tag", "guard", 1, "own", "git push --delete of one tag."],
     ["cmd_publish_release", "guard", 2, "own", "git tag, then git push of that tag."],
   ],
   "commands/remote.rs": [

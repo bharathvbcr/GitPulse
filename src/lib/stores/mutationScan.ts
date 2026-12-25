@@ -38,6 +38,8 @@ export const TARGET_ARG_INDEX: Readonly<Record<string, number>> = {
   resetTo: 2,
   createTag: 3,
   deleteTag: 1,
+  pushTag: 2,
+  deleteRemoteTag: 2,
   createFile: 1,
   movePath: 2,
   deletePath: 1,
