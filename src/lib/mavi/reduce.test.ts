@@ -455,6 +455,19 @@ describe("mavi_user attachments", () => {
   });
 });
 
+describe("mavi_model", () => {
+  it("shows the model a running thread was switched to", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_model", model: "opus", at: 1000 }));
+    expect(state.model).toBe("opus");
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "info", text: "Model changed to opus." });
+
+    applyLine(state, JSON.stringify({ type: "mavi_model", model: null, at: 2000 }));
+    expect(state.model).toBeNull();
+    expect(state.items.at(-1)).toMatchObject({ text: "Model changed to the agent's default." });
+  });
+});
+
 describe("mavi_mode", () => {
   it("updates permissionMode and appends an info notice with the mode label", () => {
     const state = emptyThread();

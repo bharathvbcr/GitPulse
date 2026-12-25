@@ -230,6 +230,33 @@ describe("MaviNewThread attachments", () => {
   });
 });
 
+describe("MaviComposer model menu", () => {
+  const html = (props: { model?: string | null; onChangeModel?: (model: string | null) => Promise<void> }) =>
+    render(MaviComposer, {
+      props: {
+        working: false,
+        queue: [],
+        pendingApprovals: 0,
+        onSend: vi.fn(async () => {}),
+        onStop: vi.fn(async () => {}),
+        onUnqueue: vi.fn(),
+        onReviewApproval: vi.fn(),
+        ...props,
+      },
+    }).body;
+
+  it("shows the thread's model, a typed one included, only where the agent can change it", () => {
+    const onChangeModel = vi.fn(async () => {});
+    expect(html({ model: "opus" })).not.toContain("mavi-composer-model");
+    const typed = html({ model: "claude-opus-4-1@20250805", onChangeModel });
+    expect(typed).toMatch(/<option value="claude-opus-4-1@20250805" selected/);
+    expect(typed).toContain('<option value="opus"');
+    expect(html({ model: null, onChangeModel })).toMatch(/<option value="" selected[^>]*>Default model/);
+    // Codex and ACP threads have no live switch.
+    expect(paneSource).toContain("onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}");
+  });
+});
+
 describe("MaviNewThread reasoning effort", () => {
   it("names a chosen effort beside the model, and only for Claude Code", () => {
     const key = maviNewThreadDraftKey(null);

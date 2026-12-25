@@ -305,6 +305,19 @@
         await emit("mavi-status", updated);
         return updated;
       }
+      case "cmd_mavi_set_model": {
+        const prev = sessionStates.get(args?.id);
+        if (!prev || prev.phase === "ended") throw new Error("The agent has ended. Resume the thread, then choose the model.");
+        const now = Date.now();
+        sessionStates.set(args.id, { phase: prev.phase, extra: { ...prev.extra, model: args.model, last_activity_ms: now } });
+        const updated = sessionSummary(args.id);
+        await emit("mavi-event", {
+          id: args.id,
+          entries: [{ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_model", model: args.model, at: now }) }],
+        });
+        await emit("mavi-status", updated);
+        return updated;
+      }
       case "cmd_mavi_send":
         calls.sends.push(args.text); show();
         return 1;

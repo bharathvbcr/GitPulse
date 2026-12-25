@@ -604,6 +604,10 @@ class MaviStore {
         record.mode = summary.mode;
         changed = true;
       }
+      if (summary.phase !== "ended" && !record.backend && record.model !== summary.model) {
+        record.model = summary.model;
+        changed = true;
+      }
       if (this.isShown(record.key)) {
         record.seenAt = Date.now();
         changed = true;
@@ -1191,12 +1195,8 @@ class MaviStore {
     if (record.mode === mode && (!live || summary?.mode === mode)) return;
     if (live && record.sessionId) {
       const updated = await maviClient.setMode(record.sessionId, mode, acknowledged);
-      const existing = this.summaries[updated.id];
-      if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {
-        this.summaries[updated.id] = updated;
-      }
-      const current = this.record(key);
-      if (current && current.sessionId === updated.id && this.summaries[updated.id]?.phase !== "ended") {
+      const current = this.#takeSwitched(key, updated);
+      if (current) {
         current.mode = updated.mode;
         this.#persist();
       }
@@ -1204,6 +1204,40 @@ class MaviStore {
     }
     record.mode = mode;
     this.#persist();
+  }
+
+  /** Changes a Claude Code thread's model; `null` is the agent's own default. */
+  async setModel(key: string, model: string | null): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    const summary = this.summaryOf(record);
+    const live = Boolean(record.sessionId && summary && summary.phase !== "ended");
+    if (record.model === model && (!live || summary?.model === model)) return;
+    if (live && record.sessionId) {
+      const updated = await maviClient.setModel(record.sessionId, model);
+      const current = this.#takeSwitched(key, updated);
+      if (current) {
+        current.model = updated.model;
+        this.#persist();
+      }
+      return;
+    }
+    record.model = model;
+    this.#persist();
+  }
+
+  /**
+   * Keeps the summary a live switch answered with, unless a newer one or the
+   * thread's end came first. Returns the record while it still runs that
+   * session.
+   */
+  #takeSwitched(key: string, updated: MaviSummary): ThreadRecord | undefined {
+    const existing = this.summaries[updated.id];
+    if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {
+      this.summaries[updated.id] = updated;
+    }
+    const current = this.record(key);
+    return current && current.sessionId === updated.id && this.summaries[updated.id]?.phase !== "ended" ? current : undefined;
   }
 
   async interrupt(key: string): Promise<void> {

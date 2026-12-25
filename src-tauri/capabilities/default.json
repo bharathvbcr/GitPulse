@@ -345,6 +345,7 @@
     "allow-cmd-mavi-pick-files",
     "allow-cmd-mavi-send",
     "allow-cmd-mavi-set-mode",
+    "allow-cmd-mavi-set-model",
     "allow-cmd-mavi-ssh-hosts",
     "allow-cmd-mavi-ssh-probe",
     "allow-cmd-mavi-start",

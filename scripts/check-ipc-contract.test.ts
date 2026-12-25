@@ -489,7 +489,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 571 with cmd_init_repo, cmd_default_clone_dir and cmd_preview_clone_destination.
     // 572 with cmd_bisect_start.
     // 573 with cmd_commit_template.
-    expect(found.size).toBe(573);
+    // 574 with cmd_mavi_set_model (a running thread's model).
+    expect(found.size).toBe(574);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
@@ -547,6 +548,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     }
     expect(found.has("cmd_mavi_start")).toBe(true);
     expect(found.has("cmd_mavi_set_mode")).toBe(true);
+    expect(found.has("cmd_mavi_set_model")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {

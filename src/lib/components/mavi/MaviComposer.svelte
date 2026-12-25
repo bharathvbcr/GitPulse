@@ -24,6 +24,7 @@
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
+  import { HANDOFF_MODEL_CHOICES } from "../../terminal/agentDefaults";
   import { describeError } from "../../ui/copy/describeFailure";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
@@ -64,6 +65,8 @@
     mode = "ask",
     remote = false,
     onChangeMode,
+    model = null,
+    onChangeModel,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
     textSize = "md",
@@ -97,6 +100,10 @@
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
+    /** The thread's model; `null` is the agent's own default. */
+    model?: string | null;
+    /** Given only for an agent that can change model while running. */
+    onChangeModel?: (model: string | null) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
@@ -123,6 +130,14 @@
   let error = $state<string | null>(null);
   let sending = $state(false);
   let changingMode = $state(false);
+  let changingModel = $state(false);
+  // Justified: read once, as the draft is, so a model typed at start stays
+  // pickable after a switch away from it.
+  // svelte-ignore state_referenced_locally
+  const startModel = model;
+  let modelChoices = $derived([
+    ...new Set([...(HANDOFF_MODEL_CHOICES.claude?.model ?? []), ...[startModel, model].filter((m) => m !== null)]),
+  ]);
   let field: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
   let dragDepth = 0;
@@ -477,6 +492,21 @@
     }
   }
 
+  async function handleChangeModel(select: HTMLSelectElement) {
+    if (!onChangeModel || changingModel) return;
+    changingModel = true;
+    error = null;
+    try {
+      await onChangeModel(select.value || null);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      // What the agent runs now, which a refusal left as it was.
+      select.value = model ?? "";
+      changingModel = false;
+    }
+  }
+
   function onKeydown(event: KeyboardEvent) {
     // keyCode 229 is the Enter that confirms an IME composition in WebKit.
     if (event.isComposing || event.keyCode === 229) return;
@@ -678,6 +708,23 @@
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}
             />
+          {/if}
+          {#if onChangeModel}
+            <select
+              class="gp-select text-meta min-w-0 max-w-36"
+              data-size="sm"
+              data-testid="mavi-composer-model"
+              aria-label="Model"
+              title="The model this thread uses from its next request on"
+              value={model ?? ""}
+              disabled={disabled || changingModel}
+              onchange={(event) => void handleChangeModel(event.currentTarget)}
+            >
+              <option value="">Default model</option>
+              {#each modelChoices as choice (choice)}
+                <option value={choice}>{choice}</option>
+              {/each}
+            </select>
           {/if}
           <div class="flex items-center gap-0.5 shrink-0">
             <button

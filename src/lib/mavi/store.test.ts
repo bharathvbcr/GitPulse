@@ -33,6 +33,8 @@ const host = vi.hoisted(() => {
     modes: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
+    setModels: [] as { id: string; model: string | null }[],
+    setModelError: null as Error | null,
   };
   return state;
 });
@@ -85,6 +87,11 @@ vi.mock("./client", () => ({
       host.setModes.push({ id, mode, acknowledged });
       host.modes.set(id, mode);
       return summary(id, { mode, phase: "idle" });
+    }),
+    setModel: vi.fn(async (id: string, model: string | null) => {
+      if (host.setModelError) throw host.setModelError;
+      host.setModels.push({ id, model });
+      return summary(id, { model, phase: "idle" });
     }),
     interrupt: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
@@ -163,6 +170,8 @@ beforeEach(() => {
   host.sendError = null;
   host.modes.clear();
   host.setModes = [];
+  host.setModels = [];
+  host.setModelError = null;
   host.setModeError = null;
 });
 
@@ -792,6 +801,40 @@ describe("maviStore", () => {
 
     await store.resume(key);
     expect(host.started.at(-1)).toMatchObject({ mode: "inspect", resume: "c-9" });
+  });
+
+  it("switches a running thread's model, keeps it for the next start, and leaves it on a refusal", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const saved = () => JSON.parse(storage.getItem(THREADS_STORAGE_KEY)!)[0].model;
+
+    await store.setModel(key, null);
+    expect(host.setModels).toEqual([]);
+
+    await store.setModel(key, "opus");
+    expect(host.setModels).toEqual([{ id: "s1", model: "opus" }]);
+    expect(store.summaries.s1?.model).toBe("opus");
+    expect(saved()).toBe("opus");
+
+    host.setModelError = new Error("No such model");
+    await expect(store.setModel(key, "sonnet")).rejects.toThrow("No such model");
+    expect(store.record(key)?.model).toBe("opus");
+    host.setModelError = null;
+
+    // A change the host confirmed late arrives as a status.
+    host.status!(summary("s1", { phase: "idle", model: "haiku" }));
+    expect(saved()).toBe("haiku");
+
+    // The next agent starts with it, and an ended thread asks no agent.
+    host.status!(summary("s1", { phase: "ended", model: "haiku", conversation_id: "c-9" }));
+    await store.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ model: "haiku", resume: "c-9" });
+    host.status!(summary("s2", { phase: "ended", model: "haiku", conversation_id: "c-9" }));
+    const asked = host.setModels.length;
+    await store.setModel(key, null);
+    expect(host.setModels).toHaveLength(asked);
+    expect(saved()).toBeNull();
   });
 
   it("preserves pre-resume mode across ended summaries, ignores stale setMode replies, reconciles mismatched live modes, and normalizes unknown stored modes", async () => {

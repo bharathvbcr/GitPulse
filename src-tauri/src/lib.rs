@@ -957,6 +957,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_answer,
             mavi::cmd_mavi_interrupt,
             mavi::cmd_mavi_set_mode,
+            mavi::cmd_mavi_set_model,
             mavi::cmd_mavi_stop,
             mavi::cmd_mavi_list,
             mavi::cmd_mavi_events,

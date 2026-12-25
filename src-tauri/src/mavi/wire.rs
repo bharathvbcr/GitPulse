@@ -1033,6 +1033,17 @@ pub(crate) fn set_permission_mode(request_id: &str, mode: &str) -> String {
     .to_string()
 }
 
+/// A live model update sent over the control channel. A null model is the
+/// agent's own default.
+pub(crate) fn set_model(request_id: &str, model: Option<&str>) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "set_model", "model": model }
+    })
+    .to_string()
+}
+
 /// How the person answered a permission request.
 ///
 /// There is no "allow for the rest of the session": the rules Claude Code

@@ -741,6 +741,18 @@ function onMavi(state: ThreadState, line: Json): void {
       });
       break;
     }
+    case "mavi_model": {
+      const model = str(line.model) ?? null;
+      state.model = model;
+      push(state, {
+        kind: "notice",
+        id: `model:${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: model ? `Model changed to ${model}.` : "Model changed to the agent's default.",
+      });
+      break;
+    }
     case "mavi_interrupt":
       for (const item of state.items) {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";

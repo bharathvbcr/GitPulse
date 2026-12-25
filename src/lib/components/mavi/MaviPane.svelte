@@ -880,6 +880,8 @@
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            model={record.model}
+            onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
