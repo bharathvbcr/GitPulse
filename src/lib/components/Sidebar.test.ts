@@ -9,6 +9,9 @@ import { render } from "svelte/server";
 import type { RepoState } from "../stores/repoStore";
 import Sidebar, { workingTreeSegments } from "./Sidebar.svelte";
 import { functionBody } from "../stores/sourceScan";
+import { slotRegistry } from "../ui/slotRegistry";
+import { preloadMountForTests } from "./LazyMount.svelte";
+import { loadSlotHost } from "./lazyLoaders";
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
 
 const mockRepo = vi.hoisted(() => ({
@@ -712,5 +715,22 @@ describe("Sidebar repoStatusViewState guards", () => {
     const { body } = render(Sidebar);
     expect(body).toContain("No staged changes");
     expect(body).toContain("Working tree clean");
+  });
+});
+
+describe("Sidebar footer slot", () => {
+  afterEach(() => slotRegistry.clear());
+
+  it("draws what a mod puts in sidebar:footer, and only that", async () => {
+    await preloadMountForTests(loadSlotHost);
+    expect(render(Sidebar).body).not.toContain('data-waylode-slot-host="sidebar:footer"');
+    slotRegistry.replaceAll([
+      { id: "m:a", modId: "m", slot: "sidebar:footer", node: { kind: "text", text: "Footer note" } },
+      { id: "m:b", modId: "m", slot: "statusbar:left", node: { kind: "text", text: "Bar note" } },
+    ]);
+    const { body } = render(Sidebar);
+    expect(body).toContain('data-waylode-slot-host="sidebar:footer"');
+    expect(body).toContain("Footer note");
+    expect(body).not.toContain("Bar note");
   });
 });

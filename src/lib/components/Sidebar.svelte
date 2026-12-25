@@ -60,7 +60,7 @@
   import VirtualList from "./VirtualList.svelte";
   import LazyMount from "./LazyMount.svelte";
   import LazyView from "./LazyView.svelte";
-  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadSidebarFileMenu, loadSidebarPushMenu, loadWorktreesPanel } from "./lazyLoaders";
+  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadSidebarFileMenu, loadSidebarPushMenu, loadSlotHost, loadWorktreesPanel } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
@@ -1140,6 +1140,11 @@
         {/if}
       </div>
     {/if}
+
+    <!-- Mod contributions; takes no room while no mod shows anything here. -->
+    <div class="hidden shrink-0 overflow-hidden px-3 py-1.5 has-[[data-waylode-slot-host]]:flex" data-testid="sidebar-footer-slot">
+      <LazyMount load={loadSlotHost} name="Sidebar footer slots" props={{ slot: "sidebar:footer" }} />
+    </div>
 {/snippet}
 
 {#snippet statusNotice(section: "staged" | "unstaged")}

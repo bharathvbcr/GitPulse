@@ -98,6 +98,21 @@ describe("tools configuration", () => {
   });
 });
 
+describe("slot nodes", () => {
+  it("drops a node the bar cannot draw and keeps the ones beside it", async () => {
+    const bad = [null, "text", {}, { kind: "video" }, { kind: "text" }, { kind: "button", label: "Go" }, { kind: "progress", label: "x" }];
+    const good = [
+      { kind: "badge", text: "3" },
+      { kind: "button", label: "Go", actionId: "view.code" },
+      { kind: "progress", label: "x", value: 1 },
+      { kind: "spacer" },
+    ];
+    state.answer = snapshot("/mods", [...bad, ...good].map((node, i) => ({ id: `s${i}`, slot: "statusbar:left", node })));
+    await modStore.refresh();
+    expect(get(slotRegistry).map((entry) => entry.node)).toEqual(good);
+  });
+});
+
 describe("slot order", () => {
   it("lists contributions by priority, not by the order a mod declared them", async () => {
     const node = { kind: "divider" };
