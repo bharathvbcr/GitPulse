@@ -414,6 +414,24 @@ fn a_push_that_saves_nothing_says_only_what_git_said() {
     assert!(super::tip(dir.path()).unwrap().is_none());
 }
 
+/// Git exits 0 and prints "No local changes to save" for each of these.
+#[test]
+fn a_stash_that_finds_nothing_to_save_is_no_success() {
+    let nothing = "Nothing was stashed. Git found no local changes to save.";
+    let dir = committed(&["a", "b"]);
+    let root = dir.path();
+    assert_eq!(push(root, false, &[]).unwrap_err(), nothing);
+
+    write(root, "b", "edited\n");
+    assert_eq!(push(root, false, &["a"]).unwrap_err(), nothing);
+    assert!(super::tip(root).unwrap().is_none());
+
+    // The same words as a message, on an entry that was made.
+    let message = Some("No local changes to save");
+    GitWriter::stash_save(root.to_str().unwrap(), message).unwrap();
+    assert!(super::tip(root).unwrap().is_some());
+}
+
 /// A whole-tree push is refused for a marked file. A selection is not, and
 /// neither is a skip-worktree mark.
 #[test]

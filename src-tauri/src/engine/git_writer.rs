@@ -20,7 +20,7 @@ use crate::engine::process::{
 use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
 use crate::engine::remote_error::explain as explain_remote_failure;
 use crate::engine::repo_op::OperationKind;
-use crate::engine::stash::PushError;
+use crate::engine::stash::{Made, PushError};
 use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::{CommandError, IpcErrorKind};
@@ -5701,8 +5701,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let pushed = if options.staged_only {
             crate::engine::stash::push_staged(&repo, &args, staged_message(message))
         } else {
-            crate::engine::stash::push(&repo, &args, &options.paths, message)
-                .map(|(printed, _)| printed)
+            crate::engine::stash::push(&repo, &args, &options.paths, message).and_then(
+                |(printed, made)| {
+                    // Git calls this a success. Its words alone could be the
+                    // person's own message, on an entry that was made.
+                    let nothing = printed.trim() == "No local changes to save";
+                    if made == Made::Nothing && nothing {
+                        return Err(PushError::Refused(
+                            "Git found no local changes to save.".into(),
+                        ));
+                    }
+                    Ok(printed)
+                },
+            )
         };
         match pushed {
             Ok(printed) => Ok(printed),
