@@ -681,9 +681,7 @@ fn write_trailer_sessions(
         return Ok(report);
     }
     let repo_lock = crate::engine::git_writer::repo_mutation_lock(repo);
-    let _guard = repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = repo_lock.lock()?;
     for _ in 0..2 {
         let tip = session_notes_tip(repo)?;
         if let Some(written) = add_trailer_notes(repo, tip.as_deref(), found)? {

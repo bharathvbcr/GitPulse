@@ -140,11 +140,12 @@ pub(super) fn rank(location: SecretLocation) -> u8 {
     match location {
         SecretLocation::GitMetadata => 0,
         SecretLocation::Tracked => 1,
-        SecretLocation::Unknown => 2,
-        SecretLocation::Untracked => 3,
-        SecretLocation::NestedRepo => 4,
-        SecretLocation::Ignored => 5,
-        SecretLocation::Outside => 6,
+        SecretLocation::History => 2,
+        SecretLocation::Unknown => 3,
+        SecretLocation::Untracked => 4,
+        SecretLocation::NestedRepo => 5,
+        SecretLocation::Ignored => 6,
+        SecretLocation::Outside => 7,
     }
 }
 
@@ -334,5 +335,7 @@ pub(crate) fn assemble(
         skipped_total: 0,
         skipped: Vec::new(),
         second_opinion: SecondOpinion::NotRun,
+        history_scanned: false,
+        commits_scanned: 0,
     }
 }

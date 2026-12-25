@@ -5,6 +5,8 @@ use super::*;
 use crate::graph::{MainlineHint, RefKind};
 use crate::ipc_error::CommandError;
 use crate::procguard::LockedSpawn;
+use crate::stack::StackTreeEngine;
+use std::collections::HashMap;
 
 /// `git init` + one commit, plus an untracked file on disk.
 fn repo_with_tracked_and_untracked() -> tempfile::TempDir {
@@ -210,7 +212,7 @@ fn restore_readme_confirmed(root: &str, commit: &str) -> Result<(), crate::ipc_e
 }
 
 fn confirm_discard(root: &str) -> Vec<crate::engine::discard::ShownFile> {
-    tauri::async_runtime::block_on(cmd_preview_discard(root.to_string(), false))
+    tauri::async_runtime::block_on(cmd_preview_discard(root.to_string(), false, None))
         .unwrap()
         .files
         .into_iter()
@@ -254,6 +256,70 @@ fn discarding_a_folder_stashes_its_files_instead_of_cleaning_them() {
     assert!(dir.path().join("fresh.txt").exists());
     let stashes = crate::engine::stash::list(&root).unwrap();
     assert_eq!(stashes.entries.len(), 1);
+}
+
+/// The way one file is discarded: listed on its own, saved to a stash entry,
+/// and put back by popping that entry.
+#[test]
+fn one_file_is_discarded_into_a_stash_entry_and_popping_it_undoes_that() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let new = std::fs::read(dir.path().join("fresh.txt")).unwrap();
+    std::fs::write(dir.path().join("README.md"), "# edited\n").unwrap();
+    let plan = tauri::async_runtime::block_on(cmd_preview_discard(
+        root.clone(),
+        false,
+        Some("fresh.txt".to_string()),
+    ))
+    .unwrap();
+    let shown = plan
+        .files
+        .into_iter()
+        .map(|file| crate::engine::discard::ShownFile {
+            path: file.path,
+            token: file.token,
+        })
+        .collect();
+    let done = tauri::async_runtime::block_on(cmd_discard_changes_batch(root.clone(), shown))
+        .unwrap()
+        .output;
+    assert_eq!((done.discarded, done.new_files), (1, 1));
+    assert!(!dir.path().join("fresh.txt").exists());
+
+    tauri::async_runtime::block_on(cmd_stash_action(
+        root.clone(),
+        crate::engine::stash::StashAction::Pop,
+        0,
+        done.stash_oid.unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(std::fs::read(dir.path().join("fresh.txt")).unwrap(), new);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# edited\n"
+    );
+    assert!(crate::engine::stash::list(&root)
+        .unwrap()
+        .entries
+        .is_empty());
+}
+
+#[test]
+fn adding_to_gitignore_hides_the_file_and_says_when_nothing_was_added() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let add = |pattern: &str| {
+        tauri::async_runtime::block_on(cmd_add_to_gitignore(root.clone(), pattern.to_string()))
+    };
+    assert!(add("/fresh.txt").unwrap().output);
+    assert!(!add("/fresh.txt").unwrap().output);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        "/fresh.txt\n"
+    );
+    assert!(confirm_discard(&root)
+        .iter()
+        .all(|file| file.path != "fresh.txt"));
 }
 
 #[test]
@@ -749,10 +815,9 @@ fn run_git(cwd: &std::path::Path, args: &[&str]) {
     );
 }
 
-/// The planned sequence for pick+squash on a branch mirrors
-/// execute_rebase_sequence exactly: detach onto the base, replay the
-/// steps (squash picks -n and amends --no-edit), then move the branch
-/// and check it back out. The rollback pair is gated proactively.
+/// The planned sequence for pick+squash on a branch: the one rebase that
+/// runs, then what git does inside it. Each commit is picked (squash picks -n
+/// and amends --no-edit) and the branch is moved.
 #[test]
 fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
     let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
@@ -771,32 +836,21 @@ fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
     assert_eq!(
         planned,
         vec![
-            vec!["git", "checkout", "--detach", &base],
+            vec!["git", "rebase", "-i", "--no-ff", &base],
             vec!["git", "cherry-pick", &c_a],
             vec!["git", "cherry-pick", "-n", &c_b],
             vec!["git", "commit", "--amend", "--no-edit"],
-            vec!["git", "cherry-pick", "--abort"],
-            vec!["git", "checkout", "-f", "main"],
             vec!["git", "branch", "-f", "main", "HEAD"],
-            vec!["git", "checkout", "main"],
         ]
     );
 }
 
-/// Detached sessions have no branch to fast-forward: the restore target
-/// is the detached HEAD oid and there is no branch -f / checkout tail.
+/// Detached sessions have no branch to move, so the plan ends with the steps.
+/// An `edit` is a pick as far as the gate is concerned.
 #[test]
-fn rebase_planned_commands_detached_session_restores_to_head_oid() {
+fn rebase_planned_commands_detached_session_moves_no_branch() {
     let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
     let path = dir.path().to_str().unwrap();
-    let head = {
-        let output = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(dir.path())
-            .output_locked()
-            .unwrap();
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
-    };
     let detached = std::process::Command::new("git")
         .args(["checkout", "-q", "--detach"])
         .current_dir(dir.path())
@@ -813,7 +867,7 @@ fn rebase_planned_commands_detached_session_restores_to_head_oid() {
         &[
             RebaseStep {
                 commit_id: c_a.clone(),
-                action: crate::engine::git_writer::RebaseActionKind::Pick,
+                action: crate::engine::git_writer::RebaseActionKind::Edit,
             },
             RebaseStep {
                 commit_id: c_b.clone(),
@@ -826,12 +880,10 @@ fn rebase_planned_commands_detached_session_restores_to_head_oid() {
     assert_eq!(
         planned,
         vec![
-            vec!["git", "checkout", "--detach", &base],
+            vec!["git", "rebase", "-i", "--no-ff", &base],
             vec!["git", "cherry-pick", &c_a],
             vec!["git", "cherry-pick", "-n", &c_b],
             vec!["git", "commit", "--amend", "--no-edit"],
-            vec!["git", "cherry-pick", "--abort"],
-            vec!["git", "checkout", "-f", &head],
         ]
     );
 }
@@ -937,6 +989,10 @@ fn rebase_planned_commands_with_update_refs_gates_stacked_branch_moves() {
             .iter()
             .any(|cmd| cmd == &["git", "branch", "-f", "stack/part1", "HEAD"]),
         "update_refs=true must plan git branch -f for stacked branches: {planned_on:?}"
+    );
+    assert_eq!(
+        planned_on[0],
+        ["git", "rebase", "-i", "--no-ff", "--update-refs", &base]
     );
 }
 

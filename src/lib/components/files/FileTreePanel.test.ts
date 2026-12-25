@@ -73,11 +73,11 @@ describe("FileTreePanel source contracts", () => {
   });
 
   it("discards against the repository it asked about, and keeps every index outcome", () => {
+    // discardFlow.test.ts drives the target held across the question and the outcome.
     const discard = functionBody(source, "discardFile");
-    expect(discard.indexOf("repoStore.captureTarget()")).toBeGreaterThan(-1);
-    expect(discard.indexOf("repoStore.captureTarget()")).toBeLessThan(discard.indexOf("await askConfirm("));
-    expect(discard).toContain("repoStore.discardChanges(path, target)");
-    expect(discard).toContain("reportFailure(");
+    expect(discard).toContain("await runFileDiscard({");
+    expect(discard).toContain("store: repoStore,");
+    expect(discard).not.toContain("discardChanges(");
     expect(functionBody(source, "stageFile")).toContain("return await repoStore.stageFile(path);");
     expect(functionBody(source, "unstageFile")).toContain("return await repoStore.unstageFile(path);");
   });
@@ -324,7 +324,8 @@ describe("FileTreePanel source contracts", () => {
       const body = functionBody(source, name);
       const guard = body.indexOf("if (isOverrideRepo) return;");
       expect(guard, name).toBeGreaterThan(-1);
-      expect(guard, name).toBeLessThan(body.indexOf("repoStore."));
+      expect(body, name).toContain("repoStore");
+      expect(guard, name).toBeLessThan(body.indexOf("repoStore"));
     }
   });
 

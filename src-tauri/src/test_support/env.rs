@@ -507,6 +507,7 @@ pub(crate) mod hermetic {
         // prefers: a test would otherwise resolve to whatever their shell names.
         "VISUAL",
         "EDITOR",
+        "GIT_EDITOR",
         // Names an external verifier whose verdict is added to every companion
         // check, so a developer's own build could fail or stall those tests.
         "DC_COMPAT_BINARY",

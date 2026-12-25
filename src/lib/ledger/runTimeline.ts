@@ -122,6 +122,13 @@ export interface TokenTotals {
   total: number;
   /** Responses counted. */
   responses: number;
+  /**
+   * Input plus cached tokens of the agent's own newest response alone: what
+   * its context window held on the latest turn, where the counts above are
+   * cumulative. A subagent's responses fill another window, so they are
+   * skipped; 0 when only subagents have answered.
+   */
+  lastTurnContextTokens?: number;
 }
 
 export interface RunTimeline {
@@ -395,6 +402,10 @@ export function projectRunTimeline(
   let cacheRead = 0;
   let cacheCreation = 0;
   let responses = 0;
+  let ownTurnSeen = false;
+  let lastTurnAtMs: number | null = null;
+  let lastTurnId = Number.NEGATIVE_INFINITY;
+  let lastTurnContextTokens = 0;
   let last: number | null = null;
   const touch = (at: number | null) => {
     if (at !== null && (last === null || at > last)) last = at;
@@ -430,8 +441,21 @@ export function projectRunTimeline(
         output += parts[1] as number;
         cacheRead += parts[2] as number;
         cacheCreation += parts[3] as number;
+        const usageAtMs = finiteTime(row);
+        // Rows arrive in no fixed order, so the newest is picked by time, then id.
+        const newest =
+          !ownTurnSeen ||
+          (usageAtMs !== null && (lastTurnAtMs === null || usageAtMs > lastTurnAtMs)) ||
+          (usageAtMs === lastTurnAtMs && row.id >= lastTurnId);
+        // A subagent's rows are filed under its parent's session.
+        if (newest && typeof detail?.subagent_id !== "string") {
+          ownTurnSeen = true;
+          lastTurnAtMs = usageAtMs;
+          lastTurnId = row.id;
+          lastTurnContextTokens = (parts[0] as number) + (parts[2] as number) + (parts[3] as number);
+        }
         responses += 1;
-        touch(finiteTime(row));
+        touch(usageAtMs);
         break;
       }
       default:
@@ -459,6 +483,7 @@ export function projectRunTimeline(
             cacheCreation,
             total: input + output + cacheRead + cacheCreation,
             responses,
+            lastTurnContextTokens,
           },
     lastActivityMs: last,
     capped: rows.length >= rowLimit,

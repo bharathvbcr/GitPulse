@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { invoke } from "../ipc/invoke";
+import { harnessStore, type Guarded } from "../stores/harnessStore";
 import type { ChannelFactory, PtyBus } from "../terminal/ptyBus";
 import { ptyBus } from "../terminal/ptyBus.tauri";
 import { rememberRunnerSession } from "../terminal/runnerSessions";
@@ -106,6 +107,27 @@ export interface ReviewedFile {
   new_mode: string;
 }
 
+/** Where brought-back work looks like it holds a secret; `line` is null when the file's name is the finding. */
+export interface RunnerSecretFinding {
+  path: string;
+  line: number | null;
+  reason: string;
+}
+
+/** Brought-back work that was neither accepted nor discarded yet. */
+export interface RunnerQuarantineEntry {
+  id: string;
+  lane: string;
+  quarantine_ref: string;
+  tip_oid: string;
+}
+
+export interface RunnerQuarantineAccepted {
+  branch: string;
+  after_oid: string;
+  created: boolean;
+}
+
 export interface SnapshotReview {
   id: string;
   lane: string;
@@ -115,6 +137,11 @@ export interface SnapshotReview {
   files: ReviewedFile[];
   files_total: number;
   files_truncated: boolean;
+  diff: string;
+  diff_truncated: boolean;
+  secrets: RunnerSecretFinding[];
+  secrets_scan_incomplete: string | null;
+  diverged: boolean;
 }
 
 export interface CloudVmView {
@@ -127,6 +154,7 @@ export interface CloudVmView {
   size: string | null;
   hourly_cost_cents: number;
   hourly_cost_usd: string;
+  reserved_cents: number;
   idle_destroy_after_s: number;
   live_sessions: number;
   not_brought_back: number;
@@ -138,6 +166,7 @@ export interface ProvisionBudgetView {
   monthly_cap_cents: number;
   current_spend_cents: number;
   remaining_cents: number;
+  period_ym: string;
   vms: CloudVmView[];
 }
 
@@ -148,6 +177,9 @@ export interface TeardownOutcome {
   detail: string;
 }
 
+/** Maximum VM lifetimes the panel offers, in hours. */
+export const VM_LIFETIME_HOURS = [2, 4, 8, 12, 24] as const;
+
 export interface ProvisionRequest {
   alias: string;
   label: string;
@@ -156,6 +188,7 @@ export interface ProvisionRequest {
   region: string;
   idle_destroy_after_s: number;
   estimated_hourly_cents: number;
+  max_lifetime_s?: number | null;
 }
 
 export interface CloudVmsConfigInput {
@@ -199,15 +232,59 @@ export interface CloudVmsConfigView {
   oci_runtime?: string;
 }
 
-/** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */
+/** The plain public-key types a host CA may be, as `hostkey.rs` `CA_KEY_TYPES` lists them. */
+const CA_KEY_TYPES = new Set([
+  "ssh-ed25519",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "ssh-rsa",
+]);
+
+function isPlainHostKeyType(kind: string | undefined): boolean {
+  return Boolean(kind && (kind.startsWith("ssh-") || kind.startsWith("ecdsa-")) && !kind.includes("-cert-"));
+}
+
+function isBase64Token(token: string | undefined): boolean {
+  return Boolean(token && /^[A-Za-z0-9+/=]+$/.test(token));
+}
+
+/**
+ * Validates an out-of-band pinned SSH host key (`<type> <base64>` or the
+ * `<host> <type> <base64>` form `ssh-keyscan` prints) or a host certificate
+ * authority line (`@cert-authority <host> <type> <base64>`), rejecting
+ * empty/control input. Mirrors `hostkey.rs` (`parse_pasted_key`,
+ * `parse_host_ca`), which has the final say.
+ */
 export function isValidHostPublicKeyFormat(raw: string): boolean {
   const key = raw.trim();
   if (!key || key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) return false;
   const parts = key.split(/\s+/);
-  if (parts.length < 2) return false;
-  const [kind, b64] = parts;
-  if (!kind || (!kind.startsWith("ssh-") && !kind.startsWith("ecdsa-"))) return false;
-  return Boolean(b64 && /^[A-Za-z0-9+/=]+$/.test(b64));
+  if (parts[0] === "@cert-authority") {
+    if (key.length > 2048 || parts.length < 4) return false;
+    const [, pattern, kind, b64] = parts;
+    if (!pattern || /[,!*?|]/.test(pattern)) return false;
+    return Boolean(kind && CA_KEY_TYPES.has(kind)) && isBase64Token(b64);
+  }
+  if (isPlainHostKeyType(parts[0])) return isBase64Token(parts[1]);
+  return isPlainHostKeyType(parts[1]) && isBase64Token(parts[2]);
+}
+
+/**
+ * Splits the Runners panel host-key field into `addRunner`'s `hostPublicKey`
+ * and `hostCaLine` arguments: an `@cert-authority` line is a host CA, anything
+ * else a host key.
+ */
+export function routeAddRunnerHostKey(raw: string): {
+  hostPublicKey: string | null;
+  hostCaLine: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { hostPublicKey: null, hostCaLine: null };
+  if (trimmed.split(/\s+/)[0] === "@cert-authority") {
+    return { hostPublicKey: null, hostCaLine: trimmed };
+  }
+  return { hostPublicKey: trimmed, hostCaLine: null };
 }
 
 export function formatCentsUsd(cents: number): string {
@@ -480,6 +557,34 @@ export function bringBackRunnerSession(sessionId: string): Promise<SnapshotRevie
   return invoke<SnapshotReview>("cmd_runner_bring_back", { sessionId });
 }
 
+export function listRunnerQuarantine(repoPath: string): Promise<RunnerQuarantineEntry[]> {
+  return invoke<RunnerQuarantineEntry[]>("cmd_runner_quarantine_list", { repoPath });
+}
+
+export function reviewRunnerQuarantine(repoPath: string, id: string): Promise<SnapshotReview> {
+  return invoke<SnapshotReview>("cmd_runner_quarantine_review", { repoPath, id });
+}
+
+/** Puts `branch` at the work, after a system dialog. Records the gate verdict once. */
+export async function acceptRunnerQuarantine(
+  repoPath: string,
+  id: string,
+  branch: string,
+): Promise<RunnerQuarantineAccepted> {
+  const result = await invoke<Guarded<RunnerQuarantineAccepted>>("cmd_runner_quarantine_accept", {
+    repoPath,
+    id,
+    branch,
+  });
+  harnessStore.recordVerdict(result.policy, repoPath);
+  return result.output;
+}
+
+/** Deletes the work from quarantine, after a system dialog. */
+export function discardRunnerQuarantine(repoPath: string, id: string): Promise<void> {
+  return invoke<void>("cmd_runner_quarantine_reject", { repoPath, id });
+}
+
 export function cleanupRunnerSession(sessionId: string): Promise<void> {
   return invoke<void>("cmd_runner_cleanup", { sessionId });
 }
@@ -560,6 +665,11 @@ export function truncationNotice(
 ): string | null {
   if (!review.files_truncated) return null;
   return `Showing first ${review.files.length} of ${review.files_total} files. Inspect the rest with git diff ${review.merge_base}..${review.quarantine_ref}`;
+}
+
+/** The branch a review offers: the session's name and the commit, so work brought back twice gets two. */
+export function reviewBranchName(review: Pick<SnapshotReview, "lane" | "manifest">): string {
+  return `runner/${review.lane.split("/").pop()}-${review.manifest.tip_oid.slice(0, 8)}`;
 }
 
 export type Parsed = { ok: true; value: number } | { ok: false; error: string };

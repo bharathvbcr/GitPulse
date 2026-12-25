@@ -41,6 +41,24 @@ const store = writable<ReadonlyMap<string, PullRequestRead>>(new Map());
 
 export const pullRequestReads: Readable<ReadonlyMap<string, PullRequestRead>> = { subscribe: store.subscribe };
 
+/** Per repository, when its pull requests were forgotten: a read asked for before then is not recorded. */
+const forgotten = new Map<string, number>();
+
+/**
+ * Another remote was chosen: what was read, and any read still out, is about
+ * another repository, where `#12` is another pull request. A linked worktree
+ * shares the choice, so the caller names each checkout it knows of.
+ */
+export function forgetPullRequests(repoPath: string, at: number = Date.now()): void {
+  forgotten.set(repoPath, at);
+  store.update((current) => {
+    if (!current.has(repoPath)) return current;
+    const next = new Map(current);
+    next.delete(repoPath);
+    return next;
+  });
+}
+
 /**
  * Records a read. `startedAt` is when it was asked for: a forced refresh can
  * overlap the read it replaces, and the older one landing last must not bring
@@ -54,6 +72,7 @@ export function notePullRequests(
 ): void {
   if (!repoPath || !context.available || context.error || context.prs_error) return;
   if (!Array.isArray(context.pull_requests)) return;
+  if (startedAt < (forgotten.get(repoPath) ?? 0)) return;
   store.update((current) => {
     const held = current.get(repoPath);
     if (held && held.startedAt > startedAt) return current;

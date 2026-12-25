@@ -58,7 +58,7 @@ Four on-demand scans of **this repository**. Each must say when it was capped ra
 | Section | Purpose |
 | --- | --- |
 | **Pulse** | Heatmap, rhythm, punch card, LOC trend, commit hygiene, hotspots, bus factor, local DORA, exportable SVG card. Unscanned tiles are an em dash with a reason. |
-| **Coverage** | LCOV, Cobertura, Go cover, Istanbul/NYC JSON, SimpleCov, JaCoCo, Clover (7 formats parsed; a coverage.py `.coverage` database is detected but must be exported). Toolchain hints and failure recovery. |
+| **Coverage** | LCOV, Cobertura, Go cover, Istanbul/NYC JSON, SimpleCov, JaCoCo, Clover, LLVM JSON, Dart VM JSON, ExCoveralls JSON (10 formats parsed; a coverage.py `.coverage` database is detected but must be exported). Toolchain hints and failure recovery. |
 | **Health** | `npm` / `cargo-audit` / `pip-audit` / `govulncheck` / `composer` / `bundler-audit` plus `cargo deny` SARIF and `cargo crev` JSONL supply-chain checks, pinned advisory table columns, Dependabot and code scanning via `gh` when a repository opens, and the **Secrets scan** (in-process; Kingfisher is an optional second opinion on an explicit Rescan; showing Git location and shared-value rows while dropping secret values and context, never reporting partial/incomplete scans as clean). Critical and high findings warn. |
 | **Storage** | Packfiles, loose objects, LFS, submodules, build caches, size history. |
 

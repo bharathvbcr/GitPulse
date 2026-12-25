@@ -50,9 +50,7 @@ const LISTINGS = [
     source: "github/actions.rs",
     struct: "GhWorkflow",
   },
-  // Two functions list pull requests (the app's and the MCP tool's); both must
-  // ask for what the one struct reads.
-  { subcommand: "pr", fn: "list_pull_requests", source: "github/mod.rs", struct: "GhPullRequest" },
+  // The panel's own rows come from GraphQL; pr-timing-contract.test.ts pins those.
   { subcommand: "pr", fn: "list_pull_requests_for_repo", source: "github/mod.rs", struct: "GhPullRequest" },
   { subcommand: "pr", fn: "pr_head_leading_args", source: "github/mod.rs", struct: "GhPullRequestHead" },
   { subcommand: "pr", fn: "pr_view_leading_args", source: "github/mod.rs", struct: "GhPullRequestDetail" },

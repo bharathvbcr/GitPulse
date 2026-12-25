@@ -21,6 +21,7 @@ import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import type { ReviewCommentSide } from "../diff/reviewComments";
 import type { MaviModeId } from "../mavi/client";
 import { movedPathKey } from "../repos/pathKey";
+import { isEffortLevel, type EffortLevel } from "../terminal/agentDefaults";
 import type { MaviAttachmentDraft, MaviAttachmentKind } from "../mavi/types";
 
 export {
@@ -57,6 +58,7 @@ export interface MaviNewThreadDraft {
   readonly newWorktree: boolean;
   readonly agent?: "claude" | "agy";
   readonly model?: string;
+  readonly effort?: EffortLevel;
   readonly mode?: MaviModeId;
   readonly attachments: readonly MaviAttachmentDraft[];
 }
@@ -254,6 +256,7 @@ function parseDraft(raw: unknown): ComposerDraft | null {
         newWorktree: obj.newWorktree,
         agent: obj.agent === "claude" || obj.agent === "agy" ? obj.agent : undefined,
         model: typeof obj.model === "string" ? obj.model : undefined,
+        effort: isEffortLevel(obj.effort) ? obj.effort : undefined,
         mode:
           typeof obj.mode === "string" && VALID_MAVI_MODES.has(obj.mode as MaviModeId)
             ? (obj.mode as MaviModeId)

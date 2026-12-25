@@ -11,6 +11,7 @@
   import X from "@lucide/svelte/icons/x";
   import { copyText } from "../desktop/clipboard";
   import TaskAgentPanel from "./TaskAgentPanel.svelte";
+  import TaskHistoryPane from "./TaskHistoryPane.svelte";
   import NativeNotificationSettings from "./NativeNotificationSettings.svelte";
   import TaskManviAssist from "./TaskManviAssist.svelte";
   import TaskVerification from "./TaskVerification.svelte";
@@ -123,7 +124,7 @@
   /**
    * The pane on screen.
    *
-   * A draft has one pane and no strip; saving grows the strip to two and
+   * A draft has one pane and no strip; saving grows the strip to three and
    * leaves the reader on Task. `resolveEditorTab` is what makes that safe —
    * it refuses a pane this sheet does not offer instead of rendering nothing,
    * and sends a merged-away pane to the one that absorbed it.
@@ -1179,6 +1180,10 @@
         onCount={(count) => { workingCount = count; }}
         onAttention={(count) => { askingCount = count; }}
       />
+    </div>
+    <!-- Read when it is opened, not with every task. -->
+    <div class="pane" hidden={tab !== "history"} id={panelId(group, "history")} role="tabpanel" aria-labelledby={tabId(group, "history")}>
+      {#if tab === "history"}<TaskHistoryPane taskId={current.id} revision={current.revision} repositories={known} {workspaces} />{/if}
     </div>
   {/if}
   </div>

@@ -57,6 +57,13 @@ the session in one step. Each repository keeps its own tabs. The tab strip scrol
 horizontally — including with a vertical wheel — and compresses labels once more
 than four tabs are open.
 
+Terminal launchers saved in **Settings → Agents → Custom CLI Launchers** are listed
+after the built-in types: in **New session type**, in **New Split With…** and in the
+status bar's terminal pill. One starts the saved program with exactly the saved
+arguments and environment, at the repository root, with none of the flags Waylode adds
+to its own agents. Under Contained isolation it runs in Waylode's OS sandbox, whatever
+the program is called. Under Container isolation it does not start.
+
 **Find terminal session** searches this repository's tabs. **All terminal sessions**
 searches across repositories and shows each session's repository, launcher, and
 status. **Go to** brings a session on screen wherever it is running, switching
@@ -258,7 +265,9 @@ prompt.
 - **Agent shell execution & opt-in shell reads:** Both MCP callers (`waylode_terminal_exec`, `waylode_terminal_spawn`, `waylode_terminal_list`, `waylode_terminal_wait`, `waylode_terminal_read`, `waylode_terminal_send`, `waylode_terminal_close`, `waylode_terminal_open_file` — legacy `gitpulse_terminal_*` names also accepted) and `waylode-hook term` support caller-scoped standalone multi-shell orchestration as well as in-PTY `WAYLODE_TERMINAL_SESSION` + `WAYLODE_SESSION_TOKEN` (legacy `GITPULSE_*` fallbacks) callers. `waylode_terminal_spawn` accepts optional `model`, `mode` (`inspect`, `ask`, `edit`, `auto_review`, `preapproved` — `bypass` is never selectable over MCP), and `settings` (a repo-relative JSON settings path ≤ 64 KiB for `claude`/`agy`, refusing `permissions.defaultMode: "bypassPermissions"` or `disableAllHooks: true`) for agent children rather than hand-typed shell commands. When a spawned child raises a permission prompt (`permission_prompt` hook report via `note_prompt_notice`, or an `agy` dialog detected off screen), `waylode_terminal_wait` wakes with `matched_reason: "needs_input"` and surfaces `agent_prompt` so the caller can name the tab instead of guessing consent. `waylode_terminal_read` supports up to `1000` lines (`64 KiB`), `offset_lines` paging over `2000`-row scrollback, `grep`, and `last_command_only`. Enabling `allow_agent_shell_reads` in Settings -> Agents grants read-only `list(include_repo_shells=true)` / `wait` / `read` access (`owned: false`) to user `"shell"` tabs while keeping `send`, `close`, and targeted `exec` strictly scoped to caller-spawned shells. Port probing (`cmd_terminal_listening_ports`) excludes ports opened directly by an agent CLI (`agy`, `claude`, `codex`, `grok`, `manvi`), while stopping agent ownership at interactive/command shells (`SHELL_PROCESS_NAMES`) so dev servers started by an agent's shell tool remain visible.
 
 Holding the new/close shortcut does not repeatedly create or terminate shells.
-IME composition and the shell's ordinary Ctrl+F binding are preserved.
+IME composition and the shell's ordinary Ctrl+F binding are preserved. On Windows
+and Linux so are Ctrl+R and Ctrl+O; outside a terminal those three search, refresh
+and open a repository.
 
 ## Browser sessions
 

@@ -350,6 +350,7 @@ function isDocument(value: unknown): value is ConflictDocument {
     if (!isRecord(chunk) || segment.Normal !== undefined || chunk.chunk_index !== chunks++ || !isChoice(chunk.resolution)
       || typeof chunk.ours_content !== "string" || typeof chunk.theirs_content !== "string" || typeof chunk.ours_label !== "string" || typeof chunk.theirs_label !== "string"
       || !(chunk.base_content === null || chunk.base_content === undefined || typeof chunk.base_content === "string")
+      || !(chunk.stage_base === null || chunk.stage_base === undefined || typeof chunk.stage_base === "string")
       || !Number.isInteger(chunk.start_line) || !Number.isInteger(chunk.end_line) || typeof chunk.local_crlf !== "boolean"
       || !Array.isArray(chunk.ours_crlf) || !chunk.ours_crlf.every(flag => typeof flag === "boolean")
       || !Array.isArray(chunk.theirs_crlf) || !chunk.theirs_crlf.every(flag => typeof flag === "boolean")
@@ -392,7 +393,7 @@ function snapshotSize(snapshot: ConflictSnapshot): number {
     + (doc ? doc.normal_crlf_flags.reduce((size, flags) => size + flags.length + 16, 0)
       + doc.segments.reduce((size, segment) => {
         const chunk = segment.Conflict;
-        return size + (chunk ? chunk.ours_content.length + chunk.theirs_content.length + (chunk.base_content?.length ?? 0) + chunk.ours_label.length + chunk.theirs_label.length
+        return size + (chunk ? chunk.ours_content.length + chunk.theirs_content.length + (chunk.base_content?.length ?? 0) + (chunk.stage_base?.length ?? 0) + chunk.ours_label.length + chunk.theirs_label.length
           + chunk.ours_crlf.length + chunk.theirs_crlf.length + (chunk.base_crlf?.length ?? 0) + 256 : (segment.Normal?.length ?? 0) + 32);
       }, 0) : 0);
 }

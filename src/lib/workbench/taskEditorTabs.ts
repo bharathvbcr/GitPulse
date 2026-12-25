@@ -17,9 +17,10 @@
  * model to improve the wording are one sitting, so they are now one pane, laid
  * out in two columns rather than stacked behind tabs.
  *
- * What is left is the one split that earns a tab: **Agent hands the saved
+ * What is left is the split that earns a tab: **Agent hands the saved
  * revision to something that will act on it.** That is a different decision
- * from writing the task, with its own risk and its own run history.
+ * from writing the task, with its own risk and its own run history. History
+ * only reads: agents rewrite tasks too, and it says what each save changed.
  *
  * One rule survives the merge: **a draft is never tabbed.** A reader creating a
  * task has one thing to say and should not have to find the pane to say it in —
@@ -28,7 +29,7 @@
  * renders with no tab strip at all.
  */
 
-export type TaskEditorTab = "task" | "agent";
+export type TaskEditorTab = "task" | "agent" | "history";
 
 export interface TaskEditorTabDescriptor {
   id: TaskEditorTab;
@@ -40,10 +41,12 @@ export interface TaskEditorTabDescriptor {
 export const TASK_TAB_HINT_DRAFT = "What the work is, how it is scheduled, and the model's help with it.";
 export const TASK_TAB_HINT_SAVED = "What the work is and how it is scheduled.";
 export const AGENT_TAB_HINT = "Start coding agents on this saved revision, and follow the ones working on it.";
+export const HISTORY_TAB_HINT = "What each saved revision of this task changed.";
 
 const ALL_SAVED: readonly TaskEditorTabDescriptor[] = Object.freeze([
   { id: "task", label: "Task", hint: TASK_TAB_HINT_SAVED },
   { id: "agent", label: "Agents", hint: AGENT_TAB_HINT },
+  { id: "history", label: "History", hint: HISTORY_TAB_HINT },
 ]);
 
 const DRAFT_TAB: readonly TaskEditorTabDescriptor[] = Object.freeze([
@@ -87,7 +90,7 @@ export function isTaskEditorTab(value: unknown): value is TaskEditorTab {
 /**
  * The pane to show, given what the sheet last had open.
  *
- * Saving a draft grows the strip from one pane to two; the reader stays on
+ * Saving a draft grows the strip from one pane to three; the reader stays on
  * Task rather than being moved. A pane that is no longer offered (Agent on a
  * sheet that was reloaded into a draft) falls back to Task instead of
  * rendering nothing, and so does a pane this build has merged away.
@@ -105,6 +108,7 @@ export function resolveEditorTab(current: unknown, saved: boolean): TaskEditorTa
 export function editorTabHint(tab: TaskEditorTab, saved: boolean = true): string {
   if (tab === "task") return saved ? TASK_TAB_HINT_SAVED : TASK_TAB_HINT_DRAFT;
   if (tab === "agent") return AGENT_TAB_HINT;
+  if (tab === "history") return HISTORY_TAB_HINT;
   return "";
 }
 

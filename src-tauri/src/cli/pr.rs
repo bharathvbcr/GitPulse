@@ -36,7 +36,7 @@ DEPENDENCIES:
 
 OPTIONS:
     --repo <path>              Repository path (defaults to current working directory)
-    --remote <name>            Git remote name for `sync` (default: origin)
+    --remote <name>            Git remote name for `sync` (default: the one pull requests are read from)
     --pr <number>              Specific PR number to sync (repeatable)
     --offline                  Skip network fetch in `sync` and report local PR refs only
     --base <ref>               Base branch ref override (defaults to repository default branch)

@@ -12,6 +12,7 @@ import { describeError } from "../ui/copy/describeFailure";
 import { sanitizeHistoryList, type HistoryList } from "../views/historyList";
 import { collapsedInactiveGroups, explicitlyExpandedGroups } from "./groupState";
 import {
+  notAGitRepository,
   repositoryTrustRefused,
   type createHydrationController,
 } from "./hydration";
@@ -534,6 +535,34 @@ export function createTabActions(deps: TabActionsDeps) {
     return true;
   }
 
+  /**
+   * Asks before running `git init` in a picked folder. Returns the new
+   * repository's path, or null when nothing was made: the person said no, or
+   * the reason is now the workspace error.
+   */
+  async function offerInit(folder: string): Promise<string | null> {
+    const refuse = (message: string) => {
+      deps.setWorkspaceError(message);
+      deps.publish();
+      return null;
+    };
+    // A folder inside a repository is refused by the backend; say so without
+    // asking a question whose answer cannot be carried out.
+    const enclosing = await invokeFn<string | null>("cmd_resolve_git_root", { path: folder }).catch(() => null);
+    if (enclosing) return refuse(`${folder} is inside the Git repository at ${enclosing}. Open that folder instead.`);
+    const approved = await askConfirmFn({
+      title: "Initialize a Git repository?",
+      message: `${folder}\n\nThis folder is not a Git repository yet. Waylode can run git init in it and open it. Your files are not changed.`,
+      confirmLabel: "Initialize and Open",
+    });
+    if (!approved) return null;
+    try {
+      return await invokeFn<string>("cmd_init_repo", { dirPath: folder });
+    } catch (err: unknown) {
+      return refuse(describeError(err, "repo"));
+    }
+  }
+
   async function openRepo(
     rawPath: string,
     extras: {
@@ -547,6 +576,8 @@ export function createTabActions(deps: TabActionsDeps) {
       skipHydrate?: boolean;
       deferResolve?: boolean;
       deferTrust?: boolean;
+      /** Offer to run `git init` when the path is a folder that is not a repository. */
+      offerInit?: boolean;
       restore?: {
         viewTab?: ViewTab;
         viewSections?: Record<string, string>;
@@ -580,6 +611,10 @@ export function createTabActions(deps: TabActionsDeps) {
           }
         } else if (refused) {
           deferredTrustMessage = message;
+        } else if (extras.offerInit && notAGitRepository(err)) {
+          const initialized = await offerInit(rawPath);
+          // Opened like any other repository, its trust question included.
+          return initialized ? openRepo(initialized, { ...extras, offerInit: false }) : false;
         } else if (!extras.allowBroken) {
           deps.setWorkspaceError(describeError(err, "repo"));
           deps.publish();
@@ -966,7 +1001,7 @@ export function createTabActions(deps: TabActionsDeps) {
       try {
         const folder = await invokeFn<string | null>("cmd_pick_folder");
         if (folder) {
-          await openRepo(folder);
+          await openRepo(folder, { offerInit: true });
         }
       } catch (err: unknown) {
         deps.setWorkspaceError(describeError(err, "repo"));

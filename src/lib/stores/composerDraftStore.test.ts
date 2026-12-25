@@ -196,6 +196,7 @@ describe("composerDraftStore", () => {
       newWorktree: true,
       agent: "claude",
       model: "claude-sonnet-4-6",
+      effort: "high",
       mode: "edit",
       attachments: [binaryImage, ...manyFiles],
     };
@@ -222,6 +223,7 @@ describe("composerDraftStore", () => {
     expect(hydrated.newWorktree).toBe(true);
     expect(hydrated.agent).toBe("claude");
     expect(hydrated.model).toBe("claude-sonnet-4-6");
+    expect(hydrated.effort).toBe("high");
     expect(hydrated.mode).toBe("edit");
     expect(hydrated.attachments).toHaveLength(MAX_PERSISTED_ATTACHMENTS);
     expect(hydrated.attachments[0].path).toBe("/repo/src/file-0.ts");

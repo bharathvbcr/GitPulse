@@ -985,6 +985,101 @@ describe("popover menuKeyboard mode", () => {
   });
 });
 
+describe("popover dialogKeyboard mode", () => {
+  class FakeElement {
+    nodeType = 1;
+    focus = vi.fn(() => {
+      doc.activeElement = this;
+    });
+    ownerDocument = doc;
+    hasAttribute = () => false;
+    getAttribute = () => null;
+  }
+  const doc: { activeElement: unknown; body: unknown } = { activeElement: null, body: { nodeType: 1 } };
+
+  function fakeDialog(items: FakeElement[]) {
+    doc.activeElement = doc.body;
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("HTMLElement", FakeElement);
+    const node = Object.assign(fakeNode({ width: 180, height: 120 }, items), {
+      ownerDocument: doc,
+      hasAttribute: () => false,
+      focus: vi.fn(),
+      querySelectorAll: () => items,
+    });
+    return node as MeasurableNode & { focus: ReturnType<typeof vi.fn> };
+  }
+
+  const tab = (from: unknown, shiftKey = false) => ({
+    key: "Tab",
+    shiftKey,
+    target: from,
+    preventDefault: vi.fn(),
+    stopPropagation: vi.fn(),
+  });
+
+  it("leaves focus and Tab alone unless a panel asks", () => {
+    const win = fakeWindow();
+    const items = [new FakeElement(), new FakeElement()];
+    const handle = popover(fakeDialog(items), { dismiss: { escape: "capture" } });
+    expect(doc.activeElement).toBe(doc.body);
+    const event = tab(items[1]);
+    win.dispatch("keydown", event, true);
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    handle.destroy();
+  });
+
+  it("moves focus in once on open: to the asked-for element, else the first that takes it, else the panel", () => {
+    fakeWindow();
+    const items = [new FakeElement(), new FakeElement()];
+    const asked: PopoverOptions = { dialogKeyboard: { initialFocus: () => items[1] as unknown as HTMLElement } };
+    const handle = popover(fakeDialog(items), asked);
+    expect(items[1].focus).toHaveBeenCalledTimes(1);
+    handle.update(asked);
+    expect(items[1].focus).toHaveBeenCalledTimes(1);
+    handle.destroy();
+
+    popover(fakeDialog(items), { dialogKeyboard: { initialFocus: () => null } }).destroy();
+    expect(items[0].focus).toHaveBeenCalledTimes(1);
+
+    const empty = fakeDialog([]);
+    popover(empty, { dialogKeyboard: true }).destroy();
+    expect(empty.focus).toHaveBeenCalledTimes(1);
+    expect(empty.tabIndex).toBe(-1);
+  });
+
+  it("keeps Tab inside, takes it from the page, and leaves another surface's alone", () => {
+    const win = fakeWindow();
+    const items = [new FakeElement(), new FakeElement()];
+    const handle = popover(fakeDialog(items), { dialogKeyboard: true });
+    win.dispatch("keydown", tab(items[0], true), true);
+    expect(doc.activeElement).toBe(items[1]);
+    win.dispatch("keydown", tab(items[1]), true);
+    expect(doc.activeElement).toBe(items[0]);
+
+    doc.activeElement = doc.body;
+    win.dispatch("keydown", tab(doc.body), true);
+    expect(doc.activeElement).toBe(items[0]);
+
+    const elsewhere = tab(new FakeElement());
+    win.dispatch("keydown", elsewhere, true);
+    expect(elsewhere.preventDefault).not.toHaveBeenCalled();
+    handle.destroy();
+  });
+
+  it("closes on Escape without moving focus itself, so the site's own restore is the only one", () => {
+    const win = fakeWindow();
+    const items = [new FakeElement()];
+    const onDismiss = vi.fn();
+    const handle = popover(fakeDialog(items), { dialogKeyboard: true, onDismiss });
+    win.dispatch("keydown", { ...tab(items[0]), key: "Escape" }, true);
+    expect(onDismiss).toHaveBeenCalledExactlyOnceWith("escape");
+    handle.destroy();
+    expect(doc.activeElement).toBe(items[0]);
+    expect(items[0].focus).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("a popover of a page that is hidden", () => {
   /** Observers that a test sets off, as a browser does when a box changes and once at the start. */
   function observers() {

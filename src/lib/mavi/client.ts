@@ -7,14 +7,19 @@
  */
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import type { EffortLevel } from "../terminal/agentDefaults";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviBackend,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
   MaviFileDiff,
+  MaviHistory,
+  MaviHistoryRequest,
   MaviProbe,
+  MaviProjectCommand,
   MaviReplay,
   MaviSummary,
   MaviWorkSummary,
@@ -59,9 +64,15 @@ export interface StartRequest {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  /** Claude Code threads only; the agent's own default when absent. */
+  effort?: EffortLevel;
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** The agent runtime; the host starts Claude Code when this is absent. */
+  backend?: MaviBackend;
+  /** The custom launcher (an ACP profile in Settings) an `acp` thread runs. */
+  launcherId?: string;
 }
 
 export type Probe = MaviProbe;
@@ -78,15 +89,19 @@ export const maviClient = {
     invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
+  /** `null` is the agent's own default. */
+  setModel: (id: string, model: string | null) => invoke<MaviSummary>("cmd_mavi_set_model", { id, model }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
+  history: (request: MaviHistoryRequest) => invoke<MaviHistory>("cmd_mavi_history", { request }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
   sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
+  listCommands: (repoPath: string) => invoke<MaviProjectCommand[]>("cmd_mavi_list_commands", { repoPath }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
 };
 

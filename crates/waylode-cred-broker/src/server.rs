@@ -253,6 +253,11 @@ pub fn serve_stream(
     policy: &PeerPolicy,
     store: &SecretStore,
 ) {
+    // macOS hands an accepted socket its listener's non-blocking mode, which would
+    // end the connection at the first read that finds no data yet.
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
     let _ = stream.set_read_timeout(Some(CONN_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONN_IO_TIMEOUT));
 

@@ -36,6 +36,7 @@
   import ExtensionSlot from "./ExtensionSlot.svelte";
   import { loadHarnessBadge, loadHostLoadSegment, loadLanguageSegment, loadSlotHost } from "./lazyLoaders";
   import LiveSpendHud from "./LiveSpendHud.svelte";
+  import RemoteOpCancelPill from "./RemoteOpCancelPill.svelte";
   import type { UIExtensionSlotId } from "../ui/slotRegistry";
 
   let {
@@ -331,6 +332,7 @@
       <CommitCadence commits={graphCommits} days={30} />
     {/if}
     {@render modSlot("statusbar:center")}
+    <RemoteOpCancelPill />
     {#if $isLoadingStore}
       <div class="flex items-center gap-1.5 text-accent font-medium" role="status">
         <RefreshCw size={10} class="animate-spin shrink-0" />

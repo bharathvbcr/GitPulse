@@ -30,6 +30,8 @@ export interface TerminalSessionRecord {
    * Absent only on a record a caller built without one.
    */
   launcher?: LauncherKind;
+  /** The process is a launcher saved in Settings, not the login shell `launcher` says. */
+  customLauncher?: boolean;
   status: string;
   /**
    * The backend's own id for the PTY, once one has started.
@@ -191,10 +193,16 @@ export function sessionByNativeId(
  * The agent sessions a quit would end: every record that holds a native
  * process (it has an id; an exited session has already released its record)
  * and runs an agent CLI, whether a tab shows it or it was left in Sessions.
- * A plain shell is not counted — its job, if any, is the shell's own.
+ * A plain shell is not counted — its job, if any, is the shell's own. A
+ * launcher saved in Settings is: it is the terminal's process, so no
+ * foreground job would show it running.
  */
-export function runningAgents<T extends Pick<TerminalSessionRecord, "launcher" | "sessionId">>(records: readonly T[]): T[] {
-  return records.filter((record) => Boolean(record.sessionId) && record.launcher !== undefined && record.launcher !== "shell");
+export function runningAgents<T extends Pick<TerminalSessionRecord, "launcher" | "customLauncher" | "sessionId">>(records: readonly T[]): T[] {
+  return records.filter(
+    (record) =>
+      Boolean(record.sessionId) &&
+      (record.customLauncher === true || (record.launcher !== undefined && record.launcher !== "shell")),
+  );
 }
 
 /**

@@ -38,12 +38,9 @@ describe("pull-request timing contract", () => {
   it("requests only gh fields that were verified against `gh pr list --json`", () => {
     // A field gh does not know fails the WHOLE listing, which once degraded
     // the entire panel into an error.
-    // Two functions list pull requests, the app's and the MCP tool's. This used
-    // to read the first one found, so the app's own copy could drift unseen:
-    // both must use the one shared list.
-    for (const listing of ["fn list_pull_requests(", "fn list_pull_requests_for_repo("]) {
-      expect(block(rust, listing), listing).toMatch(/"--json",\s*PR_LIST_JSON_FIELDS,/);
-    }
+    // One function still lists through gh; the panel's rows are the next test's.
+    expect(rust).not.toContain("fn list_pull_requests(");
+    expect(block(rust, "fn list_pull_requests_for_repo(")).toMatch(/"--json",\s*PR_LIST_JSON_FIELDS,/);
     const requested = /const PR_LIST_JSON_FIELDS: &str =\s*"([^"]*)"/.exec(rust)?.[1] ?? "";
     expect(requested).toContain("createdAt");
     expect(requested).toContain("updatedAt");
@@ -53,6 +50,16 @@ describe("pull-request timing contract", () => {
     expect(requested.split(",")).toContain("author");
     // camelCase is gh's vocabulary; a snake_case name here would be rejected.
     expect(requested).not.toMatch(/created_at|review_decision/);
+  });
+
+  it("asks GraphQL for the same timing fields, in GitHub's own spelling", () => {
+    // The panel's rows come from this query, one page at a time. As with gh, a
+    // field the schema does not know fails the WHOLE listing.
+    const query = block(rust, "fn pr_list_graphql_query");
+    for (const field of ["createdAt", "updatedAt", "reviewDecision", "reviews", "submittedAt", "headRefOid", "additions", "deletions", "changedFiles", "author"]) {
+      expect(query).toContain(field);
+    }
+    expect(query).not.toMatch(/created_at|review_decision/);
   });
 
   it("keeps 'not reviewed' distinct from 'reviewed instantly' on both sides", () => {

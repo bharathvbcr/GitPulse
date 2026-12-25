@@ -6,16 +6,19 @@
    * Writes the next turn. Supports Enter-to-send (Shift+Enter for new line) or
    * Cmd/Ctrl+Enter-to-send (Enter for new line), plus `/`, `@`, and `&`
    * trigger menus above the composer. While a turn runs, what is sent waits
-   * in a visible queue (removable) and goes as one turn when the agent is
+   * in a visible queue (editable, movable, removable) and goes as one turn when the agent is
    * free; nothing is pasted into a busy agent. Stop interrupts the turn; Esc
    * closes an open trigger menu first, or stops when the composer is empty.
    *
    * The text is the thread's draft, held by the store, so switching threads
    * neither carries it to another thread nor loses it.
    */
-  import { tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
   import Paperclip from "@lucide/svelte/icons/paperclip";
+  import Pencil from "@lucide/svelte/icons/pencil";
   import Square from "@lucide/svelte/icons/square";
   import X from "@lucide/svelte/icons/x";
   import ShieldAlert from "@lucide/svelte/icons/shield-alert";
@@ -24,14 +27,17 @@
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
+  import { HANDOFF_MODEL_CHOICES } from "../../terminal/agentDefaults";
   import { describeError } from "../../ui/copy/describeFailure";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
-  import type { MaviModeId } from "../../mavi/client";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import { maviClient, type MaviModeId } from "../../mavi/client";
+  import type { MaviAttachmentDraft, MaviProjectCommand } from "../../mavi/types";
   import {
+    agentSlashCommands,
     applyTriggerReplacement,
     buildAgentModelOptions,
+    createProjectCommandLoader,
     createRepoFileTriggerLoader,
     detectTrigger,
     failedAgentCatalogLaunchers,
@@ -39,6 +45,7 @@
     filterRepoFiles,
     filterSlashCommands,
     formatAgentCatalogError,
+    triggerOptionId,
     type AgentModelOption,
     type SlashCommandItem,
     type TriggerKind,
@@ -64,15 +71,23 @@
     mode = "ask",
     remote = false,
     onChangeMode,
+    model = null,
+    onChangeModel,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
     textSize = "md",
     repoPath = null,
+    commandRoot = null,
+    listedCommands = null,
     touchedFiles = [],
     pendingHandoff = null,
     onSend,
     onStop,
     onUnqueue,
+    onEditQueued,
+    threadKey = null,
+    onLeaveQueueEdit,
+    onMoveQueued,
     onReviewApproval,
     onSlashAction,
     onPickAgentModel,
@@ -97,15 +112,29 @@
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
+    /** The thread's model; `null` is the agent's own default. */
+    model?: string | null;
+    /** Given only for an agent that can change model while running. */
+    onChangeModel?: (model: string | null) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
+    /** The checkout whose Claude Code commands and skills `/` offers; null when the agent cannot run them or it is not on this computer. */
+    commandRoot?: string | null;
+    /** What the running agent said it offers. */
+    listedCommands?: { slashCommands: readonly string[]; skills: readonly string[] } | null;
     touchedFiles?: readonly string[];
     pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
+    onEditQueued?: (index: number, text: string) => void;
+    /** The thread this composer writes for, named when it leaves: the page may show another one by then. */
+    threadKey?: string | null;
+    /** The composer went away while a queued message was being rewritten: the words it held. */
+    onLeaveQueueEdit?: (threadKey: string, words: string) => void;
+    onMoveQueued?: (from: number, to: number) => void;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
     onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
@@ -117,14 +146,28 @@
   // new thread mounts a new composer with its own draft.
   // svelte-ignore state_referenced_locally
   let text = $state(draft);
+  // Justified: keyed by thread, as above, so this composer's thread never changes.
+  // svelte-ignore state_referenced_locally
+  const ownKey = threadKey;
   let caret = $state(0);
   let dismissedKey = $state<string | null>(null);
   let selectedIndex = $state(0);
   let error = $state<string | null>(null);
   let sending = $state(false);
   let changingMode = $state(false);
+  let changingModel = $state(false);
+  // Justified: read once, as the draft is, so a model typed at start stays
+  // pickable after a switch away from it.
+  // svelte-ignore state_referenced_locally
+  const startModel = model;
+  let modelChoices = $derived([
+    ...new Set([...(HANDOFF_MODEL_CHOICES.claude?.model ?? []), ...[startModel, model].filter((m) => m !== null)]),
+  ]);
   let field: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
+  /** The queued message being rewritten, with the words it held when that began. */
+  let editing = $state<{ index: number; original: string; text: string } | null>(null);
+  let queueList: HTMLUListElement | undefined = $state();
   let dragDepth = 0;
   let localDragOver = $state(false);
 
@@ -141,6 +184,17 @@
       repoFiles = state.files;
       filesLoading = state.loading;
       filesError = state.error;
+    },
+  });
+
+  let projectCommands = $state<readonly MaviProjectCommand[]>([]);
+  let projectCommandsError = $state<string | null>(null);
+  const syncProjectCommands = createProjectCommandLoader({
+    list: maviClient.listCommands,
+    describeError: (err) => describeError(err, "mavi-commands"),
+    onChange: (state) => {
+      projectCommands = state.commands;
+      projectCommandsError = state.error;
     },
   });
 
@@ -182,8 +236,13 @@
     return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
   });
 
+  let agentCommands = $derived(agentSlashCommands(projectCommands, listedCommands));
+  // The agent reads a command only at the start of a message.
+  let leadingSlash = $derived(activeTrigger?.kind === "/" && !text.slice(0, activeTrigger.start).trim());
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(activeTrigger.query, { inThread: true, working }, leadingSlash ? agentCommands : [])
+      : [],
   );
   let matchedFiles = $derived(
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles) : [],
@@ -203,6 +262,10 @@
   let effectiveSelectedIndex = $derived(
     itemCount > 0 ? Math.min(selectedIndex, itemCount - 1) : 0,
   );
+  // The message box is a combobox only while the menu is open: at any other time it is a
+  // plain multi-line text box, and is announced as one.
+  const uid = $props.id();
+  const triggerListId = `${uid}-trigger`;
 
   let lastTriggerSignature = "";
   $effect(() => {
@@ -222,6 +285,10 @@
     if (activeTrigger?.kind === "@") {
       repoFileLoader.ensure(repoPath);
     }
+  });
+
+  $effect(() => {
+    void syncProjectCommands(commandRoot, leadingSlash);
   });
 
   $effect(() => {
@@ -454,6 +521,64 @@
     }
   }
 
+  // The queue can go out while one of its messages is being rewritten. The
+  // agent then got the old words, so the new ones move to the composer.
+  $effect(() => {
+    const items = queue;
+    untrack(() => {
+      const open = editing;
+      if (!open || items[open.index] === open.original) return;
+      editing = null;
+      const words = open.text.trim();
+      if (!words || words === open.original.trim()) return;
+      text = text.trim() ? `${text}\n\n${words}` : words;
+      onDraft?.(text);
+      void tick().then(fit);
+    });
+  });
+
+  // Another thread is shown, or the agent ended: the new words join the thread's draft.
+  onDestroy(() => {
+    const words = editing?.text.trim();
+    if (ownKey && words && words !== editing?.original.trim()) onLeaveQueueEdit?.(ownKey, words);
+  });
+
+  function startEditQueued(index: number) {
+    const original = queue[index] ?? "";
+    editing = { index, original, text: original };
+    void tick().then(() => queueList?.querySelector("textarea")?.focus());
+  }
+
+  function finishEditQueued(save: boolean) {
+    const open = editing;
+    if (!open) return;
+    editing = null;
+    if (save) onEditQueued?.(open.index, open.text);
+    void tick().then(() => queueList?.querySelector<HTMLElement>(`[data-queue-edit="${open.index}"]`)?.focus());
+  }
+
+  /** Focus goes with the message, so a second press moves the same one again. */
+  function moveQueued(from: number, to: number) {
+    onMoveQueued?.(from, to);
+    void tick().then(() => {
+      const buttons = queueList?.querySelectorAll<HTMLButtonElement>(`[data-queue-move="${to}"]`) ?? [];
+      const [up, down] = buttons;
+      const same = to < from ? up : down;
+      (same?.disabled ? (same === up ? down : up) : same)?.focus();
+    });
+  }
+
+  function onQueueEditKeydown(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      finishEditQueued(false);
+    } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      finishEditQueued(true);
+    }
+  }
+
   async function stop() {
     error = null;
     try {
@@ -474,6 +599,21 @@
       error = e instanceof Error ? e.message : String(e);
     } finally {
       changingMode = false;
+    }
+  }
+
+  async function handleChangeModel(select: HTMLSelectElement) {
+    if (!onChangeModel || changingModel) return;
+    changingModel = true;
+    error = null;
+    try {
+      await onChangeModel(select.value || null);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      // What the agent runs now, which a refusal left as it was.
+      select.value = model ?? "";
+      changingModel = false;
     }
   }
 
@@ -548,29 +688,96 @@
           <span class="font-medium">Queued ({queue.length})</span>
           <span>Sends when this turn ends</span>
         </div>
-        <ul class="mavi-queue-list" aria-label="Queued messages">
+        <ul bind:this={queueList} class="mavi-queue-list" aria-label="Queued messages">
           {#each queue as item, i (i)}
             {@const qAtts = queuedAttachments[i] ?? []}
-            <li class="mavi-queue-item flex items-center gap-2 text-meta">
-              <span class="gp-chip shrink-0" data-kind="count" data-tone="neutral">#{i + 1}</span>
-              <span class="truncate flex-1 text-textPrimary">
-                {item || (qAtts.length ? `${qAtts.length} ${qAtts.length === 1 ? "attachment" : "attachments"}` : "")}
-              </span>
-              {#if qAtts.length > 0}
-                <span class="gp-chip shrink-0" data-kind="count" data-tone="accent" title={`${qAtts.length} attached`}>
-                  <Paperclip size={10} aria-hidden="true" /> {qAtts.length}
+            {#if editing?.index === i}
+              <li class="mavi-queue-item grid gap-1.5 text-meta">
+                <textarea
+                  bind:value={editing.text}
+                  rows="3"
+                  class="gp-field-multi w-full text-xs"
+                  aria-label="Edit queued message #{i + 1}"
+                  onkeydown={onQueueEditKeydown}
+                ></textarea>
+                <div class="flex items-center justify-end gap-1.5">
+                  <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => finishEditQueued(false)}>Cancel</button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    disabled={!editing.text.trim() && qAtts.length === 0}
+                    title="Save ({modChord})"
+                    onclick={() => finishEditQueued(true)}
+                  >
+                    Save
+                  </button>
+                </div>
+              </li>
+            {:else}
+              <li class="mavi-queue-item flex items-center gap-2 text-meta">
+                <span class="gp-chip shrink-0" data-kind="count" data-tone="neutral">#{i + 1}</span>
+                <span class="truncate flex-1 text-textPrimary">
+                  {item || (qAtts.length ? `${qAtts.length} ${qAtts.length === 1 ? "attachment" : "attachments"}` : "")}
                 </span>
-              {/if}
-              <button
-                class="gp-icon-btn shrink-0"
-                data-size="sm"
-                aria-label="Remove queued message #{i + 1}"
-                title="Remove from queue"
-                onclick={() => onUnqueue(i)}
-              >
-                <X size={11} aria-hidden="true" />
-              </button>
-            </li>
+                {#if qAtts.length > 0}
+                  <span class="gp-chip shrink-0" data-kind="count" data-tone="accent" title={`${qAtts.length} attached`}>
+                    <Paperclip size={10} aria-hidden="true" /> {qAtts.length}
+                  </span>
+                {/if}
+                {#if onEditQueued}
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    data-size="sm"
+                    data-queue-edit={i}
+                    disabled={editing !== null}
+                    aria-label="Edit queued message #{i + 1}"
+                    title="Edit"
+                    onclick={() => startEditQueued(i)}
+                  >
+                    <Pencil size={11} aria-hidden="true" />
+                  </button>
+                {/if}
+                {#if onMoveQueued && queue.length > 1}
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    data-size="sm"
+                    data-queue-move={i}
+                    disabled={editing !== null || i === 0}
+                    aria-label="Move queued message #{i + 1} up"
+                    title="Move up"
+                    onclick={() => moveQueued(i, i - 1)}
+                  >
+                    <ChevronUp size={11} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    data-size="sm"
+                    data-queue-move={i}
+                    disabled={editing !== null || i === queue.length - 1}
+                    aria-label="Move queued message #{i + 1} down"
+                    title="Move down"
+                    onclick={() => moveQueued(i, i + 1)}
+                  >
+                    <ChevronDown size={11} aria-hidden="true" />
+                  </button>
+                {/if}
+                <button
+                  class="gp-icon-btn shrink-0"
+                  data-size="sm"
+                  disabled={editing !== null}
+                  aria-label="Remove queued message #{i + 1}"
+                  title="Remove from queue"
+                  onclick={() => onUnqueue(i)}
+                >
+                  <X size={11} aria-hidden="true" />
+                </button>
+              </li>
+            {/if}
           {/each}
         </ul>
       </div>
@@ -596,7 +803,9 @@
     <div class="relative">
       <MaviTriggerMenu
         trigger={activeTrigger}
+        listboxId={triggerListId}
         commands={slashCommands}
+        commandsError={leadingSlash ? projectCommandsError : null}
         files={matchedFiles}
         {filesLoading}
         {filesError}
@@ -651,6 +860,12 @@
           class="mavi-input {textClass} text-textPrimary"
           {placeholder}
           aria-label="Message to the agent"
+          role={activeTrigger ? "combobox" : undefined}
+          aria-haspopup={activeTrigger ? "listbox" : undefined}
+          aria-autocomplete={activeTrigger ? "list" : undefined}
+          aria-expanded={activeTrigger ? true : undefined}
+          aria-controls={activeTrigger ? triggerListId : undefined}
+          aria-activedescendant={activeTrigger && itemCount > 0 ? triggerOptionId(triggerListId, effectiveSelectedIndex) : undefined}
           {disabled}
           onkeydown={onKeydown}
           onkeyup={syncCaret}
@@ -678,6 +893,23 @@
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}
             />
+          {/if}
+          {#if onChangeModel}
+            <select
+              class="gp-select text-meta min-w-0 max-w-36"
+              data-size="sm"
+              data-testid="mavi-composer-model"
+              aria-label="Model"
+              title="The model this thread uses from its next request on"
+              value={model ?? ""}
+              disabled={disabled || changingModel}
+              onchange={(event) => void handleChangeModel(event.currentTarget)}
+            >
+              <option value="">Default model</option>
+              {#each modelChoices as choice (choice)}
+                <option value={choice}>{choice}</option>
+              {/each}
+            </select>
           {/if}
           <div class="flex items-center gap-0.5 shrink-0">
             <button

@@ -409,6 +409,11 @@ fn cli_help_version_invalid_args_and_untrusted_refusal() {
             .contains("REPOSITORY_TRUST_REQUIRED"),
         "expected trust refusal, got: {err_json}"
     );
+    // The crate is built without the desktop code, but it still sends a person
+    // to the app, not to a command a desktop install does not have.
+    let refusal = err_json["error"].as_str().unwrap();
+    assert!(refusal.contains("in Waylode and trust it"), "{refusal}");
+    assert!(!refusal.contains("waylode-mcp trust"), "{refusal}");
 }
 
 /// A plain `create` (build caches shared, the default) from an indexed main

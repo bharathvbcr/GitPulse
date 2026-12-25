@@ -5,6 +5,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::RwLock;
+#[cfg(unix)]
+use std::time::Duration;
 
 /// Environment names git reads that can redirect it away from the repository
 /// and settings the caller picked, or change what it prints. Every git child
@@ -266,9 +270,264 @@ pub(super) fn gui_launch_fallback_dirs(home: Option<&std::ffi::OsStr>) -> Vec<Pa
             // `cargo-*` subcommand binary (`cargo-audit`, `cargo-llvm-cov`) live
             // here and nowhere a GUI-launch PATH can see.
             dirs.push(PathBuf::from(home).join(".cargo/bin"));
+            dirs.extend(version_manager_bin_dirs(Path::new(home)));
         }
         dirs
     }
+}
+
+/// How many nvm Node versions are searched, newest first.
+#[cfg(not(windows))]
+const MAX_NVM_VERSIONS: usize = 16;
+
+/// The version-manager and JavaScript package-manager directories under
+/// `home` that exist, where `npm i -g` and friends put agent CLIs.
+///
+/// Only existing ones, unlike the fixed list they follow: there are many of
+/// them, most hosts have one or two, and every entry lengthens each child's
+/// `PATH` and the "we looked in" messages.
+#[cfg(not(windows))]
+fn version_manager_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = [
+        ".volta/bin",
+        ".asdf/shims",
+        ".local/share/mise/shims",
+        ".local/share/fnm/aliases/default/bin",
+        "Library/Application Support/fnm/aliases/default/bin",
+        ".bun/bin",
+        ".npm-global/bin",
+        ".local/share/pnpm",
+        "Library/pnpm",
+    ]
+    .iter()
+    .map(|dir| home.join(dir))
+    .collect();
+    dirs.extend(nvm_bin_dirs(home));
+    dirs.retain(|dir| dir.is_dir());
+    dirs
+}
+
+/// `~/.nvm/versions/node/<version>/bin`, newest version first. nvm has no shim
+/// directory, and its setup usually sits in `~/.zshrc` or `~/.bashrc`, which
+/// the non-interactive [`probe_login_shell_path`] does not read.
+#[cfg(not(windows))]
+fn nvm_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home.join(".nvm/versions/node")) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<(Vec<u64>, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let version = name
+                .to_str()?
+                .strip_prefix('v')?
+                .split('.')
+                .map(|part| part.parse().ok())
+                .collect::<Option<Vec<u64>>>()?;
+            Some((version, entry.path().join("bin")))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.cmp(a));
+    versions.truncate(MAX_NVM_VERSIONS);
+    versions.into_iter().map(|(_, bin)| bin).collect()
+}
+
+/// Shells that accept `-l` as "start as a login shell".
+///
+/// A closed set rather than "append `-l` to whatever `$SHELL` names": an
+/// unknown shell handed an unknown flag fails to start at all, and a terminal
+/// that will not open is strictly worse than one with a short `PATH`. The
+/// login-shell `PATH` probe runs nothing outside it either.
+pub(crate) const LOGIN_FLAG_SHELLS: &[&str] = &[
+    "zsh", "bash", "sh", "dash", "ksh", "mksh", "fish", "tcsh", "csh",
+];
+
+/// Bound on the login-shell probe, so a hung profile holds its thread no
+/// longer than this.
+#[cfg(unix)]
+const LOGIN_SHELL_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Stdout cap for the probe: far above any usable `PATH`, for noisy profiles.
+#[cfg(unix)]
+const LOGIN_SHELL_PROBE_MAX_STDOUT_BYTES: usize = 256 * 1024;
+
+/// Markers around the probed `PATH`, so what a profile prints before it or a
+/// logout script after it is not read as part of it.
+#[cfg(unix)]
+const LOGIN_SHELL_PATH_BEGIN: &str = "__WL_PATH_BEGIN__";
+#[cfg(unix)]
+const LOGIN_SHELL_PATH_END: &str = "__WL_PATH_END__";
+
+/// The user's login-shell `PATH` directories, empty until the probe answers.
+#[cfg(unix)]
+static LOGIN_SHELL_PATH: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+/// The command that prints `PATH` between the markers. In fish a quoted
+/// `$PATH` joins with colons too, but only since 3.0; `string join` always has.
+#[cfg(unix)]
+fn login_shell_probe_script(shell_name: &str) -> String {
+    let value = if shell_name == "fish" {
+        "(string join : $PATH)"
+    } else {
+        "\"$PATH\""
+    };
+    format!("printf '\\n{LOGIN_SHELL_PATH_BEGIN}%s{LOGIN_SHELL_PATH_END}\\n' {value}")
+}
+
+/// The shell the probe runs: `$SHELL`, or the platform default when it is not
+/// set. A `$SHELL` that is relative, not executable or not one of
+/// [`LOGIN_FLAG_SHELLS`] is not run at all.
+#[cfg(unix)]
+fn login_probe_shell(shell_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let shell = match shell_var.filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None if cfg!(target_os = "macos") => PathBuf::from("/bin/zsh"),
+        None => PathBuf::from("/bin/sh"),
+    };
+    let known = shell
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| LOGIN_FLAG_SHELLS.contains(&name));
+    (known && shell.is_absolute() && is_executable_file(&shell)).then_some(shell)
+}
+
+/// The absolute directories between the last pair of markers in `stdout`, in
+/// order and without repeats.
+#[cfg(unix)]
+fn parse_login_shell_path(stdout: &str) -> Vec<PathBuf> {
+    let Some((_, after)) = stdout.rsplit_once(LOGIN_SHELL_PATH_BEGIN) else {
+        return Vec::new();
+    };
+    let Some((value, _)) = after.split_once(LOGIN_SHELL_PATH_END) else {
+        return Vec::new();
+    };
+    // Half the inherited ceiling, so the two joined stay well inside what one
+    // environment string may hold.
+    if value.len() > MAX_INHERITED_PATH_BYTES / 2 {
+        return Vec::new();
+    }
+    let mut dirs = Vec::new();
+    for dir in std::env::split_paths(value) {
+        if dir.is_absolute() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Runs `shell -l -c` once and reads back its `PATH`. Never interactive: an
+/// interactive shell without a terminal can stop on a prompt or job control.
+/// Empty when the shell fails, times out or answers in another form.
+#[cfg(unix)]
+fn probe_login_shell_path(shell: &Path, timeout: Duration) -> Vec<PathBuf> {
+    let Some((program, name)) = shell
+        .to_str()
+        .zip(shell.file_name().and_then(|name| name.to_str()))
+    else {
+        return Vec::new();
+    };
+    let script = login_shell_probe_script(name);
+    let path_var = std::env::var_os("PATH");
+    // The inherited PATH as it is: extending it here would read our own
+    // fallbacks back as if the user's profile had chosen them.
+    let cmd = build_capture_command_in(
+        program,
+        &["-l", "-c", &script],
+        Some(Path::new("/")),
+        &[],
+        path_var.as_deref(),
+        None,
+        PathSource::Explicit,
+    );
+    match super::runner::run_bounded_capped(
+        cmd,
+        "login shell PATH probe",
+        timeout,
+        None,
+        LOGIN_SHELL_PROBE_MAX_STDOUT_BYTES,
+    ) {
+        Ok(out) if out.success => parse_login_shell_path(&String::from_utf8_lossy(&out.stdout)),
+        Ok(_) => {
+            log::warn!(target: "process", "login shell PATH probe failed; using the inherited PATH and the known directories");
+            Vec::new()
+        }
+        Err(error) => {
+            log::warn!(target: "process", "login shell PATH probe did not answer: {}", error.message());
+            Vec::new()
+        }
+    }
+}
+
+/// Reads the user's login-shell `PATH` once, on a thread of its own: a profile
+/// can take seconds, and neither the window nor a terminal may wait for it.
+/// Until it answers, lookups use the inherited `PATH` and the fixed
+/// directories.
+///
+/// Called by the app and by the terminal host, the two long-lived processes
+/// that start agent CLIs. Hooks and command-line tools never run it.
+#[cfg(unix)]
+pub(crate) fn start_login_shell_path_probe() {
+    let started =
+        crate::supervisor::spawn_once("login-shell-path", "login shell PATH probe", || {
+            let Some(shell) = login_probe_shell(std::env::var_os("SHELL").as_deref()) else {
+                return;
+            };
+            let dirs = probe_login_shell_path(&shell, LOGIN_SHELL_PROBE_TIMEOUT);
+            if dirs.is_empty() {
+                return;
+            }
+            *LOGIN_SHELL_PATH
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = dirs;
+            // A tool looked for before this answer may be cached as absent.
+            crate::tool_capability::invalidate_all();
+        });
+    if let Err(error) = started {
+        log::warn!(target: "process", "login shell PATH probe did not start: {error}");
+    }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Stands in for [`LOGIN_SHELL_PATH`] on one test thread.
+    static TEST_LOGIN_SHELL_PATH: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `body` as if the login-shell probe had answered `dirs`, on this thread
+/// only.
+#[cfg(all(test, unix))]
+pub(crate) fn with_login_shell_path_for_test<T>(dirs: Vec<PathBuf>, body: impl FnOnce() -> T) -> T {
+    struct Restore(Vec<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LOGIN_SHELL_PATH.set(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(TEST_LOGIN_SHELL_PATH.replace(dirs));
+    body()
+}
+
+/// What an inherited `PATH` is widened with, in order: the user's own
+/// login-shell `PATH` when it is known, then the [`gui_launch_fallback_dirs`]
+/// it does not already name.
+fn inherited_path_extras(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    #[cfg(all(unix, not(test)))]
+    let mut dirs = LOGIN_SHELL_PATH
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    #[cfg(all(unix, test))]
+    let mut dirs = TEST_LOGIN_SHELL_PATH.with_borrow(Clone::clone);
+    #[cfg(not(unix))]
+    let mut dirs = Vec::new();
+    for dir in gui_launch_fallback_dirs(home) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 /// Whose `PATH` a spawn was handed, which decides whether the
@@ -305,7 +564,7 @@ fn tool_search_dirs(
         .filter(|entry| !entry.as_os_str().is_empty())
         .collect();
     if source == PathSource::Inherited {
-        dirs.extend(gui_launch_fallback_dirs(home));
+        dirs.extend(inherited_path_extras(home));
     }
     dirs
 }
@@ -487,7 +746,7 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 pub(super) const MAX_INHERITED_PATH_BYTES: usize = 64 * 1024;
 
 /// Child-side `PATH` value: inherited entries first (precedence preserved),
-/// then the [`gui_launch_fallback_dirs`] that are not already present.
+/// then the [`inherited_path_extras`] that are not already present.
 ///
 /// Resolving the top-level program is not enough. Shebang scripts re-resolve
 /// their interpreter through `env` against the CHILD's PATH, and tools such as
@@ -532,7 +791,7 @@ pub(crate) fn extended_child_path(
             entries.push(waylode_bin_dir);
         }
     }
-    for dir in gui_launch_fallback_dirs(home) {
+    for dir in inherited_path_extras(home) {
         if !entries.contains(&dir) {
             entries.push(dir);
         }
@@ -658,7 +917,7 @@ pub(crate) fn resolve_spawn_program_in(
 /// actually looked is a wrong answer, not a terse one.
 pub(crate) fn external_tool_fallback_dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    gui_launch_fallback_dirs(home.as_deref())
+    inherited_path_extras(home.as_deref())
 }
 
 /// Shared lookup for subsystems that need to *find* an external tool without
@@ -994,5 +1253,105 @@ pub(super) fn restrict_env_to_allowlist_plus<I>(
     }
     for (key, value) in explicit {
         cmd.env(key, value);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod login_shell_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_probed_path_is_read_between_the_last_markers_only() {
+        let stdout = "banner__WL_PATH_BEGIN__/stale__WL_PATH_END__\n\
+                      motd__WL_PATH_BEGIN__:/opt/a:rel/bin:.::/opt/b:/opt/a__WL_PATH_END__bye\n";
+        assert_eq!(
+            parse_login_shell_path(stdout),
+            [PathBuf::from("/opt/a"), PathBuf::from("/opt/b")]
+        );
+        assert!(parse_login_shell_path("/usr/bin:/bin\n").is_empty());
+        assert!(parse_login_shell_path("__WL_PATH_BEGIN__/unterminated\n").is_empty());
+        let huge = "/a:".repeat(MAX_INHERITED_PATH_BYTES);
+        let huge = format!("__WL_PATH_BEGIN__{huge}__WL_PATH_END__");
+        assert!(parse_login_shell_path(&huge).is_empty());
+    }
+
+    #[test]
+    fn only_a_known_absolute_executable_shell_is_probed() {
+        let dir = tempfile::tempdir().unwrap();
+        let zsh = script(dir.path(), "zsh", "exit 0");
+        let nu = script(dir.path(), "nu", "exit 0");
+        assert_eq!(login_probe_shell(Some(zsh.as_os_str())), Some(zsh));
+        assert_eq!(login_probe_shell(Some(nu.as_os_str())), None);
+        assert_eq!(login_probe_shell(Some(OsStr::new("bin/zsh"))), None);
+        let missing = dir.path().join("missing/bash");
+        assert_eq!(login_probe_shell(Some(missing.as_os_str())), None);
+    }
+
+    /// The real command line against a real shell, with a profile stood in for
+    /// by a wrapper that prints a banner and exports a directory.
+    #[test]
+    fn the_probe_reads_what_the_login_shell_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = script(
+            dir.path(),
+            "sh",
+            "[ \"$1 $2\" = '-l -c' ] || exit 9\n\
+             echo welcome\n\
+             PATH=\"/opt/from-profile/bin:$PATH\"; export PATH\n\
+             exec /bin/sh -c \"$3\"",
+        );
+        let dirs = probe_login_shell_path(&shell, Duration::from_secs(20));
+        assert_eq!(dirs.first(), Some(&PathBuf::from("/opt/from-profile/bin")));
+    }
+
+    #[test]
+    fn a_hung_or_failing_shell_answers_nothing_within_its_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let hung = script(&dir.path().join("hung"), "sh", "sleep 60");
+        let started = std::time::Instant::now();
+        assert!(probe_login_shell_path(&hung, Duration::from_millis(200)).is_empty());
+        assert!(started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(30)));
+        let failing = script(&dir.path().join("failing"), "sh", "exit 1");
+        assert!(probe_login_shell_path(&failing, Duration::from_secs(20)).is_empty());
+    }
+
+    #[test]
+    fn login_shell_directories_follow_an_inherited_path_and_never_an_explicit_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let probed = dir.path().join("probed");
+        let tool = script(&probed, "waylode-login-path-tool", "exit 0");
+        let resolve = |source| {
+            resolve_spawn_program_in(
+                "waylode-login-path-tool",
+                Some(OsStr::new("/usr/bin:/bin")),
+                Some(dir.path().as_os_str()),
+                source,
+            )
+        };
+        with_login_shell_path_for_test(vec![probed.clone()], || {
+            assert_eq!(resolve(PathSource::Inherited), tool.to_string_lossy());
+            assert_eq!(resolve(PathSource::Explicit), "waylode-login-path-tool");
+            let child = extended_child_path(
+                Some(OsStr::new("/usr/bin:/bin")),
+                Some(dir.path().as_os_str()),
+            )
+            .unwrap();
+            let entries: Vec<PathBuf> = std::env::split_paths(&child).collect();
+            assert_eq!(entries[..2], ["/usr/bin", "/bin"].map(PathBuf::from));
+            let at = |wanted: &Path| entries.iter().position(|dir| dir == wanted).unwrap();
+            assert!(at(&probed) < at(Path::new("/opt/homebrew/bin")));
+            // The "we looked in" messages name them too.
+            assert_eq!(external_tool_fallback_dirs().first(), Some(&probed));
+        });
     }
 }

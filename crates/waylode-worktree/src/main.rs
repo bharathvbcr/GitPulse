@@ -3747,6 +3747,7 @@ fn main() {
     waylode_lib::engine::process::run_process_as_background();
     waylode_lib::engine::process::run_process_awaiting_background_budget();
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    waylode_lib::repository_trust::name_the_app_in_refusals();
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let (json_mode, cmd) = match parse_cli(&argv) {

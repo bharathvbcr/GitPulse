@@ -1,4 +1,5 @@
 import { get } from "svelte/store";
+import { runFileDiscard, type FileDiscardFlow } from "../files/discardFlow";
 import type { FileStatus, MutationOutcome, MutationTarget, SelectionKind } from "../repos/storeTypes";
 import { dispatchKeymapSurfaceAction } from "../stores/keymapStore";
 import { askConfirm, askText } from "../stores/modalStore";
@@ -47,7 +48,7 @@ export interface GitShortcutRepoState {
   isAmending: boolean;
 }
 
-export interface GitShortcutRepoApi {
+export interface GitShortcutRepoApi extends Omit<FileDiscardFlow["store"], "discardChanges"> {
   captureTarget: () => MutationTarget | null;
   stageFile: (filePath: string) => Promise<MutationOutcome>;
   unstageFile: (filePath: string) => Promise<MutationOutcome>;
@@ -179,21 +180,7 @@ export function dispatchGitShortcutAction(
       if (dispatchSurface(action)) return true;
       if (canRunWorkingTreeFileShortcut(state)) {
         const filePath = state.selectedFilePath;
-        const target = repo.captureTarget();
-        void confirm({
-          title: "Discard changes",
-          message: `Discard all uncommitted changes to ${filePath}? This cannot be undone.`,
-          confirmLabel: "Discard changes",
-        }).then((confirmed) => {
-          if (confirmed) {
-            return runGitShortcutMutation(
-              () => repo.discardChanges(filePath, target),
-              "Couldn't discard the changes",
-              report,
-            );
-          }
-          return false;
-        });
+        void runFileDiscard({ store: repo, ask: confirm, say: toastStore.add, report, path: filePath });
         return true;
       }
       return fromLeader;

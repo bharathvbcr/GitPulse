@@ -24,6 +24,7 @@
    */
   import { onMount, tick, type Snippet } from "svelte";
   import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
   import Columns2 from "@lucide/svelte/icons/columns-2";
   import Laptop from "@lucide/svelte/icons/laptop";
   import MessagesSquare from "@lucide/svelte/icons/messages-square";
@@ -57,7 +58,11 @@
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { reachesReader } from "../../mavi/onScreen";
   import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { hostPlatform } from "../../stores/platformStore";
+  import { shortcutTextLabel } from "../../ui/platformCopy";
+  import { isCommitSearchChord } from "../../views/commitFilter";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
@@ -68,6 +73,7 @@
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import Checkbox from "../Checkbox.svelte";
+  import Search from "@lucide/svelte/icons/search";
 
   let {
     paneId,
@@ -117,10 +123,13 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
+  /** The thread whose failed replay is being tried again. */
+  let reloading = $state<string | null>(null);
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
+  let timelineRef: ReturnType<typeof MaviTimeline> | undefined = $state();
   let composerRef: ReturnType<typeof MaviComposer> | undefined = $state();
   let osDropActive = $state(false);
   let inAppDropActive = $state(false);
@@ -453,12 +462,14 @@
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let runsClaude = $derived((record?.backend ?? "claude") === "claude");
   let moved = $derived(!!record?.movedToTerminalAt);
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
   let running = $derived(!!summary && summary.phase !== "ended");
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
+  let replayError = $derived(record ? (maviStore.replayErrors[record.key] ?? null) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
   let canSummarizeEnded = $derived(
@@ -544,6 +555,17 @@
     target?.focus({ preventScroll: true });
   }
 
+  async function reload(key: string) {
+    // Another thread's retry may still be under way: it does not hold this one up.
+    if (reloading === key) return;
+    reloading = key;
+    try {
+      await maviStore.reload(key);
+    } finally {
+      if (reloading === key) reloading = null;
+    }
+  }
+
   async function resume() {
     if (!record || resuming) return;
     resuming = true;
@@ -565,6 +587,26 @@
       resuming = false;
     }
   }
+
+  /**
+   * ⌘F with this pane in use finds in its conversation. Heard on the document,
+   * before the app's window handler gives the chord to the view bar's field,
+   * which keeps it everywhere else.
+   */
+  function onFindChord(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || !isCommitSearchChord(event)) return;
+    if (!focused || showNew || !timelineRef || !reachesReader(paneEl)) return;
+    const target = event.target;
+    const inPane = target instanceof Node && paneEl?.contains(target) === true;
+    if (!inPane && target !== document.body) return;
+    event.preventDefault();
+    timelineRef.openFind();
+  }
+
+  onMount(() => {
+    document.addEventListener("keydown", onFindChord);
+    return () => document.removeEventListener("keydown", onFindChord);
+  });
 </script>
 
 <svelte:window ondragend={resetMainDrag} ondrop={resetMainDrag} onblur={resetMainDrag} />
@@ -626,6 +668,7 @@
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
             {#if thread?.model}<span>· {thread.model}</span>{/if}
+            {#if record.effort}<span>· {record.effort} effort</span>{/if}
             {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
           </div>
         </div>
@@ -686,6 +729,17 @@
           {/if}
         {/if}
         {#if record && !showNew}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Find in conversation"
+            title="Find in conversation ({shortcutTextLabel('⌘F', $hostPlatform.os)})"
+            disabled={!thread}
+            data-testid="mavi-find-btn"
+            onclick={() => timelineRef?.openFind()}
+          >
+            <Search size={14} aria-hidden="true" />
+          </button>
           <MaviShareContext targetKey={record.key} disabledReason={running ? null : "Resume this thread to share context into it."} />
         {/if}
         <button
@@ -752,9 +806,14 @@
       {#key record.key}
         <MaviTimeline
           {focused}
+          bind:this={timelineRef}
           {thread}
           {root}
           {working}
+          readOnly={!running || replayError !== null}
+          historyStatus={replayError !== null
+            ? { status: "unavailable", reason: "Earlier messages in this conversation couldn't be loaded." }
+            : (maviStore.historyStatus[record.key] ?? null)}
           autoScroll={maviPrefs.autoScroll}
           showThinking={maviPrefs.showThinking}
           expandTools={maviPrefs.expandTools}
@@ -776,8 +835,27 @@
           onOpenAttachment={openAttachmentFile}
         />
       {/key}
+      {#if replayError !== null}
+        <div class="mavi-lane w-full pt-2">
+          <div class="gp-notice" data-tone="danger" role="alert" data-testid="mavi-replay-error">
+            <CircleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" aria-hidden="true" />
+            <div class="min-w-0 flex-1 break-words">Couldn't load the conversation so far: {replayError}</div>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={reloading === record.key} onclick={() => void reload(record.key)}>
+              {reloading === record.key ? "Trying…" : "Try again"}
+            </button>
+          </div>
+        </div>
+      {/if}
       {#if maviStore.errors[record.key]}
-        <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
+        <div class="mavi-lane w-full pt-2">
+          <div class="gp-notice" data-tone="danger" role="alert" data-testid="mavi-pane-error">
+            <CircleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" aria-hidden="true" />
+            <div class="min-w-0 flex-1 break-words">{maviStore.errors[record.key]}</div>
+            <button type="button" class="gp-icon-btn shrink-0" aria-label="Dismiss" title="Dismiss" onclick={() => maviStore.clearError(record.key)}>
+              <X size={12} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
       {/if}
       {#if thread}
         <MaviProgress {thread} />
@@ -803,9 +881,13 @@
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            model={record.model}
+            onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
+            commandRoot={runsClaude ? root : null}
+            listedCommands={runsClaude ? (thread ?? null) : null}
             touchedFiles={summary?.touched ?? []}
             {pendingHandoff}
             onConfirmHandoff={confirmHandoff}
@@ -815,6 +897,10 @@
             onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
             onStop={() => maviStore.interrupt(record.key)}
             onUnqueue={(i) => maviStore.unqueue(record.key, i)}
+            onEditQueued={(i, text) => maviStore.editQueued(record.key, i, text)}
+            threadKey={record.key}
+            onLeaveQueueEdit={(key, words) => maviStore.addToDraft(key, words)}
+            onMoveQueued={(from, to) => maviStore.moveQueued(record.key, from, to)}
             onReviewApproval={reviewApproval}
           />
         {/key}
@@ -856,7 +942,15 @@
           <div class="mavi-resume-wrap">
             <div class="mavi-lane">
               <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
-                <span>{record.conversationId ? "This thread's agent is not running." : "This thread's agent ended before it saved a conversation."}</span>
+                <span>
+                  {#if !record.conversationId}
+                    This thread's agent ended before it saved a conversation.
+                  {:else if maviStore.historyStatus[record.key]?.status === "found"}
+                    Showing the saved transcript, read-only. Resume to continue.
+                  {:else}
+                    This thread's agent is not running.
+                  {/if}
+                </span>
                 <MaviModePicker
                   mode={record.mode as MaviModeId}
                   place="above"

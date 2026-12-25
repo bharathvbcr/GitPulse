@@ -11,6 +11,7 @@ import { GATES } from "./ci-local.mjs";
 import { inspectHeadlessProvisioningContract } from "./check-release-assets.mjs";
 import {
   INSTALL_HINT,
+  actionsWriteGrants,
   checkoutsPersistingCredentials,
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
@@ -76,6 +77,45 @@ describe("check:workflows", () => {
 
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowsMissingPermissions(dir)).toEqual([]);
+  });
+
+  it("refuses a token that can write to Actions, on the workflow or on a job", () => {
+    const at = (top: string, job = "") => actionsWriteGrants(`on: push\n${top}\njobs:\n  a:\n    runs-on: ubuntu-latest\n${job}    steps:\n      - run: 'echo actions: write'\n`);
+    const workflowGrant = ["the workflow grants actions: write, which nothing here needs"];
+    const jobGrant = ["job a grants actions: write, which nothing here needs"];
+    expect(at("permissions:\n  contents: read\n  actions: write")).toEqual(workflowGrant);
+    expect(at("permissions: write-all")).toEqual(workflowGrant);
+    expect(at("permissions: { contents: read, 'actions': \"write\" }")).toEqual(workflowGrant);
+    expect(at("permissions: {actions: write}")).toEqual(workflowGrant);
+    expect(at("permissions: {}", "    permissions:\n      contents: read\n      actions: write # upload\n")).toEqual(jobGrant);
+    expect(at("permissions: {}", "    permissions: write-all\n")).toEqual(jobGrant);
+    // A job written in flow style hides nothing.
+    const flow = (jobs: string) => actionsWriteGrants(`on: push\npermissions: {}\njobs:${jobs}\n`);
+    expect(flow("\n  a: { uses: ./b.yml, permissions: { actions: write } }")).toEqual(jobGrant);
+    expect(flow("\n  a: { uses: ./b.yml, permissions: write-all }")).toEqual(jobGrant);
+    expect(flow(" { a: { uses: ./b.yml, permissions: write-all } }")).toEqual(["a job grants actions: write, which nothing here needs"]);
+    expect(flow("\n  a: { uses: ./b.yml, permissions: { actions: read } }")).toEqual([]);
+    // Reading Actions, writing elsewhere, or saying the words in a script is fine.
+    expect(at("permissions: read-all", "    permissions:\n      actions: read\n      issues: write\n")).toEqual([]);
+    expect(at("permissions: { actions: read, contents: write }")).toEqual([]);
+    expect(at("permissions: {}")).toEqual([]);
+    // A file the reader refuses is reported, never passed.
+    expect(actionsWriteGrants("a: &x 1\n")).toEqual([expect.stringContaining("its permissions could not be read")]);
+  });
+
+  it("applies that rule to every workflow, and coverage.yml runs on the read-only token", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-workflow-token-"));
+    try {
+      writeFileSync(path.join(dir, "a.yml"), "on: push\npermissions:\n  actions: write\njobs: {}\n");
+      expect(workflowPolicyFindings(dir)).toEqual(["a.yml: the workflow grants actions: write, which nothing here needs"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const real = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    for (const name of workflowFiles(real)) expect(actionsWriteGrants(readFileSync(path.join(real, name), "utf8")), name).toEqual([]);
+    const coverage = readFileSync(path.join(real, "coverage.yml"), "utf8");
+    expect(coverage).toMatch(/^permissions:\n {2}contents: read\n\n/m);
+    expect(coverage).not.toMatch(/^ {4}permissions:/m);
   });
 
   it("refuses a third-party action that is not pinned to a commit", () => {

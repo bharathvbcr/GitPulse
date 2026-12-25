@@ -221,6 +221,7 @@ fn its_task_and_what_the_ledger_read_follow_the_worktree() {
             from: None,
             to: 42,
             fingerprint: None,
+            parser_state: None,
             drafts: Vec::new(),
         }],
     )

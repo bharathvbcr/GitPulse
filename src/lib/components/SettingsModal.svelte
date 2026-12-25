@@ -42,6 +42,7 @@
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Search from "@lucide/svelte/icons/search";
+  import KeyRound from "@lucide/svelte/icons/key-round";
   import Keyboard from "@lucide/svelte/icons/keyboard";
   import X from "@lucide/svelte/icons/x";
   import Puzzle from "@lucide/svelte/icons/puzzle";
@@ -175,6 +176,7 @@
   import LicencesSetting from "./LicencesSetting.svelte";
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
+  import SpendBreakerSettings from "./SpendBreakerSettings.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
@@ -182,6 +184,7 @@
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import IntegrationsSettingsSection from "./settings/IntegrationsSettingsSection.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
   let workspaceImporterOpen = $state(false);
@@ -1026,6 +1029,7 @@
     analysis: FlaskConical,
     keybindings: Keyboard,
     agents: Plug,
+    integrations: KeyRound,
     permissions: Lock,
     hygiene: ShieldCheck,
     awake: Moon,
@@ -2052,7 +2056,7 @@
                     <ClaimGuardSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "compiler-cache"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "compiler-cache", "spend-breakers"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
                     <AgentLimitSetting
@@ -2089,6 +2093,12 @@
                   </div>
                   <div data-setting="compiler-cache" hidden={!shown("compiler-cache")}>
                     <CompilerCacheSettings active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="spend-breakers" hidden={!shown("spend-breakers")}>
+                    <SpendBreakerSettings
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$currentRepoPath}
+                    />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks"])}>
@@ -2435,6 +2445,21 @@
                     />
                   </div>
                 </section>
+                </div>
+              {:else if entry.id === "integrations"}
+                <div class="flex flex-col gap-4">
+                  <div data-setting="integration-gitlab" hidden={!shown("integration-gitlab")}>
+                    <IntegrationsSettingsSection provider="gitlab" active={isOpen && activeSection === "integrations"} />
+                  </div>
+                  <div data-setting="integration-bitbucket" hidden={!shown("integration-bitbucket")}>
+                    <IntegrationsSettingsSection provider="bitbucket" active={isOpen && activeSection === "integrations"} />
+                  </div>
+                  <div data-setting="integration-linear" hidden={!shown("integration-linear")}>
+                    <IntegrationsSettingsSection provider="linear" active={isOpen && activeSection === "integrations"} />
+                  </div>
+                  <div data-setting="integration-jira" hidden={!shown("integration-jira")}>
+                    <IntegrationsSettingsSection provider="jira" active={isOpen && activeSection === "integrations"} />
+                  </div>
                 </div>
               {:else if entry.id === "permissions"}
                 <PermissionsSettings

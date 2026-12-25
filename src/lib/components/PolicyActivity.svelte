@@ -45,6 +45,7 @@
   } from "../harness/policySimulator";
   import { LAYERS } from "../ui/layers";
   import { trapFocus } from "../ui/focusTrap";
+  import { guardedDismiss, modalDismiss } from "./modalGuard";
 
   /**
    * Policy activity, as a disclosure on Work → Overview: the grant ledger and
@@ -244,6 +245,12 @@
     }
     grantModalOpen = true;
   }
+
+  /** Escape and the scrim, which are easy to hit by accident; Cancel and Close stay as they are. */
+  function closeGrantModal() {
+    guardedDismiss(grantSubmitting, () => (grantModalOpen = false));
+  }
+  const dismiss = modalDismiss(closeGrantModal);
 
   async function submitCapabilityGrant(event: SubmitEvent) {
     event.preventDefault();
@@ -681,8 +688,12 @@
     role="dialog"
     aria-modal="true"
     aria-label="Grant scoped capability"
+    tabindex="-1"
     data-testid="policy-grant-modal"
     use:trapFocus
+    onpointerdown={dismiss.onpointerdown}
+    onclick={dismiss.onclick}
+    onkeydown={dismiss.onkeydown}
   >
     <form
       class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float"

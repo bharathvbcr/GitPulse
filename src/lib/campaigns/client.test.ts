@@ -34,6 +34,7 @@ import {
   promoteBestOfNWinner,
   startBestOfNRace,
   startCampaign,
+  candidateCiChip,
   syncMatrixWithRaceUpdate,
   uncommittedLabel,
   verifyBestOfNCandidate,
@@ -409,10 +410,27 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
         ],
       },
     };
+    const narrowedRace = {
+      ...readyRace,
+      candidates: [{ ...readyRace.candidates[0]!, ci_passed: true, ci_narrowed: true }],
+    };
+    expect(syncMatrixWithRaceUpdate(matrices, narrowedRace)["race-1"]?.rows[0]?.ci_narrowed).toBe(true);
     const synced = syncMatrixWithRaceUpdate(matrices, readyRace);
     expect(synced["race-1"]?.rows[0]?.status).toBe("completed");
     expect(synced["race-1"]?.rows[0]?.files_changed).toBe(2);
     expect(syncMatrixWithRaceUpdate({}, readyRace)).toEqual({});
+  });
+
+  it("never shows a pass of the affected tests as a pass of the whole suite", () => {
+    const passed = { status: "completed", ci_passed: true } as const;
+    expect(candidateCiChip(passed)).toEqual({ label: "CI passed", tone: "ok" });
+    expect(candidateCiChip({ ...passed, ci_narrowed: true })).toEqual({
+      label: "Affected tests passed",
+      tone: "warn",
+    });
+    expect(candidateCiChip({ ...passed, ci_passed: false, ci_narrowed: true })).toEqual({ label: "CI failed", tone: "danger" });
+    expect(candidateCiChip({ ...passed, ci_passed: null })).toEqual({ label: "completed", tone: "neutral" });
+    expect(candidateCiChip({ ...passed, ci_narrowed: true, own_checks: "it changes its checks" }).label).toBe("Not verified");
   });
 
   it("formats PromotionReport outcomes with commits_merged, removal_error, and branch_error", () => {

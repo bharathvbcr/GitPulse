@@ -622,6 +622,71 @@ pub(crate) fn resolve_registered_worktree(base_root: &Path, candidate: &str) -> 
     Some(cand_id.checkout.path)
 }
 
+/// A canonical directory resolved to the registered worktree that contains it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedWorktreeTarget {
+    /// Canonical root of the registered worktree containing `target`.
+    pub(crate) root: PathBuf,
+    /// Canonical target directory (`target == root` when pointing at the root).
+    pub(crate) target: PathBuf,
+}
+
+/// Resolves `candidate` (absolute, or relative to `from_dir`) to the registered
+/// worktree of `base_root`'s repository that contains it.
+///
+/// Walks the ancestors of the canonical target directory to the innermost
+/// `.git` entry, then delegates to [`resolve_registered_worktree`] so the
+/// symlink rejection on `.git`, the backpointer check and the persisted
+/// common-directory equality all still apply. Targets inside `.git`, nested
+/// separate repositories, symlinked `.git` entries, bare repositories, and
+/// non-directories return `None`.
+pub(crate) fn resolve_registered_worktree_containing(
+    base_root: &Path,
+    from_dir: &Path,
+    candidate: &str,
+) -> Option<ResolvedWorktreeTarget> {
+    if candidate.is_empty()
+        || candidate.starts_with('~')
+        || candidate.chars().any(char::is_control)
+        || candidate.contains('$')
+        || candidate.contains('`')
+    {
+        return None;
+    }
+    let raw_target = if Path::new(candidate).is_absolute() {
+        PathBuf::from(candidate)
+    } else {
+        from_dir.join(candidate)
+    };
+    let canon_target = raw_target.canonicalize().ok()?;
+    if !canon_target.is_dir() {
+        return None;
+    }
+    for ancestor in canon_target.ancestors() {
+        let Ok(dotgit_meta) = fs::symlink_metadata(ancestor.join(".git")) else {
+            continue;
+        };
+        if dotgit_meta.file_type().is_symlink() || (!dotgit_meta.is_dir() && !dotgit_meta.is_file())
+        {
+            return None;
+        }
+        let root = resolve_registered_worktree(base_root, ancestor.to_str()?)?;
+        if canon_target
+            .strip_prefix(&root)
+            .ok()
+            .and_then(|rel| rel.components().next())
+            == Some(std::path::Component::Normal(std::ffi::OsStr::new(".git")))
+        {
+            return None;
+        }
+        return Some(ResolvedWorktreeTarget {
+            root,
+            target: canon_target,
+        });
+    }
+    None
+}
+
 /// Where a repository's approval is stored.
 ///
 /// The filename is FNV-1a 64 over the path's OS bytes. These hashes are only
@@ -1690,6 +1755,24 @@ pub(crate) fn how_to_trust(headless: bool, checkout: &Path) -> String {
 /// True in the build that has no desktop app to grant trust in.
 pub(crate) const HEADLESS: bool = cfg!(not(feature = "gui"));
 
+/// Set by [`name_the_app_in_refusals`].
+static APP_GRANTS_TRUST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps this process's refusals pointing at the app even though it is built
+/// without the `gui` feature. For `waylode-worktree`, which leaves the desktop
+/// code out only to build faster and is mostly run beside the app: the
+/// headless words would say there is no app to open, and name a
+/// `waylode-mcp trust` that a desktop build of `waylode-mcp` does not have.
+pub fn name_the_app_in_refusals() {
+    APP_GRANTS_TRUST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a refusal uses the headless words, given what
+/// [`name_the_app_in_refusals`] recorded.
+fn refuses_headless(headless: bool, app_grants_trust: bool) -> bool {
+    headless && !app_grants_trust
+}
+
 /// The words of a [`REQUIRED`] refusal. A pure function of `headless` so both
 /// builds' text is tested in one: the desktop build points at the app, and the
 /// headless build (no desktop will ever open) at `waylode-mcp trust`. The
@@ -1819,10 +1902,14 @@ fn require_identified_with(
         return Ok((current, resolution.scope));
     }
     let predates = current.git_dir != current.common_dir && predates_worktree_coverage(&current);
-    let parent = folder_offer(HEADLESS, resolution.always_ask, &|| {
+    let headless = refuses_headless(
+        HEADLESS,
+        APP_GRANTS_TRUST.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let parent = folder_offer(headless, resolution.always_ask, &|| {
         folder::parent_offer(&current.common_dir.path)
     });
-    let mut refusal = refusal_text(HEADLESS, &current, predates, parent.as_deref());
+    let mut refusal = refusal_text(headless, &current, predates, parent.as_deref());
     if let Some(review) = &resolution.review {
         refusal.push(' ');
         refusal.push_str(&review.notice);
@@ -3220,6 +3307,14 @@ mod tests {
         assert!(live.contains("in Waylode and trust it"), "{live}");
         #[cfg(not(feature = "gui"))]
         assert!(live.contains("waylode-mcp trust"), "{live}");
+    }
+
+    #[test]
+    fn a_headless_build_beside_the_app_refuses_in_the_apps_words() {
+        assert!(refuses_headless(true, false));
+        assert!(!refuses_headless(true, true));
+        assert!(!refuses_headless(false, false));
+        assert!(!refuses_headless(false, true));
     }
 
     #[test]
@@ -5368,7 +5463,70 @@ mod tests {
                 resolve_registered_worktree(&canon_main, "../symlinked-wt"),
                 None
             );
+            fs::create_dir_all(symlinked.join("sub")).unwrap();
+            assert_eq!(
+                resolve_registered_worktree_containing(
+                    &canon_main,
+                    &canon_main,
+                    "../symlinked-wt/sub"
+                ),
+                None
+            );
         }
+
+        // The containing reader walks up to the registered worktree root.
+        let canon_wt_b_sub = wt_b.join("sub").canonicalize().unwrap();
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_main, "../wt-b"),
+            Some(ResolvedWorktreeTarget {
+                root: canon_wt_b.clone(),
+                target: canon_wt_b.clone(),
+            })
+        );
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_main, "../wt-b/sub"),
+            Some(ResolvedWorktreeTarget {
+                root: canon_wt_b.clone(),
+                target: canon_wt_b_sub.clone(),
+            })
+        );
+        // A chained relative step from a subdirectory back to the sibling root.
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_wt_b_sub, ".."),
+            Some(ResolvedWorktreeTarget {
+                root: canon_wt_b.clone(),
+                target: canon_wt_b.clone(),
+            })
+        );
+        // Inside `.git`, outside the repository, and a separate nested
+        // repository are not a registered worktree's directory.
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_main, ".git"),
+            None
+        );
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_main, ".git/objects"),
+            None
+        );
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_main, "../other"),
+            None
+        );
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_main, "../wt-b/missing"),
+            None
+        );
+        let nested_other = wt_b.join("nested-other");
+        fs::create_dir_all(nested_other.join("deep")).unwrap();
+        git(&nested_other, &["init", "-b", "main"]);
+        assert_eq!(
+            resolve_registered_worktree_containing(
+                &canon_main,
+                &canon_main,
+                "../wt-b/nested-other/deep"
+            ),
+            None
+        );
     }
 
     #[test]

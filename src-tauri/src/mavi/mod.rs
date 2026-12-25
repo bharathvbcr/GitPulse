@@ -29,7 +29,9 @@
 //! for the same worktree is refused until the first ends; use a worktree.
 
 pub(crate) mod alerts;
+mod approval_gate;
 pub mod codex;
+pub mod commands;
 pub mod history;
 pub mod session;
 pub mod ssh;
@@ -238,6 +240,9 @@ pub struct StartRequest {
     acknowledged: bool,
     #[serde(default)]
     model: Option<String>,
+    /// How hard the agent thinks (`--effort`); its own default when absent.
+    #[serde(default)]
+    effort: Option<String>,
     /// A conversation to continue.
     #[serde(default)]
     resume: Option<String>,
@@ -278,6 +283,7 @@ impl StartRequest {
             mode: "preapproved".to_owned(),
             acknowledged: false,
             model,
+            effort: None,
             resume: None,
             thread_key: None,
             backend,
@@ -307,6 +313,7 @@ impl StartRequest {
             mode: "preapproved".to_owned(),
             acknowledged: false,
             model,
+            effort: None,
             resume: None,
             thread_key: None,
             backend,
@@ -358,8 +365,44 @@ fn check_mode_for(target: &MaviTarget, mode: &str) -> Result<(), String> {
     }
 }
 
-/// The agent's arguments for re-establishing a dropped ssh thread. The mode is
-/// the one the thread is in now, not the one it started in: a live
+/// Refuses a live switch into bypass while the posture is Contained or
+/// Container. A start in bypass is already refused there
+/// ([`session::apply_local_isolation`]); without this a thread started in
+/// another mode could be moved into it afterwards.
+fn refuse_live_bypass(
+    mode: &str,
+    posture: crate::isolation::policy::IsolationPosture,
+) -> Result<(), String> {
+    if mode.trim() == "bypass" && posture != crate::isolation::policy::IsolationPosture::Native {
+        return Err(format!(
+            "Permission mode 'bypass' cannot be combined with '{}' runtime isolation posture.",
+            posture.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// A local agent's arguments without the switch that lets a live control
+/// request move it into bypass, when `isolated`: the refusal in
+/// [`refuse_live_bypass`] is Waylode's, this is the agent's own second wall,
+/// as for a remote agent.
+fn without_bypass_switch(mut args: Vec<String>, isolated: bool) -> Vec<String> {
+    if isolated {
+        let end = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        let mut at = 0;
+        args.retain(|arg| {
+            at += 1;
+            at > end || arg != ALLOW_BYPASS_SWITCH
+        });
+    }
+    args
+}
+
+/// The agent's arguments for re-establishing a dropped ssh thread. The mode and
+/// model are the ones the thread is in now, not the ones it started in: a live
 /// `set_mode` may have tightened it (edit to inspect, say), and a transport
 /// drop is not the person choosing the looser start mode again. The remote
 /// refusal runs again here, so a reconnect can never carry a mode an ssh
@@ -368,12 +411,14 @@ fn reconnect_args(
     base: &StartRequest,
     observed_conv_id: Option<&str>,
     current_mode: &str,
+    current_model: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let mut req = base.clone();
     if let Some(id) = observed_conv_id {
         req.resume = Some(id.to_owned());
     }
     req.mode = current_mode.to_owned();
+    req.model = current_model.map(str::to_owned);
     refuse_unattended_remote(&req.mode)?;
     claude_args(&req)
 }
@@ -422,6 +467,22 @@ pub(crate) fn claude_args(request: &StartRequest) -> Result<Vec<String>, String>
         args.push("--model".into());
         args.push(model.to_owned());
     }
+    if let Some(effort) = request
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let levels = crate::workbench::terminal_command::EFFORT_LEVELS;
+        if !levels.contains(&effort) {
+            return Err(format!(
+                "{effort:?} is not an effort level ({}).",
+                levels.join(", ")
+            ));
+        }
+        args.push("--effort".into());
+        args.push(effort.to_owned());
+    }
     let expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
         Some(mode),
@@ -434,6 +495,24 @@ pub(crate) fn claude_args(request: &StartRequest) -> Result<Vec<String>, String>
         args.extend(WORKTREE_EDIT_ARGS.map(str::to_owned));
     }
     Ok(args)
+}
+
+/// A local agent's arguments with Waylode's command gate, run from `hook`, as
+/// a terminal's agent gets it. Unchanged without one: the thread still starts,
+/// and [`crate::workbench::claude_hook::for_launch`] has logged that it is not
+/// gated. Applied before the isolation's settings, which are merged into this
+/// `--settings`: Claude Code reads only one.
+fn with_command_gate(args: Vec<String>, hook: Option<&Path>) -> Result<Vec<String>, String> {
+    let Some(hook) = hook else {
+        return Ok(args);
+    };
+    let hooks = crate::workbench::claude_hook::command_gate_hooks(hook)?;
+    let mut out = vec![
+        "--settings".to_owned(),
+        serde_json::json!({ "hooks": hooks }).to_string(),
+    ];
+    out.extend(args);
+    Ok(out)
 }
 
 /// `program` resolved on the PATH a GUI launch can see, as an absolute path.
@@ -485,6 +564,14 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     command
 }
 
+/// The command that runs a local agent: [`command_for`], with its builds taking
+/// the build leases a terminal agent's take.
+fn local_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
+    let mut command = command_for(program, path);
+    crate::sysload::lease::apply_agent_launch_env(&mut command);
+    command
+}
+
 /// The command that runs a remote agent: [`command_for`], then the
 /// environment cleared to what ssh needs ([`ssh::confine_env`]), last, so no
 /// variable set or kept before it reaches the host through `SendEnv`.
@@ -528,6 +615,18 @@ fn start_inner(
             "Codex and ACP Mavi threads currently run only in a local worktree.",
         ));
     }
+    // Refused rather than dropped: the thread would run at another effort than
+    // the one asked for.
+    if request.backend != MaviBackend::Claude
+        && request
+            .effort
+            .as_deref()
+            .is_some_and(|e| !e.trim().is_empty())
+    {
+        return Err(CommandError::plain(
+            "Only Claude Code threads take a reasoning effort.",
+        ));
+    }
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
     }
@@ -545,6 +644,8 @@ fn start_inner(
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
             let cmd = if let Some(args) = claude_command_args.clone() {
+                let hook = crate::workbench::claude_hook::for_launch("claude");
+                let args = with_command_gate(args, hook.binary())?;
                 let (isolated_args, isolation_spec) = session::apply_local_isolation(
                     "claude",
                     request.mode.trim(),
@@ -553,11 +654,12 @@ fn start_inner(
                     policy_override,
                 )
                 .map_err(CommandError::plain)?;
+                let isolated_args = without_bypass_switch(isolated_args, isolation_spec.is_some());
                 let (program, path) = match program_override.as_deref() {
                     Some(custom) => (custom.to_owned(), std::env::var_os("PATH")),
                     None => resolve("claude")?,
                 };
-                let mut command = command_for(&program, path);
+                let mut command = local_command(&program, path);
                 if let Some(owner) = owner_key_for(&request) {
                     command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
                 }
@@ -676,16 +778,22 @@ fn start_inner(
             keys,
         }
     };
-    let id = format!(
-        "mavi-{}-{}",
-        session::now_ms(),
-        state.counter.fetch_add(1, Ordering::Relaxed)
-    );
     let mode = request.mode.trim().to_owned();
     let model = request.model.clone().filter(|m| !m.trim().is_empty());
     if let Some(m) = model.as_deref() {
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
+    // The same gate a terminal agent's PTY waits at, once the start is known to
+    // be allowed otherwise. An agent on an ssh host does not load this machine.
+    if let MaviTarget::Local { root } = &target {
+        crate::sysload::admit(crate::sysload::Site::AgentSpawn, root)
+            .map_err(|refused| CommandError::plain(refused.message()))?;
+    }
+    let id = format!(
+        "mavi-{}-{}",
+        session::now_ms(),
+        state.counter.fetch_add(1, Ordering::Relaxed)
+    );
 
     let session = match request.backend {
         MaviBackend::Claude => {
@@ -701,9 +809,13 @@ fn start_inner(
                     let base_request = request.clone();
                     let _ = args;
                     let factory: session::ReconnectFactory =
-                        Arc::new(move |observed_conv_id, current_mode| {
-                            let args =
-                                reconnect_args(&base_request, observed_conv_id, current_mode)?;
+                        Arc::new(move |observed_conv_id, current_mode, current_model| {
+                            let args = reconnect_args(
+                                &base_request,
+                                observed_conv_id,
+                                current_mode,
+                                current_model,
+                            )?;
                             let (program, path) = resolve("ssh")?;
                             let mut command = ssh_command(&program, path);
                             command.args(ssh::ssh_args(
@@ -772,14 +884,11 @@ fn start_inner(
                 .ok_or_else(|| {
                     CommandError::plain("Select an ACP custom launcher profile first.")
                 })?;
-            let profile = crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
-                CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
-            })?;
-            if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
-                return Err(CommandError::plain(format!(
-                    "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
-                )));
-            }
+            let profile = crate::tool_config::custom_launcher_for(
+                launcher_id,
+                crate::tool_config::CustomLauncherMode::Acp,
+            )
+            .map_err(CommandError::plain)?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("ACP requires a local worktree."));
             };
@@ -810,6 +919,9 @@ fn start_inner(
     Ok(summary)
 }
 
+const REMOTE_ELSEWHERE: &str = "Claude Code saved this conversation for another directory on the host; it can only continue there.";
+const REMOTE_ABSENT: &str = "Claude Code saved no conversation with this id on the host.";
+
 /// A resumed conversation's earlier turns, from Claude Code's transcript.
 ///
 /// Refuses a local resume whose transcript was saved for another directory:
@@ -833,21 +945,27 @@ fn earlier_turns(
             let root = Path::new(root);
             let found = history::check(root, &id);
             match found.state {
-                history::MaviTranscriptState::Found => Ok(history::load(root, &id)
-                    .unwrap_or_else(|reason| history::unavailable(&reason))),
-                history::MaviTranscriptState::Elsewhere => Err(CommandError::plain(
-                    found.reason.unwrap_or_else(|| "This conversation belongs to another directory.".into()),
-                )),
+                history::MaviTranscriptState::Found => {
+                    Ok(history::load(root, &id)
+                        .unwrap_or_else(|reason| history::unavailable(&reason)))
+                }
+                history::MaviTranscriptState::Elsewhere => {
+                    Err(CommandError::plain(found.reason.unwrap_or_else(|| {
+                        "This conversation belongs to another directory.".into()
+                    })))
+                }
                 _ => Ok(history::unavailable(
-                    found.reason.as_deref().unwrap_or("The transcript could not be found."),
+                    found
+                        .reason
+                        .as_deref()
+                        .unwrap_or("The transcript could not be found."),
                 )),
             }
         }
         MaviTarget::Ssh { host, dir } => match history::load_remote(host, dir, &id) {
             Ok(history::RemoteLoad::Loaded(history)) => Ok(history),
-            Ok(history::RemoteLoad::Elsewhere) => Err(CommandError::plain(
-                "Claude Code saved this conversation for another directory on the host; it can only continue there.",
-            )),
+            Ok(history::RemoteLoad::Elsewhere) => Err(CommandError::plain(REMOTE_ELSEWHERE)),
+            Ok(history::RemoteLoad::Absent) => Ok(history::unavailable(REMOTE_ABSENT)),
             Err(reason) => Ok(history::unavailable(&reason)),
         },
     }
@@ -971,11 +1089,36 @@ pub async fn cmd_mavi_set_mode(
         let trimmed = mode.trim().to_owned();
         let session = state.get(&id)?;
         check_mode_for(&session.target, &trimmed)?;
+        // Read only for bypass, so a policy that cannot be read never stops a
+        // thread from being moved to a tighter mode.
+        if trimmed == "bypass" {
+            let policy = crate::isolation::effective::effective_isolation_policy()?;
+            refuse_live_bypass(&trimmed, policy.posture)?;
+        }
         let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
             &trimmed,
             acknowledged.unwrap_or(false),
         )?;
         Ok(session.set_mode(trimmed, wire_mode)?)
+    })
+    .await
+}
+
+/// Changes a running Claude Code thread's model live over the control stream,
+/// from its next request on. No model is the agent's own default.
+#[tauri::command(async)]
+pub async fn cmd_mavi_set_model(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    model: Option<String>,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let model = model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+        if let Some(m) = model.as_deref() {
+            crate::workbench::terminal_command::validate_model_id("model", m)?;
+        }
+        Ok(state.get(&id)?.set_model(model)?)
     })
     .await
 }
@@ -1076,7 +1219,7 @@ pub async fn cmd_mavi_file_diff(
                         "Couldn't read that file's diff from the host.",
                     ));
                 }
-                let patch = dc_redact::redact_secrets(&String::from_utf8_lossy(&bytes));
+                let patch = crate::ledger::redact::vendor_text(&String::from_utf8_lossy(&bytes));
                 Ok(MaviFileDiff { patch, truncated })
             }
         }
@@ -1088,6 +1231,143 @@ pub async fn cmd_mavi_file_diff(
 /// turn's fingerprint) as a path relative to the worktree root.
 fn relative_to(root: &Path, path: &str) -> String {
     worktree::relative_text(&root.to_string_lossy(), path).unwrap_or_else(|| path.to_owned())
+}
+
+/// Which saved transcript to read, and where.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HistoryRequest {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+/// Whether a stopped thread's transcript could be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaviHistoryStatus {
+    Found,
+    /// Saved for another directory: a resume would refuse it, so viewing does.
+    Elsewhere,
+    Absent,
+    /// It could not be looked for or read; `reason` says why.
+    Unavailable,
+}
+
+/// A stopped thread's earlier turns, as timeline lines.
+#[derive(Debug, Clone, Serialize)]
+pub struct MaviHistory {
+    pub status: MaviHistoryStatus,
+    pub lines: Vec<String>,
+    pub turns: u32,
+    pub truncated: bool,
+    pub reason: Option<String>,
+}
+
+impl MaviHistory {
+    fn found(history: history::History) -> Self {
+        let mut lines = history.lines;
+        // The marker says Mavi takes over from here; nothing does while the
+        // thread is only being read.
+        if lines
+            .last()
+            .is_some_and(|line| line.contains("\"type\":\"mavi_history_end\""))
+        {
+            lines.pop();
+        }
+        Self {
+            status: MaviHistoryStatus::Found,
+            lines,
+            turns: history.turns,
+            truncated: history.truncated,
+            reason: None,
+        }
+    }
+
+    fn without_lines(status: MaviHistoryStatus, reason: Option<String>) -> Self {
+        Self {
+            status,
+            lines: Vec::new(),
+            turns: 0,
+            truncated: false,
+            reason,
+        }
+    }
+}
+
+fn load_history(request: HistoryRequest) -> Result<MaviHistory, CommandError> {
+    let id = request.conversation_id.trim().to_ascii_lowercase();
+    if !ssh::is_uuid(&id) {
+        return Err(CommandError::plain("A conversation id is a UUID."));
+    }
+    match (&request.repo_path, &request.host) {
+        (Some(repo_path), None) => {
+            let root = worktree_root(repo_path)?;
+            // The spelling the agent ran in, which its transcript is filed under.
+            let root = crate::engine::process::plain_path_text(&root.to_string_lossy());
+            let root = Path::new(&root);
+            let found = history::check(root, &id);
+            let status = match found.state {
+                history::MaviTranscriptState::Found => {
+                    return Ok(history::load(root, &id).map_or_else(
+                        |reason| {
+                            MaviHistory::without_lines(MaviHistoryStatus::Unavailable, Some(reason))
+                        },
+                        MaviHistory::found,
+                    ))
+                }
+                history::MaviTranscriptState::Elsewhere => MaviHistoryStatus::Elsewhere,
+                history::MaviTranscriptState::Absent => MaviHistoryStatus::Absent,
+                history::MaviTranscriptState::Unknown => MaviHistoryStatus::Unavailable,
+            };
+            Ok(MaviHistory::without_lines(status, found.reason))
+        }
+        (None, Some(host)) => {
+            let dir = request.dir.as_deref().unwrap_or("~").trim();
+            if !ssh::valid_host(host) {
+                return Err(CommandError::plain(
+                    "That is not a host name ssh accepts here.",
+                ));
+            }
+            if !ssh::valid_remote_dir(dir) {
+                return Err(CommandError::plain(
+                    "Give the remote directory as an absolute or ~/ path.",
+                ));
+            }
+            Ok(match history::load_remote(host, dir, &id) {
+                Ok(history::RemoteLoad::Loaded(history)) => MaviHistory::found(history),
+                Ok(history::RemoteLoad::Elsewhere) => MaviHistory::without_lines(
+                    MaviHistoryStatus::Elsewhere,
+                    Some(REMOTE_ELSEWHERE.into()),
+                ),
+                Ok(history::RemoteLoad::Absent) => MaviHistory::without_lines(
+                    MaviHistoryStatus::Absent,
+                    Some(REMOTE_ABSENT.into()),
+                ),
+                Err(reason) => {
+                    MaviHistory::without_lines(MaviHistoryStatus::Unavailable, Some(reason))
+                }
+            })
+        }
+        _ => Err(CommandError::plain(
+            "Choose this computer or an ssh host, not both.",
+        )),
+    }
+}
+
+/// A stopped thread's earlier turns, read from Claude Code's saved transcript
+/// without starting an agent.
+///
+/// Not gated on repository trust, as [`cmd_mavi_conversation_check`] is not:
+/// it runs nothing in the repository (no agent, no git) and reads only Claude
+/// Code's own files, each line redacted as a live one is.
+#[tauri::command(async)]
+pub async fn cmd_mavi_history(request: HistoryRequest) -> Result<MaviHistory, IpcError> {
+    off_thread(move || load_history(request)).await
 }
 
 /// Whether a conversation can be resumed in `repo_path`: its transcript is
@@ -1109,6 +1389,18 @@ pub async fn cmd_mavi_conversation_check(
         ))
     })
     .await
+}
+
+/// The Claude Code commands and skills kept in the checkout at `repo_path`,
+/// for the composer's `/` menu.
+///
+/// Not gated on repository trust, as [`cmd_mavi_history`] is not: it runs
+/// nothing in the repository and only reads the names and descriptions.
+#[tauri::command(async)]
+pub async fn cmd_mavi_list_commands(
+    repo_path: String,
+) -> Result<Vec<commands::MaviProjectCommand>, IpcError> {
+    off_thread(move || Ok(commands::list(&worktree_root(&repo_path)?))).await
 }
 
 /// The concrete hosts in `~/.ssh/config`.
@@ -1147,6 +1439,7 @@ mod tests {
             mode: mode.into(),
             acknowledged,
             model: None,
+            effort: None,
             resume: None,
             thread_key: None,
             backend: MaviBackend::Claude,
@@ -1248,22 +1541,33 @@ mod tests {
         // The person moved the thread from edit to inspect; the ssh link then
         // dropped. The relaunched agent runs in inspect, not edit.
         assert_eq!(
-            reconnect_args(&start, None, "inspect").unwrap(),
+            reconnect_args(&start, None, "inspect", None).unwrap(),
             inspect_args
         );
         // The observed conversation is resumed in the current mode.
         let conv = "0d235a3d-03cf-44a9-ad04-effb59321456";
-        let resumed = reconnect_args(&start, Some(conv), "inspect").unwrap();
+        let resumed = reconnect_args(&start, Some(conv), "inspect", None).unwrap();
         assert!(resumed.iter().any(|a| a == conv), "{resumed:?}");
         let flag = |args: &[String]| {
             let at = args.iter().position(|a| a == "--permission-mode").unwrap();
             args[at + 1].clone()
         };
         assert_eq!(flag(&resumed), flag(&inspect_args));
+        // The model is the current one as well, or none after a switch to the
+        // agent's own default.
+        start.model = Some("opus".into());
+        let model = |now: Option<&str>| {
+            let args = reconnect_args(&start, Some(conv), "inspect", now).unwrap();
+            args.iter()
+                .position(|a| a == "--model")
+                .map(|at| args[at + 1].clone())
+        };
+        assert_eq!(model(Some("sonnet")).as_deref(), Some("sonnet"));
+        assert_eq!(model(None), None);
         // A mode an ssh thread may not use is refused on reconnect too.
         for mode in ["bypass", "auto_review", "preapproved"] {
             assert_eq!(
-                reconnect_args(&start, None, mode).unwrap_err(),
+                reconnect_args(&start, None, mode, None).unwrap_err(),
                 SSH_UNGATED_REFUSAL,
                 "{mode}"
             );
@@ -1291,6 +1595,30 @@ mod tests {
             .iter()
             .any(|(name, value)| *name == "PATH"
                 && value.map(|v| v == "/usr/bin:/bin") == Some(true)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_agents_builds_take_leases_and_a_remote_ones_do_not() {
+        let serial = crate::test_support::env::env_serial();
+        let (_home, _env, bin) = crate::test_support::lease_links(&serial);
+        let local = local_command("claude", Some("/usr/bin:/bin".into()));
+        assert_eq!(
+            crate::test_support::command_path(&local).unwrap(),
+            [bin.clone(), "/usr/bin".into(), "/bin".into()]
+        );
+        assert!(local
+            .get_envs()
+            .any(|(name, value)| name == crate::hooks::lease_env::BIN_ENV
+                && value == Some(bin.as_os_str())));
+
+        let remote = ssh_command("ssh", Some("/usr/bin:/bin".into()));
+        assert!(!crate::test_support::command_path(&remote)
+            .unwrap()
+            .contains(&bin));
+        assert!(!remote
+            .get_envs()
+            .any(|(name, _)| name == crate::hooks::lease_env::BIN_ENV));
     }
 
     #[test]
@@ -1355,6 +1683,218 @@ mod tests {
     }
 
     #[test]
+    fn a_local_thread_cannot_be_switched_into_bypass_under_an_isolated_posture() {
+        use crate::isolation::policy::IsolationPosture;
+        assert_eq!(
+            refuse_live_bypass("bypass", IsolationPosture::Native),
+            Ok(())
+        );
+        for posture in [IsolationPosture::Contained, IsolationPosture::Container] {
+            for mode in ["bypass", " bypass "] {
+                let err = refuse_live_bypass(mode, posture).expect_err(mode);
+                assert!(
+                    err.contains("bypass") && err.contains(posture.as_str()),
+                    "{err}"
+                );
+            }
+            // Every other mode stays reachable, tighter ones above all.
+            for mode in [
+                "inspect",
+                "ask",
+                "plan",
+                "edit",
+                "preapproved",
+                "auto_review",
+            ] {
+                assert_eq!(refuse_live_bypass(mode, posture), Ok(()), "{mode}");
+            }
+        }
+        // An isolated local agent is not given the switch into bypass either;
+        // a prompt that happens to spell the flag is left alone.
+        let args = claude_args(&request("ask", false)).unwrap();
+        assert!(args.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+        assert_eq!(without_bypass_switch(args.clone(), false), args);
+        let isolated = without_bypass_switch(args.clone(), true);
+        assert!(!isolated.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+        assert_eq!(isolated.len(), args.len() - 1);
+        assert!(isolated.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
+        let prompt = vec![
+            ALLOW_BYPASS_SWITCH.to_owned(),
+            "--".to_owned(),
+            ALLOW_BYPASS_SWITCH.to_owned(),
+        ];
+        assert_eq!(
+            without_bypass_switch(prompt, true),
+            ["--", ALLOW_BYPASS_SWITCH]
+        );
+    }
+
+    /// The one `--settings` object in `args`.
+    #[cfg(unix)]
+    fn settings_in(args: &[String]) -> serde_json::Value {
+        let at: Vec<usize> = (0..args.len())
+            .filter(|&i| args[i] == "--settings")
+            .collect();
+        assert_eq!(at.len(), 1, "{args:?}");
+        serde_json::from_str(&args[at[0] + 1]).expect("settings JSON")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_agent_carries_the_command_gate_beside_the_isolation_settings() {
+        use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
+        let hook = Path::new("/opt/waylode/waylode-hook");
+        for (mode, acknowledged) in [("ask", false), ("preapproved", false), ("bypass", true)] {
+            let plain = claude_args(&request(mode, acknowledged)).unwrap();
+            // No hook binary: the thread starts as it did.
+            assert_eq!(with_command_gate(plain.clone(), None).unwrap(), plain);
+            let gated = with_command_gate(plain.clone(), Some(hook)).unwrap();
+            assert_eq!(gated[2..], plain[..], "{mode}");
+            let hooks = settings_in(&gated)["hooks"].clone();
+            assert_eq!(hooks["PreToolUse"][0]["matcher"], "^Bash$");
+        }
+
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", base.join("config").to_str().unwrap());
+        let root = base.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        crate::test_support::git_in(&root, &["init", "-q"]);
+        crate::test_support::trust_repo(&root);
+        let gated =
+            with_command_gate(claude_args(&request("ask", false)).unwrap(), Some(hook)).unwrap();
+        let contained = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let (args, _) =
+            session::apply_local_isolation("claude", "ask", &root, gated, Some(&contained))
+                .unwrap();
+        let settings = settings_in(&args);
+        assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], "^Bash$");
+        assert!(settings.get("sandbox").is_some(), "{settings}");
+    }
+
+    /// What the started process is really given.
+    #[cfg(unix)]
+    #[test]
+    fn a_started_local_agent_is_given_the_command_gate() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        let script = |name: &str, body: String| {
+            let path = root.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let hook = script("waylode-hook", "#!/bin/sh\n".to_owned());
+        let given = root.join("given");
+        let program = script(
+            "claude",
+            format!(
+                "#!/bin/sh\nprintf '%s\\0' \"$@\" > '{0}.part'\nmv '{0}.part' '{0}'\n",
+                given.display()
+            ),
+        );
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", root.join("config").to_str().unwrap())
+            .remove("GITPULSE_HOOK_PATH")
+            .set("WAYLODE_HOOK_PATH", &hook);
+        crate::test_support::trust_repo(&repo);
+        let mut req = request("preapproved", false);
+        req.repo_path = Some(repo.to_string_lossy().into_owned());
+        let state = MaviState::default();
+        let summary = state
+            .start_with_options(
+                req,
+                Arc::new(|_, _| {}),
+                Some(program.to_string_lossy().into_owned()),
+                Some(&crate::isolation::policy::IsolationPolicy::default()),
+            )
+            .expect("start");
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(20),
+            || given.exists()
+        ));
+        state.stop_session(&summary.id);
+        let args: Vec<String> = std::fs::read_to_string(&given)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
+        let settings = settings_in(&args);
+        let command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(command.contains(&*hook.to_string_lossy()), "{command}");
+        assert!(command.ends_with("command-gate"), "{command}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_local_thread_is_refused_under_the_pressure_that_refuses_a_terminal() {
+        use crate::sysload::{GovernorInput, Level};
+        use std::os::unix::fs::PermissionsExt as _;
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", root.join("config").to_str().unwrap());
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        crate::test_support::trust_repo(&repo);
+        let ran = root.join("ran");
+        let program = root.join("agent");
+        std::fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = MaviState::default();
+        let start = |backend: MaviBackend| {
+            let mut req = request("ask", false);
+            req.repo_path = Some(repo.to_string_lossy().into_owned());
+            req.backend = backend;
+            state.start_with_options(
+                req,
+                Arc::new(|_, _| {}),
+                Some(program.to_string_lossy().into_owned()),
+                Some(&crate::isolation::policy::IsolationPolicy::default()),
+            )
+        };
+
+        let pressed =
+            crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
+        for backend in [MaviBackend::Claude, MaviBackend::Codex] {
+            let refusal = start(backend).unwrap_err();
+            assert!(
+                refusal
+                    .message()
+                    .contains("Agent launch refused (agent_spawn)"),
+                "{refusal:?}"
+            );
+        }
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+        assert!(!ran.exists(), "a refused agent ran");
+        drop(pressed);
+
+        // Refused, not spent: the same thread starts once the pressure clears.
+        let _calm = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Normal));
+        let summary = start(MaviBackend::Claude).expect("start");
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(20),
+            || ran.exists()
+        ));
+        state.stop_session(&summary.id);
+    }
+
+    #[test]
     fn resume_ids_and_models_are_validated() {
         let mut r = request("edit", false);
         r.resume = Some("0D235A3D-03CF-44A9-AD04-EFFB59321456".into());
@@ -1366,6 +1906,55 @@ mod tests {
         let mut m = request("edit", false);
         m.model = Some("--settings".into());
         assert!(claude_args(&m).is_err());
+    }
+
+    #[test]
+    fn effort_is_one_of_the_known_levels_and_survives_a_reconnect() {
+        let effort_of = |args: &[String]| {
+            args.iter()
+                .position(|a| a == "--effort")
+                .map(|at| args[at + 1].clone())
+        };
+        // Unasked, the agent keeps its own default.
+        let mut r = request("ask", false);
+        assert_eq!(effort_of(&claude_args(&r).unwrap()), None);
+        r.effort = Some("  ".into());
+        assert_eq!(effort_of(&claude_args(&r).unwrap()), None);
+        for level in crate::workbench::terminal_command::EFFORT_LEVELS {
+            r.effort = Some(level.into());
+            assert_eq!(effort_of(&claude_args(&r).unwrap()).as_deref(), Some(level));
+        }
+        for bad in ["turbo", "HIGH", "--model"] {
+            r.effort = Some(bad.into());
+            assert!(claude_args(&r).is_err(), "{bad}");
+        }
+
+        let mut remote: StartRequest = serde_json::from_value(serde_json::json!({
+            "host": "devbox",
+            "dir": "/srv/app",
+            "mode": "edit",
+            "effort": "xhigh"
+        }))
+        .unwrap();
+        let again = reconnect_args(
+            &remote,
+            Some("0d235a3d-03cf-44a9-ad04-effb59321456"),
+            "ask",
+            None,
+        )
+        .unwrap();
+        assert_eq!(effort_of(&again).as_deref(), Some("xhigh"));
+
+        // An agent that takes none is not started without it.
+        remote.host = None;
+        remote.dir = None;
+        remote.repo_path = Some("/nonexistent/waylode-mavi".into());
+        remote.backend = MaviBackend::Codex;
+        let refused = start(&MaviState::default(), remote, Arc::new(|_, _| {})).unwrap_err();
+        assert!(
+            refused.into_message().contains("reasoning effort"),
+            "an effort Codex cannot take is refused by name"
+        );
     }
 
     #[test]
@@ -1433,5 +2022,73 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    fn history_request(value: serde_json::Value) -> Result<MaviHistory, CommandError> {
+        load_history(serde_json::from_value(value).expect("a HistoryRequest"))
+    }
+
+    #[test]
+    fn a_history_request_is_validated_before_anything_is_read() {
+        let id = "0d235a3d-03cf-44a9-ad04-effb59321456";
+        for (request, want) in [
+            (
+                serde_json::json!({"conversationId": "../etc/passwd", "repoPath": "/repo"}),
+                "UUID",
+            ),
+            (serde_json::json!({"conversationId": id}), "not both"),
+            (
+                serde_json::json!({"conversationId": id, "repoPath": "/repo", "host": "devbox"}),
+                "not both",
+            ),
+            (
+                serde_json::json!({"conversationId": id, "host": "-oProxyCommand=evil"}),
+                "host name",
+            ),
+            (
+                serde_json::json!({"conversationId": id, "host": "devbox", "dir": "relative"}),
+                "remote directory",
+            ),
+        ] {
+            let error = history_request(request.clone()).expect_err("refused");
+            let error = format!("{error:?}");
+            assert!(error.contains(want), "{request}: {error}");
+        }
+        assert!(serde_json::from_value::<HistoryRequest>(
+            serde_json::json!({"conversationId": id, "path": "/etc/passwd"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_stopped_thread_without_a_transcript_reads_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let history = history_request(serde_json::json!({
+            "conversationId": "0d235a3d-03cf-44a9-ad04-effb59321456",
+            "repoPath": dir.path(),
+        }))
+        .expect("an answer, not an error");
+        assert_eq!(history.status, MaviHistoryStatus::Absent);
+        assert!(history.lines.is_empty() && history.reason.is_some());
+    }
+
+    #[test]
+    fn a_read_only_history_does_not_say_mavi_continues_from_it() {
+        let prompt = serde_json::json!({"type": "user", "message": {"role": "user", "content": "mavi_history_end"}});
+        let read = history::convert(&prompt.to_string(), true);
+        assert!(read
+            .lines
+            .last()
+            .unwrap()
+            .contains("\"type\":\"mavi_history_end\""));
+        let kept = read.lines.len() - 1;
+        let history = MaviHistory::found(read);
+        assert_eq!(history.lines.len(), kept);
+        assert!(history
+            .lines
+            .iter()
+            .any(|line| line.contains("\"type\":\"mavi_user\"")));
+        assert!(history.truncated && history.turns == 1);
     }
 }

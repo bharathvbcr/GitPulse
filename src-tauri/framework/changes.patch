@@ -32,6 +32,158 @@
 +# normalize_comments = true
 +# wrap_comments = true
 
+--- a/tauri/src/app.rs
++++ b/tauri/src/app.rs
+@@ -68,7 +68,7 @@
+ /// A closure that is run every time a page starts or finishes loading.
+ pub type OnPageLoad<R> = dyn Fn(&Webview<R>, &PageLoadPayload<'_>) + Send + Sync + 'static;
+ /// A closure that is run when the web content process terminates.
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(not(any(target_os = "windows", target_os = "android")))]
+ pub type OnWebContentProcessTerminate<R> = dyn Fn(&Webview<R>) + Send + Sync + 'static;
+ pub type ChannelInterceptor<R> =
+   Box<dyn Fn(&Webview<R>, CallbackFn, usize, &InvokeResponseBody) -> bool + Send + Sync + 'static>;
+@@ -1665,7 +1665,7 @@
+   on_permission_request: Option<Arc<crate::webview::PermissionRequestHandler<R>>>,
+ 
+   /// Web content process termination hook.
+-  #[cfg(any(target_os = "macos", target_os = "ios"))]
++  #[cfg(not(any(target_os = "windows", target_os = "android")))]
+   on_web_content_process_terminate: Option<Arc<OnWebContentProcessTerminate<R>>>,
+ 
+   /// All passed plugins
+@@ -1759,7 +1759,7 @@
+       channel_interceptor: None,
+       on_page_load: None,
+       on_permission_request: None,
+-      #[cfg(any(target_os = "macos", target_os = "ios"))]
++      #[cfg(not(any(target_os = "windows", target_os = "android")))]
+       on_web_content_process_terminate: None,
+       plugins: PluginStore::default(),
+       uri_scheme_protocols: Default::default(),
+@@ -1994,8 +1994,8 @@
+   ///
+   /// ## Platform-specific
+   ///
+-  /// - **Linux / Windows / Android:** Unsupported.
+-  #[cfg(any(target_os = "macos", target_os = "ios"))]
++  /// - **Windows / Android:** Unsupported.
++  #[cfg(not(any(target_os = "windows", target_os = "android")))]
+   #[must_use]
+   pub fn on_web_content_process_terminate<F>(mut self, on_web_content_process_terminate: F) -> Self
+   where
+@@ -2509,7 +2509,7 @@
+       self.invoke_handler,
+       self.on_page_load,
+       self.on_permission_request,
+-      #[cfg(any(target_os = "macos", target_os = "ios"))]
++      #[cfg(not(any(target_os = "windows", target_os = "android")))]
+       self.on_web_content_process_terminate,
+       self.uri_scheme_protocols,
+       self.state,
+
+--- a/tauri/src/ipc/protocol.rs
++++ b/tauri/src/ipc/protocol.rs
+@@ -567,7 +567,7 @@
+       PluginStore::default(),
+       Box::new(|_| false),
+       None,
+-      #[cfg(any(target_os = "macos", target_os = "ios"))]
++      #[cfg(not(any(target_os = "windows", target_os = "android")))]
+       None,
+       Default::default(),
+       Default::default(),
+@@ -651,7 +651,7 @@
+       PluginStore::default(),
+       Box::new(|_| false),
+       None,
+-      #[cfg(any(target_os = "macos", target_os = "ios"))]
++      #[cfg(not(any(target_os = "windows", target_os = "android")))]
+       None,
+       Default::default(),
+       Default::default(),
+@@ -720,7 +720,7 @@
+       PluginStore::default(),
+       Box::new(|_| false),
+       None,
+-      #[cfg(any(target_os = "macos", target_os = "ios"))]
++      #[cfg(not(any(target_os = "windows", target_os = "android")))]
+       None,
+       Default::default(),
+       Default::default(),
+
+--- a/tauri/src/manager/mod.rs
++++ b/tauri/src/manager/mod.rs
+@@ -31,7 +31,7 @@
+   utils::{PackageInfo, config::Config},
+ };
+ 
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(not(any(target_os = "windows", target_os = "android")))]
+ use crate::app::OnWebContentProcessTerminate;
+ 
+ #[cfg(desktop)]
+@@ -258,9 +258,8 @@
+     invoke_handler: Box<InvokeHandler<R>>,
+     on_page_load: Option<Arc<OnPageLoad<R>>>,
+     on_permission_request: Option<Arc<crate::webview::PermissionRequestHandler<R>>>,
+-    #[cfg(any(target_os = "macos", target_os = "ios"))] on_web_content_process_terminate: Option<
+-      Arc<OnWebContentProcessTerminate<R>>,
+-    >,
++    #[cfg(not(any(target_os = "windows", target_os = "android")))]
++    on_web_content_process_terminate: Option<Arc<OnWebContentProcessTerminate<R>>>,
+     uri_scheme_protocols: HashMap<String, Arc<webview::UriSchemeProtocol<R>>>,
+     state: StateManager,
+     #[cfg(desktop)] menu_event_listener: Vec<crate::app::GlobalMenuEventListener<AppHandle<R>>>,
+@@ -306,7 +305,7 @@
+         invoke_handler,
+         on_page_load,
+         on_permission_request,
+-        #[cfg(any(target_os = "macos", target_os = "ios"))]
++        #[cfg(not(any(target_os = "windows", target_os = "android")))]
+         on_web_content_process_terminate,
+         uri_scheme_protocols: Mutex::new(uri_scheme_protocols),
+         event_listeners: Arc::new(webview_event_listeners),
+@@ -805,7 +804,7 @@
+       PluginStore::default(),
+       Box::new(|_| false),
+       None,
+-      #[cfg(any(target_os = "macos", target_os = "ios"))]
++      #[cfg(not(any(target_os = "windows", target_os = "android")))]
+       None,
+       Default::default(),
+       Default::default(),
+
+--- a/tauri/src/manager/webview.rs
++++ b/tauri/src/manager/webview.rs
+@@ -28,7 +28,7 @@
+   webview::PageLoadPayload,
+ };
+ 
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(not(any(target_os = "windows", target_os = "android")))]
+ use crate::app::OnWebContentProcessTerminate;
+ 
+ use super::{
+@@ -76,7 +76,7 @@
+   /// The permission request hook, invoked when the webview requests a permission.
+   pub on_permission_request: Option<Arc<crate::webview::PermissionRequestHandler<R>>>,
+   /// The web content process termination hook.
+-  #[cfg(any(target_os = "macos", target_os = "ios"))]
++  #[cfg(not(any(target_os = "windows", target_os = "android")))]
+   pub on_web_content_process_terminate: Option<Arc<OnWebContentProcessTerminate<R>>>,
+   /// The webview protocols available to all webviews.
+   pub uri_scheme_protocols: Mutex<HashMap<String, Arc<UriSchemeProtocol<R>>>>,
+@@ -344,7 +344,7 @@
+         }));
+     }
+ 
+-    #[cfg(any(target_os = "macos", target_os = "ios"))]
++    #[cfg(not(any(target_os = "windows", target_os = "android")))]
+     if pending.on_web_content_process_terminate_handler.is_none() {
+       let app_manager_ = manager.manager_owned();
+       if app_manager_
+
 --- a/tauri/src/test/mock_runtime.rs
 +++ b/tauri/src/test/mock_runtime.rs
 @@ -845,7 +845,10 @@
@@ -75,6 +227,36 @@
 +# normalize_comments = true
 +# wrap_comments = true
 
+--- a/tauri-runtime/src/webview.rs
++++ b/tauri-runtime/src/webview.rs
+@@ -44,7 +44,7 @@
+ 
+ type PermissionRequestHandler = dyn Fn(PermissionKind) -> PermissionResponse + Send + Sync;
+ 
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(not(any(target_os = "windows", target_os = "android")))]
+ type OnWebContentProcessTerminateHandler = dyn Fn() + Send;
+ 
+ #[cfg(target_os = "ios")]
+@@ -234,7 +234,7 @@
+ 
+   pub permission_request_handler: Option<Box<PermissionRequestHandler>>,
+ 
+-  #[cfg(any(target_os = "macos", target_os = "ios"))]
++  #[cfg(not(any(target_os = "windows", target_os = "android")))]
+   pub on_web_content_process_terminate_handler: Option<Box<OnWebContentProcessTerminateHandler>>,
+ }
+ 
+@@ -263,7 +263,7 @@
+         on_page_load_handler: None,
+         download_handler: None,
+         permission_request_handler: None,
+-        #[cfg(any(target_os = "macos", target_os = "ios"))]
++        #[cfg(not(any(target_os = "windows", target_os = "android")))]
+         on_web_content_process_terminate_handler: None,
+       })
+     }
+
 --- a/tauri-runtime-wry/rustfmt.toml
 +++ b/tauri-runtime-wry/rustfmt.toml
 @@ -0,0 +1,15 @@
@@ -93,6 +275,20 @@
 +force_explicit_abi = true
 +# normalize_comments = true
 +# wrap_comments = true
+
+--- a/tauri-runtime-wry/src/lib.rs
++++ b/tauri-runtime-wry/src/lib.rs
+@@ -5366,7 +5366,10 @@
+ 
+     webview_builder =
+       webview_builder.with_allow_link_preview(webview_attributes.allow_link_preview);
++  }
+ 
++  #[cfg(not(any(target_os = "windows", target_os = "android")))]
++  {
+     if let Some(on_web_content_process_terminate_handler) =
+       pending.on_web_content_process_terminate_handler
+     {
 
 --- a/wry/Cargo.toml
 +++ b/wry/Cargo.toml
@@ -130,17 +326,66 @@ diff --git a/wry/examples/custom_protocol/wasm.wasm b/wry/examples/custom_protoc
 deleted file mode 100644
 Binary files a/wry/examples/custom_protocol/wasm.wasm and /dev/null differ
 
+--- a/wry/src/lib.rs
++++ b/wry/src/lib.rs
+@@ -2054,6 +2054,7 @@
+ pub(crate) struct PlatformSpecificWebViewAttributes {
+   extension_path: Option<PathBuf>,
+   related_view: Option<webkit2gtk::WebView>,
++  on_web_content_process_terminate_handler: Option<Box<dyn Fn()>>,
+ }
+ 
+ #[cfg(any(
+@@ -2084,6 +2085,11 @@
+   /// Creates a new webview sharing the same web process with the provided webview.
+   /// Useful if you need to link a webview to another, for instance when using the [`WebViewBuilder::with_new_window_req_handler`].
+   fn with_related_view(self, webview: webkit2gtk::WebView) -> Self;
++
++  /// Set a handler closure to respond to web content process termination.
++  ///
++  /// Connected to WebKitGTK's `web-process-terminated` signal, whatever its reason.
++  fn with_on_web_content_process_terminate_handler(self, handler: impl Fn() + 'static) -> Self;
+ }
+ 
+ #[cfg(any(
+@@ -2113,6 +2119,13 @@
+     self.platform_specific.related_view.replace(webview);
+     self
+   }
++
++  fn with_on_web_content_process_terminate_handler(mut self, handler: impl Fn() + 'static) -> Self {
++    self
++      .platform_specific
++      .on_web_content_process_terminate_handler = Some(Box::new(handler));
++    self
++  }
+ }
+ 
+ /// The fundamental type to present a [`WebView`].
+
 --- a/wry/src/webkitgtk/mod.rs
 +++ b/wry/src/webkitgtk/mod.rs
-@@ -1,6 +1,8 @@
- // Copyright 2020-2023 Tauri Programme within The Commons Conservancy
+@@ -2,6 +2,8 @@
  // SPDX-License-Identifier: Apache-2.0
  // SPDX-License-Identifier: MIT
-+
-+#![allow(deprecated)]
  
++#![allow(deprecated)]
++
  use dpi::LogicalPosition;
  use dpi::LogicalSize;
+ use ffi::CookieManageExt;
+@@ -315,6 +317,11 @@
+     // Webview handlers
+     Self::attach_handlers(&webview, web_context, &mut attributes);
+ 
++    // Web content process termination handler
++    if let Some(handler) = pl_attrs.on_web_content_process_terminate_handler {
++      webview.connect_web_process_terminated(move |_, _| handler());
++    }
++
+     // IPC handler
+     let ipc_enabled = attributes.ipc_handler.is_some();
+     if let Some(ipc_handler) = attributes.ipc_handler.take() {
 
 --- a/wry/src/webkitgtk/synthetic_mouse_events.rs
 +++ b/wry/src/webkitgtk/synthetic_mouse_events.rs

@@ -2007,6 +2007,10 @@ fn serve_command(
 /// that it opens the schema the vendored store opens — Manvi is handed that
 /// one. Without one, Manvi resolves as it always did, and the component
 /// inventory reports the stale or missing binary and why.
+///
+/// A Manvi with a workbench also runs the work in it, so its builds go through
+/// the build leases, under the rule a terminal's agent follows. One without
+/// only judges and answers, and is started as before.
 fn attach_workbench(command: &mut Command, dir: &Path, profile: &Path, store: Option<&str>) {
     command.args([std::ffi::OsStr::new("--workbench-db"), profile.as_os_str()]);
     // The profile path is host-owned. Repository root overrides must not
@@ -2015,6 +2019,7 @@ fn attach_workbench(command: &mut Command, dir: &Path, profile: &Path, store: Op
     if let Some(store) = store {
         command.env("MANVI_STORE_BINARY", store);
     }
+    crate::sysload::lease::apply_agent_launch_env(command);
 }
 
 fn spawn() -> Result<Sidecar, HarnessError> {
@@ -4601,6 +4606,31 @@ done
         let mut unverified = sidecar_command("manvi", dir.path(), None, None);
         attach_workbench(&mut unverified, dir.path(), &profile, None);
         assert_eq!(env(&unverified, "MANVI_STORE_BINARY"), None);
+    }
+
+    /// Manvi builds in the worktrees it is given, and those builds take slots
+    /// as a terminal agent's do.
+    #[cfg(unix)]
+    #[test]
+    fn a_manvi_with_a_workbench_builds_through_the_leases() {
+        use crate::test_support::command_path;
+        let serial = crate::test_support::env::env_serial();
+        let (home, _env, bin) = crate::test_support::lease_links(&serial);
+        let plain = sidecar_command("manvi", home.path(), None, None);
+        let before = command_path(&plain).unwrap();
+        assert!(!before.contains(&bin));
+
+        let mut with_work = sidecar_command("manvi", home.path(), None, None);
+        let profile = home.path().join("workbench.sqlite");
+        attach_workbench(&mut with_work, home.path(), &profile, None);
+        let after = command_path(&with_work).unwrap();
+        assert_eq!(after[0], bin);
+        // Its own tools are still found, behind the links.
+        assert_eq!(after[1..], before[..]);
+        assert!(with_work
+            .get_envs()
+            .any(|(name, value)| name == crate::hooks::lease_env::BIN_ENV
+                && value == Some(bin.as_os_str())));
     }
 
     /// The harness runs a model-driven tool loop in a repository the user may

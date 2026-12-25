@@ -907,6 +907,22 @@ export async function getTaskBrief(id: string, expectedRevision: number): Promis
   if (brief.id !== id || brief.revision !== expectedRevision) return invalid();
   return brief;
 }
+/** One page of a task's saved revisions, newest first. `before` reads on from its last one; null at the oldest the store keeps. */
+export interface TaskHistoryPage { items: Task[]; before: number | null }
+export const TASK_HISTORY_PAGE_SIZE = 30;
+export async function getTaskHistory(id: string, before?: number): Promise<TaskHistoryPage> {
+  const raw = object(await request("items.history", { id, limit: TASK_HISTORY_PAGE_SIZE, newest_first: true, ...(before === undefined ? {} : { before_revision: before }) }));
+  if (raw.ok !== true || !Array.isArray(raw.items) || raw.items.length > TASK_HISTORY_PAGE_SIZE) return invalid();
+  const items = raw.items.map(task), more = boolean(raw.has_more);
+  // Each revision of this task, strictly older than the one before it: anything else would be compared with the wrong one.
+  let bound = before ?? Number.POSITIVE_INFINITY;
+  for (const item of items) {
+    if (item.id !== id || item.revision >= bound) return invalid();
+    bound = item.revision;
+  }
+  if (more && !items.length) return invalid();
+  return { items, before: more ? bound : null };
+}
 export async function getEnhancement(id: string): Promise<Enhancement> { return record(await request("enhancements.get", { id }), enhancement); }
 /** The stored refinement a Manvi refine reply named (`enhancement_id`): its revision is what accepting it is conditional on. */
 export async function getRefinement(id: string): Promise<StoredRefinement> { return record(await request("enhancements.get", { id }), storedRefinement); }

@@ -102,6 +102,7 @@
           unmeasured_reason: null, notes_readable: true, verification: null, session: null }),
         cmd_branch_stats: () => ({ updates: [], capped: false, compute_failures: 0, compared_to: "main" }),
         cmd_repo_operation: () => null,
+        cmd_commit_template: () => null,
         cmd_list_worktrees: () => worktrees,
         cmd_repository_trust: () => ({ path: REPO, git_dir: `${REPO}/.git`, common_dir: `${REPO}/.git`, identity: "fixture", scope: "repository", worktrees: 2 }),
         cmd_task_view: () => ({ available: false, store_path: "", leases: [], error: "" }),

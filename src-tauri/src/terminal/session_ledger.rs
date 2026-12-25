@@ -1839,8 +1839,9 @@ impl SessionLedger {
     pub fn check_reopen(&self, row_id: &str) -> Result<SessionReopenCheck, String> {
         let configs = conversation::claude_config_dirs();
         let agy_homes = conversation::antigravity_homes();
+        let codex_root = crate::ingest::codex_sessions_root();
         self.check_reopen_with(row_id, |provider, sid| {
-            probe_with_dirs(&configs, &agy_homes, provider, sid)
+            probe_with_dirs(&configs, &agy_homes, codex_root.as_deref(), provider, sid)
         })
     }
 
@@ -1978,7 +1979,10 @@ impl SessionLedger {
     pub fn view(&self) -> SessionLedgerView {
         let configs = conversation::claude_config_dirs();
         let agy_homes = conversation::antigravity_homes();
-        self.view_with(|provider, sid| probe_with_dirs(&configs, &agy_homes, provider, sid))
+        let codex_root = crate::ingest::codex_sessions_root();
+        self.view_with(|provider, sid| {
+            probe_with_dirs(&configs, &agy_homes, codex_root.as_deref(), provider, sid)
+        })
     }
 
     /// Emits `SESSION_LEDGER_EVENT` to all webview listeners with the current view.
@@ -2170,11 +2174,14 @@ fn clone_transcript(t: &conversation::Transcript) -> conversation::Transcript {
 fn probe_with_dirs(
     configs: &conversation::ClaudeConfigDirs,
     agy_homes: &[PathBuf],
+    codex_root: Option<&Path>,
     provider: &str,
     sid: &str,
 ) -> conversation::Transcript {
     if provider == "agy" || provider == "antigravity" {
         conversation::search_antigravity_homes(agy_homes, sid)
+    } else if provider == "codex" {
+        conversation::search_codex_sessions(codex_root, sid)
     } else {
         conversation::search_claude_configs(configs, sid)
     }
@@ -5453,6 +5460,49 @@ mod tests {
             std::os::unix::fs::symlink(&target, &wal_link).unwrap();
             assert!(check_sqlite_file_safety(&safe_db).is_err());
         }
+    }
+
+    #[test]
+    fn a_lost_codex_tab_is_offered_only_with_the_thread_codex_named_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = SessionLedger::open(dir.path().join(SESSION_LEDGER_DB_FILE));
+        let root = dir.path().join("sessions");
+        let day = root.join("2026").join("04").join("12");
+        fs::create_dir_all(&day).unwrap();
+        // Both tabs ran here, and both threads are saved; only one was named.
+        for uuid in [UUID_1, UUID_2] {
+            fs::write(
+                day.join(format!("rollout-2026-04-12T10-00-00-{uuid}.jsonl")),
+                "{}\n",
+            )
+            .unwrap();
+        }
+        let named = ledger.record_spawn(spawn_spec("term-1", "codex", None, dir.path(), None));
+        let unnamed = ledger.record_spawn(spawn_spec("term-2", "codex", None, dir.path(), None));
+        assert!(ledger.bind_native_id("term-1", "codex", UUID_1));
+        ledger.reconcile_startup(&HashSet::new());
+
+        let view_at = |root: &Path| {
+            ledger.view_with(|provider, sid| {
+                probe_with_dirs(
+                    &conversation::ClaudeConfigDirs::default(),
+                    &[],
+                    Some(root),
+                    provider,
+                    sid,
+                )
+            })
+        };
+        let view = view_at(&root);
+        assert_eq!(view.reopenable_count, 1);
+        let offer = |id: &str| view.offers.iter().find(|o| o.row_id == id).unwrap();
+        assert!(offer(&named).resumable);
+        assert_eq!(offer(&named).native_id.as_deref(), Some(UUID_1));
+        assert!(!offer(&unnamed).resumable);
+        assert_eq!(offer(&unnamed).native_id, None);
+        assert!(offer(&unnamed).reason.is_some());
+
+        assert_eq!(view_at(&dir.path().join("gone")).reopenable_count, 0);
     }
 
     #[test]

@@ -1291,12 +1291,13 @@ export function ensureHostLoadSettings(): Promise<HostLoadSettings> {
   return loadingSettings;
 }
 
-/** Saves `change` on top of the latest settings read or saved anywhere. */
-export function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promise<HostLoadSettings> {
-  let latest: HostLoadSettings = DEFAULT_HOST_LOAD_SETTINGS;
-  settingsStore.subscribe((value) => {
-    if (value) latest = value;
-  })();
+/**
+ * Saves `change` on top of the latest settings read or saved anywhere. When
+ * nothing has been read yet it reads first, and a failed read saves nothing:
+ * the defaults must never replace what the person saved.
+ */
+export async function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promise<HostLoadSettings> {
+  const latest = await ensureHostLoadSettings();
   return saveHostLoadSettings({ ...latest, ...change });
 }
 

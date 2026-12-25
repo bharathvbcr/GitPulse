@@ -19,19 +19,28 @@ use super::report::{rank, MAX_FINDINGS};
 use super::run::{resolve_kingfisher, scan_with_binary, ScanTicket, SCAN_DEADLINE};
 use crate::engine::git_cli::validate_repo;
 use crate::ipc_error::CommandError;
+use crate::leak_scan::history::scan_history;
+use crate::leak_scan::range::{RangeLimits, RangeScan};
 use crate::leak_scan::worktree::{scan_worktree, WorktreeLimits, WorktreeScan};
-use crate::leak_scan::{ENGINE, MAX_REPORTED_SKIPS};
+use crate::leak_scan::{Skip, ENGINE, MAX_REPORTED_SKIPS};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Scan the working tree of `repo_path` with the in-process scanner and, when
 /// `second_opinion` is asked for and Kingfisher is installed, with Kingfisher.
+/// `include_history` also reads the commits already in the repository.
 pub fn scan_working_tree(
     repo_path: &str,
     second_opinion: bool,
+    include_history: bool,
 ) -> Result<SecretsReport, CommandError> {
-    scan_working_tree_with(repo_path, second_opinion, resolve_kingfisher)
+    scan_working_tree_with(
+        repo_path,
+        second_opinion,
+        include_history,
+        resolve_kingfisher,
+    )
 }
 
 /// [`scan_working_tree`] with the Kingfisher lookup injected, so a stub binary
@@ -39,6 +48,7 @@ pub fn scan_working_tree(
 pub(super) fn scan_working_tree_with(
     repo_path: &str,
     second_opinion: bool,
+    include_history: bool,
     resolve: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<SecretsReport, CommandError> {
     // Validate before anything else: a request the trust gate refuses must
@@ -47,6 +57,9 @@ pub(super) fn scan_working_tree_with(
     // Finding the binary stats directories; it never starts it.
     let binary = resolve();
     let mut report = scan_primary(&repo, WorktreeLimits::DEFAULT, binary.is_some());
+    if include_history && report.ok {
+        add_history(&mut report, &repo, RangeLimits::DEFAULT);
+    }
     // A primary that failed has nothing to add to, and an automatic scan
     // starts no process (exec start is over a second on a loaded host).
     let (true, true, Some(binary)) = (second_opinion, report.ok, binary) else {
@@ -196,11 +209,7 @@ fn report_from_worktree(
         .skipped
         .iter()
         .take(MAX_REPORTED_SKIPS)
-        .map(|skip| SecretSkip {
-            path: skip.path.clone(),
-            reason: skip.reason.describe().to_string(),
-            bytes: skip.bytes,
-        })
+        .map(skip_row)
         .collect();
     SecretsReport {
         ok: true,
@@ -233,7 +242,76 @@ fn report_from_worktree(
         skipped_total: u32::try_from(tally.skipped_total).unwrap_or(u32::MAX),
         skipped,
         second_opinion: not_asked(kingfisher_present),
+        history_scanned: false,
+        commits_scanned: 0,
     }
+}
+
+fn skip_row(skip: &Skip) -> SecretSkip {
+    SecretSkip {
+        path: skip.path.clone(),
+        reason: skip.reason.describe().to_string(),
+        bytes: skip.bytes,
+    }
+}
+
+/// Read the repository's commits too, and add what they hold to the working
+/// tree's report. A history that could not be read keeps the tree's findings
+/// and makes the scan partial.
+pub(super) fn add_history(report: &mut SecretsReport, repo: &Path, limits: RangeLimits) {
+    let (rows, skipped_total) = match scan_history(repo, limits) {
+        Ok(RangeScan {
+            tally,
+            commits_scanned,
+            duration_ms,
+        }) => {
+            report.history_scanned = true;
+            report.commits_scanned = commits_scanned;
+            report.duration_ms = report.duration_ms.saturating_add(duration_ms);
+            report.findings_total = report
+                .findings_total
+                .saturating_add(u32::try_from(tally.hits_total).unwrap_or(u32::MAX));
+            report.findings_truncated |= tally.hits_total > tally.hits.len() as u64;
+            // At most `MAX_REPORTED_HITS` from each scan, so `MAX_FINDINGS`
+            // is not reached here.
+            report
+                .findings
+                .extend(tally.hits.into_iter().map(|hit| SecretFinding {
+                    rule_id: hit.rule.to_string(),
+                    rule_name: String::new(),
+                    path: hit.path,
+                    line: Some(hit.line),
+                    confidence: String::new(),
+                    location: SecretLocation::History,
+                    secret_group: 0,
+                }));
+            // Stable: only the location decides, so commits stay newest first.
+            report.findings.sort_by_key(|f| rank(f.location));
+            let rows: Vec<SecretSkip> = tally.skipped.iter().map(skip_row).collect();
+            (rows, tally.skipped_total)
+        }
+        Err(failure) => {
+            log::warn!(target: "leak_scan", "commit history was not scanned: {}", failure.0);
+            let row = SecretSkip {
+                path: "commit history".to_string(),
+                reason: "git couldn't read it".to_string(),
+                bytes: None,
+            };
+            (vec![row], 1)
+        }
+    };
+    report.scanned_at_ms = now_ms();
+    if skipped_total == 0 {
+        return;
+    }
+    report.completeness = ScanCompleteness::Partial;
+    report.skipped_total = report
+        .skipped_total
+        .saturating_add(u32::try_from(skipped_total).unwrap_or(u32::MAX));
+    // First, so a tree with many unread files cannot push the reason the
+    // history is incomplete off the list.
+    report.skipped.splice(0..0, rows);
+    report.skipped.truncate(MAX_REPORTED_SKIPS);
 }
 
 /// The second opinion of a scan that has not asked Kingfisher yet.

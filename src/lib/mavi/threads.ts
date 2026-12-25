@@ -11,8 +11,8 @@
  * agent's view of the person's files, and Claude Code keeps the real
  * transcript. A resumed thread says so instead of pretending to remember.
  */
-import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import { isEffortLevel, isPermissionMode, type EffortLevel } from "../terminal/agentDefaults";
+import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
@@ -23,8 +23,14 @@ export interface ThreadRecord {
   sessionId: string | null;
   title: string;
   readonly target: MaviTarget;
+  /** The agent runtime; absent on a Claude Code thread. */
+  backend?: MaviBackend;
+  /** The custom launcher an `acp` thread runs. */
+  launcherId?: string;
   mode: string;
   model: string | null;
+  /** The reasoning effort it starts with; absent for the agent's own default. */
+  effort?: EffortLevel;
   conversationId: string | null;
   readonly createdAt: number;
   lastActivityAt: number;
@@ -92,8 +98,11 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         sessionId: typeof r.sessionId === "string" && r.sessionId.startsWith("mavi-") ? r.sessionId : null,
         title: typeof r.title === "string" ? r.title.slice(0, 200) : "Untitled thread",
         target: r.target,
+        ...(r.backend === "codex" || r.backend === "acp" ? { backend: r.backend } : {}),
+        ...(r.backend === "acp" && typeof r.launcherId === "string" && r.launcherId ? { launcherId: r.launcherId.slice(0, 64) } : {}),
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
+        ...(isEffortLevel(r.effort) ? { effort: r.effort } : {}),
         conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
@@ -174,7 +183,10 @@ export function threadStatus(
     Partial<Pick<MaviSummary, "last_turn">> | null,
   state: Pick<ThreadState, "items"> | null,
   open: boolean,
+  /** Terminal tabs the thread's agent started that wait on the person. */
+  waitingChildren = 0,
 ): ThreadStatus {
+  if (waitingChildren > 0) return "needs_you";
   if (!summary) return "not_running";
   const phase: MaviPhase = summary.phase;
   if (phase === "approval") return "needs_you";

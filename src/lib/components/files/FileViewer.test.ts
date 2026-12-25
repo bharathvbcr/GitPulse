@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { functionBody } from "../../stores/sourceScan";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "../FileViewer.svelte"), "utf8");
@@ -209,6 +210,34 @@ describe("FileViewer", () => {
     expect(closeTabBody).toContain("syncSelectedFilePath()");
     expect(closeAllBody).toContain("syncSelectedFilePath()");
     expect(closeOthersBody).toContain("syncSelectedFilePath()");
+  });
+
+  it("closes one file tab from the keyboard, the middle button or a Close beside the tab", () => {
+    const start = source.indexOf("bind:this={tabStrip}");
+    const strip = source.slice(start, source.indexOf("<ScrollCue target={tabStrip}", start));
+    const tabStart = strip.lastIndexOf("<button", strip.indexOf('role="tab"'));
+    const tabMarkup = strip.slice(tabStart, strip.indexOf("</button>", tabStart));
+    // A tab's children are presentational to assistive tech: no control inside it.
+    expect(tabMarkup.match(/<button\b/g)).toHaveLength(1);
+    expect(tabMarkup).toContain('aria-keyshortcuts="Delete"');
+    expect(tabMarkup).toMatch(/e\.key === "Delete"[^{]*\{\s*e\.preventDefault\(\);\s*void closeTab\(tab\.path\);/);
+
+    const beside = strip.slice(strip.indexOf("</button>", tabStart));
+    expect(beside).toContain("aria-label={`Close ${tab.name}`}");
+    expect(beside).toContain("group-hover:opacity-100");
+    expect(strip.slice(0, tabStart)).toMatch(/onauxclick=\{\(e\) => \{\s*if \(e\.button === 1\) \{\s*e\.preventDefault\(\);\s*void closeTab\(tab\.path\);/);
+  });
+
+  it("puts focus on the tab that is open after the focused one closed, or the Explorer toggle", () => {
+    const closer = functionBody(source, "closeTab");
+    // Read before the question about unsaved edits takes focus.
+    expect(closer.indexOf("tabStrip?.contains(document.activeElement)")).toBeLessThan(closer.indexOf("closeTabsAfterConfirm"));
+    expect(closer).toContain("if (heldFocus) await refocusTabStrip();");
+    const refocus = functionBody(source, "refocusTabStrip");
+    expect(refocus.indexOf("await tick()")).toBeLessThan(refocus.indexOf("focusTabAt(tabStrip, index)"));
+    expect(refocus).toContain("!tabStrip?.contains(focused)) return;");
+    expect(refocus).toContain("explorerToggle?.focus()");
+    expect(source).toContain("bind:this={explorerToggle}");
   });
 
   it("toggles explorer and dashboard from the keyboard without stealing Cmd+W", () => {

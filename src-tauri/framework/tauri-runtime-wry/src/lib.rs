@@ -5366,7 +5366,10 @@ You may have it installed on another user account, but it is not available for t
 
     webview_builder =
       webview_builder.with_allow_link_preview(webview_attributes.allow_link_preview);
+  }
 
+  #[cfg(not(any(target_os = "windows", target_os = "android")))]
+  {
     if let Some(on_web_content_process_terminate_handler) =
       pending.on_web_content_process_terminate_handler
     {

@@ -29,6 +29,7 @@
     editedFiles,
     root,
     activity = null,
+    runningFor = "",
     defaultExpanded = false,
     onOpenFile,
   }: {
@@ -39,6 +40,8 @@
     editedFiles: readonly string[];
     root: string | null;
     activity?: string | null;
+    /** How long the running call has been going; "" when unknown. */
+    runningFor?: string;
     defaultExpanded?: boolean;
     onOpenFile: (path: string) => void;
   } = $props();
@@ -107,8 +110,9 @@
     {/if}
   </button>
   {#if running && !expanded}
-    <div class="mavi-live text-meta text-textMuted truncate">
-      <span class="animate-pulse">{activity ?? `${running.name}: ${describeTool(running, root)}`}</span>
+    <div class="mavi-live flex items-center gap-2 text-meta text-textMuted">
+      <span class="animate-pulse truncate min-w-0">{activity ?? `${running.name}: ${describeTool(running, root)}`}</span>
+      {#if runningFor}<span class="shrink-0 tabular-nums">{runningFor}</span>{/if}
     </div>
   {/if}
   {#if editedFiles.length}

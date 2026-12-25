@@ -73,6 +73,7 @@ export function skippedNote(report: SecretsReport): string | null {
 export const LOCATION_ORDER: readonly SecretLocation[] = [
   "git_metadata",
   "tracked",
+  "history",
   "unknown",
   "untracked",
   "nested_repo",
@@ -94,6 +95,11 @@ export const LOCATION_COPY: Record<
   tracked: {
     label: "Tracked",
     hint: "In the index: already in history, or will be with the next commit.",
+    tone: "danger",
+  },
+  history: {
+    label: "History",
+    hint: "In an earlier commit: deleting the file doesn't remove it, so rotate the credential.",
     tone: "danger",
   },
   unknown: {
@@ -285,7 +291,9 @@ export function capNote(report: SecretsReport): string | null {
  */
 export function scopeNotes(report: SecretsReport): string[] {
   const notes = [
-    "Working tree only: commit history is not scanned.",
+    report.history_scanned
+      ? `Commit history: read ${plural(report.commits_scanned, "commit")} reachable from HEAD, local branches and tags. Remote-tracking branches and stashes are not read.`
+      : "Working tree only: commit history is not scanned.",
     "Reads every tracked file and every untracked file git does not ignore. Ignored files (build output, local .env files) are not read by this scan.",
     "Values are matched locally and never validated against a provider.",
     "Symbolic links are not followed.",

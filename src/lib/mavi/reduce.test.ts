@@ -64,6 +64,21 @@ describe("an allowed edit, then a background command (live stream)", () => {
   });
 });
 
+describe("what the agent says it offers", () => {
+  it("keeps the names from its last turn, and only names", () => {
+    const thread = emptyThread();
+    const init = (extra: object) => applyLine(thread, JSON.stringify({ type: "system", subtype: "init", ...extra }));
+    init({ slash_commands: ["compact", 7, "deploy"], skills: ["deploy"] });
+    expect(thread.slashCommands).toEqual(["compact", "deploy"]);
+    expect(thread.skills).toEqual(["deploy"]);
+    // An older host leaves them out.
+    init({ model: "m" });
+    expect(thread.slashCommands).toEqual(["compact", "deploy"]);
+    init({ slash_commands: [], skills: [] });
+    expect(thread.skills).toEqual([]);
+  });
+});
+
 describe("a denied write, then an interrupted turn", () => {
   const state = applyAll(emptyThread(), fixture("deny-interrupt.jsonl"));
 
@@ -196,6 +211,21 @@ describe("approvals and live changes", () => {
     expect(exited.items.at(-1)).toMatchObject({ kind: "notice", tone: "error" });
   });
 
+  it("shows what the host's checks said of an open request, and why it denied one", () => {
+    const state = withOpenEdit();
+    const policy = (outcome: string, text: string | null, request_id = "r1") =>
+      applyLine(state, JSON.stringify({ type: "mavi_policy", request_id, outcome, text }));
+    policy("passed", null);
+    expect(openApprovals(state)[0]?.approval?.policy).toEqual({ outcome: "passed", text: "" });
+    policy("noted", "other request", "r9");
+    policy("allowed", "not an outcome");
+    expect(openApprovals(state)[0]?.approval?.policy?.outcome).toBe("passed");
+    policy("refused", "Outside the plan.");
+    applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "r1", decision: "deny" }));
+    expect(openApprovals(state)).toHaveLength(0);
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "warn", text: "Waylode denied this request. Outside the plan." });
+  });
+
   it("lists paths the edit tools never named as other changes", () => {
     const state = withOpenEdit();
     applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "r1", decision: "allow" }));
@@ -284,6 +314,8 @@ describe("thread status from the host alone", () => {
     const summary = { phase: "idle" as const, last_activity_ms: 10, background_tasks: 0, exit_ok: false, last_turn: "failed" };
     expect(threadStatus({ seenAt: 0 }, summary, null, false)).toBe("failed");
     expect(threadStatus({ seenAt: 20 }, summary, null, false)).toBe("idle");
+    expect(threadStatus({ seenAt: 20 }, summary, null, false, 1)).toBe("needs_you");
+    expect(threadStatus({ seenAt: 20 }, null, null, false, 1)).toBe("needs_you");
     expect(threadStatus({ seenAt: 0 }, { ...summary, last_turn: "interrupted" }, null, false)).toBe("done");
   });
 });
@@ -440,6 +472,19 @@ describe("mavi_user attachments", () => {
   });
 });
 
+describe("mavi_model", () => {
+  it("shows the model a running thread was switched to", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_model", model: "opus", at: 1000 }));
+    expect(state.model).toBe("opus");
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "info", text: "Model changed to opus." });
+
+    applyLine(state, JSON.stringify({ type: "mavi_model", model: null, at: 2000 }));
+    expect(state.model).toBeNull();
+    expect(state.items.at(-1)).toMatchObject({ text: "Model changed to the agent's default." });
+  });
+});
+
 describe("mavi_mode", () => {
   it("updates permissionMode and appends an info notice with the mode label", () => {
     const state = emptyThread();
@@ -470,5 +515,152 @@ describe("mavi_mode", () => {
     const countBefore = state.items.length;
     applyLine(state, JSON.stringify({ type: "mavi_mode", at: 4000 }));
     expect(state.items).toHaveLength(countBefore);
+  });
+});
+
+describe("a Codex or ACP thread, whose deltas come without block starts", () => {
+  const delta = (delta: Record<string, unknown>) =>
+    JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", delta } });
+  const text = (value: string) => delta({ type: "text_delta", text: value });
+  const thinking = (value: string) => delta({ type: "thinking_delta", thinking: value });
+  const assistant = (content: unknown[]) => JSON.stringify({ type: "assistant", message: { role: "assistant", content } });
+  const result = JSON.stringify({ type: "result", subtype: "success", is_error: false, backend: "codex" });
+  const prose = (state: ThreadState) =>
+    state.items.filter((i) => i.kind === "assistant" || i.kind === "thinking").map((i) => [i.kind, i.text, i.streaming, i.final]);
+
+  it("builds the reply from deltas and finishes it with the complete message", () => {
+    const state = emptyThread();
+    applyAll(state, [thinking("Let me "), thinking("look."), text("Hel"), text("lo")]);
+    expect(prose(state)).toEqual([
+      ["thinking", "Let me look.", false, true],
+      ["assistant", "Hello", true, false],
+    ]);
+    applyAll(state, [assistant([{ type: "text", text: "Hello there" }])]);
+    expect(prose(state)).toEqual([
+      ["thinking", "Let me look.", false, true],
+      ["assistant", "Hello there", false, true],
+    ]);
+  });
+
+  it("starts a new item after a tool call and after the turn ends", () => {
+    const state = emptyThread();
+    applyAll(state, [
+      text("Running it."),
+      assistant([{ type: "tool_use", id: "cmd-1", name: "Bash", input: { command: "ls" } }]),
+      text("Done."),
+      result,
+      text("Next turn."),
+    ]);
+    expect(prose(state)).toEqual([
+      ["assistant", "Running it.", false, true],
+      ["assistant", "Done.", false, true],
+      ["assistant", "Next turn.", true, false],
+    ]);
+    expect(new Set(state.items.map((i) => i.id)).size).toBe(state.items.length);
+  });
+
+  it("marks a reported file change done and keeps a one-file diff as its patch", () => {
+    const state = emptyThread();
+    const edit = (id: string, path: string) =>
+      assistant([{ type: "tool_use", id, name: "Edit", input: { file_path: path, files: [path] } }]);
+    const diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    applyAll(state, [
+      edit("e1", "a.txt"),
+      edit("e2", "b.txt"),
+      JSON.stringify({ type: "mavi_codex_diff", files: ["a.txt"], diff }),
+    ]);
+    const [first, second] = tools(state);
+    expect(first).toMatchObject({ status: "ok" });
+    expect(first!.patch?.[0]?.lines).toEqual(["-old", "+new"]);
+    expect(second).toMatchObject({ status: "running", patch: null });
+
+    // A diff of the whole turn finishes the open call without becoming its patch.
+    applyLine(state, JSON.stringify({ type: "mavi_codex_diff", files: [], diff: `${diff}diff --git a/b.txt b/b.txt\n@@ -1 +1 @@\n-x\n+y\n` }));
+    expect(tools(state)[1]).toMatchObject({ status: "ok", patch: null });
+  });
+
+  const editCall = (id: string, path: string) =>
+    assistant([{ type: "tool_use", id, name: "Edit", input: { file_path: path, files: [path] } }]);
+  const askEdit = (id: string) =>
+    JSON.stringify({ type: "control_request", request_id: id, request: { subtype: "can_use_tool", tool_name: "Edit", input: { summary: "edit" }, tool_use_id: id } });
+  const answer = (id: string, decision: string) => JSON.stringify({ type: "mavi_answered", request_id: id, decision });
+  const turnDiff = (path: string) =>
+    JSON.stringify({ type: "mavi_codex_diff", files: [], diff: `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-x\n+y\n` });
+
+  it.each([
+    ["denied", [answer("e1", "deny")]],
+    ["open", []],
+    ["void", [JSON.stringify({ type: "mavi_interrupt" })]],
+  ])("never marks an edit whose approval is %s done from a diff of the turn", (approval, lines) => {
+    for (const path of ["a.txt", "b.txt"]) {
+      const state = emptyThread();
+      applyAll(state, [askEdit("e1"), ...lines, editCall("e1", "a.txt"), turnDiff(path)]);
+      expect(tools(state)[0]).toMatchObject({ status: "running", approval: { state: approval }, patch: null });
+    }
+  });
+
+  it("gives a diff of the turn only to the edit of the file it names", () => {
+    const state = emptyThread();
+    applyAll(state, [askEdit("e1"), answer("e1", "allow"), editCall("e1", "/repo/a.txt"), editCall("e2", "c.txt"), turnDiff("b.txt")]);
+    expect(tools(state).map((t) => [t.status, t.patch])).toEqual([["running", null], ["running", null]]);
+    applyLine(state, turnDiff("a.txt"));
+    const [first, second] = tools(state);
+    expect(first).toMatchObject({ status: "ok", approval: { state: "allowed" } });
+    expect(first!.patch?.[0]?.lines).toEqual(["-x", "+y"]);
+    expect(second).toMatchObject({ status: "running", patch: null });
+  });
+
+  it("leaves a Claude Code delta for an unknown block alone", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 3, delta: { type: "text_delta", text: "stray" } } }));
+    expect(state.items).toHaveLength(0);
+  });
+});
+
+describe("an SSH connection that drops and comes back", () => {
+  const apply = (state: ThreadState, value: unknown) => applyLine(state, JSON.stringify(value));
+
+  function dropped(): ThreadState {
+    const state = emptyThread();
+    apply(state, { type: "mavi_user", text: "deploy", turn: 1 });
+    apply(state, { type: "assistant", message: { id: "m0", content: [{ type: "tool_use", id: "bg", name: "Bash", input: { command: "serve" } }] } });
+    apply(state, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "bg", content: "started" }] }, tool_use_result: { backgroundTaskId: "b1" } });
+    apply(state, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1", task_type: "local_bash", description: "serve" }] });
+    expect(state.backgroundTasks).toHaveLength(1);
+    apply(state, { type: "stream_event", event: { type: "message_start", message: { id: "m1" } } });
+    apply(state, { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "Working" } } });
+    apply(state, {
+      type: "control_request",
+      request_id: "r1",
+      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "t1", input: { command: "ls" } },
+    });
+    apply(state, { type: "system", subtype: "task_summary", detail: "Listing files" });
+    expect(openApprovals(state)).toHaveLength(1);
+    apply(state, { type: "mavi_reconnecting", attempt: 1, max: 3 });
+    return state;
+  }
+
+  it("closes the request nobody can answer, and stops what looked live", () => {
+    const state = dropped();
+    expect(openApprovals(state)).toEqual([]);
+    expect(tools(state).map((t) => [t.id, t.status, t.approval?.state ?? null])).toEqual([
+      ["bg", "ok", null],
+      ["t1", "interrupted", "void"],
+    ]);
+    expect(state.items.find((i) => i.kind === "assistant")).toMatchObject({ text: "Working", streaming: false, final: true });
+    expect(state.activity).toBeNull();
+    // The strip above the composer must not go on saying these run.
+    expect(state.backgroundTasks).toEqual([]);
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "warn", text: "The SSH connection dropped. Reconnecting (attempt 1 of 3)…" });
+  });
+
+  it("says when the agent runs again, and shows what it writes next as new", () => {
+    const state = dropped();
+    apply(state, { type: "mavi_reconnected", attempt: 1 });
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "info" });
+    // A delta for the block the drop cut off belongs to nothing now.
+    apply(state, { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: " late" } } });
+    apply(state, { type: "assistant", message: { id: "m2", content: [{ type: "text", text: "Back" }] } });
+    expect(state.items.flatMap((i) => (i.kind === "assistant" ? [i.text] : []))).toEqual(["Working", "Back"]);
   });
 });

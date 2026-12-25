@@ -154,6 +154,44 @@ describe("GitHubPanel's pull requests", () => {
   });
 });
 
+describe("GitHubPanel pull request pages beside the background read", () => {
+  // The harness clicks through Load more, the state picker and #N lookup; the
+  // minute-long background read is past its deadline, so its half is pinned here.
+  const quiet = source.slice(source.indexOf("async function refreshQuietly"), source.indexOf("/** A failed refresh over data already on screen"));
+
+  it("folds a background first page into the pages already loaded instead of dropping or freezing them", () => {
+    expect(quiet).toContain('if (prOverride?.state === "open" && !next.prs_error) {');
+    expect(quiet).toContain("items: refreshFirstPage(prOverride.items, next.pull_requests)");
+  });
+
+  it("yields to a page a person asked for, before and after its own read", () => {
+    expect(quiet.match(/if \(prsPageLoading\) return;/g)).toHaveLength(2);
+  });
+
+  it("keeps the merge order on the bounded context page, not on every page loaded", () => {
+    const at = source.indexOf("orderLoader.sync(repoPath, prs)");
+    const effect = source.slice(source.lastIndexOf("$effect(", at), at);
+    expect(effect).toContain("const prs = ctx?.pull_requests ?? [];");
+    expect(effect).not.toContain("activePrs");
+    // An empty page reads nothing; mergeOrderLoader.test.ts proves it.
+  });
+});
+
+describe("GitHubPanel pinned detail beside an expanded one", () => {
+  it("keeps every action locked while either is busy", () => {
+    // A detail reports idle when it mounts and unmounts, so one shared flag
+    // would unlock the panel mid-merge as soon as a row is expanded.
+    // Each reports for its own number, whichever place it stands in.
+    const detail = source.slice(source.indexOf("{#snippet prDetail("), source.indexOf("{/snippet}", source.indexOf("{#snippet prDetail(")));
+    expect(detail).toContain("onBusyChange={busyReporter(number)}");
+    expect(source.match(/<PullRequestDetail\b/g)).toHaveLength(1);
+    const reporter = source.slice(source.indexOf("function busyReporter("), source.indexOf("// Declared after the load effect"));
+    expect(reporter).toContain("busyDetails.add(number)");
+    expect(reporter).toContain("busyDetails.delete(number)");
+    expect(source).toMatch(/const prActionsLocked = \$derived\([^;]*\bbusyDetails\.size > 0\);/);
+  });
+});
+
 describe("GitHubPanel's issue, outgoing and release additions", () => {
   it("adds no whole-store array read of its own", () => {
     // repoStoreEffects.contract budgets GitHubPanel at two; these were already there.

@@ -108,18 +108,57 @@ describe("BringBackReview", () => {
     files: [{ path: "a.txt", status: "M", old_mode: "100644", new_mode: "100644" }],
     files_total: 600,
     files_truncated: false,
+    diff: "",
+    diff_truncated: false,
+    secrets: [],
+    secrets_scan_incomplete: null,
+    diverged: false,
     ...extra,
   });
+  const draw = (extra: Partial<SnapshotReview>) =>
+    render(BringBackReview, {
+      props: { review: review(extra), repoPath: "/repo", onSettled: () => {}, onClose: () => {} },
+    }).body;
 
   it("says the list is partial, with both numbers and how to see the rest", () => {
-    const { body } = render(BringBackReview, { props: { review: review({ files_truncated: true }) } });
+    const body = draw({ files_truncated: true });
     expect(body).toContain("Showing first 1 of 600 files");
     expect(body).toContain("git diff abc123..refs/waylode/quarantine/x");
   });
 
   it("says nothing of truncation for a complete list", () => {
-    const { body } = render(BringBackReview, { props: { review: review({ files_truncated: false }) } });
+    const body = draw({ files_truncated: false });
     expect(body).not.toContain("Showing first");
+  });
+
+  it("shows the patch, and offers a branch, accept and discard", () => {
+    const body = draw({ diff: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+<new>\n" });
+    expect(body).toContain("&lt;new>");
+    expect(body).toContain('value="runner/l-t"');
+    expect(body).toContain('data-testid="runner-bringback-accept"');
+    expect(body).toContain('data-testid="runner-bringback-discard"');
+    for (const quiet of ["runner-bringback-secrets", "runner-bringback-diverged", "runner-bringback-diff-partial"]) {
+      expect(body).not.toContain(quiet);
+    }
+  });
+
+  it("says what may be secret, what was not checked, and that the start was rewritten", () => {
+    const body = draw({
+      diverged: true,
+      diff_truncated: true,
+      secrets: [
+        { path: "conf.txt", line: 4, reason: "looks like a credential" },
+        { path: ".env", line: null, reason: "environment file" },
+      ],
+      secrets_scan_incomplete: "could not be checked: big.bin",
+    });
+    expect(body).toContain("conf.txt:4 (looks like a credential)");
+    expect(body).toContain(".env (environment file)");
+    expect(body).toContain("Not everything was checked for secrets: could not be checked: big.bin.");
+    expect(body).toContain("The agent rewrote the commit this session started from");
+    expect(body).toContain("See all of it with git diff abc123..refs/waylode/quarantine/x");
+    // A scan that could not finish is told even when it found nothing.
+    expect(draw({ secrets_scan_incomplete: "x" })).toContain("runner-bringback-secrets");
   });
 });
 

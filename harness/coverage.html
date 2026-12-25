@@ -60,9 +60,18 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       // (or zero) outside a scenario, so the checks above see the fixtures they
       // always did.
       const ipcLog = [], aiCalls = [];
-      const knobs = { customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0 };
+      const knobs = { holdRuns: false, customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0 };
+      // Runs held open until stopped, by run id: the backend ends one when asked.
+      const heldRuns = new Map();
+      const stopRun = id => {
+        const held = heldRuns.get(id);
+        if (!held) return false;
+        heldRuns.delete(id);
+        held.resolve({ ...runResult(held.argv), cancelled: true, exit_code: null, stdout_tail: "", stderr_tail: "" });
+        return true;
+      };
       const runResult = argv => {
-        const base = { command: argv.join(" "), gated: true, policy: null, timed_out: false, truncated: false, truncation_reason: null, duration_ms: 1200, stdout_tail: "", stderr_tail: "" };
+        const base = { command: argv.join(" "), gated: true, policy: null, timed_out: false, cancelled: false, truncated: false, truncation_reason: null, duration_ms: 1200, stdout_tail: "", stderr_tail: "" };
         if (argv[0] === "go") return { ...base, exit_code: 1, stdout_tail: GO_LINK_FAILURE };
         if (argv[0] === "cargo") return { ...base, exit_code: 101, stderr_tail: CARGO_MANIFEST_FAILURE };
         return { ...base, exit_code: 0, stdout_tail: "fixture run ok" };
@@ -86,10 +95,18 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             // state in which the strip, not the wide pane, carries them.
             const measured = report(true);
             if (mode === "ojas-mixed") return { ...measured, families: [...measured.families, ...ojasReport().families] };
+            if (mode === "changed") return { ...measured, artifacts: measured.artifacts.map(a => ({ ...a, modified_at_ms: 1_700_000_000_000 })), diff_coverage: {
+              changed_lines_found: 5, changed_lines_hit: 3, percentage: 60, verified_files: 0, partial_files: 1, stale_files: 1, unmeasured_files: 0, truncated: false,
+              files: [
+                { path: "lib/rust.rs", language: "Rust", color_hex: "#dea584", verdict: "stale", changed_lines_total: 2, changed_lines_found: 0, changed_lines_hit: 0, changed_percentage: 0, changed_lines: [1, 2], baseline: { lines_found: 4, lines_hit: 1, percentage: 25 } },
+                { path: "src/example.ts", language: "TypeScript", color_hex: "#3178c6", verdict: "partial", changed_lines_total: 5, changed_lines_found: 5, changed_lines_hit: 3, changed_percentage: 60, changed_lines: [1, 2, 3, 4, 5] },
+              ],
+            } };
             if (mode === "mixed") return { ...measured, families: [...measured.families, ojasReport().families[0]] };
             return report(mode === "measured" || mode === "redistributed");
           }
-          case "cmd_manvi_run_action": runs.push(args); return new Promise((resolve, reject) => setTimeout(() => {
+          case "cmd_cancel_read": return stopRun(args.requestId);
+          case "cmd_manvi_run_action": runs.push(args); if (knobs.holdRuns) return new Promise(resolve => heldRuns.set(args.runId, { resolve, argv: args.args })); return new Promise((resolve, reject) => setTimeout(() => {
             try { resolve((knobs.runHandler ?? runResult)(args.args, args)); } catch (error) { reject(error); }
           }, runDelay));
           case "cmd_ai_coverage_report": aiCalls.push(args); if (knobs.aiHandler) return knobs.aiHandler(args); return { text: "1. Regenerate the JavaScript report: `npm run coverage`", reasoning: "", model: "fixture-model", base_url: "", context_window: 0, context_source: "fixture", prompt_tokens: 1, completion_tokens: 1, truncated: false, diff_truncated: false, diff_used_bytes: 0, diff_total_bytes: 0, budget: { planned_by_harness: false, before_tokens: 0, threshold_tokens: 0, insufficient: false, calibration_samples: 0 }, warnings: [] };
@@ -117,6 +134,8 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           case "cmd_list_tags": return { tags: [], truncated: false };
           case "cmd_branch_stats": return {};
           case "cmd_repo_operation": case "cmd_workspace_sync": return null;
+          case "cmd_markdown_render":
+            return { html: `<p>${String(args.text ?? "").replace(/[<>&]/g, c => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c])).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")}</p>`, headings: [], frontmatter: [], omittedBytes: 0 };
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
       }, { shouldMockEvents: true });
@@ -201,6 +220,16 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           await choose("Filter coverage gaps", "missed");
           check("missed filter excludes fully covered and unmeasured files", document.body.textContent.includes("Showing 2 of 4 scanned files"));
           await choose("Sort coverage files", "coverage");
+          await choose("Filter coverage gaps", "changed");
+          check("an unread diff is not reported as no edits", document.body.textContent.includes("so this is unknown"));
+          mode = "changed"; button("Rescan coverage artifacts").click();
+          await until(() => document.querySelectorAll("[data-changed-file]").length === 2);
+          check("changed files are summarized and dated", document.querySelector("[data-coverage-changed-summary]").textContent.trim() === "3/5 changed lines hit · 1 changed file stale" && document.body.textContent.includes("Newest report:"));
+          document.querySelector('[data-changed-file="src/example.ts"]').click();
+          await until(() => document.querySelectorAll("[data-changed-line]").length === 5);
+          check("a changed file shows its verdict beside its marked lines", document.querySelector("[data-coverage-changed-verdict]").dataset.coverageChangedVerdict === "partial");
+          mode = "measured"; button("Rescan coverage artifacts").click(); await until(() => !document.querySelector("[data-changed-file]"));
+          await choose("Filter coverage gaps", "missed");
           check("lowest coverage sorts first", visible('button[aria-label$="missed lines"]')[0].getAttribute("aria-label").startsWith("lib/rust.rs"));
           button("Clear filters").click();
           button("Next missed block").click(); await tick();

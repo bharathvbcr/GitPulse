@@ -117,6 +117,8 @@ describe("native mutation policy contract", () => {
       "cmd_unstage_file",
       "cmd_fetch",
       "cmd_stash_save",
+      "cmd_forge_post_note",
+      "cmd_github_set_default_remote",
     ]) {
       expect(commands).toContain(name);
       expect(functionSource(name)).toMatch(/\bguard(?:_argv)?\(/);

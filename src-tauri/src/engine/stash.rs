@@ -586,11 +586,27 @@ fn drop_once(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
     })
 }
 
+/// Refuses a `git stash push` of `chosen` where [`refuse_symbolic_list`],
+/// [`changed_places`] and [`refuse_filtered_loss`] do and, for the whole working
+/// tree, where [`refuse_marked_edits`] does. Writes nothing.
+pub(crate) fn refuse_push(
+    repo: &Path,
+    chosen: &[String],
+    untracked: bool,
+) -> Result<(), CommandError> {
+    refuse_symbolic_list(repo)?;
+    changed_places(repo, chosen)?;
+    // A selection leaves a marked file alone.
+    if chosen.is_empty() {
+        refuse_marked_edits(repo, "Stash a selection, or clear the mark")?;
+    }
+    changed_paths(repo, chosen, untracked)
+        .and_then(|paths| refuse_filtered_loss(repo, &paths, Kept::Disk))
+}
+
 /// Runs a `git stash push`, given without `git`, with the paths it chooses
 /// (none for the whole working tree) and the message it carries. Refuses first,
-/// for every caller, where [`refuse_symbolic_list`], [`changed_places`] and
-/// [`refuse_filtered_loss`] do and, for the whole working tree, where
-/// [`refuse_marked_edits`] does.
+/// for every caller, where [`refuse_push`] does.
 /// Returns what Git printed and the entry it made.
 ///
 /// `git stash push` can save the entry, take the changes out of the files and
@@ -601,16 +617,7 @@ pub(crate) fn push(
     chosen: &[String],
     message: Option<&str>,
 ) -> Result<(String, Made), PushError> {
-    refuse_symbolic_list(repo).map_err(PushError::Refused)?;
-    changed_places(repo, chosen).map_err(PushError::Refused)?;
-    // A selection leaves a marked file alone.
-    if chosen.is_empty() {
-        refuse_marked_edits(repo, "Stash a selection, or clear the mark")
-            .map_err(PushError::Refused)?;
-    }
-    changed_paths(repo, chosen, args.contains(&"-u"))
-        .and_then(|paths| refuse_filtered_loss(repo, &paths, Kept::Disk))
-        .map_err(PushError::Refused)?;
+    refuse_push(repo, chosen, args.contains(&"-u")).map_err(PushError::Refused)?;
     let before = before(repo).map_err(PushError::NothingSaved)?;
     against_the_list(repo, &before, message, stash_once(repo, args))
 }
@@ -815,6 +822,13 @@ fn comes_back(repo: &Path, path: &str, kept: Kept, on_disk: &[u8]) -> Option<boo
         }
     };
     out(&["cat-file", "--filters", &at, &blob]).map(|back| back == on_disk)
+}
+
+/// Whether Git, taking the file at `path` in and writing it out again, would
+/// write what the disk holds now; `None` when that couldn't be found out.
+pub(crate) fn file_comes_back(repo: &Path, path: &str) -> Option<bool> {
+    let on_disk = std::fs::read(repo.join(path)).ok()?;
+    comes_back(repo, path, Kept::Disk, &on_disk)
 }
 
 /// Refuses where a `filter` attribute's clean step drops something from a file:
@@ -1117,9 +1131,7 @@ pub(crate) fn stash_create_with_gate(
         .into());
     }
     let lock = worktree_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
     let create = HostCommand::git(["stash", "create"]);
     let allowed = create.args().judged_in(&repo, gate)?;
     allowed.run(|repo, _| stash_create_in(repo))
@@ -1153,9 +1165,7 @@ pub(crate) fn apply_oid_with_gate(
         ));
     }
     let lock = worktree_mutation_lock(&worktree);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     let apply = HostCommand::git(["stash", "apply", "--index"]).stash_entry(oid);
     let clean = HostCommand::git(["clean", "-fd"]);
@@ -1337,13 +1347,9 @@ where
     validate_oid(expected_oid)?;
     // Canonical lock order: per-worktree lock before common-directory lock.
     let wt_lock = worktree_mutation_lock(&repo);
-    let _wt_guard = wt_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _wt_guard = wt_lock.lock()?;
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     // Re-read the stack under the lock. Anything the caller believed about it
     // is a claim from before it took the lock.

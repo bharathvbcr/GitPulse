@@ -108,6 +108,33 @@ pub(crate) fn fake_lease_hook(path: &Path) {
     std::fs::rename(&tmp, path).unwrap();
 }
 
+/// A home whose `lease-bin` links reach a working wrapper, with leases on as
+/// they are by default. The folder of links is last.
+#[cfg(all(test, unix))]
+pub(crate) fn lease_links(serial: &env::EnvGuard) -> (TempDir, env::EnvBinding<'_>, PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state");
+    let binding = env::bind_env(serial)
+        .set("WAYLODE_STATE_DIR", &state)
+        .set(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            home.path().join("tools.json"),
+        )
+        .invalidating(crate::tool_config::invalidate_cache);
+    let hook = home.path().join("waylode-hook");
+    fake_lease_hook(&hook);
+    crate::sysload::lease::ensure_links(&state, &hook).unwrap();
+    let bin = crate::sysload::lease::bin_dir(&state);
+    (home, binding, bin)
+}
+
+/// The folders of the `PATH` a command sets for its child, if it sets one.
+#[cfg(all(test, unix))]
+pub(crate) fn command_path(command: &std::process::Command) -> Option<Vec<PathBuf>> {
+    let (_, path) = command.get_envs().find(|(name, _)| *name == "PATH")?;
+    Some(std::env::split_paths(path?).collect())
+}
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

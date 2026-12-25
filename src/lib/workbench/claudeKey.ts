@@ -42,6 +42,10 @@ export interface ClaudeCredentialStatus {
   account: ClaudeAccount | null;
   /** A registry exists but could not be read: Manvi will not start on Claude. */
   accountError: string | null;
+  /** Whether the credential store could be asked; when not, `keySaved` false does not mean there is no key. */
+  keyStoreAvailable: boolean;
+  /** Why the credential store could not be asked. */
+  keyStoreError: string | null;
 }
 
 /** `claude-sonnet-5-5` → `Sonnet 5.5`; an id of another shape is returned as is. */
@@ -59,6 +63,9 @@ export function claudeModelLabel(id: string): string {
 export function claudeCredentialProblem(status: ClaudeCredentialStatus): string | null {
   if (status.accountError) return `~/.anthropic-accounts could not be read: ${status.accountError}`;
   if (status.account || status.keySaved) return null;
+  if (!status.keyStoreAvailable) {
+    return `No ~/.anthropic-accounts registry, and Waylode couldn't check for a saved key: ${status.keyStoreError ?? "no reason was given"}`;
+  }
   return "No Claude credential: no ~/.anthropic-accounts registry and no key saved in Waylode.";
 }
 
@@ -71,6 +78,8 @@ export function claudeCredentialStatus(raw: unknown): ClaudeCredentialStatus {
   if (!raw || typeof raw !== "object") throw new Error("Unexpected Claude credential status from the backend.");
   const value = raw as Record<string, unknown>;
   if (typeof value.key_saved !== "boolean") throw new Error("Unexpected Claude credential status from the backend.");
+  const available = value.key_store_available ?? true;
+  if (typeof available !== "boolean") throw new Error("Unexpected Claude credential status from the backend.");
   let account: ClaudeAccount | null = null;
   if (value.account != null) {
     const found = value.account as Record<string, unknown>;
@@ -78,7 +87,13 @@ export function claudeCredentialStatus(raw: unknown): ClaudeCredentialStatus {
     if (!name) throw new Error("The Anthropic account status named no account.");
     account = { name, workspace: text(found.workspace), source: text(found.source) ?? "default" };
   }
-  return { keySaved: value.key_saved, account, accountError: text(value.account_error) };
+  return {
+    keySaved: value.key_saved,
+    account,
+    accountError: text(value.account_error),
+    keyStoreAvailable: available,
+    keyStoreError: text(value.key_store_error),
+  };
 }
 
 export const claudeKey = {

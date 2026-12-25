@@ -26,8 +26,8 @@
 //! Nothing about what a worktree *means* by its cursor changed. A participant
 //! that has never read a file starts at 0 under its own frozen baseline floor,
 //! a file that shrank is read again from 0, and a pass cut short leaves each
-//! cursor exactly at the last whole line it consumed, so the table, the
-//! `WRITER_VERSION` and every row already in it are untouched.
+//! cursor exactly at the last whole line it consumed, so the
+//! `WRITER_VERSION` and every row already in the table are untouched.
 
 use std::collections::{HashMap, HashSet};
 
@@ -78,6 +78,8 @@ struct Participant {
     /// The fingerprint stored with each offset, where there is one: what tells
     /// the file this cursor stopped in from one rewritten past that offset.
     fingerprints: HashMap<String, String>,
+    /// What the source's parser saved with each offset, where it did.
+    parser_states: HashMap<String, String>,
     baseline: String,
     baseline_ms: u64,
     /// Its bind and unbind rows, read once: each call is stamped with the task
@@ -585,7 +587,15 @@ fn ingest_family(
             }
         };
         out.transcripts += 1;
-        let Some(mut parser) = source.open(&path, start, &mut resume_budget) else {
+        // What was saved for the cursor this read starts from, while the file is
+        // still the one it stopped in.
+        let saved = owed
+            .iter()
+            .filter(|o| !o.rotated && o.from == Some(start))
+            .find_map(|o| participants[o.participant].parser_states.get(&file_key));
+        let Some(mut parser) =
+            source.open(&path, start, saved.map(String::as_str), &mut resume_budget)
+        else {
             // Its start cannot be replayed within this pass's budget: nothing is
             // read and no cursor moves, so the next pass tries again. Counted,
             // and the pass is cut short (truncated, with the reason) rather
@@ -612,6 +622,7 @@ fn ingest_family(
                     let Some(body) = line.body else {
                         // Longer than the reader keeps: counted, never silently lost.
                         out.skipped_lines += 1;
+                        parser.missed_line();
                         continue;
                     };
                     let Ok(text) = std::str::from_utf8(body) else {
@@ -774,6 +785,9 @@ fn ingest_family(
         // written during or after the read then differs on the next pass and is
         // re-hashed, never taken for unchanged.
         let fingerprint = fingerprint_at(&path, end, stat);
+        // Only beside a fingerprint: without one a resume cannot tell that the
+        // file is still the one the state was taken from.
+        let parser_state = fingerprint.as_ref().and_then(|_| parser.state(end));
         let mut has_events = false;
         for (owes, drafts) in owed.iter().zip(drafts) {
             // A pass cut before it reached this participant's cursor moved
@@ -796,6 +810,7 @@ fn ingest_family(
                         from: owes.from,
                         to: end,
                         fingerprint: fingerprint.clone(),
+                        parser_state: parser_state.clone(),
                         drafts,
                     });
             }
@@ -815,6 +830,7 @@ fn ingest_family(
                     from: current,
                     to: end,
                     fingerprint: fingerprint.clone(),
+                    parser_state: parser_state.clone(),
                     drafts: Vec::new(),
                 });
                 owner.offsets.insert(file_key.clone(), end);
@@ -1101,6 +1117,7 @@ fn track_roots(
                 from,
                 to: 1,
                 fingerprint: Some(text.clone()),
+                parser_state: None,
                 drafts: Vec::new(),
             });
         }
@@ -1239,6 +1256,8 @@ fn hosted_owner(
         path: root.to_string(),
         offsets,
         fingerprints,
+        // An owner reads no file, so nothing is resumed from its cursors.
+        parser_states: HashMap::new(),
         baseline: String::new(),
         baseline_ms: 0,
         history: load_history(ledger_repo, root, out),
@@ -1354,6 +1373,7 @@ fn participants(
                     path: (*path).to_string(),
                     offsets: progress.offsets,
                     fingerprints: progress.fingerprints,
+                    parser_states: progress.parser_states,
                     baseline_ms: super::iso_to_millis(&baseline),
                     baseline,
                     history: load_history(ledger_repo, path, out),

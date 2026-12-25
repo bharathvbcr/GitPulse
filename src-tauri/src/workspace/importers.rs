@@ -234,13 +234,13 @@ impl Accumulator {
 
     fn push_mcp(&mut self, name: &str, command: &str, args: Vec<String>, source: &str) {
         let name = name.trim();
-        let command = dc_redact::redact_secrets(command.trim());
+        let command = crate::ledger::redact::full_text(command.trim());
         if name.is_empty() || command.is_empty() {
             return;
         }
         let clean_args: Vec<String> = args
             .into_iter()
-            .map(|a| dc_redact::redact_secrets(&a))
+            .map(|a| crate::ledger::redact::full_text(&a))
             .collect();
         if !self
             .seen_mcps
@@ -774,11 +774,11 @@ pub fn parse_codex_toml(text: &str) -> (Vec<String>, Vec<ImportedMcpEntry>) {
             let command = spec.command.or(spec.url)?;
             Some(ImportedMcpEntry {
                 name,
-                command: dc_redact::redact_secrets(&command),
+                command: crate::ledger::redact::full_text(&command),
                 args: spec
                     .args
                     .into_iter()
-                    .map(|a| dc_redact::redact_secrets(&a))
+                    .map(|a| crate::ledger::redact::full_text(&a))
                     .collect(),
                 source: "codex".to_owned(),
             })

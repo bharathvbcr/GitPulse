@@ -44,6 +44,11 @@ pub struct ConflictChunk {
     /// marker blocks).
     #[serde(default)]
     pub local_crlf: bool,
+    /// The common ancestor's lines, for a file whose own markers leave them out
+    /// (Git's default style). Only to be read: rendering ignores it, so neither
+    /// the preview nor a saved file gains a section the file does not have.
+    #[serde(default)]
+    pub stage_base: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +366,7 @@ impl ConflictResolver {
                         theirs_crlf: theirs_flags,
                         resolution: ConflictResolutionChoice::Unresolved,
                         local_crlf,
+                        stage_base: None,
                     })));
                     chunk_index += 1;
                 } else {
@@ -412,6 +418,76 @@ impl ConflictResolver {
             diagnostics: marker_diagnostics(content, marker_size),
             marker_size,
         }
+    }
+
+    /// Fills `stage_base` from `merged`, Git's own merge of the same three
+    /// versions with the ancestor written out.
+    ///
+    /// The two styles do not always cut a conflict in the same places, and the
+    /// file may have been edited since. So a block gets an ancestor only when
+    /// exactly one block of `merged` holds the same lines at the same place of
+    /// both sides, with nothing different before it or nothing different after
+    /// it. Any other block gets none: a wrong ancestor is worse than none.
+    pub fn fill_stage_bases(doc: &mut ConflictDocument, merged: &ConflictDocument) {
+        if !doc.diagnostics.is_empty() || !merged.diagnostics.is_empty() {
+            return;
+        }
+        let bases: Vec<Option<String>> = {
+            let sides = [false, true].map(|theirs| {
+                let (ours, git) = (SideView::of(doc, theirs), SideView::of(merged, theirs));
+                let same = |(a, b): &(&SideLine<'_>, &SideLine<'_>)| a.0 == b.0;
+                let before = ours.lines.iter().zip(&git.lines).take_while(same).count();
+                let after = ours
+                    .lines
+                    .iter()
+                    .rev()
+                    .zip(git.lines.iter().rev())
+                    .take_while(same)
+                    .count();
+                (ours, git, before, after)
+            });
+            let matches = |block: usize, candidate: usize| {
+                sides.iter().all(|(ours, git, before, after)| {
+                    let (start, end) = ours.blocks[block];
+                    let (git_start, git_end) = git.blocks[candidate];
+                    let from_end = (ours.lines.len() - start, ours.lines.len() - end);
+                    let git_from_end = (git.lines.len() - git_start, git.lines.len() - git_end);
+                    ((start, end) == (git_start, git_end) && end <= *before)
+                        || (from_end == git_from_end && from_end.0 <= *after)
+                })
+            };
+            let ancestors: Vec<Option<&String>> = merged
+                .segments
+                .iter()
+                .filter_map(|segment| match segment {
+                    FileSegment::Conflict(chunk) => Some(chunk.base_content.as_ref()),
+                    FileSegment::Normal(_) => None,
+                })
+                .collect();
+            (0..sides[0].0.blocks.len())
+                .map(|block| {
+                    let mut found = (0..ancestors.len()).filter(|&at| matches(block, at));
+                    match (found.next(), found.next()) {
+                        (Some(at), None) => ancestors[at].cloned(),
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+        let chunks = doc.segments.iter_mut().filter_map(|segment| match segment {
+            FileSegment::Conflict(chunk) => Some(chunk),
+            FileSegment::Normal(_) => None,
+        });
+        for (chunk, base) in chunks.zip(bases) {
+            if chunk.base_content.is_none() {
+                chunk.stage_base = base;
+            }
+        }
+    }
+
+    /// Whether a line of `content` could be taken for a marker `width` wide.
+    pub fn has_marker_line(content: &str, width: usize) -> bool {
+        content.lines().any(|line| marker(line, width).is_some())
     }
 
     /// Reassembles the resolved file. Unresolved chunks are an error — saving
@@ -616,6 +692,42 @@ impl ConflictResolver {
     }
 }
 
+/// A line's text and whether it ends with CRLF, as [`push_lf_block`] writes it.
+type SideLine<'a> = (Cow<'a, str>, bool);
+
+/// The file with one side taken in every conflict, and where each conflict's
+/// lines (start, end) sit in it.
+struct SideView<'a> {
+    lines: Vec<SideLine<'a>>,
+    blocks: Vec<(usize, usize)>,
+}
+
+impl<'a> SideView<'a> {
+    fn of(doc: &'a ConflictDocument, theirs: bool) -> Self {
+        let mut lines = Vec::new();
+        let mut blocks = Vec::new();
+        let mut normal_flags = doc.normal_crlf_flags.iter();
+        for segment in &doc.segments {
+            match segment {
+                FileSegment::Normal(text) => {
+                    let flags = normal_flags.next().map_or(&[][..], Vec::as_slice);
+                    push_lf_block(&mut lines, text, flags);
+                }
+                FileSegment::Conflict(chunk) => {
+                    let start = lines.len();
+                    if theirs {
+                        push_lf_block(&mut lines, &chunk.theirs_content, &chunk.theirs_crlf);
+                    } else {
+                        push_lf_block(&mut lines, &chunk.ours_content, &chunk.ours_crlf);
+                    }
+                    blocks.push((start, lines.len()));
+                }
+            }
+        }
+        Self { lines, blocks }
+    }
+}
+
 /// Appends an LF-normalized block (segment or selection content) to the line
 /// list, pairing each line with its recorded per-line CRLF flag. Missing flag
 /// entries mean LF.
@@ -687,6 +799,123 @@ fn normalize_custom_lines(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ancestors `doc` shows once `merged`, the same merge in diff3 style,
+    /// has been matched to it.
+    fn stage_bases(doc: &str, merged: &str) -> Vec<Option<String>> {
+        let mut doc = ConflictResolver::parse("f", doc);
+        ConflictResolver::fill_stage_bases(&mut doc, &ConflictResolver::parse("f", merged));
+        doc.segments
+            .into_iter()
+            .filter_map(|segment| match segment {
+                FileSegment::Conflict(chunk) => Some(chunk.stage_base),
+                FileSegment::Normal(_) => None,
+            })
+            .collect()
+    }
+
+    /// One conflict per `(ours, base, theirs)`, one unchanged line around each.
+    fn conflicts(blocks: &[(&str, &str, &str)], diff3: bool) -> String {
+        let mut out = String::from("top\n");
+        for (ours, base, theirs) in blocks {
+            let base = if diff3 {
+                format!("||||||| base\n{base}")
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "<<<<<<< a\n{ours}{base}=======\n{theirs}>>>>>>> b\nkeep\n"
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn stage_bases_come_from_the_block_at_the_same_place() {
+        // The first two blocks have the same sides and different ancestors, so
+        // only the place tells them apart. The third had an empty ancestor.
+        let blocks = [
+            ("x\n", "one\n", "y\n"),
+            ("x\n", "two\n\n", "y\n"),
+            ("new\n", "", "other\n"),
+        ];
+        assert_eq!(
+            stage_bases(&conflicts(&blocks, false), &conflicts(&blocks, true)),
+            [
+                Some("one".into()),
+                Some("two\n".into()),
+                Some(String::new())
+            ]
+        );
+        // The line endings of a checkout are not a difference.
+        assert_eq!(
+            stage_bases(
+                &conflicts(&blocks[..1], false).replace('\n', "\r\n"),
+                &conflicts(&blocks[..1], true)
+            ),
+            [Some("one".into())]
+        );
+    }
+
+    #[test]
+    fn stage_bases_are_left_out_where_the_blocks_do_not_line_up() {
+        let blocks = [
+            ("x\n", "one\n", "y\n"),
+            ("x\n", "two\n", "y\n"),
+            ("z\n", "three\n", "w\n"),
+        ];
+        let merged = conflicts(&blocks, true);
+        // Git's default style took the shared first line out of the block.
+        assert_eq!(
+            stage_bases(
+                "top\nsame\n<<<<<<< a\nx\n=======\ny\n>>>>>>> b\nkeep\n",
+                &conflicts(&[("same\nx\n", "one\n", "same\ny\n")], true)
+            ),
+            [None]
+        );
+        // Somebody resolved the first block by hand with text of their own: the
+        // blocks after it still line up from the end.
+        let edited = conflicts(&blocks, false).replacen(
+            "<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n",
+            "mine\nmine\n",
+            1,
+        );
+        assert_eq!(
+            stage_bases(&edited, &merged),
+            [Some("two".into()), Some("three".into())]
+        );
+        // With an edit on both sides of it, nothing proves which block it was.
+        assert_eq!(
+            stage_bases(&format!("{edited}more\n"), &merged),
+            [None, None]
+        );
+        // Text inside the block changed.
+        assert_eq!(
+            stage_bases(
+                &conflicts(&[("edited\n", "", "y\n")], false),
+                &conflicts(&blocks[..1], true)
+            ),
+            [None]
+        );
+    }
+
+    #[test]
+    fn a_stage_base_never_reaches_the_rendered_file() {
+        let blocks = [("x\n", "one\n", "y\n")];
+        let content = conflicts(&blocks, false);
+        let mut doc = ConflictResolver::parse("f", &content);
+        let merged = ConflictResolver::parse("f", &conflicts(&blocks, true));
+        ConflictResolver::fill_stage_bases(&mut doc, &merged);
+        assert!(
+            matches!(&doc.segments[1], FileSegment::Conflict(chunk) if chunk.stage_base.is_some())
+        );
+        assert_eq!(ConflictResolver::render_preview(&doc).unwrap(), content);
+
+        // A file that names the ancestor itself keeps its own.
+        let mut doc = merged.clone();
+        ConflictResolver::fill_stage_bases(&mut doc, &merged);
+        assert_eq!(doc, merged);
+    }
 
     #[test]
     fn test_unclosed_conflict_marker_safety() {

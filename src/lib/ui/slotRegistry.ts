@@ -48,6 +48,30 @@ export function isSlotId(value: unknown): value is UIExtensionSlotId {
   return typeof value === "string" && VALID_SLOTS.has(value);
 }
 
+/**
+ * Whether `value` is a node SlotHost can draw. The app refuses a manifest whose
+ * node is not (`slot_node_error` in `src-tauri/src/mods/schema.rs`); this keeps
+ * one that arrives anyway from breaking the bar it would sit in.
+ */
+export function isSlotNode(value: unknown): value is SlotContributionNode {
+  if (typeof value !== "object" || value === null) return false;
+  const node = value as Record<string, unknown>;
+  switch (node.kind) {
+    case "text":
+    case "badge":
+      return typeof node.text === "string";
+    case "button":
+      return typeof node.label === "string" && typeof node.actionId === "string";
+    case "progress":
+      return typeof node.label === "string" && typeof node.value === "number";
+    case "divider":
+    case "spacer":
+      return true;
+    default:
+      return false;
+  }
+}
+
 function createSlotRegistry() {
   const { subscribe, set } = writable<readonly SlotContribution[]>([]);
   return {

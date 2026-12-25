@@ -61,6 +61,7 @@ use crate::insights::{self, same_path, CollisionRisk, InsightsSnapshot};
 
 pub mod advisory_once;
 pub mod deliver;
+pub mod git_hooks;
 mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]
@@ -3320,6 +3321,122 @@ fn child_command_answer(
         .filter(|s| !s.is_empty()))
 }
 
+/// What Waylode's checks say of something a person is being asked to allow, for
+/// an agent that runs none of these hooks itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApprovalVerdict {
+    /// Judged, with nothing to say against it.
+    Passed,
+    /// Left to the person: a warning, a question, or a check that did not run.
+    Noted(String),
+    /// Refused, and why.
+    Refused(String),
+}
+
+impl ApprovalVerdict {
+    fn of(output: HookOutput) -> Self {
+        let (decision, reason) = output
+            .hook_specific_output
+            .map_or((None, None), |specific| {
+                (
+                    specific.permission_decision,
+                    specific.permission_decision_reason,
+                )
+            });
+        let mut said: Vec<String> = Vec::new();
+        for text in [reason, output.system_message].into_iter().flatten() {
+            // The hooks speak of a call that goes ahead, or that Waylode was
+            // about to make. This one waits.
+            let text = text
+                .trim()
+                .replace("ran UNGATED", "was not checked")
+                .replace("so GitPulse did not run it", "so it is left to you");
+            if !text.is_empty() && !said.contains(&text) {
+                said.push(text);
+            }
+        }
+        let said = said.join("\n");
+        match decision {
+            Some(PermissionDecision::Deny) => Self::Refused(said),
+            _ if said.is_empty() => Self::Passed,
+            _ => Self::Noted(said),
+        }
+    }
+}
+
+/// [`run_command_gate`]'s judgement of a command that waits for a person's
+/// answer. It takes no snapshot and applies no host-load refusal: both belong
+/// to a command that is about to run, and this one may be denied, or allowed
+/// minutes from now.
+pub(crate) fn judge_command_for_approval(cwd: &str, command: &str) -> ApprovalVerdict {
+    judge_command_for_approval_with(cwd, command, |job| {
+        gate_wait(command, within_budget_typed(BUDGET, job))
+    })
+}
+
+/// [`judge_command_for_approval`] with the harness's runner injected, for the
+/// same reason [`command_gate_with`] takes one.
+fn judge_command_for_approval_with(
+    cwd: &str,
+    command: &str,
+    run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
+) -> ApprovalVerdict {
+    let input = HookInput {
+        hook_event_name: PRE_TOOL_USE.to_string(),
+        cwd: cwd.to_string(),
+        tool_name: "Bash".to_string(),
+        command: command.to_string(),
+        ..Default::default()
+    };
+    let guard = signal_guard::run(&input);
+    if signal_guard::refuses(&guard) {
+        return ApprovalVerdict::of(guard);
+    }
+    let report = report_guard(command);
+    if signal_guard::refuses(&report) {
+        return ApprovalVerdict::of(report);
+    }
+    if let Some(reason) = ref_guard::check_bash_command(command, 0) {
+        return ApprovalVerdict::Refused(reason);
+    }
+    // A failed gate is worded here: the hook's words say both that the command
+    // was held back and that it ran.
+    let mut failed: Option<String> = None;
+    let gate = command_gate_decided(&input, |job| {
+        let judged = run(job);
+        failed = judged
+            .as_ref()
+            .filter(|judged| judged.verdict.gate_failed())
+            .map(|judged| judged.verdict.detail.clone());
+        judged
+    });
+    if let Some(why) = failed {
+        let note = HookOutput::notice(format!(
+            "Manvi could not check this command: {}",
+            or_unknown(&why)
+        ));
+        return ApprovalVerdict::of(signal_guard::combine(guard, note));
+    }
+    ApprovalVerdict::of(signal_guard::combine(guard, gate))
+}
+
+/// [`run_collision_guard`]'s judgement of a write that waits for a person's
+/// answer. With no session named it records no claim. Judged as a `Write`: a
+/// request can be for a file that does not exist yet, which an `Edit` never is.
+pub(crate) fn judge_write_for_approval(cwd: &str, file: &Path) -> ApprovalVerdict {
+    ApprovalVerdict::of(run_collision_guard(&write_for_approval(cwd, file)))
+}
+
+fn write_for_approval(cwd: &str, file: &Path) -> HookInput {
+    HookInput {
+        hook_event_name: PRE_TOOL_USE.to_string(),
+        cwd: cwd.to_string(),
+        tool_name: "Write".to_string(),
+        file_path: file.to_string_lossy().into_owned(),
+        ..Default::default()
+    }
+}
+
 /// [`run_command_gate`] with the harness's runner injected, for the same reason
 /// [`command_gate_with`] takes one.
 fn command_gate_call(
@@ -6241,9 +6358,20 @@ fn run_session_brief_with(
     }
 }
 
+/// The agent a session report names: `kind` is what this terminal was started as.
+#[cfg(any(target_os = "macos", test))]
+fn session_meta_agent(kind: Option<&str>, antigravity: bool) -> &'static str {
+    match kind {
+        _ if antigravity => "agy",
+        Some("agy") => "agy",
+        Some("codex") => "codex",
+        _ => "claude",
+    }
+}
+
 /// Reports an agent's authoritative `conversationId` and `artifactDirectoryPath`
 /// back to the owning GitPulse PTY session (`GITPULSE_SESSION_ID`) so multi-tab
-/// Antigravity / Claude sessions bind exact resume IDs and companion plan panes.
+/// Antigravity / Claude / Codex sessions bind exact resume IDs and companion plan panes.
 #[cfg(target_os = "macos")]
 fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
     use crate::desktop::instance::{reach_owner, Request};
@@ -6263,14 +6391,8 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
     if ask_backoff::holding(&dir, std::time::Instant::now()).is_some() {
         return;
     }
-    let agent = if input.is_antigravity()
-        || crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV)
-            .is_some_and(|kind| kind == "agy")
-    {
-        "agy"
-    } else {
-        "claude"
-    };
+    let kind = crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV);
+    let agent = session_meta_agent(kind.as_deref(), input.is_antigravity());
     let artifact_dir = (!input.artifact_dir.trim().is_empty()).then(|| input.artifact_dir.clone());
     let request = Request::AgentSessionMeta {
         terminal_id,
@@ -6289,12 +6411,9 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
 fn report_agent_session_meta(_repo_root: &str, _input: &HookInput) {}
 
 /// Repo-relative edit or Antigravity plan artifact extracted from a successful
-/// file-modifying `PostToolUse` hook payload for live "Follow Agent" split panes.
-///
-/// Only `report_agent_touched_file` (macOS) sends it, and the tests read it on
-/// every host, so it exists on macOS and under `cfg(test)`.
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
+/// file-modifying `PostToolUse` hook payload, for the claim
+/// [`record_finished_edit`] writes and for live "Follow Agent" split panes
+/// (`report_agent_touched_file`, macOS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TouchedFileReport {
     pub repo: String,
@@ -6302,8 +6421,6 @@ pub(crate) struct TouchedFileReport {
     pub artifact: bool,
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 fn normalize_normal_relative(rel: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -6325,8 +6442,6 @@ fn normalize_normal_relative(rel: &Path) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFileReport> {
     if input.incoming.is_none()
         || input.hook_event_name == "PostToolUseFailure"
@@ -6382,6 +6497,50 @@ pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFi
             nested_in_here: None,
             ..
         } => None,
+    }
+}
+
+/// How long a finished edit's claim may hold up the agent. A test waits for the
+/// write itself, not for a busy machine's clock.
+const FINISHED_EDIT_BUDGET: Duration = if cfg!(test) {
+    Duration::from_secs(30)
+} else {
+    Duration::from_millis(500)
+};
+
+/// Claims the file an Antigravity edit just wrote, so the other agents' guard
+/// names its holder.
+///
+/// Every other host claims before the write, in [`record_let_through`], and is
+/// skipped here so one edit is not written twice. Antigravity gets no
+/// `PreToolUse` hook (`workbench::agy_plugin`), so its claim can only follow
+/// the edit; a later edit of the same file replaces the row. A claim that could
+/// not be written goes to the log, as everything `notify` does: the edit is
+/// already on disk.
+fn record_finished_edit(input: &HookInput) {
+    if !input.is_antigravity() || input.session_id.is_empty() {
+        return;
+    }
+    let input = input.clone();
+    let recorded = within_budget(FINISHED_EDIT_BUDGET, move || {
+        // A plan in the conversation's own folder is not a file of the repository.
+        match extract_touched_file_report(&input).filter(|report| !report.artifact) {
+            Some(edit) => crate::insights::claims::record_observed(
+                Path::new(&edit.repo),
+                &input.session_id,
+                &edit.path,
+                &input.cwd,
+                crate::insights::claims::now_ms(),
+            ),
+            None => Ok(()),
+        }
+    });
+    match recorded {
+        Some(Ok(())) => {}
+        Some(Err(why)) => {
+            log::warn!(target: "hooks", "a finished edit was not claimed: {why}");
+        }
+        None => log::warn!(target: "hooks", "a finished edit was not claimed in time"),
     }
 }
 
@@ -7499,6 +7658,7 @@ fn run_notify(
         transport_available,
     );
     if argument == Some("tool_finished") {
+        record_finished_edit(input);
         report_agent_touched_file(input);
     }
     out
@@ -8494,6 +8654,8 @@ mod tests {
                 reason: None,
                 index_state: None,
                 recovery_command: None,
+                coverage_gaps: None,
+                quarantined_count: None,
             },
             deadline_expired: false,
             duration_ms: 12,
@@ -10282,6 +10444,100 @@ done
         assert!(rendered.contains("scope.unplanned"), "{rendered}");
     }
 
+    /// A Codex or ACP request is refused what a Claude session's hook refuses,
+    /// and a check that did not run is said without claiming the command ran.
+    #[cfg(unix)]
+    #[test]
+    fn a_request_awaiting_an_answer_is_judged_as_the_hook_judges() {
+        let judge = |cwd: &str, command: &str| {
+            judge_command_for_approval_with(cwd, command, |job| Some(job()))
+        };
+        let (dir, repo, requests) = scoped_hook_fixture(true);
+        let serial = crate::harness::sidecar::test_serial();
+        {
+            let _binary = install_scoped_manvi(dir.path(), &requests, &serial);
+            let ApprovalVerdict::Refused(why) = judge(&repo, "echo x > docs/elsewhere.md") else {
+                panic!("a write outside the bound task's plan must be refused");
+            };
+            assert!(why.contains("scope.unplanned"), "{why}");
+            assert!(matches!(
+                judge(&repo, "kill -- -1"),
+                ApprovalVerdict::Refused(_)
+            ));
+        }
+        {
+            let _binary = install_manvi(dir.path(), "allowing-manvi", FAKE_ALLOWING_MANVI, &serial);
+            assert_eq!(judge(&repo, "cargo test"), ApprovalVerdict::Passed);
+        }
+        let _none = crate::harness::sidecar::bind_no_binary(&serial);
+        // No task is bound here, so nothing is refused for want of a harness.
+        let (_unbound, repo, _) = scoped_hook_fixture(false);
+        let ApprovalVerdict::Noted(note) = judge(&repo, "cargo test") else {
+            panic!("an absent harness is said, and is not a refusal");
+        };
+        assert!(note.contains("was not checked"), "{note}");
+        assert!(!note.contains("UNGATED"), "{note}");
+    }
+
+    /// A new file is judged as one: planned as `create`, it would be refused as
+    /// a `modify`.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_awaiting_an_answer_says_whether_the_file_is_new() {
+        let (dir, repo, requests) = scoped_hook_fixture(true);
+        let serial = crate::harness::sidecar::test_serial();
+        let _binary = install_scoped_manvi(dir.path(), &requests, &serial);
+        for (file, op) in [("docs/elsewhere.md", "create"), ("seed.txt", "modify")] {
+            let file = Path::new(&repo).join(file);
+            let input = write_for_approval(&repo, &file);
+            let output = collision_guard_with(&input, BUDGET, |job| Some(job()));
+            let ApprovalVerdict::Refused(why) = ApprovalVerdict::of(output) else {
+                panic!("a write outside the bound task's plan must be refused");
+            };
+            assert!(why.contains("scope.unplanned"), "{why}");
+            let sent = std::fs::read_to_string(&requests).unwrap();
+            let last: Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
+            assert_eq!(last["params"]["op"], op, "{last}");
+        }
+    }
+
+    /// The gate's failure is worded for an action Waylode was about to take.
+    #[test]
+    fn a_write_the_harness_could_not_judge_is_said_to_be_the_persons() {
+        let why = crate::harness::sidecar::HarnessError::Unavailable("busy".to_string());
+        let judged = ScopedVerdict {
+            verdict: crate::harness::policy::PolicyVerdict::unchecked("src/x.rs", &why),
+            bound: true,
+            unscoped: None,
+        };
+        let ApprovalVerdict::Noted(note) = ApprovalVerdict::of(write_scope_decision(&judged))
+        else {
+            panic!("a check that did not run is not a refusal");
+        };
+        assert!(note.contains("left to you"), "{note}");
+        assert!(note.contains("was not checked"), "{note}");
+        assert!(!note.contains("did not run it"), "{note}");
+    }
+
+    /// A harness that is there and does not answer leaves the request to the
+    /// person, as it leaves a Claude session's command to run.
+    #[test]
+    fn a_check_that_failed_leaves_the_request_to_the_person() {
+        let command = "cargo test";
+        let verdict = judge_command_for_approval_with("/nowhere", command, |_job| {
+            gate_wait(
+                command,
+                Err(BudgetMiss::SpawnFailed("no thread".to_string())),
+            )
+        });
+        assert_eq!(
+            verdict,
+            ApprovalVerdict::Noted(
+                "Manvi could not check this command: the check did not run".to_string()
+            )
+        );
+    }
+
     #[cfg(unix)]
     fn in_mode(mut input: HookInput, mode: &str) -> HookInput {
         input.permission_mode = mode.to_string();
@@ -11609,7 +11865,7 @@ done
         let own = insights::snapshot(&farm.repo);
         let alone = spawn_cost(&farm.dirs, &marks);
 
-        eprintln!("git children per gitpulse_insights call, with a fake app attached: {with_app:?}; alone: {alone:?}");
+        eprintln!("git children per waylode_insights call, with a fake app attached: {with_app:?}; alone: {alone:?}");
         // The one `worktree list` left is the ledger's own address resolution,
         // which the asker still makes (`complete_snapshot`); no status read, and
         // nothing else, is started for the three git facets.
@@ -13729,6 +13985,15 @@ done
     }
 
     #[test]
+    fn a_session_report_names_the_agent_its_terminal_was_started_as() {
+        assert_eq!(session_meta_agent(Some("codex"), false), "codex");
+        assert_eq!(session_meta_agent(Some("agy"), false), "agy");
+        assert_eq!(session_meta_agent(Some("claude"), false), "claude");
+        assert_eq!(session_meta_agent(None, false), "claude");
+        assert_eq!(session_meta_agent(None, true), "agy");
+    }
+
+    #[test]
     fn every_event_the_plugin_can_route_produces_an_acceptable_report() {
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial)
@@ -15481,6 +15746,76 @@ done
                 }
             }));
             assert_eq!(extract_touched_file_report(&failed_edit), None);
+        }
+
+        /// Antigravity has no hook before a tool runs, so its claim is written
+        /// by the report after it. A host that has one already claimed.
+        #[test]
+        fn a_finished_antigravity_edit_is_claimed_once_and_no_other_hosts_is() {
+            let serial = crate::test_support::env::env_serial();
+            let artifacts = tempfile::tempdir().unwrap();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(crate::alerts::bridge::SESSION_ENV)
+                .remove(crate::alerts::bridge::LEGACY_SESSION_ENV)
+                .set(
+                    crate::alerts::bridge::SOCKET_ENV,
+                    artifacts.path().join("hook.sock"),
+                );
+            let repo = crate::test_support::git_repo();
+            let root = std::fs::canonicalize(repo.path()).unwrap();
+            let finished = |payload: Value| {
+                // No terminal to report to: the claim does not depend on one.
+                let _ = run_notify(
+                    Some("tool_finished"),
+                    &HookInput::from_value(&payload),
+                    |_, _| Ok(()),
+                    INJECTED_TRANSPORT,
+                );
+            };
+            let agy = |tool: &str, file: &Path, error: &str| {
+                json!({
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "agy-session",
+                    "workspacePaths": [root.to_string_lossy()],
+                    "artifactDirectoryPath": artifacts.path().to_string_lossy(),
+                    "error": error,
+                    "toolCall": { "name": tool, "args": { "Path": file.to_string_lossy() } }
+                })
+            };
+            // Edited twice: one row, refreshed.
+            finished(agy("write_file", &root.join("src/agy.rs"), ""));
+            finished(agy("edit_file", &root.join("src/agy.rs"), ""));
+            // Nothing was edited, the edit failed, or it was no repository file.
+            finished(agy("read_file", &root.join("src/read.rs"), ""));
+            finished(agy("write_file", &root.join("src/failed.rs"), "denied"));
+            finished(agy("write_file", &artifacts.path().join("plan.md"), ""));
+            // Claude Code's guard claimed this one before the write.
+            finished(json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "claude-session",
+                "cwd": root.to_string_lossy(),
+                "tool_name": "Write",
+                "tool_input": { "file_path": root.join("src/claude.rs").to_string_lossy() }
+            }));
+
+            let read = crate::insights::claims::read_for_worktree(
+                &root,
+                crate::insights::claims::now_ms(),
+            )
+            .unwrap();
+            let rows: Vec<_> = read
+                .rows
+                .iter()
+                .map(|row| (row.session_id.as_deref(), row.path.as_str(), row.source))
+                .collect();
+            assert_eq!(
+                rows,
+                [(
+                    Some("agy-session"),
+                    "src/agy.rs",
+                    crate::insights::claims::ClaimSource::Observed
+                )]
+            );
         }
     }
 

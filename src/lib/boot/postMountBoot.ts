@@ -33,6 +33,7 @@ import {
   getUpdaterChannelStatus,
   onUpdaterStatusChanged,
 } from "../updates/updaterClient";
+import { parsePopoutQuery } from "../windowing/popout";
 
 export interface PostMountBootOptions {
   track: (dispose: () => void) => void;
@@ -57,7 +58,9 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
   // Window geometry is remembered like everything else about a session.
   // Detached from runBootSequence: a slow monitor enumeration must not delay
   // the workspace restoring, and a refusal here is never fatal.
-  void installWindowStatePersistence(isTauri()).then(
+  // A popout keeps its own geometry, apart from the main window's.
+  const popout = parsePopoutQuery(typeof window === "undefined" ? "" : (window.location?.search ?? ""));
+  void installWindowStatePersistence(isTauri(), undefined, undefined, popout?.kind ?? "main").then(
     (dispose) => track(dispose),
     (error) => diagnostics.warn("boot:window-state", error),
   );

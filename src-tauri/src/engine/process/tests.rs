@@ -2368,6 +2368,46 @@ fn spawn_resolution_finds_grok_in_its_install_dir() {
     );
 }
 
+/// Agent CLIs installed with `npm i -g` under a version manager are in none of
+/// the fixed directories. Only those that exist are listed, nvm newest first.
+#[cfg(unix)]
+#[test]
+fn spawn_resolution_finds_version_manager_directories_that_exist() {
+    let home = tempfile::TempDir::new().unwrap();
+    let nvm = home.path().join(".nvm/versions/node");
+    for dir in [
+        ".volta/bin",
+        ".bun/bin",
+        ".nvm/versions/node/v9.11.2/bin",
+        ".nvm/versions/node/v22.1.0/bin",
+        ".nvm/versions/node/not-a-version/bin",
+    ] {
+        std::fs::create_dir_all(home.path().join(dir)).unwrap();
+    }
+    let dirs = gui_launch_fallback_dirs(Some(home.path().as_os_str()));
+    for present in [".volta/bin", ".bun/bin"] {
+        assert!(dirs.contains(&home.path().join(present)), "{dirs:?}");
+    }
+    assert!(!dirs.contains(&home.path().join(".asdf/shims")), "{dirs:?}");
+    let nvm_dirs: Vec<_> = dirs.iter().filter(|dir| dir.starts_with(&nvm)).collect();
+    assert_eq!(
+        nvm_dirs,
+        [&nvm.join("v22.1.0/bin"), &nvm.join("v9.11.2/bin")]
+    );
+
+    let tool = nvm.join("v9.11.2/bin/waylode-nvm-probe");
+    std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!(
+        resolve_spawn_program_with(
+            "waylode-nvm-probe",
+            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
+            Some(home.path().as_os_str()),
+        ),
+        tool.to_string_lossy()
+    );
+}
+
 /// A fallback directory that does not depend on the user's home must not
 /// be gated on knowing it. `/usr/local/go/bin` is a fixed system path, so
 /// dropping it when `home` is unset (a launchd/daemon context, where this

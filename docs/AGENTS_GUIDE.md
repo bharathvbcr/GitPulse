@@ -115,8 +115,8 @@ another checkout of the same repository are refused too. Hooks never answer `all
 cannot override your own permission rules, and a hook failure never blocks a tool call, except that
 a long command is refused while Manvi's answer is missing.
 
-**Other guards.** The secret gate (`dc-redact`) scans commits and pushes that Waylode makes; it does not
-catch an agent's own raw `git commit`. Claude Code's gated git commands record pre-operation snapshots under
+**Other guards.** The secret gate (`dc-redact`) scans commits and pushes that Waylode makes and branches it lands without a checkout; it does not
+catch an agent's own raw `git commit`, unless you put the same scan in the repository's Git hooks (`waylode-hook install-pre-push --secret-scan`, [Security](SECURITY.md#secret-scan-as-git-hooks)). Claude Code's gated git commands record pre-operation snapshots under
 `refs/gitpulse/ops/` (macOS only, best effort: a command is logged as unsnapshotted if the snapshot deadline is missed; Waylode's own UI git operations snapshot too), which you can restore with a checked undo from HEAD moves. Agents can list them over MCP but not undo one. Opt-in turn checkpoints
 under `refs/gitpulse/turns/` capture the working tree (macOS only; off by default — toggle **Settings → Agents → Agent safety and checkpoints** or click **Enable turn checkpoints** in the Turn checkpoints panel): Claude Code at a turn's start and end,
 Antigravity at a turn's end only. Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; on `main`, the in-app Turn checkpoints panel lists turns, diffs them, and provides a guarded **Restore** button (with dirty-tree confirmation and a pre-restore `refs/gitpulse/ops/` undo snapshot), alongside the `waylode_checkpoint_restore` MCP tool. Shared-checkout and cross-worktree claim guards (`shared_checkout_guard` and `cross_worktree_claim_guard`, defaulting to `ask`) are also configurable under **Settings → Agents → Agent safety and checkpoints**. Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
@@ -245,7 +245,7 @@ window is next shown otherwise).
   so their shell commands and file writes are not gated by the command gate or the collision guard. Antigravity
   keeps the session brief, the peer inbox and notifications.
 - After a crash or reboot (on `main`, not in beta.1), an app-wide notice lists the agent sessions that were cut
-  off, and "Reopen all" relaunches the Claude Code and Antigravity ones with resume, parents before children.
+  off, and "Reopen all" relaunches the Claude Code, Codex (macOS only) and Antigravity ones with resume, parents before children.
 - Under sustained memory pressure, pressure relief (on `main`, not in beta.1; default on) lowers the priority of
   running agent process trees and can pause the heaviest build subtree of a session Waylode launched; Health →
   Host load → Memory protection shows it. A launch is refused, not queued, on memory pressure, swap, compressor or low disk by

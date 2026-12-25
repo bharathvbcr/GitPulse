@@ -13,6 +13,7 @@
   import X from "@lucide/svelte/icons/x";
   import {
     discoverForgeRemote,
+    forgeCount,
     forgeKindLabel,
     forgePrNoun,
     importJiraIssues,
@@ -20,16 +21,18 @@
     importTasksToWorkbench,
     loadForgeContext,
     postForgeNote,
+    trackerImportSummary,
     type ForgeKind,
     type ForgeNoteReceipt,
     type ForgeRepoRef,
     type WorkbenchImportedTask,
   } from "../../forge/client";
   import type { GitHubContext } from "../../github/types";
-  import { newID, putTask, type Task } from "../../workbench/client";
+  import { getTask, newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
+  import { guardedDismiss, modalDismiss } from "../modalGuard";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
@@ -136,7 +139,7 @@
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      notice = `Loaded ${forgeCount(forgeContext.pull_requests.length, forgeContext.prs_truncated)} ${forgePrNoun(ref.kind)}(s) and ${forgeCount(forgeContext.workflow_runs.length, forgeContext.runs_truncated)} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -148,11 +151,16 @@
     event.preventDefault();
     const ref = currentForgeRef();
     if (!ref || selectedPrNumber === null || !noteBody.trim()) return;
+    const repoPath = $currentRepoPath;
+    if (!repoPath) {
+      error = "Open a repository before posting a note. Its policy decides whether the note may be sent.";
+      return;
+    }
     busy = true;
     error = null;
     notice = null;
     try {
-      const receipt = await postForgeNote(ref, selectedPrNumber, noteBody.trim());
+      const receipt = await postForgeNote(repoPath, ref, selectedPrNumber, noteBody.trim());
       lastReceipt = receipt;
       noteBody = "";
       notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${selectedPrNumber}.`;
@@ -205,25 +213,28 @@
     error = null;
     notice = null;
     try {
-      const { imported, failed } = await importTasksToWorkbench(chosen, repositoryId, putTask, newID);
-      if (imported.length > 0) {
-        onImported?.(imported);
+      const result = await importTasksToWorkbench(chosen, repositoryId, putTask, newID, getTask);
+      if (result.imported.length > 0) {
+        onImported?.(result.imported);
       }
-      if (failed.length > 0) {
-        error = `Imported ${imported.length} issue(s); ${failed.length} failed (${failed[0]?.error}).`;
-      } else {
-        notice = `Imported ${imported.length} issue(s) onto the Task Board.`;
-      }
+      if (result.failed.length > 0) error = trackerImportSummary(result);
+      else notice = trackerImportSummary(result);
     } catch (err) {
       error = formatError(err);
     } finally {
       busy = false;
     }
   }
+
+  const dismiss = modalDismiss(() => guardedDismiss(busy, onClose));
 </script>
 
 {#if isOpen}
   <div
+    role="presentation"
+    onpointerdown={dismiss.onpointerdown}
+    onclick={dismiss.onclick}
+    onkeydown={dismiss.onkeydown}
     class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
     style:z-index={LAYERS.MODAL}
     in:fade={backdropFade()}
@@ -233,6 +244,7 @@
       use:trapFocus
       role="dialog"
       aria-modal="true"
+      tabindex="-1"
       aria-labelledby="forge-import-modal-title"
       class="gp-card w-full max-w-3xl max-h-[85vh] flex flex-col bg-surface shadow-float overflow-hidden"
       in:scale={cardScale()}
@@ -324,7 +336,7 @@
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
               <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+                {forgeContext.owner}/{forgeContext.repo} · {forgeCount(forgeContext.pull_requests.length, forgeContext.prs_truncated)} open · {forgeCount(forgeContext.issues.length, forgeContext.issues_truncated)} issue(s) · {forgeCount(forgeContext.workflow_runs.length, forgeContext.runs_truncated)} pipeline(s)
               </div>
 
               {#if forgeContext.pull_requests.length > 0}

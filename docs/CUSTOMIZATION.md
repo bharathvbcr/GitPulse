@@ -38,7 +38,7 @@ Configure visual appearance in **Settings → Appearance** (see [macOS appearanc
 
 ## Mods & Custom Keybindings
 
-- **Declarative Mods (`Settings → Mods`, `waylode-mod/1`)**: extend Waylode with scoped, sanitized CSS, custom Command Palette commands, and status-bar slots. Every mod stays off until you explicitly enable its card (consent-gated by content hash), and **Help → Enable Safe Mode (Disable Mods)** disables all mods at once.
+- **Declarative Mods (`Settings → Mods`, `waylode-mod/1`)**: extend Waylode with scoped, sanitized CSS, custom Command Palette commands, and status-bar, title-bar and sidebar slots. Every mod stays off until you explicitly enable its card (consent-gated by content hash), and **Help → Enable Safe Mode (Disable Mods)** disables all mods at once.
 - **Custom Keybindings**: open the keyboard shortcuts window, click any chord to record a replacement, or click **Reset all** to restore defaults.
 - **Command Palette (`⌘K`)**: 8 modes (`>`, `/`, `%`, `#`, `@`, `:`, `::`, `?`, with `~` suffix support on `::` queries).
 

@@ -69,6 +69,33 @@ describe("thread records in storage", () => {
     ]);
   });
 
+  it("keeps a known effort level and drops any other", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("known", { effort: "xhigh", lastActivityAt: 2 }),
+      record("other", { effort: "turbo" as never, lastActivityAt: 1 }),
+    ]);
+    const [known, other] = readThreadRecords(storage);
+    expect(known).toMatchObject({ key: "known", effort: "xhigh" });
+    expect(other).not.toHaveProperty("effort");
+  });
+
+  it("keeps a Codex or ACP thread's backend, and a launcher only on an ACP thread", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("codex", { backend: "codex", launcherId: "stray", lastActivityAt: 4 }),
+      record("acp", { backend: "acp", launcherId: "opencode", lastActivityAt: 3 }),
+      record("claude", { backend: "claude", lastActivityAt: 2 }),
+      record("odd", { backend: "other" as never, lastActivityAt: 1 }),
+    ]);
+    const [codex, acp, claude, odd] = readThreadRecords(storage);
+    expect(codex).toMatchObject({ key: "codex", backend: "codex" });
+    expect(codex).not.toHaveProperty("launcherId");
+    expect(acp).toMatchObject({ key: "acp", backend: "acp", launcherId: "opencode" });
+    expect(claude).not.toHaveProperty("backend");
+    expect(odd).not.toHaveProperty("backend");
+  });
+
   it("reads nothing from no storage, an empty key, or text that is not a list", () => {
     const storage = new MemoryStorage();
     expect(readThreadRecords(null)).toEqual([]);

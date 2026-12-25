@@ -165,7 +165,8 @@
 
   $effect(() => {
     if (!ready) return;
-    const now = maviStore.records.map((record) => [record.key, maviStore.status(record)] as const);
+    // The thread's own status: a waiting terminal tab has its own toast above.
+    const now = maviStore.records.map((record) => [record.key, maviStore.ownStatus(record)] as const);
     untrack(() => {
       for (const notice of maviNotices(seen, now, announced)) {
         if (onScreen(notice.key)) continue;

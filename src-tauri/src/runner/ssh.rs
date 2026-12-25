@@ -418,6 +418,12 @@ impl Run {
 pub fn classify_failure(stderr: &str) -> RunnerRefusal {
     let lower = stderr.to_ascii_lowercase();
     let has = |needle: &str| lower.contains(needle);
+    // What OpenSSH said, bounded and with credentials masked, for the two
+    // refusals whose own words do not say which key or which method failed.
+    let said = match stderr_tail(stderr.as_bytes()) {
+        detail if detail.is_empty() => String::new(),
+        detail => format!(" OpenSSH said: {detail}"),
+    };
     if has("remote host identification has changed") || (has("offending") && has("key in")) {
         return RunnerRefusal::new(
             Code::HostKeyChanged,
@@ -445,9 +451,11 @@ pub fn classify_failure(stderr: &str) -> RunnerRefusal {
     if has("host key verification failed") || has("strict checking") || has("is not known") {
         return RunnerRefusal::new(
             Code::HostKeyUnknown,
-            "The runner's SSH host key is not in known_hosts. Waylode never accepts an unknown \
-             key: pin the host public key when adding the runner or verify the fingerprint in \
-             OpenSSH first.",
+            format!(
+                "The runner's SSH host key is not in known_hosts. Waylode never accepts an \
+                 unknown key: pin the host public key when adding the runner or verify the \
+                 fingerprint in OpenSSH first.{said}"
+            ),
         );
     }
     if has("permission denied")
@@ -456,8 +464,10 @@ pub fn classify_failure(stderr: &str) -> RunnerRefusal {
     {
         return RunnerRefusal::new(
             Code::SshAuthFailed,
-            "SSH could not authenticate to the runner without a prompt. Load the key into your \
-             agent (ssh-add) or use a key without a passphrase, then try again.",
+            format!(
+                "SSH could not authenticate to the runner without a prompt. Load the key into \
+                 your agent (ssh-add) or use a key without a passphrase, then try again.{said}"
+            ),
         );
     }
     RunnerRefusal::new(
@@ -925,7 +935,7 @@ pub fn stderr_tail(stderr: &[u8]) -> String {
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect();
-    dc_redact::redact_secrets(clean.trim())
+    crate::ledger::redact::full_text(clean.trim())
 }
 
 /// What `ssh -G` printed: the first value of each option. `ssh -G` prints one
@@ -1306,6 +1316,38 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_key_and_a_failed_sign_in_keep_what_openssh_said() {
+        let unknown = classify_failure(
+            "\x1b[31mNo ED25519 host key is known for mini and you have requested strict checking.\nHost key verification failed.",
+        );
+        assert_eq!(unknown.code, Code::HostKeyUnknown);
+        assert!(
+            unknown
+                .message
+                .contains("OpenSSH said: [31mNo ED25519 host key is known for mini"),
+            "{}",
+            unknown.message
+        );
+        assert!(
+            !unknown.message.contains('\x1b'),
+            "control characters are stripped: {}",
+            unknown.message
+        );
+
+        let secret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let auth = classify_failure(&format!(
+            "Permission denied (publickey,keyboard-interactive). token={secret}"
+        ));
+        assert_eq!(auth.code, Code::SshAuthFailed);
+        // No message text in these failures: it is tainted by the credential
+        // (CodeQL rust/cleartext-logging).
+        assert!(auth
+            .message
+            .contains("OpenSSH said: Permission denied (publickey,keyboard-interactive)."));
+        assert!(!auth.message.contains(secret), "credentials are not masked");
+    }
+
+    #[test]
     fn a_host_key_algorithm_mismatch_is_not_an_unknown_key() {
         let text = "Unable to negotiate with 10.0.0.2 port 22: no matching host key type found. Their offer: ssh-rsa";
         let error = classify_failure(text);
@@ -1407,6 +1449,10 @@ mod tests {
         assert!(tail.len() <= MAX_STDERR_TAIL + 64, "{}", tail.len());
         assert!(!tail.contains('\x1b'));
         assert!(!tail.contains(token), "a credential must be masked");
+        // Masked for the header it is in, not for its own shape.
+        let tail = stderr_tail(b"remote: Authorization: Bearer shorttok\nfatal: denied");
+        assert!(!tail.contains("shorttok"));
+        assert!(tail.ends_with("fatal: denied"), "{tail}");
     }
 
     #[test]

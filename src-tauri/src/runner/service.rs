@@ -12,7 +12,8 @@
 
 use super::approval::{self, GrantRequest, Tier};
 use super::bundle::{
-    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError, SnapshotReview,
+    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError,
+    RunnerQuarantineAccepted, RunnerQuarantineEntry, SnapshotReview,
 };
 use super::error::{Code, RunnerError, RunnerRefusal};
 use super::launch::{self, SignIn};
@@ -34,6 +35,7 @@ use super::wire::{self, is_session_id};
 #[cfg(feature = "gui")]
 use crate::desktop::confirm;
 use crate::engine::git_cli::{git_with_timeout, validate_repo};
+use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use crate::terminal::session_identity::{Placement, Workspace};
 use crate::terminal::TerminalSpawned;
@@ -322,6 +324,7 @@ impl From<LocalBundleError> for RunnerError {
             LocalBundleError::SnapshotRefused(message) => {
                 Self::Refused(refuse(Code::SnapshotRefused, message))
             }
+            LocalBundleError::Declined(message) => Self::Refused(refuse(Code::Declined, message)),
             LocalBundleError::Command(command) => Self::Command(command),
         }
     }
@@ -1600,10 +1603,32 @@ impl RunnerService {
         format!("${:.2}/hr", (cents as f64) / 100.0)
     }
 
-    fn budget_view(file: &RunnersFile) -> ProvisionBudgetView {
+    fn current_period_ym(&self) -> String {
+        provision::utc_period_ym_from_ms(self.now_ms())
+    }
+
+    /// The lifetime a VM made for `req` gets, and so the hours its budget
+    /// reservation covers: the request's, else the configured one, else
+    /// [`provision::DEFAULT_MAX_LIFETIME_S`].
+    fn effective_max_lifetime_s(
+        &self,
+        req: &provision::ProvisionRequest,
+    ) -> Result<u64, RunnerError> {
+        if let Some(secs) = req.max_lifetime_s {
+            return Ok(secs);
+        }
+        let dir = self.cloud_vms_config_dir()?;
+        let cfg = provision::load_cloud_vms_config_in_dir(&dir)
+            .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
+        Ok(cfg
+            .and_then(|cfg| cfg.max_lifetime_s)
+            .unwrap_or(provision::DEFAULT_MAX_LIFETIME_S))
+    }
+
+    fn budget_view(file: &RunnersFile, period_ym: &str) -> ProvisionBudgetView {
         let cap = file.provision_budget.as_ref();
         let monthly_cap_cents = cap.map_or(0, |c| c.monthly_cap_cents);
-        let current_spend_cents = cap.map_or(0, |c| c.current_spend_cents);
+        let current_spend_cents = cap.map_or(0, |c| c.effective_spend_cents(period_ym));
         let remaining_cents = monthly_cap_cents.saturating_sub(current_spend_cents);
         let cap_set = monthly_cap_cents > 0;
         let vms = file
@@ -1624,6 +1649,7 @@ impl RunnerService {
                     size: rec.size.clone(),
                     hourly_cost_cents,
                     hourly_cost_usd: Self::format_hourly_usd(hourly_cost_cents),
+                    reserved_cents: rec.reserved_cents.unwrap_or(hourly_cost_cents),
                     idle_destroy_after_s: rec.idle_destroy_after_s,
                     live_sessions: act.live_sessions,
                     not_brought_back: act.not_brought_back,
@@ -1636,15 +1662,31 @@ impl RunnerService {
             monthly_cap_cents,
             current_spend_cents,
             remaining_cents,
+            period_ym: period_ym.to_string(),
             vms,
         }
     }
 
-    /// Reads the Cloud VM monthly budget status and provisioned VM list.
+    /// Reads the Cloud VM monthly budget status and provisioned VM list,
+    /// starting the spend over in the file when the UTC month has changed.
     pub fn provision_budget_status(&self) -> Result<ProvisionBudgetView, RunnerError> {
         self.gate_cloud_vms()?;
+        let period_ym = self.current_period_ym();
         let file = self.load()?;
-        Ok(Self::budget_view(&file))
+        let stale = file
+            .provision_budget
+            .as_ref()
+            .is_some_and(|b| b.period_ym.as_deref() != Some(period_ym.as_str()));
+        if !stale {
+            return Ok(Self::budget_view(&file, &period_ym));
+        }
+        let view = self.update(|file| {
+            if let Some(budget) = file.provision_budget.as_mut() {
+                budget.rollover_if_needed(&period_ym);
+            }
+            Ok(Self::budget_view(file, &period_ym))
+        })?;
+        Ok(view)
     }
 
     fn cloud_vms_config_dir(&self) -> Result<PathBuf, RunnerError> {
@@ -1685,15 +1727,17 @@ impl RunnerService {
         let saved = provision::save_cloud_vms_config_in_dir(&dir, &input)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
         let cap = saved.monthly_budget_cap_cents;
+        let period_ym = self.current_period_ym();
         self.update(|file| {
             let current_spend_cents = file
                 .provision_budget
                 .as_ref()
-                .map_or(0, |b| b.current_spend_cents);
+                .map_or(0, |b| b.effective_spend_cents(&period_ym));
             file.provision_budget = Some(provision::BudgetCapConfig {
                 monthly_cap_cents: cap,
                 current_spend_cents,
                 hard_stop: Some(true),
+                period_ym: Some(period_ym.clone()),
             });
             Ok(())
         })?;
@@ -1713,17 +1757,19 @@ impl RunnerService {
             )
             .into());
         }
+        let period_ym = self.current_period_ym();
         let view = self.update(|file| {
             let current_spend_cents = file
                 .provision_budget
                 .as_ref()
-                .map_or(0, |b| b.current_spend_cents);
+                .map_or(0, |b| b.effective_spend_cents(&period_ym));
             file.provision_budget = Some(provision::BudgetCapConfig {
                 monthly_cap_cents,
                 current_spend_cents,
                 hard_stop: Some(true),
+                period_ym: Some(period_ym.clone()),
             });
-            Ok(Self::budget_view(file))
+            Ok(Self::budget_view(file, &period_ym))
         })?;
         Ok(view)
     }
@@ -1735,7 +1781,7 @@ impl RunnerService {
     /// own (BYOK) cloud account.
     pub fn provision_vm(
         &self,
-        req: provision::ProvisionRequest,
+        mut req: provision::ProvisionRequest,
     ) -> Result<RunnerView, RunnerError> {
         // A VM made here could never be used (or even registered: its pinned
         // files would be backslash paths), and it would bill until torn down.
@@ -1750,6 +1796,10 @@ impl RunnerService {
             .provisioner()
             .hourly_cents(&req)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
+        // Passed on in the request, so the adapter asks for the same lifetime
+        // the budget reserves.
+        let max_lifetime_s = self.effective_max_lifetime_s(&req)?;
+        req.max_lifetime_s = Some(max_lifetime_s);
         {
             let file = self.load()?;
             if file.runners.iter().any(|r| r.alias == req.alias) {
@@ -1769,6 +1819,8 @@ impl RunnerService {
             if let Err(msg) = provision::validate_budget_before_provision(
                 file.provision_budget.as_ref(),
                 hourly_cents,
+                max_lifetime_s,
+                &self.current_period_ym(),
             ) {
                 let code = if file
                     .provision_budget
@@ -1871,6 +1923,9 @@ impl RunnerService {
             };
 
         let now = self.now_ms();
+        let period_ym = provision::utc_period_ym_from_ms(now);
+        let reserved_cents =
+            provision::calculate_reserved_cents(outcome.hourly_cost_cents, max_lifetime_s);
         let runner = Runner {
             id: id.clone(),
             alias: outcome.registration.alias.clone(),
@@ -1886,6 +1941,7 @@ impl RunnerService {
                 created_at: now,
                 idle_destroy_after_s: req.idle_destroy_after_s,
                 hourly_cost_cents: Some(outcome.hourly_cost_cents),
+                reserved_cents: Some(reserved_cents),
                 region: Some(req.region.trim().to_string()),
                 size: Some(req.size.trim().to_string()),
             }),
@@ -1910,9 +1966,14 @@ impl RunnerService {
                     "There are too many runners; remove or teardown one first.",
                 ));
             }
+            if let Some(budget) = file.provision_budget.as_mut() {
+                budget.rollover_if_needed(&period_ym);
+            }
             if let Err(msg) = provision::validate_budget_before_provision(
                 file.provision_budget.as_ref(),
                 outcome.hourly_cost_cents,
+                max_lifetime_s,
+                &period_ym,
             ) {
                 let code = if file
                     .provision_budget
@@ -1926,9 +1987,8 @@ impl RunnerService {
                 return Err(refuse(code, msg));
             }
             if let Some(budget) = file.provision_budget.as_mut() {
-                budget.current_spend_cents = budget
-                    .current_spend_cents
-                    .saturating_add(outcome.hourly_cost_cents);
+                budget.current_spend_cents =
+                    budget.current_spend_cents.saturating_add(reserved_cents);
             }
             file.runners.push(runner);
             Ok(())
@@ -2003,12 +2063,38 @@ impl RunnerService {
             }
         };
 
-        let (known_hosts_to_clean, ssh_config_to_clean) = self.update(|file| {
+        let now_ms = self.now_ms();
+        let period_ym = provision::utc_period_ym_from_ms(now_ms);
+        let (known_hosts_to_clean, ssh_config_to_clean, refunded_cents) = self.update(|file| {
             let Some(pos) = file.runners.iter().position(|r| r.id == runner_id) else {
                 return Err(refuse(Code::UnknownRunner, "No runner has that id."));
             };
             let removed = file.runners.remove(pos);
-            Ok((removed.ssh.known_hosts_file, removed.ssh.config_file))
+            let mut refunded_cents = 0;
+            if let Some(budget) = file.provision_budget.as_mut() {
+                budget.rollover_if_needed(&period_ym);
+                // A reservation made in another month is not in this month's
+                // spend, so there is nothing of it to give back.
+                if provision::utc_period_ym_from_ms(record.created_at) == period_ym {
+                    if let (Some(reserved), Some(hourly)) =
+                        (record.reserved_cents, record.hourly_cost_cents)
+                    {
+                        refunded_cents = provision::calculate_teardown_refund_cents(
+                            reserved,
+                            hourly,
+                            record.created_at,
+                            now_ms,
+                        );
+                        budget.current_spend_cents =
+                            budget.current_spend_cents.saturating_sub(refunded_cents);
+                    }
+                }
+            }
+            Ok((
+                removed.ssh.known_hosts_file,
+                removed.ssh.config_file,
+                refunded_cents,
+            ))
         })?;
         self.forget_approvals(runner_id);
         if let Some(path) = known_hosts_to_clean {
@@ -2018,11 +2104,18 @@ impl RunnerService {
             self.remove_owned_ssh_config(&path);
         }
 
+        let mut detail = format!("Cloud VM {} is {result}.", plain(&runner.label, 80));
+        if refunded_cents > 0 {
+            detail.push_str(&format!(
+                " Refunded ${:.2} unused reservation to the monthly budget.",
+                (refunded_cents as f64) / 100.0
+            ));
+        }
         Ok(TeardownOutcome {
             runner_id: runner.id,
             resource_id: record.resource_id,
             result: result.to_string(),
-            detail: format!("Cloud VM {} is {result}.", plain(&runner.label, 80)),
+            detail,
         })
     }
 
@@ -4296,8 +4389,10 @@ impl RunnerService {
 
     // ------------------------------------------------------------ bring back, clean up
 
-    /// Brings the session's work back into the repository's quarantine, to be
-    /// reviewed and accepted by the person as any snapshot is.
+    /// Brings the session's work back into the repository's quarantine, where the
+    /// person reviews it and then accepts or discards it. An agent that amended or
+    /// rebased the commit the session started from is not refused: the review then
+    /// compares with the newest commit both histories have, and says so.
     pub fn bring_back(&self, session_id: &str) -> Result<SnapshotReview, RunnerError> {
         self.gate(true)?;
         let file = self.load()?;
@@ -4408,37 +4503,48 @@ impl RunnerService {
             .to_str()
             .ok_or_else(|| refuse(Code::SnapshotRefused, "temp path is not UTF-8"))?
             .to_string();
-        if git_with_timeout(
+        // The start itself when the work builds on it. Any other answer is one of
+        // its ancestors, so it is on a ref here as the start is.
+        let base = git_with_timeout(
             &repo,
             &hardened(&[
                 "--git-dir",
                 &bare,
                 "merge-base",
-                "--is-ancestor",
                 &session.head,
                 &fetched.tip,
             ]),
             Duration::from_secs(60),
         )
-        .is_err()
-        {
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+        .filter(|oid| is_hex_oid(oid))
+        .ok_or_else(|| {
+            refuse(
+                Code::SnapshotRefused,
+                "No commit was found that what the runner holds shares with the commit the \
+                 session started from, so it was not brought back.",
+            )
+        })?;
+        if base == fetched.tip {
             return Err(refuse(
                 Code::SnapshotRefused,
-                "What the runner holds does not build on the commit the session started from, so \
-                 it was not brought back.",
+                "The runner went back to a commit from before the session and added nothing to \
+                 it, so there is nothing to bring back.",
             )
             .into());
         }
+        let diverged = base != session.head;
         let lane = format!("runners/{}/{}", runner.alias, session.id);
         let (bundle, _manifest) = local_bundle::bundle_fetched(
             &repo,
             &fetched,
             &lane,
-            &session.head,
+            &base,
             &session.repo_key,
             u64::try_from(self.now_ms()).unwrap_or(0),
         )?;
-        let review = local_bundle::import_into_quarantine(&session.repo_path, &bundle)?;
+        let review = local_bundle::import_into_quarantine(&session.repo_path, &bundle, diverged)?;
 
         let (runner_id, sid, tree) = (runner.id.clone(), session.id.clone(), tree.clone());
         self.update(|file| {
@@ -4450,6 +4556,52 @@ impl RunnerService {
             Ok(())
         })?;
         Ok(review)
+    }
+
+    // These four work on refs of a repository here and reach no runner, so what
+    // was brought back stays in reach where ssh or the platform is missing.
+
+    /// The brought-back work in `repo_path` that waits for a review.
+    pub fn quarantine_list(
+        &self,
+        repo_path: &str,
+    ) -> Result<Vec<RunnerQuarantineEntry>, RunnerError> {
+        Ok(local_bundle::quarantine_list(repo_path)?)
+    }
+
+    pub fn quarantine_review(
+        &self,
+        repo_path: &str,
+        id: &str,
+    ) -> Result<SnapshotReview, RunnerError> {
+        Ok(local_bundle::quarantine_review(repo_path, id)?)
+    }
+
+    /// Asks natively, then puts `branch` at the entry's work. `judge` is the
+    /// write gate; see [`local_bundle::quarantine_accept`].
+    pub fn quarantine_accept<V>(
+        &self,
+        repo_path: &str,
+        id: &str,
+        branch: &str,
+        judge: &mut dyn FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
+    ) -> Result<(Option<V>, RunnerQuarantineAccepted), RunnerError> {
+        Ok(local_bundle::quarantine_accept(
+            repo_path,
+            id,
+            branch,
+            &*self.deps().confirm,
+            judge,
+        )?)
+    }
+
+    /// Asks natively, then deletes the entry.
+    pub fn quarantine_reject(&self, repo_path: &str, id: &str) -> Result<(), RunnerError> {
+        Ok(local_bundle::quarantine_reject(
+            repo_path,
+            id,
+            &*self.deps().confirm,
+        )?)
     }
 
     /// Removes a session's files from the runner. Refused while it runs; asks
@@ -4608,7 +4760,10 @@ fn classify_git_transport(message: &str) -> RunnerRefusal {
     let lower = message.to_ascii_lowercase();
     if lower.contains("host key verification failed")
         || lower.contains("remote host identification has changed")
+        || lower.contains("no matching host key")
         || lower.contains("permission denied")
+        || lower.contains("authentication failed")
+        || lower.contains("too many authentication failures")
         || lower.contains("could not resolve hostname")
         || lower.contains("connection timed out")
         || lower.contains("connection refused")
@@ -4624,4 +4779,41 @@ fn classify_git_transport(message: &str) -> RunnerRefusal {
             ssh::stderr_tail(message.as_bytes())
         ),
     )
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_transfer_is_classified_by_what_openssh_said() {
+        let cases = [
+            (
+                "Unable to negotiate with 10.0.0.2 port 22: no matching host key type found.",
+                Code::HostKeyAlgorithm,
+            ),
+            (
+                "Received disconnect from 10.0.0.2: Too many authentication failures",
+                Code::SshAuthFailed,
+            ),
+            ("git@host: Authentication failed.", Code::SshAuthFailed),
+            (
+                "git@host: Permission denied (publickey).",
+                Code::SshAuthFailed,
+            ),
+            ("Host key verification failed.", Code::HostKeyUnknown),
+            (
+                "ssh: connect to host devbox port 22: Connection refused",
+                Code::RunnerUnreachable,
+            ),
+        ];
+        for (stderr, expected) in cases {
+            let refusal = classify_git_transport(stderr);
+            assert_eq!(refusal.code, expected, "{stderr}: {}", refusal.message);
+            assert!(refusal.message.contains(stderr), "{}", refusal.message);
+        }
+        // What is not ssh's failure stays a failed transfer.
+        let other = classify_git_transport("fatal: repository '/tmp/missing' does not exist");
+        assert_eq!(other.code, Code::RemoteFailed);
+    }
 }

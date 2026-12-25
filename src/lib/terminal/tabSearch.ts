@@ -11,8 +11,8 @@
 
 import { matchFolded } from "../branches/groupBranches";
 import {
-  launcherLabel,
   tabLabel,
+  tabLauncherLabel,
   type TerminalTab,
 } from "./tabs";
 import type { TerminalSessionRecord } from "./sessionRegistry";
@@ -162,7 +162,7 @@ export function filterTerminalTabs(
     return matchesTerminalSearch(
       query,
       tabLabel(tab),
-      launcherLabel(tab.launcher),
+      tabLauncherLabel(tab),
       tab.launcher,
       tab.name,
       tab.launchName,
@@ -178,13 +178,13 @@ export function filterTerminalTabs(
   });
 }
 
-export function filterLaunchers<T extends { kind: string; label: string }>(
+export function filterLaunchers<T extends { kind: string; label: string; customLauncher?: { id: string } }>(
   launchers: readonly T[],
   query: unknown,
 ): T[] {
   if (!Array.isArray(launchers)) return [];
   return launchers.filter((launcher) =>
-    matchesTerminalSearch(query, launcher.kind, launcher.label),
+    matchesTerminalSearch(query, launcher.customLauncher?.id ?? launcher.kind, launcher.label),
   );
 }
 

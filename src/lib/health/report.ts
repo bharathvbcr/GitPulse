@@ -3,6 +3,9 @@
 
 import { formatAuditCounts, formatAuditCoverage } from "./format";
 import { cappedSuffix, observedTotal as observedScanTotal } from "../scan/limits";
+import { formatSecretsScanSnapshot } from "../secrets/agentPrompt";
+import { verdict as secretsVerdict } from "../secrets/summary";
+import type { SecretsReport } from "../secrets/types";
 import { safeText } from "../terminal/agentPromptText";
 import type {
   CodeScanningReport,
@@ -179,6 +182,11 @@ export function coverageGap(report: DepsHealthReport): string | null {
  * Every producer-owned field goes through `safeText`, so a line break or
  * terminal control inside an advisory title or a path cannot start a new
  * line of the report.
+ *
+ * `secrets` is the working-tree secrets scan, listed by rule, path and line
+ * (the scan never carries a value). `null` says there is no result to report;
+ * leaving it out keeps the report to dependencies, for the dependency task's
+ * prompt.
  */
 export function formatHealthReport(
   report: DepsHealthReport,
@@ -186,6 +194,7 @@ export function formatHealthReport(
   dependabot?: DependabotReport | null,
   codeScanning?: CodeScanningReport | null,
   deadCode?: DeadCodeReport | null,
+  secrets?: SecretsReport | null,
 ): string {
   const out: string[] = [];
   out.push("# Dependency health report");
@@ -266,6 +275,12 @@ export function formatHealthReport(
         `NOTE: GitHub ${label} couldn't read the ${missing.join(", ")} severity; its alerts below are incomplete, not all-clear.`,
       );
     }
+  }
+  const secretsRead = secrets ? secretsVerdict(secrets) : null;
+  if (secretsRead) {
+    out.push(`Working-tree secrets: ${safeText(secretsRead.title)}.`);
+  } else if (secrets === null) {
+    out.push("NOTE: there is no working-tree secrets scan result; this is not an all-clear.");
   }
   const deadItems = deadCode ? deadCodeItems(deadCode) : [];
   const deadTotal = deadCode ? deadCodeObservedTotal(deadCode, deadItems.length) : 0;
@@ -401,15 +416,28 @@ export function formatHealthReport(
     }
   }
 
+  if (secrets) {
+    out.push("", "## Working-tree secrets", formatSecretsScanSnapshot(secrets));
+  }
+
   const nothingReported =
     report.issues.length === 0 &&
     report.vulnerabilities.length === 0 &&
     report.outdated.length === 0 &&
     (!dependabot?.available || dependabot.alerts.length === 0) &&
     (!codeScanning?.available || codeScanning.alerts.length === 0) &&
-    deadItems.length === 0;
+    deadItems.length === 0 &&
+    secretsRead?.tone !== "danger";
   if (nothingReported && skipped.length === 0 && auditComplete) {
-    out.push("", "No issues, vulnerabilities or outdated packages were reported.");
+    // A secrets scan that is missing, failed or partial found nothing, which
+    // is not the same as there being nothing: the closing line says so.
+    const secretsUnsettled = secrets === null || secretsRead?.tone === "warn";
+    out.push(
+      "",
+      `No issues, vulnerabilities or outdated packages were reported${
+        secretsUnsettled ? "; working-tree secrets were not fully checked" : ""
+      }.`,
+    );
   } else if (nothingReported && !auditComplete) {
     out.push("", "No reportable findings were collected; local audit coverage is incomplete.");
   }

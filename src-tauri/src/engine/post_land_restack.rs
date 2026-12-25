@@ -788,9 +788,7 @@ fn rewrite(
     tests::between_check_and_rewrite(repo_path, &branch);
 
     let lock = repo_mutation_lock(repo);
-    let _locked = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _locked = lock.lock().map_err(|error| skipped(error.message()))?;
     if branch_tip(repo, &branch).map_err(unanswered)? != old_tip {
         return Err(skipped("it moved after the restack was planned"));
     }
@@ -1095,9 +1093,7 @@ fn put_back(
     let _hold = restack_hold::take(repo_path, &step.branch, worktree.guarded())
         .map_err(|error| skipped(error.message()))?;
     let lock = repo_mutation_lock(repo);
-    let _locked = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _locked = lock.lock().map_err(|error| skipped(error.message()))?;
     let tip = branch_tip(repo, &step.branch).map_err(unanswered)?;
     if tip != step.old_tip && tip != new_tip {
         return Err(skipped("it has moved since"));

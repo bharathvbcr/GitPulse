@@ -24,6 +24,7 @@ export const SETTINGS_SECTION_IDS = [
   "analysis",
   "keybindings",
   "agents",
+  "integrations",
   "permissions",
   "hygiene",
   "awake",
@@ -101,6 +102,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     label: "Agents",
     summary:
       "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
+  },
+  {
+    id: "integrations",
+    label: "Integrations",
+    summary: "Tokens for GitLab, Bitbucket, Linear and Jira, kept in the system's credential store.",
   },
   {
     id: "permissions",

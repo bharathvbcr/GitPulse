@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { AGENT_CONTEXT_CLIP_NOTE, boundAgentPrompt, safeBlock, safeText } from "../terminal/agentPromptText";
+import { plural } from "../format";
 import { LOCATION_COPY, capNote, engineLabel, groupSizes, verdict } from "./summary";
 import type { SecretsReport } from "./types";
 
@@ -25,6 +26,9 @@ export function formatSecretsScanSnapshot(report: SecretsReport): string {
     `Verdict: ${safeText(headline.title)}`,
     ...(headline.detail ? [safeText(headline.detail)] : []),
     `Completeness: ${safeText(report.completeness)}`,
+    report.history_scanned
+      ? `Commit history: ${plural(report.commits_scanned, "commit")} read; a History path is <commit>:<file>`
+      : "Commit history: not scanned",
     ...(report.engine ? [`Engine: ${safeText(engineLabel(report))}`] : []),
   ];
   const cap = capNote(report);

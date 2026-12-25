@@ -142,6 +142,7 @@ describe("composer hydration & guard wiring", () => {
       "../components/github/PullRequestCreate.svelte",
       "../components/github/PullRequestDetail.svelte",
       "../components/UnifiedPatchView.svelte",
+      "../components/github/ReviewThreadCard.svelte",
       "../components/DiffViewer.svelte",
     ];
 
@@ -155,6 +156,7 @@ describe("composer hydration & guard wiring", () => {
       "../components/mavi/MaviNewThread.svelte",
       "../components/github/PullRequestCreate.svelte",
       "../components/UnifiedPatchView.svelte",
+      "../components/github/ReviewThreadCard.svelte",
       "../components/DiffViewer.svelte",
     ];
     for (const relPath of guardedFiles) {

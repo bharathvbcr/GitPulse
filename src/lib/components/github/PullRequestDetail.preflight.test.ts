@@ -114,7 +114,9 @@ describe("PullRequestDetail background freshness", () => {
   it("reloads in place when the listing row's version moves, without a reset", () => {
     // It used to reload on every repoStore publish by accident, which is what
     // kept its CI status fresh. The listing's own refresh now says when.
-    expect(panel).toContain("revision={pr ? `${pr.updated_at}\\u0000${pr.ci_status}` : undefined}");
+    expect(panel).toContain("revision={pr ? `${pr.updated_at}\\u0000${pr.ci_status}` : String(pinnedRevision)}");
+    // One no list holds has no version of its own: every explicit reload counts as one.
+    expect(panel).toContain("pinnedRevision += 1;");
     const start = source.indexOf("let loadedRevision = untrack(() => revision);");
     expect(start).toBeGreaterThan(-1);
     const effect = source.slice(start, source.indexOf("\n  });\n", start));
@@ -147,6 +149,6 @@ describe("PullRequestDetail merge consent across an in-place reload", () => {
     expect(load.match(/loadedDiffKey = /g)).toHaveLength(1);
     // The live head is only compared afterwards, to read the detail again.
     expect(load.slice(load.indexOf("await invoke")).match(/detail\?\.head_oid/g)).toHaveLength(1);
-    expect(load).toContain('if (patchHeadState(next.head_oid, detail?.head_oid ?? "") === "other") void load();');
+    expect(load).toContain('if (next && patchHeadState(next.head_oid, detail?.head_oid ?? "") === "other") void load();');
   });
 });

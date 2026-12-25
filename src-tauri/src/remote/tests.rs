@@ -259,6 +259,19 @@ done
     client.shutdown().await;
 }
 
+#[cfg(unix)]
+#[test]
+fn a_codex_app_servers_builds_take_leases() {
+    let serial = crate::test_support::env::env_serial();
+    let (home, _env, bin) = crate::test_support::lease_links(&serial);
+    let config = CodexLaunchConfig::default_for_repo(home.path());
+    let command = CodexAppServerClient::launch_command(&config);
+    let path = crate::test_support::command_path(&command).unwrap();
+    assert_eq!(path[0], bin);
+    // What it would have inherited is still there behind the links.
+    assert!(path.len() > 1, "{path:?}");
+}
+
 #[test]
 fn remote_config_reads_legacy_unversioned_and_refuses_future_version_and_oversized_and_symlink() {
     let dir = tempfile::tempdir().unwrap();

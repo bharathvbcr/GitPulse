@@ -179,6 +179,15 @@ export async function runHealthChecks(ctx) {
     await settle();
     check("the plan's Rescan health rescans", () => scanCalls(REPO) === scansBeforeRescan + 1);
     check("a rescan supersedes the plan it was written against", () => !section("plan"));
+    // A plan with no numbered steps is shown whole, as the Markdown it is.
+    knobs.fixHandler = () => aiResult("**Nothing to update.** The report lists no fixes.");
+    button("Fix with Manvi").click();
+    const planText = () => section("plan")?.querySelector('[data-testid="health-plan-text"]');
+    await until(() => !!planText()?.querySelector("strong")).catch(() => {});
+    check("a plan without steps renders its Markdown instead of showing the source", () =>
+      flat(planText()?.querySelector(".gp-markdown strong")) === "Nothing to update." && !has(planText(), "**"));
+    button("Rescan health").click();
+    await settle();
 
     // ---- Coding-agent launch: the shared channel, the dock, and cancellation ---
     repoStore.setTerminalOpen(false);
@@ -481,6 +490,15 @@ export async function runHealthChecks(ctx) {
     await wait();
     check("secret findings raise the Health verdict and name the facet", () =>
       has(section("summary"), "Secrets 12 found"));
+    const copiesBefore = copied.length;
+    // The button reads "Copied" for a moment after the copy above.
+    await until(() => !!button("Copy report"));
+    button("Copy report").click();
+    await until(() => copied.length > copiesBefore);
+    check("the copied report lists every secret finding on screen by rule, path and line, and dates the scan", () =>
+      copied.at(-1).includes("Working-tree secrets: 12 findings.")
+        && copied.at(-1).includes("- [Tracked] src/secret-11.env:12 — github-pat (betterleaks.github-pat), high confidence")
+        && /Working-tree secrets scanned at: \d{4}-\d\d-\d\dT/.test(copied.at(-1)));
     check("secret findings open on the first 5 rows", () =>
       section("secrets").querySelectorAll("tbody tr").length === 5 && has(section("secrets"), "Show all 12 findings"));
     section("secrets").querySelector("[data-list-preview-toggle]").click(); await tick();
@@ -587,6 +605,8 @@ export async function runHealthChecks(ctx) {
       check("a failed audit is reported", () => has(root, "Fixture health scan failed"));
       check("the failure says automatic scanning is paused and that a click retries", () =>
         has(root, "Automatic scanning is paused after this failure") && has(root, "Rescan tries now."));
+      check("a failed audit leaves terminal incidents and host load on the page", () =>
+        [section("terminal-incidents"), section("host-load")].every(el => !!el && el.getBoundingClientRect().height > 0) && !section("summary"));
       const failedOnce = scanCalls("/fixture/Failing");
       const realNow = Date.now;
       await remount(); await pastSettle();

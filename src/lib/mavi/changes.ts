@@ -124,21 +124,23 @@ export function countLines(hunks: readonly MaviHunk[]): { added: number; removed
   return { added, removed };
 }
 
+function stateOf(tool: ToolItem): ChangeState {
+  if (tool.approval?.state === "open") return "proposed";
+  if (tool.status === "denied" || tool.approval?.state === "denied") return "denied";
+  if (tool.approval?.state === "void" || tool.status === "interrupted") return "not_applied";
+  if (tool.status === "error") return "failed";
+  if (tool.status === "ok") return "applied";
+  return "applying";
+}
+
 function editOf(tool: ToolItem): ChangeEdit | null {
   if (!isEditTool(tool.name)) return null;
-  let state: ChangeState;
-  if (tool.approval?.state === "open") state = "proposed";
-  else if (tool.status === "denied" || tool.approval?.state === "denied") state = "denied";
-  else if (tool.approval?.state === "void" || tool.status === "interrupted") state = "not_applied";
-  else if (tool.status === "error") state = "failed";
-  else if (tool.status === "ok") state = "applied";
-  else state = "applying";
   const reported = tool.patch && tool.patch.length ? tool.patch : null;
   return {
     toolId: tool.id,
     toolName: tool.name,
     turn: tool.turn,
-    state,
+    state: stateOf(tool),
     hunks: reported ?? hunksFromInput(tool),
     fromInput: !reported,
     requestId: tool.approval?.requestId ?? null,
@@ -156,8 +158,30 @@ export type ChangeScope = { readonly kind: "turn"; readonly turn: number } | { r
  * Whether an edit's lines count toward +/−: only what was or is being
  * written. A proposed edit waits for an answer, so it has changed nothing.
  */
+function writes(state: ChangeState): boolean {
+  return state === "applied" || state === "applying";
+}
+
 function counts(edit: ChangeEdit): boolean {
-  return edit.state === "applied" || edit.state === "applying";
+  return writes(edit.state);
+}
+
+/**
+ * An edit's +/− counts, by the hunks or input they were read from. The
+ * reducer replaces either whole, never in place, so counts found here hold.
+ */
+const lineCounts = new WeakMap<object, { name: string; added: number; removed: number }>();
+
+function lineCountsOf(tool: ToolItem): { added: number; removed: number } {
+  const reported = tool.patch && tool.patch.length ? tool.patch : null;
+  const source = reported ?? tool.input;
+  let found = lineCounts.get(source);
+  // What an input means depends on the tool it was sent to.
+  if (!found || found.name !== tool.name) {
+    found = { name: tool.name, ...countLines(reported ?? hunksFromInput(tool)) };
+    lineCounts.set(source, found);
+  }
+  return found;
 }
 
 export function collectChanges(state: ThreadState, root: string | null, scope: ChangeScope): FileChange[] {
@@ -252,13 +276,12 @@ export function allTurnTotals(state: ThreadState, root: string | null): Map<numb
     return t;
   };
   for (const item of state.items) {
-    if (item.kind !== "tool") continue;
-    const edit = editOf(item);
-    const path = edit && toolPath(item);
-    if (!edit || !path || !counts(edit)) continue;
+    if (item.kind !== "tool" || !isEditTool(item.name) || !writes(stateOf(item))) continue;
+    const path = toolPath(item);
+    if (!path) continue;
     const t = of(item.turn);
     files.get(item.turn)!.add(shortPath(path, root));
-    const { added, removed } = countLines(edit.hunks);
+    const { added, removed } = lineCountsOf(item);
     t.added += added;
     t.removed += removed;
   }

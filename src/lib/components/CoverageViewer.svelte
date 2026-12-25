@@ -5,7 +5,7 @@
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import { densityStore } from "../stores/densityStore";
   import { rowHeight } from "../ui/density";
-  import type { CoverageReport, FileCoverageSummary } from "../coverage/types";
+  import type { ChangedFileCoverage, CoverageReport, FileCoverageSummary } from "../coverage/types";
 
   // Survives the per-tab remount so revisiting the coverage view renders the
   // last scan instantly instead of a full-pane "Scanning coverage…" flash.
@@ -36,6 +36,7 @@
   import Clipboard from "@lucide/svelte/icons/clipboard";
   import Play from "@lucide/svelte/icons/play";
   import Check from "@lucide/svelte/icons/check";
+  import Square from "@lucide/svelte/icons/square";
   import X from "@lucide/svelte/icons/x";
   import Bug from "@lucide/svelte/icons/bug";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
@@ -91,12 +92,13 @@
   } from "../terminal/runResult";
   import VirtualList from "./VirtualList.svelte";
   import EmptyState from "./EmptyState.svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import PageHeader from "./PageHeader.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
-  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import { changedFileDetail, changedLinesSummary, DIFF_VERDICTS, filterChangedFiles, filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, newestArtifactMs, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
@@ -138,15 +140,23 @@
     artifactsExpanded = false;
   });
   const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
-  const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
+  const changedMode = $derived(coverageFilter === "changed");
+  const changedFiles = $derived<ChangedFileCoverage[]>((report as CoverageReport | null)?.diff_coverage?.files ?? []);
+  const visibleChangedFiles = $derived(filterChangedFiles(changedFiles, fileQuery, languageFilter, fileSort));
+  const changedSummary = $derived(changedLinesSummary((report as CoverageReport | null)?.diff_coverage));
+  const newestReportMs = $derived(newestArtifactMs(report));
+  const filterLanguages = $derived.by(() => [...new Set([...(report?.files ?? []), ...changedFiles].map(file => file.language))].sort());
   const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
   const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
-  const selectedVisible = $derived(visibleFiles.some(file => file.path === selectedFile?.path));
+  const selectedChanged = $derived(changedFiles.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
+  const selectedChangedLines = $derived(new Set(selectedChanged?.changed_lines ?? []));
+  const selectedVisible = $derived((changedMode ? visibleChangedFiles : visibleFiles).some(file => file.path === selectedFile?.path));
 
   $effect(() => {
     void visibleFiles;
+    void visibleChangedFiles;
     untrack(() => {
       if (fileScrollTop !== 0) fileScrollTop = 0;
     });
@@ -207,7 +217,8 @@
     // recorded form must not be reset to files[0].
     const wanted = selectedPath;
     const retained =
-      wanted !== null && next.files.some((f) => f.path.toLowerCase() === wanted.toLowerCase());
+      wanted !== null &&
+      [...next.files, ...(next.diff_coverage?.files ?? [])].some((f) => f.path.toLowerCase() === wanted.toLowerCase());
     if (!retained) {
       const first = next.files[0]?.path ?? null;
       selectedPath = first;
@@ -332,8 +343,10 @@
      * its outcome was never recorded. Not a failure — the command may well
      * have finished — but not a running row either, which is what a
      * superseded run used to stay as, disabling every run control with it.
+     *
+     * `stopped`: the person pressed Stop and the command was ended.
      */
-    status?: "passed" | "failed" | "no_data" | "cancelled";
+    status?: "passed" | "failed" | "no_data" | "cancelled" | "stopped";
     /** Which invocation owns this row, so a superseded one cannot settle a newer one. */
     runId?: number;
     /** Complete captured output, for the copied diagnostics. */
@@ -357,11 +370,14 @@
   let generationCopied = $state(false);
   let generationInflight: AsyncGuard | null = null;
   let opsInflight: AsyncGuard | null = null;
+  /** Aborted by Stop: ends the running command and starts no further one. */
+  let opsAbort: AbortController | null = null;
+  let stoppingRun = $state(false);
   let stepResults: Record<
     string,
     {
       running: boolean;
-      status?: "passed" | "failed";
+      status?: "passed" | "failed" | "stopped";
       detail?: string;
       summary?: string;
       duration_ms?: number;
@@ -474,9 +490,8 @@
    * cover both kinds: the plan steps were gated without the scripts, and
    * pressing one mid-script cancelled the script into a permanent "running".
    */
-  let runControlsDisabled = $derived(
-    runningMissing || runningAll || anyScriptRunning || anyStepRunning || isScanning || issueSubmitting,
-  );
+  let anyRunActive = $derived(runningMissing || runningAll || anyScriptRunning || anyStepRunning);
+  let runControlsDisabled = $derived(anyRunActive || isScanning || issueSubmitting);
   /**
    * Every run that did not deliver coverage, in the shape the diagnostics
    * formatter wants. A `no_data` run belongs here as much as a failed one:
@@ -503,7 +518,26 @@
     opsInflight?.cancel();
     const guard = createAsyncGuard();
     opsInflight = guard;
+    opsAbort = new AbortController();
+    stoppingRun = false;
     return guard;
+  }
+
+  /**
+   * Stops the running command, with every process it started, and whatever was
+   * queued behind it. The guard stays live on purpose: the command's answer
+   * settles its row once it has really ended, and the rescan that follows any
+   * run still reads what it left on disk.
+   */
+  function stopActiveRun() {
+    if (!anyRunActive || stoppingRun || !opsAbort) return;
+    stoppingRun = true;
+    opsAbort.abort();
+  }
+
+  /** Whether a further command may start for the run `guard` belongs to. */
+  function mayStart(guard: AsyncGuard): boolean {
+    return guard.isLive() && !opsAbort?.signal.aborted;
   }
 
   /** Drops all MANVI state; called on repo switch so stale output never leaks across repos. */
@@ -512,6 +546,8 @@
     generationInflight = null;
     opsInflight?.cancel();
     opsInflight = null;
+    opsAbort = null;
+    stoppingRun = false;
     generating = false;
     aiGeneration = null;
     aiError = null;
@@ -727,6 +763,7 @@
   async function runStep(step: RunnablePlanStep, guard: AsyncGuard): Promise<boolean> {
     const repoPath = $repoStore.currentPath;
     if (!step.argv || step.argv.length === 0 || !repoPath || issueSubmitting) return false;
+    if (!mayStart(guard)) return false;
     const runId = ++nextRunId;
     stepResults[step.id] = { running: true, runId };
     try {
@@ -753,6 +790,7 @@
         actionKind: "coverage",
         journalKind: "coverage-step",
         label: actionLabel,
+        signal: opsAbort?.signal,
       });
       passed = runPassed(res);
       if (!guard.isLive()) return false;
@@ -761,14 +799,14 @@
       const summary = formatRunSummary(res);
       stepResults[step.id] = {
         running: false,
-        status: passed ? "passed" : "failed",
+        status: res.cancelled ? "stopped" : passed ? "passed" : "failed",
         detail,
         summary,
         duration_ms: res.duration_ms,
         runId,
       };
 
-      if (!passed) {
+      if (!passed && !res.cancelled) {
         diagnostics.error(
           "coverage",
           failureLogEntry(actionLabel, res.exit_code, detail),
@@ -869,6 +907,7 @@
     guard: AsyncGuard,
   ): Promise<{
     passed: boolean;
+    stopped: boolean;
     detail: string;
     summary: string;
     exitCode: number | null;
@@ -879,6 +918,16 @@
       plan.steps.length > 1 ? `${step.command}:\n${body}` : body;
     let last: { res: TerminalRunResult; step: CoverageRecoveryStep } | null = null;
     for (const step of plan.steps) {
+      if (last && !mayStart(guard)) {
+        return {
+          passed: false,
+          stopped: true,
+          detail: details.join("\n\n"),
+          summary: "Stopped before the remaining commands ran.",
+          exitCode: null,
+          failedCommand: step.command,
+        };
+      }
       const res = await invokeCoverageCommand(step.argv, repoPath, step.command);
       if (!guard.isLive()) return null;
       details.push(label(step, formatRunDetail(res)));
@@ -886,6 +935,7 @@
       if (!runPassed(res)) {
         return {
           passed: false,
+          stopped: res.cancelled,
           detail: details.join("\n\n"),
           summary: formatRunSummary(res),
           exitCode: res.exit_code,
@@ -897,6 +947,7 @@
     if (!last) return null;
     return {
       passed: true,
+      stopped: false,
       detail: details.join("\n\n"),
       summary: formatRunSummary(last.res),
       exitCode: last.res.exit_code,
@@ -920,6 +971,7 @@
       actionKind: "coverage_generator",
       journalKind: "coverage-script",
       label: actionLabel,
+      signal: opsAbort?.signal,
     });
   }
 
@@ -957,7 +1009,7 @@
       return false;
     }
     const guard = options.guard ?? beginOps();
-    if (!guard.isLive()) return false;
+    if (!mayStart(guard)) return false;
     const runId = ++nextRunId;
     scriptStatuses[key] = {
       label,
@@ -975,9 +1027,10 @@
       let detail = formatRunDetail(res);
       let summary = formatRunSummary(res);
       let exitCode = res.exit_code;
+      let stopped = res.cancelled;
       let recovery: CoverageRecovery | null = null;
 
-      if (!passed && (options.recover ?? true)) {
+      if (!passed && !stopped && mayStart(guard) && (options.recover ?? true)) {
         // Exactly one recovery, and only for a cause GitPulse can both name
         // and act on. It cannot recurse: `planCoverageRecovery` refuses a
         // command that already carries what it would add.
@@ -996,6 +1049,10 @@
             detail = outcome.detail;
             summary = outcome.summary;
             exitCode = outcome.exitCode;
+          } else if (outcome.stopped) {
+            stopped = true;
+            summary = outcome.summary;
+            detail = `${detail}\n\nAutomatic retry (${outcome.failedCommand}) was stopped:\n${outcome.detail}`;
           } else {
             // Both attempts are kept. The retry's output is the evidence that
             // narrowing the run was not the whole story, and dropping it
@@ -1008,7 +1065,7 @@
       scriptStatuses[key] = {
         label,
         running: false,
-        status: passed ? "passed" : "failed",
+        status: stopped ? "stopped" : passed ? "passed" : "failed",
         detail,
         summary,
         runId,
@@ -1017,7 +1074,7 @@
           : {}),
       };
 
-      if (!passed) {
+      if (!passed && !stopped) {
         diagnostics.error("coverage", failureLogEntry(command, exitCode, detail));
       }
     } catch (err: unknown) {
@@ -1213,7 +1270,7 @@
     const batch = missingPipelines;
     try {
       for (const pipeline of batch) {
-        if (!batchGuard.isLive()) return;
+        if (!mayStart(batchGuard)) return;
         // One language's failure must not skip the others (JS must still run
         // if Rust's llvm-cov install fails).
         activeFamily = pipeline.family;
@@ -1524,13 +1581,27 @@
       {#if scanReasons.length > 0}
         <span class="text-meta text-warn truncate min-w-0" title={scanStatusTitle}>{scanReasons[0]}{scanReasons.length > 1 ? ` · +${scanReasons.length - 1} more` : ""}</span>
       {/if}
+      {#if changedSummary}
+        <button
+          type="button"
+          class="gp-chip shrink-0"
+          data-tone={changedSummary.tone}
+          data-kind="label"
+          data-coverage-changed-summary
+          title="Uncommitted edits to tracked files. Untracked files are not checked."
+          disabled={noCoverageFiles}
+          onclick={() => (coverageFilter = "changed")}
+        >{changedSummary.text}{report?.diff_coverage?.truncated ? " · partial" : ""}</button>
+      {/if}
       <!-- Qualifies a report that was read. With nothing parsed there is no
            artifact whose age could be unknown, and the caveat was noise. -->
       {#if report?.artifacts.some((artifact) => !artifact.skipped)}
         <span
           class="text-meta text-faint shrink-0"
-          title="The scanner does not receive artifact generation timestamps or test outcomes, so it cannot say how old a report on disk is."
-        >Artifact age unknown</span>
+          title={newestReportMs === null
+            ? "No report on disk gave a modification time, so the scan cannot say how old they are."
+            : "When the newest report on disk was last written. It does not say whether the tests passed."}
+        >{newestReportMs === null ? "Artifact age unknown" : `Newest report: ${new Date(newestReportMs).toLocaleString()}`}</span>
       {/if}
       {#if scanError}<button type="button" class="gp-btn shrink-0" data-size="sm" disabled={isScanning} onclick={rescan}>Try again</button>{/if}
     {/snippet}
@@ -1575,6 +1646,20 @@
           <Bug size={13} />
         {/if}
       </button>
+      {#if anyRunActive}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-coverage-stop
+          title="End the running command and every process it started, and run nothing after it. Reports already written stay."
+          disabled={stoppingRun}
+          onclick={stopActiveRun}
+        >
+          <Square size={11} />
+          {stoppingRun ? "Stopping…" : "Stop"}
+        </button>
+      {/if}
       {#if missingPipelines.length > 0}
         <button
           type="button"
@@ -1762,6 +1847,9 @@
               {:else if status.status === "cancelled"}
                 <X size={10} class="text-textMuted shrink-0" />
                 <span class="text-textMuted shrink-0 whitespace-nowrap">not recorded</span>
+              {:else if status.status === "stopped"}
+                <Square size={10} class="text-textMuted shrink-0" />
+                <span class="text-textMuted shrink-0">stopped</span>
               {:else}
                 <X size={10} class="text-danger shrink-0" />
                 <span class="text-danger/90 shrink-0">failed</span>
@@ -1862,45 +1950,89 @@
               <option value="">All languages</option>{#each filterLanguages as language}<option value={language}>{language}</option>{/each}
             </select>
             <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
-              <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
+              <option value="all">All files</option><option value="changed">Changed files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
             </select>
           </div>
           <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
             <option value="missed">Sort: most missed lines</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
           </select>
           <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
-            <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
+            {#if changedMode}
+              <span role="status">Showing {visibleChangedFiles.length} of {changedFiles.length} changed files{report.diff_coverage?.truncated ? " · partial" : ""}</span>
+            {:else}
+              <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
+            {/if}
             {#if fileQuery || languageFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
           </div>
         </div>
-        {#if visibleFiles.length === 0}
-          <div class="p-3 text-textMuted font-sans">No files match these filters. <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Show all files</button></div>
-        {/if}
-        <!-- Virtualized: the scan cap allows 4,000 files, and a keyed each of
-             that size mounts ~20k nodes and re-diffs them on every selection. -->
-        <VirtualList items={visibleFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
-          {#snippet row(file)}
-            {#if file}
-              {@const label = pathLabel(file.path)}
-              <button
-                type="button"
-                onclick={() => selectFile(file.path)}
-                aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
-                aria-current={selectedPath === file.path ? "true" : undefined}
-                style:height={`${rowHeight("coverageFile", $densityStore)}px`}
-                class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
-              >
-                <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
-                <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={file.path}
-                  >{label.name}{#if label.dir}<span class="ml-1.5 text-micro text-textMuted"
-                      >{label.dir}</span
-                    >{/if}</span
+        {#if changedMode}
+          {#if visibleChangedFiles.length === 0}
+            <div class="p-3 text-textMuted font-sans">
+              {changedFiles.length > 0
+                ? "No files match these filters."
+                : report.diff_coverage
+                  ? "No uncommitted edits to tracked source files. Untracked files are not checked."
+                  : "The uncommitted changes couldn't be read, so this is unknown."}
+              <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Show all files</button>
+            </div>
+          {/if}
+          <VirtualList items={visibleChangedFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
+            {#snippet row(file)}
+              {#if file}
+                {@const label = pathLabel(file.path)}
+                {@const verdict = DIFF_VERDICTS[file.verdict]}
+                <button
+                  type="button"
+                  onclick={() => selectFile(file.path)}
+                  data-changed-file={file.path}
+                  aria-label={`${file.path}, ${verdict.label}. ${changedFileDetail(file)}`}
+                  aria-current={selectedPath === file.path ? "true" : undefined}
+                  title={changedFileDetail(file)}
+                  style:height={`${rowHeight("coverageFile", $densityStore)}px`}
+                  class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
-              </button>
-            {/if}
-          {/snippet}
-        </VirtualList>
+                  <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
+                  <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary"
+                    >{label.name}{#if label.dir}<span class="ml-1.5 text-micro text-textMuted"
+                        >{label.dir}</span
+                      >{/if}</span
+                  >
+                  {#if file.changed_lines_found > 0}<span class="tabular-nums text-micro text-textMuted shrink-0">{file.changed_lines_hit}/{file.changed_lines_found}</span>{/if}
+                  <span class="gp-chip shrink-0" data-tone={verdict.tone} data-kind="label">{verdict.label}</span>
+                </button>
+              {/if}
+            {/snippet}
+          </VirtualList>
+        {:else}
+          {#if visibleFiles.length === 0}
+            <div class="p-3 text-textMuted font-sans">No files match these filters. <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Show all files</button></div>
+          {/if}
+          <!-- Virtualized: the scan cap allows 4,000 files, and a keyed each of
+               that size mounts ~20k nodes and re-diffs them on every selection. -->
+          <VirtualList items={visibleFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
+            {#snippet row(file)}
+              {#if file}
+                {@const label = pathLabel(file.path)}
+                <button
+                  type="button"
+                  onclick={() => selectFile(file.path)}
+                  aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
+                  aria-current={selectedPath === file.path ? "true" : undefined}
+                  style:height={`${rowHeight("coverageFile", $densityStore)}px`}
+                  class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
+                >
+                  <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
+                  <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={file.path}
+                    >{label.name}{#if label.dir}<span class="ml-1.5 text-micro text-textMuted"
+                        >{label.dir}</span
+                      >{/if}</span
+                  >
+                  <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                </button>
+              {/if}
+            {/snippet}
+          </VirtualList>
+        {/if}
       {:else if report}
         <!-- The per-family guidance lives in the wide pane now; this column
              only says why it is empty. -->
@@ -1982,8 +2114,16 @@
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-ok/50"></span> hit</span>
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-danger/50"></span> missed</span>
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented</span>
+            {#if selectedChanged}<span class="flex items-center gap-1"><span class="w-0.5 h-3 bg-info"></span> changed</span>{/if}
           </div>
           {#if selectedFile}<button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (selectedScope = true)}>Improve this file’s coverage</button>{/if}
+        </div>
+      {/if}
+      {#if selectedChanged && !noCoverageFiles}
+        {@const verdict = DIFF_VERDICTS[selectedChanged.verdict]}
+        <div class="px-3 pb-1.5 font-sans shrink-0 flex items-center gap-2 text-meta text-textMuted" role="status" data-coverage-changed-verdict={selectedChanged.verdict}>
+          <span class="gp-chip shrink-0" data-tone={verdict.tone} data-kind="label">{verdict.label}</span>
+          <span class="min-w-0 tabular-nums">{changedFileDetail(selectedChanged)}</span>
         </div>
       {/if}
       {#if scanTruncated && !noCoverageFiles}
@@ -2111,6 +2251,7 @@
             {#if line !== undefined}
               {@const hits = hitMap.get(index + 1)}
               <div data-coverage-line={index + 1} data-missed-active={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end} class:ring-inset={!!activeBlock} class:ring-accent={!!activeBlock} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
+                <span class="w-0.5 self-stretch shrink-0" class:bg-info={selectedChangedLines.has(index + 1)} data-changed-line={selectedChangedLines.has(index + 1) ? "true" : undefined}></span>
                 <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{index + 1}</span>
                 <span class={hitBadgeClass(hits)}>{hits === undefined ? "·" : hits}</span>
                 <span class="px-3 whitespace-pre overflow-hidden text-textPrimary">{line}</span>
@@ -2206,7 +2347,11 @@
                 {/each}
               </ul>
             {/if}
-            <div class="whitespace-pre-wrap select-all leading-relaxed text-textMuted">{aiGeneration.text}</div>
+            <!-- `select-all` stays on the wrapper, so one click still selects the
+                 whole analysis; the empty class drops MarkdownBody's own `select-text`. -->
+            <div class="select-all leading-relaxed text-textMuted" data-testid="coverage-ai-text">
+              <MarkdownBody source={aiGeneration.text} class="" />
+            </div>
             <div class="flex justify-end">
               <button type="button" onclick={copyGeneration} class="gp-btn" data-size="sm" title="Copy the analysis">
                 <Clipboard size={12} />

@@ -776,6 +776,9 @@ const DEFAULTS: InterfacePrefs = {
   savedProfiles: [],
 };
 
+/** The defaults, to compare a preference against. Never hand them out to be changed. */
+export const DEFAULT_INTERFACE_PREFS: Readonly<InterfacePrefs> = DEFAULTS;
+
 const KNOWN_PREF_KEYS = new Set<string>(Object.keys(DEFAULTS));
 /** Retired or migrated keys that must never be resurrected in storage. */
 const RETIRED_PREF_KEYS = new Set<string>([

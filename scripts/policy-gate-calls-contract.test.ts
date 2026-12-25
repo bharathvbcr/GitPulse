@@ -69,15 +69,20 @@ const LIST: Record<string, Row[]> = {
     ["cmd_github_trigger_workflow", "guard", 1, "own", "gh workflow run."],
     ["cmd_github_rerun_run", "guard", 1, "own", "gh run rerun."],
     ["cmd_github_cancel_run", "guard", 1, "own", "gh run cancel."],
+    ["cmd_github_set_default_remote", "guard", 1, "own", "gh repo set-default."],
     ["cmd_firebase_backends", "guard", 1, "either-way", "firebase, not git."],
     ["cmd_firebase_rollouts", "guard", 1, "either-way", "firebase, not git."],
     ["cmd_firebase_create_rollout", "guard", 1, "either-way", "firebase, not git."],
   ],
   "commands/history.rs": [
-    ["cmd_rebase_interactive", "guard", 1, "own", "checkout, cherry-pick, commit --amend and branch -f, one line per step."],
+    ["cmd_rebase_interactive", "guard", 1, "own", "git rebase -i, then cherry-pick, commit --amend and branch -f, one line per step."],
     ["cmd_cherry_pick", "guard", 1, "own", "git cherry-pick."],
     ["cmd_revert", "guard", 1, "own", "git revert."],
+    ["cmd_bisect_start", "guard", 1, "own", "git bisect start."],
     ["cmd_reset", "guard", 1, "own", "git reset in the mode the person chose."],
+  ],
+  "commands/intel.rs": [
+    ["cmd_forge_post_note", "guard", 1, "either-way", "A note sent over HTTPS, named as a forge CLI's line; not git."],
   ],
   "commands/knowledge.rs": [
     ["guard_move", "guard", 1, "own", "git mv."],
@@ -107,6 +112,8 @@ const LIST: Record<string, Row[]> = {
   "commands/staging.rs": [
     ["cmd_stage_selective_patch", "guard", 1, "own", "git apply --cached."],
     ["cmd_unstage_selective_patch", "guard", 1, "own", "git apply --cached."],
+    ["cmd_discard_selective_patch", "guard", 1, "own", "git apply."],
+    ["cmd_undo_selective_discard", "guard", 1, "own", "git apply -R."],
     ["cmd_commit", "guard", 1, "own", "git commit."],
     ["cmd_quick_commit", "guard", 2, "own", "git add --all, then git commit."],
   ],
@@ -157,7 +164,7 @@ const LIST: Record<string, Row[]> = {
     ["guard", "guard_command", 1, "either-way", "gh, not git: a plan from the app's panel, from wl pr execute or from an agent's tool."],
   ],
   "github/pr_worktree.rs": [
-    ["open_pull_request_worktree", "plain_args", 1, "own", "git remote -v."],
+    ["open_pull_request_worktree", "plain_args", 2, "own", "git remote -v, then the git config read of the chosen remote."],
     ["update_in_worktree", "plain_args", 2, "own", "git fetch, then git merge --ff-only FETCH_HEAD."],
     ["fetch_staging", "plain_args", 1, "own", "git fetch."],
     ["view_pull_request", "plain_line", 1, "own", "gh pr view."],

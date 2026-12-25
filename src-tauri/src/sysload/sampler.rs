@@ -1536,7 +1536,7 @@ fn reader_status(
         platform: Platform::current(),
         role,
         pressure: PressureInput::of(&sensor),
-        governor: governor::report(),
+        governor: governor::report_beside(&sensor, snap.as_ref()),
         profile: current_profile(choice),
         sensor,
         snapshot_path: Some(path.to_string_lossy().into_owned()),

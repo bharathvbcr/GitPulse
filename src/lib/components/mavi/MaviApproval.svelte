@@ -14,6 +14,9 @@
    * on the card and starts typing must never allow a command by accident.
    * The card can take focus (the composer's "Review" moves it here) so a
    * screen reader starts at the request, but focus alone answers nothing.
+   *
+   * The Allow chord waits until the request has been on screen for a moment,
+   * and never allows input the host could not show; the button does both.
    */
   import { onDestroy, tick } from "svelte";
   import ShieldQuestion from "@lucide/svelte/icons/shield-question";
@@ -24,6 +27,7 @@
   import type { ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
+  import { createApprovalGuard } from "../../mavi/approvalGuard";
   import { reachesReader } from "../../mavi/onScreen";
   import { createCopyFlash } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
@@ -74,6 +78,29 @@
   let inputCut = $derived(inputJson.length > INPUT_PREVIEW_CHARS);
   let showAllInput = $state(false);
 
+  let inputHidden = $derived(tool.approval?.hiddenBytes !== undefined);
+  let requestId = $derived(tool.approval?.requestId);
+  const guard = createApprovalGuard();
+  /** The key going down now is a held key's repeat. The keymap's event does not say. */
+  let keyHeld = false;
+
+  // Restarts the wait for a new request, and each time the card is laid out
+  // again after its surface was hidden.
+  $effect(() => {
+    void requestId;
+    const card = sectionEl;
+    guard.appeared();
+    if (!card || typeof ResizeObserver === "undefined") return;
+    let laidOut = false;
+    const observer = new ResizeObserver(() => {
+      const visible = card.getClientRects().length > 0;
+      if (visible && !laidOut) guard.appeared();
+      laidOut = visible;
+    });
+    observer.observe(card);
+    return () => observer.disconnect();
+  });
+
   async function answer(decision: "allow" | "deny") {
     if (busy) return;
     busy = true;
@@ -94,6 +121,18 @@
     await commandCopy.copy(command);
   }
 
+  /** What the Allow chord does: denies once the deny note is open, as the buttons then would. */
+  function approveByShortcut() {
+    if (!denying) {
+      if (inputHidden) {
+        error = "The shortcut doesn't allow input that isn't shown. Use the Allow button.";
+        return;
+      }
+      if (!guard.admit(keyHeld)) return;
+    }
+    void answer(denying ? "deny" : "allow");
+  }
+
   function handleKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || busy) return;
     if (!reachesReader(sectionEl)) return;
@@ -108,7 +147,7 @@
     if (event.key === "Enter") {
       event.preventDefault();
       event.stopPropagation();
-      void answer(denying ? "deny" : "allow");
+      approveByShortcut();
       return;
     }
     if (event.key === "Backspace" || event.key === "Delete") {
@@ -131,7 +170,7 @@
     const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
     if (action === "mavi.approve") {
       rawEvent.preventDefault();
-      void answer(denying ? "deny" : "allow");
+      approveByShortcut();
     } else if (action === "mavi.deny") {
       rawEvent.preventDefault();
       if (!denying) {
@@ -147,8 +186,14 @@
   // effect, so the state it reads and writes is never tracked here.
   $effect(() => {
     if (typeof window === "undefined") return;
+    // Capture, so it is known before the card or the app's keymap acts on the key.
+    const noteHeld = (event: KeyboardEvent) => { keyHeld = event.repeat; };
+    window.addEventListener("keydown", noteHeld, true);
     window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
-    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    return () => {
+      window.removeEventListener("keydown", noteHeld, true);
+      window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    };
   });
 </script>
 
@@ -183,6 +228,14 @@
       <p class="text-meta text-textMuted mb-2" data-bypass-note>
         This thread is in Bypass, and Claude Code still asked: some of its own safety checks stay on in Bypass. Read it before you allow it.
       </p>
+    {/if}
+    {#if tool.approval?.policy}
+      {@const policy = tool.approval.policy}
+      <p
+        class="mavi-policy text-meta mb-2 {policy.outcome === 'passed' ? 'text-textMuted' : 'text-warn'}"
+        role="note"
+        data-policy={policy.outcome}
+      >{policy.outcome === "passed" ? "Waylode's checks did not refuse this." : policy.text}</p>
     {/if}
     {#if tool.approval?.hiddenBytes !== undefined}
       <p class="text-meta text-warn">
@@ -255,14 +308,16 @@
         </button>
         <button class="gp-btn" data-variant="ghost" disabled={busy} onclick={() => (denying = false)}>Back</button>
       {:else}
-        <button class="gp-btn" data-variant="primary" disabled={busy} onclick={() => answer("allow")} title="Allow ({shortcutTextLabel('⌘↵', $hostPlatform.os)})">
+        <button class="gp-btn" data-variant="primary" disabled={busy} onclick={() => answer("allow")} title={inputHidden ? "Allow" : `Allow (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`}>
           {#if busy && pendingDecision === "allow"}
             <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
           {:else}
             <Check size={12} aria-hidden="true" />
           {/if}
           Allow
-          <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘↵", $hostPlatform.os)}</span>
+          {#if !inputHidden}
+            <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘↵", $hostPlatform.os)}</span>
+          {/if}
         </button>
         <button class="gp-btn" disabled={busy} onclick={() => { denying = true; void tick().then(() => denyNoteEl?.focus()); }} title="Deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
           Deny
@@ -288,6 +343,12 @@
   }
   .mavi-approval-body {
     padding: 14px 16px;
+  }
+  .mavi-policy {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 9rem;
+    overflow: auto;
   }
   .mavi-command {
     padding: 8px 10px;

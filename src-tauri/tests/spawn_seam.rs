@@ -401,6 +401,9 @@ fn every_command_spawn_is_banned_outside_the_locked_seams() {
     let expected: BTreeMap<String, usize> = [
         // A build script is its own single-threaded process.
         ("build.rs", 2),
+        // Not a spawn: the two redactors `tests/redaction_seam.rs` keeps in one
+        // place, and their reference copy in the tests.
+        ("src/ledger/redact.rs", 3),
         // `procguard::spawn` and `LockedSpawn::spawn_locked`, both under the lock.
         ("src/procguard/mod.rs", 2),
     ]

@@ -75,19 +75,17 @@ pub struct ReplayBundle {
     pub truncated_fields: Vec<String>,
 }
 
-/// Scrubs a single text field through `dc_redact` first, then `ledger::redact::text`
-/// (contextual credentials like `Authorization: Bearer ...`, URL passwords, PEM
-/// blocks), returning `(scrubbed, dc_redact_hits)` and whether it was bounded.
+/// Scrubs a single text field through `ledger::redact::full_report` (vendor
+/// tokens, then contextual credentials like `Authorization: Bearer ...`), bounds
+/// it to `max_bytes`, and returns `(scrubbed, redaction_hits)`.
 fn scrub_and_bound(
     raw: &str,
     field_name: &str,
     max_bytes: usize,
     truncated_fields: &mut Vec<String>,
 ) -> (String, usize) {
-    let report = dc_redact::redact_secrets_report(raw);
-    let hits = report.spans;
-    let contextual = crate::ledger::redact::text(&report.text);
-    let extra_hit = usize::from(contextual != report.text);
+    let report = crate::ledger::redact::full_report(raw);
+    let contextual = report.text;
     let final_text = if contextual.len() > max_bytes {
         truncated_fields.push(field_name.to_string());
         let mut end = max_bytes;
@@ -102,17 +100,13 @@ fn scrub_and_bound(
     } else {
         contextual
     };
-    (final_text, hits + extra_hit)
+    (final_text, report.spans)
 }
 
 fn scrub_short(raw: &str, hits: &mut usize) -> String {
-    let report = dc_redact::redact_secrets_report(raw);
+    let report = crate::ledger::redact::full_report(raw);
     *hits += report.spans;
-    let contextual = crate::ledger::redact::text(&report.text);
-    if contextual != report.text {
-        *hits += 1;
-    }
-    contextual
+    report.text
 }
 
 /// Builds a deterministic, `dc_redact`-scrubbed [`ReplayBundle`] from `req`.

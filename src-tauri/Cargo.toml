@@ -891,6 +891,10 @@ name = "terminal_host"
 required-features = ["gui"]
 
 [[test]]
+name = "popout_terminal_detach"
+required-features = ["gui"]
+
+[[test]]
 name = "terminal_incident"
 required-features = ["gui"]
 

@@ -135,6 +135,9 @@ html.light .gp-markdown {
   vertical-align: -0.1em;
   accent-color: rgb(var(--c-accent));
 }
+.gp-markdown input[type="checkbox"].gp-md-task-checkbox {
+  cursor: pointer;
+}
 .gp-markdown dt {
   font-weight: 650;
 }

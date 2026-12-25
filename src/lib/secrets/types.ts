@@ -13,6 +13,7 @@ import { redactDiagnosticText } from "../diagnostics/diagnostics";
 export type SecretLocation =
   | "git_metadata"
   | "tracked"
+  | "history"
   | "untracked"
   | "nested_repo"
   | "ignored"
@@ -28,7 +29,7 @@ export type ScanCompleteness = "complete" | "partial" | "unverified";
 export interface SecretFinding {
   rule_id: string;
   rule_name: string;
-  /** Repo-relative, `/`-separated (absolute only for `outside`). */
+  /** Repo-relative, `/`-separated (absolute for `outside`, `<commit>:<file>` for `history`). */
   path: string;
   /** 1-based; null when Kingfisher reported none. */
   line: number | null;
@@ -107,6 +108,10 @@ export interface SecretsReport {
   skipped_total: number;
   skipped: SecretSkip[];
   second_opinion: SecondOpinion;
+  /** The scan was asked for commit history and read it, whole or up to its bounds. */
+  history_scanned: boolean;
+  /** Commits whose changes were read; 0 when `history_scanned` is false. */
+  commits_scanned: number;
 }
 
 /** `report::MAX_EXCLUSIONS` in the backend. */
@@ -117,6 +122,7 @@ const MAX_SKIPPED = 200;
 const LOCATIONS: ReadonlySet<string> = new Set<SecretLocation>([
   "git_metadata",
   "tracked",
+  "history",
   "untracked",
   "nested_repo",
   "ignored",
@@ -276,5 +282,7 @@ export function parseSecretsReport(value: unknown): SecretsReport {
     skipped_total: Math.max(count(raw.skipped_total), skipped.length),
     skipped,
     second_opinion: parseSecondOpinion(raw.second_opinion),
+    history_scanned: raw.history_scanned === true,
+    commits_scanned: count(raw.commits_scanned),
   };
 }

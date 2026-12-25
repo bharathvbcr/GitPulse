@@ -30,6 +30,13 @@ pub fn run(terminals: &TerminalSessions) {
         // a terminal wait or a procguard hook that wedges and is then killed
         // was still a quit somebody asked for, not a crash.
         crate::logging::crash::mark_clean_exit();
+        // Asked early, so a clone has the rest of the teardown to remove its
+        // staging directory before the sweep kills its git. Here and not in
+        // `steps`, which tests run beside other tests' clones.
+        let clones = crate::engine::GitWriter::cancel_all_clones();
+        if clones > 0 {
+            log::info!(target: "shutdown", "asked {clones} running clone(s) to stop");
+        }
         steps(terminals, TERMINAL_DEADLINE, || {
             let sweep = crate::procguard::reap_all(crate::procguard::CHILD_GRACE);
             if sweep.is_complete() {

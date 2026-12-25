@@ -533,6 +533,13 @@ export interface InternalState {
 export interface RepoStoreDeps {
   invoke?: InvokeFn;
   storage?: StorageLike | null;
+  /**
+   * Whether the workspace (tabs, recents) is saved to the shared storage and
+   * the recents sent to the native menu. Off in a detached popout window,
+   * which opens one repository and must not overwrite the main window's saved
+   * workspace or call the main-only `cmd_set_recent_menu`. Defaults to true.
+   */
+  persistWorkspace?: boolean;
   caseInsensitive?: boolean;
   graph?: {
     showRepo(path: string | null): void;

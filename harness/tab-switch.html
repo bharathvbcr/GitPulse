@@ -177,6 +177,7 @@
         cmd_get_status: (a) => DATA[a.repoPath]?.statuses ?? [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,
+        cmd_commit_template: () => null,
         // The glance checks turn these on (glanceFacts) for their own block; every
         // other check sees the empty stash and unrecorded fetch it always did.
         cmd_stash_list: () => (glanceFacts.on ? { entries: glanceStash, truncated: false } : { entries: [], truncated: false }),
@@ -277,6 +278,8 @@
           runs: [], runs_truncated: false, error: "",
         }),
         cmd_worktree_task: () => null,
+        // The terminal dock reads the saved custom launchers when it opens; there are none here.
+        cmd_custom_launchers_list: () => [],
         // The view's local facets arrive in one call, assembled from the per-facet fixtures here.
         cmd_work_snapshot: async (a) => (await import("./workSnapshotFixture.ts")).workSnapshotFixture(fixtures, a),
         cmd_collision_risk: () => ({

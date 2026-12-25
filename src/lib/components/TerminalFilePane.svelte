@@ -1045,6 +1045,11 @@
             />
           </div>
         </div>
+      {:else if doc?.error && !loadError}
+        <!-- A reload after a change on disk failed: the file was deleted, say. -->
+        <div role="alert" class="h-full flex items-center justify-center p-4 text-center text-danger text-xs">
+          <span class="min-w-0 wrap-break-word">Couldn't read this file. {doc.error}</span>
+        </div>
       {/if}
     </div>
   </div>

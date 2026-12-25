@@ -10,6 +10,7 @@
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
   import { modStore } from "../../mods/modStore";
+  import { askConfirm } from "../../stores/modalStore";
   import Checkbox from "../Checkbox.svelte";
   import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "../../mods/consent";
   import type { InstalledModView } from "../../mods/types";
@@ -23,21 +24,29 @@
     void modStore.refresh();
   });
 
-  async function install() {
-    const src = installSource.trim();
-    if (!src || busy) return;
+  /** Runs one mod action at a time and shows why it failed, whichever it is. */
+  async function guarded(action: () => Promise<void>) {
+    if (busy) return;
     busy = true;
     errorMsg = null;
     feedback = null;
     try {
-      await modStore.install(src);
-      installSource = "";
-      feedback = "Mod installed and verified.";
+      await action();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     } finally {
       busy = false;
     }
+  }
+
+  async function install() {
+    const src = installSource.trim();
+    if (!src) return;
+    await guarded(async () => {
+      await modStore.install(src);
+      installSource = "";
+      feedback = "Mod installed and verified.";
+    });
   }
 
   /**
@@ -45,30 +54,41 @@
    * read again first: when they no longer hash to what the card shows, nothing
    * is approved and the card is redrawn from the fresh read.
    */
-  async function enableShown(mod: InstalledModView) {
-    errorMsg = null;
-    try {
+  function enableShown(mod: InstalledModView) {
+    return guarded(async () => {
       const fresh = await modStore.refresh();
       if (!unchangedSinceShown(mod, fresh)) {
         errorMsg = MOD_CHANGED_MESSAGE;
         return;
       }
       await modStore.setEnabled(mod.manifest.id, true, mod.contentSha256);
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    }
+    });
   }
 
-  async function toggleSafeMode(enable: boolean) {
-    busy = true;
-    errorMsg = null;
-    try {
+  function disable(mod: InstalledModView) {
+    return guarded(async () => {
+      await modStore.setEnabled(mod.manifest.id, false);
+    });
+  }
+
+  function uninstall(mod: InstalledModView) {
+    return guarded(async () => {
+      const confirmed = await askConfirm({
+        title: `Uninstall "${mod.manifest.name}"?`,
+        message: "This deletes the mod's files from your mods directory.",
+        confirmLabel: "Uninstall",
+        destructive: true,
+      });
+      if (!confirmed) return;
+      await modStore.uninstall(mod.manifest.id);
+      feedback = `Uninstalled "${mod.manifest.name}".`;
+    });
+  }
+
+  function toggleSafeMode(enable: boolean) {
+    return guarded(async () => {
       await modStore.setSafeMode(enable, enable ? "Toggled from Settings → Mods" : undefined);
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      busy = false;
-    }
+    });
   }
 </script>
 
@@ -139,7 +159,7 @@
     </div>
 
     {#if feedback}
-      <div class="text-micro text-ok">{feedback}</div>
+      <div role="status" class="text-micro text-ok">{feedback}</div>
     {/if}
     {#if errorMsg}
       <div role="alert" class="text-micro text-danger">{errorMsg}</div>
@@ -156,7 +176,9 @@
     {/if}
   </section>
 
-  {#if $modStore.mods.length === 0}
+  {#if !$modStore.loaded}
+    <div role="status" class="gp-card p-4 text-meta text-textMuted" data-testid="mods-loading">Loading mods…</div>
+  {:else if $modStore.mods.length === 0}
     <div class="gp-card p-4 text-meta text-textMuted">
       No mods installed yet. Install a declarative <code class="font-mono">waylode-mod/1</code> bundle or directory above.
     </div>
@@ -193,9 +215,7 @@
                   if (next) {
                     void enableShown(mod);
                   } else {
-                    void modStore.setEnabled(mod.manifest.id, false).catch((e) => {
-                      errorMsg = e instanceof Error ? e.message : String(e);
-                    });
+                    void disable(mod);
                   }
                 }}
               />
@@ -205,7 +225,7 @@
                 title="Uninstall {mod.manifest.name}"
                 aria-label="Uninstall {mod.manifest.name}"
                 disabled={busy}
-                onclick={() => void modStore.uninstall(mod.manifest.id)}
+                onclick={() => void uninstall(mod)}
               >
                 <Trash2 size={13} />
               </button>
@@ -246,7 +266,7 @@
                 {/if}
               </div>
               <div>
-                <span class="font-medium text-textPrimary">Status-bar and title-bar slots</span>
+                <span class="font-medium text-textPrimary">Status-bar, title-bar and sidebar slots</span>
                 {#if mod.manifest.slots.length === 0}
                   <span class="text-textMuted">none</span>
                 {:else}

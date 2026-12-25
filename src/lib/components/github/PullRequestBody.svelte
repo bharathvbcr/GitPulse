@@ -7,6 +7,7 @@
    * review. Long ones start collapsed behind Show more rather than in a box
    * with its own scrollbar, and a body the backend cut says so.
    */
+  import type { MarkdownCheckboxToggleEvent } from "../../files/markdownLinks";
   import MarkdownBody from "../MarkdownBody.svelte";
 
   let {
@@ -14,6 +15,7 @@
     repoPath,
     truncated = false,
     what,
+    onToggleCheckbox = undefined,
   }: {
     source: string;
     /** The checkout its `#12` references belong to. */
@@ -21,6 +23,8 @@
     truncated?: boolean;
     /** What the text is, for the line that says it was cut. */
     what: string;
+    /** Lets the reader tick its task boxes; omitted, they stay read-only. */
+    onToggleCheckbox?: (event: MarkdownCheckboxToggleEvent) => void;
   } = $props();
 
   /** `max-h-72`, and the least extra worth a button. */
@@ -36,7 +40,7 @@
 <div class="space-y-1">
   <div class={long && !expanded ? "max-h-72 overflow-hidden" : ""}>
     <div bind:clientHeight={height} class="gp-prose [overflow-wrap:anywhere]">
-      <MarkdownBody {source} {repoPath} githubText class="text-xs text-textPrimary select-text" />
+      <MarkdownBody {source} {repoPath} githubText class="text-xs text-textPrimary select-text" {onToggleCheckbox} />
     </div>
   </div>
   {#if long}

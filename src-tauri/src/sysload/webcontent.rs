@@ -73,8 +73,9 @@ pub(crate) struct Ring {
     last_failure: Option<String>,
 }
 
-/// A formatted dump: lines oldest first, and what to know about them.
-#[cfg(any(target_os = "macos", test))]
+/// A formatted dump: lines oldest first, and what to know about them. The Linux
+/// app builds an empty one: nothing is sampled there, and its records say so.
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "gui"), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Dump {
     pub lines: Vec<String>,

@@ -30,6 +30,7 @@ import { recordEditorDrafts } from "./editorDraftRegistry";
 import { getFolderFileBlob, isExplorerBrowseFolder } from "./explorerFolder";
 import { readFileWriteError, saveBase, UnbasedDraft } from "./fileWrite";
 import { editorFileSaveQueue, fileSaveKey } from "./serialSave";
+import type { ChangeKind, RepoChange } from "../repos/events";
 import type { FileBlob, SavedFile } from "./types";
 
 /** Unsaved editor content for one document. */
@@ -320,6 +321,69 @@ export function loadDocument(
   return read;
 }
 
+/** Kinds that can rewrite files the change does not name, so they filter nothing. */
+const UNNAMED_CONTENT_KINDS: ReadonlySet<ChangeKind> = new Set(["index", "ignore", "unknown"]);
+
+/**
+ * The paths a change limits a reload to, or null when it limits nothing. An
+ * entry may be a directory: off macOS the watcher names top-level entries only.
+ */
+function namedPaths(change: RepoChange | null): string[] | null {
+  if (!change || change.paths_truncated || change.paths.length === 0) return null;
+  if (change.kinds.some((kind) => UNNAMED_CONTENT_KINDS.has(kind))) return null;
+  return change.paths.map(normalizeDocumentPath);
+}
+
+const refreshing = new Map<string, { again: boolean; done: Promise<void> }>();
+
+/**
+ * One read at a time per document and at most one more owed: a burst of
+ * changes costs the running read plus one that began after the last of them.
+ * It waits for a host's own read, whose caller acts on the answer, and for a
+ * save of the file, whose write it would otherwise read as someone else's.
+ */
+function refreshInPlace(repo: string, path: string): Promise<void> {
+  const key = documentKey(repo, path);
+  const running = refreshing.get(key);
+  if (running) {
+    running.again = true;
+    return running.done;
+  }
+  const job = { again: true, done: Promise.resolve() };
+  refreshing.set(key, job);
+  job.done = (async () => {
+    try {
+      while (job.again) {
+        job.again = false;
+        await inflight.get(key);
+        await editorFileSaveQueue.whenIdle(key);
+        if ((holders.get(key)?.size ?? 0) === 0) return;
+        await loadDocument(repo, path, { force: true });
+      }
+    } finally {
+      if (refreshing.get(key) === job) refreshing.delete(key);
+    }
+  })();
+  return job.done;
+}
+
+/**
+ * Reads the shown documents of `repo` again after its files changed outside
+ * the editor, in place: a draft is kept, and one made from another version
+ * raises the conflict. A document no host shows is read when it is opened, and
+ * a browsed folder is not watched.
+ */
+export async function refreshHeldDocuments(repo: string, change: RepoChange | null): Promise<void> {
+  const named = namedPaths(change);
+  const reads: Promise<void>[] = [];
+  for (const [key, doc] of documents) {
+    if (doc.repo !== repo || doc.readOnly || (holders.get(key)?.size ?? 0) === 0) continue;
+    if (named && !named.some((entry) => doc.path === entry || doc.path.startsWith(`${entry}/`))) continue;
+    reads.push(refreshInPlace(doc.repo, doc.path));
+  }
+  await Promise.all(reads);
+}
+
 /**
  * The editor's latest input. Only the first dirtying keystroke fixes the
  * baseline and the base: later ones arrive carrying whatever blob is loaded
@@ -386,6 +450,11 @@ export function documentConflict(doc: OpenDocument | undefined): DocumentConflic
  * now holds what it saved and the next save is judged against that.
  */
 function completeSave(repo: string, path: string, savedContent: string, savedBase: string): void {
+  const key = documentKey(repo, path);
+  const shown = documents.get(key);
+  // A read still in flight may hold the text from before this write.
+  const overtaken = shown?.blob != null && shown.loading;
+  if (overtaken) latestRead.set(key, ++readTokens);
   patch(repo, path, (doc) => {
     const draft = doc.draft;
     const kept = draft && draft.content !== savedContent
@@ -394,7 +463,7 @@ function completeSave(repo: string, path: string, savedContent: string, savedBas
     // The blob now is what was written, so its base is the saved one: left
     // stale it would read as an external change to the next keystroke.
     const blob = doc.blob ? { ...doc.blob, text: savedContent, disk_base: savedBase } : null;
-    return { ...doc, draft: kept, blob, refusal: null };
+    return { ...doc, draft: kept, blob, refusal: null, ...(overtaken ? { loading: false } : {}) };
   });
   settle(repo, path);
 }
@@ -457,5 +526,6 @@ export function clearOpenDocumentsForTests(): void {
   claims.clear();
   latestRead.clear();
   inflight.clear();
+  refreshing.clear();
   commit(new Map());
 }

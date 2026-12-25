@@ -13,6 +13,7 @@
   import { knownFor } from "../github/knownPullRequests";
   import { renderMarkDevMarkdown } from "../files/markdevRender";
   import { humanBytes } from "../storage/format";
+  import type { MarkdownCheckboxToggleEvent } from "../files/markdownLinks";
   import { formatError } from "../ui/formatError";
   import MarkdownContent from "./MarkdownContent.svelte";
 
@@ -21,12 +22,15 @@
     repoPath = undefined,
     githubText = false,
     class: className = "text-meta text-textMuted select-text",
+    onToggleCheckbox = undefined,
   }: {
     source?: string | null;
     repoPath?: string | null;
     /** Written on GitHub, for its renderer (see `renderMarkDevMarkdown`). */
     githubText?: boolean;
     class?: string;
+    /** Opt-in handler for interactive GFM task checkboxes; omitted keeps checkboxes read-only. */
+    onToggleCheckbox?: (event: MarkdownCheckboxToggleEvent) => void;
   } = $props();
 
   let bodyHtml = $state("");
@@ -67,7 +71,7 @@
   <div class="text-meta text-textMuted whitespace-pre-wrap">{source}</div>
   <div class="text-micro text-danger" role="status">Couldn't render this as Markdown. {error}</div>
 {:else if bodyHtml}
-  <MarkdownContent html={bodyHtml} pullRequests={$known} class="gp-markdown-compact {className}" />
+  <MarkdownContent html={bodyHtml} pullRequests={$known} class="gp-markdown-compact {className}" {onToggleCheckbox} />
 {:else if settled && githubText}
   <div class="text-meta text-textMuted">Nothing to show: this holds only hidden comments.</div>
 {:else if source}

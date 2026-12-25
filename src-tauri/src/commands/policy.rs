@@ -4,7 +4,7 @@
 //! Gate verdict machinery shared by every mutating command, plus harness and policy commands.
 
 use super::*;
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 
 // ---------------------------------------------------------------------------
 // MANVI harness: policy-gated Git actions, and the AI features (loopback, or Claude through Manvi).
@@ -243,6 +243,38 @@ pub struct ClaudeCredentialStatus {
     /// Why a registry that exists could not be read. Manvi will not start on
     /// Claude until it is fixed, rather than fall back to the saved key.
     pub account_error: Option<String>,
+    /// Whether the credential store could be asked for a saved key. When it
+    /// could not, `key_saved` is false without meaning that there is no key.
+    pub key_store_available: bool,
+    /// Why the store could not be asked. Never hides the registry's account.
+    pub key_store_error: Option<String>,
+}
+
+/// Fails only for a check the spawn gate deferred: the frontend asks that one
+/// again, so it is not a store that can't be used.
+fn claude_credential_status(
+    detection: crate::harness::anthropic_account::Detection,
+    key_saved: Result<bool, CommandError>,
+) -> Result<ClaudeCredentialStatus, CommandError> {
+    use crate::harness::anthropic_account::Detection;
+    let (account, account_error) = match detection {
+        Detection::Absent => (None, None),
+        Detection::Found { account, .. } => (Some(account), None),
+        Detection::Broken(why) => (None, Some(why)),
+    };
+    let key_store_available = key_saved.is_ok();
+    let (key_saved, key_store_error) = match key_saved {
+        Ok(saved) => (saved, None),
+        Err(why) if why.origin() == Some(IpcErrorKind::DeferredUnderLoad) => return Err(why),
+        Err(why) => (false, Some(why.into_message())),
+    };
+    Ok(ClaudeCredentialStatus {
+        key_saved,
+        account,
+        account_error,
+        key_store_available,
+        key_store_error,
+    })
 }
 
 /// Which credential Manvi would use for Claude: the machine's
@@ -250,18 +282,10 @@ pub struct ClaudeCredentialStatus {
 #[tauri::command(async)]
 pub async fn cmd_claude_key_status() -> Result<ClaudeCredentialStatus, IpcError> {
     off_thread(|| {
-        use crate::harness::anthropic_account::{detect, Detection};
-        let (account, account_error) = match detect() {
-            Detection::Absent => (None, None),
-            Detection::Found { account, .. } => (Some(account), None),
-            Detection::Broken(why) => (None, Some(why)),
-        };
-        let key_saved = crate::harness::claude_key::Keychain::system()?.item_exists()?;
-        Ok(ClaudeCredentialStatus {
-            key_saved,
-            account,
-            account_error,
-        })
+        let key_saved = crate::harness::claude_key::Keychain::system()
+            .map_err(CommandError::from)
+            .and_then(|keychain| keychain.item_exists());
+        claude_credential_status(crate::harness::anthropic_account::detect(), key_saved)
     })
     .await
 }
@@ -390,7 +414,52 @@ pub async fn cmd_list_capability_grants(
 
 #[cfg(test)]
 mod policy_command_tests {
+    use super::{claude_credential_status, CommandError, IpcErrorKind};
+    use crate::harness::anthropic_account::{Account, Detection};
     use crate::procguard::LockedSpawn;
+
+    #[test]
+    fn a_key_store_that_cannot_be_asked_does_not_hide_the_account() {
+        let status = claude_credential_status(
+            Detection::Found {
+                program: "/usr/local/bin/anthropic-account".into(),
+                home: "/home/me".into(),
+                account: Account {
+                    name: "main".into(),
+                    workspace: None,
+                    source: "default".into(),
+                },
+            },
+            Err(CommandError::from("the keychain is locked")),
+        )
+        .unwrap();
+        assert_eq!(status.account.map(|a| a.name).as_deref(), Some("main"));
+        assert_eq!(status.account_error, None);
+        assert!(!status.key_saved);
+        assert!(!status.key_store_available);
+        assert_eq!(
+            status.key_store_error.as_deref(),
+            Some("the keychain is locked")
+        );
+    }
+
+    #[test]
+    fn a_check_the_spawn_gate_deferred_stays_an_error_the_frontend_retries() {
+        let deferred = CommandError::typed(IpcErrorKind::DeferredUnderLoad, "busy");
+        let error = claude_credential_status(Detection::Absent, Err(deferred)).unwrap_err();
+        assert_eq!(error.kind(), IpcErrorKind::DeferredUnderLoad);
+    }
+
+    #[test]
+    fn a_key_store_that_answers_reports_no_error_whether_or_not_it_holds_a_key() {
+        for saved in [true, false] {
+            let status = claude_credential_status(Detection::Absent, Ok(saved)).unwrap();
+            assert_eq!(status.key_saved, saved);
+            assert!(status.key_store_available);
+            assert_eq!(status.key_store_error, None);
+            assert!(status.account.is_none());
+        }
+    }
 
     #[test]
     fn dry_run_and_capability_grant_roundtrip() {

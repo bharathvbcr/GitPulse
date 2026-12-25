@@ -6,10 +6,10 @@ import { fileURLToPath } from "node:url";
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
+import { expectedAssetNames, expectedUploadNames, supplementNames } from "./check-release-assets.mjs";
 import { parseWorkflowYaml } from "./check-workflows.mjs";
 import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
 
@@ -739,6 +739,145 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
     expect(name.startsWith("release-assets-")).toBe(false);
     expect(fetched.some(asked => asked.startsWith(name.split("$")[0]))).toBe(false);
   }
+});
+
+describe("publish recovers from a partial upload", () => {
+  const version = "1.2.3-beta.1";
+  const uploads = expectedUploadNames(version);
+  const inline = /node --input-type=module - <<'NODE'\n([\s\S]*?)\n {10}NODE\n/.exec(job("publish"))?.[1].replace(/^ {10}/gm, "") ?? "";
+
+  type Reply = { status?: number; body?: string; signal?: boolean; leaves?: boolean };
+  type Scenario = { assets?: { id: number; name: string }[]; posts?: Record<string, Reply[]>; deletes?: Record<string, Reply>; draft?: boolean };
+  type Call = { method: string; target: string; prompt: string | null };
+
+  /** Runs the step's own script against a fake `gh` that keeps the draft's assets in a file. */
+  function publish(scenario: Scenario, script = inline) {
+    const root = mkdtempSync(path.join(tmpdir(), "waylode-publish-"));
+    try {
+      const assets = path.join(root, "assets");
+      const bin = path.join(root, "bin");
+      const stateFile = path.join(root, "state.json");
+      mkdirSync(assets);
+      mkdirSync(bin);
+      for (const name of uploads) writeFileSync(path.join(assets, name), name);
+      writeFileSync(stateFile, JSON.stringify({ assets: [], posts: {}, deletes: {}, draft: true, ...scenario, calls: [], next: 900 }));
+      writeFileSync(path.join(bin, "gh"), `#!${process.execPath}
+const fs = require("node:fs");
+const file = ${JSON.stringify(stateFile)};
+const state = JSON.parse(fs.readFileSync(file, "utf8"));
+const args = process.argv.slice(2);
+const at = args.indexOf("--method");
+const method = at < 0 ? "GET" : args[at + 1];
+const url = at < 0 ? args[1] : args[at + 2];
+const name = decodeURIComponent(url.split("?name=")[1] ?? "");
+const id = url.split("/").pop();
+state.calls.push({ method, target: method === "POST" ? name : id, prompt: process.env.GH_PROMPT_DISABLED ?? null });
+let reply = { status: 200 };
+if (method === "GET") {
+  reply.body = JSON.stringify({ draft: state.draft, assets: state.assets, upload_url: "https://uploads.github.com/repos/owner/repo/releases/42/assets{?name,label}" });
+} else if (method === "DELETE") {
+  reply = state.deletes[id] ?? { status: 204 };
+  if (reply.status < 500) state.assets = state.assets.filter((asset) => String(asset.id) !== id);
+} else {
+  const taken = state.assets.some((asset) => asset.name === name);
+  reply = state.posts[name]?.shift() ?? (taken ? { status: 422, body: '{"errors":[{"code":"already_exists"}]}' } : { status: 201 });
+  if (!taken && (reply.status === 201 || reply.leaves)) state.assets.push({ id: state.next++, name });
+}
+fs.writeFileSync(file, JSON.stringify(state));
+if (reply.signal) { process.kill(process.pid, "SIGTERM"); setInterval(() => {}, 1000); }
+else {
+  if (reply.status) fs.writeSync(1, "HTTP/2.0 " + reply.status + " X\\r\\nX-Fake: 1\\r\\n\\r\\n" + (reply.body ?? ""));
+  process.exitCode = reply.status >= 200 && reply.status < 300 ? 0 : 1;
+}
+`);
+      chmodSync(path.join(bin, "gh"), 0o755);
+      const result = spawnSync(process.execPath, ["--input-type=module", "-"], {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        input: script,
+        encoding: "utf8",
+        timeout: 60_000,
+        env: {
+          ...process.env,
+          PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+          GH_REPO: "owner/repo",
+          RELEASE_ID: "42",
+          RELEASE_TAG: `v${version}`,
+          ASSETS_DIR: assets,
+        },
+      });
+      const state = JSON.parse(readFileSync(stateFile, "utf8")) as { calls: Call[]; assets: { id: number; name: string }[] };
+      const targets = (method: string) => state.calls.filter((call) => call.method === method).map((call) => call.target);
+      return { result, output: result.stdout + result.stderr, calls: state.calls, left: state.assets, targets };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("bounds every gh call and fits all of them inside the job's own limit", () => {
+    expect(inline.match(/spawnSync\(/g)).toHaveLength(1);
+    expect(inline).toContain("timeout: Math.min(timeoutMs, remaining)");
+    const ms = (name: string) => Number(new RegExp(`const ${name} = ([\\d_]+);`).exec(inline)?.[1].replaceAll("_", ""));
+    expect(ms("API_TIMEOUT_MS")).toBeGreaterThan(0);
+    expect(ms("UPLOAD_TIMEOUT_MS")).toBeGreaterThan(0);
+    // Five minutes stay for the checkout, the downloads and the signature check.
+    const jobMinutes = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(job("publish"))?.[1]);
+    expect(ms("UPLOAD_BUDGET_MS") / 60_000).toBeLessThanOrEqual(jobMinutes - 5);
+  });
+
+  // The fake gh is a POSIX executable script; the job itself runs on Linux only.
+  describe.skipIf(process.platform === "win32")("against a fake gh", () => {
+    it("clears what the failed attempt left on the draft, then uploads the whole set", () => {
+      const run = publish({
+        assets: [{ id: 101, name: uploads[0] }, { id: 102, name: uploads[1] }, { id: 103, name: "stale.txt" }],
+        deletes: { 102: { status: 404 } },
+      });
+      expect(run.result.status, run.output).toBe(0);
+      expect(run.targets("DELETE")).toEqual(["101", "102", "103"]);
+      expect(run.left.map((asset) => asset.name)).toEqual(uploads);
+      expect(run.calls.findIndex((call) => call.method === "POST")).toBeGreaterThan(run.calls.findLastIndex((call) => call.method === "DELETE"));
+      expect(run.calls.every((call) => call.prompt === "1")).toBe(true);
+    });
+
+    it("retries a transient failure after removing that name's partial asset", () => {
+      const transient: Reply[] = [{ status: 503, leaves: true }, { status: 429 }, { status: 408, leaves: true }, { leaves: true }, { signal: true, leaves: true }];
+      const run = publish({
+        posts: {
+          ...Object.fromEntries(transient.map((reply, index) => [uploads[index], [reply]])),
+          [uploads[5]]: [{ status: 422, body: '{"errors":[{"code":"already_exists"}]}', leaves: true }],
+        },
+      });
+      expect(run.result.status, run.output).toBe(0);
+      expect(run.left.map((asset) => asset.name)).toEqual(uploads);
+      expect(run.targets("POST")).toHaveLength(uploads.length + 6);
+      expect(run.targets("DELETE")).toHaveLength(5);
+    });
+
+    it("stops at once on a refusal, and after three attempts on a failure that lasts", () => {
+      const refused = publish({ posts: { [uploads[0]]: [{ status: 422, body: '{"message":"Validation Failed"}' }] } });
+      expect(refused.result.status).not.toBe(0);
+      expect(refused.output).toContain("attempt 1 of 3, status=422");
+      expect(refused.targets("POST")).toEqual([uploads[0]]);
+
+      const lasting = publish({ posts: { [uploads[0]]: [{ status: 502 }, { status: 502 }, { status: 502 }] } });
+      expect(lasting.result.status).not.toBe(0);
+      expect(lasting.output).toContain("attempt 3 of 3, status=502");
+      expect(lasting.targets("POST")).toHaveLength(3);
+    });
+
+    it("uploads nothing when the draft cannot be cleared, is already published, or the budget is spent", () => {
+      const stuck = publish({ assets: [{ id: 301, name: uploads[0] }], deletes: { 301: { status: 500 } } });
+      expect(stuck.output).toContain("Cannot delete release asset 301 (status=500");
+      const published = publish({ draft: false, assets: [{ id: 301, name: uploads[0] }] });
+      expect(published.output).toContain("Refusing upload: draft=false");
+      expect(published.targets("DELETE")).toEqual([]);
+      const spent = publish({}, inline.replace(/UPLOAD_BUDGET_MS = [\d_]+/, "UPLOAD_BUDGET_MS = 0"));
+      expect(spent.output).toContain("Upload budget of 0 ms is spent");
+      for (const run of [stuck, published, spent]) {
+        expect(run.result.status).not.toBe(0);
+        expect(run.targets("POST")).toEqual([]);
+      }
+    });
+  });
 });
 
 it("gives the tests job at least 150 minutes, more than 25% over the longest run measured", () => {

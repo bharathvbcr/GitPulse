@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import { pullRequestDiscussionPrompt, quoteUntrusted, reviewThreadPrompt } from "./prAgentPrompt";
-import type { PrReviewThread, PullRequestDetail } from "./types";
+import type { PullRequestDetail, PullRequestReviewThread } from "./types";
 
 const HEAD = "c".repeat(40);
 const pr: PullRequestDetail = {
@@ -27,17 +27,19 @@ const pr: PullRequestDetail = {
   review_decision: "",
   ci_status: "success",
 };
-const thread = (bodies: string[], over: Partial<PrReviewThread> = {}): PrReviewThread => ({
+const thread = (bodies: string[], over: Partial<PullRequestReviewThread> = {}): PullRequestReviewThread => ({
   id: "t",
   path: "src/a.ts",
   line: 3,
+  original_line: 3,
   start_line: null,
-  resolved: false,
-  outdated: false,
+  diff_side: "RIGHT",
+  is_resolved: false,
+  is_outdated: false,
   resolved_by: "",
   diff_hunk: "@@ -1 +1 @@\n+const a = 1;",
-  comments: bodies.map((body, index) => ({ id: `${index}`, author: `user${index}`, body, body_truncated: false, created_at: "", url: "" })),
-  comments_total: bodies.length,
+  comments: bodies.map((body, index) => ({ id: `${index}`, author: `user${index}`, body, body_truncated: false, path: "src/a.ts", line: 3, created_at: "", url: "" })),
+  comments_truncated: false,
   ...over,
 });
 const size = (text: string) => new TextEncoder().encode(text).byteLength;
@@ -97,7 +99,8 @@ describe("reviewThreadPrompt", () => {
   });
 
   it("counts replies GitHub did not return and a body the app cut", () => {
-    expect(reviewThreadPrompt(pr, "a/b", thread(["a"], { comments_total: 2 }))).toContain("1 reply is missing from the thread");
+    expect(reviewThreadPrompt(pr, "a/b", thread(["a"], { comments_truncated: true }))).toContain("the latest replies are missing from the thread");
+    expect(reviewThreadPrompt(pr, "a/b", thread(Array(11).fill("a")))).toContain("1 reply is missing from the thread");
     const cut = thread(["a"]);
     cut.comments[0].body_truncated = true;
     expect(reviewThreadPrompt(pr, "a/b", cut)).toContain("long text was cut");

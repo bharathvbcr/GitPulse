@@ -14,6 +14,7 @@ describe("maviSummary facade", () => {
     expect(maviSummary.attention()).toEqual({ needsYou: 0, failed: 0, firstNeedsYou: null });
     expect(maviSummary.summaries()).toEqual([]);
     expect(maviSummary.liveThreads()).toEqual([]);
+    expect(maviSummary.diffThread("/repo")).toBeNull();
   });
 
   it("delegates to the registered source once maviStore loads", () => {
@@ -21,7 +22,9 @@ describe("maviSummary facade", () => {
       attention: () => ({ needsYou: 2, failed: 1, firstNeedsYou: "t-1" }),
       summaries: () => [],
       liveThreads: () => [{ key: "t-1", title: "Fix tests", status: "needs_you" }],
+      diffThread: (root) => (root === "/repo" ? { key: "t-1", title: "Fix tests" } : null),
     });
+    expect(maviSummary.diffThread("/repo")).toEqual({ key: "t-1", title: "Fix tests" });
     expect(maviSummary.attention()).toEqual({ needsYou: 2, failed: 1, firstNeedsYou: "t-1" });
     expect(maviSummary.liveThreads()).toEqual([{ key: "t-1", title: "Fix tests", status: "needs_you" }]);
   });

@@ -19,5 +19,11 @@ export function mergeContext(prev: GitHubContext | null, next: GitHubContext): G
   if (!next.prs_error || !prev || prev.error || prev.pull_requests.length === 0) return next;
   // The remote may have been pointed elsewhere since; #12 there is another pull request.
   if (prev.host !== next.host || prev.owner !== next.owner || prev.repo !== next.repo) return next;
-  return { ...next, pull_requests: prev.pull_requests, prs_truncated: prev.prs_truncated };
+  return {
+    ...next,
+    pull_requests: prev.pull_requests,
+    prs_truncated: prev.prs_truncated,
+    prs_total_count: prev.prs_total_count,
+    prs_end_cursor: prev.prs_end_cursor,
+  };
 }
