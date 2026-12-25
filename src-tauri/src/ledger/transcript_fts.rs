@@ -868,7 +868,11 @@ mod tests {
 
         // Idle trim runs bounded TRUNCATE checkpointing on cached FTS stores.
         let before_trim = fts_metrics_snapshot();
-        assert!(trim_idle() >= 1);
+        // It skips a registry another test holds at that moment.
+        assert!(crate::test_support::wait_until(
+            std::time::Duration::from_secs(10),
+            || trim_idle() >= 1
+        ));
         assert!(
             fts_metrics_snapshot().truncate_checkpoints > before_trim.truncate_checkpoints,
             "idle trim must run bounded TRUNCATE checkpoint on cached FTS store"

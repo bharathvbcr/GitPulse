@@ -652,7 +652,7 @@ fn register_forgery_target(repo: &str, sid: &str, role: &str) {
 #[test]
 fn an_mcp_caller_cannot_send_as_a_person_by_choosing_a_reserved_sender_name() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "66666666-6666-4666-8666-666666666666";
+    let sid = "66666666-6666-4666-8666-666666666667";
     register_forgery_target(&repo, sid, "forgery-victim");
 
     for name in [
@@ -884,7 +884,7 @@ fn no_mcp_message_tool_accepts_a_name_reserved_for_a_person() {
 #[test]
 fn an_mcp_send_is_always_a_peer_message_at_a_non_zero_hop_that_the_limit_pauses() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "77777777-7777-4777-8777-777777777777";
+    let sid = "77777777-7777-4777-8777-777777777778";
     register_forgery_target(&repo, sid, "hop-victim");
 
     // A caller that names hop 0 must still be a hop-1 peer message.
@@ -2037,7 +2037,7 @@ fn paging_an_inbox_by_next_since_seq_returns_every_bus_row_when_the_page_is_cut(
 #[test]
 fn a_send_at_its_hop_limit_is_deposited_but_never_auto_wakes_and_says_so() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa03";
+    let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa24";
     register_inbox_peer(&repo, sid, "limit-target");
     let sent = send_json(
         &repo,
@@ -3615,7 +3615,7 @@ fn a_peer_listing_whose_worktree_listing_failed_is_not_ok_and_says_why() {
 #[test]
 fn an_idle_two_second_wait_starts_at_most_one_worktree_listing() {
     let (_dir, repo) = trusted_git_repo();
-    let sid = "66666666-6666-4666-8666-666666666666";
+    let sid = "66666666-6666-4666-8666-666666666668";
     handle_tool_call(
         "waylode_agent_register",
         &json!({

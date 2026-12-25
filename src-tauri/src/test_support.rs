@@ -1056,6 +1056,18 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// Waits until nothing answers at `addr`. Closing a listener is not enough at
+/// once: a child another test has just forked keeps a copy until its exec.
+pub(crate) fn wait_refused(addr: std::net::SocketAddr) {
+    assert!(
+        wait_until(Duration::from_secs(10), || std::net::TcpStream::connect(
+            addr
+        )
+        .is_err()),
+        "something still listens at {addr}"
+    );
+}
+
 /// Waits for a pid to leave the process table, so an assertion never depends on
 /// how quickly `init` reaps a reparented orphan.
 #[cfg(all(test, unix))]

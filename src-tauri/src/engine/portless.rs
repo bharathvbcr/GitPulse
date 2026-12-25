@@ -1866,8 +1866,10 @@ mod tests {
         drop(listener);
         let (still_cached, _) = probe_ports(&[port], PROBE_BUDGET, is_port_listening);
         assert_eq!(still_cached.get(&port), Some(&true));
+        // A child another test has just forked keeps a copy of the listener
+        // until its exec, and the port answers until then.
         assert!(
-            !is_port_listening(port),
+            crate::test_support::wait_until(Duration::from_secs(10), || !is_port_listening(port)),
             "is_port_listening must check live socket state, not cache"
         );
         assert!(
