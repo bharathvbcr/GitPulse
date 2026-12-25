@@ -445,12 +445,9 @@ impl Drop for AcpClient {
 }
 
 impl AcpClient {
-    /// Spawns an ACP agent child process strictly via
-    /// `crate::engine::process::build_capture_command` and `procguard::spawn`.
-    pub fn spawn(
-        config: AcpLaunchConfig,
-        permission_callback: Option<PermissionCallback>,
-    ) -> Result<Self, AcpError> {
+    /// The command [`Self::spawn`] runs. Its builds take the build leases a
+    /// terminal agent's take.
+    fn launch_command(config: &AcpLaunchConfig) -> std::process::Command {
         let arg_refs: Vec<&str> = config.args.iter().map(String::as_str).collect();
         let extra_env: Vec<(&str, &str)> = config
             .env
@@ -476,6 +473,17 @@ impl AcpClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        cmd
+    }
+
+    /// Spawns an ACP agent child process strictly via
+    /// `crate::engine::process::build_capture_command` and `procguard::spawn`.
+    pub fn spawn(
+        config: AcpLaunchConfig,
+        permission_callback: Option<PermissionCallback>,
+    ) -> Result<Self, AcpError> {
+        let mut cmd = Self::launch_command(&config);
 
         let (mut child, registration) =
             procguard::spawn(&mut cmd, "acp agent", crate::procguard::Ownership::Owned)
@@ -1149,6 +1157,19 @@ mod tests {
         let r2: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(r2["method"], "session/cancel");
         assert_eq!(r2["params"]["sessionId"], "sess-cancel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_acp_agents_builds_take_leases() {
+        let serial = crate::test_support::env::env_serial();
+        let (home, _env, bin) = crate::test_support::lease_links(&serial);
+        let mut config = AcpLaunchConfig::new("mock-acp", home.path());
+        config.env.insert("PATH".to_owned(), "/own/bin".to_owned());
+        assert_eq!(
+            crate::test_support::command_path(&AcpClient::launch_command(&config)).unwrap(),
+            [bin, "/own/bin".into()]
+        );
     }
 
     #[test]

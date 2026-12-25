@@ -755,6 +755,11 @@ through too), a call that only asks for `--help` or `-h` before any `--`, `go
 run`, `env`, `mod` or `version`, a nested call (`WAYLODE_LEASE_HELD` / `GITPULSE_LEASE_HELD`, `CARGO_SLOT_HELD`), a `mac_heavy` job
 (`MAC_HEAVY_LABEL`), or anything with `host_load_leases.mode` off.
 
+**Who is routed through it.** Every agent the app starts on this computer: an
+agent terminal, and a Mavi thread or best-of-N candidate on Claude Code, Codex
+or ACP (`sysload::lease::agent_launch_env`, one rule for all of them). A plain
+shell tab is a person's own, and a thread on an ssh host builds on that host.
+
 **A link points only at a lease wrapper.** Before the app links `cargo` and `go`
 to its `waylode-hook`, and before anything routes a session through the links
 or reports them as working (`launch_env`, the session-start hook, Health), the

@@ -539,6 +539,14 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     command
 }
 
+/// The command that runs a local agent: [`command_for`], with its builds taking
+/// the build leases a terminal agent's take.
+fn local_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
+    let mut command = command_for(program, path);
+    crate::sysload::lease::apply_agent_launch_env(&mut command);
+    command
+}
+
 /// The command that runs a remote agent: [`command_for`], then the
 /// environment cleared to what ssh needs ([`ssh::confine_env`]), last, so no
 /// variable set or kept before it reaches the host through `SendEnv`.
@@ -614,7 +622,7 @@ fn start_inner(
                     Some(custom) => (custom.to_owned(), std::env::var_os("PATH")),
                     None => resolve("claude")?,
                 };
-                let mut command = command_for(&program, path);
+                let mut command = local_command(&program, path);
                 if let Some(owner) = owner_key_for(&request) {
                     command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
                 }
@@ -1503,6 +1511,30 @@ mod tests {
             .iter()
             .any(|(name, value)| *name == "PATH"
                 && value.map(|v| v == "/usr/bin:/bin") == Some(true)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_agents_builds_take_leases_and_a_remote_ones_do_not() {
+        let serial = crate::test_support::env::env_serial();
+        let (_home, _env, bin) = crate::test_support::lease_links(&serial);
+        let local = local_command("claude", Some("/usr/bin:/bin".into()));
+        assert_eq!(
+            crate::test_support::command_path(&local).unwrap(),
+            [bin.clone(), "/usr/bin".into(), "/bin".into()]
+        );
+        assert!(local
+            .get_envs()
+            .any(|(name, value)| name == crate::hooks::lease_env::BIN_ENV
+                && value == Some(bin.as_os_str())));
+
+        let remote = ssh_command("ssh", Some("/usr/bin:/bin".into()));
+        assert!(!crate::test_support::command_path(&remote)
+            .unwrap()
+            .contains(&bin));
+        assert!(!remote
+            .get_envs()
+            .any(|(name, _)| name == crate::hooks::lease_env::BIN_ENV));
     }
 
     #[test]
