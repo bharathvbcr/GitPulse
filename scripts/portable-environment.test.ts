@@ -407,7 +407,10 @@ describe.skipIf(process.platform !== "linux")("scripts/cloud/portable.sh", () =>
     refused(/not the expected/, ["--expect", "0".repeat(64)]);
 
     const damaged = Buffer.from(good);
-    const at = damaged.indexOf("head_oid=") + "head_oid=".length;
+    // portable.sh is in the bundle too and names the field, and tar's order varies.
+    const field = /^head_oid=(?=[0-9a-f]{40}$)/m.exec(good.toString("latin1"));
+    expect(field).not.toBeNull();
+    const at = field!.index + field![0].length;
     damaged[at] = damaged[at] === 0x30 ? 0x31 : 0x30;
     writeFileSync(m.bundle, damaged);
     refused(/checksum mismatch: manifest/);
