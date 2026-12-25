@@ -13,6 +13,7 @@
   import X from "@lucide/svelte/icons/x";
   import {
     discoverForgeRemote,
+    forgeCount,
     forgeKindLabel,
     forgePrNoun,
     importJiraIssues,
@@ -136,7 +137,7 @@
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      notice = `Loaded ${forgeCount(forgeContext.pull_requests.length, forgeContext.prs_truncated)} ${forgePrNoun(ref.kind)}(s) and ${forgeCount(forgeContext.workflow_runs.length, forgeContext.runs_truncated)} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -329,7 +330,7 @@
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
               <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+                {forgeContext.owner}/{forgeContext.repo} · {forgeCount(forgeContext.pull_requests.length, forgeContext.prs_truncated)} open · {forgeCount(forgeContext.issues.length, forgeContext.issues_truncated)} issue(s) · {forgeCount(forgeContext.workflow_runs.length, forgeContext.runs_truncated)} pipeline(s)
               </div>
 
               {#if forgeContext.pull_requests.length > 0}

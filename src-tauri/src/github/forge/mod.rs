@@ -207,6 +207,9 @@ pub struct ForgePullRequestPage {
     pub total_count: Option<u64>,
 }
 
+/// One page of a listing, and whether the forge holds more than the page.
+pub type ForgeListing<T> = Result<(Vec<T>, bool), CommandError>;
+
 /// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
@@ -217,8 +220,8 @@ pub trait ForgeProvider: Send + Sync {
         cursor: Option<&str>,
         page_size: usize,
     ) -> Result<ForgePullRequestPage, CommandError>;
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError>;
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError>;
+    fn list_pipelines(&self, repo: &ForgeRepoRef) -> ForgeListing<ForgePipelineRun>;
+    fn list_issues(&self, repo: &ForgeRepoRef) -> ForgeListing<ForgeIssue>;
     fn post_note(
         &self,
         repo: &ForgeRepoRef,
@@ -492,7 +495,12 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
             };
         }
     };
+    forge_context(provider.as_ref(), repo)
+}
 
+/// The three listings of one forge repository as one context. A listing cut at
+/// its first page says so, never passing for all there is.
+fn forge_context(provider: &dyn ForgeProvider, repo: &ForgeRepoRef) -> GitHubContext {
     let mut warnings = Vec::new();
     let (pull_requests, prs_truncated, prs_end_cursor, prs_total_count, prs_error) =
         match provider.list_pull_requests(repo, PrState::Open, None, PR_PAGE_DEFAULT_SIZE) {
@@ -509,20 +517,24 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 (Vec::new(), false, None, None, Some(msg))
             }
         };
-    let (issues, issues_error) = match provider.list_issues(repo) {
-        Ok(list) => (list.into_iter().map(IssueInfo::from).collect(), None),
+    let (issues, issues_truncated, issues_error) = match provider.list_issues(repo) {
+        Ok((list, more)) => (list.into_iter().map(IssueInfo::from).collect(), more, None),
         Err(err) => {
             let msg = err.into_message();
             warnings.push(format!("{} issues: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
+            (Vec::new(), false, Some(msg))
         }
     };
-    let (workflow_runs, runs_error) = match provider.list_pipelines(repo) {
-        Ok(runs) => (runs.into_iter().map(WorkflowRunInfo::from).collect(), None),
+    let (workflow_runs, runs_truncated, runs_error) = match provider.list_pipelines(repo) {
+        Ok((runs, more)) => (
+            runs.into_iter().map(WorkflowRunInfo::from).collect(),
+            more,
+            None,
+        ),
         Err(err) => {
             let msg = err.into_message();
             warnings.push(format!("{} pipelines: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
+            (Vec::new(), false, Some(msg))
         }
     };
 
@@ -546,11 +558,11 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         prs_total_count,
         prs_error,
         issues,
-        issues_truncated: false,
+        issues_truncated,
         issues_error,
         workflow_runs,
         runs_error,
-        runs_truncated: false,
+        runs_truncated,
         releases: Vec::new(),
         releases_truncated: false,
         releases_error: None,
@@ -1009,6 +1021,62 @@ mod tests {
             owner: owner.to_string(),
             name: name.to_string(),
             full_path: full_path.to_string(),
+        }
+    }
+
+    /// A forge that always answers with one issue and one pipeline, and says
+    /// whether it holds more of each.
+    struct OnePage {
+        more_issues: bool,
+        more_pipelines: bool,
+    }
+
+    impl ForgeProvider for OnePage {
+        fn kind(&self) -> ForgeKind {
+            ForgeKind::GitLab
+        }
+        fn list_pull_requests(
+            &self,
+            _repo: &ForgeRepoRef,
+            _state: PrState,
+            _cursor: Option<&str>,
+            _page_size: usize,
+        ) -> Result<ForgePullRequestPage, CommandError> {
+            Err("no answer".into())
+        }
+        fn list_pipelines(&self, _repo: &ForgeRepoRef) -> ForgeListing<ForgePipelineRun> {
+            let body = br#"[{"id":1,"status":"success","ref":"main","sha":"abc","web_url":"","created_at":"","updated_at":""}]"#;
+            Ok((gitlab::parse_gitlab_pipelines(body)?, self.more_pipelines))
+        }
+        fn list_issues(&self, _repo: &ForgeRepoRef) -> ForgeListing<ForgeIssue> {
+            let body = br#"[{"iid":1,"title":"t","state":"opened","web_url":"","labels":[],"updated_at":""}]"#;
+            Ok((gitlab::parse_gitlab_issues(body)?, self.more_issues))
+        }
+        fn post_note(
+            &self,
+            _repo: &ForgeRepoRef,
+            _pr_number: u64,
+            _body: &str,
+        ) -> Result<ForgeNoteReceipt, CommandError> {
+            Err("read only".into())
+        }
+    }
+
+    /// Regression: both flags were a constant `false`, so a first page of 30
+    /// issues or 20 pipelines read as every one there was.
+    #[test]
+    fn a_cut_issue_or_pipeline_listing_is_reported_as_cut() {
+        let repo = repo_ref(ForgeKind::GitLab, "gitlab.com", "group/app");
+        for (more_issues, more_pipelines) in [(true, false), (false, true), (false, false)] {
+            let provider = OnePage {
+                more_issues,
+                more_pipelines,
+            };
+            let context = forge_context(&provider, &repo);
+            assert_eq!(context.issues.len(), 1);
+            assert_eq!(context.workflow_runs.len(), 1);
+            assert_eq!(context.issues_truncated, more_issues);
+            assert_eq!(context.runs_truncated, more_pipelines);
         }
     }
 

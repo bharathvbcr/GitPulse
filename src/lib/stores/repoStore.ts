@@ -6,6 +6,7 @@ import type { RebaseOutcome, RebaseRangeCommit, RebaseStep } from "../rebase/pla
 import type { CommitSignatureCheck } from "../pulse/types";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
 import { invoke, ipcErrorKind } from "../ipc/invoke";
+import { invalidateGitHubContext } from "../ipc/githubContext";
 import { interfaceStore } from "./interfaceStore";
 import { applyFeatureClamp } from "../features/clamp";
 import { featureStore } from "../features/featureStore";
@@ -821,11 +822,24 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return answer;
   }
 
+  /**
+   * After a fetch, pull or push the held GitHub answer describes the branches
+   * as they were, so the next read asks again. Runs before the refresh that
+   * follows the action, and only when the action worked.
+   */
+  const dropGitHubContext =
+    (path: string) =>
+    <T>(value: T): T => {
+      invalidateGitHubContext(path);
+      return value;
+    };
+
   async function autoFetchRepo(path: string): Promise<AutoFetchOutcome> {
     const result = await invokeFn<unknown>("cmd_auto_fetch", { repoPath: path });
     recordPolicyVerdict(result, path);
     const outcome = parseAutoFetchOutcome(mutationOutput(result));
     if (outcome.status === "fetched") {
+      invalidateGitHubContext(path);
       watchCoordinator.markEchoSuccess(path);
       const session = activeSession();
       if (session?.path === path) await refresh(path);
@@ -1648,9 +1662,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               kind,
               target.label,
               (path) =>
-                kind === "fetch"
+                (kind === "fetch"
                   ? invokeFn("cmd_fetch", { repoPath: path })
-                  : invokeFn("cmd_pull", { repoPath: path }),
+                  : invokeFn("cmd_pull", { repoPath: path })
+                ).then(dropGitHubContext(path)),
               { target: mutationTarget, skipRefresh: true, expected: remoteCancelled },
             );
             if (!outcome.ok && remoteCancelled(outcome.cause)) {
@@ -1708,7 +1723,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             repoPath: path,
             remote,
             ...(options ? { options } : {}),
-          }),
+          }).then(dropGitHubContext(path)),
         { target, expected: remoteCancelled },
       )),
     pull: async (
@@ -1720,7 +1735,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       noteRemoteCancelled("Pull", await runMutating(
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
-        (path) => invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }),
+        (path) =>
+          invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }).then(dropGitHubContext(path)),
         { target, expected: remoteCancelled },
       )),
     pullRebaseConfig: async (): Promise<string | null> => {
@@ -1847,7 +1863,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               branch,
               force,
               ...(allowSecrets ? { allowSecrets } : {}),
-            }),
+            }).then(dropGitHubContext(path)),
           {
             target: at,
             expected: (err) => remoteCancelled(err) || (!allowSecrets && secretScanRefused(err)),

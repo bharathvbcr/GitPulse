@@ -65,6 +65,11 @@ export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
+/** A listing's count for display: `30+` when the forge holds more than was read. */
+export function forgeCount(shown: number, truncated: boolean | undefined): string {
+  return truncated ? `${shown}+` : `${shown}`;
+}
+
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }

@@ -14,6 +14,7 @@ vi.mock("../stores/harnessStore", () => ({ harnessStore: { recordVerdict } }));
 import {
   buildWorkbenchTaskFromImport,
   discoverForgeRemote,
+  forgeCount,
   forgeKindLabel,
   forgePrNoun,
   importJiraIssues,
@@ -32,6 +33,9 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
 
   it("formats forge labels and nouns accurately", () => {
     expect(forgeKindLabel("git_lab")).toBe("GitLab");
+    expect(forgeCount(30, true)).toBe("30+");
+    expect(forgeCount(30, false)).toBe("30");
+    expect(forgeCount(0, undefined)).toBe("0");
     expect(forgeKindLabel("bitbucket")).toBe("Bitbucket");
     expect(forgeKindLabel("git_hub")).toBe("GitHub");
     expect(forgePrNoun("git_lab")).toBe("Merge Request");
