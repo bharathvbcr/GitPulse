@@ -8654,6 +8654,8 @@ mod tests {
                 reason: None,
                 index_state: None,
                 recovery_command: None,
+                coverage_gaps: None,
+                quarantined_count: None,
             },
             deadline_expired: false,
             duration_ms: 12,

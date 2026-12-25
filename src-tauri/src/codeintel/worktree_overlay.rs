@@ -3683,6 +3683,38 @@ mod tests {
     }
 
     #[test]
+    fn a_stacked_lane_reports_the_coverage_gaps_of_its_base() {
+        let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
+        let anchor = anchor_dir.path();
+        let conn = Connection::open(devmap_query::paths::store_path(anchor)).unwrap();
+        conn.execute(
+            "INSERT INTO generation_coverage_gaps (generation_id, gap, path, reason)
+             VALUES (1, 'parse_failed', 'src/broken.rs', 'syntax')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("wt-gaps");
+        git(
+            anchor,
+            &["worktree", "add", "-b", "lane/gaps", wt.to_str().unwrap()],
+        );
+        crate::test_support::trust_repo(&wt);
+        provision_worktree_devmap_zero_copy(anchor, &wt).expect("zero-copy provision");
+        assert!(!devmap_query::paths::store_path(&wt).exists());
+
+        let st = crate::codeintel::status(wt.to_str().unwrap());
+        assert_eq!(
+            st.coverage_gaps.map(|gaps| gaps.parse_failed),
+            Some(1),
+            "{st:?}"
+        );
+        assert_eq!(st.quarantined_count, Some(0), "{st:?}");
+    }
+
+    #[test]
     fn sync_worktree_overlay_extracts_treesitter_declarations_and_tombstones_removed_symbols() {
         let _devmap = crate::test_support::bind_real_devmap();
         let (anchor_dir, head_sha) = seed_fresh_anchor_for_zero_copy();

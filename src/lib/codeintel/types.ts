@@ -123,6 +123,20 @@ export interface CodeintelResponse<T> {
   scope?: ScopeReport;
 }
 
+/** Files the indexed generation could not read, or read only in part, counted by kind. */
+export interface CodeintelCoverageGaps {
+  discovery_refused: number;
+  parse_failed: number;
+  pattern_recovered: number;
+  call_blind: number;
+  import_blind: number;
+  not_parsed: number;
+  partial_parse: number;
+  resolution_budget: number;
+  over_limit: number;
+  excluded_by_policy: number;
+}
+
 export interface CodeintelStatus {
   available: boolean;
   /** A stale generation can remain available for navigation. */
@@ -142,6 +156,10 @@ export interface CodeintelStatus {
   index_state?: string | null;
   /** What rebuilds it; absent when a rebuild is not the remedy (a newer map). */
   recovery_command?: string | null;
+  /** Null when no generation was read, which is not the same as no gaps. */
+  coverage_gaps?: CodeintelCoverageGaps | null;
+  /** Changed files the indexer has given up retrying. */
+  quarantined_count?: number | null;
 }
 
 function optionalBoolean(value: unknown): boolean | null | undefined {
@@ -429,6 +447,30 @@ export function parseCodeintelFileSymbols(
   };
 }
 
+function optionalCoverageGaps(value: unknown): CodeintelCoverageGaps | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (!isRecord(value)) throw new Error("Code map: expected coverage gaps to be an object");
+  // A missing kind is refused rather than read as zero: zero says none were lost.
+  const count = (kind: keyof CodeintelCoverageGaps): number => {
+    const files = optionalFiniteNumber(value[kind]);
+    if (typeof files !== "number") throw new Error(`Code map: coverage gaps omitted ${kind}`);
+    return files;
+  };
+  return {
+    discovery_refused: count("discovery_refused"),
+    parse_failed: count("parse_failed"),
+    pattern_recovered: count("pattern_recovered"),
+    call_blind: count("call_blind"),
+    import_blind: count("import_blind"),
+    not_parsed: count("not_parsed"),
+    partial_parse: count("partial_parse"),
+    resolution_budget: count("resolution_budget"),
+    over_limit: count("over_limit"),
+    excluded_by_policy: count("excluded_by_policy"),
+  };
+}
+
 /**
  * Unwraps `cmd_codeintel_status`. A null IPC result used to become
  * `graph.value.available` in Health and crash the pane mid-scan.
@@ -465,6 +507,8 @@ export function parseCodeintelStatus(
     reason: boundReason(optionalString(value.reason)),
     index_state: optionalString(value.index_state),
     recovery_command: optionalString(value.recovery_command),
+    coverage_gaps: optionalCoverageGaps(value.coverage_gaps),
+    quarantined_count: optionalFiniteNumber(value.quarantined_count),
   };
 }
 

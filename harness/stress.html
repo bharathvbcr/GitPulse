@@ -276,6 +276,11 @@
         reason: null,
         index_state: null,
         recovery_command: null,
+        coverage_gaps: {
+          discovery_refused: 0, parse_failed: 2, pattern_recovered: 0, call_blind: 0, import_blind: 0,
+          not_parsed: 1, partial_parse: 0, resolution_budget: 0, over_limit: 1, excluded_by_policy: 0,
+        },
+        quarantined_count: 0,
       });
       const terminalRun = (args) => ({
         command: Array.isArray(args?.args) ? args.args.join(" ") : "true",

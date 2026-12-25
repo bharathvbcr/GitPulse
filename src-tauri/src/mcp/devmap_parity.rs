@@ -328,7 +328,40 @@ fn status_output_schema() -> Value {
         "properties": {
             "available": { "type": "boolean" },
             "db_path": { "type": "string" },
-            "reason": { "type": ["string", "null"] }
+            "reason": { "type": ["string", "null"] },
+            "coverage_gaps": {
+                "type": ["object", "null"],
+                "description": "Files the indexed generation could not read, or read only in part, counted by kind. A fresh index is still missing what these count, so a symbol in such a file can be absent from every answer. Null when no generation was read. `devmap status --json` lists the paths.",
+                "properties": {
+                    "discovery_refused": { "type": "integer", "minimum": 0 },
+                    "parse_failed": { "type": "integer", "minimum": 0 },
+                    "pattern_recovered": { "type": "integer", "minimum": 0 },
+                    "call_blind": { "type": "integer", "minimum": 0 },
+                    "import_blind": { "type": "integer", "minimum": 0 },
+                    "not_parsed": { "type": "integer", "minimum": 0 },
+                    "partial_parse": { "type": "integer", "minimum": 0 },
+                    "resolution_budget": { "type": "integer", "minimum": 0 },
+                    "over_limit": { "type": "integer", "minimum": 0 },
+                    "excluded_by_policy": { "type": "integer", "minimum": 0 }
+                },
+                "required": [
+                    "discovery_refused",
+                    "parse_failed",
+                    "pattern_recovered",
+                    "call_blind",
+                    "import_blind",
+                    "not_parsed",
+                    "partial_parse",
+                    "resolution_budget",
+                    "over_limit",
+                    "excluded_by_policy"
+                ]
+            },
+            "quarantined_count": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "Changed files the indexer has given up retrying; the map holds them as they were."
+            }
         },
         "required": ["available", "db_path"]
     })
@@ -582,7 +615,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_status",
             "DevMap status",
-            "Index health for a repository: generation, node/edge counts, freshness. Call first when another DevMap tool returns an empty or surprising answer.",
+            "Index health for a repository: generation, node/edge counts, freshness, and how many files the index could not read. Call first when another DevMap tool returns an empty or surprising answer.",
             RepoArgs::properties(),
             &RepoArgs::required(),
             with_repository_output(status_output_schema()),
@@ -2019,5 +2052,28 @@ mod tests {
         // A shape that is not an attribution would break the declared schema.
         let replaced = attributed("/no/such/repo", json!({ "repository": "elsewhere" }));
         assert_eq!(replaced["repository"]["resolved_from"], "unresolved");
+    }
+
+    #[test]
+    fn devmap_status_says_a_generation_is_missing_files_it_could_not_parse() {
+        let (_dir, root) = two_hop_repo();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        conn.execute(
+            "INSERT INTO generation_coverage_gaps (generation_id, gap, path, reason)
+             VALUES (1, 'parse_failed', 'src/broken.rs', 'syntax')",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let out = ask("devmap_status", json!({ "repo_path": root }));
+        assert_eq!(out["coverage_gaps"]["parse_failed"], 1, "{out}");
+        assert_eq!(out["coverage_gaps"]["over_limit"], 0, "{out}");
+        assert_eq!(out["quarantined_count"], 0, "{out}");
+        let violations: Vec<String> =
+            super::super::validate::validate(&out, &with_repository_output(status_output_schema()))
+                .iter()
+                .map(super::super::validate::Violation::render)
+                .collect();
+        assert!(violations.is_empty(), "{violations:?}\n{out}");
     }
 }

@@ -15,7 +15,7 @@ use devmap_query::{
     ScopeReport, SourceFreshness, StoreQueryEngine,
 };
 use devmap_resolve::model::ResolvedEdge;
-use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
+use devmap_store::{CoverageGaps, Store, CURRENT_SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -254,6 +254,63 @@ fn merge_source_freshness(left: SourceFreshness, right: SourceFreshness) -> Sour
     }
 }
 
+/// How many files the indexed generation could not read, or read only in part,
+/// by kind. A fresh index is still missing whatever these count.
+///
+/// Counts alone, so the size is fixed: `devmap status --json` lists the paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeintelCoverageGaps {
+    /// Discovery refused the path (unreadable, not text, a link out of the tree).
+    pub discovery_refused: usize,
+    pub parse_failed: usize,
+    /// Declarations recovered by pattern after the grammar failed.
+    pub pattern_recovered: usize,
+    /// Parsed, but this build reads no calls for the language.
+    pub call_blind: usize,
+    /// Parsed, but this build reads no imports for the language.
+    pub import_blind: usize,
+    /// The extractor declined the file, such as a minified bundle.
+    pub not_parsed: usize,
+    /// Parsed with error nodes: part of the file is missing.
+    pub partial_parse: usize,
+    /// A resolution budget cut the candidate callers.
+    pub resolution_budget: usize,
+    /// Skipped for exceeding the source size limit.
+    pub over_limit: usize,
+    /// Skipped by index policy.
+    pub excluded_by_policy: usize,
+}
+
+impl From<&CoverageGaps> for CodeintelCoverageGaps {
+    fn from(gaps: &CoverageGaps) -> Self {
+        // No `..`: a kind devmap adds must not compile until it is counted here.
+        let CoverageGaps {
+            discovery_refused,
+            parse_failed,
+            pattern_recovered,
+            call_blind,
+            import_blind,
+            not_parsed,
+            over_limit,
+            excluded_by_policy,
+            partial_parse,
+            resolution_budget,
+        } = gaps;
+        Self {
+            discovery_refused: discovery_refused.total,
+            parse_failed: parse_failed.total,
+            pattern_recovered: pattern_recovered.total,
+            call_blind: call_blind.total,
+            import_blind: import_blind.total,
+            not_parsed: not_parsed.total,
+            partial_parse: partial_parse.total,
+            resolution_budget: resolution_budget.total,
+            over_limit: over_limit.total,
+            excluded_by_policy: excluded_by_policy.total,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelStatus {
     pub available: bool,
@@ -280,6 +337,15 @@ pub struct CodeintelStatus {
     /// What rebuilds it. `None` when a rebuild is not the remedy.
     #[serde(default)]
     pub recovery_command: Option<String>,
+    /// Files the generation could not read whole. `None` when no generation
+    /// was read, never when it had no gaps. For a stacked lane these are the
+    /// base generation's, as the file and symbol totals are.
+    #[serde(default)]
+    pub coverage_gaps: Option<CodeintelCoverageGaps>,
+    /// Changed files the indexer has given up retrying: the map still holds
+    /// what they were before.
+    #[serde(default)]
+    pub quarantined_count: Option<usize>,
 }
 
 /// Locates the code intelligence SQLite database for a repository.
@@ -1337,6 +1403,8 @@ fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
         reason: Some(reason),
         index_state: None,
         recovery_command: None,
+        coverage_gaps: None,
+        quarantined_count: None,
     }
 }
 
@@ -1442,6 +1510,8 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 reason: None,
                 index_state: None,
                 recovery_command: None,
+                coverage_gaps: Some((&summary.coverage_gaps).into()),
+                quarantined_count: Some(summary.quarantined_count),
             }
         }
         OpenedRepoStore::Stacked {
@@ -1484,6 +1554,8 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 reason: None,
                 index_state: None,
                 recovery_command: None,
+                coverage_gaps: Some((&summary.coverage_gaps).into()),
+                quarantined_count: Some(summary.quarantined_count),
             }
         }
     }
@@ -5864,6 +5936,65 @@ pub(crate) mod tests {
             "total_symbols was hardcoded None, so the hook renderer's \
              'N symbols across M files' always said zero"
         );
+    }
+
+    /// A generation can match the tree and still not hold every file. `status`
+    /// read these counts from the store and dropped them.
+    #[test]
+    fn status_counts_the_files_the_index_could_not_read() {
+        let repo = repo_with_one_generation();
+        let root = repo.path().to_string_lossy().to_string();
+
+        let clean = status(&root);
+        let none = clean.coverage_gaps.expect("a read generation has counts");
+        assert_eq!(none, CodeintelCoverageGaps::from(&CoverageGaps::default()));
+        assert_eq!(clean.quarantined_count, Some(0));
+
+        let conn = rusqlite::Connection::open(map_path(repo.path())).expect("open fixture db");
+        // More rows than the store lists by path, so a count of the listing
+        // would come out short.
+        let failed = devmap_store::COVERAGE_GAP_SAMPLE + 1;
+        for n in 0..failed {
+            conn.execute(
+                "INSERT INTO generation_coverage_gaps (generation_id, gap, path, reason)
+                 VALUES (1, 'parse_failed', ?1, 'syntax')",
+                [format!("src/broken_{n}.rs")],
+            )
+            .expect("insert parse failure");
+        }
+        for gap in [
+            devmap_store::GAP_OVER_LIMIT,
+            devmap_store::GAP_DISCOVERY_REFUSED,
+        ] {
+            conn.execute(
+                "INSERT INTO generation_coverage_gaps (generation_id, gap, path, reason)
+                 VALUES (1, ?1, 'src/other.rs', 'why')",
+                [gap],
+            )
+            .expect("insert gap");
+        }
+        conn.execute(
+            "INSERT INTO pending_paths (path, queued_at, attempts) VALUES ('src/stuck.rs', 0.0, ?1)",
+            [i64::from(devmap_store::MAX_PENDING_ATTEMPTS)],
+        )
+        .expect("insert quarantined path");
+        conn.close().expect("close fixture db");
+
+        let stat = status(&root);
+        assert_eq!(
+            stat.coverage_gaps,
+            Some(CodeintelCoverageGaps {
+                parse_failed: failed,
+                over_limit: 1,
+                discovery_refused: 1,
+                ..none
+            })
+        );
+        assert_eq!(stat.quarantined_count, Some(1));
+
+        let unread = status("/no/such/repo");
+        assert_eq!(unread.coverage_gaps, None, "nothing read is not no gaps");
+        assert_eq!(unread.quarantined_count, None);
     }
 
     /// The file count falls back rather than attributing another build's number.
