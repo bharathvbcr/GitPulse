@@ -477,7 +477,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 556 with cmd_open_popout_window.
     // 557 with cmd_mavi_history (a stopped Mavi thread's saved transcript, read
     // without starting an agent).
-    expect(found.size).toBe(557);
+    // 558 with cmd_github_pr_page (one page of open, closed or merged pull requests).
+    expect(found.size).toBe(558);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

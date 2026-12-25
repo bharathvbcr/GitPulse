@@ -24,6 +24,8 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             html_url: String::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_end_cursor: None,
+            prs_total_count: None,
             prs_error: None,
             workflow_runs: Vec::new(),
             runs_error: None,
@@ -192,6 +194,22 @@ pub async fn cmd_github_pr_view(
     number: u64,
 ) -> Result<crate::github::PullRequestDetail, IpcError> {
     off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
+}
+
+/// Fetches a single cursor-paginated page of pull requests by `state`,
+/// optional `cursor`, and bounded `page_size` (default 50, max 50). Read-only
+/// and ungated, like [`cmd_github_context`] and [`cmd_github_pr_view`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_page(
+    repo_path: String,
+    pr_state: crate::github::PrState,
+    cursor: Option<String>,
+    page_size: Option<usize>,
+) -> Result<crate::github::PullRequestPage, IpcError> {
+    off_thread(move || {
+        crate::github::load_pull_request_page(&repo_path, pr_state, cursor.as_deref(), page_size)
+    })
+    .await
 }
 
 #[tauri::command(async)]

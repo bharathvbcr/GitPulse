@@ -101,6 +101,8 @@
             pr(5, { ci_status: "failure" }),
           ],
           prs_truncated: true,
+          prs_end_cursor: "cursor-open-1",
+          prs_total_count: 8,
           issues: [issue(11), issue(12), issue(13), issue(14), issue(15)], issues_truncated: true, issues_error: null,
           workflow_runs: runsA, runs_error: null, runs_truncated: true,
           releases: [release("v3.0.0", true), release("v2.0.0", false), release("v1.0.0", false)], releases_truncated: false, releases_error: null,
@@ -200,6 +202,45 @@
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
           additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
         }),
+        cmd_github_pr_page: (a) => {
+          if (a.prState === "open" && a.cursor === "cursor-open-1") {
+            return {
+              pull_requests: [pr(6), pr(7), pr(8)],
+              has_next_page: false,
+              end_cursor: null,
+              total_count: 8,
+              state: a.prState,
+            };
+          }
+          if (a.prState === "merged") {
+            return {
+              pull_requests: [
+                pr(74, { state: "MERGED", title: "Merged lookup fix" }),
+                pr(73, { state: "MERGED", title: "Earlier merged change" }),
+              ],
+              has_next_page: false,
+              end_cursor: null,
+              total_count: 2,
+              state: a.prState,
+            };
+          }
+          if (a.prState === "closed") {
+            return {
+              pull_requests: [pr(50, { state: "CLOSED", title: "Abandoned spike" })],
+              has_next_page: false,
+              end_cursor: null,
+              total_count: 1,
+              state: a.prState,
+            };
+          }
+          return {
+            pull_requests: structuredClone(contexts[a.repoPath]?.pull_requests ?? []),
+            has_next_page: Boolean(contexts[a.repoPath]?.prs_truncated),
+            end_cursor: contexts[a.repoPath]?.prs_end_cursor ?? null,
+            total_count: contexts[a.repoPath]?.prs_total_count ?? null,
+            state: a.prState,
+          };
+        },
         // A merge takes the pull request out of the next listing, as on GitHub.
         cmd_github_pr_action: (a) => {
           if (a.action.kind === "merge") contexts[A].pull_requests = contexts[A].pull_requests.filter((p) => p.number !== a.action.number);
@@ -398,7 +439,8 @@
           check("the fetch is stamped", () => /fetched /.test(text()));
           check("the issues the context fetched are on screen", () =>
             !!section("Open issues") && words(section("Open issues")).includes("#11 Issue 11"));
-          check("a cut-short pull request listing says so", () => text().includes("Showing 5 pull requests; more open PRs exist."));
+          check("a cut-short pull request listing says so and offers Load more", () =>
+            text().includes("Showing 5 of 8 open pull requests") && !!button("Load 50 more"));
           check("a cut-short issue listing says so", () => text().includes("Showing 5 issues; more open issues exist."));
           check("backend warnings are shown, not swallowed", () => text().includes("gh is older than 2.40"));
           check("the workflow truncation notice counts what was fetched, not the preview", () => text().includes("Showing 12 workflows; more exist."));
@@ -482,6 +524,51 @@
           button("Clear filter").click();
           await settle();
           check("Clear filter brings every pull request back", () => prCards() === 5);
+
+          // ---- pagination, direct PR lookup, and state filter ----------------
+          const prInput = $('input[aria-label="Filter pull requests"]', stage);
+          await input(prInput, "#74");
+          check("typing an unloaded PR number offers direct lookup", () => !!button("Open PR #74"));
+          button("Open PR #74").click();
+          await until(() => text().includes("Direct lookup") && text().includes("Adds repository search."));
+          await settle();
+          check("direct PR lookup pins the PR and fetches it via cmd_github_pr_view", () =>
+            lastArgs("cmd_github_pr_view")?.number === 74 && text().includes("Pinned") && text().includes("#74"));
+          buttonLabelled("Close pinned pull request").click();
+          await settle();
+          check("closing the pinned card dismisses it", () => !text().includes("Direct lookup"));
+          await input(prInput, "");
+
+          button("Load 50 more").click();
+          await until(() => text().includes("PR 8"));
+          await settle();
+          check("Load 50 more fetches the next page with cursor and appends rows", () =>
+            lastArgs("cmd_github_pr_page")?.prState === "open" &&
+            lastArgs("cmd_github_pr_page")?.cursor === "cursor-open-1" &&
+            prCards() === 8 &&
+            text().includes("Showing 8 of 8 open pull requests") &&
+            !button("Load 50 more"));
+
+          const stateSelect = $('select[aria-label="Pull request state"]', stage);
+          stateSelect.value = "merged";
+          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          await until(() => text().includes("Merged lookup fix"));
+          await settle();
+          check("switching PR state fetches merged pull requests and updates the heading", () =>
+            lastArgs("cmd_github_pr_page")?.prState === "merged" &&
+            lastArgs("cmd_github_pr_page")?.cursor === null &&
+            !!section("Merged pull requests") &&
+            text().includes("Merged lookup fix"));
+          check("a merged listing drops the open queue's numbers and ages", () =>
+            !text().includes("median open") && !text().includes("awaiting review") &&
+            !$('[role="tablist"][aria-label="Pull request filter"]', stage));
+
+          stateSelect.value = "open";
+          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          await until(() => !!section("Open pull requests") && text().includes("PR 1"));
+          await settle();
+          check("switching back to Open restores open pull requests", () =>
+            !!section("Open pull requests") && prCards() === 5);
           await input($('input[aria-label="Filter issues"]', stage), "zzz");
           check("an issue filter matching nothing says so instead of 'No open issues'", () =>
             text().includes("No issue matches this filter") && !text().includes("No open issues"));
