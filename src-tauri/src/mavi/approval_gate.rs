@@ -170,8 +170,10 @@ fn command_line(value: &Value) -> Option<String> {
 /// command. `None` for anything else, including a script this cannot read as
 /// exactly one quoted word; the whole line is then judged.
 fn shell_script(line: &str) -> Option<String> {
+    // Spaces only: a line break here would end the command.
     let (shell, rest) = line.split_once(' ')?;
-    let (flag, word) = rest.split_once(' ')?;
+    let (flag, word) = rest.trim_start_matches(' ').split_once(' ')?;
+    let word = word.trim_start_matches(' ');
     if !is_system_shell(shell) || !matches!(flag, "-c" | "-lc") {
         return None;
     }
@@ -292,6 +294,10 @@ mod tests {
                 "git push --force",
             ),
             (
+                json!({"command": "/bin/bash   -lc   'git push --force'"}),
+                "git push --force",
+            ),
+            (
                 json!({"command": "/bin/bash -lc \"echo 'a b' && ls\""}),
                 "echo 'a b' && ls",
             ),
@@ -308,6 +314,8 @@ mod tests {
             "bash -lc \"$SCRIPT\"",
             "bash -lc 'unterminated",
             "bash script.sh",
+            "bash \n-lc 'git status'",
+            "bash -lc \n'git status'",
         ] {
             assert_eq!(command(json!({"command": whole})).as_deref(), Some(whole));
         }
