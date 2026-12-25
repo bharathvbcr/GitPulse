@@ -745,6 +745,11 @@ describe("files changed on disk", () => {
     expect(targets).toMatch(/openDocuments: \(repo: string, touched: RepoChange \| null\) =>\s+void refreshHeldDocuments\(repo, touched\)/);
     expect(script.match(/\.\.\.fileDerivedTargets/g)).toHaveLength(2);
   });
+
+  it("tell the repository store what changed, so an edit costs a status read", () => {
+    const { script } = scriptAndTemplate(source);
+    expect(script).toContain("repoState: (repo, touched) => void repoStore.handleRepoChanged(repo, touched),");
+  });
 });
 
 describe("coverage report writes", () => {

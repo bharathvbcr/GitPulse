@@ -5,7 +5,7 @@ import { parseTagList, type BranchInfo, type TagInfo } from "../branches/types";
 import { ipcErrorKind } from "../ipc/invoke";
 import type { InvokeFn } from "../stores/graphStore";
 import { describeError } from "../ui/copy/describeFailure";
-import type { RepoChange } from "./events";
+import type { ChangeKind, RepoChange } from "./events";
 import type { OperationState, RepoOperation } from "./operation";
 import type { createSessionBook } from "./sessionBook";
 import { parseStashList, type StashEntry } from "./stash";
@@ -61,21 +61,17 @@ export interface MetadataFacetPayload {
 
 export type HydrationFacet = "status" | "branches" | "metadata" | "boot" | "all";
 
+/** Kinds that move file statuses and nothing else the session holds. */
+const STATUS_ONLY_KINDS: ReadonlySet<ChangeKind> = new Set(["worktree", "index", "documents", "ignore"]);
+
+/**
+ * What a watcher change needs re-read. Only a change confined to files and the
+ * index is scoped. A ref or git-state write may be a tag, a stash, a fetch or a
+ * merge step, and configuration decides upstreams, so those read everything.
+ */
 export function facetForChange(change?: RepoChange | null): HydrationFacet {
   if (!change || !change.kinds || change.kinds.length === 0) return "all";
-  const kinds = change.kinds;
-  const hasStatus = kinds.some(
-    (k) => k === "worktree" || k === "index" || k === "documents" || k === "ignore",
-  );
-  const hasBranches = kinds.some(
-    (k) => k === "refs" || k === "git_state" || k === "objects",
-  );
-  const hasMeta = kinds.some((k) => k === "config");
-
-  if (hasStatus && !hasBranches && !hasMeta) return "status";
-  if (hasBranches && !hasStatus && !hasMeta) return "branches";
-  if (hasMeta && !hasStatus && !hasBranches) return "metadata";
-  return "all";
+  return change.kinds.every((kind) => STATUS_ONLY_KINDS.has(kind)) ? "status" : "all";
 }
 
 export function mergeFacets(
@@ -702,6 +698,9 @@ export function createHydrationController(deps: HydrationDeps) {
       }
     } catch (err: unknown) {
       if (snapshotRuns.get(id) !== run) return;
+      // Something else may clear the error below; the parts this read did not
+      // bring are still owed a full one.
+      if (facet === "all") sessionBook.fullHydrated.delete(id);
       if (statusController?.signal.aborted || ipcErrorKind(err) === "read_cancelled") {
         return;
       }
@@ -724,9 +723,27 @@ export function createHydrationController(deps: HydrationDeps) {
     generation: number,
     facet: HydrationFacet = "all",
   ): Promise<void> {
-    return sessionBook.hydrates.run(id, generation, () =>
-      hydrateFacet(id, path, generation, facet),
-    );
+    // The flight keeps only the newest request's start, so what an earlier
+    // owed request asked for is carried here: a status read queued after a full
+    // one must not replace it.
+    const { owedFacets } = sessionBook;
+    const owed = owedFacets.get(id);
+    if (!owed || generation >= owed.generation) {
+      owedFacets.set(id, {
+        generation,
+        facet: owed?.generation === generation ? mergeFacets(owed.facet, facet) : facet,
+      });
+    }
+    return sessionBook.hydrates.run(id, generation, () => {
+      const wanted = owedFacets.get(id);
+      if (wanted?.generation === generation) owedFacets.delete(id);
+      return hydrateFacet(
+        id,
+        path,
+        generation,
+        wanted?.generation === generation ? wanted.facet : facet,
+      );
+    });
   }
 
   return {

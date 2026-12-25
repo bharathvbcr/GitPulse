@@ -1424,7 +1424,7 @@
             : false;
           routeRepoChange(path, change ?? null, blocked, {
             ...fileDerivedTargets,
-            repoState: (repo) => void repoStore.handleRepoChanged(repo),
+            repoState: (repo, touched) => void repoStore.handleRepoChanged(repo, touched),
           });
         },
         listenRepoChanged: (changed) =>

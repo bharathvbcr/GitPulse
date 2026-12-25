@@ -569,21 +569,24 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     publish();
   }
 
+  const publishContentRevision = (path: string, revision: string) => {
+    contentRevisions.update((revisions) => ({
+      ...Object.fromEntries(
+        Object.values(internal.sessions)
+          .filter((session) => revisions[session.path] !== undefined)
+          .map((session) => [session.path, revisions[session.path]]),
+      ),
+      [path]: revision,
+    }));
+  };
+  let watchedContentChanges = 0;
+
   const hydration = createHydrationController({
     invoke: invokeFn,
     sessionById: (id) => internal.sessions[id],
     applyToSession,
     sessionBook,
-    onContentRevision: (path, revision) => {
-      contentRevisions.update((revisions) => ({
-        ...Object.fromEntries(
-          Object.values(internal.sessions)
-            .filter((session) => revisions[session.path] !== undefined)
-            .map((session) => [session.path, revisions[session.path]]),
-        ),
-        [path]: revision,
-      }));
-    },
+    onContentRevision: publishContentRevision,
   });
 
   async function refresh(repoPath?: string, facet: HydrationFacet = "all") {
@@ -618,6 +621,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       Object.values(internal.sessions).find((item) => sameRepo(item.path, repoPath, options)),
     applyToSession,
     refresh,
+    onContentChanged: (path) => publishContentRevision(path, `watched:${++watchedContentChanges}`),
     holdsPath: (path) => mutationRunner.holdsPath(path),
     watchScope: () => get(interfaceStore).watchScope,
   });
