@@ -132,8 +132,8 @@ impl McpCallInspector {
     ) -> McpCallRecord {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let timestamp = ids::iso8601_utc(ids::now_millis());
-        let sanitized_error = error.map(dc_redact::redact_secrets);
-        let sanitized_repo = repo_path.map(|r| dc_redact::redact_secrets(&r));
+        let sanitized_error = error.map(crate::ledger::redact::full_text);
+        let sanitized_repo = repo_path.map(|r| crate::ledger::redact::full_text(&r));
         let record = McpCallRecord {
             seq,
             timestamp,
@@ -482,5 +482,20 @@ mod tests {
             false,
         );
         assert!(!rec.error.unwrap().contains(&secret));
+
+        // Too short for a token's shape; the header is what makes it a secret.
+        let rec = insp.record(
+            "waylode_status",
+            None,
+            Duration::from_millis(5),
+            42,
+            false,
+            Some("401 for Authorization: Bearer shorttok"),
+            false,
+            false,
+            false,
+        );
+        let error = rec.error.unwrap();
+        assert!(!error.contains("shorttok"), "{error}");
     }
 }

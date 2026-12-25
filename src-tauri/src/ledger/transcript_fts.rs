@@ -142,10 +142,9 @@ fn keep_index_out_of_git_status(repo: &Path) {
     }
 }
 
-/// Scrubs text through `dc_redact` + `ledger::redact` before disk persistence.
+/// Scrubs text through `ledger::redact::full_text` before disk persistence.
 fn scrub_for_index(raw: &str) -> String {
-    let stage1 = dc_redact::redact_secrets(raw);
-    crate::ledger::redact::text(&stage1)
+    crate::ledger::redact::full_text(raw)
 }
 
 /// Handle wrapping a WAL-mode SQLite FTS5 provenance store.

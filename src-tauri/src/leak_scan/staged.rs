@@ -372,7 +372,7 @@ pub fn guard_tag_message(
 /// A path as it may appear in a refusal: file names are text an agent wrote,
 /// so they pass the same redaction as everything else that is displayed.
 fn shown(path: &str) -> String {
-    dc_redact::redact_secrets(path)
+    crate::ledger::redact::full_text(path)
 }
 
 /// Which git write a refusal stops. The scan and its report are the same for

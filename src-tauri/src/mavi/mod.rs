@@ -1119,7 +1119,7 @@ pub async fn cmd_mavi_file_diff(
                         "Couldn't read that file's diff from the host.",
                     ));
                 }
-                let patch = dc_redact::redact_secrets(&String::from_utf8_lossy(&bytes));
+                let patch = crate::ledger::redact::vendor_text(&String::from_utf8_lossy(&bytes));
                 Ok(MaviFileDiff { patch, truncated })
             }
         }

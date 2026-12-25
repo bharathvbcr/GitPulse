@@ -330,7 +330,7 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
 /// Sanitizes an inline label (strips hidden/bidi chars and control chars).
 fn sanitize_inline_label(raw: &str) -> String {
     let (cleaned, _) = strip_bidi_and_control(raw, false);
-    dc_redact::redact_secrets(cleaned.trim())
+    crate::ledger::redact::full_text(cleaned.trim())
 }
 
 /// Strips bidi overrides/isolates (`Cf`/`Co`), ANSI CSI escapes, and unsafe
@@ -380,17 +380,16 @@ fn is_bidi_or_unsafe_format(c: char) -> bool {
 }
 
 /// Extracts high-signal failing lines from `raw_log`, strips bidi/control
-/// characters, scrubs secrets via `dc_redact`, bounds to `max_bytes`, and wraps
-/// in untrusted-content delimiters.
+/// characters, scrubs secrets via `ledger::redact`, bounds to `max_bytes`, and
+/// wraps in untrusted-content delimiters.
 pub fn extract_framed_log_snippet(raw_log: &str, max_bytes: usize) -> FramedCiLogSnippet {
     let (clean, stripped_bidi_and_control) = strip_bidi_and_control(raw_log, true);
-    let report = dc_redact::redact_secrets_report(&clean);
-    let contextual = crate::ledger::redact::text(&report.text);
-    let extra_redacted = usize::from(contextual != report.text);
-    let redacted_secrets = report.spans + extra_redacted;
+    let report = crate::ledger::redact::full_report(&clean);
+    let redacted_secrets = report.spans;
 
     // Prevent spoofed delimiter injection inside untrusted logs.
-    let neutralized = contextual
+    let neutralized = report
+        .text
         .replace(UNTRUSTED_CI_LOG_BEGIN, "[UNTRUSTED_DELIMITER_STRIPPED]")
         .replace(UNTRUSTED_CI_LOG_END, "[UNTRUSTED_DELIMITER_STRIPPED]");
 

@@ -1770,7 +1770,7 @@ impl Session {
                         if core.stderr_tail.len() >= MAX_STDERR_LINES {
                             core.stderr_tail.pop_front();
                         }
-                        let text: String = dc_redact::redact_secrets(&line)
+                        let text: String = crate::ledger::redact::full_text(&line)
                             .chars()
                             .take(2000)
                             .collect();

@@ -935,7 +935,7 @@ pub fn stderr_tail(stderr: &[u8]) -> String {
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect();
-    dc_redact::redact_secrets(clean.trim())
+    crate::ledger::redact::full_text(clean.trim())
 }
 
 /// What `ssh -G` printed: the first value of each option. `ssh -G` prints one
@@ -1449,6 +1449,10 @@ mod tests {
         assert!(tail.len() <= MAX_STDERR_TAIL + 64, "{}", tail.len());
         assert!(!tail.contains('\x1b'));
         assert!(!tail.contains(token), "a credential must be masked");
+        // Masked for the header it is in, not for its own shape.
+        let tail = stderr_tail(b"remote: Authorization: Bearer shorttok\nfatal: denied");
+        assert!(!tail.contains("shorttok"), "{tail}");
+        assert!(tail.ends_with("fatal: denied"), "{tail}");
     }
 
     #[test]
