@@ -93,6 +93,10 @@
   );
   let includeUnstaged = $state(false);
   let skipHooks = $state(false);
+  /** Kept from one commit to the next: a project that requires it requires it every time. */
+  let signOff = $state(false);
+  /** This commit's signing: "git" leaves it to `commit.gpgSign`. */
+  let signing = $state<"git" | "sign" | "unsigned">("git");
   let coAuthorsOpen = $state(false);
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
@@ -217,6 +221,8 @@
     () => {
       includeUnstaged = false;
       skipHooks = false;
+      signOff = false;
+      signing = "git";
       coAuthorsOpen = false;
       repoStore.setCommitTarget(null);
       isGenerating = false;
@@ -283,6 +289,7 @@
     repoStore.setAmending(false);
     repoStore.setCommitTarget(null);
     skipHooks = false;
+    signing = "git";
     coAuthorsOpen = false;
     generation = null;
   }
@@ -312,13 +319,17 @@
         : { squashTarget: activeTarget.commitId }
       : undefined;
     const sessionContext = sessionAttribution.context;
+    const options = {
+      signoff: signOff,
+      sign: signing === "git" ? null : signing === "sign",
+    };
     try {
       await finishCommit(
         useQuick
-          ? await repoStore.quickCommit(message, shown, skipHooks, sessionContext)
+          ? await repoStore.quickCommit(message, shown, skipHooks, sessionContext, options)
           : activeTarget
-            ? await repoStore.commit(message, false, shown, skipHooks, sessionContext, targetOpts)
-            : await repoStore.commit(message, isAmending, shown, skipHooks, sessionContext),
+            ? await repoStore.commit(message, false, shown, skipHooks, sessionContext, targetOpts, options)
+            : await repoStore.commit(message, isAmending, shown, skipHooks, sessionContext, null, options),
         epoch,
       );
     } finally {
@@ -740,6 +751,33 @@
           --no-verify
         </span>
       {/if}
+      <span
+        class="shrink-0 whitespace-nowrap"
+        title="Add a Signed-off-by trailer with your Git name and email (--signoff). Stays on for this repository until you turn it off or switch."
+      >
+        <Checkbox
+          label="Sign off"
+          ariaLabel="Add a Signed-off-by trailer (--signoff)"
+          checked={signOff}
+          onchange={(next) => (signOff = next)}
+        />
+      </span>
+      <select
+        aria-label="Commit signing"
+        title="Whether to sign this commit with your Git signing key. Resets after commit."
+        data-testid="commit-signing"
+        class="gp-select min-w-0 max-w-full text-micro"
+        data-size="sm"
+        value={signing}
+        onchange={(e) => {
+          const next = e.currentTarget.value;
+          signing = next === "sign" || next === "unsigned" ? next : "git";
+        }}
+      >
+        <option value="git">Signing: Git default</option>
+        <option value="sign">Sign this commit</option>
+        <option value="unsigned">Don't sign this commit</option>
+      </select>
       <label
         class="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full bg-background px-2 py-0.5 text-micro {sessionAttribution.ambiguous
           ? 'text-warn'

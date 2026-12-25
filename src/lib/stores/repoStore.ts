@@ -121,6 +121,22 @@ export interface CommitSessionContext {
   transcriptPath?: string | null;
   summary?: string | null;
 }
+
+/** What one commit adds to Git's own configuration (Rust `CommitOptions`). */
+export interface CommitOptions {
+  /** Adds a `Signed-off-by` trailer with the committer's identity. */
+  signoff?: boolean;
+  /** Signs or does not sign, whatever `commit.gpgSign` says; absent leaves it to Git. */
+  sign?: boolean | null;
+}
+
+/** Only what was asked for: an absent argument leaves the commit to Git's configuration. */
+function commitOptionArgs(options: CommitOptions | null | undefined): CommitOptions {
+  return {
+    ...(options?.signoff ? { signoff: true } : {}),
+    ...(typeof options?.sign === "boolean" ? { sign: options.sign } : {}),
+  };
+}
 export type { CommitSessionSelection } from "../commit/sessionAttribution";
 import {
   ACTIVATION_FRESH_MS,
@@ -1121,6 +1137,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
       target?: { fixupTarget?: string | null; squashTarget?: string | null } | null,
+      options?: CommitOptions | null,
     ) => {
       const fixupTarget = target?.fixupTarget ?? undefined;
       const squashTarget = target?.squashTarget ?? undefined;
@@ -1143,6 +1160,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           ...(sessionContext ? { sessionContext } : {}),
           ...(fixupTarget ? { fixupTarget } : {}),
           ...(squashTarget ? { squashTarget } : {}),
+          ...commitOptionArgs(options),
         }),
       );
     },
@@ -1151,6 +1169,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       shown: ShownFindings | null = null,
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
+      options?: CommitOptions | null,
     ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
         invokeFn("cmd_quick_commit", {
@@ -1159,6 +1178,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           ...(shown ? { shownFindings: shown } : {}),
           noVerify,
           ...(sessionContext ? { sessionContext } : {}),
+          ...commitOptionArgs(options),
         }),
       ),
     checkoutBranch: async (branchName: string) =>

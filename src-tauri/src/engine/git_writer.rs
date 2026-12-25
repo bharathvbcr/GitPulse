@@ -1713,6 +1713,16 @@ pub(crate) fn record_commit_session_note(
     write_session_note(&repo_str, commit_sha, &note)
 }
 
+/// What one commit was asked to add to git's own configuration. The default
+/// adds nothing: `commit.gpgSign` decides whether the commit is signed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitOptions {
+    /// Adds a `Signed-off-by` trailer with the committer's identity.
+    pub signoff: bool,
+    /// Signs (`true`) or does not sign (`false`) whatever `commit.gpgSign` says.
+    pub sign: Option<bool>,
+}
+
 pub struct GitWriter;
 
 impl GitWriter {
@@ -2674,6 +2684,33 @@ Unset the local override with `git config --local --unset-all user.name` and \
         fixup_target: Option<&str>,
         squash_target: Option<&str>,
     ) -> Result<String, CommandError> {
+        Self::commit_with_options(
+            repo_path,
+            message,
+            amend,
+            secrets,
+            no_verify,
+            session,
+            fixup_target,
+            squash_target,
+            CommitOptions::default(),
+        )
+    }
+
+    /// [`Self::commit_with_session_and_target`] with the sign-off and signing
+    /// chosen for this commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_with_options(
+        repo_path: &str,
+        message: &str,
+        amend: bool,
+        secrets: SecretPolicy,
+        no_verify: bool,
+        session: Option<&CommitSessionContext>,
+        fixup_target: Option<&str>,
+        squash_target: Option<&str>,
+        options: CommitOptions,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         if fixup_target.is_some() && squash_target.is_some() {
@@ -2709,6 +2746,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 no_verify,
                 fixup_target,
                 squash_target,
+                options,
             )?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
@@ -2723,14 +2761,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(output)
     }
 
-    fn commit_inner(
-        repo: &Path,
+    /// The one line a commit runs, with the program name first. Shared by the
+    /// command gate and [`Self::commit_inner`], so the judged flags are the
+    /// flags that run.
+    ///
+    /// An amend with an empty message is `--amend --no-edit`, never a
+    /// fictional `-m ''`.
+    pub fn commit_argv(
         message: &str,
         amend: bool,
         no_verify: bool,
         fixup_target: Option<&str>,
         squash_target: Option<&str>,
-    ) -> Result<String, CommandError> {
+        options: CommitOptions,
+    ) -> Result<Vec<String>, CommandError> {
         if fixup_target.is_some() && squash_target.is_some() {
             return Err("Cannot combine --fixup and --squash".into());
         }
@@ -2743,38 +2787,64 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if let Some(target) = squash_target {
             validate_oid_or_revision(target)?;
         }
-        Self::refuse_fixture_identity(repo, amend)?;
-        let fixup_arg = fixup_target.map(|oid| format!("--fixup={oid}"));
-        let squash_arg = squash_target.map(|oid| format!("--squash={oid}"));
-        let mut args = vec!["commit"];
-        if let Some(arg) = fixup_arg.as_deref() {
-            args.push(arg);
+        let mut args = vec!["git".to_string(), "commit".to_string()];
+        if let Some(target) = fixup_target {
+            args.push(format!("--fixup={target}"));
             if !message.is_empty() {
-                args.push("-m");
-                args.push(message);
+                args.push("-m".into());
+                args.push(message.to_string());
             }
-        } else if let Some(arg) = squash_arg.as_deref() {
-            args.push(arg);
+        } else if let Some(target) = squash_target {
+            args.push(format!("--squash={target}"));
             if message.is_empty() {
-                args.push("--no-edit");
+                args.push("--no-edit".into());
             } else {
-                args.push("-m");
-                args.push(message);
+                args.push("-m".into());
+                args.push(message.to_string());
             }
         } else if amend && message.is_empty() {
-            args.push("--amend");
-            args.push("--no-edit");
+            args.push("--amend".into());
+            args.push("--no-edit".into());
         } else {
-            args.push("-m");
-            args.push(message);
+            args.push("-m".into());
+            args.push(message.to_string());
             if amend {
-                args.push("--amend");
+                args.push("--amend".into());
             }
         }
-        if no_verify {
-            args.push("--no-verify");
+        if options.signoff {
+            args.push("--signoff".into());
         }
-        git_text(repo, &args)
+        match options.sign {
+            Some(true) => args.push("--gpg-sign".into()),
+            Some(false) => args.push("--no-gpg-sign".into()),
+            None => {}
+        }
+        if no_verify {
+            args.push("--no-verify".into());
+        }
+        Ok(args)
+    }
+
+    fn commit_inner(
+        repo: &Path,
+        message: &str,
+        amend: bool,
+        no_verify: bool,
+        fixup_target: Option<&str>,
+        squash_target: Option<&str>,
+        options: CommitOptions,
+    ) -> Result<String, CommandError> {
+        let argv = Self::commit_argv(
+            message,
+            amend,
+            no_verify,
+            fixup_target,
+            squash_target,
+            options,
+        )?;
+        Self::refuse_fixture_identity(repo, amend)?;
+        git_text(repo, &Self::argv_refs(&argv)[1..])
     }
 
     /// The add argv [`GitWriter::quick_commit`] runs. The command layer must
@@ -2818,6 +2888,26 @@ Unset the local override with `git config --local --unset-all user.name` and \
         no_verify: bool,
         session: Option<&CommitSessionContext>,
     ) -> Result<String, CommandError> {
+        Self::quick_commit_with_options(
+            repo_path,
+            message,
+            secrets,
+            no_verify,
+            session,
+            CommitOptions::default(),
+        )
+    }
+
+    /// [`Self::quick_commit_with_session`] with the sign-off and signing chosen
+    /// for this commit.
+    pub fn quick_commit_with_options(
+        repo_path: &str,
+        message: &str,
+        secrets: SecretPolicy,
+        no_verify: bool,
+        session: Option<&CommitSessionContext>,
+        options: CommitOptions,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _skip = crate::hooks::git_hooks::skip_for_override(&secrets);
         if message.trim().is_empty() {
@@ -2827,7 +2917,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let (output, commit_sha) = {
             let _wt_lock = worktree_mutation_lock(&repo);
             let _guard = _wt_lock.lock()?;
-            let output = Self::quick_commit_inner(&repo, &effective_message, secrets, no_verify)?;
+            let output =
+                Self::quick_commit_inner(&repo, &effective_message, secrets, no_verify, options)?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -2846,6 +2937,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         secrets: SecretPolicy,
         no_verify: bool,
+        options: CommitOptions,
     ) -> Result<String, CommandError> {
         Self::require_commit_identity(repo)?;
         let unmerged = git_text(repo, &["ls-files", "--unmerged"])?;
@@ -2854,7 +2946,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], Some(message), secrets)?;
-        Self::commit_inner(repo, message, false, no_verify, None, None)
+        Self::commit_inner(repo, message, false, no_verify, None, None, options)
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -12275,6 +12367,137 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn commit_argv_carries_signoff_and_the_signing_choice() {
+        let argv = |amend, message: &str, fixup, options| {
+            GitWriter::commit_argv(message, amend, true, fixup, None, options)
+                .unwrap()
+                .join(" ")
+        };
+        let options = |signoff, sign| CommitOptions { signoff, sign };
+        assert_eq!(
+            argv(false, "m", None, CommitOptions::default()),
+            "git commit -m m --no-verify"
+        );
+        assert_eq!(
+            argv(false, "m", None, options(true, None)),
+            "git commit -m m --signoff --no-verify"
+        );
+        assert_eq!(
+            argv(true, "", None, options(true, Some(true))),
+            "git commit --amend --no-edit --signoff --gpg-sign --no-verify"
+        );
+        assert_eq!(
+            argv(false, "", Some("deadbeef"), options(false, Some(false))),
+            "git commit --fixup=deadbeef --no-gpg-sign --no-verify"
+        );
+    }
+
+    #[test]
+    fn signoff_is_added_once_by_commit_amend_and_quick_commit() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let signoff = CommitOptions {
+            signoff: true,
+            sign: None,
+        };
+        let trailers = || {
+            git_text(
+                dir.path(),
+                &[
+                    "log",
+                    "-1",
+                    "--format=%(trailers:key=Signed-off-by,valueonly)",
+                ],
+            )
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+        let ident = git_text(dir.path(), &["var", "GIT_COMMITTER_IDENT"]).unwrap();
+        let expected = ident[..=ident.find('>').unwrap()].to_string();
+
+        std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        GitWriter::quick_commit_with_options(
+            path,
+            "feat: quick",
+            SecretPolicy::Enforce,
+            false,
+            None,
+            signoff,
+        )
+        .expect("quick commit with sign-off");
+        assert_eq!(trailers(), expected);
+
+        let commit = |message: &str, amend| {
+            GitWriter::commit_with_options(
+                path,
+                message,
+                amend,
+                SecretPolicy::Enforce,
+                false,
+                None,
+                None,
+                None,
+                signoff,
+            )
+        };
+        commit("", true).expect("amend keeping the message");
+        assert_eq!(trailers(), expected, "an amend does not repeat the trailer");
+
+        std::fs::write(dir.path().join("tracked.txt"), "two\n").unwrap();
+        git_in(dir.path(), &["add", "tracked.txt"]);
+        commit("feat: staged", false).expect("commit with sign-off");
+        assert_eq!(trailers(), expected);
+    }
+
+    /// The choice outranks `commit.gpgSign` both ways. The signing program does
+    /// not exist, so a commit git tries to sign fails and the others land.
+    #[test]
+    fn the_signing_choice_outranks_the_configured_default() {
+        let dir = init_repo_with_commit();
+        let path = dir.path().to_str().unwrap();
+        let missing = dir.path().join("no-such-signer");
+        git_in(dir.path(), &["config", "gpg.format", "openpgp"]);
+        git_in(
+            dir.path(),
+            &["config", "gpg.program", missing.to_str().unwrap()],
+        );
+        let commit = |configured: &str, sign: Option<bool>| {
+            git_in(dir.path(), &["config", "commit.gpgsign", configured]);
+            let before = head_oid(&dir);
+            std::fs::write(
+                dir.path().join("tracked.txt"),
+                format!("{configured} {sign:?}\n"),
+            )
+            .unwrap();
+            git_in(dir.path(), &["add", "tracked.txt"]);
+            let result = GitWriter::commit_with_options(
+                path,
+                "chore: signing choice",
+                false,
+                SecretPolicy::Enforce,
+                false,
+                None,
+                None,
+                None,
+                CommitOptions {
+                    signoff: false,
+                    sign,
+                },
+            );
+            assert_eq!(result.is_ok(), head_oid(&dir) != before);
+            result.is_ok()
+        };
+        assert!(!commit("true", None), "the configured default signs");
+        assert!(commit("true", Some(false)), "asked not to sign");
+        assert!(
+            commit("false", None),
+            "the configured default does not sign"
+        );
+        assert!(!commit("false", Some(true)), "asked to sign");
     }
 
     #[test]
