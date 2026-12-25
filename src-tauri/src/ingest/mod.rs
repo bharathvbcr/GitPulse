@@ -3160,6 +3160,7 @@ mod tests {
             from: None,
             to: 10,
             fingerprint: None,
+            parser_state: None,
             drafts: vec![Draft {
                 repo_path: repo.to_string(),
                 action: "session.edit".into(),
