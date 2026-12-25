@@ -104,7 +104,7 @@ pub use profile::{
 pub use sampler::{
     history, profile, pulse_of, set_app_hibernated, should_emit_pulse, start, start_app, status,
     HostLoadPulse, HostLoadStatus, PressureInput, Role, SamplerOptions, StopHandle,
-    MAX_PULSE_HISTORY,
+    MAX_PULSE_HISTORY, PULSE_HEARTBEAT,
 };
 pub use sensor::{
     Compressor, CompressorDelta, CompressorSegments, CompressorTrend, Cores, CpuUsage, GpuSample,

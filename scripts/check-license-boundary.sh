@@ -32,7 +32,8 @@ if [ -z "$ROOT" ]; then
   ROOT="$(git rev-parse --show-toplevel)"
 fi
 
-PROP_ID="LicenseRef-""Waylode-""Proprietary"
+# Any Waylode proprietary id, including variants such as a -Labs- infix.
+PROP_ID="LicenseRef-""Waylode-""([A-Za-z0-9.]+-)*Proprietary"
 SPDX_KEY="SPDX-""License-""Identifier"
 
 violations=0
@@ -43,12 +44,12 @@ if [ -d "$ROOT/LICENSES" ]; then
     [ -n "$match" ] || continue
     echo "FORBIDDEN proprietary license file: ${match#"$ROOT/"}" >&2
     violations=$((violations + 1))
-  done < <(find "$ROOT/LICENSES" -maxdepth 2 -name "*${PROP_ID}*" 2>/dev/null || true)
+  done < <(find "$ROOT/LICENSES" -maxdepth 2 -type f 2>/dev/null | grep -E "${PROP_ID}[^/]*$" || true)
 fi
 
-# 2. Refuse any file declaring SPDX-License-Identifier with the proprietary ID
-#    (in inline headers or REUSE.toml annotations).
-PATTERN="${SPDX_KEY}[[:space:]]*[:=][[:space:]]*[\"']?[^\"'\n]*${PROP_ID}"
+# 2. Refuse any file declaring the proprietary ID as its license: SPDX headers,
+#    REUSE.toml annotations, and the license field of Cargo.toml or package.json.
+PATTERN="(${SPDX_KEY}|^[[:space:]]*\"?license\"?)[[:space:]]*[:=][[:space:]]*[\"']?[^\"'\n]*${PROP_ID}"
 
 if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   # Check tracked files and untracked non-ignored files.
@@ -75,5 +76,5 @@ if [ "$violations" -gt 0 ]; then
   exit 1
 fi
 
-echo "OK: no ${PROP_ID} annotations or license texts found in public repository."
+echo "OK: no proprietary Waylode license annotations or license texts found in public repository."
 exit 0

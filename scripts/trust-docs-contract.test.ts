@@ -219,7 +219,7 @@ describe("cloud and SSH text", () => {
   });
 
   it("the documented build line names every Cargo.toml bin that does not require the gui feature", () => {
-    // The document lists the four binaries that do not require the `gui` feature.
+    // The document lists every binary that does not require the `gui` feature (five, with `wl`).
     const manifest = read("src-tauri/Cargo.toml");
     const gated = [...manifest.matchAll(/\[\[bin\]\]\s*name = "([^"]+)"(?:(?!\[\[bin\]\])[\s\S])*?required-features = \["gui"\]/g)].map(
       (match) => match[1],

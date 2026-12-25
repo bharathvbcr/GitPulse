@@ -554,7 +554,7 @@ const TWO_LINES: &str =
 /// What zsh 5.9 prints, recorded: on a new size it goes up the rows its prompt and line took at the old one.
 #[test]
 fn a_prompt_that_its_shell_draws_again_is_there_once_after_a_resize() {
-    let start = "before\r\n\x1b]133;A;redraw=1\x07\r\r\x1b[0m\x1b[27m\x1b[24m\x1b[J";
+    let start = "before\r\n\x1b]133;A\x07\r\r\x1b[0m\x1b[27m\x1b[24m\x1b[J";
     let mut t = term(
         120,
         30,
@@ -588,6 +588,124 @@ fn a_prompt_that_its_shell_draws_again_is_there_once_after_a_resize() {
     }
 }
 
+/// Recorded from bash 5.3: it draws the last line of its prompt and all of a text of several lines, which it
+/// clears row by row on its way up.
+#[test]
+fn a_text_of_several_lines_in_bash_is_there_once_after_a_resize() {
+    let first = format!("PLAST% echo 'TYPED {}", "abcdefghi ".repeat(9));
+    let second = "second row ".repeat(8);
+    let text = format!("{first}\r\n\r{second}\r\n\rTAIL'");
+    let mut t = term(
+        120,
+        30,
+        &format!("before\r\n\x1b]133;A\x07\x1b[?2004h{TWO_LINES}{text}"),
+    );
+    let mut rows = 3;
+    for cols in [59, 40, 120] {
+        t.resize(cols, 30);
+        t.feed(format!("\r\x1b[K{}\r{text}", "\r\x1b[A\x1b[K".repeat(rows - 1)).as_bytes());
+        for word in ["before", "PROMPT", "engine", "PLAST", "TYPED", "TAIL"] {
+            assert_eq!(times(&t, word), 1, "{word} at {cols}");
+        }
+        assert_eq!(times(&t, &second), 1, "{cols}");
+        rows = first.len().div_ceil(cols) + second.len().div_ceil(cols) + 1;
+    }
+    assert_eq!(row(&t, 4).0, "TAIL'");
+}
+
+/// Recorded from fish 4.10: it goes up over all of its prompt, whose first line it shortens to the window,
+/// marks it again and clears nothing above the cursor but one row.
+#[test]
+fn a_fish_prompt_is_there_once_after_a_resize() {
+    let modes = "\x1b[?2004l\x1b[?2031l\x1b[>4;0m\x1b>\x1b]0;~\x1b\\\x1b[m\x1b[?2004h\x1b[?2031h\x1b[>4;1m\x1b=";
+    let draw = |info: &str| {
+        format!(
+            "\x1b[K\x1b]133;A;click_events=1\x1b\\{info}\r\nPLAST% \x1b]133;B\x1b\\echo TYPED\x1b[J\r\x1b[17C"
+        )
+    };
+    let info = TWO_LINES.trim_end();
+    let short = "\u{2026}path/of/a/project/folder on branch feature/terminal-engine";
+    let mut t = term(120, 30, &format!("before\r\n\x1b]133;A\x07{}", draw(info)));
+    for (cols, info) in [(59, short), (120, info), (59, short)] {
+        t.resize(cols, 30);
+        t.feed(format!("{modes}\r\r\x1b[A{}", draw(info)).as_bytes());
+        let shown = [row(&t, 0).0, row(&t, 1).0, row(&t, 2).0, row(&t, 3).0];
+        assert_eq!(shown, ["before", info, "PLAST% echo TYPED", ""], "{cols}");
+    }
+}
+
+/// With the prompt at the bottom of a full window the rows above it are in history.
+#[test]
+fn a_prompt_at_the_bottom_of_a_full_window_is_there_once() {
+    let before: String = (0..20).map(|n| format!("line {n}\r\n")).collect();
+    let mut t = term(80, 6, &format!("{before}\x1b]133;A\x07{DRAW}{INFO}% "));
+    for cols in [30, 80, 20] {
+        t.resize(cols, 6);
+        let up = if cols == 20 || cols == 30 { 1 } else { 2 };
+        t.feed(format!("\r\r{}{DRAW}{INFO}% ", "\x1b[A".repeat(up)).as_bytes());
+        assert_eq!(
+            [times(&t, "INFO"), times(&t, "line 19"), times(&t, "line 0")],
+            [1, 1, 1],
+            "{cols}"
+        );
+    }
+}
+
+/// A view that is replaced, by xterm.js or a new pane, gets the screen as output.
+#[test]
+fn a_prompt_brought_back_from_its_output_is_there_once_after_a_resize() {
+    let first = term(80, 10, &format!("before\r\n\x1b]133;A\x07{DRAW}{INFO}% "));
+    let mut t = term(80, 10, "");
+    t.feed(&first.serialize());
+    t.resize(30, 10);
+    t.feed(format!("\r\r\x1b[A{DRAW}{INFO}% ").as_bytes());
+    assert_eq!([times(&t, "before"), times(&t, "INFO")], [1, 1]);
+    // One that runs a command has no prompt to say.
+    let running = term(80, 10, "\x1b]133;A\x07% ls\r\n\x1b]133;C\x07");
+    assert!(!running.serialize().windows(5).any(|at| at == b"]133;"));
+}
+
+/// IND and NEL end the shell's way up in either of their forms, C1 or escape.
+#[test]
+fn both_forms_of_a_line_down_end_the_count_of_old_rows() {
+    for [c1, esc] in [["\u{84}", "\x1bD"], ["\u{85}", "\x1bE"]] {
+        let rows = [c1, esc].map(|down| {
+            let mut t = term(5, 2, "\x1b]133;A\x07\r\n");
+            t.resize(2, 3);
+            t.feed(format!("\x1b[A{down}\n").as_bytes());
+            t.cursor().line
+        });
+        assert_eq!(rows, [2, 2], "{esc:?}");
+    }
+}
+
+/// Only the first moves after a resize count the rows there were.
+#[test]
+fn moves_after_the_shell_has_drawn_or_with_no_prompt_are_plain() {
+    let wide = "abcdefghij".repeat(7);
+    for (start, then) in [
+        ("\x1b]133;A\x07", "x"),
+        ("\x1b]133;A\x07", "\x1b]133;C\x07"),
+        ("\x1b]133;A\x07\x1b]133;C\x07", ""),
+        ("", ""),
+    ] {
+        let mut t = term(80, 10, &format!("{start}{wide}\r\n% "));
+        t.resize(30, 10);
+        t.feed(format!("{then}\r\x1b[A@").as_bytes());
+        assert_eq!(row(&t, 2).0, "@bcdefghij", "{start:?} {then:?}");
+    }
+    // A program on the other screen has no prompt to draw.
+    let mut t = term(80, 10, &format!("\x1b]133;A\x07{wide}\r\n% "));
+    t.resize(30, 10);
+    t.feed(b"\x1b[?1049h\x1b[A@");
+    assert_eq!(row(&t, 2).0.trim_end(), "  @");
+    // Down stays in the rows there were, and a line feed below the last scrolls.
+    let mut t = term(80, 3, &format!("\x1b]133;A\x07{wide}\r\n% "));
+    t.resize(30, 3);
+    t.feed(b"\x1b[99B\n\n\n\n@");
+    assert_eq!(times(&t, "@"), 1);
+}
+
 /// bash draws only the last line of its prompt again, so none of the others may be cut.
 #[test]
 fn a_prompt_that_its_shell_leaves_alone_keeps_its_text_when_it_gets_narrower() {
@@ -616,7 +734,7 @@ fn a_command_ends_the_prompt_and_its_output_is_laid_out_again() {
         let mut t = term(
             120,
             30,
-            &format!("\x1b]133;A;redraw=1\x07% x\r\n{end}{wide}\r\nlast"),
+            &format!("\x1b]133;A\x07% x\r\n{end}{wide}\r\nlast"),
         );
         t.resize(60, 30);
         assert_eq!(times(&t, &wide), 1, "{end:?}");
@@ -631,7 +749,7 @@ fn two_line_prompt(before: &str) -> Terminal {
     term(
         80,
         10,
-        &format!("\x1b]133;A;redraw=1\x07{before}{DRAW}{INFO}% \x1b[K\x1b[?2004h"),
+        &format!("\x1b]133;A\x07{before}{DRAW}{INFO}% \x1b[K\x1b[?2004h"),
     )
 }
 
@@ -655,7 +773,7 @@ fn a_prompt_is_there_once_after_a_drag_and_after_the_screen_was_cleared() {
 }
 
 #[test]
-fn only_the_prompt_is_held_and_not_what_others_printed() {
+fn what_others_printed_around_a_prompt_is_laid_out_anew() {
     let wide = "abcdefghij".repeat(7);
     // Before the prompt, by a hook.
     let mut t = two_line_prompt(&format!("{wide}\r\n"));

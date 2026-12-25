@@ -70,6 +70,15 @@ const LEASE_NET_INTERVAL: Duration = Duration::from_secs(10);
 /// in-memory ring buffer for on-demand Health / popover reads.
 pub const MAX_PULSE_HISTORY: usize = 60;
 
+/// How long an on-screen page may go without a pulse when nothing it displays
+/// changed. The moving wallpaper reads silence as "load unknown" after 10 s
+/// (`PULSE_EXPIRY_MS` in `wallpaperMotion.ts`), so [`should_emit_pulse`] alone
+/// would stop it on exactly the machines that are quiet. The longest silence is
+/// a tick held back just under this long, then one calm sleep, when active work
+/// ends at that tick.
+pub const PULSE_HEARTBEAT: Duration = Duration::from_secs(3);
+const _: () = assert!(PULSE_HEARTBEAT.as_millis() + (CALM_ACTIVE_CADENCE_MS as u128) < 10_000);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SleepMode {
     Normal,
@@ -1029,6 +1038,7 @@ fn disk_severity_bucket(free: Option<u64>, total: Option<u64>) -> u8 {
 /// visibility/pressure state, or governor refusal / notice state relative to
 /// `prev`, so steady-state ticks emit zero redundant `host-load-pulse` IPC
 /// broadcasts while never dropping refusal notices or forced-visibility changes.
+/// The caller still repeats an unchanged pulse every [`PULSE_HEARTBEAT`].
 pub fn should_emit_pulse(prev: Option<&HostLoadPulse>, next: &HostLoadPulse) -> bool {
     let Some(prev) = prev else {
         return true;

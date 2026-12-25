@@ -393,10 +393,31 @@ pub fn status_with_legacy(
     }
 }
 
-/// The Tauri command the diagnostics view reads. Off the GUI thread: it reads
-/// the lock file from disk on every poll.
-#[cfg_attr(feature = "gui", tauri::command(async))]
-pub fn cmd_daemon_status() -> DaemonStatus {
+/// The Tauri command the diagnostics view reads. Off the GUI thread and off
+/// the async runtime's workers: it reads the lock file from disk on every
+/// poll, so the read runs on the blocking pool.
+/// Only the desktop build registers it, and only it has a Tauri runtime.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_daemon_status() -> DaemonStatus {
+    let app_version = env!("CARGO_PKG_VERSION");
+    tauri::async_runtime::spawn_blocking(daemon_status)
+        .await
+        .unwrap_or_else(|error| DaemonStatus {
+            running: false,
+            pid: None,
+            version: None,
+            app_version,
+            mismatch: false,
+            legacy: false,
+            error: Some(format!(
+                "The daemon status read stopped unexpectedly: {error}"
+            )),
+        })
+}
+
+/// What `cmd_daemon_status` answers, read on the calling thread.
+pub fn daemon_status() -> DaemonStatus {
     let app_version = env!("CARGO_PKG_VERSION");
     match default_dirs() {
         dirs if !dirs.is_empty() => {

@@ -36,7 +36,10 @@
     type OperationAction,
     type OperationState,
   } from "../repos/operation";
-  import { AlertTriangle, GitMerge, HelpCircle, Loader2 } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import HelpCircle from "@lucide/svelte/icons/help-circle";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
 
   async function defaultRunBisect(verdict: BisectVerdict): Promise<{ ok: boolean; output?: string; error?: string }> {
     const repoPath = get(repoStore).currentPath;

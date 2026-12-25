@@ -132,7 +132,7 @@ first.
 
 A host with no desktop (a Linux cloud VM or an SSH machine) can run the
 headless `waylode-mcp` and `waylode-hook`. This is a manual procedure: no Linux
-build is published (v0.2.0-beta.2 publishes `.deb` and `.AppImage` desktop installers, not a headless
+build is published (v0.2.0-beta.2, not yet published, has `.deb` and `.AppImage` desktop installers, not a headless
 bundle), `scripts/cloud/setup.sh` does not
 install them, and nothing here is downloadable until the version-locked bundle
 (T-27) and its toolchain probe (T-45) exist. Run these as the user the agent
@@ -142,10 +142,11 @@ sessions run as:
    architecture:
    `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd --bin wl`.
    `--no-default-features` leaves out the desktop (the `gui` feature), so no
-   Tauri, GTK or WebKit is built. `bun run check:headless` compiles all five of them and runs in CI on
+   Tauri, GTK or WebKit is built. `wl` is the headless Waylode CLI (`wl status`,
+   `wl doctor`, `wl worktree`, ...). `bun run check:headless` compiles all five of them and runs in CI on
    Linux. The last end-to-end run was on
    2026-11-28, on an x86_64 Ubuntu 24.04 VM and in an arm64 container, before
-   `waylode-ptyd` joined the check (`specs/004-remote-agents-and-session-posture/research.md`).
+   `waylode-ptyd` and `wl` joined the check (`specs/004-remote-agents-and-session-posture/research.md`).
 2. Put `waylode-mcp` and `waylode-hook` on that user's `PATH`, for example
    `install -m 0755 src-tauri/target/release/waylode-mcp ~/.local/bin/`.
 3. Add the plugin with Claude Code's own commands, again as that user:
@@ -168,6 +169,9 @@ sessions run as:
 An agent must not run `waylode-mcp trust`, and its grant forms refuse inside
 an agent session (`--list` and `--revoke` are not gated: they grant nothing);
 the person runs it. `waylode-mcp --help` lists every form.
+
+To move a set-up host, or rebuild it elsewhere, pack it into one file instead of
+repeating these steps: [Portable environments](PORTABLE_ENVIRONMENTS.md).
 
 ## Where `waylode-mcp` is not provided
 

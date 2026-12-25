@@ -4,7 +4,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { scale } from "svelte/transition";
-  import { X } from "@lucide/svelte";
+  import X from "@lucide/svelte/icons/x";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { cardScale, cardScaleOut } from "../ui/transitions";

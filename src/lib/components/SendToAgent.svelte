@@ -14,7 +14,10 @@
    * again rather than send somewhere the person did not see.
    */
   import { onDestroy, untrack } from "svelte";
-  import { Send, CheckCircle2, AlertCircle, LoaderCircle } from "@lucide/svelte";
+  import Send from "@lucide/svelte/icons/send";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import { getTaskRun, newID, previewAgentMessage, sendAgentMessage, WorkbenchError, type AgentSendPreview, type AttentionSignal } from "../workbench/client";
   import { describeError, describeFailure } from "../ui/copy/describeFailure";
   import { AGENT_NOTE_MAX_CHARS, composeAgentMessage, confirmLabel, describeResume, describeSend, messageProblem, routeTitle, unknownOutcome } from "../workbench/sendToAgent";

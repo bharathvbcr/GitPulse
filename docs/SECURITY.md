@@ -1058,7 +1058,14 @@ The webview operates under a strict CSP configured in `src-tauri/tauri.conf.json
 - `style-src 'self' 'unsafe-inline'` — stylesheets load only from the app itself;
   inline styles are allowed.
   This is the only directive that permits inline content, and it still admits
-  no remote stylesheet.
+  no remote stylesheet. `dangerousDisableAssetCspModification: ["style-src"]`
+  keeps Tauri from adding a nonce for the inline `<style>` blocks of
+  `index.html` to this directive: a nonce makes the webview ignore
+  `'unsafe-inline'`, which in release builds refused every style added at run
+  time (a Mermaid diagram's stylesheet, a mod's CSS) and every inline style of
+  the sandboxed HTML preview, whose `srcdoc` inherits the app's policy.
+  `script-src` is not exempted and stays under Tauri's control
+  (`scripts/dev-port.test.ts` holds both).
 - `font-src 'self' data:`, `base-uri 'none'` and `object-src 'none'` — no remote
   fonts, no `<base>` rewriting of relative URLs, and no plugin embeds.
 - The development policy (`devCsp`) adds only the local Vite server's `http` and

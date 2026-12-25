@@ -56,7 +56,10 @@ describe("ReflogViewer interaction contract", () => {
   it("reloads when HEAD moves in the same repository", () => {
     // A reset from the details pane (or a commit made in the terminal) adds an
     // entry; the list used to reload only on its own row actions.
-    expect(source).toContain("const head = $graphStore.headId;");
+    // Through a strictly-equal derived, so a graphStore publish that left HEAD
+    // where it was does not re-run the comparison.
+    expect(source).toContain("const graphHeadId = $derived($graphStore.headId);");
+    expect(source).toContain("const head = graphHeadId;");
     // Not on the graph's first head after a cold mount: that is a load, not a move.
     expect(source).toContain("if (prev && prev.repo === repo && prev.head && head && prev.head !== head) void load();");
   });

@@ -3,7 +3,9 @@
 Waylode brings Git, code exploration, tasks, and repository insights into one
 local-first desktop workspace with 11 specialized sections across 5 views. This is the index for maintained documentation.
 
-[Download the 0.2.0 beta](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2) ·
+<!-- BEGIN GENERATED: gitpulse-docs-download-link -->
+[Download v0.2.0-beta.1](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) ·
+<!-- END GENERATED: gitpulse-docs-download-link -->
 [Website](https://waylode.vbcr.dev/) · [Project overview](../README.md) ·
 [Release notes](../CHANGELOG.md) · [0.2.0 notes](RELEASE_NOTES_v0.2.0.md)
 
@@ -18,7 +20,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | See what Waylode does, by area | [Features](FEATURES.md) |
 | Look up a view or section in detail | [View reference](VIEW_REFERENCE.md) |
 | Run agents on a task board, with guards and collision warnings | [Agents guide](AGENTS_GUIDE.md) |
-| Compare Waylode with other tools | [Why Waylode](WHY_WAYLODE.md) |
+| Compare Waylode with other tools | [Why Waylode](WHY_WAYLODE.md) · [Parity matrix, with sources](parity/README.md) |
 | Design thesis, trade-offs & stack boundaries | [Philosophy](PHILOSOPHY.md) |
 | Find a command or keyboard shortcut | [Command palette](COMMAND_PALETTE.md) · [Keyboard shortcuts](../wiki/Keyboard%20Shortcuts.md) |
 
@@ -32,6 +34,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Terminal](TERMINAL.md) · [Terminal host](TERMINAL_HOST.md) | Sessions, split panes, search, export, `waylode-ptyd` host & crash survival |
 | [Coverage](COVERAGE.md) | Report formats, generation, missing toolchains, diagnostics |
 | [Cloud, SSH and Remote Control sessions](CLOUD_SESSIONS.md) | What works off-Mac, DevMap setup script, what is unavailable |
+| [Portable environments](PORTABLE_ENVIRONMENTS.md) | Move or rebuild the suite, a repository and its Waylode state on any Linux host, VM or container |
 | [Repository hygiene](REPOSITORY_HYGIENE.md) | Storage scopes, cleanup previews, scheduling |
 | [Logs](LOGS.md) | Plain-text logs, 7-day retention, Diagnostics → Log files |
 | [Load governor](LOAD_GOVERNOR.md) | Admission, build slots, pressure relief, leased-build defaults |

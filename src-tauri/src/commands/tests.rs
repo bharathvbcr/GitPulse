@@ -2619,3 +2619,128 @@ fn a_person_in_the_app_may_ignore_guessed_dependencies() {
         PrRefusalCode::EmptyPlan
     );
 }
+
+/// Where a command's body runs is decided by its signature, not its name: a
+/// plain `#[tauri::command] fn` runs on the GUI main thread, and a sync `fn`
+/// under `#[tauri::command(async)]` runs on an async runtime worker, where
+/// blocking work starves every other command's future. Any command that
+/// spawns a process, touches files or SQLite, waits on the network, a dialog,
+/// a sleep or a lock held across IO is an `async fn` whose work goes through
+/// `off_thread` (or `spawn_blocking` outside `commands/`).
+///
+/// This scans every command in `src/` and holds the sync ones to the list
+/// below, each with why it may stay sync. A new sync command fails here until
+/// it is made `async` or argued onto the list; an entry whose command became
+/// `async` (or went away) fails too, so the list cannot go stale.
+#[test]
+fn every_sync_command_is_in_memory_work_on_an_explicit_list() {
+    const SYNC_ALLOWED: &[(&str, &str, &str)] = &[
+        ("commands/app.rs", "cmd_external_tool_install_cancel", "sets an atomic cancel flag"),
+        ("commands/app.rs", "cmd_tool_capability_refresh", "clears two in-memory caches; neither holds its lock across a probe"),
+        ("commands/conflict.rs", "cmd_preview_conflict", "renders an in-memory document"),
+        ("commands/inspect.rs", "cmd_cancel_read", "signals an in-memory cancel token"),
+        ("commands/inspect.rs", "cmd_detect_language", "maps a path string to a language without reading it"),
+        ("commands/terminals.rs", "cmd_terminal_local_hostnames", "gethostname(2) and an in-memory cache"),
+        ("desktop/accessibility.rs", "cmd_get_accessibility_display", "an AppKit setting read where AppKit wants it, on the main thread; a constant elsewhere"),
+        ("desktop/hibernate.rs", "cmd_main_ready", "in-memory wake state; its only write is the startup-benchmark marker, made only under WAYLODE_STARTUP_READY_FILE"),
+        ("desktop/hibernate.rs", "cmd_idle_memory_status", "reads in-memory hibernation state"),
+        ("desktop/mod.rs", "cmd_take_pending_open", "takes an in-memory value"),
+        ("desktop/mod.rs", "cmd_set_exit_guard_ready", "arms an in-memory gate"),
+        ("desktop/mod.rs", "cmd_exit_app", "records the quit choice and asks the runtime to exit; Keep Awake cleanup runs on its own thread"),
+        ("desktop/mod.rs", "cmd_exit_request_answer", "answers an in-memory quit request"),
+        ("desktop/popover.rs", "cmd_get_status_state", "clones in-memory menu state"),
+        ("host_platform.rs", "cmd_host_platform", "compile-time constants"),
+        ("logging/crash.rs", "cmd_crash_safe_mode_status", "reads an atomic"),
+        ("supervisor.rs", "cmd_degraded_subsystems", "clones an in-memory list"),
+    ];
+
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read src dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    let mut commands = 0usize;
+    let mut sync: Vec<(String, String)> = Vec::new();
+    for path in files {
+        let source = std::fs::read_to_string(&path).expect("read source");
+        let rel = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let lines: Vec<&str> = source.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            let line = line.trim();
+            // `#[cfg_attr(feature = "gui", tauri::command)]`, possibly over
+            // several lines.
+            let gated = line.starts_with("#[cfg_attr(")
+                && lines[at..]
+                    .iter()
+                    .take(6)
+                    .scan(false, |closed, l| {
+                        (!*closed).then(|| {
+                            *closed = l.trim_end().ends_with(")]");
+                            *l
+                        })
+                    })
+                    .any(|l| l.contains("tauri::command"));
+            let is_command = line.starts_with("#[tauri::command") || gated;
+            if !is_command {
+                continue;
+            }
+            // The attribute may span lines; the item is the first `fn` line
+            // after it that is not an attribute, comment or doc line.
+            let Some(signature) = lines[at + 1..].iter().map(|l| l.trim()).find(|l| {
+                !l.starts_with("#[")
+                    && !l.starts_with("//")
+                    && !l.starts_with(')')
+                    && l.contains("fn ")
+            }) else {
+                continue;
+            };
+            let Some(name) = signature.split("fn ").nth(1).and_then(|rest| {
+                rest.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+            }) else {
+                continue;
+            };
+            commands += 1;
+            let before_fn = signature.split("fn ").next().unwrap_or("");
+            if !before_fn.split_whitespace().any(|word| word == "async") {
+                sync.push((rel.clone(), name.to_string()));
+            }
+        }
+    }
+    assert!(
+        commands > 400,
+        "the scan found only {commands} commands; it is not reading the sources"
+    );
+    let unlisted: Vec<String> = sync
+        .iter()
+        .filter(|(file, name)| !SYNC_ALLOWED.iter().any(|(f, n, _)| f == file && n == name))
+        .map(|(file, name)| format!("{file}: {name}"))
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "sync commands run on the GUI thread or an async runtime worker; make these `async fn` \
+         with their work off_thread, or list why they may stay sync: {unlisted:?}"
+    );
+    let stale: Vec<String> = SYNC_ALLOWED
+        .iter()
+        .filter(|(f, n, _)| !sync.iter().any(|(file, name)| file == f && name == n))
+        .map(|(f, n, _)| format!("{f}: {n}"))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "these listed commands are no longer sync commands; take them off the list: {stale:?}"
+    );
+}

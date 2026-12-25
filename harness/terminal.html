@@ -75,6 +75,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       // diagnostics rather than by a silently missing row.
       const report = { spawned: 0, killed: 0, writes: 0, resizes: 0, errors: [], skipped: [] };
       let legacySessions = [];
+      /** Set by a check to answer a new width as a real shell does, in place of the fixture's one line: `(id, cols)`. */
+      let shellAnswers = null;
       /** Every `cmd_terminal_resize`: which session was told which grid, in order. */
       const resizeLog = [];
       /** The grid each session last reported for its next split child (`cmd_terminal_set_split_child_grid`); a cleared one is absent. */
@@ -240,7 +242,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               if (was && was.rows === args.rows && was.cols === args.cols) { showReport(); return null; }
             }
             resizeLog.push({ id: args.sessionId, rows: args.rows, cols: args.cols, t: Math.round(performance.now()) });
-            if (sessions.has(args.sessionId)) void output(args.sessionId, `\r\u001b[2K${sessions.get(args.sessionId)} $ `);
+            if (shellAnswers) shellAnswers(args.sessionId, args.cols);
+            else if (sessions.has(args.sessionId)) void output(args.sessionId, `\r\u001b[2K${sessions.get(args.sessionId)} $ `);
             showReport(); return null;
           case "cmd_terminal_set_split_child_grid":
           {
@@ -2897,11 +2900,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           button("Split terminal right").click(); await wait(500);
           check("split view shows two panes", () => shownPanels().length === 2);
           const mark = resizeLog.length;
-          interfaceStore.setTerminalFontSize(15); await wait(600);
+          // On a busy machine a frame takes most of the usual wait; halves that do not refit still fail.
+          const refitted = async () => { for (let i = 0; i < 100 && !shownPanels().every(fitsHeight); i += 1) await wait(50); };
+          interfaceStore.setTerminalFontSize(15); await wait(600); await refitted();
           const ids = new Set(since(mark).map((row) => row.id));
           check(`a font change refits both halves of a split (told ${[...ids].join(", ") || "nobody"})`, () => ids.size === 2);
           check("both halves fill their boxes at the new size", () => shownPanels().every(fitsHeight));
-          interfaceStore.setTerminalFontSize(12); await wait(500);
+          interfaceStore.setTerminalFontSize(12); await wait(500); await refitted();
           check("both halves fill their boxes again at the old size", () => shownPanels().every(fitsHeight));
           button("Close split view").click(); await wait(400);
         });
@@ -5994,7 +5999,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         try {
           const REPO = "/fixture/Many", ids = Array.from({ length: 8 }, (_, i) => `many-${i + 1}`);
           const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return !!predicate(); };
-          setTerminalSessionLimit(limitBefore + 16);
+          // The sections before leave their terminals open: room for the ones here is counted from those.
+          setTerminalSessionLimit(Math.max(limitBefore, sessions.size) + 16);
           interfaceStore.setTerminalGpu(true);
           ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n`); });
           localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
@@ -6150,6 +6156,107 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         return results;
       }
 
+      /**
+       * A prompt whose shell draws it again on a new width, and a terminal's menu while another page of the app comes up.
+       * With either engine; `promptRepaint.test.ts` and the engine's `behaviour.rs` have the shells one by one.
+       */
+      async function runPromptAndPage() {
+        const { results, check, stopped } = createChecks();
+        const app = document.querySelector("#app");
+        let appRoot = null, rootStyle = null, dockBefore = null;
+        try {
+          const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return !!predicate(); };
+          const { get } = await import("svelte/store");
+          // An earlier block can leave the dock at the side and the page narrow: the pane has to start wider than the prompt.
+          dockBefore = get(interfaceStore).terminalDockPosition;
+          interfaceStore.setTerminalDockPosition("bottom");
+          appRoot = document.querySelector(".h-screen");
+          rootStyle = { maxWidth: appRoot.style.maxWidth, width: appRoot.style.width };
+          appRoot.style.maxWidth = ""; appRoot.style.width = "";
+          const REPO = "/fixture/Prompt", id = "prompt-1";
+          sessions.set(id, REPO); detachedIds.add(id); rings.set(id, "above the prompt\r\n");
+          localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
+            activeId: "t1", order: ["t1"], leaves: { t1: { launcher: "shell", slotIndex: 0, backendSessionId: id } },
+          } }));
+          const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
+          await adoptDetachedSessions();
+          await repoStore.openRepo(REPO);
+          repoStore.setTerminalOpen(true);
+          const pane = () => visible("[data-terminal-session]")[0];
+          const text = () => visible(".xterm-rows > div").map((row) => row.textContent.trimEnd()).join("\n");
+          const joined = () => text().replaceAll("\n", "");
+          await until(() => text().includes("above the prompt"), 8000);
+          check("the engine asked for draws the terminal", () => pane()?.dataset.engine === (rustEngine ? "rust" : "xterm"), () => String(pane()?.dataset.engine));
+
+          // zsh's answer, for a prompt of two lines whose first is longer than the narrow pane.
+          const grid = () => Number(pane().closest("[data-grid]")?.dataset.grid.split("x")[0] ?? pane().querySelector("[data-grid]").dataset.grid.split("x")[0]);
+          const info = `PROMPT ${"~/a/long/path".repeat(5)} END`, typed = "% echo TYPED";
+          const draw = `\x1b[0m\x1b[J${info}\r\n${typed}`;
+          let was = grid();
+          const wide = was, told = [];
+          shellAnswers = (session, cols) => {
+            if (session !== id) return;
+            told.push(cols);
+            void output(id, `\r\r${"\x1b[A".repeat(Math.ceil(info.length / was))}${draw}`);
+            was = cols;
+          };
+          await output(id, `\x1b]133;A\x07${draw}`);
+          await until(() => text().includes("TYPED"), 5000);
+          const seen = [];
+          for (const width of [Math.floor(app.clientWidth * 0.3), Math.floor(app.clientWidth * 0.5), null]) {
+            const before = told.length;
+            app.style.width = width === null ? "" : `${width}px`;
+            await until(() => told.length > before, 5000);
+            await wait(500);
+            seen.push([was, joined().split("PROMPT").length - 1, joined().split("END").length - 1, joined().split("TYPED").length - 1, joined().split("above the prompt").length - 1]);
+          }
+          check("the pane was made narrower than the prompt", () => seen[0][0] < info.length && wide > info.length, () => JSON.stringify([wide, info.length, seen]));
+          check("a prompt that its shell draws again stands there once at every width", () => seen.length === 3 && seen.every(([, ...counts]) => counts.every((count) => count === 1)), () => JSON.stringify({ seen, text: text() }));
+
+          // Tasks, Agents and Fleet hide the repository's page and leave the terminal on it mounted (`App.svelte`).
+          const menu = () => visible('[data-testid="terminal-viewport-context-menu"]').length;
+          const rightClick = () => {
+            const screen = visible(".xterm-screen")[0], { left, top } = screen.getBoundingClientRect();
+            screen.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: left + 20, clientY: top + 8 }));
+          };
+          app.toggleAttribute("data-popover-page", true);
+          const other = Object.assign(document.createElement("div"), { textContent: "Tasks", hidden: true });
+          app.after(other);
+          const showApp = (on) => { app.style.display = on ? "" : "none"; other.hidden = on; };
+          // A menu leaves with an animation, and a web view on a busy machine draws a few frames in a second: these are waited for.
+          const drawn = async () => { for (let frame = 0; frame < 20; frame += 1) await new Promise(requestAnimationFrame); };
+          rightClick();
+          showApp(false);
+          await wait(900);
+          await drawn();
+          const late = menu();
+          showApp(true);
+          await drawn();
+          rightClick();
+          const opened = await until(() => menu() === 1, 5000);
+          await drawn();
+          showApp(false);
+          await drawn();
+          const gone = await until(() => menu() === 0, 3000);
+          showApp(true);
+          await drawn();
+          other.remove();
+          rightClick();
+          const again = await until(() => menu() === 1, 5000);
+          check("a terminal's menu neither opens nor stays once another page is on the screen", () => late === 0 && opened && gone, () => JSON.stringify([late, opened, gone]));
+          check("and opens again on its own page", () => again);
+        } catch (error) {
+          stopped(error);
+        } finally {
+          shellAnswers = null;
+          app.style.width = app.style.display = "";
+          if (appRoot) { appRoot.style.maxWidth = rootStyle.maxWidth; appRoot.style.width = rootStyle.width; }
+          app.removeAttribute("data-popover-page");
+          if (dockBefore) interfaceStore.setTerminalDockPosition(dockBefore);
+        }
+        return results;
+      }
+
       document.querySelector("#checks").onclick = async (event) => { event.currentTarget.disabled = true; await runChecks(); };
       document.querySelector("#stress").onclick = async (event) => { event.currentTarget.disabled = true; await runStress(); };
       document.querySelector("#checks").disabled = false;
@@ -6216,6 +6323,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const manyOnly = await runManyTerminals();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: manyOnly, errors: report.errors, diagnostics: "only=many" }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "prompt") {
+          const promptOnly = await runPromptAndPage();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: promptOnly, errors: report.errors, diagnostics: "only=prompt" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "warm") {
           const warmOnly = await runWarm();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
@@ -6238,9 +6349,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const composer = drain.length && drain.every((row) => row.pass) ? await timed("composer", runComposer) : [];
         const first = composer.length && composer.every((row) => row.pass) ? await timed("first", runFirstCommand) : [];
         const zoom = first.length && first.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
-        const many = rustEngine && zoom.results.length && zoom.results.every((row) => row.pass) ? await timed("many", runManyTerminals) : [];
+        const prompt = zoom.results.length && zoom.results.every((row) => row.pass) ? await timed("prompt", runPromptAndPage) : [];
+        const many = rustEngine && prompt.length && prompt.every((row) => row.pass) ? await timed("many", runManyTerminals) : [];
         const loss = many.length && many.every((row) => row.pass) ? await timed("loss", runEngineLoss) : [];
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...first, ...zoom.results, ...many, ...loss];
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...first, ...zoom.results, ...prompt, ...many, ...loss];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null} (clock moved ${report.calmJumpMs ?? 0} ms); widen ${JSON.stringify(report.widen ?? null)}; section ms ${JSON.stringify(stageMs)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: [...report.errors, ...zoom.errors], diagnostics: `${diagnostics}${zoom.diagnostics ? `; winzoom ${zoom.diagnostics}` : ""}` }));
         await flushProgress();

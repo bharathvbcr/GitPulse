@@ -80,6 +80,16 @@ describe("searchCards", () => {
     expect(describeMatch(ranked)).toContain("in description");
   });
 
+  it("matches every word fully when each word's own description read found the card", async () => {
+    const { mergeCandidates, textMatched } = await import("./taskSearchPlan");
+    const hidden = card({ title: "Unrelated title" }), titled = card({ title: "Segfault on boot" });
+    const page = (items: TaskCard[]) => ({ items, total: items.length, shown: items.length, has_more: false, next_cursor: null });
+    const set = mergeCandidates(null, page([hidden, titled]), { segfault: page([hidden]), kernel: page([hidden]) });
+    const outcome = search([hidden, titled], "segfault kernel", { storeMatched: (id, word) => textMatched(set, id, word) });
+    expect(outcome.relaxed).toBe(false);
+    expect(outcome.cards.map((r) => r.card.title)).toEqual(["Unrelated title"]);
+  });
+
   it("keeps board order under Board order and on ties", () => {
     const a = card({ title: "Fix login" }), b = card({ title: "Fix login" });
     expect(search([a, b], "login").cards.map((r) => r.card.id)).toEqual([a.id, b.id]);

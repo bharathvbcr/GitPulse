@@ -7,7 +7,13 @@
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import { onMount } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { RefreshCw, ShieldCheck, FolderTree, Clock, X, GitBranch, Trash2 } from "@lucide/svelte";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
+  import Clock from "@lucide/svelte/icons/clock";
+  import X from "@lucide/svelte/icons/x";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
   import type { StorageReport } from "../storage/types";
   import type { CacheInventory, HygienePlan, HygieneOutcome } from "../storage/hygiene/types";
   import { DEFAULT_HYGIENE_DEFAULTS, INHERITED_OVERRIDE, RETENTION_CHOICES, ignoreRule, loadHygieneSettings, resolveRetention, reviewDue, saveDefaults, saveOverride, type HygieneDefaults, type RepoHygieneOverride } from "../storage/hygiene/preferences";

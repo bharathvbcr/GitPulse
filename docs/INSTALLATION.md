@@ -2,9 +2,12 @@
 
 [Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Onboarding & permissions](ONBOARDING.md)
 
-Download the Waylode 0.2.0 beta, [`v0.2.0-beta.2`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2).
-It is a GitHub pre-release and the first beta with Windows and Linux installers; `v0.2.0-beta.1` shipped macOS only.
-A beta publishes these installers, named `Waylode_0.2.0-beta.2_<platform>.<ext>`:
+<!-- BEGIN GENERATED: gitpulse-install-release-status -->
+The latest published GitHub pre-release is [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) (macos only). `v0.2.0-beta.2` (adding macos, windows, linux installers) is not yet published on GitHub Releases; see [Releases](https://github.com/bharathvbcr/GitPulse/releases) for current downloads.
+<!-- END GENERATED: gitpulse-install-release-status -->
+
+`v0.2.0-beta.2` is the first beta with Windows and Linux installers; `v0.2.0-beta.1` has macOS files only, named `GitPulse_0.2.0-beta.1_universal`.
+From beta.2, a beta has these installers, named `Waylode_0.2.0-beta.2_<platform>.<ext>`:
 
 | Machine | Download |
 | --- | --- |

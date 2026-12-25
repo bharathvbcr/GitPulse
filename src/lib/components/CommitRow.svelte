@@ -11,22 +11,20 @@
   } from "../ui/timestampStyle";
   import AuthorAvatar from "../authors/AuthorAvatar.svelte";
   import { isKeyboardFocus } from "../dom/focusVisibility";
-  import {
-    GitMerge,
-    GitBranch,
-    Cloud,
-    Tag,
-    Compass,
-    Copy,
-    Check,
-    Plus,
-    Filter,
-    GitCommit,
-    Undo2,
-    Hash,
-    RotateCcw,
-    UnfoldVertical,
-  } from "@lucide/svelte";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import Cloud from "@lucide/svelte/icons/cloud";
+  import Tag from "@lucide/svelte/icons/tag";
+  import Compass from "@lucide/svelte/icons/compass";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Check from "@lucide/svelte/icons/check";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Filter from "@lucide/svelte/icons/filter";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
+  import Undo2 from "@lucide/svelte/icons/undo-2";
+  import Hash from "@lucide/svelte/icons/hash";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import UnfoldVertical from "@lucide/svelte/icons/unfold-vertical";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";

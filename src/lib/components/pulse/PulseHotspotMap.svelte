@@ -8,7 +8,9 @@
   import EmptyState from "../EmptyState.svelte";
   import SettingSegment from "../SettingSegment.svelte";
   import { LAYERS } from "../../ui/layers";
-  import { Flame, FileCode, TriangleAlert } from "@lucide/svelte";
+  import Flame from "@lucide/svelte/icons/flame";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
 
   let {
     topFiles = [],

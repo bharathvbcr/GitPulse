@@ -1,8 +1,8 @@
 # Minimal headless OCI runtime for Waylode remote/container runners.
 #
 # Targets linux/amd64 and linux/arm64 without WebKitGTK, GTK 3, Xvfb, Weston,
-# or tmux. Packages the 11 headless binaries on PATH:
-#   git, wayloded, waylode-mcp, waylode-hook, waylode-ptyd,
+# or tmux. Packages the 12 headless binaries on PATH:
+#   git, wl, wayloded, waylode-mcp, waylode-hook, waylode-ptyd,
 #   devmap, dcstore, dcverify, dcgrep, manvi, manvi-proxy-bridge
 #
 # Build (multi-arch):
@@ -62,12 +62,13 @@ RUN set -eu; \
       --release \
       --no-default-features \
       --target "${RUST_TARGET}" \
+      --bin wl \
       --bin wayloded \
       --bin waylode-mcp \
       --bin waylode-hook \
       --bin waylode-ptyd; \
     mkdir -p /out; \
-    for bin in wayloded waylode-mcp waylode-hook waylode-ptyd; do \
+    for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd; do \
       install -m 0755 "src-tauri/target/${RUST_TARGET}/release/${bin}" "/out/${bin}"; \
     done
 
@@ -157,6 +158,7 @@ RUN apt-get update \
     && mkdir -p /home/waylode/workspace \
     && chown waylode:waylode /home/waylode/workspace
 
+COPY --from=waylode-builder /out/wl /usr/local/bin/wl
 COPY --from=waylode-builder /out/wayloded /usr/local/bin/wayloded
 COPY --from=waylode-builder /out/waylode-mcp /usr/local/bin/waylode-mcp
 COPY --from=waylode-builder /out/waylode-hook /usr/local/bin/waylode-hook

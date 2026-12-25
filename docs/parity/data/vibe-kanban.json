@@ -1,0 +1,506 @@
+{
+  "schema": 1,
+  "id": "vibe-kanban",
+  "name": "Vibe Kanban",
+  "version": "0.1.48 (5 December 2026); community maintained since the company behind it closed",
+  "checked": "2026-12-25",
+  "sources": {
+    "readme": {
+      "kind": "web",
+      "title": "Vibe Kanban README",
+      "url": "https://raw.githubusercontent.com/BloopAI/vibe-kanban/main/README.md",
+      "checked": "2026-12-25"
+    },
+    "licence": {
+      "kind": "web",
+      "title": "Vibe Kanban LICENSE",
+      "url": "https://raw.githubusercontent.com/BloopAI/vibe-kanban/main/LICENSE",
+      "checked": "2026-12-25"
+    },
+    "shutdown": {
+      "kind": "web",
+      "title": "Vibe Kanban shutdown announcement",
+      "url": "https://www.vibekanban.com/blog/shutdown",
+      "checked": "2026-12-25"
+    },
+    "start": {
+      "kind": "web",
+      "title": "Get started (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/getting-started.md",
+      "checked": "2026-12-25"
+    },
+    "index": {
+      "kind": "web",
+      "title": "Vibe Kanban (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/index.md",
+      "checked": "2026-12-25"
+    },
+    "git": {
+      "kind": "web",
+      "title": "Git operations (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/workspaces/git-operations.md",
+      "checked": "2026-12-25"
+    },
+    "manage": {
+      "kind": "web",
+      "title": "Managing workspaces (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/workspaces/managing-workspaces.md",
+      "checked": "2026-12-25"
+    },
+    "create": {
+      "kind": "web",
+      "title": "Creating workspaces (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/workspaces/creating-workspaces.md",
+      "checked": "2026-12-25"
+    },
+    "changes": {
+      "kind": "web",
+      "title": "Changes panel (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/workspaces/changes.md",
+      "checked": "2026-12-25"
+    },
+    "azure": {
+      "kind": "web",
+      "title": "Azure Repos integration (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/integrations/azure-repos-integration.md",
+      "checked": "2026-12-25"
+    },
+    "github": {
+      "kind": "web",
+      "title": "GitHub integration (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/integrations/github-integration.md",
+      "checked": "2026-12-25"
+    },
+    "mcp": {
+      "kind": "web",
+      "title": "Vibe Kanban MCP server (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/integrations/vibe-kanban-mcp-server.md",
+      "checked": "2026-12-25"
+    },
+    "issues": {
+      "kind": "web",
+      "title": "Issue management (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/issue-management.md",
+      "checked": "2026-12-25"
+    },
+    "general": {
+      "kind": "web",
+      "title": "General settings (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/settings/general.md",
+      "checked": "2026-12-25"
+    },
+    "chat": {
+      "kind": "web",
+      "title": "Chat interface (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/workspaces/chat-interface.md",
+      "checked": "2026-12-25"
+    },
+    "review": {
+      "kind": "web",
+      "title": "Reviewing code (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/reviewing-code.md",
+      "checked": "2026-12-25"
+    },
+    "remote": {
+      "kind": "web",
+      "title": "Remote access (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/remote-access.md",
+      "checked": "2026-12-25"
+    },
+    "ui": {
+      "kind": "web",
+      "title": "Interface guide (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/workspaces/interface.md",
+      "checked": "2026-12-25"
+    },
+    "browser": {
+      "kind": "web",
+      "title": "Browser testing (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/browser-testing.md",
+      "checked": "2026-12-25"
+    },
+    "bar": {
+      "kind": "web",
+      "title": "Command bar (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/workspaces/command-bar.md",
+      "checked": "2026-12-25"
+    },
+    "selfhost": {
+      "kind": "web",
+      "title": "Self-hosting overview (Vibe Kanban docs)",
+      "url": "https://www.vibekanban.com/docs/self-hosting/overview.md",
+      "checked": "2026-12-25"
+    },
+    "cli": {
+      "kind": "web",
+      "title": "Vibe Kanban source: npx launcher",
+      "url": "https://raw.githubusercontent.com/BloopAI/vibe-kanban/main/npx-cli/src/cli.ts",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "unverified"
+    },
+    "git.interactive_rebase": {
+      "status": "unverified",
+      "note": "The docs describe rebasing a whole branch onto its target, not editing individual commits."
+    },
+    "git.conflict_editor": {
+      "status": "partial",
+      "note": "Lists the conflicting files and hands them to an external editor.",
+      "quote": "Resolve conflicts in your editor",
+      "sources": [
+        "git"
+      ]
+    },
+    "git.undo": {
+      "status": "unverified"
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "Creating a workspace makes a worktree and deleting it removes the worktree.",
+      "quote": "Vibe Kanban creates a git worktree - a separate working directory with its own branch",
+      "sources": [
+        "create",
+        "manage"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "unverified"
+    },
+    "git.blame_history": {
+      "status": "unverified"
+    },
+    "git.submodules_lfs": {
+      "status": "unverified"
+    },
+    "graph.lanes": {
+      "status": "unverified"
+    },
+    "graph.search": {
+      "status": "unverified"
+    },
+    "graph.actions": {
+      "status": "unverified"
+    },
+    "graph.compare": {
+      "status": "unverified"
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "Opens a pull request from the Git panel or command bar.",
+      "quote": "Create PRs directly from your workspace",
+      "sources": [
+        "git"
+      ]
+    },
+    "pr.review": {
+      "status": "partial",
+      "note": "Shows submitted GitHub review comments in the diff; submitting a review from the app was not found.",
+      "quote": "Comments from the PR appear inline with the diff",
+      "sources": [
+        "changes"
+      ]
+    },
+    "pr.checks": {
+      "status": "unverified",
+      "note": "The docs mention a pull request status badge, not check results."
+    },
+    "pr.merge": {
+      "status": "unverified",
+      "note": "Merging the workspace branch locally is documented; merging the pull request itself from the app is not clear."
+    },
+    "pr.hosts": {
+      "status": "yes",
+      "note": "GitHub and Azure Repos.",
+      "quote": "Vibe Kanban integrates with Azure Repos to let you create pull requests",
+      "sources": [
+        "azure",
+        "github"
+      ]
+    },
+    "agents.parallel": {
+      "status": "yes",
+      "note": "Several workspaces run at once and are listed in the sidebar.",
+      "quote": "which lets you run multiple coding agents in parallel",
+      "sources": [
+        "start"
+      ]
+    },
+    "agents.isolation": {
+      "status": "yes",
+      "note": "Every workspace gets its own worktree and branch.",
+      "quote": "This keeps your changes isolated from your main codebase",
+      "sources": [
+        "create"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "yes",
+      "note": "Runs Claude Code, Codex, Gemini CLI, GitHub Copilot, Amp, Cursor and others.",
+      "quote": "Claude Code, Codex, Gemini CLI, GitHub Copilot, Amp, Cursor, OpenCode, Droid",
+      "sources": [
+        "readme"
+      ]
+    },
+    "agents.messaging": {
+      "status": "yes",
+      "note": "An agent connected to the local MCP server can run a prompt in another existing session.",
+      "quote": "Run a coding-agent prompt inside an existing session",
+      "sources": [
+        "mcp"
+      ]
+    },
+    "agents.collision": {
+      "status": "unverified"
+    },
+    "agents.board": {
+      "status": "yes",
+      "note": "Workspaces start from issues on a kanban board, which needs a self-hosted server since 0.1.47.",
+      "quote": "they become the prompt your coding agent receives when you create a workspace",
+      "sources": [
+        "issues",
+        "selfhost"
+      ]
+    },
+    "agents.cloud": {
+      "status": "partial",
+      "note": "The app can run on a server that the user supplies; the vendor hosts nothing.",
+      "quote": "Vibe Kanban runs on a remote server (VPS, cloud instance, etc.)",
+      "sources": [
+        "general"
+      ]
+    },
+    "agents.load": {
+      "status": "unverified"
+    },
+    "agents.batch_land": {
+      "status": "unverified"
+    },
+    "chat.timeline": {
+      "status": "yes",
+      "note": "Commands, searches and file changes appear as items in the chat.",
+      "quote": "The chat shows file modification summaries",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.approvals": {
+      "status": "yes",
+      "note": "Approval cards appear in the chat; agents may be set to run without them.",
+      "quote": "When the agent needs approval, you'll see an approval card in the chat",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.steer": {
+      "status": "yes",
+      "note": "A follow-up message can be queued while the agent runs.",
+      "quote": "you can queue a follow-up message instead of waiting for it to finish",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.resume": {
+      "status": "yes",
+      "note": "Sessions are kept with their history, and an archived workspace can be continued.",
+      "quote": "Your conversation history, sessions, notes, and worktree files all remain intact",
+      "sources": [
+        "manage"
+      ]
+    },
+    "chat.attachments": {
+      "status": "yes",
+      "note": "Images can be dropped into the chat.",
+      "quote": "You can attach images to your messages",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.rewind": {
+      "status": "yes",
+      "note": "Editing an earlier message restarts the conversation from there; restoring files was not found.",
+      "quote": "The conversation continues from that point",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.model": {
+      "status": "yes",
+      "note": "The agent configuration, including model and effort, is chosen when a workspace is created.",
+      "quote": "Choose your coding agent configuration (e.g. model, effort level, plan mode)",
+      "sources": [
+        "start"
+      ]
+    },
+    "chat.diff": {
+      "status": "yes",
+      "note": "Inline comments on the diff are sent to the agent.",
+      "quote": "The agent sees all inline comments as context and works through them",
+      "sources": [
+        "review"
+      ]
+    },
+    "chat.remote": {
+      "status": "yes",
+      "note": "Works from a phone or another device through a server and relay that the user hosts.",
+      "quote": "allows you to access a host instance of Vibe Kanban from another device, like your mobile phone",
+      "sources": [
+        "remote"
+      ]
+    },
+    "terminal.builtin": {
+      "status": "yes",
+      "note": "The details sidebar has a terminal for the workspace.",
+      "quote": "The expandable terminal lets you run commands directly in your workspace",
+      "sources": [
+        "ui"
+      ]
+    },
+    "terminal.splits": {
+      "status": "unverified"
+    },
+    "terminal.persist": {
+      "status": "unverified",
+      "note": "The docs say the terminal persists when panels are toggled, not after quitting."
+    },
+    "terminal.browser": {
+      "status": "yes",
+      "note": "A built-in browser previews the dev server.",
+      "quote": "The built-in preview browser lets you test your application",
+      "sources": [
+        "browser"
+      ]
+    },
+    "code.graph": {
+      "status": "unverified"
+    },
+    "code.search": {
+      "status": "unverified"
+    },
+    "code.editor": {
+      "status": "unverified",
+      "note": "The docs describe opening files in an external editor."
+    },
+    "code.mcp_server": {
+      "status": "yes",
+      "note": "A local MCP server exposes workspaces, sessions and repositories; issue tools need a self-hosted server.",
+      "quote": "Vibe Kanban exposes a local MCP (Model Context Protocol) server",
+      "sources": [
+        "mcp"
+      ]
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "unverified"
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "Cmd or Ctrl+K opens a searchable command bar.",
+      "quote": "Use the search field to filter commands across all pages",
+      "sources": [
+        "bar"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "partial",
+      "note": "Only the shortcut that sends a message can be chosen.",
+      "quote": "Choose the keyboard shortcut to send messages in the chat input",
+      "sources": [
+        "general"
+      ]
+    },
+    "a11y.vision": {
+      "status": "unverified",
+      "note": "The settings page lists light and dark themes only."
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "The npx launcher runs builds for Intel and Apple silicon Macs.",
+      "quote": "platform === \"darwin\" && arch === \"arm64\") return \"macos-arm64\"",
+      "sources": [
+        "cli"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "The npx launcher runs builds for x64 and ARM64 Windows.",
+      "quote": "platform === \"win32\" && arch === \"x64\") return \"windows-x64\"",
+      "sources": [
+        "cli"
+      ]
+    },
+    "platform.linux": {
+      "status": "yes",
+      "note": "The npx launcher runs builds for x64 and ARM64 Linux.",
+      "quote": "platform === \"linux\" && arch === \"x64\") return \"linux-x64\"",
+      "sources": [
+        "cli"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "unverified"
+    },
+    "platform.import": {
+      "status": "unverified"
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "The announcement says that it lives on as an open-source project, and no charge applies.",
+      "quote": "The Vibe Kanban project will live on, open source and community maintained",
+      "sources": [
+        "shutdown"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "yes",
+      "note": "The Apache 2.0 licence grants free use, which includes private and commercial work.",
+      "quote": "worldwide, non-exclusive, no-charge, royalty-free, irrevocable",
+      "sources": [
+        "licence"
+      ]
+    },
+    "licence.no_account": {
+      "status": "yes",
+      "note": "Local use needs no account.",
+      "quote": "Everything runs on your machine, with no account needed",
+      "sources": [
+        "index"
+      ]
+    },
+    "licence.open_source": {
+      "status": "yes",
+      "note": "Apache 2.0 licence.",
+      "quote": "Apache License Version 2.0, January 2004",
+      "sources": [
+        "licence"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "yes",
+      "note": "A switch in General settings turns telemetry on or off.",
+      "quote": "Enable or disable telemetry data collection to help improve Vibe Kanban",
+      "sources": [
+        "general"
+      ]
+    }
+  }
+}

@@ -5,7 +5,10 @@
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { bounded } from "../workbench/taskActions";
   import { DEFAULT_PRIORITY, PRIORITY_LABELS } from "../workbench/taskPriority";
-  import { ChevronDown, ChevronUp, Clipboard, X } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import X from "@lucide/svelte/icons/x";
   import { copyText } from "../desktop/clipboard";
   import TaskAgentPanel from "./TaskAgentPanel.svelte";
   import NativeNotificationSettings from "./NativeNotificationSettings.svelte";

@@ -23,6 +23,30 @@ const setup = path.join(root, "scripts/cloud/setup.sh");
 const tmps: string[] = [];
 afterAll(() => tmps.forEach((d) => rmSync(d, { recursive: true, force: true })));
 
+/**
+ * Whether `pid` has exited. A killed process stays a zombie until its new
+ * parent reaps it, and `kill(pid, 0)` succeeds on a zombie: under an init that
+ * reaps slowly (a container's PID 1 can take a second) a child that was killed
+ * read as alive. A zombie runs nothing, so it counts as exited.
+ */
+function exited(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return true;
+  }
+  try {
+    // /proc/<pid>/stat: "pid (comm) S ...", where comm may itself hold spaces or ")".
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z");
+  } catch {
+    return false;
+  }
+}
+
+/** As root, setup.sh installs into the system layout under DEVMAP_SYSROOT, not under HOME. */
+const asRoot = process.getuid?.() === 0;
+
 function sandbox() {
   const dir = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-"));
   tmps.push(dir);
@@ -158,7 +182,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
     const r = s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", DEVMAP_BUILD_TIMEOUT: "1" });
     expect(context(r.stdout)).toMatch(/TIMED OUT after 1s/);
     const pid = Number(readFileSync(pidFile, "utf8").trim());
-    expect(() => process.kill(pid, 0)).toThrow();
+    expect(exited(pid), `child ${pid} still running`).toBe(true);
   });
 
   it("is registered as the SessionStart hook and keeps the attribution block", () => {
@@ -514,8 +538,10 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const s = sandbox();
     const log = path.join(s.dir, "cargo.log");
     s.stub("cargo", `echo "$*" >> "${log}"\nexit 1`);
-    const binDir = path.join(s.home, ".local/bin");
-    const legacyState = path.join(s.home, ".local/share/gitpulse-devmap");
+    // The layout setup.sh picks for this user: the system one as root.
+    const base = asRoot ? path.join(s.dir, "sysroot/usr/local") : path.join(s.home, ".local");
+    const binDir = path.join(base, "bin");
+    const legacyState = path.join(base, "share/gitpulse-devmap");
     mkdirSync(binDir, { recursive: true });
     mkdirSync(legacyState, { recursive: true });
     writeFileSync(path.join(binDir, "devmap"), '#!/bin/bash\necho "devmap 9.9.9"\n');
@@ -583,7 +609,11 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   const lastLine = (out: string) => out.trim().split("\n").at(-1) ?? "";
 
   it("keeps its exit-0 contract with no HOME at all", () => {
-    const r = spawnSync("/bin/bash", [setup, "--from-source"], { encoding: "utf8", timeout: 60_000, env: { PATH: "/usr/bin:/bin" } });
+    // DEVMAP_SYSROOT only matters as root, where HOME is not used: it keeps
+    // the run off this host's real /usr/local, whose devmap would answer.
+    const sysroot = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-"));
+    tmps.push(sysroot);
+    const r = spawnSync("/bin/bash", [setup, "--from-source"], { encoding: "utf8", timeout: 60_000, env: { PATH: "/usr/bin:/bin", DEVMAP_SYSROOT: sysroot } });
     expect(r.status).toBe(0);
     expect(r.stderr).not.toMatch(/unbound variable/);
     expect(lastLine(r.stdout)).toMatch(/^devmap: UNAVAILABLE/);
@@ -642,7 +672,8 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     s.stub("cargo", `sleep 30 &\necho $! > "${pidFile}"\nwait`);
     const r = s.run(setup, ["--from-source"], { DEVMAP_INSTALL_TIMEOUT: "1" });
     expect(lastLine(r.stdout)).toMatch(/timed out after 1s/);
-    expect(() => process.kill(Number(readFileSync(pidFile, "utf8").trim()), 0)).toThrow();
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(exited(pid), `child ${pid} still running`).toBe(true);
   });
 
   it("the devcontainer setup calls the same installer", () => {
@@ -893,7 +924,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(existsSync(path.join(badBin, "wayloded"))).toBe(false);
   });
 
-  it("bootstrap.sh --from-source builds all 10 headless binaries including manvi-proxy-bridge", () => {
+  it("bootstrap.sh --from-source builds all 11 headless binaries including wl and manvi-proxy-bridge", () => {
     const s = sandbox();
     const cargoLog = path.join(s.dir, "cargo.log");
     const goLog = path.join(s.dir, "go.log");
@@ -927,6 +958,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     });
     expect(res.status, res.stderr).toBe(0);
     for (const bin of [
+      "wl",
       "wayloded",
       "waylode-mcp",
       "waylode-hook",
@@ -1016,6 +1048,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     }
     for (const bin of [
       "git",
+      "/usr/local/bin/wl",
       "wayloded",
       "waylode-mcp",
       "waylode-hook",

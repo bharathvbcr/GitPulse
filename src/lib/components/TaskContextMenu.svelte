@@ -3,7 +3,23 @@
 
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Archive, ArrowLeft, Bot, Calendar, Check, CircleDot, Clipboard, Copy, Hash, Minus, Plus, Sparkles, SquareCheck, SquarePen, Tag, Trash2, User } from "@lucide/svelte";
+  import Archive from "@lucide/svelte/icons/archive";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import Bot from "@lucide/svelte/icons/bot";
+  import Calendar from "@lucide/svelte/icons/calendar";
+  import Check from "@lucide/svelte/icons/check";
+  import CircleDot from "@lucide/svelte/icons/circle-dot";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Hash from "@lucide/svelte/icons/hash";
+  import Minus from "@lucide/svelte/icons/minus";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import SquareCheck from "@lucide/svelte/icons/square-check";
+  import SquarePen from "@lucide/svelte/icons/square-pen";
+  import Tag from "@lucide/svelte/icons/tag";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import User from "@lucide/svelte/icons/user";
   import { portal } from "../dom/portal";
   import { popover, popoverExit } from "../ui/popover";
   import { cycleFocus } from "../ui/focusTrap";

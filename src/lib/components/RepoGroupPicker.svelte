@@ -3,7 +3,10 @@
 
 <script lang="ts">
   import { onMount } from "svelte";
-  import { ArrowLeft, Folder, FolderPlus, FolderTree } from "@lucide/svelte";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import Folder from "@lucide/svelte/icons/folder";
+  import FolderPlus from "@lucide/svelte/icons/folder-plus";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
 
   /**
    * The tab menu's group page, reached from its "Add to group ›" or

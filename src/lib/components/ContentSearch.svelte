@@ -35,7 +35,8 @@
    * comes back states what it covers — a capped, cut, timed-out or cancelled
    * answer says "partial" and why, never just a count.
    */
-  import { Search, X } from "@lucide/svelte";
+  import Search from "@lucide/svelte/icons/search";
+  import X from "@lucide/svelte/icons/x";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";

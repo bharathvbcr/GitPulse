@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   bumpReleaseVersion,
   main,
@@ -173,6 +173,18 @@ describe("bump-release-version", () => {
     expect(runVersionCheck({ sources: defaultSources(dir), tag: "v0.4.0-beta.2" }).ok).toBe(true);
   });
 
+  it("moves the release the host bootstrap installs by default, but not for a nightly", async () => {
+    const dir = await scratchRepo("bootstrap", "0.4.0-beta.1");
+    await mkdir(path.join(dir, "scripts", "cloud"), { recursive: true });
+    const files = ["bootstrap.sh", "cloud-init.yaml"].map((name) => path.join(dir, "scripts", "cloud", name));
+    const line = (tag: string) => `      WAYLODE_VERSION="\${WAYLODE_VERSION:-${tag}}"\n`;
+    for (const file of files) await writeFile(file, line("v0.4.0-beta.1"));
+    expect(bumpReleaseVersion({ root: dir, nightly: "20260917" }).ok).toBe(true);
+    for (const file of files) expect(await readFile(file, "utf8")).toBe(line("v0.4.0-beta.1"));
+    expect(bumpReleaseVersion({ root: dir, version: "0.5.0" }).ok).toBe(true);
+    for (const file of files) expect(await readFile(file, "utf8")).toBe(line("v0.5.0"));
+  });
+
   it("bumps beta -> stable, removing wix.version while preserving upgradeCode and restoring bundle.targets = 'all'", async () => {
     const dir = await scratchRepo("beta-to-stable", "0.4.0-beta.2");
     const result = bumpReleaseVersion({
@@ -299,21 +311,24 @@ describe("bump-release-version", () => {
     expect(after.replace(/\r\n/g, "")).not.toContain("\n");
   });
 
-  // A read-only mode bit does not stop a write on Windows, so the failure this
-  // test needs cannot be made there.
-  it.skipIf(process.platform === "win32")("rolls back all earlier edits and cleans up temp files if a later write fails", async () => {
+  it("rolls back all earlier edits and cleans up temp files if a later write fails", async () => {
     const dir = await scratchRepo("rollback", "0.4.0-beta.1");
     const pkgBefore = await readFile(path.join(dir, "package.json"), "utf8");
     const tauriBefore = await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8");
-    // Make a later plugin manifest directory read-only so writing its temp file fails mid-bump.
+    // Make a later plugin manifest's write fail mid-bump. A read-only directory
+    // does not do it: root ignores mode bits, so under a root CI container or
+    // dev container the write succeeded and nothing threw. Instead pin the
+    // clock so the temp-file name `writeAtomic` picks is known, and put a
+    // directory there: writing a file onto a directory fails for every user.
     const targetPlugin = path.join(dir, "plugins", "waylode", ".cursor-plugin", "plugin.json");
-    const parentDir = path.dirname(targetPlugin);
-    const { chmod, readdir } = await import("node:fs/promises");
-    await chmod(parentDir, 0o555);
+    const now = Date.now();
+    await mkdir(`${targetPlugin}.tmp.${process.pid}.${now}`);
+    const { readdir } = await import("node:fs/promises");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     try {
-      expect(() => bumpReleaseVersion({ root: dir, version: "0.4.0" })).toThrow();
+      expect(() => bumpReleaseVersion({ root: dir, version: "0.4.0" })).toThrow(/EISDIR|EEXIST|EPERM/);
     } finally {
-      await chmod(parentDir, 0o755);
+      clock.mockRestore();
     }
     expect(await readFile(path.join(dir, "package.json"), "utf8")).toBe(pkgBefore);
     expect(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8")).toBe(tauriBefore);

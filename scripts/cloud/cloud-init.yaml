@@ -43,7 +43,7 @@ write_files:
       # Usage:
       #   scripts/cloud/bootstrap.sh [options]
       #     --bin-dir <dir>          Install directory (default: /usr/local/bin as root, else $HOME/.local/bin)
-      #     --waylode-version <tag>  Waylode release tag (default: $WAYLODE_VERSION or v0.1.0)
+      #     --waylode-version <tag>  Waylode release tag (default: $WAYLODE_VERSION, else this release)
       #     --devmap-version <ref>   DevCouncil git ref for --from-source (default: pinned sidecar-pins.json rev)
       #     --manvi-version <ref>    Manvi git ref for --from-source (default: pinned sidecar-pins.json rev)
       #     --gpg-key <path>         Release GPG public key for verifying Waylode_<version>_SHA256SUMS.txt.asc
@@ -57,7 +57,7 @@ write_files:
 
       FROM_SOURCE="${WAYLODE_FROM_SOURCE:-0}"
       BIN_DIR="${WAYLODE_BIN_DIR:-}"
-      WAYLODE_VERSION="${WAYLODE_VERSION:-v0.1.0}"
+      WAYLODE_VERSION="${WAYLODE_VERSION:-v0.2.0-beta.2}"
       DEVMAP_VERSION="${DEVMAP_VERSION:-5fd773d26878ca71e8493432c83a47a1442cd144}"
       MANVI_VERSION="${MANVI_VERSION:-c6741bf443d3006a2109d697c9448183a3b979a1}"
       WAYLODE_RELEASE_BASE="${WAYLODE_RELEASE_BASE:-https://github.com/bharathvbcr/GitPulse/releases/download}"
@@ -280,12 +280,13 @@ write_files:
             --locked \
             --release \
             --no-default-features \
+            --bin wl \
             --target-dir "$TMP_DIR/target-waylode" \
             --bin wayloded \
             --bin waylode-mcp \
             --bin waylode-hook \
             --bin waylode-ptyd
-          for bin in wayloded waylode-mcp waylode-hook waylode-ptyd; do
+          for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd; do
             install -m 0755 "$TMP_DIR/target-waylode/release/${bin}" "$BIN_DIR/${bin}"
           done
         fi

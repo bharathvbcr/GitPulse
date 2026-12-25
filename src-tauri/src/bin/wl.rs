@@ -28,6 +28,7 @@ SUBCOMMANDS:\n\
     pr <sync|list|cluster|plan|execute>      Orchestrate PR refs, AST dedup, dry-run plans, and landing\n\
     provenance <commit|hydrate> [options]    Inspect commit verification/attribution or hydrate trailer notes\n\
     landed <commit> [--base <ref>] [--json]  Check whether a commit's work has landed on the base branch\n\
+    workspace <export|import|rebind|...>     Move task, ledger, terminal and index state offline\n\
     best-of-n <list|compare>                 List and compare Best-of-N races via daemon\n\
     daemon --serve-stdio|--listen [--repo <path>]  Run Waylode as a headless workspace daemon\n\
 \n\
