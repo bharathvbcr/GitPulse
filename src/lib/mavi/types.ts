@@ -284,6 +284,14 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+/** A usage limit the agent reported and has not got past yet. */
+export interface UsageLimit {
+  /** `rate_limit_info.rateLimitType`: `five_hour`, `seven_day`, …; null when not named. */
+  readonly type: string | null;
+  /** When it resets (Unix ms); null when the agent did not say. */
+  readonly resetsAt: number | null;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -295,6 +303,11 @@ export interface ThreadState {
   agentVersion: string | null;
   /** The agent's one-line account of what it is doing now. */
   activity: string | null;
+  /** The agent is compacting its context: it writes nothing until that is done. */
+  compacting: boolean;
+  usageLimit: UsageLimit | null;
+  /** When the host received the turn now running (Unix ms); null between turns or when unknown. */
+  turnStartedAt: number | null;
   /** Cumulative cost the agent last reported. */
   costUsd: number;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */

@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { applyLine, emptyThread } from "./reduce";
-import { elapsed, progressHeadline, PROGRESS_ROWS, threadProgress } from "./progress";
+import { elapsed, progressHeadline, PROGRESS_ROWS, threadProgress, turnWait } from "./progress";
 
 const T0 = 1_795_890_000_000;
 
@@ -87,5 +87,74 @@ describe("elapsed", () => {
     expect(elapsed(T0, T0 + 185_000)).toBe("3m 05s");
     expect(elapsed(T0, T0 + 3_720_000)).toBe("1h 02m");
     expect(elapsed(T0 + 5_000, T0)).toBe("0s");
+  });
+});
+
+describe("turnWait", () => {
+  const status = (value: string | null) => JSON.stringify({ type: "system", subtype: "status", status: value });
+  const said = (parent: string | null = null) =>
+    JSON.stringify({ type: "assistant", parent_tool_use_id: parent, message: { id: "m", content: [{ type: "text", text: "hi" }] } });
+  const limit = (info: Record<string, unknown>) => JSON.stringify({ type: "rate_limit_event", rate_limit_info: info });
+
+  function turn() {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }), 1, T0);
+    return state;
+  }
+
+  it("times the turn from when it was sent, and stops when it ends", () => {
+    const state = turn();
+    expect(turnWait(state, T0 + 65_000)).toEqual({ label: "Working…", timer: "1m 05s", held: false, limited: false });
+    applyLine(state, JSON.stringify({ type: "system", subtype: "task_summary", detail: "Reading files" }));
+    expect(turnWait(state, T0).label).toBe("Reading files");
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success" }));
+    expect(turnWait(state, T0 + 65_000).timer).toBe("");
+  });
+
+  it("says the agent is compacting until that ends or it writes again", () => {
+    const compacting = { label: "Compacting the conversation…", held: true, limited: false };
+    const state = turn();
+    applyLine(state, status("compacting"));
+    expect(turnWait(state, T0)).toMatchObject(compacting);
+    // A request, or a subagent at work, is not the end of it.
+    applyLine(state, status("requesting"));
+    applyLine(state, said("task-1"));
+    expect(turnWait(state, T0)).toMatchObject(compacting);
+    applyLine(state, status(null));
+    expect(turnWait(state, T0)).toMatchObject({ label: "Working…", held: false });
+
+    for (const end of [said(), JSON.stringify({ type: "system", subtype: "compact_boundary" })]) {
+      applyLine(state, status("compacting"));
+      applyLine(state, end);
+      expect(state.compacting).toBe(false);
+    }
+  });
+
+  it("counts down to a usage limit's reset, which Claude Code sends in Unix seconds", () => {
+    const state = turn();
+    const resetsAt = T0 + 125_000;
+    applyLine(state, limit({ status: "rejected", resetsAt: resetsAt / 1000, rateLimitType: "five_hour" }));
+    expect(turnWait(state, T0)).toEqual({
+      label: "Waiting: the 5-hour usage limit was reached",
+      timer: "resets in 2m 05s",
+      held: true,
+      limited: true,
+    });
+    const at = new Date(resetsAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "warn", text: `The agent hit its 5-hour usage limit. It resets ${at}.` });
+    // Past its reset it holds nothing.
+    expect(turnWait(state, resetsAt)).toMatchObject({ label: "Working…", limited: false });
+    applyLine(state, said());
+    expect(state.usageLimit).toBeNull();
+  });
+
+  it("promises no time for a limit that names none, and drops it once a request is allowed", () => {
+    const state = turn();
+    applyLine(state, limit({ status: "rejected", rateLimitType: "some_new_limit" }));
+    expect(turnWait(state, T0)).toEqual({ label: "Waiting: the usage limit was reached", timer: "", held: true, limited: true });
+    expect(state.items.at(-1)).toMatchObject({ text: "The agent hit its usage limit." });
+    applyLine(state, limit({ status: "allowed_warning" }));
+    expect(state.usageLimit).toBeNull();
+    expect(state.items).toHaveLength(2);
   });
 });

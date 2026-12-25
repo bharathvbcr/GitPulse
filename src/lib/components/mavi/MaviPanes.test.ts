@@ -11,7 +11,7 @@ import { render } from "svelte/server";
 import MaviView from "./MaviView.svelte";
 import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
 import { maviStore } from "../../mavi/store.svelte";
-import { emptyThread } from "../../mavi/reduce";
+import { applyLine, emptyThread } from "../../mavi/reduce";
 import type { ThreadRecord } from "../../mavi/threads";
 import type { MaviSummary } from "../../mavi/types";
 
@@ -87,6 +87,31 @@ describe("a pane's errors", () => {
     const html = render(MaviView).body;
     expect(html).toMatch(/data-testid="mavi-pane-error"[\s\S]*?The agent has ended\.[\s\S]*?aria-label="Dismiss"/);
     expect(html).not.toContain('data-testid="mavi-replay-error"');
+  });
+});
+
+describe("a turn that waits", () => {
+  it("says so beside a running call, and how long the call has run", () => {
+    const thread = emptyThread();
+    const at = Date.now() - 65_000;
+    applyLine(thread, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }), 1, at);
+    applyLine(
+      thread,
+      JSON.stringify({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: "make" } }] } }),
+      2,
+      at,
+    );
+    maviStore.timelines = { a: thread };
+    maviStore.summaries = { "mavi-a": { ...live("mavi-a"), phase: "working" } };
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+    let html = render(MaviView).body;
+    expect(html).not.toContain('data-testid="mavi-working"');
+    expect(html).toMatch(/Bash: make<\/span>[\s\S]{0,80}>1m 0\ds</);
+
+    applyLine(thread, JSON.stringify({ type: "system", subtype: "status", status: "compacting" }));
+    html = render(MaviView).body;
+    expect(html).toMatch(/data-testid="mavi-working"[\s\S]*?Compacting the conversation…[\s\S]*?aria-hidden="true">1m 0\ds</);
   });
 });
 

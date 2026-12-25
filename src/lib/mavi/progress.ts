@@ -14,6 +14,7 @@
  * reload. A row with no known start (an older host) shows no time rather
  * than a wrong one.
  */
+import { limitName } from "./reduce";
 import type { ThreadState } from "./types";
 
 export type RunningKind = "subagent" | "background";
@@ -96,4 +97,27 @@ export function elapsed(since: number | null, now: number): string {
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
   return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+export interface TurnWait {
+  readonly label: string;
+  /** The turn's running time, or the time left until a usage limit resets; "" when unknown. */
+  readonly timer: string;
+  /** Not the agent's own work: a compaction or a usage limit, said even beside a running call. */
+  readonly held: boolean;
+  readonly limited: boolean;
+}
+
+/** What the working chip says about the turn now running. A limit whose reset has passed is over. */
+export function turnWait(
+  state: Pick<ThreadState, "activity" | "compacting" | "usageLimit" | "turnStartedAt">,
+  now: number,
+): TurnWait {
+  const limit = state.usageLimit;
+  if (limit && (limit.resetsAt === null || limit.resetsAt > now)) {
+    const label = `Waiting: the ${limitName(limit.type)}usage limit was reached`;
+    return { label, timer: limit.resetsAt === null ? "" : `resets in ${elapsed(now, limit.resetsAt)}`, held: true, limited: true };
+  }
+  const label = state.compacting ? "Compacting the conversation…" : (state.activity ?? "Working…");
+  return { label, timer: elapsed(state.turnStartedAt, now), held: state.compacting, limited: false };
 }
