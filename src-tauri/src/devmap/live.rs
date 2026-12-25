@@ -670,13 +670,26 @@ fn run_probe(repo_path: &str, id: u64, answer: &mpsc::Sender<CliStatus>) {
     // The ask may have stopped waiting; the result is in the slot either way.
     let _ = answer.send(status);
     if follow_up {
-        let outcome = start_refresh(repo_path, false);
+        let outcome = follow_up_refresh(repo_path);
         log::info!(
             target: "devmap",
             "seeded worktree {repo_path}: index refresh {:?} after its status probe answered",
             outcome.decision
         );
     }
+}
+
+/// [`start_refresh`] for a caller nobody hears the answer of. A build that
+/// finished meanwhile stays parked for the ask that started it, which is how
+/// the app learns to read the index again.
+fn follow_up_refresh(repo_path: &str) -> LiveRefreshOutcome {
+    live_refresh_uncollected(
+        repo_path,
+        false,
+        Instant::now(),
+        LiveBuildRun::Detached,
+        crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
+    )
 }
 
 /// Has the running probe of `repo_path` ask the gate again once it has
@@ -1574,6 +1587,18 @@ fn live_refresh_gated(
             live_wait(repo_path, now).map(|(remaining, _)| duration_ms(remaining));
         return finished;
     }
+    live_refresh_uncollected(repo_path, repo_changed, now, run, edits_refresh)
+}
+
+/// [`live_refresh_gated`] past the collecting: an outcome that is parked for
+/// `repo_path` stays parked.
+fn live_refresh_uncollected(
+    repo_path: &str,
+    repo_changed: bool,
+    now: Instant,
+    run: LiveBuildRun,
+    edits_refresh: bool,
+) -> LiveRefreshOutcome {
     // Held from the first question to the last answer: the probe and the build
     // are one operation per repository, so a concurrent caller is turned away
     // here rather than running a status child of its own and then, if it
@@ -3602,6 +3627,39 @@ exit 2
         assert!(
             crate::test_support::wait_until(Duration::from_secs(30), || ran.exists()),
             "the seeded worktree was never built"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_follow_up_refresh_leaves_a_finished_build_for_the_ask_that_started_it() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository("#!/bin/sh\nexit 2\n");
+        bound.set_status(cli::available_status(
+            r#"{"is_fresh":true,"schema_outdated":false}"#,
+        ));
+        let path = repo.path().to_string_lossy().into_owned();
+        park_finished_build(
+            &path,
+            LiveRefreshOutcome {
+                reason: Some("the build another ask started".into()),
+                ..skip_deferred_outcome(UNEXAMINED, String::new())
+            },
+        );
+
+        let followed = follow_up_refresh(&path);
+        assert_ne!(
+            followed.reason.as_deref(),
+            Some("the build another ask started")
+        );
+        let collected = start_refresh(&path, false);
+        assert_eq!(
+            collected.reason.as_deref(),
+            Some("the build another ask started")
         );
     }
 
