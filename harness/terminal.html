@@ -4087,6 +4087,25 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           pushOutput(ptyB, "\u001b]7501;clear\u0007");
           await wait(120);
 
+          // Focus moved into the other pane by keyboard: the pane becomes the active one, and keeps that focus.
+          const paneBox = (id) => visible(`[role="tabpanel"][data-pane-id="${id}"]`)[0];
+          const besideTerminal = [...paneBox(tabA).querySelectorAll('[data-testid="terminal-split-pane-header"] button')].find((el) => el.getClientRects().length);
+          if (!besideTerminal) throw new Error(`Missing header button on ${tabA}`);
+          besideTerminal.focus();
+          await waitFor(() => paneBox(tabA)?.getAttribute("data-split-active") === "true");
+          await wait(120);
+          check("C3: focus moved to a control of the other pane activates the pane and stays on the control", () => document.activeElement === besideTerminal);
+          const outside = document.getElementById(`terminal-tab-${tabA}`);
+          outside.focus();
+          pushOutput(findSessionEntry(get(terminalSessions), tabA)?.sessionId, "\u001b]0;a new title\u0007");
+          await waitFor(() => (outside.textContent ?? "").includes("a new title"));
+          await wait(120);
+          check("C3: a new title from the active pane does not pull focus into its terminal", () => outside.textContent.includes("a new title") && document.activeElement === outside);
+          document.getElementById(`terminal-tab-${tabB}`).click();
+          await waitFor(() => paneBox(tabB)?.getAttribute("data-split-active") === "true");
+          await wait(120);
+          check("C4: selecting a pane from the tab strip still focuses its terminal", () => paneBox(tabB).contains(document.activeElement) && document.activeElement.classList.contains("xterm-helper-textarea"));
+
           const pinBtn = visible(`[role="tabpanel"][data-pane-id="${tabB}"] [data-testid="terminal-split-pin-btn"]`)[0];
           if (!pinBtn) throw new Error(`Missing split pin button on ${tabB}`);
           pinBtn.click();

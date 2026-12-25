@@ -71,6 +71,23 @@ describe("split broadcast input", () => {
   });
 });
 
+describe("focus moving into another split pane", () => {
+  it("shows the pane without taking that focus to its terminal", () => {
+    const panel = read("TerminalPanel.svelte");
+    expect(panel).toContain("if (activeId !== tab.id) selectTab(tab.id, false, true);");
+    expect(panel).toContain("arrivedByFocus={() => focusArrivalId === tab.id}");
+    // Any other way of selecting a tab focuses its terminal, as does a later reveal of this one.
+    expect(between(panel, "function selectTab(", "zoomedPaneId = null")).toContain("focusArrivalId = byFocus ? id : null;");
+    expect(between(panel, "const revealedId = $derived", "settleExplorerFocus();\n    });"))
+      .toMatch(/revealTab\(id\);\s*focusArrivalId = null;/);
+    const reveal = between(read("TerminalSession.svelte"), "export function reveal(", "export async function openFind");
+    const kept = reveal.indexOf("else if (untrack(() => arrivedByFocus?.()) || isTypingBesideTerminal(document.activeElement, container?.closest(\"[data-pane-id]\"))) return;");
+    // The bypass prompt's safer answer still comes first; the find box and the terminal come after.
+    expect(kept).toBeGreaterThan(reveal.indexOf("if (awaitingAcknowledgement)"));
+    expect(kept).toBeLessThan(reveal.indexOf("findInput?.focus()"));
+  });
+});
+
 describe("task board card reads", () => {
   it("lets only the newest verdict, lineage and readiness reads draw", () => {
     const board = read("TaskBoard.svelte");

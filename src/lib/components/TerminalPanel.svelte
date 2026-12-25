@@ -2087,6 +2087,8 @@
       : "New browser session — a local dev server's page";
   }
   let focusTabStrip = false;
+  /** The tab selected by focus moving into its pane, until its reveal has run. */
+  let focusArrivalId: string | null = null;
   const tabExtras = $derived.by(() => {
     const extras: Record<string, { status?: string; unread?: boolean; agentDetail?: string; groupLabel?: string }> = {};
     for (const tab of tabState.tabs) {
@@ -3276,8 +3278,9 @@
     tabState = activateTab(tabState, id);
   }
 
-  function selectTab(id: string, keepStripFocus = false) {
+  function selectTab(id: string, keepStripFocus = false, byFocus = false) {
     focusTabStrip = keepStripFocus;
+    focusArrivalId = byFocus ? id : null;
     if (zoomedPaneId && zoomedPaneId !== id) zoomedPaneId = null;
     tabState = activateTab(tabState, id);
     const updatedGroups = recordGroupActivePane(splitGroups, id);
@@ -4506,11 +4509,13 @@
     void tick().then(() => {
       paneRevealPending = false;
       if (!visible || mode !== "shell" || activeId !== id) {
+        if (focusArrivalId === id) focusArrivalId = null;
         settleExplorerFocus();
         return;
       }
       // Looked up once the tab has mounted, outside the effect's tracking.
       revealTab(id);
+      focusArrivalId = null;
       if (focusTabStrip) tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
       // Opening the Explorer with the reveal: the rail, not the pane, ends with focus.
       settleExplorerFocus();
@@ -8055,7 +8060,7 @@
             class:hidden={!isVisiblePane && !warming.has(tab.id)}
             class:invisible={!isVisiblePane && warming.has(tab.id)}
             inert={!isVisiblePane && warming.has(tab.id)}
-            onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id); }}
+            onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id, false, true); }}
             onpointerdown={() => { if (splitRoot && activeId !== tab.id) selectTab(tab.id); }}
             ondragover={(event) => {
               if (draggedTabId) {
@@ -8468,6 +8473,7 @@
               onInsertInNewShell={(cmd, sub) => void insertCommandInNewSplitShell(tab.id, cmd, sub)}
               onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
               onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
+              arrivedByFocus={() => focusArrivalId === tab.id}
               revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
               confirmCloseSelf={() => confirmClose(tab.id)}
               title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}

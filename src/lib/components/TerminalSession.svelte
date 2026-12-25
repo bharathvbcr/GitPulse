@@ -355,7 +355,7 @@
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
   import { foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
-  import { isEditingElsewhere } from "../keyboard/terminalFocus";
+  import { isEditingElsewhere, isTypingBesideTerminal } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
@@ -553,6 +553,7 @@
     onInsertInNewShell,
     onAgentStatus,
     onPtyInput,
+    arrivedByFocus,
     initialCommand,
     insertCommand,
     broadcasting = false,
@@ -647,6 +648,8 @@
     onRevealDirectory?: (dirPath: string) => void;
     /** Optional broadcast hook fired when the user types into this PTY. */
     onPtyInput?: (data: string, binary: boolean) => void;
+    /** Whether this tab is being shown because focus moved into its pane: showing it then leaves focus there. */
+    arrivedByFocus?: () => boolean;
     /** Opens a read-only Markdown/text snippet inside a split `TerminalFilePane` beside this terminal. */
     onOpenSnippetSplit?: (title: string, content: string) => boolean;
     /** Sends a reference or formatted failing-command payload to the active/paired agent session. */
@@ -3178,6 +3181,9 @@
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.
     if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });
+    // Focus the reader put on one of this pane's controls, or on a text field in it, stays there.
+    // Asked untracked: an effect calls this, and following the panel's tab here would take focus again on every new title.
+    else if (untrack(() => arrivedByFocus?.()) || isTypingBesideTerminal(document.activeElement, container?.closest("[data-pane-id]"))) return;
     else if (findOpen) findInput?.focus();
     else term?.focus();
   }
