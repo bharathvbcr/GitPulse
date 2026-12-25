@@ -4,6 +4,11 @@
 //! Runs the corpus `src/lib/diff/diffParityFixtures.test.ts` writes, so the
 //! native diff engine and the TypeScript one give the same answers.
 
+/// The test home, set up before `main`: the crate can link the app library,
+/// whose stores would otherwise be the real profile.
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
 use std::sync::Arc;
 
 use serde_json::{json, Value};
