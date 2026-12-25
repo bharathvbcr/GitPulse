@@ -1279,6 +1279,44 @@ impl HostClient {
         self.call(Request::DetachAll, CALL_DEADLINE)
     }
 
+    /// Detaches the sessions shown in the app window labelled `window`, and no
+    /// others. Returns the ones the host detached. The host knows nothing of
+    /// windows, so each is an ordinary `Detach`.
+    pub fn detach_window(&self, window: &str) -> Vec<String> {
+        let mut shown = Vec::new();
+        for (id, proxy) in lock(&self.inner.proxies).iter_mut() {
+            // One waiting to be shown again would be handed to the dead view.
+            if (proxy.viewed || proxy.reattach_pending)
+                && proxy.output.current().is_in_window(window)
+            {
+                proxy.viewed = false;
+                proxy.reattach_pending = false;
+                shown.push(id.clone());
+            }
+        }
+        if shown.is_empty() || !self.inner.is_live_or_socket_present() {
+            return Vec::new();
+        }
+        let mut detached = Vec::with_capacity(shown.len());
+        for session in shown {
+            let request = Request::Detach {
+                session: session.clone(),
+            };
+            match self.call(request, CALL_DEADLINE) {
+                Ok(true) => detached.push(session),
+                // It had already ended.
+                Ok(false) => {}
+                // A host that does not answer one will not answer the next, and
+                // the caller is the main thread: one deadline, not one each.
+                Err(error) => {
+                    log::warn!(target: "terminal", "the terminal host could not be told a window closed: {error}");
+                    break;
+                }
+            }
+        }
+        detached
+    }
+
     /// Hands a detached session to `output`. The ring's replay is the first
     /// thing the host sends it, so the slot is switched before the request.
     pub fn attach(
@@ -1289,7 +1327,7 @@ impl HostClient {
         output: OutputSink,
     ) -> Result<TerminalSpawned, String> {
         let conn = self.conn()?;
-        let slot = {
+        let (slot, previous) = {
             let mut proxies = lock(&self.inner.proxies);
             let proxy = proxies
                 .get_mut(session)
@@ -1299,10 +1337,12 @@ impl HostClient {
             }
             proxy.viewed = true;
             proxy.reattach_pending = false;
-            proxy.output.clone()
+            // With `viewed`, so `detach_window` never reads one view's flag
+            // and another's window.
+            let previous = proxy.output.current();
+            proxy.output.replace(output);
+            (proxy.output.clone(), previous)
         };
-        let previous = slot.current();
-        slot.replace(output);
         self.inner
             .orchestration
             .reset_parser_for_attach_replay(session, rows, cols);
@@ -1337,17 +1377,23 @@ impl HostClient {
         output: OutputSink,
     ) -> Option<TerminalSpawned> {
         let conn = self.conn().ok()?;
-        let (session, slot, was_viewed, was_pending) = {
+        let (session, slot, previous, was_viewed, was_pending) = {
             let mut proxies = lock(&self.inner.proxies);
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
             let was_viewed = std::mem::replace(&mut proxy.viewed, true);
             let was_pending = std::mem::take(&mut proxy.reattach_pending);
-            (id.clone(), proxy.output.clone(), was_viewed, was_pending)
+            let previous = proxy.output.current();
+            proxy.output.replace(output);
+            (
+                id.clone(),
+                proxy.output.clone(),
+                previous,
+                was_viewed,
+                was_pending,
+            )
         };
-        let previous = slot.current();
-        slot.replace(output);
         self.inner
             .orchestration
             .reset_parser_for_attach_replay(&session, rows, cols);

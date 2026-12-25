@@ -388,6 +388,72 @@ describe("isolation a reload would otherwise forget", () => {
   });
 });
 
+describe("a popout that closes or reloads lets its sessions go", () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("lists the released sessions, and none twice", async () => {
+    const { bindDetachedSessions, SESSIONS_DETACHED_EVENT } = await import("./detachedSessions");
+    const registry = createSessionRegistry();
+    const { bus } = fakeBus();
+    let listings = [row({ id: "term-before" })];
+    const deps = {
+      invoke: async <T,>(cmd: string) => (cmd === "cmd_terminal_sessions" ? listings : null) as T,
+      bus,
+      registry,
+      confirm: async () => true,
+    };
+    expect(await adoptDetachedSessions(deps)).toBe(1);
+
+    let fire = () => {};
+    let unlistened = false;
+    const errors: unknown[] = [];
+    const unlisten = await bindDetachedSessions(
+      async (event, handler) => {
+        expect(event).toBe(SESSIONS_DETACHED_EVENT);
+        fire = handler;
+        return () => { unlistened = true; };
+      },
+      (error) => errors.push(error),
+      deps,
+    );
+    listings = [
+      row({ id: "term-before" }),
+      row({ id: "term-popout" }),
+      row({ id: "term-shown", detached: false }),
+    ];
+    fire();
+    await flush();
+    expect(get(registry).map((r) => r.sessionId)).toEqual(["term-before", "term-popout"]);
+    expect(errors).toEqual([]);
+    unlisten();
+    expect(unlistened).toBe(true);
+  });
+
+  it("tries a failed listing again, and reports one that keeps failing", async () => {
+    const { bindDetachedSessions } = await import("./detachedSessions");
+    const { retryListing } = await import("./retryListing");
+    const { bus } = fakeBus();
+    let fire = () => {};
+    let tries = 0;
+    const errors: unknown[] = [];
+    await bindDetachedSessions(
+      async (_event, handler) => { fire = handler; return () => {}; },
+      (error) => errors.push(error),
+      {
+        invoke: async () => { tries += 1; throw new Error("host busy"); },
+        bus,
+        registry: createSessionRegistry(),
+        confirm: async () => true,
+      },
+      (attempt) => retryListing(attempt, { delays: [0], sleep: async () => {} }),
+    );
+    fire();
+    await flush();
+    expect(tries).toBe(2);
+    expect(errors.map(String)).toEqual(["Error: host busy"]);
+  });
+});
+
 describe("protection a reload would otherwise forget", () => {
   it("is read from the host listing, and the listing's absence of it clears it", async () => {
     const { protectedSessions } = await import("./protection");

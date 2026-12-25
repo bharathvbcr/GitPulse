@@ -5468,6 +5468,45 @@ pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
     live.len()
 }
 
+/// A window other than the main one closed, or its page is being replaced: the
+/// sessions shown in it stop waiting on it and can be shown elsewhere; sessions
+/// in other windows are untouched and none is stopped. Returns the ids detached.
+/// Which window shows a session is its sink's ([`OutputSink::in_window`]).
+pub fn detach_window_sessions(state: &TerminalSessions, window: &str) -> Vec<String> {
+    #[cfg(unix)]
+    let detached = state.host.detach_window(window);
+    #[cfg(not(unix))]
+    let detached = engine_detach_window(&state.engine, window);
+    if !detached.is_empty() {
+        state.session_ledger().record_lifecycle(
+            "window_detach",
+            serde_json::json!({ "label": window, "session_ids": detached }),
+        );
+    }
+    detached
+}
+
+#[cfg(any(not(unix), test))]
+fn engine_detach_window(engine: &Engine, window: &str) -> Vec<String> {
+    let shown: Vec<(String, Arc<OutputFlow>, Arc<Mutex<ring::Ring>>)> = engine
+        .lock_sessions()
+        .iter()
+        .filter(|(_, session)| {
+            !session.dead.load(Ordering::Acquire)
+                && !session.flow.is_detached()
+                && session.output.current().is_in_window(window)
+        })
+        .map(|(id, session)| (id.clone(), session.flow.clone(), session.ring.clone()))
+        .collect();
+    shown
+        .into_iter()
+        .map(|(id, flow, ring)| {
+            let_go(&flow, &ring);
+            id
+        })
+        .collect()
+}
+
 /// The view holding a session is gone: its reader stops waiting on that view's
 /// credit, and the ring marks where unseen output begins.
 ///
@@ -13191,6 +13230,44 @@ mod tests {
         assert_eq!(entry_rows.load(Ordering::Acquire), 40);
         assert_eq!(entry_cols.load(Ordering::Acquire), 120);
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
+    }
+
+    /// A closing popout lets go of the sessions it shows, whichever window
+    /// showed them first, and of nothing shown in another window.
+    #[cfg(unix)]
+    #[test]
+    fn a_window_detaches_only_the_sessions_it_shows() {
+        const POPOUT: &str = "waylode-popout-terminal-1";
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let engine = &state.test_engine;
+        let moved = spawn_script(&state, dir.path(), "sleep 300".into()).id;
+        let other = spawn_script(&state, dir.path(), "sleep 300".into()).id;
+        let show = |id: &str, window: &str| {
+            super::engine_attach_session(engine, id, 24, 80, discard().in_window(window))
+        };
+        for (id, window) in [(&moved, "main"), (&other, "main")] {
+            assert!(super::engine_detach_session(engine, id).unwrap());
+            show(id, window).unwrap();
+        }
+        assert!(super::engine_detach_window(engine, POPOUT).is_empty());
+
+        assert!(super::engine_detach_session(engine, &moved).unwrap());
+        show(&moved, POPOUT).unwrap();
+        assert!(show(&moved, "main").is_err(), "the popout still shows it");
+        assert_eq!(
+            super::engine_detach_window(engine, POPOUT),
+            [moved.as_str()]
+        );
+        assert!(
+            super::engine_detach_window(engine, POPOUT).is_empty(),
+            "already let go"
+        );
+        show(&moved, "main").unwrap();
+        assert!(show(&other, "main").is_err(), "the main window kept it");
+        for id in [&moved, &other] {
+            kill_session(&state, id, KillOrigin::Unspecified).unwrap();
+        }
     }
 
     /// The virtualenv interpreter is the one program GitPulse executes that

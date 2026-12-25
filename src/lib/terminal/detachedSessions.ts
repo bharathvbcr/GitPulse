@@ -37,9 +37,13 @@ import { enqueueTaskTerminal } from "./taskLaunches";
 import { LAUNCHERS, launcherLabel, type LauncherKind } from "./tabs";
 import { askConfirm } from "../stores/modalStore";
 import { replaceProtection } from "./protection";
+import { retryListing } from "./retryListing";
 
 import { DETACHED_STATUS, ENDING_STATUS } from "./sessionStatus";
 export { DETACHED_STATUS, ENDING_STATUS };
+
+/** `desktop::SESSIONS_DETACHED_EVENT`: a popout closed or reloaded and let its sessions go. */
+export const SESSIONS_DETACHED_EVENT = "gitpulse-terminal-sessions-detached";
 
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 type Confirm = (options: { title: string; message: string; confirmLabel: string; destructive: boolean }) => Promise<boolean>;
@@ -389,4 +393,20 @@ export async function adoptDetachedSessions(deps: {
     if (!deps.registry || deps.registry === terminalSessions) adoptionFailedStore.set(true);
     throw error;
   }
+}
+
+/**
+ * Adopts again each time a popout that closed or reloaded let its sessions go,
+ * so they are listed without waiting for this page to reload. A listing that
+ * keeps failing goes to `onError`.
+ */
+export function bindDetachedSessions(
+  listen: (event: string, handler: () => void) => Promise<() => void>,
+  onError: (error: unknown) => void,
+  deps: Parameters<typeof adoptDetachedSessions>[0] = {},
+  retry: typeof retryListing = retryListing,
+): Promise<() => void> {
+  return listen(SESSIONS_DETACHED_EVENT, () => {
+    void retry(() => adoptDetachedSessions(deps)).catch(onError);
+  });
 }

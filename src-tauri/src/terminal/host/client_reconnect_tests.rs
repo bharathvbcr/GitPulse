@@ -523,6 +523,40 @@ fn a_tab_that_detaches_is_not_reattached() {
     client.disconnect();
 }
 
+/// A popout closed or reloaded while its session waits to be shown again: the
+/// wait ends with it, or the session is handed to a view that is gone.
+#[test]
+fn a_window_that_goes_while_its_session_waits_is_not_shown_it_again() {
+    const POPOUT: &str = "waylode-popout-terminal-1";
+    let host = RefusingHost::start(&["term-popout", "term-main"]);
+    let client = host.app_showing(&[]);
+    for (session, window) in [("term-popout", POPOUT), ("term-main", "main")] {
+        client
+            .attach(session, 24, 80, nowhere().in_window(window))
+            .unwrap();
+    }
+    host.told.clear();
+    // Sessions are taken over in listing order, so this comes after the popout's.
+    let main_redrawn = format!("term-main: {REATTACHED_NOTICE}");
+    host.refuse("size term-popout", usize::MAX);
+    host.drop_connections();
+    host.told.wait_for(&main_redrawn);
+    assert!(!client.is_attached("term-popout"), "it waits");
+
+    assert_eq!(client.detach_window(POPOUT), ["term-popout"]);
+    assert!(client.detach_window(POPOUT).is_empty(), "already let go");
+
+    host.refuse("size term-popout", 0);
+    host.told.clear();
+    host.drop_connections();
+    host.told.wait_for(&main_redrawn);
+    assert_eq!(host.told.count("attach term-popout"), 0);
+    client
+        .attach("term-popout", 24, 80, nowhere().in_window("main"))
+        .unwrap();
+    client.disconnect();
+}
+
 /// Skipped output keeps the shape every host and app already speaks.
 #[test]
 fn a_loss_names_its_kind_only_when_it_has_one() {
