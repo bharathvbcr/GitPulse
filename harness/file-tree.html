@@ -25,7 +25,8 @@ addEventListener("error", event => errors.push(event.message));
 addEventListener("unhandledrejection", event => errors.push(String(event.reason)));
 const root = "/fixture/GitPulse";
 let listing = ["README.md", "docs/guide.md", "src/app.ts", "src/lib/a.ts", "src/lib/b.ts"];
-const unexpected = [], deletes = [], indexCalls = [], discards = [], writes = [], moves = [];
+let cannotStash = false;
+const unexpected = [], deletes = [], indexCalls = [], discards = [], batchDiscards = [], writes = [], moves = [];
 let moveFails = false;
 let listFails = false;
 // A command parked here answers only when `release` is called, so a check can
@@ -50,6 +51,8 @@ mockIPC((cmd, args) => {
     case "cmd_list_repo_files": if (listFails) throw new Error("listing refused by fixture"); if (holding.has(cmd)) return park(cmd).then(() => listing); return listing;
     case "cmd_get_status": return statuses;
     case "cmd_stage_file": case "cmd_unstage_file": indexCalls.push({ cmd, ...args }); return guarded;
+    case "cmd_preview_discard": return { checkout: root, files: cannotStash ? [] : [{ path: args.filePath, kind: "modified", token: "seen-1" }], left: cannotStash ? [{ path: args.filePath, reason: "it has staged changes too" }] : [] };
+    case "cmd_discard_changes_batch": batchDiscards.push(args); return { policy: null, output: { discarded: args.files.length, new_files: 0, stash_message: "discarded by the fixture", stash_oid: "c".repeat(40), holds_staged: false, remaining: [] } };
     case "cmd_discard_changes": discards.push(args); return guarded;
     case "cmd_create_file": writes.push(args); if (holding.has(cmd)) return park(cmd).then(() => guarded); if (args.filePath === "hidden-on-disk.ts") throw { code: "already_exists", message: "'hidden-on-disk.ts' already exists", path: args.filePath }; return guarded;
     case "cmd_move_path": moves.push(args); if (holding.has(cmd)) return park(cmd).then(() => guarded); if (moveFails) throw new Error("move refused by fixture"); return guarded;
@@ -227,15 +230,25 @@ const press = async (target, key, init = {}) => { target.dispatchEvent(new Keybo
   menuItem("Discard changes…").click();
   await until(() => get(promptState), "discard confirmation");
   const discardAsk = get(promptState).options;
-  check("Discard changes asks first, naming the file and that it cannot be undone", () => discardAsk.title === "Discard changes" && discardAsk.message.includes("src/app.ts") && /cannot be undone/.test(discardAsk.message));
-  check("and nothing is discarded while it waits", () => discards.length === 0);
+  check("Discard changes asks first, naming the file and that it is saved to the Stash list", () => discardAsk.title === "Discard changes" && discardAsk.message.includes("src/app.ts") && /saved as one stash entry/.test(discardAsk.message) && !/cannot be undone/.test(discardAsk.message));
+  check("and nothing is discarded while it waits", () => batchDiscards.length === 0 && discards.length === 0);
   completePrompt(false); await wait(150);
-  check("cancelling discards nothing", () => discards.length === 0);
+  check("cancelling discards nothing", () => batchDiscards.length === 0 && discards.length === 0);
   await openMenuFor("src/app.ts");
   menuItem("Discard changes…").click();
   await until(() => get(promptState), "second discard confirmation"); completePrompt(true);
-  await until(() => discards.length === 1, "discard sent");
-  check("confirming discards that file, once", () => discards[0].filePath === "src/app.ts" && discards[0].repoPath === root);
+  await until(() => batchDiscards.length === 1, "discard sent");
+  check("confirming discards that file as it was shown, once", () => batchDiscards[0].repoPath === root && JSON.stringify(batchDiscards[0].files) === JSON.stringify([{ path: "src/app.ts", token: "seen-1" }]) && discards.length === 0);
+  cannotStash = true;
+  await openMenuFor("src/app.ts");
+  menuItem("Discard changes…").click();
+  await until(() => get(promptState), "unsaved discard confirmation");
+  const unsavedAsk = get(promptState).options;
+  check("a file Git cannot stash is asked about too, saying why and that it cannot be undone", () => unsavedAsk.message.includes("src/app.ts") && /cannot be undone/.test(unsavedAsk.message) && unsavedAsk.message.includes("it has staged changes too"));
+  completePrompt(true);
+  await until(() => discards.length === 1, "unsaved discard sent");
+  check("and confirming discards that file, once", () => discards[0].filePath === "src/app.ts" && discards[0].repoPath === root && batchDiscards.length === 1);
+  cannotStash = false;
 
   // --- creating files and folders ------------------------------------------
   host.querySelector('[aria-label="New file in repository root"]').click();
