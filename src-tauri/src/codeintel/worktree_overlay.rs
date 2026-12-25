@@ -25,7 +25,9 @@
 
 use crate::devmap::init::ensure_dir_excluded;
 use crate::engine::cow_clone::reflink_copy_file;
-use crate::engine::git_cli::{git_captured, validate_repo};
+use crate::engine::git_cli::{
+    git_captured, git_captured_inner, read_batch_answers, validate_repo, BatchObject,
+};
 use crate::engine::process::BoundedRun;
 use crate::ipc_error::CommandError;
 use devmap_query::WorktreeOverlay;
@@ -1050,12 +1052,12 @@ impl CsrDigestLookup {
 /// Maps diff-touched 1-based line ranges to overlapping indexed symbols using
 /// [`devmap_extract::model::LineIndex`]. Returns `None` when the file has no
 /// non-file indexed symbols so the caller can fall back to whole-file attribution.
-fn hunk_overlapping_symbol_names(
+fn hunk_overlapping_symbols<'r>(
     file_text: &str,
-    rows: &[devmap_store::StoredSymbol],
+    rows: &'r [devmap_store::StoredSymbol],
     ranges: &[dc_regress::change::ChangedRange],
-) -> Option<Vec<String>> {
-    let non_file_rows: Vec<&devmap_store::StoredSymbol> = rows
+) -> Option<Vec<&'r devmap_store::StoredSymbol>> {
+    let mut non_file_rows: Vec<&devmap_store::StoredSymbol> = rows
         .iter()
         .filter(|r| !r.kind.eq_ignore_ascii_case("file"))
         .collect();
@@ -1063,25 +1065,276 @@ fn hunk_overlapping_symbol_names(
         return None;
     }
     let line_index = devmap_extract::model::LineIndex::new(file_text);
-    let mut names = Vec::new();
-    for r in non_file_rows {
+    non_file_rows.retain(|r| {
         let span = devmap_extract::model::Span {
             start_byte: r.span_start,
             end_byte: r.span_end,
         };
         let (start_line, raw_end) = line_index.line_range(&span);
         let end_line = raw_end.max(start_line);
-        let overlaps = ranges
+        ranges
             .iter()
-            .any(|cr| cr.start_line <= end_line && start_line <= cr.end_line);
-        if overlaps {
-            if r.qualified_name != r.name {
-                names.push(r.qualified_name.clone());
-            }
-            names.push(r.name.clone());
-        }
+            .any(|cr| cr.start_line <= end_line && start_line <= cr.end_line)
+    });
+    Some(non_file_rows)
+}
+
+/// The names a symbol row can have in the call graph.
+fn graph_names(row: &devmap_store::StoredSymbol) -> Vec<String> {
+    let mut names = Vec::with_capacity(2);
+    if row.qualified_name != row.name {
+        names.push(row.qualified_name.clone());
     }
-    Some(names)
+    names.push(row.name.clone());
+    names
+}
+
+/// Most bytes of indexed file text one scan reads to compare declarations. Files past it
+/// count as changed declarations.
+const MAX_BASE_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Languages whose function body opens with a brace after the declaration.
+const BRACE_BODY_EXTENSIONS: &[&str] = &[
+    "c", "cc", "cjs", "cpp", "cs", "cxx", "go", "h", "hpp", "java", "js", "jsx", "kt", "mjs",
+    "mts", "php", "rs", "swift", "ts", "tsx",
+];
+
+/// Whether declarations in `path` can be compared, and if so whether it is Python.
+fn declaration_language(path: &str) -> Option<bool> {
+    let extension = Path::new(path).extension()?.to_str()?;
+    let python = matches!(extension, "py" | "pyi");
+    (python || BRACE_BODY_EXTENSIONS.contains(&extension)).then_some(python)
+}
+
+/// What each of `paths` holds in commit `base`, read in one git process. A file that could not
+/// be read this way is left out.
+fn read_base_texts(repo: &Path, base: &str, paths: &[&str]) -> HashMap<String, String> {
+    // Git splits the question at its first blank: the object, then what `%(rest)` echoes.
+    let asked: Vec<(String, &str)> = paths
+        .iter()
+        .filter(|path| !path.contains(char::is_whitespace))
+        .enumerate()
+        .map(|(n, path)| (n.to_string(), *path))
+        .collect();
+    if asked.is_empty() {
+        return HashMap::new();
+    }
+    let mut query = String::new();
+    for (id, path) in &asked {
+        query.push_str(&format!("{base}:{path} {id}\n"));
+    }
+    let Ok(run) = git_captured_inner(
+        repo,
+        &["cat-file", "--batch=%(rest) %(objecttype) %(objectsize)"],
+        Some(query.as_bytes()),
+        MAX_BASE_TEXT_BYTES,
+    ) else {
+        return HashMap::new();
+    };
+    let ids: Vec<&str> = asked.iter().map(|(id, _)| id.as_str()).collect();
+    let mut answers = HashMap::new();
+    read_batch_answers(
+        &run.stdout,
+        &ids,
+        BatchObject {
+            kind: "blob",
+            noun: "file",
+        },
+        &|bytes: &[u8]| std::str::from_utf8(bytes).ok().map(str::to_owned),
+        None,
+        &mut answers,
+    );
+    asked
+        .into_iter()
+        .filter_map(|(id, path)| match answers.remove(&id) {
+            Some(Ok(Some(text))) => Some((path.to_owned(), text)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |newline| newline + 1)
+}
+
+/// How a function is declared in a text.
+struct Declaration<'t> {
+    name: &'t str,
+    python: bool,
+    /// From the start of its first line (so `export` and `pub` count) to where its body opens.
+    head: &'t str,
+    above: Vec<&'t str>,
+}
+
+impl<'t> Declaration<'t> {
+    /// The declaration of `row` in the text it was indexed from. `None` for a symbol that is no
+    /// function, and wherever the declaration's ends are not plain to see.
+    fn of(text: &'t str, row: &'t devmap_store::StoredSymbol) -> Option<Self> {
+        if !["function", "method"]
+            .iter()
+            .any(|kind| row.kind.eq_ignore_ascii_case(kind))
+        {
+            return None;
+        }
+        let python = declaration_language(&row.path)?;
+        let rust = row.path.ends_with(".rs");
+        let span = text.get(row.span_start..row.span_end)?;
+        let mut depth = 0usize;
+        let mut body = None;
+        for (at, ch) in span.char_indices() {
+            match ch {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.checked_sub(1)?,
+                // A bracket in a string or a comment means nothing. `'` starts a lifetime in
+                // Rust.
+                '"' | '`' => return None,
+                '\'' if !rust => return None,
+                '#' if python => return None,
+                '/' if span[at..].starts_with("//") || span[at..].starts_with("/*") => return None,
+                ':' if python && depth == 0 => {
+                    body = Some(at);
+                    break;
+                }
+                '{' if !python && depth == 0 => {
+                    body = Some(at);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let body = body?;
+        let declared = span[..body].trim_end();
+        let name = row.name.rsplit(['.', ':', '#']).next()?;
+        // A brace after one of these opens a type, not the body: `f(): { a: number } {`.
+        let opens_a_type = !python
+            && [
+                ":",
+                "|",
+                "&",
+                "<",
+                ",",
+                "=",
+                " is",
+                " extends",
+                "struct",
+                "interface",
+            ]
+            .iter()
+            .any(|end| declared.ends_with(end));
+        if opens_a_type || name.is_empty() || !declared.contains(name) {
+            return None;
+        }
+        let start = line_start(text, row.span_start);
+        Some(Self {
+            name,
+            python,
+            head: &text[start..=row.span_start + body],
+            above: attributes_above(text, start, name, python)?,
+        })
+    }
+}
+
+/// The attribute and decorator lines directly above the line that starts at `at`, nearest first,
+/// without the comments between them. `None` when another line there may belong to the
+/// declaration too: `template <...>`, an attribute over several lines, an overload of `name`.
+fn attributes_above<'t>(
+    text: &'t str,
+    mut at: usize,
+    name: &str,
+    python: bool,
+) -> Option<Vec<&'t str>> {
+    let mut found = Vec::new();
+    while at > 0 {
+        let start = line_start(text, at - 1);
+        let line = text[start..at].trim();
+        at = start;
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with('@') || line.starts_with("#[") {
+            found.push(line);
+            continue;
+        }
+        let comment = if python {
+            line.starts_with('#')
+        } else {
+            line.starts_with("//")
+                || line.starts_with("/*")
+                || line.starts_with('*')
+                || line.ends_with("*/")
+        };
+        if comment {
+            continue;
+        }
+        let another = if python {
+            !line.ends_with([')', ']'])
+        } else {
+            line.starts_with('#') || line.ends_with(['{', '}', ';', ':', ','])
+        };
+        if !another || line.contains(name) {
+            return None;
+        }
+        break;
+    }
+    Some(found)
+}
+
+/// Where each line of a text starts, by what the line says before its first `(`, so that a
+/// declaration is looked up without searching the text for it.
+struct LineStarts<'t> {
+    text: &'t str,
+    by_key: HashMap<&'t str, Vec<usize>>,
+}
+
+impl<'t> LineStarts<'t> {
+    fn new(text: &'t str) -> Self {
+        let mut by_key: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut at = 0;
+        for line in text.split('\n') {
+            by_key.entry(Self::key(line)).or_default().push(at);
+            at += line.len() + 1;
+        }
+        Self { text, by_key }
+    }
+
+    fn key(line: &str) -> &str {
+        line.split('(').next().unwrap_or(line)
+    }
+
+    /// How many times `declared` is written here, attributes included. `None` when its first
+    /// line is cut before a `(`, or when the lines above one of them are not plain.
+    fn count(&self, declared: &Declaration<'_>) -> Option<usize> {
+        let head = declared.head;
+        let first = match head.split_once('\n') {
+            Some((line, _)) => line,
+            None if head.contains('(') => head,
+            None => return None,
+        };
+        let mut count = 0;
+        for &at in self.by_key.get(Self::key(first)).into_iter().flatten() {
+            if self.text[at..].starts_with(head) {
+                let above = attributes_above(self.text, at, declared.name, declared.python)?;
+                count += usize::from(above == declared.above);
+            }
+        }
+        Some(count)
+    }
+}
+
+/// Whether the function `row` declares in `base` is still declared the same way in `new`, so
+/// that at most its body changed. `None` when this cannot tell. Only what is written counts:
+/// an inferred return type that a body edit changes is not seen.
+fn declaration_kept(
+    base: &LineStarts<'_>,
+    new: &LineStarts<'_>,
+    row: &devmap_store::StoredSymbol,
+) -> Option<bool> {
+    let declared = Declaration::of(base.text, row)?;
+    // Two functions declared alike (`fn new() -> Self {`) cannot be told apart.
+    if base.count(&declared)? != 1 {
+        return None;
+    }
+    Some(new.count(&declared)? > 0)
 }
 
 pub(super) fn read_bounded_file(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, CommandError> {
@@ -2004,6 +2257,10 @@ pub fn load_worktree_overlay(repo_path: &str) -> Result<Option<WorktreeOverlay>,
 #[derive(Debug, Default)]
 pub struct DirtyNodeScan {
     pub dirty_nodes: devmap_query::RoaringBitmap,
+    /// The nodes whose callers may be affected. It holds every dirty node except a function
+    /// known to be declared as before, where only the body changed, and may hold nodes that are
+    /// not dirty.
+    pub signature_changed_nodes: devmap_query::RoaringBitmap,
     /// The worktree's changed-file list was capped at [`MAX_OVERLAY_DIRTY_FILES`], so
     /// `dirty_nodes` covers only the files that fit.
     pub truncated: bool,
@@ -2054,15 +2311,13 @@ pub fn compute_worktree_dirty_nodes_readonly(
         return Ok(DirtyNodeScan::default());
     };
 
-    let mut dirty = devmap_query::RoaringBitmap::new();
+    let mut overlay_nodes = Vec::new();
     if let Some((ref base_store, _, ref stacked)) = stacked_open {
         if stacked.delta_present() {
             let mut ov = stacked.overlay().clone();
             enrich_stacked_overlay_with_csr(&mut ov, base_store, Some(&csr_reader));
             if ov.generation == csr_reader.generation() {
-                for nid in ov.dirty_nodes.to_vec() {
-                    dirty.insert(nid);
-                }
+                overlay_nodes = ov.dirty_nodes.to_vec();
             }
         }
     }
@@ -2084,7 +2339,9 @@ pub fn compute_worktree_dirty_nodes_readonly(
     } else {
         super::collect_worktree_diff_changes(&repo, base_head_sha.as_deref()).ok()
     };
-    seed_dirty_nodes(
+    let mut seeds = seed_dirty_nodes(
+        &repo,
+        base_head_sha.as_deref(),
         deltas,
         diff_changes.as_ref(),
         store,
@@ -2094,25 +2351,66 @@ pub fn compute_worktree_dirty_nodes_readonly(
                 .ok()
                 .flatten()
         },
-        &mut dirty,
     );
+    // The stacked delta names whole files; what the scan above settled about a function stands.
+    for nid in overlay_nodes {
+        seeds.dirty.insert(nid);
+        if !seeds.declaration_kept.contains(nid) {
+            seeds.signature_changed.insert(nid);
+        }
+    }
     Ok(DirtyNodeScan {
-        dirty_nodes: dirty,
+        dirty_nodes: seeds.dirty,
+        signature_changed_nodes: seeds.signature_changed,
         truncated,
     })
 }
 
-/// Adds the graph nodes each changed file touches to `dirty`: only the symbols
-/// its changed lines overlap where they are known, else every symbol of the
-/// file. `read` gives a modified file's new content.
+/// What [`seed_dirty_nodes`] found.
+#[derive(Default)]
+struct DirtySeeds {
+    dirty: devmap_query::RoaringBitmap,
+    /// See [`DirtyNodeScan::signature_changed_nodes`].
+    signature_changed: devmap_query::RoaringBitmap,
+    /// Functions of the changed files known to be declared as before, touched or not. A node
+    /// that stands for several symbols can be here and in `signature_changed`, which wins.
+    declaration_kept: devmap_query::RoaringBitmap,
+}
+
+/// The graph nodes each changed file touches: only the symbols its changed
+/// lines overlap where they are known, else every symbol of the file. `base`
+/// is the commit `diff_changes` compares with, and `read` gives a modified
+/// file's new content.
 fn seed_dirty_nodes(
+    repo: &Path,
+    base: Option<&str>,
     deltas: Vec<(String, DeltaKind)>,
     diff_changes: Option<&std::collections::BTreeMap<String, dc_regress::change::FileChange>>,
     store: &Store,
     csr_lookup: &CsrDigestLookup,
     mut read: impl FnMut(&str) -> Option<Vec<u8>>,
-    dirty: &mut devmap_query::RoaringBitmap,
-) {
+) -> DirtySeeds {
+    let mut seeds = DirtySeeds::default();
+    let modified_ranges = |rel_path: &str, kind: DeltaKind| {
+        diff_changes
+            .filter(|_| kind == DeltaKind::Modified)
+            .and_then(|map| map.get(rel_path))
+            .filter(|fc| {
+                matches!(fc.status, dc_regress::change::ChangeStatus::Modified)
+                    && !fc.ranges.is_empty()
+            })
+    };
+    let compared: Vec<&str> = deltas
+        .iter()
+        .filter(|(path, kind)| {
+            declaration_language(path).is_some()
+                && modified_ranges(path, *kind).is_some_and(|fc| fc.renamed_from.is_none())
+        })
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let base = base.filter(|sha| !sha.is_empty()).unwrap_or("HEAD");
+    let base_texts = read_base_texts(repo, base, &compared);
+
     for (rel_path, kind) in deltas {
         let indexed_rows: Vec<devmap_store::StoredSymbol> = store
             .latest_symbols_for_file(&rel_path)
@@ -2121,39 +2419,55 @@ fn seed_dirty_nodes(
             .map(|page| page.rows)
             .unwrap_or_default();
 
-        let hunk_attributed = if kind == DeltaKind::Modified {
-            diff_changes
-                .and_then(|map| map.get(&rel_path))
-                .filter(|fc| {
-                    matches!(fc.status, dc_regress::change::ChangeStatus::Modified)
-                        && !fc.ranges.is_empty()
-                })
-                .and_then(|fc| {
-                    let bytes = read(&rel_path)?;
-                    let text = std::str::from_utf8(&bytes).ok()?;
-                    hunk_overlapping_symbol_names(text, &indexed_rows, &fc.ranges)
-                })
-        } else {
-            None
-        };
+        let new_text = modified_ranges(&rel_path, kind).and_then(|fc| {
+            let text = String::from_utf8(read(&rel_path)?).ok()?;
+            Some((fc, text))
+        });
+        let hunk_attributed = new_text.as_ref().and_then(|(fc, text)| {
+            Some((
+                hunk_overlapping_symbols(text, &indexed_rows, &fc.ranges)?,
+                text,
+            ))
+        });
 
-        if let Some(hunk_symbols) = hunk_attributed {
-            for nid in csr_lookup.matching_symbol_nodes(&rel_path, &hunk_symbols) {
-                dirty.insert(nid);
+        if let Some((touched, text)) = hunk_attributed {
+            // The rows' spans are offsets into the text that was indexed, and no other.
+            let compared = base_texts
+                .get(&rel_path)
+                .filter(|base| {
+                    let identity = devmap_extract::source_identity(base);
+                    indexed_rows.iter().all(|row| row.content_hash == identity)
+                })
+                .map(|base| (LineStarts::new(base), LineStarts::new(text)));
+            for row in &indexed_rows {
+                let kept = compared
+                    .as_ref()
+                    .and_then(|(base, new)| declaration_kept(base, new, row));
+                let is_touched = touched.iter().any(|hit| std::ptr::eq(*hit, row));
+                // Lines added above a function shift it away from the ranges it is matched
+                // by, so a declaration that is gone counts wherever the edit seemed to land,
+                // and one that cannot be compared speaks for every function it shares a node
+                // with.
+                for nid in csr_lookup.matching_symbol_nodes(&rel_path, &graph_names(row)) {
+                    if is_touched || kept == Some(false) {
+                        seeds.dirty.insert(nid);
+                    }
+                    if kept == Some(true) {
+                        seeds.declaration_kept.insert(nid);
+                    } else {
+                        seeds.signature_changed.insert(nid);
+                    }
+                }
             }
         } else {
-            let mut all_symbols = Vec::with_capacity(indexed_rows.len() * 2);
-            for r in indexed_rows {
-                if r.qualified_name != r.name {
-                    all_symbols.push(r.qualified_name);
-                }
-                all_symbols.push(r.name);
-            }
+            let all_symbols: Vec<String> = indexed_rows.iter().flat_map(graph_names).collect();
             for nid in csr_lookup.matching_nodes(&rel_path, &all_symbols) {
-                dirty.insert(nid);
+                seeds.dirty.insert(nid);
+                seeds.signature_changed.insert(nid);
             }
         }
     }
+    seeds
 }
 
 /// What `commit` changes, as graph nodes of `anchor`'s index: the scan
@@ -2210,8 +2524,9 @@ pub(crate) fn compute_ref_dirty_nodes(
     };
 
     let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
-    let mut dirty = devmap_query::RoaringBitmap::new();
-    seed_dirty_nodes(
+    let seeds = seed_dirty_nodes(
+        &repo,
+        Some(&base),
         deltas,
         diff_changes.as_ref(),
         &store,
@@ -2225,10 +2540,10 @@ pub(crate) fn compute_ref_dirty_nodes(
                 _ => None,
             }
         },
-        &mut dirty,
     );
     Ok(DirtyNodeScan {
-        dirty_nodes: dirty,
+        dirty_nodes: seeds.dirty,
+        signature_changed_nodes: seeds.signature_changed,
         truncated,
     })
 }
@@ -2306,6 +2621,77 @@ mod tests {
             std::fs::write(&path, "x").unwrap();
             let bytes = read_bounded_file(&path, 10).unwrap();
             assert_eq!(bytes.is_some(), read, "{name}");
+        }
+    }
+
+    #[test]
+    fn declarations_are_compared_up_to_where_the_body_opens() {
+        let kept = |path: &str, base: &str, new: &str| {
+            let start = ["fn go", "function go", "def go"]
+                .iter()
+                .find_map(|declared| base.rfind(declared))
+                .unwrap();
+            let row = devmap_store::StoredSymbol {
+                name: "go".into(),
+                qualified_name: format!("{path}::go"),
+                kind: "Function".into(),
+                path: path.into(),
+                span_start: start,
+                span_end: base.len(),
+                is_exported: true,
+                content_hash: 0,
+            };
+            declaration_kept(&LineStarts::new(base), &LineStarts::new(new), &row)
+        };
+        // Only the body changed, on one line or moved down.
+        for (path, base, new) in [
+            ("a.rs", "fn go(x: u8) { 1 }", "fn go(x: u8) { 2 }"),
+            (
+                "a.rs",
+                "fn go<'a>(\n    x: &'a u8,\n) -> u8 {\n    1\n}\n",
+                "// new\n\nfn go<'a>(\n    x: &'a u8,\n) -> u8 {\n    2\n}\n",
+            ),
+            (
+                "a.py",
+                "def go(x: int = 1) -> int:\n    return 1\n",
+                "def go(x: int = 1) -> int:\n    return 2\n",
+            ),
+        ] {
+            assert_eq!(kept(path, base, new), Some(true), "{base:?}");
+        }
+        // What a caller relies on changed.
+        for (path, base, new) in [
+            ("a.rs", "fn go(x: u8) {}", "fn go(x: u16) {}"),
+            ("a.rs", "fn go() {}", "async fn go() {}"),
+            ("a.rs", "pub fn go() {}", "fn go() {}"),
+            ("a.rs", "fn go() -> u8 {}", "fn go() -> u16 {}"),
+            ("a.rs", "#[must_use]\nfn go() {}", "#[inline]\nfn go() {}"),
+            ("a.rs", "fn go() {}", "#[deprecated]\n/// Old.\nfn go() {}"),
+            (
+                "a.py",
+                "def go(x):\n  pass",
+                "@property\ndef go(x):\n  pass",
+            ),
+            ("a.rs", "fn go() {}", ""),
+            ("a.ts", "export function go() {}", "function go() {}"),
+            ("a.py", "def go(x):\n  pass", "def go(x, y):\n  pass"),
+        ] {
+            assert_eq!(kept(path, base, new), Some(false), "{base:?}");
+        }
+        // Where the body opens, or which function this is, is not plain.
+        for (path, base) in [
+            ("a.ts", "function go(): { a: 1 } {}"),
+            ("a.ts", "function go(x = \")\", y = {}) {}"),
+            ("a.rs", "fn go(/* ( */) {}"),
+            ("a.rs", "fn go();"),
+            ("a.rb", "def go(x)\n  {}\nend"),
+            ("a.rs", "fn go() {}\nmod m {\n}\nfn go() {}"),
+            ("a.rs", "#[cfg(any(\n    a,\n))]\nfn go() {}"),
+            ("a.cpp", "template <typename T>\nfn go() {}"),
+            ("a.ts", "function go<T extends { a: 1 }>(\n  x: T,\n) {}"),
+            ("a.ts", "function go(x: 1): 1;\nfunction go(x) {}"),
+        ] {
+            assert_eq!(kept(path, base, base), None, "{base:?}");
         }
     }
 
@@ -4146,6 +4532,14 @@ mod tests {
             .into_iter()
             .filter(|nid| scan_b.dirty_nodes.contains(*nid))
             .collect();
+        assert!(
+            scan_a
+                .dirty_nodes
+                .to_vec()
+                .into_iter()
+                .all(|nid| scan_a.signature_changed_nodes.contains(nid)),
+            "the index names another text than this commit holds, so nothing is known unchanged"
+        );
         assert!(
             overlap.is_empty(),
             "disjoint hunk edits to alpha and beta in src/shared.rs must produce zero CSR overlap, got {overlap:?}"

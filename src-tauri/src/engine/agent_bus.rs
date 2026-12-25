@@ -802,6 +802,8 @@ pub struct SemanticLaneConflict {
     /// `"same_csr_node"` or `"caller_callee_1hop"`
     pub relation: String,
     pub direct_dirty_node_overlap: usize,
+    /// Calls from code one lane edits to code the other edits, leaving out a called function
+    /// whose declaration is known to be unchanged.
     pub caller_callee_linked_nodes: usize,
 }
 
@@ -1094,6 +1096,8 @@ struct OverlayScan {
     truncated: bool,
     errors: Vec<RadarScanError>,
     overlays: Vec<(String, Option<String>, RoaringBitmap)>,
+    /// [`DirtyNodeScan::signature_changed_nodes`] by the path in `overlays`.
+    signature_changed: HashMap<String, RoaringBitmap>,
 }
 
 #[cfg(test)]
@@ -1133,6 +1137,8 @@ fn scan_worktree_overlays_within(
                 out.scanned += 1;
                 out.truncated |= found.truncated;
                 if !found.dirty_nodes.is_empty() {
+                    out.signature_changed
+                        .insert(wt.path.clone(), found.signature_changed_nodes);
                     out.overlays
                         .push((wt.path.clone(), wt.branch.clone(), found.dirty_nodes));
                 }
@@ -7557,10 +7563,19 @@ fn compute_claim_conflicts(lanes: &[AgentLaneClaim]) -> Vec<ClaimConflict> {
     out
 }
 
+/// Pairs of lanes that edit the same graph node, or where one edits a caller of what the other
+/// edits. A body-only edit does not affect a function's callers, so the called side counts only
+/// when it is in `signature_changed`, or when its lane has no entry there.
 fn compute_semantic_conflicts(
     overlays: &[(String, Option<String>, RoaringBitmap)],
+    signature_changed: &HashMap<String, RoaringBitmap>,
     csr: &devmap_store::CsrGraphReader,
 ) -> Vec<SemanticLaneConflict> {
+    let affects_callers = |worktree: &str, node: u32| {
+        signature_changed
+            .get(worktree)
+            .is_none_or(|nodes| nodes.contains(node))
+    };
     let mut conflicts = Vec::new();
     for i in 0..overlays.len() {
         for j in (i + 1)..overlays.len() {
@@ -7580,14 +7595,14 @@ fn compute_semantic_conflicts(
                     direct_overlap += 1;
                 }
                 for &target in csr.outgoing_edges(u) {
-                    if target != u && bits_b.contains(target) {
+                    if target != u && bits_b.contains(target) && affects_callers(wt_b, target) {
                         linked_1hop += 1;
                     }
                 }
             }
             for &v in &vec_b {
                 for &target in csr.outgoing_edges(v) {
-                    if target != v && bits_a.contains(target) {
+                    if target != v && bits_a.contains(target) && affects_callers(wt_a, target) {
                         linked_1hop += 1;
                     }
                 }
@@ -8218,6 +8233,7 @@ fn scan_parallel_agent_radar_internal(
         truncated: overlays_truncated,
         errors: overlay_errors,
         mut overlays,
+        mut signature_changed,
     } = scan_worktree_overlays_within(&non_bare, Some(overlay_deadline), |wt| {
         compute_worktree_dirty_nodes_readonly(&wt.path, Some(&anchor_path))
     });
@@ -8241,6 +8257,7 @@ fn scan_parallel_agent_radar_internal(
                     worktrees_scanned += 1;
                     truncated |= found.truncated;
                     if !found.dirty_nodes.is_empty() {
+                        signature_changed.insert(peer.path.clone(), found.signature_changed_nodes);
                         overlays.push((peer.path.clone(), peer.branch.clone(), found.dirty_nodes));
                     }
                 }
@@ -8256,7 +8273,7 @@ fn scan_parallel_agent_radar_internal(
     }
 
     let mut semantic_conflicts = match csr_opt.as_ref() {
-        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr)
+        Some((csr, _)) => compute_semantic_conflicts(&overlays, &signature_changed, csr)
             .into_iter()
             // Match `radar_odb_conflicts_with_peer_refs`: compare local vs local
             // and local vs peer, never peer vs peer.
@@ -10764,6 +10781,94 @@ mod tests {
     }
 
     #[test]
+    fn a_body_only_edit_to_a_called_function_is_not_a_semantic_conflict() {
+        let anchor_dir = seed_clean_indexed_anchor_with_csr();
+        let anchor = anchor_dir.path();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let caller = wt_parent.path().join("body-caller");
+        let callee = wt_parent.path().join("body-callee");
+        for (wt, branch) in [(&caller, "body/caller"), (&callee, "body/callee")] {
+            git(
+                anchor,
+                &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+            );
+            crate::test_support::trust_repo(wt);
+        }
+        fs::write(
+            caller.join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(); probe_callee(); }\n",
+        )
+        .unwrap();
+        let links = |callee_src: &str| {
+            fs::write(callee.join("src/callee.rs"), callee_src).unwrap();
+            let radar = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+            assert!(radar.csr_graph_available, "{radar:?}");
+            radar
+                .semantic_conflicts
+                .iter()
+                .map(|c| c.caller_callee_linked_nodes)
+                .sum::<usize>()
+        };
+
+        assert_eq!(links("pub fn probe_callee() { let _ = 1; }\n"), 0);
+        for changed in [
+            "pub fn probe_callee(x: u8) { let _ = x; }\n",
+            "fn probe_callee() {}\n",
+            "// moved down\n\npub fn probe_callee() -> u8 {\n    1\n}\n",
+            "pub fn renamed() {}\n",
+        ] {
+            assert!(links(changed) >= 1, "missed {changed:?}");
+        }
+
+        // A committed body-only edit reads the same as an uncommitted one.
+        fs::write(
+            callee.join("src/callee.rs"),
+            "pub fn probe_callee() { let _ = 2; }\n",
+        )
+        .unwrap();
+        git(
+            &callee,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qam",
+                "body",
+            ],
+        );
+        assert_eq!(links("pub fn probe_callee() { let _ = 3; }\n"), 0);
+    }
+
+    #[test]
+    fn a_lane_with_unknown_declarations_still_conflicts_with_its_callers() {
+        let anchor_dir = seed_clean_indexed_anchor_with_csr();
+        let (csr, _) = open_worktree_or_anchor_csr(anchor_dir.path()).expect("graph");
+        let (caller, callee) = (0..csr.node_count() as u32)
+            .find_map(|node| Some((node, *csr.outgoing_edges(node).first()?)))
+            .expect("one call edge");
+        let only = |node: u32| {
+            let mut nodes = RoaringBitmap::new();
+            nodes.insert(node);
+            nodes
+        };
+        let overlays = [
+            ("/a".to_string(), None, only(caller)),
+            ("/b".to_string(), None, only(callee)),
+        ];
+        let mut signature_changed = HashMap::new();
+        let count = |changed: &HashMap<String, RoaringBitmap>| {
+            compute_semantic_conflicts(&overlays, changed, &csr).len()
+        };
+        assert_eq!(count(&signature_changed), 1, "unknown must be flagged");
+        signature_changed.insert("/b".to_string(), RoaringBitmap::new());
+        assert_eq!(count(&signature_changed), 0, "body-only edit was flagged");
+        signature_changed.insert("/b".to_string(), only(callee));
+        assert_eq!(count(&signature_changed), 1, "changed declaration missed");
+    }
+
+    #[test]
     fn radar_is_strictly_read_only_and_detects_live_1hop_csr_without_writing_overlays() {
         // 1. Plain repository that has never initialized `.devmap`: `scan_parallel_agent_radar`
         //    must NEVER touch `.git/info/exclude` or create `.devmap`!
@@ -11070,8 +11175,8 @@ mod tests {
             listed.iter().filter(|w| w.name == "scan-seam").collect();
         let tally = scan_worktree_overlays(&scan_seam, |_| {
             Ok(DirtyNodeScan {
-                dirty_nodes: RoaringBitmap::new(),
                 truncated: true,
+                ..DirtyNodeScan::default()
             })
         });
         assert_eq!(tally.scanned, 1);
