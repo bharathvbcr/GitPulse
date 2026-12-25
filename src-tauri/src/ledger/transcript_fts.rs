@@ -705,6 +705,44 @@ pub fn search_readonly_if_exists(
 mod tests {
     use super::*;
 
+    /// Whether this is the process `test` has to itself, where its body runs.
+    /// Elsewhere it runs `test` in such a process, fails if that fails, and
+    /// answers `false`. For the tests that compare the process-wide
+    /// [`FtsMetrics`] exactly: stores used by tests beside them count too.
+    fn in_own_process(test: &str) -> bool {
+        const CHILD: &str = "GITPULSE_TEST_FTS_METRICS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        use crate::procguard::LockedSpawn;
+        use std::process::Stdio;
+        let (mut command, _harness) = crate::test_support::isolated_libtest_command(&format!(
+            "ledger::transcript_fts::tests::{test}"
+        ));
+        command
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = {
+            // The child keeps the environment it starts with, so no other
+            // test's override may be in place at that moment.
+            let _env = crate::test_support::env::env_serial();
+            command
+                .spawn_locked()
+                .expect("start the test's own process")
+        };
+        let run = child.wait_with_output().expect("wait for the test");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        // `--exact` with a name that matches nothing also exits 0.
+        assert!(
+            run.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        false
+    }
+
     #[test]
     fn fts5_answers_natural_language_file_provenance_query_with_bm25_and_snippets() {
         let mut store = TranscriptFtsStore::open_in_memory().expect("in-memory FTS5");
@@ -804,6 +842,9 @@ mod tests {
 
     #[test]
     fn search_repo_provenance_reuses_cached_store_without_rerunning_ddl_and_matches_fresh_parity() {
+        if !in_own_process("search_repo_provenance_reuses_cached_store_without_rerunning_ddl_and_matches_fresh_parity") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().canonicalize().unwrap();
         let repo_str = repo.to_string_lossy().into_owned();
@@ -882,6 +923,11 @@ mod tests {
 
     #[test]
     fn index_docs_uses_periodic_passive_checkpoints_instead_of_per_batch_truncate() {
+        if !in_own_process(
+            "index_docs_uses_periodic_passive_checkpoints_instead_of_per_batch_truncate",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join(".devcouncil").join("transcript_fts.sqlite");
         let mut store = TranscriptFtsStore::open(&db_path).expect("open WAL FTS5");

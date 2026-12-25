@@ -24244,6 +24244,37 @@ mod scan_once_adversarial_tests {
     #[cfg(unix)]
     #[test]
     fn seventy_two_worktree_sweep_has_zero_evictions_in_gix_pool_and_diff_stamp() {
+        // Both caches and their counters are process-wide: repositories opened by
+        // tests beside this one would fill the pool and be counted here.
+        const CHILD: &str = "GITPULSE_TEST_WORKTREE_SWEEP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            use crate::procguard::LockedSpawn;
+            use std::process::Stdio;
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command("engine::worktree::scan_once_adversarial_tests::seventy_two_worktree_sweep_has_zero_evictions_in_gix_pool_and_diff_stamp");
+            command
+                .env(CHILD, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let child = {
+                // The child keeps the environment it starts with, so no other
+                // test's override may be in place at that moment.
+                let _env = crate::test_support::env::env_serial();
+                command
+                    .spawn_locked()
+                    .expect("start the test's own process")
+            };
+            let run = child.wait_with_output().expect("wait for the test");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            // `--exact` with a name that matches nothing also exits 0.
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+
         let clock = ManualClock::install();
         crate::engine::gix_pool::reset_for_tests();
         diff_stamp::reset_for_tests();

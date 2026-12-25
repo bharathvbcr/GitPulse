@@ -2321,6 +2321,9 @@ mod tests {
         );
     }
 
+    /// Hold `env_serial` (a bound devmap does) for as long as the anchor is used:
+    /// provisioning runs DevMap's own `git`, which follows a `GIT_WORK_TREE`
+    /// another test has set.
     fn seed_fresh_anchor_for_zero_copy() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let anchor = dir.path();
@@ -2817,6 +2820,7 @@ mod tests {
 
     #[test]
     fn legacy_base_store_ref_and_cross_repository_stack_lease_are_refused_cleanly() {
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 
@@ -2910,6 +2914,7 @@ mod tests {
 
     #[test]
     fn dirty_or_ahead_donor_is_refused_by_provision_worktree_devmap_zero_copy() {
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 
@@ -3089,6 +3094,7 @@ mod tests {
 
     #[test]
     fn zero_copy_worktree_supports_all_codeintel_queries_and_tracks_worktree_freshness() {
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
         let anchor_status = crate::codeintel::status(anchor.to_str().unwrap());
@@ -3425,6 +3431,7 @@ mod tests {
 
     #[test]
     fn readonly_dirty_scan_fails_loudly_on_corrupt_stack_lease_or_delta_sqlite() {
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 
@@ -3593,6 +3600,7 @@ mod tests {
 
     #[test]
     fn sparse_worktree_prefers_stacked_monorepo_base_over_cone_only_local_store() {
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 
@@ -3643,6 +3651,7 @@ mod tests {
 
     #[test]
     fn zero_copy_affected_tests_passes_on_disjoint_edit_and_fails_closed_on_new_caller() {
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 
@@ -3705,6 +3714,7 @@ mod tests {
 
     #[test]
     fn forged_gitlink_worktree_is_refused_by_stacked_store_openers() {
+        let _env = crate::test_support::env::env_serial();
         let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
 

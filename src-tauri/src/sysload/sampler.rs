@@ -3350,6 +3350,37 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn real_sampler_releases_app_nap_when_hibernated_and_wakes_immediately() {
+        // The wake signal is process-wide: each one sent by a test beside this
+        // one would end the hibernated sleep and add a tick to those counted.
+        const CHILD: &str = "GITPULSE_TEST_SAMPLER_NAP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            use crate::procguard::LockedSpawn;
+            use std::process::Stdio;
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command("sysload::sampler::tests::real_sampler_releases_app_nap_when_hibernated_and_wakes_immediately");
+            command
+                .env(CHILD, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let child = {
+                // The child keeps the environment it starts with, so no other
+                // test's override may be in place at that moment.
+                let _env = crate::test_support::env::env_serial();
+                command
+                    .spawn_locked()
+                    .expect("start the test's own process")
+            };
+            let run = child.wait_with_output().expect("wait for the test");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            // `--exact` with a name that matches nothing also exits 0.
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let hibernated = Arc::new(AtomicBool::new(false));
         let active_work = Arc::new(AtomicBool::new(false));

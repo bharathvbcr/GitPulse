@@ -649,8 +649,31 @@ mod tests {
         assert!(resolve_cached_staging_target(&session).is_err());
     }
 
+    /// Re-runs itself in a process of its own: the mutation count is
+    /// process-wide, as the updater needs it, so other tests' guards move it.
+    /// Alone, the real counter must read exactly one, then zero.
     #[test]
     fn busy_backend_git_mutation_blocks_updater_readiness_until_released() {
+        const CHILD: &str = "GITPULSE_UPDATER_GIT_MUTATION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            use crate::procguard::LockedSpawn;
+            let (mut command, _harness) = crate::test_support::isolated_libtest_command(
+                "commands::updater::tests::busy_backend_git_mutation_blocks_updater_readiness_until_released",
+            );
+            let run = command.env(CHILD, "1").output_locked().expect("run child");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success(),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "the child ran no test: {stdout}"
+            );
+            return;
+        }
+
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let session = UpdaterSessionState::new();
         let target = sample_verified_target(ReleaseChannel::OssBeta);
@@ -677,7 +700,7 @@ mod tests {
             active_git_mutations: crate::engine::git_writer::active_git_mutation_count(),
             ptyd_preserved_terminals: 2,
         };
-        assert!(busy_snapshot.active_git_mutations >= 1);
+        assert_eq!(busy_snapshot.active_git_mutations, 1);
         let busy_readiness =
             evaluate_session_readiness(&session, tmp.path(), &busy_snapshot).expect("readiness");
         assert!(!busy_readiness.ready_to_restart);
