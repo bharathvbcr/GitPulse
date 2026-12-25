@@ -203,6 +203,7 @@ describe("rendering and re-checks", () => {
       expect(rowsFor({ status: "unverified" }, cell("yes"))).toEqual(["| **Git** | A | ? | ✅ |"]);
       // On main only: a person cannot use it yet, and can use the other one.
       expect(rowsFor(cell("yes", { unreleased: true }), cell("yes"))).toEqual(["| **Git** | A | ✅† | ✅ |"]);
+      expect(rowsFor(cell("yes", { unreleased: true }), cell("partial"))).toEqual(["| **Git** | A | ✅† | ◐ |"]);
     });
 
     it("leaves out other rows unless they are listed", () => {

@@ -173,6 +173,7 @@ async function watchStartup(screen, start, watchMs, blank) {
 
 /**
  * Waits until nothing in a part of the screen has changed for `quietMs`.
+ * Null when it never held still, because a change after that proves nothing.
  * @param {Screen} screen @param {number[]} rect @param {number} quietMs @param {number} timeoutMs
  */
 async function holdStill(screen, rect, quietMs, timeoutMs) {
@@ -185,8 +186,11 @@ async function holdStill(screen, rect, quietMs, timeoutMs) {
     last = frame;
     await sleep(POLL_MS);
   }
-  return last;
+  return now() - since >= quietMs ? last : null;
 }
+
+/** Undoes the run in progress when the harness itself is stopped. @type {(() => void) | null} */
+let abandon = null;
 
 /** @param {string} marker an environment entry every process of the app inherits */
 function processTree(marker) {
@@ -217,12 +221,30 @@ function pssBytes(pids) {
 
 /** @param {any} app @param {any} repo @param {string | null} shot */
 async function runOnce(app, repo, shot) {
+  const touched = path.join(repo.path, repo.touch);
+  const original = readFileSync(touched);
   const dir = mkdtempSync(path.join(os.tmpdir(), "h2h-"));
   const display = `:${90 + Math.floor(Number(process.hrtime.bigint() % 900n))}`;
   const xvfb = spawn("Xvfb", [display, "-screen", "0", `${WIDTH}x${HEIGHT}x24`, "-fbdir", dir, "-nolisten", "tcp"], { stdio: "ignore" });
   const marker = `H2H_RUN=${path.basename(dir)}`;
-  const touched = path.join(repo.path, repo.touch);
-  const original = readFileSync(touched);
+  const signalApp = (/** @type {NodeJS.Signals} */ signal) => {
+    for (const pid of processTree(marker)) {
+      try {
+        process.kill(pid, signal);
+      } catch {
+        // Already gone.
+      }
+    }
+  };
+  abandon = () => {
+    try {
+      writeFileSync(touched, original);
+    } finally {
+      signalApp("SIGKILL");
+      xvfb.kill();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
   /** @type {Screen | null} */
   let screen = null;
   try {
@@ -276,19 +298,22 @@ async function runOnce(app, repo, shot) {
     if (shot) writeFileSync(shot.replace(/\.ppm$/, "-scrolled.ppm"), screen.ppm());
 
     // Let that part hold still first, so the change seen is the file's.
-    const rect = app.statusRect ?? [0, 0, WIDTH, HEIGHT];
+    // With no such part named, or one that never holds still, this is not measured.
     await sleep(500);
-    const before = await holdStill(screen, rect, SETTLE_MS, 10_000);
-    const statusStart = now();
-    writeFileSync(touched, Buffer.concat([original, Buffer.from("\nbench\n")]));
+    const rect = app.statusRect;
+    const before = rect ? await holdStill(screen, rect, SETTLE_MS, 10_000) : null;
     /** @type {number | null} */
     let statusMs = null;
-    while (statusMs === null && now() - statusStart < STATUS_TIMEOUT_MS) {
-      if (changedSamples(before, screen.frame(rect)) >= MIN_CHANGED) statusMs = now() - statusStart;
-      else await sleep(POLL_MS);
+    if (before) {
+      const statusStart = now();
+      writeFileSync(touched, Buffer.concat([original, Buffer.from("\nbench\n")]));
+      while (statusMs === null && now() - statusStart < STATUS_TIMEOUT_MS) {
+        if (changedSamples(before, screen.frame(rect)) >= MIN_CHANGED) statusMs = now() - statusStart;
+        else await sleep(POLL_MS);
+      }
+      await sleep(400);
+      if (shot) writeFileSync(shot.replace(/\.ppm$/, "-status.ppm"), screen.ppm());
     }
-    await sleep(400);
-    if (shot) writeFileSync(shot.replace(/\.ppm$/, "-status.ppm"), screen.ppm());
     return {
       ...times,
       // False when the last state arrived in the closing seconds: the watch was too short to trust.
@@ -298,21 +323,19 @@ async function runOnce(app, repo, shot) {
       statusMs,
     };
   } finally {
-    writeFileSync(touched, original);
-    for (const signal of /** @type {const} */ (["SIGTERM", "SIGKILL"])) {
-      for (const pid of processTree(marker)) {
-        try {
-          process.kill(pid, signal);
-        } catch {
-          // Already gone.
-        }
-      }
+    try {
+      writeFileSync(touched, original);
+    } finally {
+      signalApp("SIGTERM");
       await sleep(400);
+      signalApp("SIGKILL");
+      await sleep(400);
+      screen?.close();
+      xvfb.kill();
+      await sleep(100);
+      rmSync(dir, { recursive: true, force: true });
+      abandon = null;
     }
-    screen?.close();
-    xvfb.kill();
-    await sleep(100);
-    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -343,6 +366,12 @@ export function parseArgs(argv) {
 /** @param {string[]} argv */
 async function main(argv) {
   const opts = parseArgs(argv);
+  for (const signal of /** @type {const} */ (["SIGINT", "SIGTERM"])) {
+    process.once(signal, () => {
+      abandon?.();
+      process.exit(1);
+    });
+  }
   const config = JSON.parse(readFileSync(opts.config, "utf8"));
   const apps = config.apps.filter((/** @type {any} */ a) => !opts.app || a.id === opts.app);
   const repos = config.repos.filter((/** @type {any} */ r) => !opts.repo || r.id === opts.repo);
@@ -371,7 +400,8 @@ async function main(argv) {
         app: app.id,
         repo: repo.id,
         first_window_ms: summary(list, "firstWindowMs"),
-        ready_ms: summary(list, "readyMs"),
+        // Only runs that reached a lasting state; the rest stay in `runs`.
+        ready_ms: summary(list.filter((/** @type {any} */ r) => r.held), "readyMs"),
         ready_held: list.every((/** @type {any} */ r) => r.held === true),
         memory_bytes: summary(list, "memoryBytes"),
         scroll_fps: summary(list, "scrollFps"),

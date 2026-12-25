@@ -221,13 +221,14 @@ export function renderMatrix({ criteria, products }) {
 }
 
 /**
- * How much a person can use today: an unreleased cell counts for less than the
- * same cell in a published release. Undefined when there is nothing to compare.
+ * How much a person can use today. What is in no published release counts for
+ * less than anything published, even a part of the feature, because nobody can
+ * use it yet. Undefined when there is nothing to compare.
  * @param {any} cell
  */
 function standing(cell) {
   const rank = { yes: 2, partial: 1, no: 0 }[/** @type {"yes" | "partial" | "no"} */ (cell.status)];
-  return rank === undefined ? undefined : rank - (cell.unreleased ? 0.5 : 0);
+  return rank === undefined ? undefined : cell.unreleased ? rank / 4 : rank;
 }
 
 /**

@@ -82,6 +82,7 @@ The tables are shorter than the matrix, but they always include every row where 
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Git workflows** | Built-in conflict editor | ✅ | ? | ✅ | ◐ | ◐ | ? | ? | ◐ | ? |
 |  | Stacked branches | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ? |
+|  | Submodules and Git LFS | ✅† | ◐ | ? | ? | ? | ? | ? | ? | ? |
 |  | Several repositories in one window | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **Commit graph** | Multi-branch commit graph | ✅ | ? | ? | ? | ? | ? | ? | ? | ? |
 | **Pull request review** | Create a pull request | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -124,7 +125,7 @@ The tables are shorter than the matrix, but they always include every row where 
 |  | Settings sync | ◐† | ◐ | ◐ | ◐ | ◐ | ? | ? | ? | ✅ |
 |  | Import from other tools | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
 | **Pricing, licensing and privacy** | Usable at no cost | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | ✅ |
-|  | Works without an account | ✅ | ✅ | ? | ? | ❌ | ◐ | ◐ | ✅ | ✅ |
+|  | Works without an account | ✅ | ✅ | ? | ? | ❌ | ◐ | ✅ | ✅ | ✅ |
 |  | Open source | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ? | ✅ | ✅ |
 |  | Telemetry off by default or can be turned off | ✅ | ✅ | ✅ | ? | ◐ | ◐ | ◐ | ✅ | ✅ |
 <!-- END GENERATED: parity-workbenches -->
@@ -139,7 +140,7 @@ The tables are shorter than the matrix, but they always include every row where 
 |  | Built-in conflict editor | ✅ | ✅ | ◐ | ✅ | ✅ | ◐ | ✅ |
 |  | Undo Git operations | ◐ | ✅ | ✅ | ◐ | ✅ | ◐ | ✅ |
 |  | Worktree management | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ |
-|  | Stacked branches | ✅ | ✅ | ✅ | ◐ | ? | ? | ✅ |
+|  | Stacked branches | ✅ | ✅ | ✅ | ✅ | ? | ? | ✅ |
 |  | Blame and file history | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ◐ |
 |  | Submodules and Git LFS | ✅† | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
 |  | Several repositories in one window | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
@@ -148,13 +149,14 @@ The tables are shorter than the matrix, but they always include every row where 
 |  | Act from the graph | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Compare two commits | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ |
 | **Pull request review** | Create a pull request | ✅ | ✅ | ✅ | ◐ | ? | ◐ | ◐ |
-|  | Review in the app | ✅ | ◐ | ✅ | ? | ? | ◐ | ? |
+|  | Review in the app | ✅ | ✅ | ✅ | ? | ? | ◐ | ? |
 |  | Show CI checks | ✅ | ✅ | ? | ? | ? | ✅ | ✅ |
 |  | Merge a pull request | ✅ | ✅ | ✅ | ? | ? | ❌ | ? |
 |  | More than one host | ◐† | ✅ | ✅ | ✅ | ? | ? | ◐ |
 | **Parallel agents** | Run agents in parallel | ✅ | ✅ | ❌ | ? | ? | ? | ? |
 |  | Isolated checkout per agent | ✅ | ✅ | ◐ | ? | ? | ? | ? |
 | **Agent chat and session experience** | Approve actions in the app | ✅† | ✅ | ❌ | ? | ? | ? | ? |
+|  | Review the agent's changes | ✅† | ◐ | ◐ | ? | ? | ? | ? |
 | **Code intelligence** | Call graph or impact queries | ✅ | ? | ? | ? | ? | ? | ? |
 | **Accessibility and keyboard** | Screen reader support | ◐ | ? | ? | ? | ? | ✅ | ? |
 |  | Rebind shortcuts | ◐† | ? | ◐ | ? | ✅ | ? | ✅ |
@@ -179,6 +181,7 @@ The tables are shorter than the matrix, but they always include every row where 
 |  | Worktree management | ✅ | ✅ | ✅ |
 |  | Stacked branches | ✅ | ◐ | ? |
 |  | Blame and file history | ✅ | ✅ | ✅ |
+|  | Submodules and Git LFS | ✅† | ◐ | ? |
 |  | Several repositories in one window | ✅ | ✅ | ✅ |
 | **Commit graph** | Multi-branch commit graph | ✅ | ✅ | ✅ |
 | **Pull request review** | Create a pull request | ✅ | ✅ | ◐ |

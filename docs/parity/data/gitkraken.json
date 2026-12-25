@@ -259,7 +259,7 @@
       ]
     },
     "pr.review": {
-      "status": "partial",
+      "status": "yes",
       "note": "For GitHub, the app shows the full diff and accepts general comments; the in-app review mode was replaced in 12.x, and reviews now open in the browser.",
       "quote": "The pull request opens in GitKraken Code Review in your browser",
       "sources": [

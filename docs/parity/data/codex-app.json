@@ -536,8 +536,8 @@
       "note": "The pricing page does not say."
     },
     "licence.no_account": {
-      "status": "partial",
-      "note": "The usual route is a ChatGPT sign-in; local tasks can instead use Amazon Bedrock with AWS credentials, chosen on the desktop sign-in screen.",
+      "status": "yes",
+      "note": "Local tasks can use Amazon Bedrock with AWS credentials, chosen on the desktop sign-in screen, so no OpenAI account is needed; the usual route is a ChatGPT sign-in.",
       "quote": "They do not use ChatGPT sign-in",
       "sources": [
         "bedrock",

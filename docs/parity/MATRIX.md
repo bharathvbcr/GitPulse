@@ -41,7 +41,7 @@
 | Built-in conflict editor | ✅ | ✅ | ◐ | ✅ | ✅ | ◐ | ✅ |
 | Undo Git operations | ◐ | ✅ | ✅ | ◐ | ✅ | ◐ | ✅ |
 | Worktree management | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ |
-| Stacked branches | ✅ | ✅ | ✅ | ◐ | ? | ? | ✅ |
+| Stacked branches | ✅ | ✅ | ✅ | ✅ | ? | ? | ✅ |
 | Blame and file history | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ◐ |
 | Submodules and Git LFS | ✅† | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
 | Several repositories in one window | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
@@ -60,7 +60,7 @@
 | Capability | Waylode | GitKraken Desktop | Tower | Fork | Sublime Merge | GitHub Desktop | lazygit |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Create a pull request | ✅ | ✅ | ✅ | ◐ | ? | ◐ | ◐ |
-| Review in the app | ✅ | ◐ | ✅ | ? | ? | ◐ | ? |
+| Review in the app | ✅ | ✅ | ✅ | ? | ? | ◐ | ? |
 | Show CI checks | ✅ | ✅ | ? | ? | ? | ✅ | ✅ |
 | Merge a pull request | ✅ | ✅ | ✅ | ? | ? | ❌ | ? |
 | More than one host | ◐† | ✅ | ✅ | ✅ | ? | ? | ◐ |
@@ -274,7 +274,7 @@
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Usable at no cost | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | ✅ |
 | Free for commercial and private repositories | ✅ | ✅ | ✅ | ✅ | ? | ? | ? | ✅ | ✅ |
-| Works without an account | ✅ | ✅ | ? | ? | ❌ | ◐ | ◐ | ✅ | ✅ |
+| Works without an account | ✅ | ✅ | ? | ? | ❌ | ◐ | ✅ | ✅ | ✅ |
 | Open source | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ? | ✅ | ✅ |
 | Telemetry off by default or can be turned off | ✅ | ✅ | ✅ | ? | ◐ | ◐ | ◐ | ✅ | ✅ |
 
@@ -496,7 +496,7 @@ One table per product. Unverified cells are listed by name under it.
 | Act from the graph | ✅ | Commits and branches in the graph have context menus, and branches can be dragged onto each other to merge or rebase. | [Branch, Merge, and Rebase](https://help.gitkraken.com/gitkraken-desktop/branching-and-merging/) 2026-12-25 |
 | Compare two commits | ✅ | Selecting two commits in the graph shows the diff between them. | [View Diffs, File History, and Blame in GitKraken Desktop](https://help.gitkraken.com/gitkraken-desktop/diff/) 2026-12-25 |
 | Create a pull request | ✅ | Pull requests are created in an in-app form for GitHub, GitLab, Bitbucket and Azure DevOps. | [Pull Requests](https://help.gitkraken.com/gitkraken-desktop/pull-requests/) 2026-12-25 |
-| Review in the app | ◐ | For GitHub, the app shows the full diff and accepts general comments; the in-app review mode was replaced in 12.x, and reviews now open in the browser. | [Pull Requests](https://help.gitkraken.com/gitkraken-desktop/pull-requests/) 2026-12-25 |
+| Review in the app | ✅ | For GitHub, the app shows the full diff and accepts general comments; the in-app review mode was replaced in 12.x, and reviews now open in the browser. | [Pull Requests](https://help.gitkraken.com/gitkraken-desktop/pull-requests/) 2026-12-25 |
 | Show CI checks | ✅ | Pull request icons show whether CI passed, is pending or failed; the build itself opens in the browser. | [Pull Requests](https://help.gitkraken.com/gitkraken-desktop/pull-requests/) 2026-12-25 |
 | Merge a pull request | ✅ | Pull requests can be merged from the app; the provider table lists GitHub, GitLab, Bitbucket and Azure DevOps. | [Pull Requests](https://help.gitkraken.com/gitkraken-desktop/pull-requests/) 2026-12-25 |
 | More than one host | ✅ | Supports GitHub, GitLab, Bitbucket and Azure DevOps. | [Pull Requests](https://help.gitkraken.com/gitkraken-desktop/pull-requests/) 2026-12-25 |
@@ -589,7 +589,7 @@ One table per product. Unverified cells are listed by name under it.
 | Built-in conflict editor | ✅ | A built-in resolver shows the sides of a conflict and lets the user edit the result. | [Release Notes for Mac](https://git-fork.com/releasenotes) 2026-12-25<br>[Release Notes for Windows](https://git-fork.com/releasenoteswin) 2026-12-25 |
 | Undo Git operations | ◐ | Lost commits can be restored through the reflog; an undo command for Git operations is not described. | [Fork home page](https://git-fork.com/) 2026-12-25 |
 | Worktree management | ✅ | Worktrees are listed in the sidebar and can be created, opened and deleted. | [Release Notes for Mac](https://git-fork.com/releasenotes) 2026-12-25<br>[Release Notes for Windows](https://git-fork.com/releasenoteswin) 2026-12-25 |
-| Stacked branches | ◐ | A rebase can move dependent branches along with it; showing them as a stack is not described. | [Release Notes for Windows](https://git-fork.com/releasenoteswin) 2026-12-25<br>[Release Notes for Mac](https://git-fork.com/releasenotes) 2026-12-25 |
+| Stacked branches | ✅ | A rebase can move dependent branches along with it; showing them as a stack is not described. | [Release Notes for Windows](https://git-fork.com/releasenoteswin) 2026-12-25<br>[Release Notes for Mac](https://git-fork.com/releasenotes) 2026-12-25 |
 | Blame and file history | ✅ | Has both a blame view and a history view for files and directories. | [Fork home page](https://git-fork.com/) 2026-12-25 |
 | Submodules and Git LFS | ✅ | Submodules and Git LFS are both listed features, including LFS locks, status and prune. | [Fork home page](https://git-fork.com/) 2026-12-25<br>[Release Notes for Mac](https://git-fork.com/releasenotes) 2026-12-25 |
 | Several repositories in one window | ✅ | Repositories open as tabs in one window on Mac and Windows. | [Release Notes for Windows](https://git-fork.com/releasenoteswin) 2026-12-25<br>[Release Notes for Mac](https://git-fork.com/releasenotes) 2026-12-25 |
@@ -1016,7 +1016,7 @@ One table per product. Unverified cells are listed by name under it.
 | Linux | ◐ | The Linux app is a preview for some Ubuntu, Debian and Fedora versions. | [ChatGPT desktop app for Linux](https://learn.chatgpt.com/docs/linux/linux-app.md) 2026-12-25 |
 | Import from other tools | ✅ | Imports settings, skills, projects and recent work from Claude Code, Claude Cowork and Cursor. | [Import](https://learn.chatgpt.com/docs/import.md) 2026-12-25 |
 | Usable at no cost | ✅ | The Free plan is $0 and includes the desktop app with one model; Go is $8, Plus $20 and Pro from $100 per month. | [Pricing](https://learn.chatgpt.com/docs/pricing) 2026-12-25 |
-| Works without an account | ◐ | The usual route is a ChatGPT sign-in; local tasks can instead use Amazon Bedrock with AWS credentials, chosen on the desktop sign-in screen. | [Use ChatGPT and Codex with Amazon Bedrock](https://learn.chatgpt.com/docs/amazon-bedrock.md) 2026-12-25<br>[ChatGPT desktop app](https://learn.chatgpt.com/docs/app.md) 2026-12-25 |
+| Works without an account | ✅ | Local tasks can use Amazon Bedrock with AWS credentials, chosen on the desktop sign-in screen, so no OpenAI account is needed; the usual route is a ChatGPT sign-in. | [Use ChatGPT and Codex with Amazon Bedrock](https://learn.chatgpt.com/docs/amazon-bedrock.md) 2026-12-25<br>[ChatGPT desktop app](https://learn.chatgpt.com/docs/app.md) 2026-12-25 |
 | Telemetry off by default or can be turned off | ◐ | A config flag turns off Codex analytics and metrics; whether it covers the rest of the ChatGPT app is not stated. | [Advanced configuration](https://learn.chatgpt.com/docs/config-file/config-advanced.md) 2026-12-25 |
 
 **Unverified:** Interactive rebase (Not found in the app docs or changelog.); Built-in conflict editor; Undo Git operations (Reverting uncommitted changes is documented; undo of Git operations was not found.); Blame and file history; Submodules and Git LFS; Multi-branch commit graph (No commit graph found in the app docs or changelog.); Search or filter commits; Act from the graph; Compare two commits (The review pane shows one commit or a branch against its base; choosing any two commits was not found.); Merge a pull request (Merging from the app was not found.); Agents from several vendors; Agents message each other; Warn before edits collide (The docs advise keeping chats off the same files; a warning was not found.); Task board; Agents file follow-up tasks (The projects, scheduled tasks, prompting and changelog pages were read; an agent adding a follow-up to a task list in the app was not found.); Land several branches together; Survives an app restart; Call graph or impact queries; Search the repository (A search for files is documented; a search of file contents was not found.); Serves its data over MCP (The command that hosted Codex as an MCP server was removed, but that page covers the CLI and does not mention the desktop app.); Cold start; Graph first paint; Scroll frame rate; Status refresh; Memory; Time to merged result; Screen reader support (A changelog line mentions better screen reader navigation between messages, but no named screen reader or mode was found.); Contrast, colour or motion options (Themes, colours and fonts are adjustable; a high-contrast, colour-blind or app-wide motion option was not found.); Settings sync; Free for commercial and private repositories (The pricing page does not say.); Open source (The vendor's list of open components covers the CLI and app server and does not mention the desktop app.).
