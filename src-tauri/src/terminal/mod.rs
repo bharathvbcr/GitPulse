@@ -6344,6 +6344,9 @@ pub(crate) fn spawn_at_with_isolation(
         spawned.id.clone(),
         ledger.1,
         agent_launcher(&spawned.shell).is_some(),
+        parent_terminal
+            .clone()
+            .map(|parent| (parent, launcher_label.to_owned())),
     );
     let parent_row_id = parent_terminal
         .as_deref()
@@ -8006,15 +8009,19 @@ fn process_identity(pid: Option<u32>) -> Result<(u32, String), String> {
 /// `append`: a PTY that could not be logged is still a PTY the user asked for.
 /// The failure is counted and surfaced through `LedgerStatus` rather than
 /// refusing the session.
+///
+/// `opened_by` is the session that asked for a child, and what it asked for. A
+/// child is the agent's doing whatever it runs, so its row says so.
 fn record_session_spawn(
     repository: String,
     shell: String,
     session_id: String,
     args: Option<Vec<String>>,
     is_agent: bool,
+    opened_by: Option<(String, String)>,
 ) {
     let work = move || {
-        let actor_kind = if is_agent {
+        let actor_kind = if is_agent || opened_by.is_some() {
             crate::ledger::ActorKind::Agent
         } else {
             crate::ledger::ActorKind::Human
@@ -8047,7 +8054,9 @@ fn record_session_spawn(
             before_ref: None,
             after_ref: None,
             duration_ms: None,
-            detail_json: None,
+            detail_json: opened_by.map(|(parent, launcher)| {
+                serde_json::json!({ "parent_session_id": parent, "launcher": launcher }).to_string()
+            }),
             event_stamp: None,
         });
     };
