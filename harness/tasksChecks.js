@@ -669,7 +669,8 @@ const fitsViewport = (el, pad = 1) => {
   return r.width > 0 && r.height > 0 && r.left >= -pad && r.top >= -pad && r.right <= innerWidth + pad && r.bottom <= innerHeight + pad;
 };
 const uncropped = (el) => Boolean(el) && el.scrollWidth <= el.clientWidth + 1;
-const openRepoPicker = async () => { if (!repoPopup()) repoToggle()?.click(); await settle(80); return repoPopup(); };
+// A sheet that was only just asked for has no picker yet.
+const openRepoPicker = async () => { await wait(() => repoToggle()); if (!repoPopup()) repoToggle().click(); await wait(() => repoPopup()); await settle(80); return repoPopup(); };
 // Dismissed the way a reader dismisses it: a pointerdown outside. The picker
 // listens on the capture phase, so this reaches it from `body`.
 const closeRepoPicker = async () => { if (repoPopup()) document.body.dispatchEvent(new PointerEvent("pointerdown", {bubbles:true})); await settle(60); };
