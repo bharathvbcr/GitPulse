@@ -2819,6 +2819,9 @@ impl OrchestrateCall {
                     .saturating_add(first_prompt)
                     .saturating_add(Duration::from_secs(5))
             }
+            Self::Spawn {
+                command: Some(_), ..
+            } => Duration::from_secs(12).saturating_add(NEW_SHELL_WAIT),
             _ => Duration::from_secs(12),
         }
     }
@@ -4490,6 +4493,11 @@ struct SpawnResult {
     provider_session_id: Option<String>,
     load_warning: Option<String>,
     shared_cwd_warning: Option<String>,
+    /// The event sequence from before the first command, 0 without one.
+    baseline_seq: u64,
+    /// Whether a shell's first command was typed; none without one.
+    command_sent: Option<bool>,
+    command_error: Option<String>,
 }
 
 /// How many split children's grids a session keeps at once (`set_split_child_grids`).
@@ -4994,6 +5002,9 @@ fn spawn_child_internal(
         Duration::from_millis(500),
     )?;
 
+    // Nobody can tell what is in front of a contained shell or of one that is
+    // not a POSIX shell, so their first command is typed at once.
+    let waits_for_prompt = child_isolation.is_none() && child_shell_is_posix();
     // A contained shell is started without the integration.
     let prompt_key = if launcher == "shell"
         && child_isolation.is_none()
@@ -5103,19 +5114,6 @@ fn spawn_child_internal(
     // attach cleanly without hitting "already shown in a tab".
     let _ = detach_session(state, &spawned.id);
 
-    if let Some(cmd) = initial_shell_cmd {
-        let mut line = cmd;
-        if !line.ends_with('\n') {
-            line.push('\n');
-        }
-        write_input_with_origin(
-            state,
-            &spawned.id,
-            enter_endings(line, cfg!(windows)).as_bytes(),
-            InputOrigin::Orchestrator,
-        )?;
-    }
-
     #[cfg(test)]
     if FAIL_BEFORE_ANNOUNCE.with(std::cell::Cell::get) {
         return Err("test: failure after the child started, before it is announced".into());
@@ -5138,6 +5136,23 @@ fn spawn_child_internal(
         split: want_split,
         split_grid_seq,
     });
+
+    // After the event, so the person has the tab in which its start-up files
+    // may be asking something.
+    let (baseline_seq, command_sent, command_error) = match initial_shell_cmd {
+        None => (0, None, None),
+        Some(cmd) => {
+            let (seq, typed) = type_first_command(
+                state,
+                caller.parent_key(),
+                &spawned.id,
+                canonical_repo,
+                cmd,
+                waits_for_prompt,
+            );
+            (seq, Some(typed.is_ok()), typed.err())
+        }
+    };
 
     let ledger_row_id = state.session_ledger.row_id_for_terminal(&spawned.id);
     let provider_session_id = state
@@ -5165,7 +5180,176 @@ fn spawn_child_internal(
         provider_session_id,
         load_warning,
         shared_cwd_warning,
+        baseline_seq,
+        command_sent,
+        command_error,
     })
+}
+
+/// Types a new shell's first command and says whether it went in, with the event
+/// sequence from before it. It never closes the shell: the caller has its id.
+fn type_first_command(
+    state: &TerminalSessions,
+    parent_key: &str,
+    session_id: &str,
+    canonical_repo: &str,
+    mut line: String,
+    waits_for_prompt: bool,
+) -> (u64, Result<(), String>) {
+    if !line.ends_with('\n') {
+        line.push('\n');
+    }
+    if !waits_for_prompt {
+        let written = write_input_with_origin(
+            state,
+            session_id,
+            enter_endings(line, cfg!(windows)).as_bytes(),
+            InputOrigin::Orchestrator,
+        );
+        return (0, written);
+    }
+    let prompt_by = Instant::now() + NEW_SHELL_WAIT;
+    await_new_shell(state, parent_key, session_id, canonical_repo, prompt_by);
+    // What the start-up files did is not the command's.
+    let seq = mark_baseline(state, session_id).unwrap_or(0);
+    let typed = type_command(
+        state,
+        parent_key,
+        session_id,
+        canonical_repo,
+        &line,
+        Some(prompt_by),
+    );
+    let answer = match typed {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => {
+            let open = state
+                .orchestration
+                .lock()
+                .sessions
+                .get(session_id)
+                .is_some_and(|rec| {
+                    let tel = rec
+                        .telemetry
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    !rec.ended && !tel.ended
+                });
+            Err(if open {
+                format!("{why}. The command was not typed, and the shell was left open: once it is at its prompt, exec with its child_session_id")
+            } else {
+                format!("{why}. The command was not typed: the shell ended before its first prompt")
+            })
+        }
+        Err(why) => Err(format!("{why}. The command may not have run")),
+    };
+    (seq, answer)
+}
+
+/// Waits until a new shell may be given its command, until it is refused for
+/// good or until `prompt_by`. It decides nothing: [`type_command`] does.
+fn await_new_shell(
+    state: &TerminalSessions,
+    parent_key: &str,
+    session_id: &str,
+    canonical_repo: &str,
+    prompt_by: Instant,
+) {
+    loop {
+        let _ = settle_screen(state, session_id, Duration::ZERO);
+        match refuse_new_shell(state, parent_key, session_id, canonical_repo) {
+            Err(why) if may_come_to_its_prompt(&why) && Instant::now() < prompt_by => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Types `wire` into a shell once it is seen waiting for it. `Ok(Some(why))`:
+/// refused before anything was typed. `prompt_by` is given for a shell that was
+/// just started, which is asked again until then.
+fn type_command(
+    state: &TerminalSessions,
+    parent_key: &str,
+    session_id: &str,
+    canonical_repo: &str,
+    wire: &str,
+    prompt_by: Option<Instant>,
+) -> Result<Option<String>, String> {
+    let run_write = || {
+        let wire = wire.to_owned();
+        let state_cloned = state.clone();
+        let write_to = session_id.to_owned();
+        let parent_key = parent_key.to_owned();
+        let repo = canonical_repo.to_owned();
+        move || -> Result<Option<String>, String> {
+            let mut refused = None;
+            let written = write_checked(
+                enter_endings(wire, cfg!(windows)).as_bytes(),
+                None,
+                || {
+                    let _ = settle_screen(&state_cloned, &write_to, SCREEN_SYNC_BUDGET);
+                    // Its start-up files may be asking the person something,
+                    // and the command would answer it.
+                    let judged = if prompt_by.is_some() {
+                        refuse_new_shell(&state_cloned, &parent_key, &write_to, &repo)
+                    } else {
+                        refuse_typing(&state_cloned, &parent_key, &write_to, &repo, false)
+                    };
+                    refused = judged.as_ref().err().cloned();
+                    judged
+                },
+                |bytes| {
+                    write_input_with_origin(
+                        &state_cloned,
+                        &write_to,
+                        bytes,
+                        InputOrigin::Orchestrator,
+                    )
+                },
+                || {},
+            );
+            match (written, refused) {
+                (Err(_), Some(why)) => Ok(Some(why)),
+                (written, _) => written.map(|()| None).map_err(|(why, _)| why),
+            }
+        }
+    };
+    loop {
+        let written = match state.input_lane(session_id) {
+            Ok(lane) => lane.run_blocking("terminal_orchestrate_exec", run_write()),
+            Err(_) => run_write()(),
+        };
+        match &written {
+            // Nothing was typed, so asking again types it once.
+            Ok(Some(why))
+                if may_come_to_its_prompt(why)
+                    && prompt_by.is_some_and(|by| Instant::now() < by) =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => return written,
+        }
+    }
+}
+
+/// Makes what the child has done so far old news to the next wait.
+fn mark_baseline(state: &TerminalSessions, session_id: &str) -> Result<u64, String> {
+    let mut inner = state.orchestration.lock();
+    let rec = inner
+        .sessions
+        .get_mut(session_id)
+        .ok_or_else(|| LINEAGE_REFUSAL.to_string())?;
+    let seq = rec
+        .telemetry
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .event_seq;
+    rec.baseline_event_seq = seq;
+    Ok(seq)
 }
 
 #[derive(Debug)]
@@ -6123,7 +6307,9 @@ pub(crate) fn execute_with_shell_reads(
                 "launcher": res.launcher,
                 "cwd": res.cwd,
                 "split": res.split,
-                "baseline_seq": 0,
+                "baseline_seq": res.baseline_seq,
+                "command_sent": res.command_sent,
+                "command_error": res.command_error,
                 "gate_checked": res.gate_checked,
                 "gate_notice": res.gate_notice,
                 "name": res.name,
@@ -6252,97 +6438,31 @@ pub(crate) fn execute_with_shell_reads(
             // command's.
             let prompt_by = Instant::now() + NEW_SHELL_WAIT;
             if spawned_new {
-                loop {
-                    let _ = settle_screen(state, &target_id, Duration::ZERO);
-                    match refuse_new_shell(state, caller.parent_key(), &target_id, &canonical_repo)
-                    {
-                        Err(why) if may_come_to_its_prompt(&why) && Instant::now() < prompt_by => {
-                            std::thread::sleep(Duration::from_millis(25));
-                        }
-                        _ => break,
-                    }
-                }
+                await_new_shell(
+                    state,
+                    caller.parent_key(),
+                    &target_id,
+                    &canonical_repo,
+                    prompt_by,
+                );
             }
             let _ = state
                 .orchestration
                 .sync_screen(&target_id, SCREEN_SYNC_BUDGET);
-            let baseline_seq = {
-                let mut inner = state.orchestration.lock();
-                let rec = inner
-                    .sessions
-                    .get_mut(&target_id)
-                    .ok_or_else(|| LINEAGE_REFUSAL.to_string())?;
-                let seq = rec
-                    .telemetry
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .event_seq;
-                rec.baseline_event_seq = seq;
-                seq
-            };
+            let baseline_seq = mark_baseline(state, &target_id)?;
 
             let nonce = mint_session_token()?;
             let exec_tag = format!("gpexec_{}", &nonce[SESSION_TOKEN_PREFIX.len()..21]);
             let exit_after = !keep && spawned_new;
             let wire = encode_exec_wrapper(&command, &exec_tag, exit_after);
-            // `Ok(Some(why))`: refused before anything was typed.
-            let run_write = || {
-                let wire = wire.clone();
-                let state_cloned = state.clone();
-                let write_to = target_id.clone();
-                let parent_key = caller.parent_key().to_owned();
-                let repo = canonical_repo.clone();
-                move || -> Result<Option<String>, String> {
-                    let mut refused = None;
-                    let written = write_checked(
-                        enter_endings(wire, cfg!(windows)).as_bytes(),
-                        None,
-                        || {
-                            let _ = settle_screen(&state_cloned, &write_to, SCREEN_SYNC_BUDGET);
-                            // Its start-up files may be asking the person
-                            // something, and the command would answer it.
-                            let judged = if spawned_new {
-                                refuse_new_shell(&state_cloned, &parent_key, &write_to, &repo)
-                            } else {
-                                refuse_typing(&state_cloned, &parent_key, &write_to, &repo, false)
-                            };
-                            refused = judged.as_ref().err().cloned();
-                            judged
-                        },
-                        |bytes| {
-                            write_input_with_origin(
-                                &state_cloned,
-                                &write_to,
-                                bytes,
-                                InputOrigin::Orchestrator,
-                            )
-                        },
-                        || {},
-                    );
-                    match (written, refused) {
-                        (Err(_), Some(why)) => Ok(Some(why)),
-                        (written, _) => written.map(|()| None).map_err(|(why, _)| why),
-                    }
-                }
-            };
-            let written = loop {
-                let written = match state.input_lane(&target_id) {
-                    Ok(lane) => lane.run_blocking("terminal_orchestrate_exec", run_write()),
-                    Err(_) => run_write()(),
-                };
-                match &written {
-                    // Nothing was typed, so asking again types it once.
-                    Ok(Some(why))
-                        if spawned_new
-                            && may_come_to_its_prompt(why)
-                            && Instant::now() < prompt_by =>
-                    {
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    _ => break written,
-                }
-            };
+            let written = type_command(
+                state,
+                caller.parent_key(),
+                &target_id,
+                &canonical_repo,
+                &wire,
+                spawned_new.then_some(prompt_by),
+            );
             let failed = match written {
                 Ok(None) => None,
                 Ok(Some(why)) if !spawned_new => return Err(why),
@@ -8356,6 +8476,86 @@ pub(crate) mod tests {
                 left.is_empty(),
                 "the shell nobody can name is open: {left:?}"
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_spawns_command_does_not_answer_its_start_up_files_question() {
+        let profile = concat!(
+            "printf 'Update now? [y/N] '\n",
+            "read -r answer\n",
+            "printf '%s' \"$answer\" > \"$HOME/answer\"\n",
+        );
+        with_start_up_file(profile, |home| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let call = shell_spawn(&repo, &token, "echo ran > \"$HOME/ran\"");
+            assert_eq!(
+                call.reply_deadline(),
+                Duration::from_secs(12) + NEW_SHELL_WAIT
+            );
+            let spawned = execute(&state, &ui, call).expect("the shell is there");
+            assert_eq!(spawned["command_sent"], false, "{spawned}");
+            assert!(
+                spawned["command_error"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("was not typed")),
+                "{spawned}"
+            );
+            assert!(!home.join("answer").exists(), "something was typed");
+            let child = spawned["child_session_id"].as_str().unwrap();
+            assert!(!state.orchestration.lock().sessions[child].ended);
+            let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_ends_before_its_prompt_is_not_said_to_be_open() {
+        with_start_up_file("exit 3\n", |home| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let call = shell_spawn(&repo, &token, "echo ran > \"$HOME/ran\"");
+            let spawned = execute(&state, &ui, call).expect("the shell was started");
+            assert_eq!(spawned["command_sent"], false, "{spawned}");
+            let why = spawned["command_error"].as_str().unwrap_or_default();
+            assert!(why.contains("the shell ended"), "{spawned}");
+            assert!(!why.contains("left open"), "{spawned}");
+            assert!(!home.join("ran").exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_spawns_command_runs_once_a_slow_shell_is_at_its_prompt() {
+        with_start_up_file("sleep 2\n", |home| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let call = shell_spawn(&repo, &token, "echo ran > \"$HOME/ran\"");
+            let spawned = execute(&state, &ui, call).expect("spawned");
+            assert_eq!(spawned["command_sent"], true, "{spawned}");
+            assert!(spawned["command_error"].is_null(), "{spawned}");
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(30), || home
+                    .join("ran")
+                    .exists()),
+                "the command never ran"
+            );
+            let child = spawned["child_session_id"].as_str().unwrap();
+            let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
         });
     }
 
