@@ -34,10 +34,13 @@ pub const MAX_REWRITTEN_PARENTS: usize = 32;
 ///   handed on through dropped commits like any parent, so the survivor
 ///   ends in the same honest fading stub `git log --parents -n N -- path`
 ///   prints for a parent beyond the limit, instead of posing as a root;
-/// - an empty id, or one sitting at or above the child (malformed order),
-///   carries no lineage: the survivor that names it keeps it verbatim (the
-///   lane solver still draws the stub) but a dropped commit never passes
-///   it on;
+/// - the empty id ([`super::UNKNOWN_PARENT`]) is how the reader marks the
+///   edge of a shallow clone, which is ancestry past a cut just the same: it
+///   is handed on too, so filtering out the boundary commit does not turn
+///   its child into the root of the history;
+/// - an id sitting at or above the child (malformed order) carries no
+///   lineage: the survivor that names it keeps it verbatim (the lane solver
+///   still draws the stub) but a dropped commit never passes it on;
 /// - duplicates collapse to the first mention and the list is capped at
 ///   [`MAX_REWRITTEN_PARENTS`].
 ///
@@ -120,9 +123,10 @@ pub fn simplify_history_reporting(commits: &[RawCommitNode], keep: &[bool]) -> S
                     }
                 }
                 _ => {
-                    // Ancestry past the window is real and travels; an
-                    // empty or malformed id is the survivor's own stub only.
-                    let past_window = !parent.is_empty() && !row_of.contains_key(parent.as_str());
+                    // Ancestry past the window or a shallow boundary is real
+                    // and travels; a malformed id is the survivor's own stub
+                    // only.
+                    let past_window = !row_of.contains_key(parent.as_str());
                     if kept(i) || past_window {
                         lost += push_parent(&mut parents, parent);
                     }
@@ -267,23 +271,36 @@ mod tests {
     }
 
     #[test]
-    fn ancestry_past_the_window_is_inherited_but_empty_and_malformed_ids_are_not() {
+    fn ancestry_past_the_window_or_a_shallow_boundary_is_inherited_but_malformed_ids_are_not() {
         let commits = vec![
             node("a", &["b", "", "ghost"]),
             node("b", &["", "ghost", "c"]),
             node("c", &["a"]), // malformed: parent above the child
         ];
         let rows = simplify_history(&commits, &[true, false, true]);
-        // Through dropped b, a inherits the out-of-window ghost and c (b's
-        // empty id is not lineage); its own "" stays, its own ghost is a
-        // duplicate of the inherited one.
-        assert_eq!(parents_of(&rows, "a"), ["ghost", "c", ""]);
+        // Through dropped b, a inherits b's unknown parent, the out-of-window
+        // ghost and c, in b's order; its own "" and ghost are duplicates of
+        // the inherited ones.
+        assert_eq!(parents_of(&rows, "a"), ["", "ghost", "c"]);
         // c's malformed back-edge is its own, so it stays.
         assert_eq!(parents_of(&rows, "c"), ["a"]);
         // With c dropped too, c's malformed edge is not handed on: a keeps
-        // the real past-window ancestor and its own empty stub only.
+        // the unknown parent and the real past-window ancestor only.
         let rows = simplify_history(&commits, &[true, false, false]);
-        assert_eq!(parents_of(&rows, "a"), ["ghost", ""]);
+        assert_eq!(parents_of(&rows, "a"), ["", "ghost"]);
+    }
+
+    /// Filtering out the boundary commit of a shallow clone must not turn the
+    /// commit above it into the root of the history.
+    #[test]
+    fn a_dropped_shallow_boundary_leaves_a_stub_not_a_root() {
+        let commits = vec![
+            node("a", &["b"]),
+            node("b", &["edge"]),
+            node("edge", &[crate::graph::UNKNOWN_PARENT]),
+        ];
+        let rows = simplify_history(&commits, &[true, false, false]);
+        assert_eq!(parents_of(&rows, "a"), [crate::graph::UNKNOWN_PARENT]);
     }
 
     /// The has_more cut: a survivor whose dropped parent continues past the

@@ -300,6 +300,65 @@ fn replace_refs_turn_the_graph_off_so_nothing_is_judged() {
     );
 }
 
+/// `git pack-refs` moves replace refs out of `refs/replace`, and git still
+/// refuses the graph.
+#[test]
+fn packed_replace_refs_turn_the_graph_off_too() {
+    let _g = serial();
+    let dir = repo_with_commits(3);
+    run_git(dir.path(), &["replace", "HEAD", "HEAD~1"]);
+    run_git(dir.path(), &["pack-refs", "--all", "--prune"]);
+    let loose = dir.path().join(".git/refs/replace");
+    assert!(
+        !std::fs::read_dir(&loose).is_ok_and(|mut entries| entries.next().is_some()),
+        "the fixture must leave no loose replace ref"
+    );
+    let report = detect(dir.path());
+    assert_state(&report, CommitGraphState::Unknown);
+    assert!(
+        report.note.as_deref().unwrap_or("").contains("replace"),
+        "{report:?}"
+    );
+}
+
+/// `git switch --orphan` leaves HEAD without a commit while every other branch
+/// keeps its history: that is not an empty repository, loose refs or packed.
+#[test]
+fn an_orphan_branch_beside_real_history_is_not_an_empty_repository() {
+    let _g = serial();
+    let dir = repo_with_commits(3);
+    run_git(dir.path(), &["checkout", "-q", "--orphan", "fresh"]);
+    for packed in [false, true] {
+        if packed {
+            run_git(dir.path(), &["pack-refs", "--all", "--prune"]);
+        }
+        let report = detect(dir.path());
+        assert_state(&report, CommitGraphState::Missing);
+        assert!(
+            report
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("other refs do"),
+            "{report:?}"
+        );
+    }
+
+    run_git(dir.path(), &["commit-graph", "write", "--reachable"]);
+    let report = detect(dir.path());
+    assert_state(&report, CommitGraphState::NoBloom);
+    assert_eq!(report.head_covered, None);
+
+    run_git(
+        dir.path(),
+        &["commit-graph", "write", "--reachable", "--changed-paths"],
+    );
+    let report = detect(dir.path());
+    assert_state(&report, CommitGraphState::Present);
+    assert_eq!(report.head_covered, None);
+    assert_eq!(report.commits, Some(3));
+}
+
 #[test]
 fn a_repository_with_alternates_is_not_called_missing() {
     let _g = serial();
