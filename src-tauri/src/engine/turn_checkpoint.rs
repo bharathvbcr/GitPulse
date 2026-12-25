@@ -117,6 +117,8 @@ pub const MAX_LIST_LIMIT: usize = 50;
 pub const MAX_DIFF_BYTES: usize = 256 * 1024;
 /// Bytes of `--numstat` read per listed checkpoint.
 const MAX_STAT_BYTES: usize = 256 * 1024;
+/// Changed paths kept per listed checkpoint, for the search index.
+const MAX_TOUCHED_FILES: usize = 64;
 const MAX_SESSION_CHARS: usize = 96;
 const KEY_HEX_CHARS: usize = 16;
 const STAMP_DIGITS: usize = 16;
@@ -1272,6 +1274,10 @@ pub struct TurnCheckpointSummary {
     pub deletions: u64,
     /// False when the numstat was cut at its byte bound.
     pub stats_complete: bool,
+    /// The first [`MAX_TOUCHED_FILES`] of those files, by path. Read in this
+    /// process by the search index; not part of any answer.
+    #[serde(skip)]
+    pub touched_files: Vec<String>,
     pub omissions: Omissions,
 }
 
@@ -1338,8 +1344,19 @@ fn parse_message(contents: &str) -> Parsed {
     parsed
 }
 
-/// `(files, additions, deletions, complete)` of `git diff --numstat base head`.
-fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool), String> {
+/// What `git diff --numstat base head` says. The default is a diff that could
+/// not be read: nothing, and not complete.
+#[derive(Default)]
+struct Numstat {
+    files: usize,
+    additions: u64,
+    deletions: u64,
+    complete: bool,
+    /// The first [`MAX_TOUCHED_FILES`] paths.
+    touched_files: Vec<String>,
+}
+
+fn numstat(repo: &Path, base: &str, to: &str) -> Result<Numstat, String> {
     let (text, incomplete) = git_text_capped(
         repo,
         &[
@@ -1355,19 +1372,24 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
         MAX_STAT_BYTES,
     )
     .map_err(|e| e.message().to_string())?;
-    let mut files = 0usize;
-    let mut additions = 0u64;
-    let mut deletions = 0u64;
+    let mut stats = Numstat {
+        complete: incomplete.is_none(),
+        ..Numstat::default()
+    };
     for line in text.lines() {
         let mut fields = line.splitn(3, '\t');
-        let (Some(add), Some(del), Some(_)) = (fields.next(), fields.next(), fields.next()) else {
+        let (Some(add), Some(del), Some(path)) = (fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
-        files += 1;
-        additions += add.parse::<u64>().unwrap_or(0);
-        deletions += del.parse::<u64>().unwrap_or(0);
+        stats.files += 1;
+        stats.additions += add.parse::<u64>().unwrap_or(0);
+        stats.deletions += del.parse::<u64>().unwrap_or(0);
+        if stats.touched_files.len() < MAX_TOUCHED_FILES {
+            stats.touched_files.push(path.to_string());
+        }
     }
-    Ok((files, additions, deletions, incomplete.is_none()))
+    Ok(stats)
 }
 
 /// A SHA-256 fingerprint of the refs [`list_turn_checkpoints`] would read for
@@ -1415,8 +1437,7 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
                     .map_err(|_| "a checkpoint has no parent to compare with".to_string())?,
             },
         };
-        let (files, additions, deletions, stats_complete) =
-            numstat(&repo, &base, &tip.oid).unwrap_or((0, 0, 0, false));
+        let stats = numstat(&repo, &base, &tip.oid).unwrap_or_default();
         entries.push(TurnCheckpointSummary {
             id: tip.stamp.clone(),
             ref_name: tip.ref_name.clone(),
@@ -1428,10 +1449,11 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
             event: parsed.event,
             session_id: parsed.session_id,
             branch: parsed.branch,
-            files,
-            additions,
-            deletions,
-            stats_complete,
+            files: stats.files,
+            additions: stats.additions,
+            deletions: stats.deletions,
+            stats_complete: stats.complete,
+            touched_files: stats.touched_files,
             omissions: parsed.omissions,
         });
     }

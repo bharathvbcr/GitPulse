@@ -31,6 +31,13 @@ describe("insights/searchInspector — FTS5 search & MCP inspector IPCs", () => 
     expect(formatPayloadBytes(2048)).toBe("2.0 KiB");
   });
 
+  it("leaves the text's own single brackets alone", () => {
+    expect(parseHighlightedSnippet("items[0] logged [debug] in [[auth.rs]]")).toEqual([
+      { text: "items[0] logged [debug] in ", highlighted: false },
+      { text: "auth.rs", highlighted: true },
+    ]);
+  });
+
   it("invokes cmd_transcript_fts_search and cmd_mcp_inspector_recent", async () => {
     const response = { hits: [], backfill_pending: true };
     invokeMock.mockResolvedValueOnce(response);

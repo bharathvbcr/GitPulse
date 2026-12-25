@@ -71,7 +71,9 @@ pub fn fts_metrics_snapshot() -> FtsMetrics {
 
 const FTS_ROWID_BACKFILL_KEY: &str = "fts_doc_rowids_backfilled_v1";
 const LAST_LEDGER_ID_KEY: &str = "last_ledger_id";
-const LAST_TURN_CHECKPOINT_FINGERPRINT_KEY: &str = "last_turn_checkpoint_fingerprint";
+/// `_v2` since the paths a checkpoint touched are indexed: an index filled before
+/// that reads its checkpoints once more.
+const LAST_TURN_CHECKPOINT_FINGERPRINT_KEY: &str = "last_turn_checkpoint_fingerprint_v2";
 
 const FTS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS fts_docs (
@@ -495,16 +497,23 @@ impl TranscriptFtsStore {
                     );
                     let branch = cp.branch.clone().unwrap_or_default();
                     let event = cp.event.clone().unwrap_or_default();
-                    let body = format!(
+                    let mut body = format!(
                         "turn checkpoint {} {} branch={} files={} +{} -{} ref={}",
                         cp.label, event, branch, cp.files, cp.additions, cp.deletions, cp.ref_name
                     );
+                    // In the body too: a snippet is cut from there.
+                    let touched = (!cp.touched_files.is_empty()).then(|| {
+                        let paths = cp.touched_files.join(", ");
+                        body.push(' ');
+                        body.push_str(&paths);
+                        paths
+                    });
                     let id = if linked { &cp.ref_name } else { &cp.id };
                     docs.push(ProvenanceDoc {
                         doc_id: format!("turn:{id}"),
                         source_kind: "turn_checkpoint".to_string(),
                         session_id: cp.session_id.unwrap_or_else(|| "turn".to_string()),
-                        file_path: Some(cp.ref_name),
+                        file_path: touched,
                         timestamp: ts,
                         body,
                     });
@@ -734,7 +743,7 @@ fn matching_docs(
                     session_id,
                     NULLIF(file_path, ''),
                     timestamp,
-                    snippet(provenance_fts, 5, '[', ']', '…', 20),
+                    snippet(provenance_fts, 5, '[[', ']]', '…', 20),
                     -bm25(provenance_fts, 0.0, 1.0, 1.5, 3.0, 0.0, 2.0) AS rank_score
              FROM provenance_fts
              WHERE provenance_fts MATCH ?1
@@ -1003,7 +1012,7 @@ mod tests {
         assert!(hits.iter().all(|h| h.session_id == "sess-alpha"));
         assert!(hits.iter().all(|h| h.score > 0.0));
         assert!(
-            hits.iter().any(|h| h.snippet.contains("[auth")),
+            hits.iter().any(|h| h.snippet.contains("[[auth")),
             "expected highlighted snippet in {hits:?}"
         );
     }
@@ -1523,6 +1532,17 @@ mod tests {
         let hits = store.search("nebula migration", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-cp-2");
+
+        // 5) A checkpoint is found by a file it changed, which the hit names.
+        let hits = store.search("tracked.txt", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        for hit in hits
+            .iter()
+            .chain(&search_readonly_if_exists(&repo_str, "tracked.txt", 10).unwrap())
+        {
+            assert_eq!(hit.file_path.as_deref(), Some("tracked.txt"));
+            assert!(hit.snippet.contains("[[tracked.txt]]"), "{hit:?}");
+        }
     }
 
     #[test]
