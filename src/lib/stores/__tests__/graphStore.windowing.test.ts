@@ -445,7 +445,8 @@ async function openWindowed(total = 5000) {
   });
   store.showRepo("/r");
   await store.loadGraph("/r");
-  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  // Not a timer: Windows rounds one up to its clock tick, and a test here settles thousands of times.
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
   /** Whether every visible row is in the slice the table draws from. */
   const shows = (start: number, count: number) => {
     const s = get(store);
