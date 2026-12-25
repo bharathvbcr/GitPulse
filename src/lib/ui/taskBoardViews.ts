@@ -18,6 +18,7 @@
 
 import { STATUSES, asTaskStatus, isLegacyStatus, type TaskStatus } from "../workbench/vocabulary";
 import { emptyFacet, normalizePriority, type DueFilter, type TaskFacet } from "../workbench/taskOrganize";
+import { facetToQuery, mergeFilters } from "../workbench/taskQuery";
 import {
   isBoardLayout,
   isTaskDensity,
@@ -298,9 +299,19 @@ export function setWipLimit(boards: Record<string, BoardPrefs>, key: string, sta
   return withBoard(boards, key, { ...prefs, wip });
 }
 
+/**
+ * A snapshot with its Filters choices as the filters they are: a view saved
+ * while the selects kept their own state is the same view as the search it
+ * applies as (`facetToQuery`, joined by `mergeFilters`).
+ */
+function comparable(value: TaskViewSnapshot): TaskViewSnapshot {
+  const clean = sanitizeSnapshot(value);
+  return { ...clean, facet: emptyFacet(), search: mergeFilters(clean.search, facetToQuery(clean.facet)) };
+}
+
 /** Whether the board on screen is showing exactly this saved view. */
 export function sameSnapshot(a: TaskViewSnapshot, b: TaskViewSnapshot): boolean {
-  return JSON.stringify(sanitizeSnapshot(a)) === JSON.stringify(sanitizeSnapshot(b));
+  return JSON.stringify(comparable(a)) === JSON.stringify(comparable(b));
 }
 
 /**

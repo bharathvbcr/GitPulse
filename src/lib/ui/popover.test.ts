@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "./popover";
+import { POPOVER_PAGE, popover, popoverExit, restoreFocusTo, type PopoverOptions } from "./popover";
 
 /**
  * A window that remembers exactly which listeners are attached, on which
@@ -981,5 +982,63 @@ describe("popover menuKeyboard mode", () => {
     win.dispatch("keydown", keyEvent("Escape").event, true);
     expect(onDismiss).toHaveBeenCalledTimes(1);
     handle.destroy();
+  });
+});
+
+describe("a popover of a page that is hidden", () => {
+  /** Observers that a test sets off, as a browser does when a box changes and once at the start. */
+  function observers() {
+    const live = new Map<object, { run: () => void; on: unknown }>();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly run: () => void) {}
+      observe(on: unknown) { live.set(this, { run: this.run, on }); }
+      disconnect() { live.delete(this); }
+    });
+    return { report: (on: unknown) => { for (const one of [...live.values()]) if (one.on === on) one.run(); }, count: () => live.size };
+  }
+  function pageWithMenu() {
+    const page = { boxes: 1, getClientRects: () => ({ length: page.boxes }) };
+    const parent = { closest: (selector: string) => (selector === "[data-popover-page]" ? page : null) };
+    return { page, node: Object.assign(fakeNode(), { parentElement: parent }) as unknown as MeasurableNode };
+  }
+
+  it("closes when the page loses its box, and not while it has one", () => {
+    fakeWindow();
+    const seen = observers(), { page, node } = pageWithMenu(), onDismiss = vi.fn();
+    const handle = popover(node, { onDismiss });
+    seen.report(page);
+    expect(onDismiss).not.toHaveBeenCalled();
+    page.boxes = 0;
+    seen.report(page);
+    expect(onDismiss.mock.calls).toEqual([["hidden"]]);
+    handle.destroy();
+    expect(seen.count()).toBe(0);
+  });
+
+  it("closes when it opens for a page that is hidden already, which WebKit's observer does not report", () => {
+    fakeWindow();
+    observers();
+    const frames: Array<() => void> = [];
+    Object.assign(window, { requestAnimationFrame: (run: () => void) => frames.push(run) });
+    const { page, node } = pageWithMenu(), onDismiss = vi.fn();
+    page.boxes = 0;
+    popover(node, { onDismiss });
+    expect(onDismiss, "a page that comes up in the same task keeps its menu").not.toHaveBeenCalled();
+    for (const run of frames) run();
+    expect(onDismiss.mock.calls).toEqual([["hidden"]]);
+  });
+
+  it("watches nothing for one outside every page", () => {
+    fakeWindow();
+    const seen = observers();
+    popover(fakeNode(), {});
+    expect(seen.count()).toBe(1);
+  });
+
+  it("has every page of the app marked that is hidden while another shows", () => {
+    const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
+    const hidden = app.match(/<div[^>]*class:hidden=\{(?:\$interfaceStore\.globalSurface !== |!fleetOpen)[^\n]*/g) ?? [];
+    expect(hidden).toHaveLength(4);
+    for (const root of hidden) expect(root).toContain(POPOVER_PAGE);
   });
 });

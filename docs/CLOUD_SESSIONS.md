@@ -132,7 +132,7 @@ first.
 
 A host with no desktop (a Linux cloud VM or an SSH machine) can run the
 headless `waylode-mcp` and `waylode-hook`. This is a manual procedure: no Linux
-build is published (v0.2.0-beta.2 publishes `.deb` and `.AppImage` desktop installers, not a headless
+build is published (v0.2.0-beta.2, not yet published, has `.deb` and `.AppImage` desktop installers, not a headless
 bundle), `scripts/cloud/setup.sh` does not
 install them, and nothing here is downloadable until the version-locked bundle
 (T-27) and its toolchain probe (T-45) exist. Run these as the user the agent

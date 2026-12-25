@@ -32,7 +32,7 @@ See [Edition boundary spec](../specs/003-primary-and-labs-editions/spec.md) for 
 ### Device Sync & Mobile Steering
 
 - **Encrypted Device Sync**: end-to-end encrypted cross-device sync for Waylode settings, MarkDev vaults, and agent configurations.
-- **Mobile / Web Steering**: away-from-desk approvals, diff inspection, and session steering via `wayloded --relay`.
+- **Mobile / Web Steering**: away-from-desk approvals, diff inspection, and session steering through the hosted relay. The open-source build does not include it: `wayloded --relay` exits with an error.
 
 ### Private PR Gates & Enterprise Governance
 

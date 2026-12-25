@@ -144,6 +144,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   them back. A backup stays until you remove it, and with it any password that was in
   a stash; the app shows the line that removes it. `git push --mirror` sends the
   backups to the remote as well.
+
+- **Task search: ways out of an empty result, counts in completions, and search for agents.**
+  When the filters leave nothing on the board, it offers each filter taken out on its own
+  with how many tasks that would show ("Remove `priority:high` · 4 tasks"). Value
+  completions say how many loaded tasks hold each value. The agents' `waylode_list_tasks`
+  tool takes `query` (every word, as a prefix, in a title or description) and `label` (one
+  exact label).
+
 - **Homebrew cask.** Publishing a stable or beta release runs `publish-homebrew.yml`,
   which checks that the DMG and the app are notarized and then opens a pull request
   for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
@@ -151,6 +159,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- The runners panel says that its AWS option needs a separate `gitpulse-cloud`
+  helper, which does not come with Waylode, before you fill in the forms.
 - A long command is refused if Manvi hasn't answered about it in time, with a
   request to split it.
 - **A build started outside the app is noticed sooner.** While the host-load
@@ -269,6 +279,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   setup script, because the file's nesting was lost.
 - `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not
   exist. It now follows the version of the tree it is in.
+- **Styles added at run time show in release builds.** Tauri added a nonce to the
+  page's `style-src`, which made the webview ignore `'unsafe-inline'` and refuse
+  a Mermaid diagram's stylesheet, a mod's CSS and inline styles in the HTML
+  preview. The style policy now ships as written; scripts are still restricted.
 - **A file linked from a Markdown note opens in the pane that shows the note.** In the terminal dock's file pane the click changed the Code page instead, and the pane stayed where it was. A link to a line (`#L12`) opens at that line, a link to a folder or a missing file says so, and the notes listed as linking here can be clicked.
 - One unreadable line in the old terminal session list no longer keeps every new session from being saved, and Waylode tells you when it can't open the list.
 - On Linux your own Git hooks no longer stop after you log out in a repository where Waylode's pre-push check is installed. For a check installed by an earlier build, Waylode brings them back when it starts; run `waylode-hook install-pre-push` once more to keep them through every logout. Where they can't be found any more, Waylode says so and how to set them again.
@@ -375,6 +389,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   in the repository in front.
 - A right-click in a terminal names the file under the pointer also after new
   output, and an open tab menu no longer closes by itself.
+- A menu closes, or does not open, when Tasks, Agents or Fleet comes up over the page
+  it belongs to. A terminal's menu could stand over the other page and paste into the
+  hidden terminal.
+- A bash, zsh or fish prompt stands there once after a pane changes its width, also with
+  a text of several lines typed or pasted, on both terminal engines. Shell integration
+  must be on.
 - **A handoff no longer blocks its own launch.** After a claim was transferred to the
   agent being kicked off, `waylode_kickoff_agent` refused the launch because of that
   same claim, held as `run:<agent>`. The target's own claim no longer counts; any
@@ -383,6 +403,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **`waylode_merge_queue_plan` obeys the insights switch.** It belonged to no MCP tool
   family, so nothing in `tools.json` could turn it off. Turning `insights` off now
   turns it off too.
+
+- **Task search is one state, and it finds what descriptions say.** The Filters bar's
+  priority, type, owner, label, severity, due and repository selects now read and write
+  the search, like the status select already did: a typed `priority:high` and the select
+  can no longer disagree, each choice shows as a removable chip, and quick filters move
+  their select. Saved views from before keep their choices, brought in as filters. The
+  board asks the store's full-text index for up to three of the search's words, one
+  request each, so a task whose description holds two of the words is a full match, not
+  a partial one. A new word no longer re-reads the whole board from its first page: the
+  tasks already loaded stay, and only the new word is asked for. `-ci` no longer drops
+  "Specific" (an exclusion matches whole words and their forms); `owner:pat` finds "Pat
+  Lee"; label and severity filters ignore case and accents. The archive no longer sends
+  stopwords to the store, which made "crash in the login" demand words starting "in" and
+  "the", and it finds "dependency" for "dependencies".
 
 - **The land queue no longer leaves out tests of code that is new on the target.** The
   tests for a landing were picked from the code map of the checkout, which may not be
@@ -461,6 +495,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   An agent's command in a subshell, such as `(echo '{}' > .mcp.json)`, was not
   recognized as writing a protected file, because the closing bracket was read as
   part of the name. Protected branches and protected files are now read the same way.
+  This also holds for a path with a substitution in it, such as
+  `(echo '{}' > $(pwd)/.claude/settings.json)`.
 
 - **Agents' commands and protected files.** Waylode's command guard also refuses
   a copy or move into a folder where it would create a protected hook, check,
