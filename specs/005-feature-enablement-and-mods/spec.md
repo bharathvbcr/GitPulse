@@ -25,7 +25,7 @@ Three failures follow if nothing changes:
 | --- | --- | --- |
 | **Owns** | The `features` block of `tools.json` and its lenient reader (`src-tauri/src/tool_config.rs`). `cmd_features` / `cmd_features_save`. Rust enforcement of `bg:*` ids in `workbench/ci_watch.rs` and `devmap/live.rs` (`workbench/verification_driver.rs` is deferred with `bg:verification-sweep`). The `features` field of `waylode_status`. The TypeScript feature catalog derived from `VIEW_REGISTRY` (`src/lib/features/`), the pure clamp that maps a disabled view or section to an enabled one, the Settings → Features section, and the door filters (palette, native menu state, header, section bar, shortcut rows, tray, product tour). | this repository |
 | **Delegates To** | Paid and hosted capabilities → the edition gate of spec 003 (`src-tauri/src/remote/config.rs`). Enablement can only narrow what that gate allows; it never grants. Repository authorization → the guarded Git commands and repository trust. Policy decisions → **Manvi**. | spec 003, `Manvi` |
-| **Non-Goals / Forbidden Overlaps** | Never let enablement widen a capability, open a socket, or touch the Keychain. Never make Work → Overview, the minimal status-bar alert strip, Settings or the command palette disableable. Never auto-convert `hiddenViews` into disabled features. Never expose a feature write path over MCP. Never run mod code in the `main` webview: a mod contributes sanitized theme CSS (a property allowlist, scoped under the moddable root, never matching recovery doors), palette commands bound to registered actions and UI slots, nothing executable. | `data-model.md`, `research.md` |
+| **Non-Goals / Forbidden Overlaps** | Never let enablement widen a capability, open a socket, or touch the Keychain. Never make Work → Dashboard, the minimal status-bar alert strip, Settings or the command palette disableable. Never auto-convert `hiddenViews` into disabled features. Never expose a feature write path over MCP. Never run mod code in the `main` webview: a mod contributes sanitized theme CSS (a property allowlist, scoped under the moddable root, never matching recovery doors), palette commands bound to registered actions and UI slots, nothing executable. | `data-model.md`, `research.md` |
 
 ## 3. User Stories & Acceptance Scenarios
 
@@ -46,7 +46,7 @@ So that the app only shows what I use.
 - **Scenario 3: Restore clamps without losing the saved value**
   - **Given** a saved session whose active view is Code and `view:code` is disabled
   - **When** the app starts
-  - **Then** Work → Overview is shown and Code's pane never mounts. The persisted value stays Code, so re-enabling Code restores it.
+  - **Then** Work → Dashboard is shown and Code's pane never mounts. The persisted value stays Code, so re-enabling Code restores it.
 - **Scenario 4: A disabled section falls back to its view's landing section**
   - **Given** `section:insights:coverage` is disabled and a session was on Coverage
   - **When** Insights opens
@@ -141,7 +141,7 @@ So that Waylode can grow surfaces it does not ship. Not built: the agy branch's 
 ## 5. Edge Cases, Exclusions & Open Questions
 
 - **Startup race:** the disabled set arrives by async `invoke`. The frontend keeps a last-known copy in `localStorage` for the first synchronous render, and the Rust answer replaces it. Rust stays the owner, and the copy is never written except from a Rust answer.
-- **Disabling the current view:** it switches to Work → Overview immediately.
+- **Disabling the current view:** it switches to Work → Dashboard immediately.
 - **Tray and Go menu:** their hard-coded targets (`section:history:graph`, `section:insights:pulse`; `src/lib/desktop/menuState.ts:80-81,631`) fall back to `section:work:overview` when disabled.
 - **Excluded from Phase 1:**
   - Moving `autoScanGithubAlerts`, `autoRunCoverage` and `checkForUpdates` into `tools.json`. They already stop their requests when off, because the webview starts those jobs. Moving them is a follow-up for agent visibility. The GitHub alert scan additionally requires `section:insights:health` to be enabled.

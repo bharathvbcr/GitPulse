@@ -8,6 +8,7 @@ import { invoke } from "../ipc/invoke";
 import { readGitHubContext } from "../ipc/githubContext";
 import { formatError } from "../ui/formatError";
 import type { GitHubContext } from "../github/types";
+import { noteGitHubGlance } from "../github/githubGlance";
 import { notePullRequests } from "../github/pullRequestReads";
 import type { GrantView } from "../grants/types";
 import type { CollisionRisk } from "../insights/types";
@@ -402,7 +403,7 @@ export async function loadWork(
     args?: Parameters<typeof invoke>[1],
     options?: Parameters<typeof invoke>[2],
   ): Promise<T> => {
-    if (deps.signal?.aborted) throw new Error("Overview refresh superseded");
+    if (deps.signal?.aborted) throw new Error("Dashboard refresh superseded");
     const read =
       sharesGitHub && command === "cmd_github_context"
         ? () => readGitHubContext<T>(repoPath, { force: deps.forceGitHub === true })
@@ -491,6 +492,14 @@ export async function loadWork(
   }
 
   const github = await githubPromise;
+  // The Dashboard's cards read the pull requests and issues of this same answer.
+  // A superseded load says nothing about GitHub, so it is not recorded.
+  if (!deps.signal?.aborted) {
+    noteGitHubGlance(
+      repoPath,
+      github.ok ? { ok: true, context: github.v } : { ok: false, error: formatError(github.e) },
+    );
+  }
   applyGitHub(repoPath, github, input, sources);
 
   return projectWork(input);

@@ -337,6 +337,7 @@
         // glance checks answer with a snapshot whose collision scan found overlap.
         cmd_insights_snapshot: (a) => (glanceFacts.on ? glanceSnapshot(a.repoPath) : null),
         cmd_list_repo_files: (a) => (DATA[a.repoPath]?.statuses ?? []).map((entry) => entry.path),
+        cmd_git_identity: () => ({ name: null, email: null }),
         cmd_workbench_request: (a) => workbenchFixture(a),
       };
       // The workbench answers with a JSON string, and `page()` in

@@ -19,6 +19,12 @@
    */
   const loadStack: ViewLoader = () => import("./CodeStackViewer.svelte");
 
+  /** The cards, a chunk of their own: they bring Tasks, Agents and Mavi reads the entry chunk has no room for. */
+  const loadDashboard: ViewLoader = () => import("./dashboard/Dashboard.svelte");
+
+  /** Whether the reader left the rows open. For the session: this view remounts on every tab switch. */
+  let workLeftOpen = false;
+
   /**
    * Overview's two collapsed disclosures, branch and tag cleanup and Policy
    * activity, load as chunks of their own. Imported eagerly they put ~48 KB in
@@ -45,6 +51,7 @@
 
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { get } from "svelte/store";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { openExternal } from "../desktop/openExternal";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
@@ -69,6 +76,10 @@
   import PageHeader from "./PageHeader.svelte";
   import Skeleton from "./Skeleton.svelte";
   import LazyView from "./LazyView.svelte";
+  import { agentPlaneStore, sweepTargets } from "../agents/store";
+  import { featureStore } from "../features/featureStore";
+  import { surfaceDisabled } from "../features/clamp";
+  import SegmentBar from "./dashboard/SegmentBar.svelte";
   import { loadRepoPanel } from "./lazyLoaders";
   import {
     degradedSummary,
@@ -84,6 +95,7 @@
     type WorktreeBinding,
   } from "../work/projection";
   import type { CollisionRisk } from "../insights/types";
+  import { worktreeSegments } from "../work/dashboard";
   import { formatError } from "../ui/formatError";
   import { headline, kindTitle } from "../repos/operation";
   import { agentKind, agentKindsOn, agentSessionSlug } from "../work/agentWorktree";
@@ -160,6 +172,15 @@
         loading = false;
       },
     }, { force });
+  }
+
+  /** The Refresh button: the page's own read, and the agents sweep the Agents card shows. */
+  function refreshPage(): void {
+    if (!$repoStore.currentPath) return;
+    refresh($repoStore.currentPath, true);
+    if (!get(agentPlaneStore).scanning && !surfaceDisabled("agents", get(featureStore).disabled)) {
+      void agentPlaneStore.refresh(sweepTargets(get(repoStore).openTabs));
+    }
   }
 
   // A repo switch hydrates from cache so the last join is on screen
@@ -407,6 +428,13 @@
    * in flight, so they start collapsed and never push the rows down.
    */
   let showRepoDetail = $state(false);
+  let showWork = $state(workLeftOpen);
+  // "Show blocked" leaves the page as it opens the rows, so focus moves here.
+  let workToggle = $state<HTMLButtonElement>();
+  function setShowWork(open: boolean): void {
+    showWork = open;
+    workLeftOpen = open;
+  }
   let showStackDetail = $state(false);
   // Opened by the reader or by a deep link, never on their own: these cards
   // answer questions about the repository rather than work in flight, so they
@@ -569,10 +597,8 @@
      height rather than sitting under the header with the pane empty beneath. -->
 <div class="flex flex-1 min-h-0 min-w-0 flex-col font-sans text-xs text-textPrimary">
 <PageHeader
-  title="Overview"
-  description={hasTasks
-    ? "Your workspace, from tasks to pull requests."
-    : "Your workspace, from local changes to pull requests."}
+  title="Dashboard"
+  description="What needs you, what is due, and who is working on it."
 >
   {#snippet actions()}
     <span class="text-micro text-textMuted" aria-live="polite">
@@ -602,7 +628,7 @@
       type="button"
       class="gp-btn shrink-0"
       disabled={loading || !$repoStore.currentPath}
-      onclick={() => $repoStore.currentPath && void refresh($repoStore.currentPath, true)}
+      onclick={refreshPage}
     >
       <RefreshCw size={12} class={loading ? "animate-spin" : ""} />
       {loading ? "Refreshing" : "Refresh"}
@@ -622,11 +648,10 @@
         <div class="flex items-center gap-3 min-w-0">
           <div class="rounded-xl bg-accent/10 p-2 text-accent shrink-0"><Layers size={22} /></div>
           <div class="min-w-0">
-            <p class="gp-label">Current repository</p>
-            <h3 class="mt-1 text-lg font-semibold tracking-tight truncate" title={$repoStore.currentPath}>
+            <h3 class="text-lg font-semibold tracking-tight truncate" title={$repoStore.currentPath}>
               {$repoStore.currentPath.split(/[\\/]/).filter(Boolean).pop() || $repoStore.currentPath}
             </h3>
-            <p class="mt-1 truncate font-mono text-meta text-textMuted" title={$repoStore.currentPath}>{$repoStore.currentPath}</p>
+            <p class="truncate font-mono text-micro text-textMuted" title={$repoStore.currentPath}>{$repoStore.currentPath}</p>
           </div>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -810,116 +835,18 @@
     </section>
   {/if}
 
-  {#if summary && $repoStore.currentPath}
-    <!-- Each tile selects the rows it counted. Tiles the projection can only
-         ever count as zero would be four doors to an empty room, so a zero
-         tile stays readable but is not offered as a filter. -->
-    <div aria-label="Workspace summary filters" class="overview-metrics mb-3 w-full grid grid-cols-2 @2xl:grid-cols-4 gap-3">
-      {@render metricTile(
-        "all",
-        Layers,
-        "Worktrees",
-        worktreeListKnown ? summary.worktrees : "—",
-        !worktreeListKnown
-          ? "Worktree list unavailable"
-          : `${!projection?.sources.worktrees.ok ? "Partial data · " : ""}${summary.dirtyWorktrees} dirty${summary.unscannedDirty > 0 ? ` · ${summary.unscannedDirty} unscanned` : ""}`,
-      )}
-      {@render metricTile(
-        "agents",
-        Bot,
-        "Agent worktrees",
-        worktreeListKnown ? summary.agentSessions : "—",
-        !worktreeListKnown ? "Worktree list unavailable" : summary.agentKinds.length > 0 ? summary.agentKinds.join(", ") : "No agent worktrees detected",
-        summary.agentSessions === 0,
-      )}
-      {@render metricTile(
-        "blocked",
-        GitMerge,
-        "Blocked",
-        summary.blocked > 0 || (worktreeListKnown && summary.unscannedOperations === 0) ? summary.blocked : "—",
-        !worktreeListKnown ? "Operation status unavailable" : summary.unscannedOperations > 0 ? `${summary.unscannedOperations} worktrees not checked` : summary.blocked > 0 ? "Operations waiting for you" : "Parked merges, rebases & picks",
-        summary.blocked === 0,
-        summary.blocked > 0 ? "text-warn" : "text-textPrimary",
-      )}
-      {@render metricTile(
-        "pullRequests",
-        GitPullRequest,
-        "Pull requests",
-        projection?.sources.github.present && (projection.sources.github.ok || summary.pullRequests > 0) ? summary.pullRequests : "—",
-        !projection?.sources.github.present ? "GitHub not available" : !projection.sources.github.ok ? "Partial GitHub data" : "Across workspace branches",
-        summary.pullRequests === 0,
-      )}
-    </div>
-
-    <div class="mb-3 w-full flex flex-wrap items-center justify-between gap-2">
-      <h3 class="flex items-center gap-2 text-sm font-semibold">
-        Work in flight
-        <span class="rounded-full bg-surfaceHover px-2 py-0.5 text-micro font-mono font-normal text-textMuted">{visibleRows.length}{#if projection && visibleRows.length !== projection.rows.length} / {projection.rows.length}{/if}</span>
-      </h3>
-      <span class="text-meta text-textMuted">Blocked work appears first</span>
-    </div>
-    <div class="mb-3 w-full flex flex-wrap items-center gap-2">
-      <label class="relative flex-1 min-w-52">
-        <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
-        <input
-          class="gp-field w-full pl-7!"
-          type="search"
-          placeholder="Filter by branch, path, task or pull request"
-          aria-label="Filter work rows"
-          bind:value={query}
-        />
-      </label>
-      <button type="button" class="inline-flex items-center gap-1.5 rounded-full border px-3 py-2 text-meta {tileClass('attention')}"
-        aria-pressed={facet === "attention"} onclick={() => toggleFacet("attention")}
-        title="Parked operations, local changes, unscanned worktrees, failed CI or requested changes">
-        <AlertTriangle size={12} /> Needs attention
-      </button>
-      <button
-        type="button"
-        class="overview-dirty-filter inline-flex items-center gap-1.5 rounded-full border px-3 py-2 text-meta transition-colors {tileClass('dirty')}"
-        aria-pressed={facet === "dirty"}
-        onclick={() => toggleFacet("dirty")}
-        title="Show worktrees with measured uncommitted changes"
-      >
-        <FileDiff size={12} class="text-warn" />
-        Uncommitted changes
-      </button>
-      {#if projection && (facet !== "all" || query.trim() !== "")}
-        <span class="text-meta text-textMuted font-mono">
-          {visibleRows.length} of {projection.rows.length}
-        </span>
-        <button
-          type="button"
-          class="gp-btn" data-size="sm"
-          onclick={() => {
-            facet = "all";
-            query = "";
-          }}
-        >
-          Clear
-        </button>
-      {/if}
-      <button
-        type="button"
-        class="gp-btn" data-size="sm"
-        onclick={openMcpSettings}
-        title="Agents read this same snapshot over MCP 2.0"
-      >
-        <Plug size={12} class="text-accent" />
-        Connect an agent
-      </button>
-    </div>
-  {/if}
-
   {#if collisionError}
+    <!-- The toned notice sets its own margin to 0, so the wrapper carries the gap. -->
+    <div class="mb-3 w-full shrink-0">
     <div
       role="alert"
-      class="gp-notice mb-3 w-full text-meta"
+      class="gp-notice w-full text-meta"
       data-tone="unknown"
     >
       <AlertTriangle size={14} class="shrink-0 mt-px text-unknown" />
       <span>Couldn't check overlapping files — {collisionError}. Absence of a list is not “no collisions”.</span>
       <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={loading} onclick={() => $repoStore.currentPath && void refresh($repoStore.currentPath)}>Rescan</button>
+    </div>
     </div>
   {/if}
   {#if collisions && collisions.shared_worktrees.length > 0}
@@ -999,331 +926,471 @@
     </div>
   {/if}
 
-  <!-- Stated before the rows, not after them. A join assembled from a source
-       that could not be read looks exactly like one assembled from a source
-       that was empty, and the reader has to know which they are looking at
-       before they start reading it. -->
-  {#if degraded}
-    <div
-      class="gp-notice mb-3 w-full text-meta"
-      data-tone="unknown"
-    >
-      <AlertTriangle size={14} class="shrink-0 mt-px text-unknown" />
-      <span>{degraded}</span>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={loading} onclick={() => $repoStore.currentPath && void refresh($repoStore.currentPath)}>Rescan</button>
-    </div>
-  {/if}
-
   {#if !$repoStore.currentPath}
     <div class="flex flex-1 items-center justify-center">
       <EmptyState icon={LayoutGrid} title="No repository open" hint="Open a repository to see the work in it." />
     </div>
-  {:else if loading && !projection}
-    <div class="w-full space-y-2">
-      <Skeleton />
-      <Skeleton />
-      <Skeleton />
+  {:else}
+    <!-- Never shrinks: this page is a scrolling column, and a pane shorter
+         than the cards squeezed them under what follows. -->
+    <div class="w-full shrink-0">
+      <LazyView load={loadDashboard} name="the dashboard cards" props={{ loading }} />
     </div>
-  {:else if narrowedToNothing}
-    <!-- A filter hiding every row is not the same screen as a repository with
-         nothing in flight, and must never borrow its wording. -->
-    <div class="flex flex-1 items-center justify-center">
-      <EmptyState
-        icon={Search}
-        title="No row matches this filter"
-        hint="{projection?.rows.length ?? 0} rows are loaded; the current filter matches none of them."
-        action={{ label: "Clear filter", onClick: () => { facet = "all"; query = ""; } }}
-      />
-    </div>
-  {:else if projection && projection.rows.length === 0}
-    <!-- Reaching here means git listed no worktrees at all, which is close to
-         impossible for an open repository — every repository has at least its
-         own. The old text blamed a missing DevCouncil store, which named a
-         system most readers do not run and offered them nothing to do. -->
-    <div class="flex flex-1 items-center justify-center">
-      <EmptyState
-        icon={LayoutGrid}
-        title={projection.degraded ? "Workspace data unavailable" : "Nothing in flight"}
-        hint={!projection.degraded
-          ? "No worktrees, pull requests or runs were found for this repository."
-          : "Some workspace sources couldn't be read. Refresh to try again."}
-      />
-    </div>
-  {:else if projection}
-    <div class="w-full space-y-3">
-      {#each renderedRows as row, i (row.key || `__unbound:${i}`)}
-        {@const chips = noteworthyStatuses(row.verdicts)}
-        {@const dirty = dirtySummary(row)}
-        {@const changedWorktree = row.worktrees.find(binding => measuredDirty(binding.worktree.dirty_files) && binding.worktree.dirty_files > 0)?.worktree}
-        {@const activity = rowLastActivity(row, $repoStore.branches)}
-        <div
-          class="overview-work-row gp-card p-4"
-          class:opacity-80={row.kind === "unbound"}
-          class:overview-work-row-blocked={row.operation !== null}
-          data-work-row
-        >
-          <div class="overview-row-heading flex items-start justify-between gap-3">
-            <div class="min-w-0">
-              <div class="flex items-center gap-2 flex-wrap font-medium">
-                {#if row.worktrees.length > 0}
-                  <button
-                    type="button"
-                    class="truncate text-left text-sm hover:text-accent"
-                    title="Open {openPathFor(row)}"
-                    onclick={() => void openWorktree(row)}
-                  >
-                    {rowTitle(row)}
-                  </button>
-                {:else}
-                  <span class="truncate">{rowTitle(row)}</span>
-                {/if}
-                {#if row.worktrees.some((binding) => binding.worktree.path === $repoStore.currentPath)}
-                  <span class="rounded-full bg-accent/10 px-2 py-0.5 text-micro text-accent">Current worktree</span>
-                {/if}
-                {#if row.taskId}
-                  <span class="font-mono text-micro text-textMuted">{row.taskId}</span>
-                {/if}
-                <!-- An agent worktree and a hand-made one want opposite
-                     remedies — merge or resume, versus prune — so they are
-                     never labelled the same. The chip names the agent from
-                     the directory layout, not a hard-coded product. -->
-                {#each agentsOn(row) as kind (kind)}
-                  <span
-                    class="inline-flex items-center gap-1 rounded-full bg-accent/10 px-1.5 py-0.5 text-micro text-accent"
-                    title={agentChipTitle(row, kind)}
-                  >
-                    <Bot size={10} />{kind}
-                  </span>
-                {/each}
-                {#if row.worktrees.some((b) => b.worktree.is_main)}
-                  <span class="rounded-full bg-surfaceHover px-1.5 py-0.5 text-micro text-textMuted">
-                    main worktree
-                  </span>
-                {/if}
-                {#if row.lease}
-                  <span
-                    class="rounded-full bg-info/15 px-1.5 py-0.5 text-micro text-info"
-                    title="Leased by {row.lease.owner}{row.lease.agent
-                      ? ` (${row.lease.agent})`
-                      : ''}{row.lease.expires_at
-                      ? `, expires ${row.lease.expires_at}`
-                      : ', never expires'}"
-                  >
-                    {row.lease.status}
-                  </span>
-                {/if}
-              </div>
-              {#if row.kind === "worktree" && row.worktrees.length > 0}
-                <p class="mt-1.5 truncate font-mono text-micro text-textMuted" title={row.worktrees[0].worktree.path}>
-                  {row.worktrees[0].worktree.path}
-                </p>
-              {/if}
-              <div class="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-meta text-textMuted">
-                <!-- A worktree row IS one worktree; printing "1" beside every
-                     one of them is noise that crowds out the counts that vary. -->
-                {#if row.kind !== "worktree"}
-                  <span class="flex items-center gap-1" title="Worktrees">
-                    <Trees size={12} />
-                    {row.worktrees.length}
-                  </span>
-                {/if}
-                <span class="flex items-center gap-1" title="Open pull requests">
-                  <GitPullRequest size={12} />
-                  {#if !projection.sources.github.ok && row.pullRequests.length === 0}
-                    PRs unknown
-                  {:else if !projection.sources.github.present}
-                    PRs unavailable
-                  {:else}
-                    {row.pullRequests.length} PR{row.pullRequests.length === 1 ? "" : "s"}
-                  {/if}
-                </span>
-                <span class="flex items-center gap-1" title="Workflow runs">
-                  <Play size={12} />
-                  {#if !projection.sources.github.ok && row.runs.length === 0}
-                    Runs unknown
-                  {:else if !projection.sources.github.present}
-                    Runs unavailable
-                  {:else}
-                    {row.runs.length} run{row.runs.length === 1 ? "" : "s"}
-                  {/if}
-                </span>
-                <!-- Grants are a DevCouncil concept. Showing "0" of them to a
-                     reader who runs no store is a column that can only ever
-                     say zero. -->
-                {#if row.grants.length > 0}
-                  <span class="flex items-center gap-1" title="Grants applied">
-                    <ShieldCheck size={12} />
-                    {row.grants.length}
-                  </span>
-                {/if}
-                <!-- -1 means the count was never taken (bare, or past the scan
-                     cap). Rendering that as 0 would report an unscanned
-                     worktree as verified clean. -->
-                {#if dirtyCount(row) > 0}
-                  <button type="button" class="flex items-center gap-1 text-warn hover:underline" title="Preview uncommitted files in {changedWorktree?.path}"
-                    onclick={() => changedWorktree && void repoStore.previewUncommitted(changedWorktree.path)}>
-                    <FileDiff size={12} />
-                    {dirty.files} uncommitted
-                  </button>
-                {:else if dirtyCount(row) === 0}
-                  <span class="flex items-center gap-1" title="No uncommitted changes">
-                    <FileDiff size={12} />
-                    clean
-                  </span>
-                {:else if row.worktrees.length > 0 && dirty.total === 0}
-                  <span class="text-textMuted">Bare repository</span>
-                {:else if row.worktrees.length > 0}
-                  <span class="text-textMuted">Changes not scanned</span>
-                {/if}
-                {#if row.worktrees.some(binding => binding.operationChecked === false)}
-                  <span class="text-warn">Operation not checked</span>
-                {/if}
-                {#if dirty.scanned < dirty.total && dirty.scanned > 0}
-                  <span class="text-warn">{dirty.scanned} of {dirty.total} worktrees scanned</span>
-                {/if}
-                {#if projection.sources.ledger.present}
-                  <span class="font-mono" title="Events attributed to this row within the latest 500 recorded events">
-                    {row.verdicts.events} recent events
-                  </span>
-                {/if}
-                <!-- How long this row has been sitting. A worktree nobody has
-                     touched in three weeks and one from ten minutes ago read
-                     identically without it, and they want opposite things
-                     done. Absent when no branch on the row has been measured,
-                     rather than rendered as the epoch. -->
-                {#if activity}
-                  <span title="{activity.branch} last moved{activity.author ? ` — ${activity.author}` : ''}">
-                    {$timestampFormat.text(activity.timestamp)}
-                  </span>
-                {/if}
-              </div>
-            </div>
 
-            <div class="flex flex-wrap items-center justify-end gap-1 shrink-0">
-              {#each chips as [status, count] (status)}
-                <span class="rounded px-1.5 py-0.5 text-micro font-medium {STATUS_TONE[status]}">
-                  {status} {count}
-                </span>
-              {/each}
-              <!-- A verdict the ledger recorded and this build could not read.
-                   Never folded into `allowed`: that is the exact shape of a
-                   check that could not run reading as one that passed. -->
-              {#if row.verdicts.unparsed > 0}
-                <span
-                  class="rounded bg-danger/15 px-1.5 py-0.5 text-micro font-medium text-danger"
-                  title="Verdicts this build couldn't read. Not counted as allowed."
-                >
-                  unreadable {row.verdicts.unparsed}
-                </span>
-              {/if}
-            </div>
+    <!-- The cards above answer "what needs me"; this is every place work is
+         happening, one row each. It is long, so it opens on request and stays
+         as the reader left it. What is blocked shows without opening it. -->
+    <section class="mt-3 w-full shrink-0 gp-card p-4 flex flex-col gap-3" aria-label="Work in flight">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="flex min-w-0 flex-1 items-center gap-2 text-left text-sm font-medium"
+          data-testid="work-rows-toggle"
+          bind:this={workToggle}
+          aria-expanded={showWork}
+          onclick={() => setShowWork(!showWork)}
+        >
+          <span class="shrink-0 rounded-lg bg-accent/10 p-1.5 text-accent"><Trees size={14} /></span>
+          Work in flight
+          {#if projection && (worktreeListKnown || projection.rows.length > 0)}
+            <span class="gp-chip" data-kind="count">{visibleRows.length}{#if visibleRows.length !== projection.rows.length} / {projection.rows.length}{/if}</span>
+          {/if}
+          {#if degraded}<span class="gp-chip" data-kind="label" data-tone="unknown" title={degraded}>Incomplete</span>{/if}
+          <ChevronRight size={14} class="ml-auto shrink-0 text-textMuted transition-transform {showWork ? 'rotate-90' : ''}" />
+        </button>
+        {#if summary && summary.blocked > 0 && !showWork}
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => { facet = "blocked"; setShowWork(true); workToggle?.focus(); }}>
+            <GitMerge size={12} class="text-warn" /> Show blocked
+          </button>
+        {/if}
+      </div>
+      {#if projection && worktreeListKnown}
+        <SegmentBar label="Worktrees" segments={worktreeSegments(projection.rows)} />
+      {:else if projection}
+        <p class="text-meta text-textMuted">The worktree list couldn't be read.</p>
+      {/if}
+    </section>
+
+    {#if showWork}
+      <div class="mt-3 flex w-full flex-1 flex-col">
+        {#if summary}
+          <!-- Each tile selects the rows it counted. Tiles the projection can only
+               ever count as zero would be four doors to an empty room, so a zero
+               tile stays readable but is not offered as a filter. -->
+          <div aria-label="Workspace summary filters" class="overview-metrics mb-3 w-full grid grid-cols-2 @2xl:grid-cols-4 gap-3">
+            {@render metricTile(
+              "all",
+              Layers,
+              "Worktrees",
+              worktreeListKnown ? summary.worktrees : "—",
+              !worktreeListKnown
+                ? "Worktree list unavailable"
+                : `${!projection?.sources.worktrees.ok ? "Partial data · " : ""}${summary.dirtyWorktrees} dirty${summary.unscannedDirty > 0 ? ` · ${summary.unscannedDirty} unscanned` : ""}`,
+            )}
+            {@render metricTile(
+              "agents",
+              Bot,
+              "Agent worktrees",
+              worktreeListKnown ? summary.agentSessions : "—",
+              !worktreeListKnown ? "Worktree list unavailable" : summary.agentKinds.length > 0 ? summary.agentKinds.join(", ") : "No agent worktrees detected",
+              summary.agentSessions === 0,
+            )}
+            {@render metricTile(
+              "blocked",
+              GitMerge,
+              "Blocked",
+              summary.blocked > 0 || (worktreeListKnown && summary.unscannedOperations === 0) ? summary.blocked : "—",
+              !worktreeListKnown ? "Operation status unavailable" : summary.unscannedOperations > 0 ? `${summary.unscannedOperations} worktrees not checked` : summary.blocked > 0 ? "Operations waiting for you" : "Parked merges, rebases & picks",
+              summary.blocked === 0,
+              summary.blocked > 0 ? "text-warn" : "text-textPrimary",
+            )}
+            {@render metricTile(
+              "pullRequests",
+              GitPullRequest,
+              "Pull requests",
+              projection?.sources.github.present && (projection.sources.github.ok || summary.pullRequests > 0) ? summary.pullRequests : "—",
+              !projection?.sources.github.present ? "GitHub not available" : !projection.sources.github.ok ? "Partial GitHub data" : "Across workspace branches",
+              summary.pullRequests === 0,
+            )}
           </div>
 
-          <!-- A worktree stopped mid-rebase is blocked on a person, and it
-               is the only thing on this screen that cannot make progress on
-               its own. It gets a line of its own, above the counts. -->
-          {#if row.operation}
+          <div class="mb-3 w-full flex flex-wrap items-center gap-2">
+            <label class="relative flex-1 min-w-52">
+              <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
+              <input
+                class="gp-field w-full pl-7!"
+                type="search"
+                placeholder="Filter by branch, path, task or pull request"
+                aria-label="Filter work rows"
+                bind:value={query}
+              />
+            </label>
+            <button type="button" class="inline-flex items-center gap-1.5 rounded-full border px-3 py-2 text-meta {tileClass('attention')}"
+              aria-pressed={facet === "attention"} onclick={() => toggleFacet("attention")}
+              title="Parked operations, local changes, unscanned worktrees, failed CI or requested changes">
+              <AlertTriangle size={12} /> Needs attention
+            </button>
             <button
               type="button"
-              class="{WARN_BANNER} hover:bg-warn/25"
-              onclick={() => openWorktree(row)}
-              title="Open this worktree to finish or abort the {kindTitle(row.operation.kind).toLowerCase()}"
+              class="overview-dirty-filter inline-flex items-center gap-1.5 rounded-full border px-3 py-2 text-meta transition-colors {tileClass('dirty')}"
+              aria-pressed={facet === "dirty"}
+              onclick={() => toggleFacet("dirty")}
+              title="Show worktrees with measured uncommitted changes"
             >
-              <GitMerge size={12} class="mt-px shrink-0" />
-              <span class="min-w-0">
-                {headline(row.operation)}
-                {#if row.operation.conflicted_total > 0}
-                  — {row.operation.conflicted_total} file{row.operation.conflicted_total === 1
-                    ? ""
-                    : "s"} still conflicted
-                {/if}
-              </span>
-              {@render resolveCta()}
+              <FileDiff size={12} class="text-warn" />
+              Uncommitted changes
             </button>
-          {:else if row.worktrees.some((binding) => binding.worktree.path === $repoStore.currentPath) && here && here.conflicted > 0}
+            {#if projection && (facet !== "all" || query.trim() !== "")}
+              <span class="text-meta text-textMuted font-mono">
+                {visibleRows.length} of {projection.rows.length}
+              </span>
+              <button
+                type="button"
+                class="gp-btn" data-size="sm"
+                onclick={() => {
+                  facet = "all";
+                  query = "";
+                }}
+              >
+                Clear
+              </button>
+            {/if}
             <button
               type="button"
-              class="mt-2 flex w-full items-center gap-2 rounded-xl bg-danger/15 px-2.5 py-1.5 text-left text-meta text-danger hover:bg-danger/25"
-              data-testid="work-row-resolve-current"
-              onclick={showConflicts}
-              title={OPEN_EDITOR}
+              class="gp-btn" data-size="sm"
+              onclick={openMcpSettings}
+              title="Agents read this same snapshot over MCP 2.0"
             >
-              <GitMerge size={12} class="shrink-0" />
-              <span class="min-w-0">
-                {here.conflicted} conflicted file{here.conflicted === 1 ? "" : "s"} in this worktree
-              </span>
-              {@render resolveCta()}
+              <Plug size={12} class="text-accent" />
+              Connect an agent
             </button>
-          {/if}
+          </div>
+        {/if}
 
-          {#if row.runs.length > 0}
-            <div class="mt-2 flex flex-wrap gap-2" aria-label="Latest observed workflow runs">
-              {#each latestRuns(row) as run (run.id)}
-                {@const stale = isStaleRun(row, run)}
-                <button type="button" class="gp-btn" data-size="sm" class:opacity-50={stale} data-stale-run={stale ? "true" : undefined} onclick={() => void openGithub(run.url)}
-                  title={stale ? `Stale: workflow run ${run.id} ran on ${run.head_sha.slice(0, 7)}, not this worktree's current commit. Open on GitHub` : `Open workflow run ${run.id} on GitHub`}>
-                  <Play size={11} /> {run.name || "Workflow"}: {run.status.toLowerCase() === "completed" ? run.conclusion || "conclusion unknown" : run.status || "status unknown"}{#if stale} (stale, {run.head_sha.slice(0, 7)}){/if}
-                </button>
-              {/each}
-            </div>
-          {/if}
-          {#if (row.kind !== "worktree" && row.worktrees.length > 0) || row.pullRequests.length > 0}
-            <div class="mt-3 grid gap-2 @2xl:grid-cols-2">
-              {#if row.kind !== "worktree" && row.worktrees.length > 0}
-                <ul class="space-y-1">
-                  {#each row.worktrees as binding, i (`${binding.worktree.path}#${i}`)}
-                    <li class="flex items-center gap-2">
-                      <button
-                        type="button"
-                        class="flex w-full items-center gap-1.5 rounded font-mono text-micro text-textMuted hover:text-accent"
-                        title="Open {binding.worktree.path}"
-                        onclick={() => void openBinding(binding)}
-                      >
-                        <GitBranch size={11} class="shrink-0" />
-                        <span class="truncate">{binding.worktree.branch ?? "(detached)"}</span>
-                        {#if binding.worktree.is_locked}
-                          <span class="text-textMuted">·locked</span>
-                        {/if}
-                      </button>
-                      {#if measuredDirty(binding.worktree.dirty_files) && binding.worktree.dirty_files > 0}
-                        <button type="button" class="shrink-0 text-micro text-warn hover:underline" title="Preview uncommitted files in {binding.worktree.path}"
-                          onclick={() => void repoStore.previewUncommitted(binding.worktree.path)}>{binding.worktree.dirty_files} dirty</button>
+        <!-- Stated before the rows, not after them. A join assembled from a source
+             that could not be read looks exactly like one assembled from a source
+             that was empty, and the reader has to know which they are looking at
+             before they start reading it. -->
+        {#if degraded}
+          <div
+            class="gp-notice mb-3 w-full text-meta"
+            data-tone="unknown"
+          >
+            <AlertTriangle size={14} class="shrink-0 mt-px text-unknown" />
+            <span>{degraded}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={loading} onclick={() => $repoStore.currentPath && void refresh($repoStore.currentPath)}>Rescan</button>
+          </div>
+        {/if}
+
+        {#if loading && !projection}
+          <div class="w-full space-y-2">
+            <Skeleton />
+            <Skeleton />
+            <Skeleton />
+          </div>
+        {:else if narrowedToNothing}
+          <!-- A filter hiding every row is not the same screen as a repository with
+               nothing in flight, and must never borrow its wording. -->
+          <div class="flex flex-1 items-center justify-center">
+            <EmptyState
+              icon={Search}
+              title="No row matches this filter"
+              hint="{projection?.rows.length ?? 0} rows are loaded; the current filter matches none of them."
+              action={{ label: "Clear filter", onClick: () => { facet = "all"; query = ""; } }}
+            />
+          </div>
+        {:else if projection && projection.rows.length === 0}
+          <!-- Reaching here means git listed no worktrees at all, which is close to
+               impossible for an open repository — every repository has at least its
+               own. The old text blamed a missing DevCouncil store, which named a
+               system most readers do not run and offered them nothing to do. -->
+          <div class="flex flex-1 items-center justify-center">
+            <EmptyState
+              icon={LayoutGrid}
+              title={projection.degraded ? "Workspace data unavailable" : "Nothing in flight"}
+              hint={!projection.degraded
+                ? "No worktrees, pull requests or runs were found for this repository."
+                : "Some workspace sources couldn't be read. Refresh to try again."}
+            />
+          </div>
+        {:else if projection}
+          <div class="w-full space-y-3">
+            {#each renderedRows as row, i (row.key || `__unbound:${i}`)}
+              {@const chips = noteworthyStatuses(row.verdicts)}
+              {@const dirty = dirtySummary(row)}
+              {@const changedWorktree = row.worktrees.find(binding => measuredDirty(binding.worktree.dirty_files) && binding.worktree.dirty_files > 0)?.worktree}
+              {@const activity = rowLastActivity(row, $repoStore.branches)}
+              <div
+                class="overview-work-row gp-card p-4"
+                class:opacity-80={row.kind === "unbound"}
+                class:overview-work-row-blocked={row.operation !== null}
+                data-work-row
+              >
+                <div class="overview-row-heading flex items-start justify-between gap-3">
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2 flex-wrap font-medium">
+                      {#if row.worktrees.length > 0}
+                        <button
+                          type="button"
+                          class="truncate text-left text-sm hover:text-accent"
+                          title="Open {openPathFor(row)}"
+                          onclick={() => void openWorktree(row)}
+                        >
+                          {rowTitle(row)}
+                        </button>
+                      {:else}
+                        <span class="truncate">{rowTitle(row)}</span>
                       {/if}
-                    </li>
-                  {/each}
-                </ul>
-              {/if}
-              {#if row.pullRequests.length > 0}
-                <ul class="space-y-1">
-                  {#each row.pullRequests as pr (pr.number)}
-                    <li class="flex items-center gap-1.5 text-meta">
-                      <GitPullRequest size={11} class="shrink-0 text-accent" />
-                      <span class="min-w-0 flex-1">
-                        <span class="block truncate" title={pr.title}>#{pr.number} {pr.title}</span>
-                        <span class="text-micro text-textMuted">{pr.is_draft ? "Draft · " : ""}CI {pr.ci_status || "unknown"} · {pr.review_decision ? pr.review_decision.toLowerCase().replaceAll("_", " ") : "Review not reported"}</span>
+                      {#if row.worktrees.some((binding) => binding.worktree.path === $repoStore.currentPath)}
+                        <span class="rounded-full bg-accent/10 px-2 py-0.5 text-micro text-accent">Current worktree</span>
+                      {/if}
+                      {#if row.taskId}
+                        <span class="font-mono text-micro text-textMuted">{row.taskId}</span>
+                      {/if}
+                      <!-- An agent worktree and a hand-made one want opposite
+                           remedies — merge or resume, versus prune — so they are
+                           never labelled the same. The chip names the agent from
+                           the directory layout, not a hard-coded product. -->
+                      {#each agentsOn(row) as kind (kind)}
+                        <span
+                          class="inline-flex items-center gap-1 rounded-full bg-accent/10 px-1.5 py-0.5 text-micro text-accent"
+                          title={agentChipTitle(row, kind)}
+                        >
+                          <Bot size={10} />{kind}
+                        </span>
+                      {/each}
+                      {#if row.worktrees.some((b) => b.worktree.is_main)}
+                        <span class="rounded-full bg-surfaceHover px-1.5 py-0.5 text-micro text-textMuted">
+                          main worktree
+                        </span>
+                      {/if}
+                      {#if row.lease}
+                        <span
+                          class="rounded-full bg-info/15 px-1.5 py-0.5 text-micro text-info"
+                          title="Leased by {row.lease.owner}{row.lease.agent
+                            ? ` (${row.lease.agent})`
+                            : ''}{row.lease.expires_at
+                            ? `, expires ${row.lease.expires_at}`
+                            : ', never expires'}"
+                        >
+                          {row.lease.status}
+                        </span>
+                      {/if}
+                    </div>
+                    {#if row.kind === "worktree" && row.worktrees.length > 0}
+                      <p class="mt-1.5 truncate font-mono text-micro text-textMuted" title={row.worktrees[0].worktree.path}>
+                        {row.worktrees[0].worktree.path}
+                      </p>
+                    {/if}
+                    <div class="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-meta text-textMuted">
+                      <!-- A worktree row IS one worktree; printing "1" beside every
+                           one of them is noise that crowds out the counts that vary. -->
+                      {#if row.kind !== "worktree"}
+                        <span class="flex items-center gap-1" title="Worktrees">
+                          <Trees size={12} />
+                          {row.worktrees.length}
+                        </span>
+                      {/if}
+                      <span class="flex items-center gap-1" title="Open pull requests">
+                        <GitPullRequest size={12} />
+                        {#if !projection.sources.github.ok && row.pullRequests.length === 0}
+                          PRs unknown
+                        {:else if !projection.sources.github.present}
+                          PRs unavailable
+                        {:else}
+                          {row.pullRequests.length} PR{row.pullRequests.length === 1 ? "" : "s"}
+                        {/if}
                       </span>
-                      <button
-                        type="button"
-                        class="shrink-0 text-textMuted hover:text-accent"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
-                        onclick={() => void openGithub(pr.url)}
+                      <span class="flex items-center gap-1" title="Workflow runs">
+                        <Play size={12} />
+                        {#if !projection.sources.github.ok && row.runs.length === 0}
+                          Runs unknown
+                        {:else if !projection.sources.github.present}
+                          Runs unavailable
+                        {:else}
+                          {row.runs.length} run{row.runs.length === 1 ? "" : "s"}
+                        {/if}
+                      </span>
+                      <!-- Grants are a DevCouncil concept. Showing "0" of them to a
+                           reader who runs no store is a column that can only ever
+                           say zero. -->
+                      {#if row.grants.length > 0}
+                        <span class="flex items-center gap-1" title="Grants applied">
+                          <ShieldCheck size={12} />
+                          {row.grants.length}
+                        </span>
+                      {/if}
+                      <!-- -1 means the count was never taken (bare, or past the scan
+                           cap). Rendering that as 0 would report an unscanned
+                           worktree as verified clean. -->
+                      {#if dirtyCount(row) > 0}
+                        <button type="button" class="flex items-center gap-1 text-warn hover:underline" title="Preview uncommitted files in {changedWorktree?.path}"
+                          onclick={() => changedWorktree && void repoStore.previewUncommitted(changedWorktree.path)}>
+                          <FileDiff size={12} />
+                          {dirty.files} uncommitted
+                        </button>
+                      {:else if dirtyCount(row) === 0}
+                        <span class="flex items-center gap-1" title="No uncommitted changes">
+                          <FileDiff size={12} />
+                          clean
+                        </span>
+                      {:else if row.worktrees.length > 0 && dirty.total === 0}
+                        <span class="text-textMuted">Bare repository</span>
+                      {:else if row.worktrees.length > 0}
+                        <span class="text-textMuted">Changes not scanned</span>
+                      {/if}
+                      {#if row.worktrees.some(binding => binding.operationChecked === false)}
+                        <span class="text-warn">Operation not checked</span>
+                      {/if}
+                      {#if dirty.scanned < dirty.total && dirty.scanned > 0}
+                        <span class="text-warn">{dirty.scanned} of {dirty.total} worktrees scanned</span>
+                      {/if}
+                      {#if projection.sources.ledger.present}
+                        <span class="font-mono" title="Events attributed to this row within the latest 500 recorded events">
+                          {row.verdicts.events} recent events
+                        </span>
+                      {/if}
+                      <!-- How long this row has been sitting. A worktree nobody has
+                           touched in three weeks and one from ten minutes ago read
+                           identically without it, and they want opposite things
+                           done. Absent when no branch on the row has been measured,
+                           rather than rendered as the epoch. -->
+                      {#if activity}
+                        <span title="{activity.branch} last moved{activity.author ? ` — ${activity.author}` : ''}">
+                          {$timestampFormat.text(activity.timestamp)}
+                        </span>
+                      {/if}
+                    </div>
+                  </div>
+
+                  <div class="flex flex-wrap items-center justify-end gap-1 shrink-0">
+                    {#each chips as [status, count] (status)}
+                      <span class="rounded px-1.5 py-0.5 text-micro font-medium {STATUS_TONE[status]}">
+                        {status} {count}
+                      </span>
+                    {/each}
+                    <!-- A verdict the ledger recorded and this build could not read.
+                         Never folded into `allowed`: that is the exact shape of a
+                         check that could not run reading as one that passed. -->
+                    {#if row.verdicts.unparsed > 0}
+                      <span
+                        class="rounded bg-danger/15 px-1.5 py-0.5 text-micro font-medium text-danger"
+                        title="Verdicts this build couldn't read. Not counted as allowed."
                       >
-                        <ExternalLink size={11} />
+                        unreadable {row.verdicts.unparsed}
+                      </span>
+                    {/if}
+                  </div>
+                </div>
+
+                <!-- A worktree stopped mid-rebase is blocked on a person, and it
+                     is the only thing on this screen that cannot make progress on
+                     its own. It gets a line of its own, above the counts. -->
+                {#if row.operation}
+                  <button
+                    type="button"
+                    class="{WARN_BANNER} hover:bg-warn/25"
+                    onclick={() => openWorktree(row)}
+                    title="Open this worktree to finish or abort the {kindTitle(row.operation.kind).toLowerCase()}"
+                  >
+                    <GitMerge size={12} class="mt-px shrink-0" />
+                    <span class="min-w-0">
+                      {headline(row.operation)}
+                      {#if row.operation.conflicted_total > 0}
+                        — {row.operation.conflicted_total} file{row.operation.conflicted_total === 1
+                          ? ""
+                          : "s"} still conflicted
+                      {/if}
+                    </span>
+                    {@render resolveCta()}
+                  </button>
+                {:else if row.worktrees.some((binding) => binding.worktree.path === $repoStore.currentPath) && here && here.conflicted > 0}
+                  <button
+                    type="button"
+                    class="mt-2 flex w-full items-center gap-2 rounded-xl bg-danger/15 px-2.5 py-1.5 text-left text-meta text-danger hover:bg-danger/25"
+                    data-testid="work-row-resolve-current"
+                    onclick={showConflicts}
+                    title={OPEN_EDITOR}
+                  >
+                    <GitMerge size={12} class="shrink-0" />
+                    <span class="min-w-0">
+                      {here.conflicted} conflicted file{here.conflicted === 1 ? "" : "s"} in this worktree
+                    </span>
+                    {@render resolveCta()}
+                  </button>
+                {/if}
+
+                {#if row.runs.length > 0}
+                  <div class="mt-2 flex flex-wrap gap-2" aria-label="Latest observed workflow runs">
+                    {#each latestRuns(row) as run (run.id)}
+                      {@const stale = isStaleRun(row, run)}
+                      <button type="button" class="gp-btn" data-size="sm" class:opacity-50={stale} data-stale-run={stale ? "true" : undefined} onclick={() => void openGithub(run.url)}
+                        title={stale ? `Stale: workflow run ${run.id} ran on ${run.head_sha.slice(0, 7)}, not this worktree's current commit. Open on GitHub` : `Open workflow run ${run.id} on GitHub`}>
+                        <Play size={11} /> {run.name || "Workflow"}: {run.status.toLowerCase() === "completed" ? run.conclusion || "conclusion unknown" : run.status || "status unknown"}{#if stale} (stale, {run.head_sha.slice(0, 7)}){/if}
                       </button>
-                    </li>
-                  {/each}
-                </ul>
-              {/if}
-            </div>
-          {/if}
-        </div>
-      {/each}
-      {#if renderedRows.length < visibleRows.length}
-        <button type="button" class="gp-btn" onclick={() => rowLimit += 100}>
-          Show more · {renderedRows.length} of {visibleRows.length} matching rows shown
-        </button>
-      {/if}
-    </div>
+                    {/each}
+                  </div>
+                {/if}
+                {#if (row.kind !== "worktree" && row.worktrees.length > 0) || row.pullRequests.length > 0}
+                  <div class="mt-3 grid gap-2 @2xl:grid-cols-2">
+                    {#if row.kind !== "worktree" && row.worktrees.length > 0}
+                      <ul class="space-y-1">
+                        {#each row.worktrees as binding, i (`${binding.worktree.path}#${i}`)}
+                          <li class="flex items-center gap-2">
+                            <button
+                              type="button"
+                              class="flex w-full items-center gap-1.5 rounded font-mono text-micro text-textMuted hover:text-accent"
+                              title="Open {binding.worktree.path}"
+                              onclick={() => void openBinding(binding)}
+                            >
+                              <GitBranch size={11} class="shrink-0" />
+                              <span class="truncate">{binding.worktree.branch ?? "(detached)"}</span>
+                              {#if binding.worktree.is_locked}
+                                <span class="text-textMuted">·locked</span>
+                              {/if}
+                            </button>
+                            {#if measuredDirty(binding.worktree.dirty_files) && binding.worktree.dirty_files > 0}
+                              <button type="button" class="shrink-0 text-micro text-warn hover:underline" title="Preview uncommitted files in {binding.worktree.path}"
+                                onclick={() => void repoStore.previewUncommitted(binding.worktree.path)}>{binding.worktree.dirty_files} dirty</button>
+                            {/if}
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
+                    {#if row.pullRequests.length > 0}
+                      <ul class="space-y-1">
+                        {#each row.pullRequests as pr (pr.number)}
+                          <li class="flex items-center gap-1.5 text-meta">
+                            <GitPullRequest size={11} class="shrink-0 text-accent" />
+                            <span class="min-w-0 flex-1">
+                              <span class="block truncate" title={pr.title}>#{pr.number} {pr.title}</span>
+                              <span class="text-micro text-textMuted">{pr.is_draft ? "Draft · " : ""}CI {pr.ci_status || "unknown"} · {pr.review_decision ? pr.review_decision.toLowerCase().replaceAll("_", " ") : "Review not reported"}</span>
+                            </span>
+                            <button
+                              type="button"
+                              class="shrink-0 text-textMuted hover:text-accent"
+                              aria-label={`Open PR #${pr.number} on GitHub`}
+                              onclick={() => void openGithub(pr.url)}
+                            >
+                              <ExternalLink size={11} />
+                            </button>
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/each}
+            {#if renderedRows.length < visibleRows.length}
+              <button type="button" class="gp-btn" onclick={() => rowLimit += 100}>
+                Show more · {renderedRows.length} of {visibleRows.length} matching rows shown
+              </button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
   {/if}
 
   {#if $repoStore.currentPath}

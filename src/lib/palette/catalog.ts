@@ -84,6 +84,7 @@ const MANVI_PALETTE_LABELS: Readonly<Record<ManviFocusId, string>> = {
  * "vulnerabilities" stopped finding the pane that runs those scans.
  */
 const MERGED_COMMAND_WORDS: Readonly<Record<string, string>> = {
+  "work:overview": "overview worktrees glance summary",
   "insights:health": "npm vulnerabilities updates outdated audit advisories packages scan working tree secrets",
 };
 const dispatch = (event: string) => { window.dispatchEvent(new CustomEvent(event)); };
@@ -285,8 +286,8 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     ...(view.id === "work" ? [
       {
         id: "work:conflicts", label: "Resolve conflicts — open the conflict editor or finish a parked merge",
-        description: "Work → Overview · Open the conflict editor, review saved drafts, or finish a parked merge, rebase or cherry-pick.",
-        keywords: "Work Overview Resolve conflicts editor drafts merge rebase cherry-pick parked continue abort markers", category: "Views", icon: icons.work,
+        description: "Work → Dashboard · Open the conflict editor, review saved drafts, or finish a parked merge, rebase or cherry-pick.",
+        keywords: "Work Dashboard Overview Resolve conflicts editor drafts merge rebase cherry-pick parked continue abort markers", category: "Views", icon: icons.work,
         disabledReason: unavailable ?? (state.isBare ? "This bare repository has no working tree." : undefined),
         action: () => {
           interfaceStore.setGlobalSurface("repository");
