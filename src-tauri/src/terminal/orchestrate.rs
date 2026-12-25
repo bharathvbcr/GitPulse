@@ -4963,6 +4963,11 @@ fn spawn_child_internal(
                 key.clone(),
             ));
         }
+        #[cfg(all(test, unix))]
+        if let Some((shell, home)) = crate::terminal::START_UP_AS.with_borrow(Clone::clone) {
+            shell_env.push(("HOME".to_owned(), home));
+            shell_env.push(("SHELL".to_owned(), shell));
+        }
         crate::workbench::terminal_command::merge_env_overrides(None, shell_env)
     };
 
@@ -7910,16 +7915,24 @@ pub(crate) mod tests {
         let _ = crate::terminal::kill_session(&state, &child, KillOrigin::Unspecified);
     }
 
-    /// A throwaway home whose `bash` start-up file is `profile`, as the
-    /// default shell of this process until dropped.
+    /// Runs `body` with a throwaway home whose `bash` start-up file is
+    /// `profile`: the shells this thread starts meanwhile are that `bash` in
+    /// that home. No other test's shell sees either.
     #[cfg(unix)]
     fn with_start_up_file<T>(profile: &str, body: impl FnOnce(&Path) -> T) -> T {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::terminal::START_UP_AS.set(None);
+            }
+        }
         let home = tempfile::tempdir().expect("home");
         std::fs::write(home.path().join(".bash_profile"), profile).expect("profile");
-        let serial = crate::test_support::env::env_serial();
-        let _env = crate::test_support::env::bind_env(&serial)
-            .set("HOME", home.path())
-            .set("SHELL", "/bin/bash");
+        let _restore = Restore;
+        crate::terminal::START_UP_AS.set(Some((
+            "/bin/bash".to_owned(),
+            home.path().to_str().expect("a UTF-8 home").to_owned(),
+        )));
         body(home.path())
     }
 
@@ -8123,13 +8136,25 @@ pub(crate) mod tests {
         });
     }
 
-    /// An agent is refused until a new shell is seen at its line, which takes
-    /// longer the busier the machine is.
+    /// An agent is refused until a new shell is seen at its line and, where the
+    /// shell reports its prompt, has reported the first one. Both take longer
+    /// the busier the machine is.
     fn wait_for_line(state: &TerminalSessions, child: &str) {
         assert!(
-            crate::test_support::wait_until(Duration::from_secs(30), || shell_at_line(
-                state, child
-            )),
+            crate::test_support::wait_until(Duration::from_secs(30), || {
+                let unreported = state
+                    .orchestration
+                    .lock()
+                    .sessions
+                    .get(child)
+                    .and_then(|rec| rec.startup.as_ref())
+                    .is_some_and(Startup::prompt_unreported);
+                if unreported {
+                    let _ = settle_screen(state, child, Duration::ZERO);
+                    return false;
+                }
+                shell_at_line(state, child)
+            }),
             "the shell never came to its line"
         );
     }

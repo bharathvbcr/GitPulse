@@ -15861,6 +15861,20 @@ qa = "require_full_suite"
         }
     }
 
+    /// Keeps the `devmap` stand-ins that other tests bind for a landing worker
+    /// away until the guards are dropped. A batch of two or more lanes is planned
+    /// by whatever `devmap` is bound in the process, and a stand-in answers for
+    /// its own test's repository or writes its own map into this one.
+    #[cfg(unix)]
+    fn no_worker_stand_ins() -> (
+        std::sync::MutexGuard<'static, ()>,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        let endpoint = crate::devmap::serve::hold_worker_endpoint();
+        let binary = crate::devmap::cli::hold_worker_binary();
+        (endpoint, binary)
+    }
+
     /// Lands `n` lanes on `target` with the real selection, `per_batch` at a time,
     /// and returns for each check, in order, whether it ran a selection. Every lane
     /// but `bad` must land: one refused before its check leaves no check to see.
@@ -15925,6 +15939,8 @@ qa = "require_full_suite"
             },
             verifier,
         ));
+        #[cfg(unix)]
+        let _no_stand_ins = no_worker_stand_ins();
         let outcomes = reqs
             .chunks(per_batch)
             .flat_map(|batch| submit_batch_within_limit(&registry, batch.to_vec()));
@@ -17023,6 +17039,8 @@ qa = "require_full_suite"
             },
             passing_scratch_verifier(),
         ));
+        #[cfg(unix)]
+        let _no_stand_ins = no_worker_stand_ins();
         let results = reg.submit_batch_with_plan(vec![
             app_request(repo, "feat/caller-body", "main", &caller_oid),
             app_request(repo, "feat/callee-body", "main", &callee_oid),
@@ -17094,6 +17112,8 @@ qa = "require_full_suite"
             },
             passing_scratch_verifier(),
         ));
+        #[cfg(unix)]
+        let _no_stand_ins = no_worker_stand_ins();
         let results = reg.submit_batch_with_plan(vec![
             app_request(repo, "feat/caller-edit", "main", &caller_oid),
             app_request(repo, "feat/callee-comment", "main", &callee_comment_oid),
@@ -17450,6 +17470,8 @@ exit 0
 
         let req_c = app_request(stale_repo, "feat/c", "main", &c_oid);
         let req_d = app_request(stale_repo, "feat/d", "main", &d_oid);
+        #[cfg(unix)]
+        let _no_stand_ins = no_worker_stand_ins();
         let stale_results = reg.submit_batch_with_plan(vec![req_c, req_d]);
         assert_eq!(stale_results.len(), 2);
         for (res, meta) in &stale_results {

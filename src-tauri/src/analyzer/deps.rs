@@ -7231,15 +7231,23 @@ exit 0
         let path_var =
             std::env::join_paths([stubs.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
 
-        DepsScanner::scan_with(
-            repo.path().to_str().unwrap(),
-            ScanOptions {
-                run_cli: true,
-                path_var: Some(path_var),
-                home: None,
-            },
-        )
-        .expect("scan");
+        // The scan's own inventory and its Go step, without the `-version` probe
+        // between them: that probe has a 5 s limit, and on a loaded machine a
+        // stub that misses it reads as "govulncheck is not installed". Which
+        // workspace governs a module is not a question about time.
+        let env = ScanEnv::from_options(&ScanOptions {
+            run_cli: true,
+            path_var: Some(path_var),
+            home: None,
+        });
+        let root = validate_repo(repo.path().to_str().unwrap()).expect("repo");
+        let (mut report, targets) = local_scan(&root, &env).expect("scan");
+        report.govulncheck_present = true;
+        assert!(
+            enrich_go(&root, &targets, &mut report, &env),
+            "no module was audited: {:?}",
+            report.issues
+        );
 
         let seen = fs::read_to_string(&env_log).expect("govulncheck recorded no invocation");
         let mut lines: Vec<&str> = seen.lines().collect();
