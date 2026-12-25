@@ -121,7 +121,9 @@ const verdicts = new Map(), verdictReads = [], verificationRuns = [];
 // derives each card's parent and subtask progress from these and from the
 // tasks' status, as the host's one read over `work_item_links` does.
 const parentOf = new Map(), lineageReads = [];
-let failLineage = false, failReadiness = false, omitReadinessId = "";
+let failOlderHistory = false, failLineage = false, failReadiness = false, omitReadinessId = "";
+/** Older revisions the fixture's store keeps for a task, newest first. */
+const pastRevisions = new Map();
 let verifyOptIn = false;
 const verifyPosts = [];
 const verifySaveCalls = [];
@@ -471,6 +473,15 @@ mockIPC(async (cmd, args) => {
       return result;
     }
     case "items.get": { if (failGetTaskId === input.id) throw {code: "transport_error", message: "Lost task read"}; const found = tasks.find(task => task.id === input.id); const result = JSON.stringify({ok: true, item: found ? { logs: "", ...found } : found}); if (holdGet) return new Promise(resolve => { releaseGet = () => resolve(result); }); return result; }
+    // Newest first below `before_revision`, as dc-store's `history` pages; two rows a page here, so Load older has work.
+    case "items.history": {
+      const now = tasks.find(item => item.id === input.id);
+      if (!now) throw {code:"not_found", message:"Fixture has no such task"};
+      if (failOlderHistory && input.before_revision) throw {code:"store_error", message:"Fixture history is unavailable"};
+      const kept = [now, ...(pastRevisions.get(input.id) ?? [])].filter(item => item.revision < (input.before_revision ?? Infinity));
+      const items = kept.slice(0, 2);
+      return JSON.stringify({ok: true, items, total: kept.length, total_exact: true, shown: items.length, next_cursor: items.at(-1)?.revision ?? 0, has_more: kept.length > items.length});
+    }
     case "items.brief.get": {
       const task = tasks.find(item => item.id === input.id);
       if (!task || deleted.has(task.id)) throw {code:"not_found", message:"Fixture has no such task"};
@@ -1399,7 +1410,7 @@ if (params.has("check")) {
       Boolean(editor()) && !repoPopup() && repoToggle()?.getAttribute("aria-expanded") === "false");
     const paneTab = id => editor()?.querySelector(`[data-sheet-tab="${id}"]`);
     check("a saved task opens on Task and draws exactly one pane",
-      [...editor().querySelectorAll("[data-sheet-tab]")].map(tab => tab.getAttribute("data-sheet-tab")).join(",") === "task,agent"
+      [...editor().querySelectorAll("[data-sheet-tab]")].map(tab => tab.getAttribute("data-sheet-tab")).join(",") === "task,agent,history"
       && paneTab("task").getAttribute("aria-selected") === "true"
       && [...editor().querySelectorAll(".pane")].filter(onScreen).length === 1);
     // This check used to assert the opposite for the assist: it lived behind
@@ -1436,6 +1447,29 @@ if (params.has("check")) {
     check("save remains visible while the sheet scrolls", saveRect.top >= 0 && saveRect.bottom < innerHeight);
     await click("Close task details");
     check("a clean task closes without a discard prompt", !editor() && confirmations === 0);
+    {
+      // What an agent's save changed, against the revision before it.
+      const before = tasks, now = tasks.find(task => task.id === "task-2");
+      tasks = tasks.map(task => task.id === "task-2" ? {...task, revision: 12} : task);
+      pastRevisions.set("task-2", [{...now, revision: 11, title: "The title a person wrote"}, {...now, revision: 9, title: "The title a person wrote", owner: "someone"}]);
+      card("task-2").click(); await wait(editor);
+      editor().querySelector('[data-sheet-tab="history"]').click();
+      const kept = () => editor().querySelectorAll("[data-task-revision]");
+      await wait(() => kept().length === 2);
+      const title = editor().querySelector('[data-task-revision="12"] [data-history-field="title"]');
+      check("the History tab opens on what the newest save changed",
+        title?.querySelector('[data-kind="remove"]')?.textContent.includes("The title a person wrote") && title.querySelector('[data-kind="add"]')?.textContent.includes(now.title)
+        && editor().querySelectorAll("[data-history-field]").length === 1);
+      failOlderHistory = true; await click("Load older"); await wait(() => button("Try again", editor()));
+      const heldAtFailure = kept().length;
+      failOlderHistory = false; await click("Try again"); await wait(() => kept().length === 3);
+      check("a failed Load older keeps the revisions on screen, and Try again reads the older ones", heldAtFailure === 2);
+      check("older revisions load below it, and each names what it changed",
+        editor().querySelector('[data-task-revision="11"]').textContent.includes("Owner") && editor().querySelector('[data-task-revision="9"]').textContent.includes("Oldest kept") && !button("Load older", editor()));
+      await click("Close task details"); await wait(() => !editor());
+      check("reading a task's history leaves nothing to save", !editor() && confirmations === 0);
+      tasks = before; pastRevisions.delete("task-2");
+    }
     check("closing restores focus to the task card", document.activeElement === card("task-2"));
 
     card("task-1").click(); await wait(editor);
