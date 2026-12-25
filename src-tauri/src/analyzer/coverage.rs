@@ -723,6 +723,13 @@ impl CoverageScanner {
             }
         }
 
+        // What a cut search left unseen is in no artifact's entry, so the cut is
+        // part of the fingerprint: a stored complete report must not answer for
+        // a partial scan, nor the other way round.
+        if truncated && !fingerprint.is_empty() {
+            fingerprint.push((String::new(), 0, 0, 0));
+        }
+
         let key = CacheKey {
             repo: repo.to_path_buf(),
             limits_tag: limits_tag(&limits),

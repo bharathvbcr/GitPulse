@@ -9343,7 +9343,10 @@ impl BoardPage {
     fn read(page: &Value, key: &str) -> Self {
         let rows = page[key].as_array().cloned().unwrap_or_default();
         Self {
-            total: page["total"].as_u64().unwrap_or(rows.len() as u64),
+            total: page
+                .get("total")
+                .and_then(Value::as_u64)
+                .unwrap_or(rows.len() as u64),
             has_more: page["has_more"].as_bool().unwrap_or(false),
             next_cursor: page["next_cursor"].clone(),
             rows,
