@@ -2230,7 +2230,7 @@ where
             "prebuilt: seconds; cargo --git ~83s measured / cold release ~77s; checkout similar (grammars + LTO)".into()
         }
         ExternalTool::Manvi => {
-            "prebuilt: seconds; go install @latest / checkout: under a minute typically".into()
+            "prebuilt: seconds; go install / checkout: under a minute typically".into()
         }
     };
     PreflightReport {

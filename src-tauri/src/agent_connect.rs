@@ -2085,8 +2085,13 @@ fn ps_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "''"))
 }
 
-const DEVMAP_CARGO_INSTALL: &str =
-    "cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli";
+/// Pinned to the revision this build's code-map reader comes from: the newest
+/// DevCouncil can write a map it cannot read.
+const DEVMAP_CARGO_INSTALL: &str = concat!(
+    "cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev ",
+    env!("WAYLODE_DEVMAP_REV"),
+    " --locked --force devmap-cli"
+);
 const CLAUDE_PLUGIN_MARKETPLACE_ADD: &str = "claude plugin marketplace add bharathvbcr/GitPulse";
 const CLAUDE_PLUGIN_INSTALL: &str = "claude plugin install waylode@waylode";
 
@@ -4761,6 +4766,15 @@ mod unified_plugin_and_prompt_tests {
             "{prompt}"
         );
         assert!(prompt.contains("Rust toolchain (cargo)"), "{prompt}");
+        // The code map is built at the revision this build can read.
+        assert!(
+            prompt.contains(concat!(
+                "DevCouncil.git --rev ",
+                env!("WAYLODE_DEVMAP_REV"),
+                " --locked --force devmap-cli"
+            )),
+            "{prompt}"
+        );
         assert!(
             prompt.contains("Settings > Agents > Manvi policy > Set up Manvi"),
             "{prompt}"
