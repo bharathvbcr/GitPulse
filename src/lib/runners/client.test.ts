@@ -9,10 +9,12 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  acceptRunnerQuarantine,
   addRunner,
   bringBackRunnerSession,
   cleanupRunnerSession,
   createProvisionedVm,
+  discardRunnerQuarantine,
   formatCentsUsd,
   formatRunnerBytes,
   getCloudVmsConfig,
@@ -32,12 +34,16 @@ import {
   type ApprovalView,
   type ProbeCheck,
   type RunnerProbe,
+  type SnapshotManifest,
+  listRunnerQuarantine,
   listRunnerSessions,
   listRunners,
   probeRunner,
   reconnectRunnerSession,
   removeRunner,
   removeRunnerMacSigninToken,
+  reviewBranchName,
+  reviewRunnerQuarantine,
   revokeRunnerApproval,
   routeAddRunnerHostKey,
   saveCloudVmsConfig,
@@ -50,6 +56,7 @@ import {
   stopRunnerSession,
   teardownProvisionedVm,
 } from "./client";
+import { harnessStore } from "../stores/harnessStore";
 
 describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
   beforeEach(() => {
@@ -167,6 +174,27 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 
+  it("accepts brought-back work and files the gate's verdict once", async () => {
+    const record = vi.spyOn(harnessStore, "recordVerdict").mockImplementation(() => {});
+    const policy = { status: "allow" };
+    const output = { branch: "runner/x", after_oid: "a", created: true };
+    invokeMock.mockResolvedValueOnce({ policy, output });
+    await expect(acceptRunnerQuarantine("/repo", "1-a", "runner/x")).resolves.toEqual(output);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_accept", {
+      repoPath: "/repo",
+      id: "1-a",
+      branch: "runner/x",
+    });
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith(policy, "/repo");
+    record.mockRestore();
+  });
+
+  it("offers a branch name for work from before entries had an id too", () => {
+    const manifest = { tip_oid: "0123456789abcdef" } as SnapshotManifest;
+    expect(reviewBranchName({ lane: "runners/mini/s1", manifest })).toBe("runner/s1-01234567");
+  });
+
   it("invokes session lifecycle and Cloud VM provisioning commands with exact payloads", async () => {
     invokeMock.mockResolvedValue({});
 
@@ -178,6 +206,15 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
 
     await bringBackRunnerSession("s-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_bring_back", { sessionId: "s-1" });
+
+    await listRunnerQuarantine("/repo");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_list", { repoPath: "/repo" });
+
+    await reviewRunnerQuarantine("/repo", "1-a");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_review", { repoPath: "/repo", id: "1-a" });
+
+    await discardRunnerQuarantine("/repo", "1-a");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_reject", { repoPath: "/repo", id: "1-a" });
 
     await cleanupRunnerSession("s-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_cleanup", { sessionId: "s-1" });

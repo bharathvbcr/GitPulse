@@ -46,8 +46,10 @@
     routeAddRunnerHostKey,
     saveRunnerMacSigninToken,
     setRunnerMacSignin,
+    listRunnerQuarantine,
     listRunnerSessions,
     listRunners,
+    reviewRunnerQuarantine,
     probeRunner,
     reconnectRunnerSession,
     removeRunner,
@@ -64,6 +66,7 @@
     type ProvisionBudgetView,
     type RunnerLauncher,
     type RunnerPermissionMode,
+    type RunnerQuarantineEntry,
     type RunnerSession,
     startSigninChoices,
     type RunnerStatus,
@@ -117,7 +120,10 @@
   let startAccount = $state("");
   /** The accounts this start can pick from; empty hides the picker. */
   const startChoices = $derived(startSigninChoices(approvals, startRunnerId, startLauncher));
-  let lastBringBack = $state<SnapshotReview | null>(null);
+  /** The review on screen and the repository its work is in, which stays when the open one changes. */
+  let openReview = $state<{ repoPath: string; review: SnapshotReview } | null>(null);
+  /** Brought-back work of the open repository that waits for a review; null when it could not be read. */
+  let quarantine = $state<RunnerQuarantineEntry[] | null>([]);
 
   // Cloud VMs config & budget form
   let budgetCapDollars = $state("50");
@@ -179,8 +185,15 @@
     } finally {
       if (ticket === refreshTicket) loading = false;
     }
+    void refreshQuarantine();
     // After the rest has rendered: the approvals read asks ssh about every approved host.
     void refreshApprovals();
+  }
+
+  async function refreshQuarantine() {
+    const repo = $currentRepoPath;
+    const listed = repo ? await listRunnerQuarantine(repo).catch(() => null) : [];
+    if (repo === $currentRepoPath) quarantine = listed;
   }
 
   $effect(() => {
@@ -344,7 +357,11 @@
     error = null;
     try {
       const review = await bringBackRunnerSession(sessionId);
-      lastBringBack = review;
+      openReview = {
+        repoPath: sessions.find((s) => s.id === sessionId)?.repo_path || ($currentRepoPath ?? ""),
+        review,
+      };
+      void refreshQuarantine();
       notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
       sessions = await listRunnerSessions($currentRepoPath);
     } catch (err) {
@@ -352,6 +369,28 @@
     } finally {
       busyId = null;
     }
+  }
+
+  async function handleReview(id: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    busyId = `review:${id}`;
+    error = null;
+    try {
+      openReview = { repoPath: repo, review: await reviewRunnerQuarantine(repo, id) };
+    } catch (err) {
+      error = formatError(err);
+      void refreshQuarantine();
+    } finally {
+      busyId = null;
+    }
+  }
+
+  /** The reviewed work was accepted or discarded, so its entry is gone. */
+  function handleSettled(message: string) {
+    openReview = null;
+    notice = message;
+    void refreshQuarantine();
   }
 
   async function handleCleanup(sessionId: string) {
@@ -933,7 +972,41 @@
     {/if}
   </div>
 
-  {#if lastBringBack}
-    <BringBackReview review={lastBringBack} />
+  {#if quarantine === null}
+    <p class="text-meta text-textMuted" data-testid="runner-quarantine-unread">
+      Couldn't read the work waiting for review. Refresh to try again.
+    </p>
+  {:else if quarantine.length > 0}
+    <div class="flex flex-col gap-2" data-testid="runner-quarantine-list">
+      <h4 class="gp-label">Waiting for review ({quarantine.length})</h4>
+      <ul class="flex flex-col gap-1.5">
+        {#each quarantine as entry (entry.id)}
+          <li class="gp-card p-2.5 flex items-center justify-between gap-2 bg-background/40">
+            <span class="text-micro text-textMuted font-mono truncate">{entry.lane} · {entry.tip_oid.slice(0, 8)}</span>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busyId === `review:${entry.id}`}
+              onclick={() => void handleReview(entry.id)}
+              aria-label={`Review ${entry.lane} at ${entry.tip_oid.slice(0, 8)}`}
+            >
+              Review
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+
+  {#if openReview}
+    {#key openReview.review.id}
+      <BringBackReview
+        review={openReview.review}
+        repoPath={openReview.repoPath}
+        onSettled={handleSettled}
+        onClose={() => (openReview = null)}
+      />
+    {/key}
   {/if}
 </section>

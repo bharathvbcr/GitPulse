@@ -482,7 +482,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 561 with cmd_github_pr_files and cmd_github_pr_file_diff (a pull request diff
     // too large to load whole, read file by file).
     // 562 with cmd_github_pr_threads, the review threads on its diff.
-    expect(found.size).toBe(562);
+    // 566 with cmd_runner_quarantine_list, _review, _accept and _reject (work brought
+    // back from a runner).
+    expect(found.size).toBe(566);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

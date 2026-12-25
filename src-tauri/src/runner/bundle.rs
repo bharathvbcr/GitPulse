@@ -9,15 +9,19 @@
 //! anything touches the network.
 
 use crate::engine::git_cli::{
-    git_bytes_capped, git_text, git_with_index, git_with_stdin, git_with_timeout, validate_repo,
+    git_bytes_capped, git_text, git_text_capped, git_with_index, git_with_stdin, git_with_timeout,
+    validate_repo,
 };
-use crate::engine::git_writer::{repo_mutation_lock, validate_ref_name};
+use crate::engine::git_writer::{
+    absent_oid_for_len, repo_mutation_lock, validate_ref_name, validate_short_ref_name,
+};
+use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::PoisonError;
 use std::time::Duration;
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -28,16 +32,24 @@ const MAX_SCAN_TOTAL_BYTES: u64 = 40 * 1024 * 1024;
 const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const RAW_CAP: usize = 4 * 1024 * 1024;
+/// The most of a brought-back patch a review carries.
+const REVIEW_DIFF_CAP: usize = 256 * 1024;
+const MAX_REVIEW_SECRETS: usize = 100;
 const NAMED: usize = 10;
 const BUNDLE_TIMEOUT: Duration = Duration::from_secs(600);
-const QUARANTINE_PREFIX: &str = "refs/gitpulse/quarantine/";
+/// `<prefix><id>/<lane>`: one brought-back tip, waiting to be reviewed.
+const QUARANTINE_PREFIX: &str = "refs/gitpulse/quarantine-runner/";
+/// `<prefix><id>`: a blob, the [`QuarantineRecord`] of that tip.
+const QUARANTINE_META_PREFIX: &str = "refs/gitpulse/quarantine-runner-meta/";
+/// Where work was put before entries had an id and a record:
+/// `<prefix>runners/<alias>/<session>`. Nothing is written here any more.
+const LEGACY_QUARANTINE_PREFIX: &str = "refs/gitpulse/quarantine/";
+const LEGACY_QUARANTINE_LANES: &str = "refs/gitpulse/quarantine/runners/";
 
 #[cfg(windows)]
 const NO_HOOKS: &str = "core.hooksPath=NUL";
 #[cfg(not(windows))]
 const NO_HOOKS: &str = "core.hooksPath=/dev/null";
-
-static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotManifest {
@@ -58,6 +70,39 @@ pub struct ReviewedFile {
     pub new_mode: String,
 }
 
+/// Something in brought-back work that looks like a secret. Names the place,
+/// never the text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RunnerSecretFinding {
+    pub path: String,
+    /// `None` when the file's own name is the finding.
+    pub line: Option<u32>,
+    pub reason: String,
+}
+
+/// Brought-back work that was neither accepted nor discarded yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RunnerQuarantineEntry {
+    pub id: String,
+    pub lane: String,
+    pub quarantine_ref: String,
+    pub tip_oid: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RunnerQuarantineAccepted {
+    pub branch: String,
+    pub after_oid: String,
+    pub created: bool,
+}
+
+/// What an entry's metadata blob holds.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct QuarantineRecord {
+    manifest: SnapshotManifest,
+    diverged: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SnapshotReview {
     pub id: String,
@@ -68,26 +113,36 @@ pub struct SnapshotReview {
     pub files: Vec<ReviewedFile>,
     pub files_total: usize,
     pub files_truncated: bool,
+    pub diff: String,
+    pub diff_truncated: bool,
+    pub secrets: Vec<RunnerSecretFinding>,
+    /// What the secret scan did not cover, when it did not cover everything.
+    pub secrets_scan_incomplete: Option<String>,
+    /// Whether the runner rewrote the commit the session started from.
+    pub diverged: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalBundleError {
     SecretsFound(String),
     SnapshotRefused(String),
+    Declined(String),
     Command(CommandError),
 }
 
 impl LocalBundleError {
     pub fn message(&self) -> &str {
         match self {
-            Self::SecretsFound(msg) | Self::SnapshotRefused(msg) => msg,
+            Self::SecretsFound(msg) | Self::SnapshotRefused(msg) | Self::Declined(msg) => msg,
             Self::Command(err) => err.message(),
         }
     }
 
     pub fn into_command_error(self) -> CommandError {
         match self {
-            Self::SecretsFound(msg) | Self::SnapshotRefused(msg) => CommandError::plain(msg),
+            Self::SecretsFound(msg) | Self::SnapshotRefused(msg) | Self::Declined(msg) => {
+                CommandError::plain(msg)
+            }
             Self::Command(err) => err,
         }
     }
@@ -400,27 +455,20 @@ fn looks_like_secret(line: &str) -> bool {
     line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----")
 }
 
-/// Scans every unpublished blob using `dc_redact`, failing closed on findings or unreadable objects.
-pub fn check_for_secrets(
-    repo: &Path,
-    commit: &str,
-    remotes: &[String],
-) -> Result<(), LocalBundleError> {
-    let objects = unpublished_objects(repo, commit, remotes)?;
-    if objects.is_empty() {
-        return Ok(());
-    }
-    // The bundle carries every unpublished commit, so a name that was added in
-    // one and removed in the next still ships in the history.
-    let in_history = env_named(objects.iter().map(|(_, path)| path.as_bytes()));
-    if !in_history.is_empty() {
-        let mut found = in_history;
-        found.sort();
-        found.dedup();
-        return Err(refuse_env_named(&found));
-    }
+/// What [`scan_blobs`] saw.
+#[derive(Default)]
+struct BlobScan {
+    /// `(name, line)` of each line that looks like a credential.
+    findings: Vec<(String, u32)>,
+    unreadable: Vec<String>,
+    /// Over the scan's limits: no content was read.
+    too_much: bool,
+}
+
+/// Reads every blob among `objects` and looks for credentials with `dc_redact`.
+fn scan_blobs(repo: &Path, objects: &[(String, String)]) -> Result<BlobScan, LocalBundleError> {
     let mut ids = String::new();
-    for (oid, _) in &objects {
+    for (oid, _) in objects {
         ids.push_str(oid);
         ids.push('\n');
     }
@@ -464,12 +512,12 @@ pub fn check_for_secrets(
         total = total.saturating_add(*size);
     }
     if blobs.len() > MAX_SCAN_BLOBS || total > MAX_SCAN_TOTAL_BYTES {
-        return Err(LocalBundleError::SecretsFound(
-            "This snapshot carries too much new content to check for secrets, so it was not sent."
-                .to_string(),
-        ));
+        return Ok(BlobScan {
+            too_much: true,
+            ..BlobScan::default()
+        });
     }
-    let mut findings: Vec<String> = Vec::new();
+    let mut findings: Vec<(String, u32)> = Vec::new();
     if !blobs.is_empty() {
         let mut want = String::new();
         for (oid, _) in &blobs {
@@ -498,12 +546,53 @@ pub fn check_for_secrets(
             for (n, line) in text.lines().enumerate() {
                 if looks_like_secret(line) {
                     let line_no = u32::try_from(n + 1).unwrap_or(u32::MAX);
-                    findings.push(format!("{name} (line {line_no}, credential)"));
+                    findings.push((name.to_string(), line_no));
                 }
             }
             at = end + 1;
         }
     }
+    Ok(BlobScan {
+        findings,
+        unreadable,
+        too_much: false,
+    })
+}
+
+/// Scans every unpublished blob using `dc_redact`, failing closed on findings or unreadable objects.
+pub fn check_for_secrets(
+    repo: &Path,
+    commit: &str,
+    remotes: &[String],
+) -> Result<(), LocalBundleError> {
+    let objects = unpublished_objects(repo, commit, remotes)?;
+    if objects.is_empty() {
+        return Ok(());
+    }
+    // The bundle carries every unpublished commit, so a name that was added in
+    // one and removed in the next still ships in the history.
+    let in_history = env_named(objects.iter().map(|(_, path)| path.as_bytes()));
+    if !in_history.is_empty() {
+        let mut found = in_history;
+        found.sort();
+        found.dedup();
+        return Err(refuse_env_named(&found));
+    }
+    let BlobScan {
+        findings,
+        unreadable,
+        too_much,
+    } = scan_blobs(repo, &objects)?;
+    if too_much {
+        return Err(LocalBundleError::SecretsFound(
+            "This snapshot carries too much new content to check for secrets, so it was not sent."
+                .to_string(),
+        ));
+    }
+    let findings: Vec<String> = findings
+        .into_iter()
+        .map(|(name, line)| format!("{name} (line {line}, credential)"))
+        .collect();
     if findings.is_empty() && unreadable.is_empty() {
         return Ok(());
     }
@@ -645,14 +734,336 @@ fn parse_raw_diff_z(bytes: &[u8]) -> Vec<ReviewedFile> {
     out
 }
 
-/// Imports a runner bundle into a local quarantine ref (`refs/gitpulse/quarantine/...`).
+/// Looks for secrets in what `tip` adds to `base`. Never refuses: the work is
+/// already here, so what was found, and what could not be looked at, is told.
+fn scan_inbound(repo: &Path, tip: &str, base: &str) -> (Vec<RunnerSecretFinding>, Option<String>) {
+    const TOO_MUCH: &str = "there is too much new content to check for secrets";
+    let scanned = unpublished_objects(repo, tip, &[base.to_string()]).and_then(|objects| {
+        let mut env_files = env_named(objects.iter().map(|(_, path)| path.as_bytes()));
+        env_files.sort();
+        env_files.dedup();
+        Ok((env_files, scan_blobs(repo, &objects)?))
+    });
+    let (env_files, scan) = match scanned {
+        Ok(scanned) => scanned,
+        Err(LocalBundleError::SecretsFound(_)) => return (Vec::new(), Some(TOO_MUCH.to_string())),
+        Err(error) => return (Vec::new(), Some(error.message().to_string())),
+    };
+    let mut found: Vec<RunnerSecretFinding> = env_files
+        .into_iter()
+        .map(|path| RunnerSecretFinding {
+            path,
+            line: None,
+            reason: "environment file".to_string(),
+        })
+        .collect();
+    found.extend(
+        scan.findings
+            .into_iter()
+            .map(|(path, line)| RunnerSecretFinding {
+                path,
+                line: Some(line),
+                reason: "looks like a credential".to_string(),
+            }),
+    );
+    let mut notes: Vec<String> = Vec::new();
+    if scan.too_much {
+        notes.push(TOO_MUCH.to_string());
+    }
+    if !scan.unreadable.is_empty() {
+        notes.push(format!(
+            "could not be checked: {}",
+            name_list(&scan.unreadable)
+        ));
+    }
+    if found.len() > MAX_REVIEW_SECRETS {
+        notes.push(format!(
+            "{} more findings are not listed",
+            found.len() - MAX_REVIEW_SECRETS
+        ));
+        found.truncate(MAX_REVIEW_SECRETS);
+    }
+    (found, (!notes.is_empty()).then(|| notes.join("; ")))
+}
+
+/// Whether `id` has the form [`next_quarantine_id`] gives: `<hex>-<hex>`.
+pub(crate) fn is_quarantine_id(id: &str) -> bool {
+    let hex = |part: &str| {
+        (1..=20).contains(&part.len())
+            && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    id.split_once('-')
+        .is_some_and(|(time, random)| hex(time) && hex(random))
+}
+
+/// The time first, so ids sort by when the work came back.
+fn next_quarantine_id() -> Result<String, LocalBundleError> {
+    let mut random = [0u8; 6];
+    getrandom::fill(&mut random)
+        .map_err(|_| snapshot_refused("no randomness for a quarantine id"))?;
+    Ok(format!(
+        "{:x}-{}",
+        crate::ledger::ids::now_millis(),
+        hex_encode(&random)
+    ))
+}
+
+/// Every entry waiting for a review, the newest first and then the ones from
+/// before entries had an id. Such an entry's lane is its id.
+fn entries_in(repo: &Path) -> Result<Vec<RunnerQuarantineEntry>, LocalBundleError> {
+    let listed = git_out(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            QUARANTINE_PREFIX,
+            LEGACY_QUARANTINE_LANES,
+        ],
+    )
+    .map_err(git_failed)?;
+    let mut entries: Vec<RunnerQuarantineEntry> = listed
+        .lines()
+        .filter_map(|line| {
+            let (oid, name) = line.trim().split_once(' ')?;
+            let (id, lane) = match name.strip_prefix(QUARANTINE_PREFIX) {
+                Some(rest) => rest
+                    .split_once('/')
+                    .filter(|(id, _)| is_quarantine_id(id))?,
+                None => {
+                    let lane = name.strip_prefix(LEGACY_QUARANTINE_PREFIX)?;
+                    (lane, lane)
+                }
+            };
+            is_hex_oid(oid).then(|| RunnerQuarantineEntry {
+                id: id.to_string(),
+                lane: lane.to_string(),
+                quarantine_ref: name.to_string(),
+                tip_oid: oid.to_string(),
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| (is_quarantine_id(&b.id), &b.id).cmp(&(is_quarantine_id(&a.id), &a.id)));
+    Ok(entries)
+}
+
+/// The entry `id` names. The id is only compared with the ones listed, so it
+/// never becomes part of a ref name.
+fn entry_in(repo: &Path, id: &str) -> Result<RunnerQuarantineEntry, LocalBundleError> {
+    entries_in(repo)?
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| {
+            snapshot_refused(
+                "That work is not in quarantine any more. It was accepted or discarded already.",
+            )
+        })
+}
+
+/// The ref and object id of an entry's record, when it has one.
+fn record_ref(
+    repo: &Path,
+    entry: &RunnerQuarantineEntry,
+) -> Result<Option<(String, String)>, LocalBundleError> {
+    if !is_quarantine_id(&entry.id) {
+        return Ok(None);
+    }
+    let name = format!("{QUARANTINE_META_PREFIX}{}", entry.id);
+    let listed = git_out(repo, &["for-each-ref", "--format=%(objectname)", &name])
+        .map_err(git_failed)?
+        .trim()
+        .to_string();
+    Ok(is_hex_oid(&listed).then_some((name, listed)))
+}
+
+fn read_record(
+    repo: &Path,
+    entry: &RunnerQuarantineEntry,
+) -> Result<Option<QuarantineRecord>, LocalBundleError> {
+    let Some((_, blob)) = record_ref(repo, entry)? else {
+        return Ok(None);
+    };
+    let (bytes, cut) = git_bytes_capped(
+        repo,
+        &hardened(&["cat-file", "blob", &blob]),
+        MAX_MANIFEST_BYTES as usize,
+    )
+    .map_err(git_failed)?;
+    let record: Option<QuarantineRecord> = match cut {
+        None => serde_json::from_slice(&bytes).ok(),
+        Some(_) => None,
+    };
+    record
+        .filter(|r| is_hex_oid(&r.manifest.base_oid) && r.manifest.tip_oid == entry.tip_oid)
+        .map(Some)
+        .ok_or_else(|| {
+            snapshot_refused(format!(
+                "The record of this work is unreadable. The work itself is still in {}.",
+                entry.quarantine_ref
+            ))
+        })
+}
+
+/// A record for an entry that has none: its base is the newest commit it
+/// shares with a branch, a remote branch or a tag here.
+fn derive_record(
+    repo: &Path,
+    entry: &RunnerQuarantineEntry,
+) -> Result<QuarantineRecord, LocalBundleError> {
+    let tip = entry.tip_oid.as_str();
+    let mut named = remote_tips(repo)?;
+    let heads = git_out(
+        repo,
+        &["for-each-ref", "--format=%(objectname)", "refs/heads"],
+    )
+    .map_err(git_failed)?;
+    named.extend(
+        heads
+            .lines()
+            .map(str::trim)
+            .filter(|l| is_hex_oid(l))
+            .map(str::to_string),
+    );
+    let base = choose_base(repo, tip, &named)?;
+    // `choose_base` answers with the tip itself both when a branch already has
+    // it and when nothing is shared; the second would show as "no changes".
+    if base == tip {
+        let holder = git_out(
+            repo,
+            &[
+                "for-each-ref",
+                "--contains",
+                tip,
+                "--count=1",
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )
+        .map_err(git_failed)?;
+        if holder.trim().is_empty() {
+            return Err(snapshot_refused(format!(
+                "This work shares no commit with any branch here, so there is nothing to compare \
+                 it with. It is still in {}.",
+                entry.quarantine_ref
+            )));
+        }
+    }
+    let created_at = git_out(repo, &["log", "-1", "--format=%cI", tip])
+        .map_err(git_failed)?
+        .trim()
+        .to_string();
+    Ok(QuarantineRecord {
+        manifest: SnapshotManifest {
+            format_version: FORMAT_VERSION,
+            source_repo_fingerprint: repo_key(repo)?,
+            lane: entry.lane.clone(),
+            base_oid: base,
+            tip_oid: entry.tip_oid.clone(),
+            created_at,
+            files_changed: 0,
+        },
+        diverged: false,
+    })
+}
+
+fn review_in(
+    repo: &Path,
+    entry: RunnerQuarantineEntry,
+) -> Result<SnapshotReview, LocalBundleError> {
+    let QuarantineRecord {
+        mut manifest,
+        diverged,
+    } = match read_record(repo, &entry)? {
+        Some(record) => record,
+        None => derive_record(repo, &entry)?,
+    };
+    let (raw, raw_cut) = git_bytes_capped(
+        repo,
+        &hardened(&[
+            "diff-tree",
+            "-r",
+            "--raw",
+            "-z",
+            "--no-commit-id",
+            &manifest.base_oid,
+            &entry.tip_oid,
+        ]),
+        RAW_CAP,
+    )
+    .map_err(git_failed)?;
+    let mut files = parse_raw_diff_z(&raw);
+    let files_total = files.len();
+    let files_truncated = files_total > 500 || raw_cut.is_some();
+    files.truncate(500);
+    manifest.files_changed = u32::try_from(files_total).unwrap_or(u32::MAX);
+
+    let (diff, diff_cut) = git_text_capped(
+        repo,
+        &hardened(&[
+            "diff",
+            "--no-renames",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--submodule=short",
+            &manifest.base_oid,
+            &entry.tip_oid,
+            "--",
+        ]),
+        REVIEW_DIFF_CAP,
+    )
+    .map_err(git_failed)?;
+    let (secrets, secrets_scan_incomplete) = scan_inbound(repo, &entry.tip_oid, &manifest.base_oid);
+
+    Ok(SnapshotReview {
+        id: entry.id,
+        lane: entry.lane,
+        quarantine_ref: entry.quarantine_ref,
+        merge_base: manifest.base_oid.clone(),
+        manifest,
+        files,
+        files_total,
+        files_truncated,
+        diff,
+        diff_truncated: diff_cut.is_some(),
+        secrets,
+        secrets_scan_incomplete,
+        diverged,
+    })
+}
+
+/// Deletes an entry's refs in one transaction, and only while the work is the
+/// one `entry` names.
+fn delete_entry(repo: &Path, entry: &RunnerQuarantineEntry) -> Result<(), LocalBundleError> {
+    let mut script = format!("start\ndelete {} {}\n", entry.quarantine_ref, entry.tip_oid);
+    if let Some((name, blob)) = record_ref(repo, entry)? {
+        script.push_str(&format!("delete {name} {blob}\n"));
+    }
+    script.push_str("prepare\ncommit\n");
+    git_with_stdin(
+        repo,
+        &hardened(&["update-ref", "--stdin"]),
+        script.as_bytes(),
+    )
+    .map_err(git_failed)?;
+    Ok(())
+}
+
+/// Imports a runner bundle into a quarantine ref of its own
+/// (`refs/gitpulse/quarantine-runner/<id>/<lane>`), with a record beside it so it
+/// can be reviewed again later. `diverged` says that the runner's history no
+/// longer holds the commit the session started from.
 /// Never writes any branch, remote ref, working tree file, or index entry.
 pub fn import_into_quarantine(
     repo_text: &str,
     bundle: &Path,
+    diverged: bool,
 ) -> Result<SnapshotReview, LocalBundleError> {
     let repo = validate_repo(repo_text).map_err(LocalBundleError::Command)?;
-    let _guard = repo_mutation_lock(&repo);
+    let lock = repo_mutation_lock(&repo);
+    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let meta = std::fs::symlink_metadata(bundle)
         .map_err(|_| snapshot_refused("Bundle file does not exist."))?;
     if !meta.is_file() || meta.len() > MAX_BUNDLE_BYTES {
@@ -670,11 +1081,16 @@ pub fn import_into_quarantine(
     let bundle_str = bundle
         .to_str()
         .ok_or_else(|| snapshot_refused("Bundle path is not UTF-8."))?;
-    let id = format!("run-{}", ID_SEQ.fetch_add(1, Ordering::Relaxed) + 1);
-    let quarantine_ref = format!("{QUARANTINE_PREFIX}{}", manifest.lane);
-    validate_ref_name(&quarantine_ref).map_err(git_failed)?;
+    let id = next_quarantine_id()?;
+    let entry = RunnerQuarantineEntry {
+        quarantine_ref: format!("{QUARANTINE_PREFIX}{id}/{}", manifest.lane),
+        id,
+        lane: manifest.lane.clone(),
+        tip_oid: manifest.tip_oid.clone(),
+    };
+    validate_ref_name(&entry.quarantine_ref).map_err(git_failed)?;
 
-    let spec = format!("+refs/heads/{}:{quarantine_ref}", manifest.lane);
+    let spec = format!("+refs/heads/{}:{}", manifest.lane, entry.quarantine_ref);
     git_with_timeout(
         &repo,
         &hardened(&[
@@ -693,53 +1109,236 @@ pub fn import_into_quarantine(
     )
     .map_err(git_failed)?;
 
+    if let Err(error) = record_import(&repo, &entry, manifest, diverged) {
+        let _ = git_out(&repo, &["update-ref", "-d", &entry.quarantine_ref]);
+        return Err(error);
+    }
+    drop(guard);
+    review_in(&repo, entry)
+}
+
+/// Checks what was fetched against the manifest, and writes the entry's record.
+fn record_import(
+    repo: &Path,
+    entry: &RunnerQuarantineEntry,
+    manifest: SnapshotManifest,
+    diverged: bool,
+) -> Result<(), LocalBundleError> {
     let fetched_tip = git_out(
-        &repo,
+        repo,
         &[
             "rev-parse",
             "--verify",
-            &format!("{quarantine_ref}^{{commit}}"),
+            &format!("{}^{{commit}}", entry.quarantine_ref),
         ],
     )
-    .map_err(git_failed)?
-    .trim()
-    .to_string();
-    if fetched_tip != manifest.tip_oid {
-        let _ = git_out(&repo, &["update-ref", "-d", &quarantine_ref]);
+    .map_err(git_failed)?;
+    if fetched_tip.trim() != entry.tip_oid {
         return Err(snapshot_refused("Fetched tip does not match manifest."));
     }
-
-    let raw = git_bytes_capped(
-        &repo,
-        &hardened(&[
-            "diff-tree",
-            "-r",
-            "--raw",
-            "-z",
-            "--no-commit-id",
-            &manifest.base_oid,
-            &fetched_tip,
-        ]),
-        RAW_CAP,
+    let record = serde_json::to_vec(&QuarantineRecord { manifest, diverged })
+        .map_err(|_| snapshot_refused("could not write the quarantine record"))?;
+    let blob = git_with_stdin(
+        repo,
+        &hardened(&["hash-object", "-w", "--no-filters", "--stdin"]),
+        &record,
     )
-    .map(|(bytes, _)| bytes)
     .map_err(git_failed)?;
+    let blob = String::from_utf8_lossy(&blob).trim().to_string();
+    if !is_hex_oid(&blob) {
+        return Err(snapshot_refused("git did not store the quarantine record"));
+    }
+    git_out(
+        repo,
+        &[
+            "update-ref",
+            &format!("{QUARANTINE_META_PREFIX}{}", entry.id),
+            &blob,
+            absent_oid_for_len(blob.len()),
+        ],
+    )
+    .map_err(git_failed)?;
+    Ok(())
+}
 
-    let mut files = parse_raw_diff_z(&raw);
-    let files_total = files.len();
-    let files_truncated = files_total > 500;
-    files.truncate(500);
+/// The brought-back work of `repo_text` that waits for a review.
+pub fn quarantine_list(repo_text: &str) -> Result<Vec<RunnerQuarantineEntry>, LocalBundleError> {
+    let repo = validate_repo(repo_text).map_err(LocalBundleError::Command)?;
+    entries_in(&repo)
+}
 
-    Ok(SnapshotReview {
-        id,
-        lane: manifest.lane.clone(),
-        quarantine_ref,
-        merge_base: manifest.base_oid.clone(),
-        manifest,
-        files,
-        files_total,
-        files_truncated,
-    })
+/// The review of one entry, made again from the repository.
+pub fn quarantine_review(repo_text: &str, id: &str) -> Result<SnapshotReview, LocalBundleError> {
+    let repo = validate_repo(repo_text).map_err(LocalBundleError::Command)?;
+    let entry = entry_in(&repo, id)?;
+    review_in(&repo, entry)
+}
+
+fn short(oid: &str) -> &str {
+    &oid[..oid.len().min(12)]
+}
+
+/// Refuses a branch that a checkout is on, or that a rebase or bisect will
+/// write again: moving it would change that checkout under the person.
+fn refuse_held_branch(repo: &Path, branch: &str) -> Result<(), LocalBundleError> {
+    let busy = crate::engine::restack_facts::operation_on(repo, branch)
+        .map_err(LocalBundleError::Command)?;
+    if let Some(why) = busy {
+        return Err(snapshot_refused(format!(
+            "'{branch}': {why}. Pick another branch name."
+        )));
+    }
+    let checked_out = crate::engine::worktree::read_worktree_entries(repo)
+        .map_err(LocalBundleError::Command)?
+        .iter()
+        .any(|tree| tree.branch.as_deref() == Some(branch));
+    if checked_out {
+        return Err(snapshot_refused(format!(
+            "'{branch}' is checked out in a working tree, and moving it would change that tree's \
+             status. Pick another branch name."
+        )));
+    }
+    Ok(())
+}
+
+/// Puts `branch` at an entry's work, and then removes the entry.
+///
+/// `confirm` asks the person first, outside this process's page. A new branch is
+/// created; an existing one only moves from the very commit the review compares
+/// with, so nothing unreviewed comes along. `judge` is asked about the one line
+/// that writes the branch, right before it runs, and git itself refuses that
+/// line when the branch is no longer where it was read. No working tree or index
+/// changes. Answers without a verdict when the branch had the work already.
+pub fn quarantine_accept<V>(
+    repo_text: &str,
+    id: &str,
+    branch: &str,
+    confirm: &dyn Fn(&str, &str) -> bool,
+    judge: &mut dyn FnMut(&GateArgv<'_>) -> Result<V, CommandError>,
+) -> Result<(Option<V>, RunnerQuarantineAccepted), LocalBundleError> {
+    let repo = validate_repo(repo_text).map_err(LocalBundleError::Command)?;
+    validate_short_ref_name(branch).map_err(LocalBundleError::Command)?;
+    let full = format!("refs/heads/{branch}");
+    let entry = entry_in(&repo, id)?;
+    let review = review_in(&repo, entry.clone())?;
+    // A derived base is a guess that can change, so it never moves a branch.
+    let recorded = read_record(&repo, &entry)?.is_some();
+
+    let mut prompt = format!(
+        "Put the work brought back from '{}' ({}) on the branch '{branch}'?\n\n\
+         {} changed file(s), {} possible secret(s).",
+        entry.lane,
+        short(&entry.tip_oid),
+        review.files_total,
+        review.secrets.len()
+    );
+    if review.secrets_scan_incomplete.is_some() {
+        prompt.push_str(" Not everything could be checked for secrets.");
+    }
+    if review.diverged {
+        prompt.push_str("\n\nThe runner rewrote the commit the session started from.");
+    }
+    prompt.push_str("\n\nYour working tree does not change, and nothing of it is run.");
+    if !confirm("Accept the runner's work?", &prompt) {
+        return Err(LocalBundleError::Declined(
+            "You declined, so the work stays in quarantine.".to_string(),
+        ));
+    }
+
+    let lock = repo_mutation_lock(&repo);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let tip = entry.tip_oid.as_str();
+    if entry_in(&repo, id)?.tip_oid != tip {
+        return Err(snapshot_refused(
+            "The work in quarantine changed while you were asked. Review it again.",
+        ));
+    }
+    let listed = git_out(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+            &full,
+        ],
+    )
+    .map_err(git_failed)?;
+    // The pattern also matches refs below it, so take the one with this name.
+    let current = listed.lines().find_map(|line| {
+        let mut fields = line.split(' ');
+        (fields.next() == Some(full.as_str()))
+            .then(|| (fields.next().unwrap_or(""), fields.next().unwrap_or("")))
+    });
+    if let Some((_, target)) = current.filter(|(_, target)| !target.is_empty()) {
+        return Err(snapshot_refused(format!(
+            "'{branch}' is another name for {target}. Pick another branch name."
+        )));
+    }
+    let current = current.map(|(oid, _)| oid);
+    let verdict = if current == Some(tip) {
+        None
+    } else {
+        refuse_held_branch(&repo, branch)?;
+        if let Some(at) = current {
+            if !recorded || at != review.merge_base {
+                return Err(snapshot_refused(format!(
+                    "'{branch}' is at {}, not at the commit this review compares with ({}), so \
+                     moving it could drop or add commits nobody reviewed. Pick another branch name.",
+                    short(at),
+                    short(&review.merge_base)
+                )));
+            }
+        }
+        // Without `--no-deref` a symbolic name that leads to no branch yet, which
+        // the listing above leaves out, would make the branch it leads to.
+        let write = HostCommand::git(["update-ref", "--no-deref"])
+            .text_for("-m", "waylode: accept work brought back from a runner")
+            .reference(&full)
+            .oid(tip)
+            .oid(current.unwrap_or(absent_oid_for_len(tip.len())));
+        let verdict = judge(&write.line()).map_err(LocalBundleError::Command)?;
+        git_out(&repo, &write.args()).map_err(git_failed)?;
+        Some(verdict)
+    };
+    delete_entry(&repo, &entry).map_err(|error| {
+        snapshot_refused(format!(
+            "'{branch}' has the work now, but it is still listed in quarantine: {}",
+            error.message()
+        ))
+    })?;
+    Ok((
+        verdict,
+        RunnerQuarantineAccepted {
+            branch: branch.to_string(),
+            after_oid: tip.to_string(),
+            created: current.is_none(),
+        },
+    ))
+}
+
+/// Discards an entry after the person confirmed it. No branch or working tree
+/// changes.
+pub fn quarantine_reject(
+    repo_text: &str,
+    id: &str,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<(), LocalBundleError> {
+    let repo = validate_repo(repo_text).map_err(LocalBundleError::Command)?;
+    let entry = entry_in(&repo, id)?;
+    let prompt = format!(
+        "This deletes the copy here of the work brought back from '{}' ({}). What is on the \
+         runner stays until you clean up its session, which does not ask again about work \
+         that was brought back.\n\nDiscard it?",
+        entry.lane,
+        short(&entry.tip_oid)
+    );
+    if !confirm("Discard the runner's work?", &prompt) {
+        return Err(LocalBundleError::Declined(
+            "You declined, so the work stays in quarantine.".to_string(),
+        ));
+    }
+    let lock = repo_mutation_lock(&repo);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    delete_entry(&repo, &entry)
 }
 
 fn init_scratch_bare(repo: &Path, scratch: &Scratch) -> Result<PathBuf, LocalBundleError> {

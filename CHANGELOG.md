@@ -18,6 +18,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   (edited after its report was written) or unmeasured. Untracked files are not
   checked. The page also shows when the newest report was written, and rescans by
   itself when a report is written, gitignored ones included.
+- **Review, accept and discard work brought back from a runner.** The review now
+  shows the diff and names lines that look like secrets. **Accept onto branch** puts
+  a branch at the work, and **Discard** deletes it; both ask in a system dialog. A
+  branch that exists moves only from the commit the review compares with, and never
+  while it is checked out. Work waiting for review is listed in the Runners panel
+  after a restart, work brought back by older versions included. Bringing back the
+  same session twice keeps both.
+- Work an agent amended or rebased on a runner can be brought back. It was refused.
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →
   Browser → Only open local addresses** brings the old limit back, on every plan.

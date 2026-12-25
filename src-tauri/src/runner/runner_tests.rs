@@ -655,15 +655,18 @@ fn move_work_start_bring_back_lands_in_quarantine() {
     );
     assert_eq!(review.lane, format!("runners/mini/{sid}"));
     assert_eq!(review.manifest.base_oid, lgit(r, &["rev-parse", "HEAD"]));
-    let refs = lgit(
-        r,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/gitpulse/quarantine",
-        ],
+    assert!(!review.diverged);
+    assert!(!review.diff_truncated && review.diff.contains("+++ b/agent-committed.txt"));
+    assert_eq!(
+        quarantine_refs(r),
+        [
+            format!("refs/gitpulse/quarantine-runner-meta/{}", review.id),
+            format!(
+                "refs/gitpulse/quarantine-runner/{}/runners/mini/{sid}",
+                review.id
+            ),
+        ]
     );
-    assert!(refs.contains(&format!("runners/mini/{sid}")), "{refs}");
     assert_eq!(
         branch_refs(r),
         before.1,
@@ -677,6 +680,336 @@ fn move_work_start_bring_back_lands_in_quarantine() {
     assert!(w.registry().runners[0].sessions[0]
         .brought_back_tree
         .is_some());
+}
+
+/// Every quarantine ref, under the old prefix and the new ones.
+fn quarantine_refs(repo: &Path) -> Vec<String> {
+    lgit(
+        repo,
+        &["for-each-ref", "--format=%(refname)", "refs/gitpulse"],
+    )
+    .lines()
+    .filter(|name| name.starts_with("refs/gitpulse/quarantine"))
+    .map(str::to_string)
+    .collect()
+}
+
+/// Accepts with a gate that allows, and answers with the lines it was shown.
+fn accept(
+    w: &World,
+    repo: &TempDir,
+    id: &str,
+    branch: &str,
+) -> Result<(Vec<String>, super::bundle::RunnerQuarantineAccepted), super::RunnerError> {
+    let mut lines = Vec::new();
+    let (verdict, accepted) =
+        w.service
+            .quarantine_accept(repo_text(repo), id, branch, &mut |argv| {
+                lines.push(argv.join(" "));
+                Ok(())
+            })?;
+    assert_eq!(verdict.is_some(), lines.len() == 1);
+    Ok((lines, accepted))
+}
+
+#[cfg(unix)]
+#[test]
+fn bring_back_recovers_an_amended_start_and_names_the_secrets_in_it() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let parent = lgit(r, &["rev-parse", "HEAD~1"]);
+    let runner = w.add();
+    let sid = w.start(r, &runner, &Recorder::new()).unwrap();
+
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    write(
+        &checkout,
+        "amended.txt",
+        &format!("amended work\ntoken={TOKEN}\n"),
+    );
+    write(&checkout, "app/.env.local", "MODE=dev\n");
+    rgit(&checkout, &["add", "-f", "amended.txt", "app/.env.local"]);
+    rgit(
+        &checkout,
+        &[
+            "-c",
+            "user.name=Agent",
+            "-c",
+            "user.email=agent@example.com",
+            "commit",
+            "--amend",
+            "-m",
+            "amended there",
+        ],
+    );
+
+    let review = w
+        .service
+        .bring_back(&sid)
+        .expect("a rewritten start is brought back");
+    assert!(review.diverged);
+    assert_eq!(review.merge_base, parent);
+    assert_eq!(review.manifest.base_oid, parent);
+    // What was found is named, and nothing of the text it was found in is told.
+    let found: Vec<(&str, Option<u32>)> = review
+        .secrets
+        .iter()
+        .map(|f| (f.path.as_str(), f.line))
+        .collect();
+    assert!(found.contains(&("app/.env.local", None)));
+    assert!(found.contains(&("amended.txt", Some(2))));
+    assert!(review.secrets.iter().all(|f| !f.reason.contains(TOKEN)));
+    assert!(review.secrets_scan_incomplete.is_none());
+
+    // The entry is still there after the panel, or the app, is closed.
+    let listed = w.service.quarantine_list(repo_text(&repo)).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, review.id);
+    assert_eq!(listed[0].tip_oid, review.manifest.tip_oid);
+    let again = w
+        .service
+        .quarantine_review(repo_text(&repo), &review.id)
+        .unwrap();
+    assert!(again.diverged);
+    assert_eq!(again.manifest, review.manifest);
+    assert_eq!(again.files_total, review.files_total);
+    assert!(again.secrets == review.secrets && again.diff == review.diff);
+}
+
+#[cfg(unix)]
+#[test]
+fn bring_back_refuses_a_runner_that_only_went_back() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "all in"]);
+    let runner = w.add();
+    let sid = w.start(r, &runner, &Recorder::new()).unwrap();
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    rgit(&checkout, &["reset", "-q", "--hard", "HEAD~1"]);
+    let error = w.service.bring_back(&sid).unwrap_err();
+    assert_eq!(error.code(), Some(Code::SnapshotRefused));
+    assert!(
+        error.message().contains("added nothing"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(quarantine_refs(r), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn accepting_quarantined_work_only_writes_a_branch_that_is_safe_to_write() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "clean start"]);
+    let head = lgit(r, &["rev-parse", "HEAD"]);
+    let runner = w.add();
+    let sid = w.start(r, &runner, &Recorder::new()).unwrap();
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    write(&checkout, "feature.txt", "from the runner\n");
+    let review = w.service.bring_back(&sid).unwrap();
+    let (id, tip) = (review.id.as_str(), review.manifest.tip_oid.as_str());
+
+    git_in(r, &["branch", "elsewhere", "HEAD~1"]);
+    git_in(r, &["branch", "at-start", "HEAD"]);
+    git_in(r, &["symbolic-ref", "refs/heads/alias", "refs/heads/main"]);
+    let state = || {
+        (
+            status_without_ledger(r),
+            lgit(
+                r,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/heads",
+                ],
+            ),
+            quarantine_refs(r),
+        )
+    };
+    let before = state();
+    for (branch, why) in [
+        ("main", "checked out"),
+        ("elsewhere", "not at the commit this review compares with"),
+        ("alias", "another name for"),
+        ("-x", "Invalid ref name"),
+        ("refs/heads/x", "Invalid ref name"),
+    ] {
+        let error = accept(&w, &repo, id, branch).unwrap_err();
+        assert!(
+            error.message().contains(why),
+            "{branch}: {}",
+            error.message()
+        );
+        assert_eq!(state(), before, "{branch}");
+    }
+
+    // No is asked about before anything is judged, and a gate's no writes nothing.
+    w.yes.store(false, Ordering::SeqCst);
+    assert_eq!(code_of(accept(&w, &repo, id, "taken")), Code::Declined);
+    w.yes.store(true, Ordering::SeqCst);
+    let denied = w
+        .service
+        .quarantine_accept(repo_text(&repo), id, "taken", &mut |_| {
+            Err::<(), _>(CommandError::plain("the gate said no"))
+        })
+        .unwrap_err();
+    assert!(denied.message().contains("the gate said no"));
+    assert_eq!(state(), before);
+
+    // A branch at the reviewed base moves; the one line that did it was judged.
+    let (lines, accepted) = accept(&w, &repo, id, "at-start").unwrap();
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].starts_with("git update-ref --no-deref -m ")
+            && lines[0].ends_with(&format!(" refs/heads/at-start {tip} {head}")),
+        "{lines:?}"
+    );
+    assert!(!accepted.created);
+    assert_eq!(accepted.after_oid, tip);
+    assert_eq!(lgit(r, &["rev-parse", "refs/heads/at-start"]), tip);
+    assert_eq!(lgit(r, &["rev-parse", "HEAD"]), head);
+    assert_eq!(status_without_ledger(r), before.0);
+    assert_eq!(quarantine_refs(r), Vec::<String>::new());
+    let gone = accept(&w, &repo, id, "taken").unwrap_err();
+    assert!(gone.message().contains("not in quarantine any more"));
+
+    // Brought back again, it is an entry of its own and makes a new branch.
+    let second = w.service.bring_back(&sid).unwrap();
+    assert_ne!(second.id, review.id);
+    let (_, accepted) = accept(&w, &repo, &second.id, "runner/new").unwrap();
+    assert!(accepted.created);
+    assert_eq!(
+        lgit(r, &["rev-parse", "refs/heads/runner/new"]),
+        second.manifest.tip_oid
+    );
+
+    // A branch that has the work already is not written, so nothing is judged.
+    let third = w.service.bring_back(&sid).unwrap();
+    git_in(
+        r,
+        &["update-ref", "refs/heads/has-it", &third.manifest.tip_oid],
+    );
+    let (lines, accepted) = accept(&w, &repo, &third.id, "has-it").unwrap();
+    assert_eq!(lines, Vec::<String>::new());
+    assert!(!accepted.created);
+    assert_eq!(quarantine_refs(r), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_branch_a_rebase_is_working_on_is_not_moved_by_an_accept() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "clean start"]);
+    let runner = w.add();
+    let sid = w.start(r, &runner, &Recorder::new()).unwrap();
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    write(&checkout, "feature.txt", "from the runner\n");
+    let review = w.service.bring_back(&sid).unwrap();
+    git_in(r, &["branch", "mid-rebase", "HEAD"]);
+    write(r, ".git/rebase-merge/head-name", "refs/heads/mid-rebase\n");
+    let error = accept(&w, &repo, &review.id, "mid-rebase").unwrap_err();
+    assert!(error.message().contains("rebase"), "{}", error.message());
+    assert_eq!(
+        lgit(r, &["rev-parse", "refs/heads/mid-rebase"]),
+        lgit(r, &["rev-parse", "HEAD"])
+    );
+    // A name that leads to a branch not made yet never makes that branch: the
+    // gate was not asked about it.
+    git_in(
+        r,
+        &["symbolic-ref", "refs/heads/leads-on", "refs/heads/unborn"],
+    );
+    let _ = accept(&w, &repo, &review.id, "leads-on");
+    assert_eq!(lgit(r, &["for-each-ref", "refs/heads/unborn"]), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn discarding_quarantined_work_asks_first_and_moves_no_branch() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let runner = w.add();
+    let sid = w.start(r, &runner, &Recorder::new()).unwrap();
+    // Only the laptop's own uncommitted work is there, which is work all the same.
+    let first = w.service.bring_back(&sid).unwrap();
+    let second = w.service.bring_back(&sid).unwrap();
+    let branches = || lgit(r, &["for-each-ref", "refs/heads", "refs/remotes"]);
+    let before = branches();
+    let text = repo_text(&repo);
+
+    w.yes.store(false, Ordering::SeqCst);
+    assert_eq!(
+        code_of(w.service.quarantine_reject(text, &first.id)),
+        Code::Declined
+    );
+    assert_eq!(w.service.quarantine_list(text).unwrap().len(), 2);
+    w.yes.store(true, Ordering::SeqCst);
+    w.service.quarantine_reject(text, &first.id).unwrap();
+
+    let left = w.service.quarantine_list(text).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, second.id);
+    assert_eq!(quarantine_refs(r).len(), 2, "the other entry keeps its two");
+    assert_eq!(branches(), before);
+    // An id is looked up, never put into a ref name.
+    for id in ["../../heads/main", "", "refs/heads/main"] {
+        assert_eq!(
+            code_of(w.service.quarantine_reject(text, id)),
+            Code::SnapshotRefused
+        );
+    }
+    assert_eq!(branches(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn work_quarantined_before_entries_had_ids_can_be_reviewed_and_settled() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let head = lgit(r, &["rev-parse", "HEAD"]);
+    git_in(r, &["add", "-A"]);
+    let tree = lgit(r, &["write-tree"]);
+    git_in(r, &["reset", "-q"]);
+    let tip = lgit(r, &["commit-tree", &tree, "-p", &head, "-m", "old work"]);
+    for sid in ["s1", "s2"] {
+        let name = format!("refs/gitpulse/quarantine/runners/mini/{sid}");
+        git_in(r, &["update-ref", &name, &tip]);
+    }
+    // Not a runner's: left alone, and not listed.
+    git_in(r, &["update-ref", "refs/gitpulse/quarantine/other", &tip]);
+
+    let text = repo_text(&repo);
+    let ids: Vec<String> = w
+        .service
+        .quarantine_list(text)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(ids, ["runners/mini/s2", "runners/mini/s1"]);
+    let review = w.service.quarantine_review(text, &ids[0]).unwrap();
+    assert_eq!(review.merge_base, head);
+    assert!(review.diff.contains("+++ b/untracked/new.txt"));
+
+    // Its base is worked out and not recorded, so it never moves a branch.
+    git_in(r, &["branch", "at-head", "HEAD"]);
+    let error = accept(&w, &repo, &ids[0], "at-head").unwrap_err();
+    assert_eq!(error.code(), Some(Code::SnapshotRefused));
+    assert!(accept(&w, &repo, &ids[0], "runner/old").unwrap().1.created);
+    assert_eq!(lgit(r, &["rev-parse", "refs/heads/runner/old"]), tip);
+    w.service.quarantine_reject(text, &ids[1]).unwrap();
+    assert_eq!(quarantine_refs(r), ["refs/gitpulse/quarantine/other"]);
 }
 
 #[cfg(unix)]

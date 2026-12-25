@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { invoke } from "../ipc/invoke";
+import { harnessStore, type Guarded } from "../stores/harnessStore";
 import type { ChannelFactory, PtyBus } from "../terminal/ptyBus";
 import { ptyBus } from "../terminal/ptyBus.tauri";
 import { rememberRunnerSession } from "../terminal/runnerSessions";
@@ -106,6 +107,27 @@ export interface ReviewedFile {
   new_mode: string;
 }
 
+/** Where brought-back work looks like it holds a secret; `line` is null when the file's name is the finding. */
+export interface RunnerSecretFinding {
+  path: string;
+  line: number | null;
+  reason: string;
+}
+
+/** Brought-back work that was neither accepted nor discarded yet. */
+export interface RunnerQuarantineEntry {
+  id: string;
+  lane: string;
+  quarantine_ref: string;
+  tip_oid: string;
+}
+
+export interface RunnerQuarantineAccepted {
+  branch: string;
+  after_oid: string;
+  created: boolean;
+}
+
 export interface SnapshotReview {
   id: string;
   lane: string;
@@ -115,6 +137,11 @@ export interface SnapshotReview {
   files: ReviewedFile[];
   files_total: number;
   files_truncated: boolean;
+  diff: string;
+  diff_truncated: boolean;
+  secrets: RunnerSecretFinding[];
+  secrets_scan_incomplete: string | null;
+  diverged: boolean;
 }
 
 export interface CloudVmView {
@@ -530,6 +557,34 @@ export function bringBackRunnerSession(sessionId: string): Promise<SnapshotRevie
   return invoke<SnapshotReview>("cmd_runner_bring_back", { sessionId });
 }
 
+export function listRunnerQuarantine(repoPath: string): Promise<RunnerQuarantineEntry[]> {
+  return invoke<RunnerQuarantineEntry[]>("cmd_runner_quarantine_list", { repoPath });
+}
+
+export function reviewRunnerQuarantine(repoPath: string, id: string): Promise<SnapshotReview> {
+  return invoke<SnapshotReview>("cmd_runner_quarantine_review", { repoPath, id });
+}
+
+/** Puts `branch` at the work, after a system dialog. Records the gate verdict once. */
+export async function acceptRunnerQuarantine(
+  repoPath: string,
+  id: string,
+  branch: string,
+): Promise<RunnerQuarantineAccepted> {
+  const result = await invoke<Guarded<RunnerQuarantineAccepted>>("cmd_runner_quarantine_accept", {
+    repoPath,
+    id,
+    branch,
+  });
+  harnessStore.recordVerdict(result.policy, repoPath);
+  return result.output;
+}
+
+/** Deletes the work from quarantine, after a system dialog. */
+export function discardRunnerQuarantine(repoPath: string, id: string): Promise<void> {
+  return invoke<void>("cmd_runner_quarantine_reject", { repoPath, id });
+}
+
 export function cleanupRunnerSession(sessionId: string): Promise<void> {
   return invoke<void>("cmd_runner_cleanup", { sessionId });
 }
@@ -610,6 +665,11 @@ export function truncationNotice(
 ): string | null {
   if (!review.files_truncated) return null;
   return `Showing first ${review.files.length} of ${review.files_total} files. Inspect the rest with git diff ${review.merge_base}..${review.quarantine_ref}`;
+}
+
+/** The branch a review offers: the session's name and the commit, so work brought back twice gets two. */
+export function reviewBranchName(review: Pick<SnapshotReview, "lane" | "manifest">): string {
+  return `runner/${review.lane.split("/").pop()}-${review.manifest.tip_oid.slice(0, 8)}`;
 }
 
 export type Parsed = { ok: true; value: number } | { ok: false; error: string };
