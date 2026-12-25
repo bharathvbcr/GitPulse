@@ -1589,7 +1589,7 @@
           "time_gated": false,
           "min_ns": 1500179743,
           "counters": {
-            "rounds": 0
+            "polled": 0
           }
         },
         "idle external_changes (visible)": {
@@ -1597,7 +1597,7 @@
           "time_gated": false,
           "min_ns": 1500211212,
           "counters": {
-            "rounds": 1
+            "polled": 1
           }
         },
         "idle host-load sampler": {

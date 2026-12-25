@@ -318,8 +318,13 @@ mod imp {
                 (started.elapsed(), counters(), looped.rounds() - rounds);
             looped.stop();
             let secs = elapsed.as_secs_f64();
+            // How many 1 Hz rounds land in the window depends on where it falls
+            // between them (1 or 2 in smoke's 1.5 s, about 5 in full mode), so
+            // the count is a metric; whether the loop polled at all is the
+            // deterministic difference between hidden and visible.
             Sample::default()
-                .counter("rounds", rounds)
+                .counter("polled", u64::from(rounds > 0))
+                .metric("rounds", rounds as f64)
                 .metric(NAMES.0, after.0.saturating_sub(before.0) as f64 / secs)
                 .metric(NAMES.1, after.1.saturating_sub(before.1) as f64 / secs)
                 .elapsed(elapsed)
