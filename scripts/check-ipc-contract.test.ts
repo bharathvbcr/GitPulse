@@ -490,7 +490,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 572 with cmd_bisect_start.
     // 573 with cmd_commit_template.
     // 574 with cmd_mavi_set_model (a running thread's model).
-    expect(found.size).toBe(574);
+    // 577 with cmd_integration_token_status, _save and _delete (forge and tracker
+    // tokens in the OS credential store).
+    expect(found.size).toBe(577);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);

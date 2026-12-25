@@ -739,6 +739,30 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "devmap manvi install update cargo go checks harness code map cli binary toolchain",
   },
   {
+    id: "integration-gitlab",
+    section: "integrations",
+    label: "GitLab token",
+    keywords: "gitlab forge personal access token pat keychain credential secret merge request self-hosted host login sign in",
+  },
+  {
+    id: "integration-bitbucket",
+    section: "integrations",
+    label: "Bitbucket token",
+    keywords: "bitbucket forge app password token keychain credential secret pull request login sign in",
+  },
+  {
+    id: "integration-linear",
+    section: "integrations",
+    label: "Linear API key",
+    keywords: "linear issue tracker api key token keychain credential secret import issues",
+  },
+  {
+    id: "integration-jira",
+    section: "integrations",
+    label: "Jira API token",
+    keywords: "jira atlassian issue tracker api token keychain credential secret site import issues",
+  },
+  {
     id: "permissions-environment",
     section: "permissions",
     label: "App install & signing identity",

@@ -69,15 +69,19 @@ impl GitLabProvider {
         validate_https_api_base(&raw)
     }
 
-    fn auth_token(host: &str) -> Option<zeroize::Zeroizing<String>> {
-        // A Keychain token is stored for one host; the environment's is not, so it
-        // goes only to a host the person vouched for.
-        let envs = if is_trusted_gitlab_host(host, &configured_self_hosted_gitlab_hosts()) {
+    /// The variables whose token may be sent to `host`. A saved token is stored for
+    /// one host; the environment's is not, so it goes only to a host the person
+    /// vouched for.
+    pub(super) fn token_envs(host: &str) -> &'static [&'static str] {
+        if is_trusted_gitlab_host(host, &configured_self_hosted_gitlab_hosts()) {
             GITLAB_TOKEN_ENVS
         } else {
             &[]
-        };
-        lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, envs)
+        }
+    }
+
+    fn auth_token(host: &str) -> Option<zeroize::Zeroizing<String>> {
+        lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, Self::token_envs(host))
     }
 
     fn get_response(
@@ -94,7 +98,7 @@ impl GitLabProvider {
         let resp = forge_http_request(Method::GET, url, &headers, None)?;
         if resp.status == 401 || resp.status == 403 {
             return Err(CommandError::from(format!(
-                "GitLab authentication required for {} (HTTP {}). Store a token in Keychain or set GITLAB_TOKEN; a self-hosted GitLab must also be listed in WAYLODE_GITLAB_HOSTS.",
+                "GitLab authentication required for {} (HTTP {}). Save a token in Settings → Integrations or set GITLAB_TOKEN; a self-hosted GitLab must also be listed in WAYLODE_GITLAB_HOSTS.",
                 repo.host, resp.status
             )));
         }
@@ -169,7 +173,7 @@ impl ForgeProvider for GitLabProvider {
         let trimmed = body.trim();
         let token = Self::auth_token(&repo.host).ok_or_else(|| {
             CommandError::from(format!(
-                "Posting a GitLab note to {} requires a token in Keychain or GITLAB_TOKEN",
+                "Posting a GitLab note to {} requires a token saved in Settings → Integrations or GITLAB_TOKEN",
                 repo.host
             ))
         })?;

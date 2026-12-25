@@ -8,6 +8,7 @@
 //! zero corporate proxy hooks, zero relay dependency, and zero sign-in gating.
 
 pub mod bitbucket;
+pub mod credentials;
 pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
@@ -837,7 +838,11 @@ pub(crate) fn lookup_forge_token(
             return Some(Zeroizing::new(secret.trim().to_string()));
         }
     }
+    env_token(env_vars)
+}
 
+/// The first of `env_vars` that holds a usable token.
+fn env_token(env_vars: &[&str]) -> Option<Zeroizing<String>> {
     for var in env_vars {
         if let Ok(val) = std::env::var(var) {
             if let Ok(clean) = validate_forge_token(&val) {

@@ -19,6 +19,10 @@ use sha2::{Digest, Sha256};
 
 pub const LINEAR_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.linear";
 pub const JIRA_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.jira";
+/// The account Linear's one saved token is kept under.
+pub(super) const LINEAR_ACCOUNT: &str = "linear";
+pub(super) const LINEAR_TOKEN_ENVS: &[&str] = &["LINEAR_API_KEY"];
+pub(super) const JIRA_TOKEN_ENVS: &[&str] = &["JIRA_API_TOKEN"];
 const LINEAR_API_URL: &str = "https://api.linear.app/graphql";
 
 /// Supported external issue trackers.
@@ -212,10 +216,10 @@ pub fn fetch_linear_issues(
     team_key: Option<&str>,
     limit: usize,
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
-    let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"])
+    let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, LINEAR_ACCOUNT, LINEAR_TOKEN_ENVS)
         .ok_or_else(|| {
             CommandError::from(
-                "Linear import requires a token in Keychain or LINEAR_API_KEY environment variable",
+                "Linear import requires a token saved in Settings → Integrations or the LINEAR_API_KEY environment variable",
             )
         })?;
     let url = validate_https_api_base(LINEAR_API_URL)?;
@@ -375,6 +379,11 @@ pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, C
 // Jira REST v3 Client & Parser
 // ---------------------------------------------------------------------------
 
+/// The account a Jira token is kept under: the site's host.
+pub(super) fn jira_account(base: &url::Url) -> String {
+    base.host_str().unwrap_or("jira").to_string()
+}
+
 /// Fetches issues from Jira Cloud REST v3 (`/rest/api/3/search/jql`) with SSRF validation.
 pub fn fetch_jira_issues(
     site_base_url: &str,
@@ -383,11 +392,11 @@ pub fn fetch_jira_issues(
     limit: usize,
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
     let base = validate_https_api_base(site_base_url)?;
-    let host = base.host_str().unwrap_or("jira").to_string();
+    let host = jira_account(&base);
     let token =
-        lookup_forge_token(JIRA_KEYCHAIN_SERVICE, &host, &["JIRA_API_TOKEN"]).ok_or_else(|| {
+        lookup_forge_token(JIRA_KEYCHAIN_SERVICE, &host, JIRA_TOKEN_ENVS).ok_or_else(|| {
             CommandError::from(format!(
-                "Jira import for {host} requires a token in Keychain or JIRA_API_TOKEN"
+                "Jira import for {host} requires a token saved in Settings → Integrations or JIRA_API_TOKEN"
             ))
         })?;
 

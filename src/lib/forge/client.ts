@@ -49,6 +49,42 @@ export interface WorkbenchImportedTask {
   outbox_seed: WorkbenchOutboxSeed;
 }
 
+/** Mirrors Rust `IntegrationProvider`: a service whose token Waylode keeps. */
+export type IntegrationProvider = "gitlab" | "bitbucket" | "linear" | "jira";
+
+/** Mirrors Rust `IntegrationTokenSource`: where a request would take its token from. */
+export type IntegrationTokenSource = "store" | "env" | "none";
+
+/** Mirrors Rust `IntegrationTokenStatus`. Never holds the token. */
+export interface IntegrationTokenStatus {
+  source: IntegrationTokenSource;
+  /** Why a token can't be read, saved or removed on this machine. */
+  store_error: string | null;
+}
+
+/** `site` is the GitLab host or the Jira site URL; Bitbucket and Linear have one address each. */
+export function integrationTokenStatus(
+  provider: IntegrationProvider,
+  site: string | null,
+): Promise<IntegrationTokenStatus> {
+  return invoke<IntegrationTokenStatus>("cmd_integration_token_status", { provider, site });
+}
+
+export function saveIntegrationToken(
+  provider: IntegrationProvider,
+  site: string | null,
+  token: string,
+): Promise<IntegrationTokenStatus> {
+  return invoke<IntegrationTokenStatus>("cmd_integration_token_save", { provider, site, token });
+}
+
+export function deleteIntegrationToken(
+  provider: IntegrationProvider,
+  site: string | null,
+): Promise<IntegrationTokenStatus> {
+  return invoke<IntegrationTokenStatus>("cmd_integration_token_delete", { provider, site });
+}
+
 export function forgeKindLabel(kind: ForgeKind): string {
   switch (kind) {
     case "git_lab":

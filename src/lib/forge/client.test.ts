@@ -13,6 +13,7 @@ vi.mock("../stores/harnessStore", () => ({ harnessStore: { recordVerdict } }));
 
 import {
   buildWorkbenchTaskFromImport,
+  deleteIntegrationToken,
   discoverForgeRemote,
   forgeCount,
   forgeKindLabel,
@@ -20,8 +21,10 @@ import {
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
+  integrationTokenStatus,
   loadForgeContext,
   postForgeNote,
+  saveIntegrationToken,
   trackerImportSummary,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
@@ -92,6 +95,24 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
       jql: "project = WAY",
       email: "ada@example.com",
       limit: 10,
+    });
+  });
+
+  it("sends the token commands the arguments Rust names", async () => {
+    invokeMock.mockResolvedValue({ source: "store", store_error: null });
+    const token = "not-a-real-token";
+    expect(await saveIntegrationToken("gitlab", "gitlab.com", token)).toEqual({ source: "store", store_error: null });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_integration_token_save", {
+      provider: "gitlab",
+      site: "gitlab.com",
+      token,
+    });
+    await integrationTokenStatus("linear", null);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_integration_token_status", { provider: "linear", site: null });
+    await deleteIntegrationToken("jira", "https://acme.atlassian.net");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_integration_token_delete", {
+      provider: "jira",
+      site: "https://acme.atlassian.net",
     });
   });
 

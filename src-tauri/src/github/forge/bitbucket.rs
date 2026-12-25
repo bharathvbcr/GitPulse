@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub const BITBUCKET_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.bitbucket";
-const BITBUCKET_TOKEN_ENVS: &[&str] = &["BITBUCKET_TOKEN", "BITBUCKET_APP_PASSWORD"];
+pub(super) const BITBUCKET_TOKEN_ENVS: &[&str] = &["BITBUCKET_TOKEN", "BITBUCKET_APP_PASSWORD"];
 
 /// One file entry from Bitbucket's `GET /pullrequests/{id}/diffstat` endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +77,7 @@ impl BitbucketProvider {
         let resp = forge_http_request(Method::GET, url, &headers, None)?;
         if resp.status == 401 || resp.status == 403 {
             return Err(CommandError::from(format!(
-                "Bitbucket authentication required for {} (HTTP {}). Store a token in Keychain or set BITBUCKET_TOKEN.",
+                "Bitbucket authentication required for {} (HTTP {}). Save a token in Settings → Integrations or set BITBUCKET_TOKEN.",
                 repo.slug(),
                 resp.status
             )));
@@ -165,7 +165,7 @@ impl ForgeProvider for BitbucketProvider {
         let trimmed = body.trim();
         let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
             CommandError::from(
-                "Posting a Bitbucket comment requires a token in Keychain or BITBUCKET_TOKEN",
+                "Posting a Bitbucket comment requires a token saved in Settings → Integrations or BITBUCKET_TOKEN",
             )
         })?;
         let url = Self::repo_endpoint(repo, &format!("pullrequests/{pr_number}/comments"))?;

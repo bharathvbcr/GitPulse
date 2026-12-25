@@ -42,6 +42,7 @@
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Search from "@lucide/svelte/icons/search";
+  import KeyRound from "@lucide/svelte/icons/key-round";
   import Keyboard from "@lucide/svelte/icons/keyboard";
   import X from "@lucide/svelte/icons/x";
   import Puzzle from "@lucide/svelte/icons/puzzle";
@@ -183,6 +184,7 @@
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import IntegrationsSettingsSection from "./settings/IntegrationsSettingsSection.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
   let workspaceImporterOpen = $state(false);
@@ -1027,6 +1029,7 @@
     analysis: FlaskConical,
     keybindings: Keyboard,
     agents: Plug,
+    integrations: KeyRound,
     permissions: Lock,
     hygiene: ShieldCheck,
     awake: Moon,
@@ -2442,6 +2445,21 @@
                     />
                   </div>
                 </section>
+                </div>
+              {:else if entry.id === "integrations"}
+                <div class="flex flex-col gap-4">
+                  <div data-setting="integration-gitlab" hidden={!shown("integration-gitlab")}>
+                    <IntegrationsSettingsSection provider="gitlab" active={isOpen && activeSection === "integrations"} />
+                  </div>
+                  <div data-setting="integration-bitbucket" hidden={!shown("integration-bitbucket")}>
+                    <IntegrationsSettingsSection provider="bitbucket" active={isOpen && activeSection === "integrations"} />
+                  </div>
+                  <div data-setting="integration-linear" hidden={!shown("integration-linear")}>
+                    <IntegrationsSettingsSection provider="linear" active={isOpen && activeSection === "integrations"} />
+                  </div>
+                  <div data-setting="integration-jira" hidden={!shown("integration-jira")}>
+                    <IntegrationsSettingsSection provider="jira" active={isOpen && activeSection === "integrations"} />
+                  </div>
                 </div>
               {:else if entry.id === "permissions"}
                 <PermissionsSettings

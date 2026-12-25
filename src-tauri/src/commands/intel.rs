@@ -717,3 +717,37 @@ pub async fn cmd_tracker_import_jira(
     })
     .await
 }
+
+/// Where a forge or tracker token would come from now. Never returns the token.
+#[tauri::command(async)]
+pub async fn cmd_integration_token_status(
+    provider: crate::github::forge::credentials::IntegrationProvider,
+    site: Option<String>,
+) -> Result<crate::github::forge::credentials::IntegrationTokenStatus, IpcError> {
+    off_thread(move || crate::github::forge::credentials::token_status(provider, site.as_deref()))
+        .await
+}
+
+/// Saves a forge or tracker token in the OS credential store.
+#[tauri::command(async)]
+pub async fn cmd_integration_token_save(
+    provider: crate::github::forge::credentials::IntegrationProvider,
+    site: Option<String>,
+    token: String,
+) -> Result<crate::github::forge::credentials::IntegrationTokenStatus, IpcError> {
+    let token = zeroize::Zeroizing::new(token);
+    off_thread(move || {
+        crate::github::forge::credentials::save_token(provider, site.as_deref(), &token)
+    })
+    .await
+}
+
+/// Removes a saved forge or tracker token from the OS credential store.
+#[tauri::command(async)]
+pub async fn cmd_integration_token_delete(
+    provider: crate::github::forge::credentials::IntegrationProvider,
+    site: Option<String>,
+) -> Result<crate::github::forge::credentials::IntegrationTokenStatus, IpcError> {
+    off_thread(move || crate::github::forge::credentials::delete_token(provider, site.as_deref()))
+        .await
+}
