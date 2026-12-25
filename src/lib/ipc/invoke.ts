@@ -31,6 +31,7 @@ export const IPC_ERROR_KINDS = [
   "preflight_blocked",
   "graph_session_evicted",
   "restore_would_overwrite",
+  "remote_cancelled",
 ] as const;
 
 export type IpcErrorKind = (typeof IPC_ERROR_KINDS)[number];

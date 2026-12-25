@@ -779,6 +779,15 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return { ...outcome, surfaced: true };
   }
 
+  /** A person stopped the fetch, pull or push: a notice, never a fault. */
+  const remoteCancelled = (err: unknown) => ipcErrorKind(err) === "remote_cancelled";
+
+  function noteRemoteCancelled(what: string, outcome: MutationOutcome): MutationOutcome {
+    if (outcome.ok || !remoteCancelled(outcome.cause)) return outcome;
+    toastStore.info(`${what} cancelled.`);
+    return { ...outcome, surfaced: true };
+  }
+
   function repoFacts(): RepoFacts[] {
     return collectRepoFacts(internal.workspace.tabs, internal.sessions);
   }
@@ -1638,8 +1647,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
                 kind === "fetch"
                   ? invokeFn("cmd_fetch", { repoPath: path })
                   : invokeFn("cmd_pull", { repoPath: path }),
-              { target: mutationTarget, skipRefresh: true },
+              { target: mutationTarget, skipRefresh: true, expected: remoteCancelled },
             );
+            if (!outcome.ok && remoteCancelled(outcome.cause)) {
+              return { skip: `${kind === "fetch" ? "Fetch" : "Pull"} cancelled.` };
+            }
             if (!outcome.ok) throw new Error(outcome.error ?? `${kind} failed`);
           },
           runOptions,
@@ -1684,7 +1696,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
       ),
     fetch: async (remote?: string, target?: MutationTarget | null, options?: FetchOptions) =>
-      runMutating(
+      noteRemoteCancelled("Fetch", await runMutating(
         "fetch",
         remote ?? "origin",
         (path) =>
@@ -1693,20 +1705,20 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             remote,
             ...(options ? { options } : {}),
           }),
-        { target },
-      ),
+        { target, expected: remoteCancelled },
+      )),
     pull: async (
       remote?: string,
       branch?: string,
       rebase?: boolean,
       target?: MutationTarget | null,
     ) =>
-      runMutating(
+      noteRemoteCancelled("Pull", await runMutating(
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
         (path) => invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }),
-        { target },
-      ),
+        { target, expected: remoteCancelled },
+      )),
     pullRebaseConfig: async (): Promise<string | null> => {
       const session = activeSession();
       if (!session) return null;
@@ -1756,6 +1768,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (!session) return 0;
       const stopped = await invokeFn<unknown>("cmd_cancel_git_hooks", {
         repoPath: session.path,
+      });
+      return typeof stopped === "number" ? stopped : 0;
+    },
+    /** Stops the fetch, pull or push in flight here; a commit's hooks keep running. */
+    cancelRemote: async (): Promise<number> => {
+      const session = activeSession();
+      if (!session) return 0;
+      const stopped = await invokeFn<unknown>("cmd_cancel_git_hooks", {
+        repoPath: session.path,
+        remote: true,
       });
       return typeof stopped === "number" ? stopped : 0;
     },
@@ -1822,8 +1844,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               force,
               ...(allowSecrets ? { allowSecrets } : {}),
             }),
-          { target: at, expected: allowSecrets ? undefined : secretScanRefused },
-        );
+          {
+            target: at,
+            expected: (err) => remoteCancelled(err) || (!allowSecrets && secretScanRefused(err)),
+          },
+        ).then((outcome) => noteRemoteCancelled("Push", outcome));
       return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
     },
     reportIssue: async (

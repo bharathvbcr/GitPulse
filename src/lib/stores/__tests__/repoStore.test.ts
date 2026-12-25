@@ -6393,6 +6393,77 @@ describe("a push the secret scan refused", () => {
   });
 });
 
+describe("a fetch, pull or push the person stopped", () => {
+  afterEach(() => toastStore.clear());
+
+  it.each([
+    ["Fetch", "cmd_fetch", (s: ReturnType<typeof makeStore>["store"]) => s.fetch()],
+    ["Pull", "cmd_pull", (s: ReturnType<typeof makeStore>["store"]) => s.pull()],
+    ["Push", "cmd_push", (s: ReturnType<typeof makeStore>["store"]) => s.push()],
+  ])("says %s cancelled, and files no error", async (what, cmd, act) => {
+    const { store } = makeStore(
+      makeInvoke({
+        [cmd]: async () => {
+          throw new IpcError("remote_cancelled", "git was cancelled.");
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    expect(await act(store)).toMatchObject({ ok: false, surfaced: true });
+    expect(get(store).error).toBeNull();
+    expect(get(toastStore).map((t) => [t.kind, t.message])).toEqual([["info", `${what} cancelled.`]]);
+  });
+
+  it.each([
+    ["fetch", "cmd_fetch", "Fetch cancelled."],
+    ["pull", "cmd_pull", "Pull cancelled."],
+  ] as const)("a stopped %s in a sweep is skipped, and files no error", async (kind, cmd, reason) => {
+    const { store } = makeStore(
+      makeInvoke({
+        [cmd]: async () => {
+          throw new IpcError("remote_cancelled", "git was cancelled.");
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const report = await store.runAcrossOpenRepos(kind);
+    expect(report).toMatchObject({ succeeded: 0, failed: 0, skipped: 1 });
+    expect(report.results[0]).toMatchObject({ status: "skipped", reason });
+    expect(get(store).error).toBeNull();
+  });
+
+  it("still files any other failure as an error", async () => {
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_fetch: async () => {
+          throw new IpcError("unclassified", "git fetch was cancelled.");
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    expect((await store.fetch()).ok).toBe(false);
+    expect(get(store).error).toBe("git fetch was cancelled.");
+    expect(get(toastStore)).toEqual([]);
+  });
+
+  it("asks for remote commands only, so a commit's hook keeps running", async () => {
+    const calls: unknown[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_cancel_git_hooks: async (_cmd, args) => {
+          calls.push(args);
+          return 1 as never;
+        },
+      }),
+    );
+    expect(await store.cancelRemote()).toBe(0);
+    await store.openRepo("/r/a");
+    expect(await store.cancelRemote()).toBe(1);
+    await store.cancelHooks();
+    expect(calls).toEqual([{ repoPath: "/r/a", remote: true }, { repoPath: "/r/a" }]);
+  });
+});
+
 describe("repository config and local exclude store actions", () => {
   it("lists scoped config entries, writes and unsets local keys without refreshing status, and refreshes status after writing exclude", async () => {
     const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];

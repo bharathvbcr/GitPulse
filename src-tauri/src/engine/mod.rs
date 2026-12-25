@@ -41,6 +41,7 @@ pub mod post_land_restack;
 pub mod process;
 pub mod provenance;
 pub mod ref_cache;
+pub(crate) mod remote_error;
 pub mod remotes;
 pub mod repo_op;
 #[cfg(feature = "research-patch-fusion")]

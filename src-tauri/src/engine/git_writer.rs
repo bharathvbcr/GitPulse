@@ -17,10 +17,11 @@ use crate::engine::process::{
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
 use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
+use crate::engine::remote_error::explain as explain_remote_failure;
 use crate::engine::stash::PushError;
 use crate::harness::host_command::Allowed;
 use crate::harness::{GateArgv, HostCommand};
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
 pub use crate::leak_scan::staged::Policy as SecretPolicy;
 use crate::leak_scan::staged::{
@@ -4316,7 +4317,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             {
                 skipped("the app is busy; deferred to the next interval")
             }
-            Err(error) => Err(error),
+            // Whoever stopped it was waiting for the repository, not for this.
+            Err(error) if error.kind() == IpcErrorKind::RemoteCancelled => {
+                skipped("the fetch was cancelled")
+            }
+            Err(error) => Err(explain_remote_failure(error)),
         }
     }
 
@@ -4377,7 +4382,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         let argv = Self::fetch_argv(remote, options);
         let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-        git_text_network(&repo, &args)
+        git_text_network(&repo, &args).map_err(explain_remote_failure)
     }
 
     pub fn fetch(repo_path: &str, remote: Option<&str>) -> Result<String, CommandError> {
@@ -4775,7 +4780,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             });
             Self::refuse_autostash_loss(&repo, Autostash::Pull { rebase }, "Nothing was pulled")?;
         }
-        git_text_network(&repo, &args)
+        git_text_network(&repo, &args).map_err(explain_remote_failure)
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -5267,7 +5272,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         guard_pushed_secrets(&repo, repository, PushRefs::Branch(branch), secrets)?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        git_text_network(&repo, &refs)
+        git_text_network(&repo, &refs).map_err(explain_remote_failure)
     }
 
     /// Pushes exactly one tag ref. Using a fully-qualified refspec avoids an
@@ -5292,7 +5297,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         crate::engine::remotes::require_configured(&repo, remote)?;
         let argv = Self::push_tag_argv(remote, tag)?;
         guard_pushed_secrets(&repo, Some(remote), PushRefs::Tag(tag), secrets)?;
-        git_text_network(&repo, &Self::argv_refs(&argv)[1..])
+        git_text_network(&repo, &Self::argv_refs(&argv)[1..]).map_err(explain_remote_failure)
     }
 
     /// Git's arguments (no program) for the merge step of `mode`. Shared by
@@ -14589,6 +14594,87 @@ mod tests {
         assert_ne!(
             git_text(local.path(), &["rev-parse", "origin/main"]).unwrap(),
             before
+        );
+    }
+
+    /// Points `origin` at an upload-pack that marks its start and then says
+    /// nothing, as a dropped VPN link does. Returns the marker.
+    #[cfg(unix)]
+    fn stall_origin(local: &tempfile::TempDir) -> std::path::PathBuf {
+        let marker = local.path().join(".git/upload-pack-started");
+        let script = local.path().join(".git/stalled-upload-pack");
+        crate::test_support::write_git_script(
+            &script,
+            &format!(
+                "#!/bin/sh\ntouch {}\nsleep 30\n",
+                crate::test_support::sh_quote(&marker)
+            ),
+            true,
+        );
+        git_ok(
+            local.path(),
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                script.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(local.path());
+        marker
+    }
+
+    /// Waits for `marker`, checks the hook cancel does not reach a fetch, then
+    /// cancels it.
+    #[cfg(unix)]
+    fn cancel_fetch_once_started(
+        local: &tempfile::TempDir,
+        marker: std::path::PathBuf,
+    ) -> std::thread::JoinHandle<(usize, usize)> {
+        let canonical = local.path().canonicalize().unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !marker.exists() {
+                assert!(std::time::Instant::now() < deadline, "fetch never started");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            (
+                crate::engine::git_cli::cancel_hooked_git(&canonical),
+                crate::engine::git_cli::cancel_remote_git(&canonical),
+            )
+        })
+    }
+
+    /// A fetch stuck on the network holds the repository. The person can stop
+    /// it, and the repository is free straight away.
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_fetch_is_cancelled_and_frees_the_repository() {
+        let (local, _origin) = diverged_clone();
+        let canceller = cancel_fetch_once_started(&local, stall_origin(&local));
+        let started = std::time::Instant::now();
+        let err = GitWriter::fetch(&repo_path(&local), Some("origin")).unwrap_err();
+        assert_eq!(canceller.join().unwrap(), (0, 1));
+        assert_eq!(err.kind(), IpcErrorKind::RemoteCancelled, "{err:?}");
+        assert!(
+            started.elapsed()
+                < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(20)),
+            "{err:?}"
+        );
+        let lock = repo_mutation_lock(&local.path().canonicalize().unwrap());
+        assert!(lock.try_lock().is_ok(), "the repository is still held");
+    }
+
+    /// Stopping the unattended fetch is not a failure to report.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_auto_fetch_is_skipped_not_failed() {
+        let (local, _origin) = diverged_clone();
+        let canceller = cancel_fetch_once_started(&local, stall_origin(&local));
+        let outcome = GitWriter::auto_fetch(&repo_path(&local));
+        assert_eq!(canceller.join().unwrap(), (0, 1));
+        assert!(
+            matches!(outcome, Ok(AutoFetchOutcome::Skipped { .. })),
+            "{outcome:?}"
         );
     }
 
