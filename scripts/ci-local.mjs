@@ -5,7 +5,7 @@
 /**
  * Run the local gates (`--list` prints them) on this machine, without letting
  * one failure hide the rest. It is not all of CI: `bun audit`, `cargo deny`, the
- * Go jobs and the scheduled workflows run only there.
+ * go/ module's vet and tests and the scheduled workflows run only there.
  *
  * `ci:local` used to be a single `&&` chain. That is the one shape
  * `.github/workflows/ci.yml` deliberately refuses: every step there carries
@@ -87,6 +87,8 @@ const TERM_ENGINE_MANIFEST = "crates/waylode-term/Cargo.toml";
 const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
 // The workspace of waylode-core-lib and waylode-protocol, with its own Cargo.lock; waylode-vt is excluded from it.
 const PROTOCOL_WORKSPACE_MANIFEST = "src-tauri/crates/Cargo.toml";
+// The merge-train skill's Go tool, a module of its own.
+const FAILSET_DIR = "plugins/waylode/skills/merge-train/failset";
 
 /**
  * The gates, in the order CI runs them.
@@ -472,6 +474,20 @@ export const GATES = [
     program: "cargo",
     args: ["test", "--manifest-path", PROTOCOL_WORKSPACE_MANIFEST, "--workspace", "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${PROTOCOL_WORKSPACE_MANIFEST} --workspace --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
+    id: "failset-vet",
+    name: "Failset tool vet (Go)",
+    program: "go",
+    args: ["-C", FAILSET_DIR, "vet", "./..."],
+    covers: [`go -C ${FAILSET_DIR} vet ./...`],
+  },
+  {
+    id: "failset-tests",
+    name: "Failset tool tests (Go)",
+    program: "go",
+    args: ["-C", FAILSET_DIR, "test", "-count=1", "./..."],
+    covers: [`go -C ${FAILSET_DIR} test -count=1 ./...`],
   },
   {
     // ci.yml's Gusset engine job. It needs DevCouncil and gusset checked out

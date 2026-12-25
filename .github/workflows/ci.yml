@@ -1695,6 +1695,13 @@ jobs:
           go vet ./...
           go test -count=1 ./...
 
+      # The merge-train skill's failset tool is a Go module of its own, so
+      # nothing in go/ compiles it. It has no dependencies and needs no engine.
+      - name: Go vet and test the failset tool
+        run: |
+          go -C plugins/waylode/skills/merge-train/failset vet ./...
+          go -C plugins/waylode/skills/merge-train/failset test -count=1 ./...
+
       - name: Go vet and race test with the engine
         shell: bash
         run: |

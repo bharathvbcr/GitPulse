@@ -169,6 +169,14 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     },
   );
 
+  it("vets and tests the merge-train failset tool, a Go module nothing else builds", () => {
+    const dir = "plugins/waylode/skills/merge-train/failset";
+    expect(existsSync(new URL(`../${dir}/go.mod`, import.meta.url))).toBe(true);
+    const lines = GATES.filter((gate) => gate.program === "go").map(commandLine);
+    expect(lines).toEqual([`go -C ${dir} vet ./...`, `go -C ${dir} test -count=1 ./...`]);
+    for (const line of lines) expect(workflow("ci.yml")).toContain(`          ${line}\n`);
+  });
+
   it("runs the WKWebView sweep CI runs, and only where it can", () => {
     expect(workflow("ci.yml")).toContain("bun run test:webkit:all");
     const webkit = GATES.find((gate) => gate.id === "webkit-regressions");
