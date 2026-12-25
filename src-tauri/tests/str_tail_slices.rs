@@ -43,6 +43,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("engine/git_writer.rs", 2, "both slice a Vec: `lines[lines.len().saturating_sub(20)..]` (Vec<&str>) and `prefix[1..prefix.len() - 1]` (Vec<String>)"),
     ("secrets/report.rs", 1, "slice of a Vec<&str> (`parts`), not a str"),
     ("terminal/ring.rs", 1, "slice of a `&[u8]` ring chunk, not a str"),
+    ("mavi/ssh.rs", 1, "`upload_name`: every char outside ASCII letters, digits, `.`, `_` and `-` was just replaced by `_`, so any cut is a boundary; `saturating_sub` rules out underflow"),
     ("storage/mod.rs", 1, "slice of a Vec<Component> (`parts`), not a str"),
 ];
 
