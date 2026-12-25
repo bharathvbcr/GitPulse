@@ -163,6 +163,12 @@ pub(crate) fn assess(probe: ToolProbe) -> GitPreflight {
 /// Probes git, remembering only a passing answer: a user who installs or
 /// updates git after a failed probe is re-checked on the next call.
 pub fn git_preflight() -> GitPreflight {
+    // A test that swaps git for this thread is answered by that git, and the
+    // answer is not kept for the others.
+    #[cfg(test)]
+    if super::current_test_git_path().is_some() {
+        return probe_git();
+    }
     static PASSED: Mutex<Option<GitPreflight>> = Mutex::new(None);
     if let Some(passed) = PASSED
         .lock()
@@ -171,6 +177,14 @@ pub fn git_preflight() -> GitPreflight {
     {
         return passed;
     }
+    let answer = probe_git();
+    if answer.status == GitPreflightStatus::Ok {
+        *PASSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer.clone());
+    }
+    answer
+}
+
+fn probe_git() -> GitPreflight {
     let result =
         run_bounded(git_command(None, &["version"]), "git", PROBE_TIMEOUT, None).map(|run| {
             CapturedOutput {
@@ -180,11 +194,7 @@ pub fn git_preflight() -> GitPreflight {
                 status_code: run.status_code,
             }
         });
-    let answer = assess(classify_tool_probe("git", result));
-    if answer.status == GitPreflightStatus::Ok {
-        *PASSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer.clone());
-    }
-    answer
+    assess(classify_tool_probe("git", result))
 }
 
 /// Whether `preflight`'s git may run a clone (`submodules` false) or any
@@ -268,6 +278,13 @@ pub(crate) const COMMIT_GRAPH_CHANGED_PATHS: (u32, u32, u32) = (2, 27, 0);
 /// [`MIN_GIT_VERSION`], which is still the hard `git worktree list -z` floor.
 pub(crate) const MERGE_TREE_WRITE_TREE: (u32, u32, u32) = (2, 38, 0);
 
+/// `git merge-tree --stdin` writes out each answer as it is asked. Before 2.49.0
+/// git kept its answers until stdin closed (the v2.48.0 tag's
+/// `builtin/merge-tree.c` never flushes in that loop, v2.49.0's does), so a
+/// caller that reads one answer before it asks the next waits for ever. An
+/// optional row: below it each merge gets a stream of its own.
+pub(crate) const MERGE_TREE_STDIN_FLUSH: (u32, u32, u32) = (2, 49, 0);
+
 /// `git worktree add/repair --relative-paths`: writes relative `gitdir:`
 /// pointers so linked worktrees survive moving a workspace volume to a new
 /// mount path. Git records it in the shared `.git/config`: it sets
@@ -331,6 +348,11 @@ pub(crate) const GIT_FEATURES: &[GitFeature] = &[
     GitFeature {
         name: "merge-tree --write-tree",
         min: MERGE_TREE_WRITE_TREE,
+        hard: false,
+    },
+    GitFeature {
+        name: "merge-tree --stdin (an answer at a time)",
+        min: MERGE_TREE_STDIN_FLUSH,
         hard: false,
     },
     GitFeature {
@@ -459,6 +481,11 @@ mod tests {
             !row("merge-tree --write-tree").hard,
             "below 2.38 the in-checkout merge remains the fallback"
         );
+        assert_eq!(
+            row("merge-tree --stdin (an answer at a time)").min,
+            (2, 49, 0)
+        );
+        assert!(!row("merge-tree --stdin (an answer at a time)").hard);
         assert_eq!(
             crate::engine::git_writer::COMMIT_GRAPH_CHANGED_PATHS_GIT,
             row("--changed-paths (commit-graph)").min,

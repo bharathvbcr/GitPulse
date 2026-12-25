@@ -300,7 +300,6 @@ fn merged_pull_requests_take_no_lane_and_the_newest_come_first() {
 
 #[test]
 fn a_stream_that_is_refused_leaves_the_pairs_to_the_others() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let (main, _parent, linked) = lanes(4);
     let root = main.path().canonicalize().unwrap();
     for (n, lane) in linked.iter().enumerate() {
@@ -318,10 +317,12 @@ fn a_stream_that_is_refused_leaves_the_pairs_to_the_others() {
         .collect();
     let all: Vec<usize> = (0..pairs.len()).collect();
     let deadline = Instant::now() + Duration::from_secs(120);
-    let asked = AtomicUsize::new(0);
-    // All but one of the streams are refused, at once.
+    // All workers but the first to ask are refused, at once. That one may ask
+    // again: git before 2.49 takes a stream for each pair.
+    let granted = std::sync::OnceLock::new();
     let merged = merge_with_streams(&pairs, &all, deadline, &|| {
-        if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+        let worker = std::thread::current().id();
+        if *granted.get_or_init(|| worker) == worker {
             ObjectQuarantine::open_stream(&root, deadline).map_err(|e| e.to_string())
         } else {
             Err("no slot".to_string())

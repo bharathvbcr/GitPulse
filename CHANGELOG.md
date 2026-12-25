@@ -313,6 +313,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **Collision checks work with Git older than 2.49.** Merge conflicts between
+  worktrees, pull requests and branches were reported as unknown after a wait, so
+  `waylode-worktree radar --fail-on odb` passed despite them, and landing a batch
+  timed out. Such a Git now runs one process per merge.
 - A server set up with the generated cloud-init file got neither your SSH key nor the
   setup script, because the file's nesting was lost.
 - `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not

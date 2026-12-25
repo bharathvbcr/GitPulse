@@ -32,8 +32,8 @@
 //! with this value.
 
 use crate::engine::git_cli::{
-    git_captured, git_captured_quarantined, git_spawn_quarantined_streaming, git_text_with_timeout,
-    resolve_git_common_dir, without_lazy_fetch,
+    git_captured, git_captured_quarantined, git_spawn_quarantined_streaming, git_supports,
+    git_text_with_timeout, resolve_git_common_dir, without_lazy_fetch, MERGE_TREE_STDIN_FLUSH,
 };
 use crate::engine::process::{is_run_timeout, BoundedRun, StreamingChild, DEFAULT_TIMEOUT};
 use crate::ipc_error::CommandError;
@@ -384,6 +384,10 @@ impl ObjectQuarantine {
     /// Never kept globally idle across batches: dropping the returned
     /// [`MergeTreeStream`] kills and reaps any live child, releases the permit,
     /// and deletes the quarantine directory.
+    ///
+    /// Git before [`MERGE_TREE_STDIN_FLUSH`] answers a stream only once it is
+    /// closed, so there every merge gets a stream of its own, closed as soon as
+    /// it is asked; the first one starts here.
     pub fn open_stream(
         repo: &Path,
         batch_deadline: Instant,
@@ -392,6 +396,7 @@ impl ObjectQuarantine {
             return Err(QuarantineError::DeadlineExceeded);
         }
         let quarantine = Self::new(repo)?;
+        let answers_each = git_supports(MERGE_TREE_STDIN_FLUSH);
         let live =
             without_lazy_fetch(|| spawn_merge_tree_stream(repo, &quarantine, batch_deadline))?;
         Ok(MergeTreeStream {
@@ -401,6 +406,7 @@ impl ObjectQuarantine {
             live: Some(live),
             respawns: 0,
             spawns: 1,
+            answers_each,
             single_shot_fallback: false,
         })
     }
@@ -430,6 +436,9 @@ pub struct MergeTreeStream {
     live: Option<LiveStream>,
     respawns: usize,
     spawns: usize,
+    /// Git writes out each answer as it is asked ([`MERGE_TREE_STDIN_FLUSH`]).
+    /// Where it does not, a stream is closed after its one question.
+    answers_each: bool,
     single_shot_fallback: bool,
 }
 
@@ -441,9 +450,12 @@ impl MergeTreeStream {
     }
 
     /// Whether the stream has used up its respawns, so every further pair would
-    /// be refused by it and not by git.
+    /// be refused by it and not by git. Where each merge takes a stream of its
+    /// own, it is spent after one: a caller that opens the next itself learns
+    /// that the host is too busy before it takes up a pair.
     pub(crate) fn is_spent(&self) -> bool {
-        self.live.is_none() && self.respawns >= MAX_STREAM_RESPAWNS
+        let one_each = !self.answers_each && !self.single_shot_fallback;
+        self.live.is_none() && (one_each || self.respawns >= MAX_STREAM_RESPAWNS)
     }
 
     /// Number of child respawns performed after unexpected stream exits.
@@ -544,12 +556,17 @@ impl MergeTreeStream {
         effective_deadline: Instant,
     ) -> Result<MergeOutcome, QuarantineError> {
         if self.live.is_none() {
-            if self.respawns >= MAX_STREAM_RESPAWNS {
-                return Err(QuarantineError::Git(
-                    format!("git merge-tree stream exceeded {MAX_STREAM_RESPAWNS} respawns").into(),
-                ));
+            // Without `answers_each` a new process per merge is the plan, not a
+            // recovery.
+            if self.answers_each {
+                if self.respawns >= MAX_STREAM_RESPAWNS {
+                    return Err(QuarantineError::Git(
+                        format!("git merge-tree stream exceeded {MAX_STREAM_RESPAWNS} respawns")
+                            .into(),
+                    ));
+                }
+                self.respawns += 1;
             }
-            self.respawns += 1;
             let live = spawn_merge_tree_stream(&self.repo, &self.quarantine, self.batch_deadline)?;
             self.spawns += 1;
             self.live = Some(live);
@@ -567,6 +584,10 @@ impl MergeTreeStream {
                 .and_then(|()| stdin.flush())
                 .err()
         };
+        if !self.answers_each {
+            // Git answers once its input ends.
+            self.live.as_mut().and_then(|live| live.stdin.take());
+        }
         if let Some(err) = write_err {
             return self.handle_stream_death(
                 base,
@@ -582,7 +603,14 @@ impl MergeTreeStream {
             read_stream_record(live, effective_deadline)
         };
         match read_result {
-            Ok(outcome) => Ok(outcome),
+            Ok(outcome) => {
+                if !self.answers_each {
+                    if let Some(mut live) = self.live.take() {
+                        let _ = live.child.wait_and_reap();
+                    }
+                }
+                Ok(outcome)
+            }
             Err(StreamReadError::Deadline) => {
                 if let Some(mut live) = self.live.take() {
                     drop(live.stdin.take());
@@ -1404,7 +1432,11 @@ mod stream_tests {
             "expected <= 2 respawns, got {}",
             stream.respawn_count()
         );
-        assert_eq!(stream.spawn_count(), 1 + stream.respawn_count());
+        if stream.answers_each {
+            assert_eq!(stream.spawn_count(), 1 + stream.respawn_count());
+        } else {
+            assert_eq!(stream.spawn_count(), pairs.len());
+        }
         drop(stream);
         assert!(
             !q_dir.exists(),
@@ -1423,6 +1455,49 @@ mod stream_tests {
         assert!(parse_merge_tree_message_count(b"abc").is_err());
         assert_eq!(parse_merge_tree_message_count(b"0").unwrap(), 0);
         assert_eq!(parse_merge_tree_message_count(b"1024").unwrap(), 1024);
+    }
+
+    /// Git before 2.49 keeps the answers of `merge-tree --stdin` until stdin
+    /// closes. Asked one merge at a time it never answered, so every pair ran
+    /// into its deadline and a conflict was reported as unknown.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_that_answers_only_a_closed_stream_still_finds_the_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.name", "T"]);
+        git(repo, &["config", "user.email", "t@e.com"]);
+        git(repo, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(repo);
+        let base = commit_file(repo, "shared.txt", "root\n");
+        git(repo, &["checkout", "-q", "-b", "apart"]);
+        let apart = commit_file(repo, "apart.txt", "apart\n");
+        git(repo, &["checkout", "-q", "-b", "theirs", &base]);
+        let theirs = commit_file(repo, "shared.txt", "theirs\n");
+        git(repo, &["checkout", "-q", "main"]);
+        let ours = commit_file(repo, "shared.txt", "ours\n");
+
+        crate::engine::git_cli::with_git_that_holds_its_answers(|| {
+            let deadline =
+                Instant::now() + crate::test_support::coverage_relaxed(Duration::from_secs(20));
+            let mut stream = ObjectQuarantine::open_stream(repo, deadline).expect("open_stream");
+            for _ in 0..MAX_STREAM_RESPAWNS {
+                let verdict = stream.merge_candidate(&ours, &theirs);
+                assert!(
+                    matches!(&verdict, MergeCandidate::Conflict { paths, .. } if paths == &["shared.txt"]),
+                    "{verdict:?}"
+                );
+                let verdict = stream.merge_candidate(&ours, &apart);
+                assert!(
+                    matches!(verdict, MergeCandidate::Clean { .. }),
+                    "{verdict:?}"
+                );
+            }
+            assert_eq!(stream.spawn_count(), 2 * MAX_STREAM_RESPAWNS);
+            assert_eq!(stream.respawn_count(), 0);
+            assert!(stream.is_spent(), "the next pair needs a new process");
+        });
     }
 
     #[cfg(unix)]
@@ -1471,6 +1546,7 @@ mod stream_tests {
                 "expected single-shot fallback clean, got {verdict:?}"
             );
             assert!(stream.single_shot_fallback);
+            assert!(!stream.is_spent(), "it needs no stream any more");
         });
     }
 }

@@ -44,7 +44,8 @@ pub use preflight::{
 };
 pub(crate) use preflight::{
     git_supports, parse_git_version, supports, COMMIT_GRAPH_CHANGED_PATHS, FORCE_IF_INCLUDES,
-    HOOK_LIST, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER, STASH_STAGED, WORKTREE_RELATIVE_PATHS,
+    HOOK_LIST, MERGE_TREE_STDIN_FLUSH, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER, STASH_STAGED,
+    WORKTREE_RELATIVE_PATHS,
 };
 
 #[cfg(test)]
@@ -930,6 +931,44 @@ pub(crate) fn with_test_git_path<T>(path: &std::ffi::OsStr, f: impl FnOnce() -> 
     let prev = TEST_GIT_PATH.with(|slot| slot.borrow_mut().replace(path.to_os_string()));
     let _reset = Reset(prev);
     f()
+}
+
+/// Runs `f` on a git that calls itself 2.48 and, as that one did, answers
+/// `merge-tree --stdin` only once its input has ended.
+#[cfg(all(test, unix))]
+pub(crate) fn with_git_that_holds_its_answers<T>(f: impl FnOnce() -> T) -> T {
+    use std::os::unix::fs::PermissionsExt;
+    let path = current_test_git_path()
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git on PATH");
+    let dir = tempfile::tempdir().unwrap();
+    let shim = dir.path().join("git");
+    let script = format!(
+        r#"#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    version) echo "git version 2.48.0"; exit 0 ;;
+    --stdin)
+      held=$(mktemp "{dir}/held.XXXXXX") && cat > "$held" && exec "{real}" "$@" < "$held"
+      exit 1 ;;
+  esac
+done
+exec "{real}" "$@"
+"#,
+        dir = dir.path().display(),
+        real = real.display(),
+    );
+    std::fs::write(&shim, script).unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shimmed = std::env::join_paths(
+        std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    with_test_git_path(&shimmed, f)
 }
 
 /// Reads `PATH`/`HOME` from the process and defers to

@@ -2600,7 +2600,8 @@ mod tests {
             default_symrefs, 0,
             "the symref is read in-process: {used:#?}"
         );
-        assert_eq!(merge_trees, 1, "single merge-tree stream: {used:#?}");
+        let streams = merge_tree_processes(BRANCHES);
+        assert_eq!(merge_trees, streams, "merge-tree processes: {used:#?}");
         assert_eq!(deletes, BRANCHES);
         // 16 plus the two `git config` reads that tell a partial clone once
         // for the whole scan (a merge there would make git fetch blobs), plus
@@ -2613,10 +2614,21 @@ mod tests {
         // ledger and spawn nothing. Without it this clean spawned 71.
         const CONSTANT: usize = 24;
         assert!(
-            used.len() <= BRANCHES + CONSTANT,
+            used.len() < BRANCHES + CONSTANT + streams,
             "{} spawns for {BRANCHES} branches: {used:#?}",
             used.len()
         );
+    }
+
+    /// The processes that merge `branches`: one stream, or one each where git
+    /// answers a stream only once it is closed.
+    fn merge_tree_processes(branches: usize) -> usize {
+        use crate::engine::git_cli::{git_supports, MERGE_TREE_STDIN_FLUSH};
+        if git_supports(MERGE_TREE_STDIN_FLUSH) {
+            1
+        } else {
+            branches
+        }
     }
 
     #[test]
@@ -2656,8 +2668,9 @@ mod tests {
             .iter()
             .all(|v| matches!(v, TreeMerge::Merged)));
         assert_eq!(
-            merge_trees, 1,
-            "expected 1 merge-tree stream spawn for 20 branches: {used:#?}"
+            merge_trees,
+            merge_tree_processes(BRANCHES),
+            "merge-tree processes for 20 branches: {used:#?}"
         );
     }
 

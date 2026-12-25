@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::conflict_resolver::{resolve_conflict_file_within, DevMapFallbackBudget};
 use crate::engine::git_cli::{
-    git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
+    git_captured, git_spawn_quarantined_streaming, git_supports, resolve_git_common_dir,
+    without_lazy_fetch, MERGE_TREE_STDIN_FLUSH,
 };
 use crate::engine::git_writer::{
     apply_provenance_trailers, apply_provenance_trailers_with_enabled, is_full_oid,
@@ -9834,6 +9835,9 @@ struct QuarantineSession {
     deadline: Instant,
     stream: Option<QuarantinedMergeStream>,
     respawns: usize,
+    /// Git writes out each answer as it is asked ([`MERGE_TREE_STDIN_FLUSH`]).
+    /// Where it does not, a stream is closed after its one question.
+    answers_each: bool,
     single_shot: bool,
     gix: Option<QuarantineGix>,
 }
@@ -9894,6 +9898,7 @@ impl QuarantineSession {
             deadline,
             stream: None,
             respawns: 0,
+            answers_each: git_supports(MERGE_TREE_STDIN_FLUSH),
             single_shot: false,
             gix,
         })
@@ -10110,7 +10115,8 @@ impl QuarantineSession {
     /// process slot only while it merges: between merges the landing asks git
     /// other things, here and outside the session, and work in the background
     /// has a single slot on a machine with few cores. A landing that waited for
-    /// a second slot while holding the first would wait for itself.
+    /// a second slot while holding the first would wait for itself. A git that
+    /// answers only a closed stream gets a new one for each merge.
     fn merge_tree_streamed(&mut self, ours: &str, theirs: &str) -> Result<MergeOutcome, LandError> {
         if let Some(stream) = self.stream.as_mut() {
             let remaining = self.deadline.saturating_duration_since(Instant::now());
@@ -10183,6 +10189,10 @@ impl QuarantineSession {
                 .and_then(|()| stdin.flush())
                 .err()
         };
+        if !self.answers_each {
+            // Git answers once its input ends.
+            self.stream.as_mut().and_then(|stream| stream.stdin.take());
+        }
         if let Some(err) = write_err {
             return self.recover_stream_death(ours, theirs, &err.to_string());
         }
@@ -10193,8 +10203,12 @@ impl QuarantineSession {
         };
         match read_res {
             Ok(outcome) => {
-                if let Some(stream) = self.stream.as_mut() {
-                    stream.child.rest();
+                if self.answers_each {
+                    if let Some(stream) = self.stream.as_mut() {
+                        stream.child.rest();
+                    }
+                } else if let Some(mut stream) = self.stream.take() {
+                    let _ = stream.child.wait_and_reap();
                 }
                 Ok(outcome)
             }
@@ -23058,9 +23072,11 @@ exit 0
                 QuarantineSession::open(repo, Instant::now() + Duration::from_secs(20)).unwrap();
             session.gix = None;
             let merged = session.merge_tree(&one, &two).expect("first merge");
+            // None where git answers only a closed stream.
             let process = |session: &QuarantineSession| {
-                let stream = session.stream.as_ref().expect("the stream stays open");
-                stream.child.id()
+                let open = session.stream.as_ref().map(|stream| stream.child.id());
+                assert_eq!(open.is_some(), session.answers_each);
+                open
             };
             let first = process(&session);
             let MergeOutcome::Clean { tree } = merged else {
@@ -23132,6 +23148,44 @@ exit 0
             session
                 .merge_tree(&one, &two)
                 .expect("merges once the slot is free");
+        });
+    }
+
+    /// A session on a git that answers `--stdin` only when it is closed merges
+    /// on top of a commit only its quarantine has, with a single process slot,
+    /// and names a conflicted file as the open stream does.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_merges_where_git_answers_only_a_closed_stream() {
+        use crate::engine::process::{leak_gate, with_gate_for_test, SpawnGate};
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let one = make_branch_commit(repo, "hold-one", "o\\ne.txt", "one\n", &base);
+        let two = make_branch_commit(repo, "hold-two", "two.txt", "two\n", &base);
+        let clash = make_branch_commit(repo, "hold-clash", "o\\ne.txt", "other\n", &base);
+        let run = || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut session = QuarantineSession::open(repo, deadline).unwrap();
+            session.gix = None;
+            let MergeOutcome::Clean { tree } = session.merge_tree(&one, &two).unwrap() else {
+                panic!("the two branches touch different files");
+            };
+            let tip = session
+                .commit_tree(&tree, &one, Some(&two), "both")
+                .unwrap();
+            let clashed = session.merge_tree(&tip, &clash).unwrap();
+            let MergeOutcome::Conflicted { paths, .. } = clashed else {
+                panic!("both add the same file: {clashed:?}");
+            };
+            assert_eq!(paths, ["o\\ne.txt"]);
+            session.stream.is_some()
+        };
+        assert_eq!(run(), git_supports(MERGE_TREE_STDIN_FLUSH));
+        with_gate_for_test(leak_gate(SpawnGate::new(1)), || {
+            crate::engine::git_cli::with_git_that_holds_its_answers(|| {
+                assert!(!run(), "a closed stream was kept");
+            });
         });
     }
 
