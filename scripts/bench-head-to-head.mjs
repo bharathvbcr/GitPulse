@@ -246,6 +246,9 @@ export const statusDelayMs = (round) => (round * 2_300) % 10_000;
 
 /** @param {any} app @param {any} repo @param {string | null} shot @param {number} round */
 async function runOnce(app, repo, shot, round) {
+  const part = app.graphRect ? tilesIn(app.graphRect) : null;
+  // No tiles would compare equal in every picture, and time nothing.
+  if (part?.length === 0) throw new Error(`${app.id}: graphRect is smaller than one tile`);
   const touched = path.join(repo.path, repo.touch);
   const original = readFileSync(touched);
   const dir = mkdtempSync(path.join(os.tmpdir(), "h2h-"));
@@ -299,7 +302,6 @@ async function runOnce(app, repo, shot, round) {
     if (failed) throw failed;
     const times = startupTimes(states);
     if (!times) throw new Error("nothing was drawn");
-    const part = app.graphRect ? tilesIn(app.graphRect) : null;
     const graph = part && startupTimes(states.map((s) => ({ at: s.at, tiles: Uint32Array.from(part, (t) => s.tiles[t]) })));
     const memory = pssBytes(processTree(marker));
     if (shot) writeFileSync(shot, screen.ppm());
@@ -326,13 +328,14 @@ async function runOnce(app, repo, shot, round) {
 
     // Let that part hold still first, so the change seen is the file's.
     // With no such part named, or one that never holds still, this is not measured.
-    await sleep(500);
+    // The round's own wait comes before that, so nothing can change between the
+    // quiet picture and the file.
+    await sleep(500 + statusDelayMs(round));
     const rect = app.statusRect;
     const before = rect ? await holdStill(screen, rect, SETTLE_MS, 10_000) : null;
     /** @type {number | null} */
     let statusMs = null;
     if (before) {
-      await sleep(statusDelayMs(round));
       const statusStart = now();
       writeFileSync(touched, Buffer.concat([original, Buffer.from("\nbench\n")]));
       while (statusMs === null && now() - statusStart < STATUS_TIMEOUT_MS) {
