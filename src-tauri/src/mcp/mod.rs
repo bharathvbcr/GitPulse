@@ -10848,15 +10848,19 @@ fn handle_checkpoint_restore(a: CheckpointRestoreArgs) -> Result<Value, String> 
 }
 
 /// The text of a failed commit. A secret-scan refusal leaves the index as it was
-/// staged, so it also says how to get out: a retry without the file meets the same
-/// refusal. Only fixed text is added, never anything from the scanned content.
-fn commit_refusal_message(error: CommandError) -> String {
+/// staged, so it also says how to get out. A commit of the whole index meets the
+/// same refusal until the file is unstaged; a commit of named paths
+/// (`path_scoped`) reads only those, so leaving the file out is enough. Only fixed
+/// text is added, never anything from the scanned content.
+fn commit_refusal_message(error: CommandError, path_scoped: bool) -> String {
     let blocked = error.kind() == crate::ipc_error::IpcErrorKind::SecretScanBlocked;
     let mut message = error.into_message();
     if blocked {
-        message.push_str(
-            "\nEverything staged for this commit is still staged. Any path named above must be unstaged before retrying, for example with `git restore --staged -- <path>`; leaving it out of `paths` is not enough.",
-        );
+        message.push_str(if path_scoped {
+            "\nEverything staged for this commit is still staged. To commit the rest, retry with every path named above left out of `paths`; where `paths` names a folder that holds one, name the folder's other files instead. Unstage those too, for example with `git restore --staged -- <path>`, so a later commit of the whole index does not meet them."
+        } else {
+            "\nEverything staged for this commit is still staged. Any path named above must be unstaged before retrying, for example with `git restore --staged -- <path>`; leaving it out of `paths` is not enough."
+        });
     }
     message
 }
@@ -10932,7 +10936,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             false,
             session_ctx.as_ref(),
         )
-        .map_err(commit_refusal_message)?
+        .map_err(|error| commit_refusal_message(error, false))?
     } else {
         if stage_all {
             crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
@@ -10974,7 +10978,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             false,
             session_ctx.as_ref(),
         )
-        .map_err(commit_refusal_message)?
+        .map_err(|error| commit_refusal_message(error, only_paths.is_some()))?
     };
 
     let commit_sha = crate::engine::git_cli::git_text(&family.worktree, &["rev-parse", "HEAD"])
@@ -22759,6 +22763,9 @@ mod deferral_retry_tests {
     /// The policy allows adding a file that holds a credential, so the scan of the
     /// staged content is what stops the commit, whichever judged chunk staged it.
     ///
+    /// Amending stages the paths in judged chunks and then commits the whole index; a
+    /// plain commit of named paths does not (see the path-scoped test below).
+    ///
     /// The refused files stay staged, so the test unstages the one with the credential
     /// before it retries. That is current behaviour, not a goal.
     #[cfg(unix)]
@@ -22819,6 +22826,7 @@ done
                     "repo_path": repo.path().to_str().unwrap(),
                     "paths": paths,
                     "message": "many files",
+                    "amend": true,
                 }),
             )
         };
@@ -22849,8 +22857,99 @@ done
         let ok = commit(&clean).expect("without that file it commits");
         assert_eq!(ok["ok"], true, "{ok}");
         let committed = git(&["show", "--name-only", "--format=", "HEAD"]);
+        // The amended commit already held seed.txt.
+        assert_eq!(committed.lines().count(), clean.len() + 1);
+        assert!(!committed.contains("zz-config.txt"), "{committed}");
+    }
+
+    /// A commit of named paths is scanned and committed as exactly those paths. The
+    /// refusal must hold, and its advice must be true: leaving the file out is enough,
+    /// although it stays staged.
+    #[cfg(unix)]
+    #[test]
+    fn worktree_commit_of_named_paths_refuses_a_secret_and_retries_without_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::harness::sidecar::test_serial();
+        let gate_dir = tempfile::tempdir().expect("gate tempdir");
+        let log_path = gate_dir.path().join("requests.log");
+        let script_path = gate_dir.path().join("fake-manvi");
+        let script = format!(
+            r#"#!/bin/sh
+reply() {{
+  id=$(printf '%s' "$1" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
+  printf '{{"id":"%s","ok":true,"result":%s}}\n' "$id" "$2"
+}}
+IFS= read -r line || exit 1
+reply "$line" '{{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  reply "$line" '{{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}}'
+done
+"#,
+            log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("write fake manvi");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake manvi");
+        let _binding = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            script_path.to_string_lossy().into_owned(),
+        );
+
+        let repo = crate::test_support::git_repo();
+        let git = |args: &[&str]| crate::engine::git_cli::git_text(repo.path(), args).expect("git");
+        std::fs::write(repo.path().join("seed.txt"), "seed\n").unwrap();
+        git(&["add", "seed.txt"]);
+        git(&["commit", "-q", "-m", "seed"]);
+        let head_before = git(&["rev-parse", "HEAD"]);
+
+        let secret = format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5");
+        let clean: Vec<String> = (0..3).map(|i| format!("f{i}.txt")).collect();
+        for name in &clean {
+            std::fs::write(repo.path().join(name), "plain\n").unwrap();
+        }
+        std::fs::write(
+            repo.path().join("zz-config.txt"),
+            format!("token = {secret}\n"),
+        )
+        .unwrap();
+        let mut paths = clean.clone();
+        paths.push("zz-config.txt".into());
+        let commit = |paths: &[String]| {
+            handle_tool_call(
+                "waylode_worktree_commit",
+                &json!({
+                    "repo_path": repo.path().to_str().unwrap(),
+                    "paths": paths,
+                    "message": "many files",
+                }),
+            )
+        };
+
+        let err = commit(&paths).expect_err("the staged credential must stop the commit");
+        let log = std::fs::read_to_string(&log_path)
+            .unwrap_or_else(|e| panic!("no command was judged ({e}): {err}"));
+        assert!(
+            log.contains("zz-config.txt"),
+            "the path was not judged: {log}"
+        );
+        assert!(err.contains("zz-config.txt"), "{err}");
+        assert!(!err.contains(&secret), "the refusal repeats the secret");
+        assert_eq!(git(&["rev-parse", "HEAD"]), head_before);
+
+        assert!(
+            err.contains("left out of `paths`") && !err.contains("is not enough"),
+            "the refusal must say how to get out: {err}"
+        );
+
+        let ok = commit(&clean).expect("without that file it commits");
+        assert_eq!(ok["ok"], true, "{ok}");
+        let committed = git(&["show", "--name-only", "--format=", "HEAD"]);
         assert_eq!(committed.lines().count(), clean.len());
         assert!(!committed.contains("zz-config.txt"), "{committed}");
+        let staged = git(&["diff", "--cached", "--name-only"]);
+        assert_eq!(staged.trim(), "zz-config.txt", "it stays staged");
     }
 
     #[cfg(unix)]
