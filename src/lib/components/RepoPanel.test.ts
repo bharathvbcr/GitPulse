@@ -119,6 +119,25 @@ describe("RepoPanel submodules", () => {
     expect(source).toContain("canSync");
   });
 
+  it("adds a submodule through the store, and forgets the form when the repository changes", () => {
+    const { body } = render(RepoPanel);
+    for (const label of ["Submodule URL", "Submodule folder", "Submodule branch, optional", "Add submodule"]) {
+      expect(body).toContain(label);
+    }
+    const submit = source.slice(source.indexOf("function submitAddSubmodule"), source.indexOf("function submitAddRemote"));
+    expect(submit.indexOf("submoduleAddProblem(")).toBeLessThan(submit.indexOf("repoStore.submoduleChange("));
+    const reset = source.slice(source.indexOf("function resetForRepository"), source.indexOf("stashMessage = \"\";"));
+    for (const line of ['addSubUrl = "";', 'addSubPath = "";', 'addSubBranch = "";', "addSubError = null;"]) {
+      expect(reset).toContain(line);
+    }
+  });
+
+  it("updates one submodule from its remote, after a second click, without its nested ones", () => {
+    expect(source).toContain('kind: "update", path: sub.path, recursive: false, remote: true');
+    expect(source).toContain("Confirm update");
+    expect(source).toContain("canUpdateFromRemote(sub)");
+  });
+
   it("says when the submodule list was capped instead of looking complete", () => {
     expect(source).toContain("submodulesTruncated");
     expect(source).toContain("More exist and are not listed.");

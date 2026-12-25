@@ -79,9 +79,11 @@
     blockedInitializeReason,
     describeSubmodules,
     initializableSubmodules,
+    canUpdateFromRemote,
     isDestructiveSubmoduleChange,
     needsAttention,
     sortSubmodules,
+    submoduleAddProblem,
     submoduleChangeConsequence,
     submoduleStateExplanation,
     submoduleStateLabel,
@@ -194,6 +196,10 @@
   let addName = $state("");
   let addUrl = $state("");
   let addError = $state<string | null>(null);
+  let addSubUrl = $state("");
+  let addSubPath = $state("");
+  let addSubBranch = $state("");
+  let addSubError = $state<string | null>(null);
   let editingRemote = $state<string | null>(null);
   let editUrl = $state("");
   let editPush = $state(false);
@@ -224,6 +230,10 @@
     previewKey = null;
     preview = null;
     previewError = null;
+    addSubUrl = "";
+    addSubPath = "";
+    addSubBranch = "";
+    addSubError = null;
     stashMessage = "";
     includeUntracked = true;
     keepIndex = false;
@@ -574,12 +584,30 @@
 
   function activateSubmodule(change: SubmoduleChange) {
     const ident = "path" in change ? (change.path ?? "all") : "all";
-    const key = `submodule-${change.kind}-${ident}`;
+    const verb = change.kind === "update" && change.remote ? "remote" : change.kind;
+    const key = `submodule-${verb}-${ident}`;
     if (isDestructiveSubmoduleChange(change) && armed?.key !== key) {
       armed = { kind: "submodule", key, change };
       return;
     }
     void run(key, () => repoStore.submoduleChange(change));
+  }
+
+  function submitAddSubmodule() {
+    addSubError = submoduleAddProblem(addSubUrl, addSubPath);
+    if (addSubError) return;
+    const url = addSubUrl.trim();
+    const path = addSubPath.trim();
+    const branch = addSubBranch.trim() || null;
+    void run("submodule-add", async () => {
+      const outcome = await repoStore.submoduleChange({ kind: "add", url, path, branch });
+      if (outcome.ok && addSubUrl.trim() === url) {
+        addSubUrl = "";
+        addSubPath = "";
+        addSubBranch = "";
+      }
+      return outcome;
+    });
   }
 
   function submitAddRemote() {
@@ -1207,6 +1235,21 @@
                     Sync URL
                   </button>
                 {/if}
+                {#if canUpdateFromRemote(sub)}
+                  {@const remoteKey = `submodule-remote-${sub.path}`}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-variant={armed?.key === remoteKey ? "danger" : undefined}
+                    disabled={busy !== null}
+                    onclick={() =>
+                      activateSubmodule({ kind: "update", path: sub.path, recursive: false, remote: true })}
+                  >
+                    {#if busy === remoteKey}<Loader2 size={11} class="animate-spin" />{/if}
+                    {armed?.key === remoteKey ? "Confirm update" : "Update from remote"}
+                  </button>
+                {/if}
                 {#if canDeinit(sub)}
                   {@const deinitKey = `submodule-deinit-${sub.path}`}
                   <button
@@ -1221,13 +1264,13 @@
                     {armed?.key === deinitKey ? "Confirm deinit" : "Remove working copy"}
                   </button>
                 {/if}
-                {#if armed?.kind === "submodule" && armed.change.kind === "deinit" && armed.change.path === sub.path}
+                {#if armed?.kind === "submodule" && armed.change.path === sub.path}
                   <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
                     Cancel
                   </button>
                 {/if}
               </div>
-              {#if armed?.kind === "submodule" && armed.change.kind === "deinit" && armed.change.path === sub.path}
+              {#if armed?.kind === "submodule" && armed.change.path === sub.path}
                 <p class="mt-1.5 text-meta leading-relaxed text-danger">
                   {submoduleChangeConsequence(armed.change)}
                 </p>
@@ -1236,6 +1279,47 @@
           {/each}
         </ul>
       {/if}
+
+      <form
+        class="mt-3 flex flex-col gap-1.5"
+        onsubmit={(e) => {
+          e.preventDefault();
+          submitAddSubmodule();
+        }}
+      >
+        <div class="flex flex-wrap items-center gap-1.5">
+          <input
+            class="gp-field min-w-40 flex-1 font-mono text-meta!"
+            bind:value={addSubUrl}
+            aria-label="Submodule URL"
+            placeholder="https://github.com/owner/repo.git"
+          />
+          <input
+            class="gp-field w-28 font-mono text-meta!"
+            bind:value={addSubPath}
+            aria-label="Submodule folder"
+            placeholder="vendor/lib"
+          />
+          <input
+            class="gp-field w-28 font-mono text-meta!"
+            bind:value={addSubBranch}
+            aria-label="Submodule branch, optional"
+            placeholder="Branch (optional)"
+          />
+          <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null || $repoStore.isBare}>
+            {#if busy === "submodule-add"}<Loader2 size={11} class="animate-spin" />{/if}
+            <Plus size={11} />
+            Add submodule
+          </button>
+        </div>
+        {#if addSubError}
+          <p role="alert" class="text-meta text-danger">{addSubError}</p>
+        {:else if addSubUrl.trim() && addSubPath.trim()}
+          <p class="text-meta leading-relaxed text-textMuted">
+            {submoduleChangeConsequence({ kind: "add", url: addSubUrl.trim(), path: addSubPath.trim(), branch: null })}
+          </p>
+        {/if}
+      </form>
     </section>
 
     <!-- Stash -->
