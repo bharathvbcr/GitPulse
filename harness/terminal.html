@@ -6340,17 +6340,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           // zsh's answer, for a prompt of two lines whose first is longer than the narrow pane.
           const grid = () => Number(pane().closest("[data-grid]")?.dataset.grid.split("x")[0] ?? pane().querySelector("[data-grid]").dataset.grid.split("x")[0]);
-          const info = `PROMPT ${"~/a/long/path".repeat(5)} END`, typed = "% echo TYPED";
-          const draw = `\x1b[0m\x1b[J${info}\r\n${typed}`;
           let was = grid();
           const wide = was, told = [];
+          // As long as the pane lets it be on one row, so that every narrower one breaks it: WebKitGTK's has 55 columns, Chrome's 190.
+          const info = `PROMPT ${"~/a/long/path".repeat(wide).slice(0, Math.max(0, wide - 13))} END`, typed = "% echo TYPED";
+          const draw = `\x1b[0m\x1b[J${info}\r\n${typed}`;
           shellAnswers = (session, cols) => {
             if (session !== id) return;
             told.push(cols);
             void output(id, `\r\r${"\x1b[A".repeat(Math.ceil(info.length / was))}${draw}`);
             was = cols;
           };
-          await output(id, `\x1b]133;A\x07${draw}`);
+          // From the start of the row, as a shell does: the fixture may have answered an earlier width there.
+          await output(id, `\r\x1b]133;A\x07${draw}`);
           await until(() => text().includes("TYPED"), 5000);
           const seen = [];
           for (const width of [Math.floor(app.clientWidth * 0.3), Math.floor(app.clientWidth * 0.5), null]) {
