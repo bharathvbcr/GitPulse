@@ -22,6 +22,7 @@ import {
   PROFILE_RETRY_BASE_MS,
   PROFILE_RETRY_CAP_MS,
   hostLoadPulse,
+  hostLoadPulseArrivals,
   hostLoadHistory,
   hostPressure,
   loadIdleReport,
@@ -1078,6 +1079,46 @@ describe("hostLoadStore", () => {
         expect(seen).toEqual([6, 7]);
       } finally {
         sliceSpy.mockRestore();
+      }
+    });
+
+    it("hands every arriving pulse to hostLoadPulseArrivals, even one that reads the same", () => {
+      let arrivals = 0;
+      let displayed = 0;
+      const stops = [
+        hostLoadPulseArrivals.subscribe((pulse) => { if (pulse) arrivals += 1; }),
+        hostLoadPulse.subscribe((pulse) => { if (pulse) displayed += 1; }),
+      ];
+      try {
+        for (let i = 0; i < 3; i++) publishHostLoadPulseForTests(pulseOf(status()));
+        expect(arrivals).toBe(3);
+        expect(displayed).toBe(1);
+      } finally {
+        for (const stop of stops) stop();
+      }
+    });
+
+    it("does not count a status read of a reading already seen as an arrival", async () => {
+      // Only the sequence matters here; a switched-off snapshot needs no host readings.
+      const at = (seq: number) =>
+        status({ snapshot: { seq, enabled: false } as unknown as HostLoadStatus["snapshot"] });
+      let arrivals = 0;
+      const stop = hostLoadPulseArrivals.subscribe((pulse) => { if (pulse) arrivals += 1; });
+      const read = async (next: HostLoadStatus) => {
+        vi.mocked(invoke).mockResolvedValueOnce(next);
+        await refreshHostLoad();
+        return arrivals;
+      };
+      try {
+        expect(await read(at(7))).toBe(1);
+        // Health keeps polling a sampler that stopped: same reading, no arrival.
+        expect(await read(at(7))).toBe(1);
+        expect(await read(at(8))).toBe(2);
+        // The same reading gone stale is news.
+        const dead = { ...at(8), sensor: { ...at(8).sensor, state: "dead" as const } };
+        expect(await read(dead)).toBe(3);
+      } finally {
+        stop();
       }
     });
 
