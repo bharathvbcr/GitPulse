@@ -44,7 +44,7 @@ type DownloadHandler = dyn Fn(DownloadEvent) -> bool + Send + Sync;
 
 type PermissionRequestHandler = dyn Fn(PermissionKind) -> PermissionResponse + Send + Sync;
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 type OnWebContentProcessTerminateHandler = dyn Fn() + Send;
 
 #[cfg(target_os = "ios")]
@@ -234,7 +234,7 @@ pub struct PendingWebview<T: UserEvent, R: Runtime<T>> {
 
   pub permission_request_handler: Option<Box<PermissionRequestHandler>>,
 
-  #[cfg(any(target_os = "macos", target_os = "ios"))]
+  #[cfg(not(any(target_os = "windows", target_os = "android")))]
   pub on_web_content_process_terminate_handler: Option<Box<OnWebContentProcessTerminateHandler>>,
 }
 
@@ -263,7 +263,7 @@ impl<T: UserEvent, R: Runtime<T>> PendingWebview<T, R> {
         on_page_load_handler: None,
         download_handler: None,
         permission_request_handler: None,
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(not(any(target_os = "windows", target_os = "android")))]
         on_web_content_process_terminate_handler: None,
       })
     }
