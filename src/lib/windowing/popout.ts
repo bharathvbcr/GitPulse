@@ -24,6 +24,40 @@ export interface PopoutOpenResult {
 
 let popoutCounter = 0;
 
+/** FNV-1a, 64-bit, as 16 hex digits: a label may hold only letters, digits, `-` and `_`. */
+function labelHash(input: string): string {
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < input.length; i += 1) {
+    hash = ((hash ^ BigInt(input.charCodeAt(i))) * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+/**
+ * The window a popout opens in. A label must not depend on what this page has
+ * opened so far: a reload of the main window forgets that, while the popouts it
+ * opened stay on screen and a repeated label is refused.
+ *
+ * A diff is named by its repository and selection, so asking for one already
+ * detached finds its window. Each terminal popout holds its own sessions, so
+ * every one is a new window.
+ */
+function popoutWindowLabel(kind: PopoutKind, repoPath: string | null, selection?: PopoutDiffSelection): string {
+  if (kind === "diff") {
+    return `waylode-popout-diff-${labelHash(JSON.stringify([repoPath, selection ?? null]))}`;
+  }
+  popoutCounter += 1;
+  return `waylode-popout-${kind}-${Date.now().toString(36)}-${popoutCounter}`;
+}
+
+/** Opens still running, by {@link openingKey}: a double click asks for the same window twice. */
+const opening = new Map<string, Promise<PopoutOpenResult>>();
+
+/** What is asked for, not the label: every terminal popout gets a label of its own. */
+function openingKey(kind: PopoutKind, repoPath: string | null, deps: PopoutWindowDeps): string {
+  return JSON.stringify([kind, repoPath, kind === "diff" ? (deps.selection ?? null) : null]);
+}
+
 export function parsePopoutQuery(search: string): PopoutTarget | null {
   if (!search) return null;
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
@@ -76,14 +110,47 @@ export interface PopoutWindowDeps {
   selection?: PopoutDiffSelection | null;
 }
 
-export async function openPopoutWindow(
+export function openPopoutWindow(
   kind: PopoutKind,
   repoPath: string | null,
   deps: PopoutWindowDeps = {},
 ): Promise<PopoutOpenResult> {
-  popoutCounter += 1;
-  const label = `waylode-popout-${kind}-${popoutCounter}`;
+  const key = openingKey(kind, repoPath, deps);
+  const running = opening.get(key);
+  if (running) return running;
   const selection = kind === "diff" ? (deps.selection ?? undefined) : undefined;
+  const label = popoutWindowLabel(kind, repoPath, selection);
+  const open = openLabelled(label, kind, repoPath, selection, deps).finally(() => opening.delete(key));
+  opening.set(key, open);
+  return open;
+}
+
+/**
+ * Opens a popout and hands `report` one sentence when it did not open. The
+ * second click of a double click joins the first open, which reports for both.
+ */
+export async function openPopoutOrReport(
+  kind: PopoutKind,
+  repoPath: string | null,
+  report: (message: string) => void,
+  deps: PopoutWindowDeps = {},
+): Promise<PopoutOpenResult> {
+  const joined = opening.has(openingKey(kind, repoPath, deps));
+  const result = await openPopoutWindow(kind, repoPath, deps);
+  if (!result.opened && !joined) {
+    const reason = result.reason?.trim();
+    report(`Couldn't open the detached ${kind} window${reason ? `: ${reason}` : "."}`);
+  }
+  return result;
+}
+
+async function openLabelled(
+  label: string,
+  kind: PopoutKind,
+  repoPath: string | null,
+  selection: PopoutDiffSelection | undefined,
+  deps: PopoutWindowDeps,
+): Promise<PopoutOpenResult> {
   const url = buildPopoutUrl(kind, repoPath, deps.baseHref, selection);
   const title = popoutWindowTitle(kind, repoPath);
   const inTauri = deps.tauri ?? isTauri();

@@ -135,6 +135,21 @@ describe("detached windows", () => {
     const shell = read("PopoutShell.svelte");
     expect(shell).toContain("openPopoutSelection(repoStore, selection, {");
     expect(shell).toContain("ready: whenMainReady,");
+    const backend = readFileSync(join(here, "../../../src-tauri/src/desktop/popout.rs"), "utf8");
+    expect(shell).toContain('.listen("popout-show-selection"');
+    expect(backend).toContain('SHOW_AGAIN_EVENT: &str = "popout-show-selection"');
+  });
+
+  it("reports a window that did not open, and offers none from inside a detached one", () => {
+    const viewer = read("DiffViewer.svelte");
+    expect(between(viewer, 'data-testid="diff-popout-btn"', "</button>")).toContain(
+      'openPopoutOrReport("diff", $currentRepoPath, toastStore.error,',
+    );
+    expect(viewer).toMatch(/\{#if !detached\}\s*<button[^>]*data-testid="diff-popout-btn"/);
+    expect(between(read("TerminalPanel.svelte"), "onPopout={", "{onClose}")).toMatch(
+      /^onPopout=\{detached\s*\? undefined\s*: \(\) => void openPopoutOrReport\("terminal", repoPath, toastStore\.error\)\}/,
+    );
+    expect(read("PopoutShell.svelte").match(/detached: true/g)).toHaveLength(2);
   });
 });
 

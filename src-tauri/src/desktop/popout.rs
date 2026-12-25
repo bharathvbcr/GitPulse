@@ -7,10 +7,14 @@
 //! Windows a webview must be given `main`'s browser arguments (see
 //! [`super::popover::main_browser_args`]), which only the native side knows.
 
-use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
 /// `capabilities/popout.json` grants its commands to windows named this way.
 const LABEL_PREFIX: &str = "waylode-popout-";
+
+/// Asks an open diff window to show the diff it was opened on again; the name
+/// `src/lib/components/PopoutShell.svelte` listens for.
+const SHOW_AGAIN_EVENT: &str = "popout-show-selection";
 
 /// The diff a detached diff window opens on. Written into the page's query
 /// here and read back by `readSelectionParams` in
@@ -93,8 +97,19 @@ fn open<R: Runtime>(
         return Err("Invalid popout window size".into());
     }
     let page = popout_page(kind, repo_path, selection)?;
-    if app.get_webview_window(label).is_some() {
-        return Err(format!("A window labelled {label:?} is already open"));
+    if let Some(window) = app.get_webview_window(label) {
+        // A diff window's label names the diff it was opened on, so asking for
+        // that diff again brings its window forward. The person may have moved
+        // to another file in it, so it is also told to show that diff again.
+        if kind != "diff" {
+            return Err(format!("A window labelled {label:?} is already open"));
+        }
+        window.show().map_err(|error| error.to_string())?;
+        window.unminimize().map_err(|error| error.to_string())?;
+        window.set_focus().map_err(|error| error.to_string())?;
+        return app
+            .emit_to(label, SHOW_AGAIN_EVENT, ())
+            .map_err(|error| error.to_string());
     }
     let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
         .title(title)
@@ -107,7 +122,8 @@ fn open<R: Runtime>(
     Ok(())
 }
 
-/// Opens a detached window. `async` because creating a window from a
+/// Opens a detached window, or brings the diff window already open under
+/// `label` forward. `async` because creating a window from a
 /// synchronous command deadlocks on Windows: it would hold the event loop that
 /// WebView2 needs to finish creating the webview.
 #[tauri::command]
@@ -221,6 +237,30 @@ mod tests {
     #[test]
     fn a_popout_window_opens_once_per_label() {
         let app = app();
+        let label = "waylode-popout-terminal-1";
+        let open_terminal = || {
+            open(
+                app.handle(),
+                label,
+                "terminal",
+                Some("/work/app"),
+                None,
+                "Waylode Terminal",
+                (960.0, 620.0),
+            )
+        };
+        open_terminal().expect("the popout opens");
+        assert!(app.get_webview_window(label).is_some());
+        assert!(open_terminal().unwrap_err().contains("already open"));
+    }
+
+    #[test]
+    fn a_diff_already_detached_is_brought_forward_and_shown_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tauri::Listener;
+
+        let app = app();
         let label = "waylode-popout-diff-1";
         let open_diff = || {
             open(
@@ -234,8 +274,16 @@ mod tests {
             )
         };
         open_diff().expect("the popout opens");
-        assert!(app.get_webview_window(label).is_some());
-        assert!(open_diff().unwrap_err().contains("already open"));
+        let window = app.get_webview_window(label).expect("the window exists");
+        let windows = app.webview_windows().len();
+        let shown = Arc::new(AtomicUsize::new(0));
+        let heard = shown.clone();
+        window.listen(SHOW_AGAIN_EVENT, move |_| {
+            heard.fetch_add(1, Ordering::SeqCst);
+        });
+        open_diff().expect("the open window is brought forward");
+        assert_eq!(shown.load(Ordering::SeqCst), 1);
+        assert_eq!(app.webview_windows().len(), windows);
     }
 
     #[test]

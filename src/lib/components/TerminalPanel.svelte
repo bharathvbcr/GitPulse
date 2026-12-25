@@ -100,7 +100,7 @@
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { copyText } from "../desktop/clipboard";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openPopoutOrReport } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import TerminalSession from "./TerminalSession.svelte";
   import BrowserSession from "./BrowserSession.svelte";
@@ -344,6 +344,7 @@
     onOpenExplorerPage,
     onCreateAgentWorktree,
     checkouts = [],
+    detached = false,
   }: {
     repoPath?: string | null;
     /** False while another repository's panel (or a closed dock) is showing. */
@@ -399,6 +400,8 @@
      * only requests for its own checkout.
      */
     checkouts?: readonly (CheckoutTab & HostCandidate)[];
+    /** Shown in its own window, which may not open another. */
+    detached?: boolean;
   } = $props();
 
   type ExecutionEntry = ConsoleExecutionEntry;
@@ -5478,7 +5481,9 @@
     onFindSession={() => (sessionSearchOpen ? closeChrome() : openSessionSearch())}
     {expanded}
     {onToggleExpanded}
-    onPopout={() => void openPopoutWindow("terminal", repoPath)}
+    onPopout={detached
+      ? undefined
+      : () => void openPopoutOrReport("terminal", repoPath, toastStore.error)}
     {onClose}
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}

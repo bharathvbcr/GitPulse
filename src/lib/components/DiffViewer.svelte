@@ -289,7 +289,7 @@
   import Send from "@lucide/svelte/icons/send";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import WrapText from "@lucide/svelte/icons/wrap-text";
-  import { openPopoutWindow } from "../windowing/popout";
+  import { openPopoutOrReport } from "../windowing/popout";
   import { popoutSelectionFrom } from "../windowing/popoutSelection";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
@@ -428,6 +428,9 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { runFileDiscard } from "../files/discardFlow";
   import { observeResize } from "../dom/observeResize";
+
+  /** `detached`: shown in its own window, which may not open another. */
+  let { detached = false }: { detached?: boolean } = $props();
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
@@ -3187,18 +3190,22 @@
             Split
           </button>
         </div>
-        <button
-          type="button"
-          class="gp-icon-btn text-textMuted"
-          data-size="sm"
-          data-testid="diff-popout-btn"
-          title="Pop out DiffViewer into a separate window"
-          aria-label="Pop out DiffViewer"
-          onclick={() =>
-            void openPopoutWindow("diff", $currentRepoPath, { selection: popoutSelectionFrom($repoStore) })}
-        >
-          <PictureInPicture2 size={13} />
-        </button>
+        {#if !detached}
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted"
+            data-size="sm"
+            data-testid="diff-popout-btn"
+            title="Pop out DiffViewer into a separate window"
+            aria-label="Pop out DiffViewer"
+            onclick={() =>
+              void openPopoutOrReport("diff", $currentRepoPath, toastStore.error, {
+                selection: popoutSelectionFrom($repoStore),
+              })}
+          >
+            <PictureInPicture2 size={13} />
+          </button>
+        {/if}
       {/if}
     </div>
   </div>
