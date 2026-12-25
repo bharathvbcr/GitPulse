@@ -399,6 +399,43 @@ export interface PullRequestDetail {
   checks?: PullRequestCheckRun[];
 }
 
+/** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewComment {
+  id: string;
+  author: string;
+  body: string;
+  body_truncated: boolean;
+  path: string;
+  line: number | null;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestTimelineItem` in src-tauri/src/github/mod.rs. */
+export interface PullRequestTimelineItem {
+  id: string;
+  /** `"issue_comment"` or `"review"`. */
+  kind: string;
+  author: string;
+  body: string;
+  body_truncated: boolean;
+  created_at: string;
+  url: string;
+  /** Review verdict (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`, `PENDING`); empty for issue comments. */
+  state: string;
+  review_comments: PullRequestReviewComment[];
+  review_comments_truncated: boolean;
+}
+
+/** Mirrors `PullRequestTimelinePage` in src-tauri/src/github/mod.rs. */
+export interface PullRequestTimelinePage {
+  number: number;
+  items: PullRequestTimelineItem[];
+  total_count: number;
+  has_next_page: boolean;
+  end_cursor: string | null;
+}
+
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
 export interface PullRequestDiff {
   number: number;
@@ -644,6 +681,15 @@ export type PrAction =
       head_oid: string;
       override_preflight?: boolean;
       override_reason?: string;
+    }
+  | { kind: "comment"; number: number; body: string }
+  | {
+      kind: "toggle_checklist_item";
+      number: number;
+      item_index: number;
+      expected_checked: boolean;
+      expected_body: string;
+      item_label: string;
     };
 
 /**

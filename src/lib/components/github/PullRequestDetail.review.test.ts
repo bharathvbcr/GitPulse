@@ -164,4 +164,17 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(ok?.output).toContain("pullrequestreview-1");
     expect(reviewCommentsStore.forScope(scopeKey)).toHaveLength(0);
   });
+
+  it("drops a posted comment's draft itself, for the pull request it was sent to", () => {
+    // A row closed mid-post has no draft effect left to do it.
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    const run = source.slice(source.indexOf("async function run("));
+    const captured = run.indexOf("const commentKeyAtSubmit = commentDraftKey;");
+    const posted = run.indexOf("await confirmAndRunPrAction(");
+    const dropped = run.indexOf("composerDraftStore.delete(commentKeyAtSubmit);");
+    expect(captured).toBeGreaterThan(-1);
+    expect(posted).toBeGreaterThan(captured);
+    expect(dropped).toBeGreaterThan(posted);
+    expect(run).toContain('if (commentDraftKey === commentKeyAtSubmit) commentBody = "";');
+  });
 });

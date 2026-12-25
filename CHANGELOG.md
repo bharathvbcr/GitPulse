@@ -150,6 +150,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   which checks that the DMG and the app are notarized and then opens a pull request
   for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
   `channel-manifests.yml`, which called a script that was never in this repository.
+- **Read and join a pull request's conversation.** A pull request's detail has a **Conversation** tab with its
+  comments, reviews and inline review comments, a page at a time, and a box to post a comment. The description is
+  drawn as Markdown, and its checklist items can be ticked: Waylode reads the description again first and refuses if
+  it changed on GitHub.
 
 ### Changed
 

@@ -242,6 +242,7 @@
     "allow-cmd-github-pr-plan-dry-run",
     "allow-cmd-github-pr-preflight",
     "allow-cmd-github-pr-sync-refs",
+    "allow-cmd-github-pr-timeline",
     "allow-cmd-github-pr-view",
     "allow-cmd-github-rerun-run",
     "allow-cmd-github-runs",

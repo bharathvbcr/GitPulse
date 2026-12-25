@@ -197,6 +197,7 @@
           }
           return structuredClone(contexts[a.repoPath]);
         },
+        cmd_markdown_render: (a) => ({ html: `<p>${String(a.text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</p>`, headings: [], frontmatter: [], omittedBytes: 0 }),
         cmd_github_pr_view: (a) => ({
           number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
