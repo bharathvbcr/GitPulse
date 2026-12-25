@@ -829,11 +829,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             .try_state::<crate::workbench::WorkbenchState>()
             .map(|s| s.inner().clone())
             .ok_or("workbench state is unavailable")?;
-        wb.request(
-            "runs.stop_managed",
-            &serde_json::json!({ "id": run_id }).to_string(),
-        )
-        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        crate::workbench::managed_run::stop_in_repository(&wb, repo, run_id)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
         return Ok(serde_json::json!({
             "ok": true,
             "run_id": run_id,

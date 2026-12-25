@@ -605,6 +605,44 @@ pub(super) fn stop(state: &WorkbenchState, input: &str) -> Result<Value, Workben
     Ok(res)
 }
 
+/// Refuses a run that is not `requesting_repo`'s, for what an agent trusted in one
+/// repository asks of a run by its id alone. A linked worktree is its repository's,
+/// so both are compared by the Git directory they share. Nothing to compare refuses.
+fn require_run_in_repository(item: &Value, requesting_repo: &str) -> Result<(), WorkbenchError> {
+    use std::path::{Path, PathBuf};
+    let canonical = |path: PathBuf| path.canonicalize().unwrap_or(path);
+    let common_dir_of = |checkout: &str| {
+        crate::engine::git_cli::resolve_git_common_dir(Path::new(checkout))
+            .ok()
+            .map(canonical)
+    };
+    let recorded = item["git_common_dir"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|common| canonical(PathBuf::from(common)))
+        .or_else(|| item["cwd"].as_str().and_then(common_dir_of));
+    if recorded.is_some() && recorded == common_dir_of(requesting_repo) {
+        return Ok(());
+    }
+    Err(WorkbenchError::new(
+        "forbidden",
+        "This managed attempt belongs to a different repository.",
+    ))
+}
+
+/// [`stop`] for a teardown an agent asks for in `requesting_repo`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn stop_in_repository(
+    state: &WorkbenchState,
+    requesting_repo: &str,
+    id: &str,
+) -> Result<Value, WorkbenchError> {
+    let input = json!({ "id": id }).to_string();
+    let row = saved(state, &parse(&input)?)?;
+    require_run_in_repository(&row["item"], requesting_repo)?;
+    state.request("runs.stop_managed", &input)
+}
+
 /// The op Manvi serves for another turn of a managed run.
 pub(crate) const OP_CONTINUE: &str = "work.runs.managed.continue";
 
@@ -1697,6 +1735,66 @@ mod tests {
         })
         .unwrap();
         assert_eq!(read, Some(json!({"id": "run"})));
+    }
+
+    /// Any repository's agent could stop any run whose id it knew.
+    #[test]
+    fn a_teardown_stops_only_the_runs_of_the_repository_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, root) = prepared_attempt(dir.path(), "claude");
+        let (other, linked) = another_repository_and_a_linked_worktree(dir.path(), &root);
+        for (label, repo, expected) in [
+            ("another repository", &other, "forbidden"),
+            // Past the check: it is refused because no process has started.
+            ("its own", &root, "invalid_state"),
+            ("its linked worktree", &linked, "invalid_state"),
+        ] {
+            let error = stop_in_repository(&state, repo.to_str().unwrap(), "run").unwrap_err();
+            assert_eq!(error.code, expected, "{label}: {}", error.message);
+        }
+    }
+
+    /// The same, as the MCP process asks the app for it.
+    #[cfg(feature = "gui")]
+    #[test]
+    fn the_app_refuses_a_teardown_of_another_repositorys_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, root) = prepared_attempt(dir.path(), "claude");
+        let other = dir.path().join("other");
+        git_global(&["init", other.to_str().unwrap()]).unwrap();
+        crate::test_support::trust_repo(&other);
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(crate::context())
+            .unwrap();
+        for (repo, expected) in [(&other, "forbidden"), (&root, "invalid_state")] {
+            let request = crate::desktop::instance::Request::AgentDeliver {
+                id: "req-teardown".into(),
+                repo: repo.to_str().unwrap().into(),
+                peer_id: "teardown:managed".into(),
+                msg_id: "msg-teardown".into(),
+                spawn: None,
+                provider: None,
+                branch: None,
+                prompt: None,
+                task_id: Some("run".into()),
+                caller_token: None,
+            };
+            let error = crate::desktop::serve_agent_deliver(app.handle(), &request).unwrap_err();
+            assert!(error.starts_with(expected), "{repo:?}: {error}");
+        }
+    }
+
+    fn another_repository_and_a_linked_worktree(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let other = dir.join("other");
+        git_global(&["init", other.to_str().unwrap()]).unwrap();
+        let linked = dir.join("linked");
+        crate::test_support::git_in(root, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        crate::test_support::git_in(root, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        (other, linked)
     }
 
     #[test]
