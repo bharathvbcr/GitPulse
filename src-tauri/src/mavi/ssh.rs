@@ -22,13 +22,9 @@
 //!   shell ([`quote`]). Nothing the page sends is pasted into a command line
 //!   unquoted.
 
-use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The most hosts read from `~/.ssh/config`.
-const MAX_HOSTS: usize = 200;
-const MAX_CONFIG_BYTES: u64 = 512 * 1024;
 const PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
 
@@ -363,55 +359,17 @@ pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
     args
 }
 
-/// The concrete `Host` aliases in an ssh config text. Patterns (`*`, `?`,
-/// `!`) are skipped because they name no machine. `Include` is not followed.
-pub(crate) fn config_hosts(text: &str) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let mut words = line
-            .split(|c: char| c.is_whitespace() || c == '=')
-            .filter(|w| !w.is_empty());
-        let Some(key) = words.next() else { continue };
-        if !key.eq_ignore_ascii_case("host") {
-            continue;
-        }
-        for alias in words {
-            if alias.starts_with('#') {
-                break;
-            }
-            if alias.contains(['*', '?', '!']) || !valid_host(alias) {
-                continue;
-            }
-            if !hosts.iter().any(|h| h == alias) {
-                hosts.push(alias.to_owned());
-            }
-            if hosts.len() >= MAX_HOSTS {
-                return hosts;
-            }
-        }
-    }
-    hosts
+/// The concrete hosts in the person's `~/.ssh/config` and the files it
+/// `Include`s, or none when it is absent.
+pub(crate) fn list_hosts() -> Vec<String> {
+    list_hosts_in(None)
 }
 
-/// The hosts in the person's `~/.ssh/config`, or none when it is absent.
-pub(crate) fn list_hosts() -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Vec::new();
-    };
-    let path = Path::new(&home).join(".ssh").join("config");
-    let Ok(file) = std::fs::File::open(&path) else {
-        return Vec::new();
-    };
-    let mut text = String::new();
-    if file
-        .take(MAX_CONFIG_BYTES)
-        .read_to_string(&mut text)
-        .is_err()
-    {
-        return Vec::new();
-    }
-    config_hosts(&text)
+/// [`list_hosts`] for the home directory `home`, or the person's own when it is
+/// `None`. The transport's parser reads the config, so its caps on files,
+/// depth and size hold here too.
+fn list_hosts_in(home: Option<&Path>) -> Vec<String> {
+    crate::runner::transport::config_parse::list_user_ssh_hosts(home)
 }
 
 /// What a probe of a host and directory found.
@@ -817,9 +775,25 @@ mod tests {
     }
 
     #[test]
-    fn config_hosts_lists_concrete_aliases_once() {
-        let text = "Host *\n  User me\nHost devbox gpu-1 *.lan !bad\nhost=devbox\n  HostName 1.2.3.4\nHost build # comment\nMatch host x\nHost -evil\n";
-        assert_eq!(config_hosts(text), vec!["devbox", "gpu-1", "build"]);
+    fn hosts_from_included_config_files_are_listed_once() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(list_hosts_in(Some(home.path())).is_empty());
+        let ssh_dir = home.path().join(".ssh");
+        std::fs::create_dir_all(ssh_dir.join("config.d")).unwrap();
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Include config.d/*.conf\nHost *\n  User me\nHost devbox gpu-1 *.lan !bad\nhost=devbox\n  HostName 1.2.3.4\nHost build # comment\nMatch host x\nHost -evil\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ssh_dir.join("config.d/work.conf"),
+            "Host work\nHost gpu-1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            list_hosts_in(Some(home.path())),
+            vec!["work", "gpu-1", "devbox", "build"]
+        );
     }
 
     #[test]

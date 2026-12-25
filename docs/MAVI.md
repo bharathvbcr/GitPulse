@@ -277,7 +277,8 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
 
 The system `ssh` binary, so your `~/.ssh/config` (aliases, users, ports, jump
 hosts, `ControlMaster`), agent and `known_hosts` apply. No daemon, port or token:
-the agent's stdio *is* the transport.
+the agent's stdio *is* the transport. The host field suggests the concrete hosts
+in that config and in the files it `Include`s.
 
 - `BatchMode=yes`: ssh never prompts. A host that needs a password says so
   instead of hanging.
