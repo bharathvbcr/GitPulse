@@ -1162,6 +1162,14 @@ impl ArtifactLocations {
         };
         for cand in candidates {
             let (dir, name) = cand.rel.rsplit_once('/').unwrap_or(("", &cand.rel));
+            // A run is written once and the next one is another directory, so
+            // it is the `TestResults` above it that is looked at again.
+            if dir
+                .rsplit_once('/')
+                .is_some_and(|(parent, _)| is_test_results_dir(parent))
+            {
+                continue;
+            }
             locations
                 .files
                 .entry(dir.to_string())
@@ -1207,6 +1215,9 @@ impl ArtifactLocations {
                             .map(|entry| entry.file_name().to_string_lossy().into_owned())
                             .filter(|name| is_artifact_name(name, dir)),
                     );
+                }
+                if is_test_results_dir(dir) {
+                    names.extend(test_run_reports(&repo.join(dir)).0);
                 }
             }
             for name in names {
@@ -3579,6 +3590,51 @@ fn nested_rust_dirs() -> &'static [&'static str] {
 const DART_REPORT_DIR: &str = "coverage/test";
 const DART_REPORT_DEPTH: usize = 4;
 
+/// `dotnet test --collect:"XPlat Code Coverage"`, the command suggested for
+/// .NET, writes `TestResults/<run id>/coverage.cobertura.xml`, with a new run
+/// id every time.
+const TEST_RESULTS_DIR: &str = "TestResults";
+const TEST_RUN_REPORT: &str = "coverage.cobertura.xml";
+/// Entries of one `TestResults` looked at. Runs are never cleaned up, so there
+/// can be many more of them than the [`MAX_DIR_ENTRIES`] reports kept.
+const MAX_TEST_RUNS_SEEN: usize = 512;
+
+fn is_test_results_dir(dir: &str) -> bool {
+    dir.rsplit('/').next() == Some(TEST_RESULTS_DIR)
+}
+
+/// The reports of the runs in `dir`, a `TestResults`, as `<run id>/<report>`,
+/// newest first, and whether some were left out. Looks one level down only: a
+/// run's own folders hold test attachments. A symlink is not a run.
+fn test_run_reports(dir: &Path) -> (Vec<String>, bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (Vec::new(), false);
+    };
+    let mut runs = Vec::new();
+    let mut capped = false;
+    for (seen, entry) in entries.flatten().enumerate() {
+        if seen >= MAX_TEST_RUNS_SEEN {
+            capped = true;
+            break;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(entry.path().join(TEST_RUN_REPORT)) else {
+            continue;
+        };
+        if meta.is_file() {
+            let run = entry.file_name().to_string_lossy().into_owned();
+            runs.push((meta.modified().ok(), format!("{run}/{TEST_RUN_REPORT}")));
+        }
+    }
+    runs.sort_unstable();
+    runs.reverse();
+    capped |= runs.len() > MAX_DIR_ENTRIES;
+    runs.truncate(MAX_DIR_ENTRIES);
+    (runs.into_iter().map(|(_, rel)| rel).collect(), capped)
+}
+
 /// Cap on directories visited below one probed root, so a mirrored test tree
 /// cannot turn a scan into an unbounded walk. Hitting it marks the scan capped.
 const MAX_RECURSIVE_DIRS: usize = 64;
@@ -3777,7 +3833,34 @@ fn extend_directory_candidates(
         }
     }
     package_dirs.extend(looked_in(out, probed).difference(&earlier_dirs).cloned());
-    was_truncated || swift_capped
+    let mut runs_capped = false;
+    if families.contains_key("dotnet") {
+        let nested = detected.nested_dirs.get("dotnet").into_iter().flatten();
+        let mut newest_first: Vec<(usize, String)> = Vec::new();
+        for results in std::iter::once(TEST_RESULTS_DIR.to_string())
+            .chain(nested.map(|dir| format!("{dir}/{TEST_RESULTS_DIR}")))
+        {
+            let Ok(joined) = sandbox_join(repo, &results) else {
+                continue;
+            };
+            let (reports, capped) = test_run_reports(&joined);
+            runs_capped |= capped;
+            let ranked = reports.iter().enumerate();
+            newest_first.extend(ranked.map(|(age, rel)| (age, format!("{results}/{rel}"))));
+        }
+        // The newest run of every project before an older run of any.
+        newest_first.sort_by_key(|(age, _)| *age);
+        for (_, rel) in newest_first {
+            if seen.insert(rel.clone()) {
+                out.push(Candidate {
+                    rel,
+                    format: CoverageFormat::Cobertura,
+                    family: "dotnet".to_string(),
+                });
+            }
+        }
+    }
+    was_truncated || swift_capped || runs_capped
 }
 
 /// The directories of `candidates` and the `probed` ones.
@@ -5015,12 +5098,17 @@ const ARTIFACT_DIR_SEGMENTS: &[&str] = &[
 
 /// The module directory a report at `artifact_rel` belongs to: its directory
 /// with the trailing tool-output segments (`target/llvm-cov`, `coverage`, …)
-/// removed. `crates/x/target/llvm-cov/lcov.info` is module `crates/x`.
+/// removed. `crates/x/target/llvm-cov/lcov.info` is module `crates/x`. A test
+/// run's directory (`TestResults/<run id>`) is one of them whatever its name.
 fn module_dir_of(artifact_rel: &str) -> &str {
     let mut dir = artifact_rel.rsplit_once('/').map_or("", |(d, _)| d);
     loop {
         match dir.rsplit_once('/') {
-            Some((parent, last)) if ARTIFACT_DIR_SEGMENTS.contains(&last) => dir = parent,
+            Some((parent, last))
+                if ARTIFACT_DIR_SEGMENTS.contains(&last) || is_test_results_dir(parent) =>
+            {
+                dir = parent
+            }
             None if ARTIFACT_DIR_SEGMENTS.contains(&dir) => return "",
             _ => return dir,
         }
@@ -9464,6 +9552,103 @@ mod mapping_tests {
         );
     }
 
+    fn run_report(file: &str) -> String {
+        format!(
+            r#"<coverage><packages><package><classes><class name="x" filename="{file}"><lines><line number="1" hits="1"/></lines></class></classes></package></packages></coverage>"#
+        )
+    }
+
+    /// The command suggested for .NET writes its report under a run id that is
+    /// new every time, one level below where reports were looked for.
+    #[test]
+    fn dotnet_reports_are_found_under_their_run_id() {
+        let repo = git_repo();
+        for (path, text) in [
+            ("App.sln", String::new()),
+            ("App/App.csproj", "<Project/>".into()),
+            ("App/App.cs", lines(2)),
+            ("Program.cs", lines(2)),
+            (
+                "App/TestResults/3f2504e0-run/coverage.cobertura.xml",
+                run_report("App.cs"),
+            ),
+            (
+                "TestResults/9c1d77aa-run/coverage.cobertura.xml",
+                run_report("Program.cs"),
+            ),
+            // A run's attachments, which are no reports and hide none.
+            (
+                "App/TestResults/3f2504e0-run/In/host/coverage.cobertura.xml",
+                run_report("App.cs"),
+            ),
+        ] {
+            write(repo.path(), path, &text);
+        }
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan");
+        let mut found: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            ["App/App.cs", "Program.cs"],
+            "{:?}",
+            report.artifacts
+        );
+        assert_eq!(report.artifacts.len(), 2, "{:?}", report.artifacts);
+        assert!(!report.truncated, "{:?}", report.limit_notices);
+        assert!(report.families.iter().all(|f| f.found));
+    }
+
+    /// Runs pile up: the newest is read first, and dropping any is said.
+    #[test]
+    fn dotnet_runs_are_bounded_newest_first() {
+        let repo = git_repo();
+        let results = repo.path().join(TEST_RESULTS_DIR);
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(10_000);
+        for age in 0..=MAX_DIR_ENTRIES as u64 {
+            let rel = format!("{TEST_RESULTS_DIR}/run-{age:03}/{TEST_RUN_REPORT}");
+            write(repo.path(), &rel, "<coverage/>");
+            std::fs::File::options()
+                .write(true)
+                .open(repo.path().join(&rel))
+                .unwrap()
+                .set_modified(base - std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+        let (reports, capped) = test_run_reports(&results);
+        assert!(capped);
+        assert_eq!(reports.len(), MAX_DIR_ENTRIES);
+        assert_eq!(reports[0], format!("run-000/{TEST_RUN_REPORT}"));
+        assert_eq!(
+            reports.last(),
+            Some(&format!("run-063/{TEST_RUN_REPORT}")),
+            "the oldest run is the one left out"
+        );
+    }
+
+    /// The next run is a new directory, so nothing already known changes when
+    /// it lands: the folder above it has to be looked at.
+    #[test]
+    fn a_new_dotnet_run_makes_the_known_reports_out_of_date() {
+        let repo = git_repo();
+        let first = format!("{TEST_RESULTS_DIR}/run-a/{TEST_RUN_REPORT}");
+        write(repo.path(), &first, "<coverage/>");
+        let candidates = [Candidate {
+            rel: first,
+            format: CoverageFormat::Cobertura,
+            family: "dotnet".to_string(),
+        }];
+        let probed = BTreeSet::from([TEST_RESULTS_DIR.to_string()]);
+        let known = ArtifactLocations::new(repo.path(), &candidates, probed);
+        assert_eq!(known.dirs().collect::<Vec<_>>(), [TEST_RESULTS_DIR]);
+        assert!(known.still_current(repo.path()));
+        write(
+            repo.path(),
+            &format!("{TEST_RESULTS_DIR}/run-b/{TEST_RUN_REPORT}"),
+            "<coverage/>",
+        );
+        assert!(!known.still_current(repo.path()));
+    }
+
     /// Every file opened ran a version probe of each toolchain the repository
     /// uses, and the file view showed none of the answers.
     #[test]
@@ -9607,6 +9792,11 @@ mod mapping_tests {
         assert_eq!(module_dir_of("crates/x/lcov.info"), "crates/x");
         assert_eq!(module_dir_of("target/site/jacoco/jacoco.xml"), "");
         assert_eq!(module_dir_of("coverage/lcov.info"), "");
+        assert_eq!(
+            module_dir_of("tests/App/TestResults/1f2e/coverage.cobertura.xml"),
+            "tests/App"
+        );
+        assert_eq!(module_dir_of("TestResults/1f2e/coverage.cobertura.xml"), "");
     }
 
     #[test]
