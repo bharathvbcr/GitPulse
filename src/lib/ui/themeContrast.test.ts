@@ -244,6 +244,23 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
         }
       });
 
+      it.each(names)("keeps %s at 4.5:1 on a changed word, whose tint lies over its row's", (name) => {
+        const viewer = readFileSync(new URL("../components/DiffViewer.svelte", import.meta.url), "utf8");
+        const colour = syntaxColour(name);
+        // The rows sit on the page ground, not on a panel.
+        expect(viewer).toMatch(/bind:this=\{rootEl\} class="[^"]*\bbg-background\b/);
+        for (const [role, type] of [["ok", "add"], ["danger", "del"]] as const) {
+          const word = viewer.match(new RegExp(`'([^']*\\bbg-${role}/(\\d+) font-semibold[^']*)'`));
+          const row = viewer.match(new RegExp(`line\\.type === "${type}"\\s*\\? "bg-${role}/(\\d+)"`));
+          if (!word || !row) throw new Error(`no ${type} word or row tint in DiffViewer.svelte`);
+          // The fill alone is too faint to find a word by.
+          expect(word[1]).toContain(`underline decoration-${role}`);
+          const fill = triplet(theme, `c-${role}`);
+          const bg = over(fill, over(fill, triplet(theme, "c-bg"), Number(row[1]) / 100), Number(word[2]) / 100);
+          expect(contrastRatio(colour, bg), `${name} on a changed ${type} word`).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+      });
+
       it("resolves every colour class tokenClass returns to a defined role", () => {
         const types = [
           "keyword", "type", "string", "comment", "number", "function", "operator", "tag", "attribute",

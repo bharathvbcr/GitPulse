@@ -3989,13 +3989,16 @@
   <!-- `gp-diff-text` is what makes the code selectable and what
        `onLinePointerDown` looks for to tell a text drag from a line-range
        drag. Both layouts render through this one snippet, so the marker
-       cannot be present on some rows and missing on others. -->
+       cannot be present on some rows and missing on others.
+       A changed word is marked by its underline and weight. Its fill is kept
+       to 8% because it lies over the row's own tint: more would drop the
+       syntax colours below 4.5:1 (themeContrast.test.ts measures it). -->
   <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
     >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
         class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
           ? line.type === 'del'
-            ? 'rounded-sm bg-danger/35 font-semibold'
-            : 'rounded-sm bg-ok/35 font-semibold'
+            ? 'rounded-sm bg-danger/8 font-semibold underline decoration-danger decoration-2 underline-offset-2'
+            : 'rounded-sm bg-ok/8 font-semibold underline decoration-ok decoration-2 underline-offset-2'
           : ''} {span.match
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'
