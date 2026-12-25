@@ -40,4 +40,4 @@ An app without a graph on its first screen stays **?** for the graph row. A time
 
 ## Changes since the first run
 
-- **2026-12-25:** each round now waits a different time before it changes the file. lazygit checks for changes every 10 seconds, and the first run always met it at the same point of that cycle. How a result becomes a cell did not change.
+- **2026-12-25:** each round now waits a different time before it changes the file. lazygit checks for changes every 10 seconds, and the first run always met it at the same point of that cycle. The quiet picture the change is compared with is taken after that wait. How a result becomes a cell did not change.

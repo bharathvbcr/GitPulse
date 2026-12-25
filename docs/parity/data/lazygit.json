@@ -372,7 +372,7 @@
     },
     "perf.status": {
       "status": "partial",
-      "note": "Looks for changes every 10 seconds by default, so the wait depends on the moment: 1.6 to 9.3 s on ripgrep, and 3.7 s on both Babel and Linux at one fixed moment.",
+      "note": "Looks for changes every 10 seconds by default, so the wait depends on the moment: 1.6 to 9.4 s on ripgrep, and 3.7 s on both Babel and Linux at one fixed moment.",
       "sources": [
         "run-linux",
         "run-linux-status"
