@@ -7370,6 +7370,18 @@ fn plan_batches_from_report(
         }
     }
 
+    // A plan that names none of these commits ordered nothing: what follows
+    // is plain FIFO, and is reported as that.
+    if assigned.is_empty() {
+        return fifo_fallback(
+            remaining,
+            Some(
+                "merge-queue plan named none of the queued commits; falling back to FIFO order"
+                    .to_string(),
+            ),
+        );
+    }
+
     // Any remaining indices not covered by the plan (e.g., invalid OIDs or targets past max_targets)
     // are appended in original FIFO order so no lane is ever dropped.
     let tail: Vec<usize> = remaining
@@ -16738,6 +16750,59 @@ qa = "require_full_suite"
                 .as_deref()
                 .is_some_and(|r| r.contains("missing from compatible_batches")),
             "expected missing-callee diagnostic, got: {:?}",
+            planned.degraded_reason
+        );
+    }
+
+    #[test]
+    fn plan_batches_from_report_says_fifo_when_the_plan_names_none_of_the_lanes() {
+        let first_oid = "1111111111111111111111111111111111111111".to_string();
+        let second_oid = "2222222222222222222222222222222222222222".to_string();
+
+        let report = devmap_query::MergeQueuePlanReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
+            source_freshness: devmap_query::SourceFreshness::default(),
+            status: "clean".to_string(),
+            verified: true,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            base_head_sha: None,
+            degraded_reason: None,
+            diagnostic_note: None,
+            has_conflicts: Some(false),
+            targets_requested: 2,
+            targets_analyzed: 2,
+            truncated: false,
+            targets: vec![],
+            recommended_order: vec!["3".repeat(40)],
+            conflict_matrix: vec![],
+            advisory_links: vec![],
+            compatible_batches: vec![devmap_query::CompatibleBatch {
+                batch_index: 0,
+                targets: vec!["3".repeat(40)],
+                max_risk_score: 50,
+                total_risk_score: 50,
+            }],
+        };
+
+        let mut oid_to_indices = HashMap::new();
+        oid_to_indices.insert(first_oid, vec![0]);
+        oid_to_indices.insert(second_oid, vec![1]);
+
+        let planned = plan_batches_from_report(&[0, 1], oid_to_indices, report);
+        assert!(
+            !planned.plan_applied,
+            "a plan for other commits ordered nothing"
+        );
+        assert_eq!(planned.groups, vec![vec![0, 1]]);
+        assert!(planned.batch_indices.is_empty());
+        assert!(
+            planned
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("named none of the queued commits")),
+            "the reason is reported, got: {:?}",
             planned.degraded_reason
         );
     }

@@ -755,7 +755,98 @@ impl Drop for Registration {
 /// Deliberately not taken by the Windows tree kill: `force_kill` runs during
 /// teardown, where queueing behind a spawn is the one thing it must not do,
 /// and Windows inherits by explicit handle list rather than by table copy.
-static CHILD_CREATION: Mutex<()> = Mutex::new(());
+static CHILD_CREATION: CreationLock = CreationLock::new();
+
+/// The lock behind [`CHILD_CREATION`]: a mutex whose hold a waiter may take
+/// over once the holder's child exists.
+///
+/// `Command::spawn` returns only when the child has reached exec. A child of
+/// the background band enters that band before it execs, so on a busy Mac it
+/// can sit there for a long time with no processor, and a plain mutex would
+/// keep every other process creation in the app waiting for it, a person's
+/// click included. What the lock guards is over long before that: the parent's
+/// pipes are close-on-exec before the fork, and the fork is the copy of the
+/// descriptor table. So [`spawn_banded`] lets its child say "forked" and a
+/// waiter that reads it goes ahead.
+struct CreationLock {
+    hold: Mutex<Hold>,
+    released: std::sync::Condvar,
+}
+
+/// Who holds [`CreationLock`].
+struct Hold {
+    /// Counts holds, so a holder whose hold was taken over does not release
+    /// its successor's.
+    turn: u64,
+    held: bool,
+    /// The holder is creating a banded child, which reports its fork here.
+    forked: Option<&'static AtomicBool>,
+}
+
+/// How often a waiter looks whether a banded holder's child has forked. A
+/// forked child cannot signal a condition variable, only store a flag. Short
+/// next to a fork, and waited out only while a banded child is being created.
+const FORKED_POLL: Duration = Duration::from_micros(500);
+
+/// One hold of [`CreationLock`]; dropping it releases, unless it was taken over.
+struct CreationGuard<'a> {
+    lock: &'a CreationLock,
+    turn: u64,
+}
+
+impl CreationLock {
+    const fn new() -> Self {
+        Self {
+            hold: Mutex::new(Hold {
+                turn: 0,
+                held: false,
+                forked: None,
+            }),
+            released: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Waits for the lock. `forked` is the flag the holder's child will set
+    /// once it exists, from which moment the hold can be taken over; `None`
+    /// for a hold that lasts until it is dropped.
+    fn acquire(&self, forked: Option<&'static AtomicBool>) -> CreationGuard<'_> {
+        let mut hold = lock(&self.hold);
+        while hold.held {
+            hold = match hold.forked {
+                Some(flag) if flag.load(Ordering::Acquire) => break,
+                Some(_) => {
+                    self.released
+                        .wait_timeout(hold, FORKED_POLL)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .released
+                    .wait(hold)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+        hold.turn += 1;
+        hold.held = true;
+        hold.forked = forked;
+        CreationGuard {
+            lock: self,
+            turn: hold.turn,
+        }
+    }
+}
+
+impl Drop for CreationGuard<'_> {
+    fn drop(&mut self) {
+        let mut hold = lock(&self.lock.hold);
+        if hold.turn == self.turn {
+            hold.held = false;
+            hold.forked = None;
+            drop(hold);
+            self.lock.released.notify_one();
+        }
+    }
+}
 
 /// Creates a process, or a descriptor that is about to be made `FD_CLOEXEC`,
 /// with no other such creation in flight — see [`CHILD_CREATION`] for what
@@ -777,10 +868,81 @@ static CHILD_CREATION: Mutex<()> = Mutex::new(());
 pub fn with_inheritance_lock<T>(body: impl FnOnce() -> T) -> T {
     // A panic under the guard leaves nothing inconsistent behind: what is
     // guarded is an instant in time, not state.
-    let _guard = CHILD_CREATION
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = CHILD_CREATION.acquire(None);
     body()
+}
+
+/// Held for the whole of a banded child's creation, so that there is one at a
+/// time. Two overlapping would cost what [`CHILD_CREATION`] prevents: the
+/// second child, itself waiting for a processor before its exec, would hold a
+/// copy of the first one's pipe ends until it got one. A child outside the
+/// band execs at once, so one created meanwhile holds its copies only until
+/// then. Always taken before [`CHILD_CREATION`].
+#[cfg(any(target_os = "macos", all(test, unix)))]
+static BANDED_CREATION: Mutex<()> = Mutex::new(());
+
+/// The flag a banded child sets once it exists, in memory shared across the
+/// fork. One for the process, because [`BANDED_CREATION`] allows one banded
+/// creation at a time. `None` if the page could not be mapped: the lock is then
+/// held until the child has reached exec, as for any other child.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn forked_flag() -> Option<&'static AtomicBool> {
+    static FLAG: std::sync::OnceLock<Option<&'static AtomicBool>> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        // SAFETY: a fresh anonymous mapping; no memory of ours is involved.
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                std::mem::size_of::<AtomicBool>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if page == libc::MAP_FAILED {
+            log::warn!(
+                target: "procguard",
+                "no shared page for background children, so starting one can hold up other processes: {}",
+                io::Error::last_os_error()
+            );
+            return None;
+        }
+        // SAFETY: the mapping is page-aligned, zeroed (a valid `false`), at
+        // least one byte long and never unmapped.
+        Some(unsafe { &*page.cast::<AtomicBool>() })
+    })
+}
+
+/// [`spawn`] for a child that may wait long between its fork and its exec:
+/// other processes can be created as soon as it exists. `before_exec` runs in
+/// the child, after it has said so, and must be async-signal-safe.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn spawn_banded(
+    cmd: &mut Command,
+    label: &str,
+    ownership: Ownership,
+    before_exec: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+) -> io::Result<(Child, Registration)> {
+    use std::os::unix::process::CommandExt;
+    let _one_at_a_time = lock(&BANDED_CREATION);
+    let forked = forked_flag();
+    if let Some(flag) = forked {
+        flag.store(false, Ordering::Release);
+    }
+    // SAFETY: the closure stores to a mapping that outlives the process image
+    // and calls `before_exec`, async-signal-safe by contract. It allocates
+    // nothing and takes no lock, the only things allowed between `fork` and
+    // `exec`.
+    unsafe {
+        cmd.pre_exec(move || {
+            if let Some(flag) = forked {
+                flag.store(true, Ordering::Release);
+            }
+            before_exec()
+        });
+    }
+    spawn_reporting_fork(cmd, label, ownership, forked)
 }
 
 /// Creating a child from a [`Command`] without registering it: for tests,
@@ -1040,6 +1202,17 @@ pub fn spawn(
     label: &str,
     ownership: Ownership,
 ) -> io::Result<(Child, Registration)> {
+    spawn_reporting_fork(cmd, label, ownership, None)
+}
+
+/// [`spawn`], naming the flag the child will set once it exists, if it does
+/// (`spawn_banded`).
+fn spawn_reporting_fork(
+    cmd: &mut Command,
+    label: &str,
+    ownership: Ownership,
+    forked: Option<&'static AtomicBool>,
+) -> io::Result<(Child, Registration)> {
     if shutting_down() {
         return Err(refused(label));
     }
@@ -1052,11 +1225,12 @@ pub fn spawn(
     // The seam every production child passes through: the one call to
     // `Command::spawn` that `clippy.toml` permits outside `LockedSpawn`.
     #[allow(clippy::disallowed_methods)]
-    let (born, spawned) = with_inheritance_lock(|| {
+    let (born, spawned) = {
+        let _guard = CHILD_CREATION.acquire(forked);
         let before = wall_us();
         let spawned = cmd.spawn();
         ((before, wall_us()), spawned)
-    });
+    };
     // Before the `?`: a spawn that failed must not leave a reused command
     // starting its next child suspended.
     sys::after_spawn(cmd, ownership);
@@ -1124,8 +1298,8 @@ pub fn spawn(
 /// `exec` (`benches/process_spawn.rs` measures it, in interleaved rows). A
 /// command that already carries admission's `fchdir` hook for a directory
 /// others can rename in pays nothing more for that. `fork` pays per VM-map
-/// entry, not per byte, and runs under `std`'s process-wide child-creation
-/// lock, so a foreground spawn waits behind it: about 1 ms per background
+/// entry, not per byte, and a foreground spawn waits behind it (behind the
+/// fork only, not the child's exec: see `CreationLock`): about 1 ms per background
 /// spawn measured here, an estimated ~9 ms at a GUI process's ~8,000 entries
 /// (`benches/adv_w4b_fork_aftermath.rs`). The owner accepted that cost on
 /// 2026-10-29 (ft-b597add5).
@@ -1236,17 +1410,12 @@ fn spawn_with_band_hook(
     ownership: Ownership,
     hook: BandHook,
 ) -> io::Result<(Child, Registration)> {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: the closure calls `hook`, which makes only async-signal-safe
-    // calls and allocates nothing, then builds an `io::Error` from an integer,
-    // which allocates nothing either. It takes no lock and touches no other
-    // state, the only things allowed between `fork` and `exec`.
-    unsafe {
-        cmd.pre_exec(move || {
-            hook().map_err(|errno| io::Error::from_raw_os_error(BAND_ERRNO_TAG | errno))
-        });
-    }
-    spawn(cmd, label, ownership).map_err(explain_band_failure)
+    // `hook` makes only async-signal-safe calls and allocates nothing, and an
+    // `io::Error` built from an integer allocates nothing either.
+    spawn_banded(cmd, label, ownership, move || {
+        hook().map_err(|errno| io::Error::from_raw_os_error(BAND_ERRNO_TAG | errno))
+    })
+    .map_err(explain_band_failure)
 }
 
 /// The band refusal carried inside the `io::Error` of a spawn whose child could
@@ -4333,6 +4502,68 @@ mod tests {
              inheritance lock for {HELD:?}, so it created a process inside \
              someone else's pre-FD_CLOEXEC window"
         );
+    }
+
+    /// A child that has forked but gets no processor to reach its exec (the
+    /// background band on a busy Mac) holds up no other process creation, and
+    /// its own spawn still waits for it and for nobody else's.
+    #[cfg(unix)]
+    #[test]
+    fn a_banded_child_stuck_before_its_exec_holds_up_no_other_spawn() {
+        const STUCK: libc::c_int = 3_000;
+        let (mut go, gone) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let banded = std::thread::spawn(move || {
+            let mut cmd = Command::new("true");
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let ready = std::os::fd::AsRawFd::as_raw_fd(&gone);
+            let started = Instant::now();
+            let (mut child, guard) = spawn_banded(&mut cmd, "stuck", Ownership::Owned, move || {
+                // SAFETY: `write` and `poll` are async-signal-safe, on a
+                // descriptor the parent keeps open past the spawn.
+                unsafe {
+                    libc::write(ready, b"x".as_ptr().cast(), 1);
+                    libc::poll(std::ptr::null_mut(), 0, STUCK);
+                }
+                Ok(())
+            })
+            .expect("the banded spawn");
+            let took = started.elapsed();
+            let _ = guard.reap(|| child.wait());
+            drop(gone);
+            took
+        });
+        io::Read::read_exact(&mut go, &mut [0]).expect("the child is before its exec");
+
+        // Several, so that a hold that was taken over is also handed on.
+        for _ in 0..3 {
+            let mut cmd = Command::new("true");
+            let (mut child, guard) =
+                spawn(&mut cmd, "clicked", Ownership::Owned).expect("spawn beside it");
+            let _ = guard.reap(|| child.wait());
+        }
+        assert!(
+            !banded.is_finished(),
+            "the other spawns waited until the stuck child had reached its exec"
+        );
+        let took = banded.join().expect("banded");
+        assert!(took >= Duration::from_millis(STUCK as u64 / 2), "{took:?}");
+        // The hold that was taken over released nobody else's.
+        with_inheritance_lock(|| ());
+    }
+
+    /// A holder whose hold was taken over must not end its successor's.
+    #[test]
+    fn a_hold_that_was_taken_over_releases_nothing() {
+        static CREATION: CreationLock = CreationLock::new();
+        static FORKED: AtomicBool = AtomicBool::new(true);
+        let first = CREATION.acquire(Some(&FORKED));
+        let second = CREATION.acquire(None);
+        drop(first);
+        assert!(lock(&CREATION.hold).held, "the second hold was released");
+        drop(second);
+        assert!(!lock(&CREATION.hold).held);
     }
 
     /// The same for children nothing registers: every way `LockedSpawn`

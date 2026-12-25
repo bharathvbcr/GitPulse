@@ -738,9 +738,13 @@ fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTarge
     let node_version = node_probe.version().map(str::to_string);
     let npm_version = npm_probe.version().map(str::to_string);
     let npm_cli_present = npm_version.is_some();
-    let cargo_audit_present = !targets.cargo_locks.is_empty() && cargo_audit_available(env);
-    let cargo_deny_present = !targets.deny_configs.is_empty() && cargo_deny_available(env);
-    let cargo_crev_installed = !targets.cargo_locks.is_empty() && cargo_crev_available(env);
+    let cargo_audit_probe =
+        (!targets.cargo_locks.is_empty()).then(|| probe_cargo_audit(env).map(|(_, probe)| probe));
+    let cargo_deny_probe = (!targets.deny_configs.is_empty()).then(|| probe_cargo_deny(env));
+    let cargo_crev_probe = (!targets.cargo_locks.is_empty()).then(|| probe_cargo_crev(env));
+    let cargo_audit_present = matches!(cargo_audit_probe, Some(Ok(_)));
+    let cargo_deny_present = answered(&cargo_deny_probe);
+    let cargo_crev_installed = answered(&cargo_crev_probe);
     // `cargo crev verify` calls `Local::auto_create_or_open`, which writes a
     // new identity under the crev config dir when none exists. Presence means
     // the identity is already there; GitPulse does not create one.
@@ -756,14 +760,24 @@ fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTarge
     }
     // Scanner probes are gated on artifacts: a pure-Node repo never pays for a
     // pip-audit / govulncheck / composer spawn.
-    let pip_audit_present = pip_audit_present(&targets)
-        && tool_version(pip_audit_program(), &["--version"], env).is_some();
-    let govulncheck_present = govulncheck_present(&targets)
-        && tool_version(govulncheck_program(), &["-version"], env).is_some();
-    let composer_present = !targets.composer_locks.is_empty()
-        && tool_version(composer_program(), &["--version"], env).is_some();
-    let bundler_audit_present = !targets.gemfile_locks.is_empty()
-        && tool_version(bundler_audit_program(), &["--version"], env).is_some();
+    let pip_audit_probe = (pip_audit_present(&targets))
+        .then(|| probe_tool_version(pip_audit_program(), &["--version"], env, VERSION_TIMEOUT));
+    let pip_audit_present = answered(&pip_audit_probe);
+    let govulncheck_probe = (govulncheck_present(&targets))
+        .then(|| probe_tool_version(govulncheck_program(), &["-version"], env, VERSION_TIMEOUT));
+    let govulncheck_present = answered(&govulncheck_probe);
+    let composer_probe = (!targets.composer_locks.is_empty())
+        .then(|| probe_tool_version(composer_program(), &["--version"], env, VERSION_TIMEOUT));
+    let composer_present = answered(&composer_probe);
+    let bundler_audit_probe = (!targets.gemfile_locks.is_empty()).then(|| {
+        probe_tool_version(
+            bundler_audit_program(),
+            &["--version"],
+            env,
+            VERSION_TIMEOUT,
+        )
+    });
+    let bundler_audit_present = answered(&bundler_audit_probe);
 
     let needs_bun = manifests
         .iter()
@@ -861,14 +875,23 @@ fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTarge
             }
             "cargo" => cargo_family_note(
                 &files,
-                cargo_audit_present,
-                cargo_deny_present,
-                cargo_crev_installed,
+                &ScannerState::of(
+                    "cargo-audit",
+                    cargo_audit_probe.as_ref().map(|probe| match probe {
+                        Ok(found) | Err(found) => found,
+                    }),
+                ),
+                &ScannerState::of("cargo-deny", cargo_deny_probe.as_ref()),
+                &ScannerState::of("cargo-crev", cargo_crev_probe.as_ref()),
                 cargo_crev_present,
             ),
             "go" => {
                 if govulncheck_present {
                     "Go modules will be checked with govulncheck".into()
+                } else if let Some(why) =
+                    scanner_unanswered("govulncheck", govulncheck_probe.as_ref())
+                {
+                    format!("{why}. These files were not checked")
                 } else {
                     "Install govulncheck (`go install golang.org/x/vuln/cmd/govulncheck@latest`) to scan Go modules".into()
                 }
@@ -877,6 +900,10 @@ fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTarge
                 if pip_audit_present {
                     "Pinned requirements*.txt files will be checked with pip-audit (--no-deps)"
                         .into()
+                } else if let Some(why) =
+                    scanner_unanswered("pip-audit", pip_audit_probe.as_ref())
+                {
+                    format!("{why}. These files were not checked")
                 } else {
                     "Install pip-audit (`pipx install pip-audit`) to scan pinned requirements files"
                         .into()
@@ -885,6 +912,10 @@ fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTarge
             "php" => {
                 if composer_present {
                     "composer.lock will be checked with composer audit --locked".into()
+                } else if let Some(why) =
+                    scanner_unanswered("composer", composer_probe.as_ref())
+                {
+                    format!("{why}. These files were not checked")
                 } else {
                     "Install Composer 2.4+ to run `composer audit` against composer.lock".into()
                 }
@@ -892,6 +923,10 @@ fn local_scan(repo: &Path, env: &ScanEnv) -> Result<(DepsHealthReport, ScanTarge
             "ruby" => {
                 if bundler_audit_present {
                     "Gemfile.lock will be checked with bundler-audit".into()
+                } else if let Some(why) =
+                    scanner_unanswered("bundler-audit", bundler_audit_probe.as_ref())
+                {
+                    format!("{why}. These files were not checked")
                 } else {
                     "Install bundler-audit (`gem install bundler-audit`) to scan Gemfile.lock"
                         .into()
@@ -1447,11 +1482,54 @@ fn enrich_cargo(
     ran
 }
 
+/// What a version probe says about a scanner, as far as advice goes: whether it
+/// ran, and if it did not, why that does not mean it is missing.
+struct ScannerState {
+    present: bool,
+    unanswered: Option<String>,
+}
+
+impl ScannerState {
+    fn of(program: &str, probe: Option<&ToolProbe>) -> Self {
+        Self {
+            present: probe.is_some_and(|probe| probe.version().is_some()),
+            unanswered: scanner_unanswered(program, probe),
+        }
+    }
+
+    /// Why this scanner's check did not run: `install` only when it is missing.
+    fn why_not(&self, install: &str) -> String {
+        self.unanswered
+            .clone()
+            .unwrap_or_else(|| install.to_string())
+    }
+}
+
+/// Whether a scanner was looked for and is there.
+fn answered(probe: &Option<ToolProbe>) -> bool {
+    probe
+        .as_ref()
+        .is_some_and(|probe| probe.version().is_some())
+}
+
+/// Why a scanner that gave no version may still be installed, or `None` when
+/// it is there, missing, or was not looked for. On a busy machine a probe can
+/// time out or be refused, and advice to install what is there helps nobody.
+fn scanner_unanswered(program: &str, probe: Option<&ToolProbe>) -> Option<String> {
+    match probe? {
+        ToolProbe::Present(_) | ToolProbe::NotFound(_) => None,
+        ToolProbe::FoundButFailed(detail) => Some(format!(
+            "{program} was found but could not be run: {detail}"
+        )),
+        ToolProbe::NotRun(detail) => Some(format!("{program} could not be checked: {detail}")),
+    }
+}
+
 fn cargo_family_note(
     files: &[String],
-    audit: bool,
-    deny: bool,
-    crev_installed: bool,
+    audit: &ScannerState,
+    deny: &ScannerState,
+    crev: &ScannerState,
     crev_ready: bool,
 ) -> String {
     let has = |name: &str| {
@@ -1465,17 +1543,17 @@ fn cargo_family_note(
     let has_lock = has("Cargo.lock");
     let has_deny = has("deny.toml");
     if !has_lock && !has_deny {
-        return if audit {
+        return if audit.present {
             "Cargo.lock files will be checked with cargo audit".into()
         } else {
-            "Install cargo-audit (`cargo install cargo-audit`) to scan Rust crates".into()
+            audit.why_not("Install cargo-audit (`cargo install cargo-audit`) to scan Rust crates")
         };
     }
     let mut checks = Vec::new();
-    if has_lock && audit {
+    if has_lock && audit.present {
         checks.push("cargo audit");
     }
-    if has_deny && deny {
+    if has_deny && deny.present {
         checks.push("cargo deny");
     }
     if has_lock && crev_ready {
@@ -1486,20 +1564,24 @@ fn cargo_family_note(
     } else {
         format!("Rust supply chain checks: {}", checks.join(", "))
     };
-    if has_lock && !audit {
-        note.push_str(". Install cargo-audit (`cargo install cargo-audit`) to scan advisories");
+    let mut add = |sentence: String| {
+        note.push_str(". ");
+        note.push_str(&sentence);
+    };
+    if has_lock && !audit.present {
+        add(audit.why_not("Install cargo-audit (`cargo install cargo-audit`) to scan advisories"));
     }
-    if has_deny && !deny {
-        note.push_str(
-            ". Install cargo-deny (`cargo install --locked cargo-deny`) to enforce deny.toml",
-        );
+    if has_deny && !deny.present {
+        add(deny.why_not(
+            "Install cargo-deny (`cargo install --locked cargo-deny`) to enforce deny.toml",
+        ));
     }
-    if has_lock && crev_installed && !crev_ready {
-        note.push_str(
-            ". cargo-crev is installed but has no local identity, so reviews were not checked",
+    if has_lock && crev.present && !crev_ready {
+        add(
+            "cargo-crev is installed but has no local identity, so reviews were not checked".into(),
         );
-    } else if has_lock && !crev_installed {
-        note.push_str(". Install cargo-crev (`cargo install cargo-crev`) to check review trust");
+    } else if has_lock && !crev.present {
+        add(crev.why_not("Install cargo-crev (`cargo install cargo-crev`) to check review trust"));
     }
     note.push_str(
         ". Release binaries are scanned with `cargo audit bin` when cargo-auditable embedded them",
@@ -2850,14 +2932,6 @@ fn probe_tool_version(program: &str, args: &[&str], env: &ScanEnv, timeout: Dura
     classify_tool_probe(program, result)
 }
 
-/// First version line a probe reported, if any. Thin wrapper kept so the
-/// presence flags below stay one-liners; diagnostics use [`ToolProbe`].
-fn tool_version(program: &str, args: &[&str], env: &ScanEnv) -> Option<String> {
-    probe_tool_version(program, args, env, VERSION_TIMEOUT)
-        .version()
-        .map(str::to_string)
-}
-
 /// Message for the `npm_missing` issue — honest about WHICH failure occurred.
 ///
 /// The frontend keys off severity `warning` + code `npm_missing`; only the
@@ -3239,62 +3313,61 @@ fn capture_scanner_command(
 /// `cargo`, so the aliasable spelling is only a fallback for a host that
 /// somehow has the subcommand without it.
 fn cargo_audit_program(env: &ScanEnv) -> Option<&'static str> {
-    ["cargo-audit", "cargo"].into_iter().find(|program| {
-        capture_scanner_command(
-            env,
-            program,
-            &["audit", "--version"],
-            None,
-            VERSION_TIMEOUT,
-            &[("CARGO_TERM_COLOR", "never")],
-        )
-        .map(|o| o.success)
-        .unwrap_or(false)
-    })
+    probe_cargo_audit(env).ok().map(|(program, _)| program)
 }
 
-fn cargo_audit_available(env: &ScanEnv) -> bool {
-    cargo_audit_program(env).is_some()
+/// [`cargo_audit_program`] with what its probe said, or, when neither spelling
+/// answered, why.
+fn probe_cargo_audit(env: &ScanEnv) -> Result<(&'static str, ToolProbe), ToolProbe> {
+    let direct = probe_cargo_tool("cargo-audit", &["audit", "--version"], env);
+    if direct.version().is_some() {
+        return Ok(("cargo-audit", direct));
+    }
+    match probe_cargo_tool("cargo", &["audit", "--version"], env) {
+        // `cargo` exits non-zero for a subcommand nobody installed, so that
+        // answer is about cargo-audit's own absence.
+        ToolProbe::FoundButFailed(detail) if !is_timed_out(&detail) => Err(direct),
+        found if found.version().is_some() => Ok(("cargo", found)),
+        unanswered if matches!(direct, ToolProbe::NotFound(_)) => Err(unanswered),
+        _ => Err(direct),
+    }
+}
+
+/// Probes a cargo tool. Its exit status is the answer: `cargo-crev` has no
+/// version to print.
+fn probe_cargo_tool(program: &str, args: &[&str], env: &ScanEnv) -> ToolProbe {
+    let result = capture_scanner_command(
+        env,
+        program,
+        args,
+        None,
+        VERSION_TIMEOUT,
+        &[("CARGO_TERM_COLOR", "never")],
+    );
+    match result {
+        Ok(out) if out.success => ToolProbe::Present(program.to_string()),
+        result => classify_tool_probe(program, result),
+    }
 }
 
 /// Direct `cargo-deny` only. `cargo deny` would honor `[alias] deny` in the
 /// checkout and could build or run repository code.
 fn cargo_deny_program(env: &ScanEnv) -> Option<&'static str> {
-    let ok = capture_scanner_command(
-        env,
-        "cargo-deny",
-        &["--version"],
-        None,
-        VERSION_TIMEOUT,
-        &[("CARGO_TERM_COLOR", "never")],
-    )
-    .map(|out| out.success)
-    .unwrap_or(false);
-    ok.then_some("cargo-deny")
+    probe_cargo_deny(env).version().map(|_| "cargo-deny")
 }
 
-fn cargo_deny_available(env: &ScanEnv) -> bool {
-    cargo_deny_program(env).is_some()
+fn probe_cargo_deny(env: &ScanEnv) -> ToolProbe {
+    probe_cargo_tool("cargo-deny", &["--version"], env)
 }
 
 /// Direct `cargo-crev` only, for the same alias reason as cargo-deny.
 /// `--help` is the probe: this binary does not advertise a root `--version`.
 fn cargo_crev_program(env: &ScanEnv) -> Option<&'static str> {
-    let ok = capture_scanner_command(
-        env,
-        "cargo-crev",
-        &["crev", "--help"],
-        None,
-        VERSION_TIMEOUT,
-        &[("CARGO_TERM_COLOR", "never")],
-    )
-    .map(|out| out.success)
-    .unwrap_or(false);
-    ok.then_some("cargo-crev")
+    probe_cargo_crev(env).version().map(|_| "cargo-crev")
 }
 
-fn cargo_crev_available(env: &ScanEnv) -> bool {
-    cargo_crev_program(env).is_some()
+fn probe_cargo_crev(env: &ScanEnv) -> ToolProbe {
+    probe_cargo_tool("cargo-crev", &["crev", "--help"], env)
 }
 
 /// `directories::ProjectDirs` for the `crev` application, which is where
@@ -7183,6 +7256,89 @@ mod tests {
             seen.contains("GOTOOLCHAIN=local"),
             "the module's own toolchain line still decides what runs: {seen}"
         );
+    }
+
+    /// A scanner that is there but does not answer its version probe is not
+    /// reported as missing: the note says what happened, never "install it".
+    #[cfg(unix)]
+    #[test]
+    fn a_scanner_that_does_not_answer_is_not_called_missing() {
+        let repo = git_repo();
+        write(repo.path(), "go.mod", "module demo\n\ngo 1.26.4\n");
+        write(repo.path(), "Cargo.lock", "version = 4\n");
+        git_add(repo.path(), "go.mod");
+        git_add(repo.path(), "Cargo.lock");
+
+        let stubs = TempDir::new().unwrap();
+        for name in ["govulncheck", "cargo-audit"] {
+            write_exec(
+                stubs.path(),
+                name,
+                "#!/bin/sh\necho 'the database is locked' >&2\nexit 3\n",
+            );
+        }
+        // `cargo` with no `audit` installed, which says nothing about a
+        // `cargo-audit` that is there.
+        write_exec(
+            stubs.path(),
+            "cargo",
+            "#!/bin/sh\necho 'error: no such command: `audit`' >&2\nexit 101\n",
+        );
+        let path_var =
+            std::env::join_paths([stubs.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        let env = ScanEnv::from_options(&ScanOptions {
+            run_cli: true,
+            path_var: Some(path_var),
+            home: Some(stubs.path().into()),
+        });
+        let (report, _) = local_scan(repo.path(), &env).expect("scan");
+        let note = |family: &str| {
+            report
+                .ecosystems
+                .iter()
+                .find(|hint| hint.family == family)
+                .map(|hint| hint.note.clone())
+                .expect(family)
+        };
+        for (family, program) in [("go", "govulncheck"), ("cargo", "cargo-audit")] {
+            let note = note(family);
+            assert!(
+                note.contains(&format!("{program} was found but could not be run"))
+                    && note.contains("the database is locked"),
+                "{note}"
+            );
+            assert!(!note.contains(&format!("Install {program}")), "{note}");
+        }
+        assert!(!report.govulncheck_present && !report.cargo_audit_present);
+        // One that is not there still gets the advice.
+        assert!(
+            note("cargo").contains("Install cargo-crev"),
+            "{}",
+            note("cargo")
+        );
+    }
+
+    #[test]
+    fn install_advice_is_only_for_a_scanner_that_is_missing() {
+        let note = |probe: ToolProbe| {
+            let state = ScannerState::of("cargo-audit", Some(&probe));
+            let absent = ScannerState::of("other", None);
+            cargo_family_note(&["Cargo.lock".into()], &state, &absent, &absent, false)
+        };
+        let missing = note(ToolProbe::NotFound("no such file".into()));
+        assert!(missing.contains("Install cargo-audit"), "{missing}");
+        let busy = note(ToolProbe::NotRun("deferred: the machine is busy".into()));
+        assert!(
+            busy.contains("cargo-audit could not be checked: deferred"),
+            "{busy}"
+        );
+        let slow = note(ToolProbe::FoundButFailed(
+            "cargo-audit timed out after 5s".into(),
+        ));
+        assert!(slow.contains("timed out after 5s"), "{slow}");
+        for text in [busy, slow] {
+            assert!(!text.contains("Install cargo-audit"), "{text}");
+        }
     }
 
     /// A module no go.work in the checkout lists is scanned with `GOWORK=off`.
