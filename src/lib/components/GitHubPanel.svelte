@@ -61,7 +61,7 @@
   import ReleasePublish from "./ReleasePublish.svelte";
   import RunFailureDetail from "./github/RunFailureDetail.svelte";
   import { freshnessStore } from "../provenance/store";
-  import { prHeadFreshness, prRevisions } from "../provenance/pullRequests";
+  import { FORK_CHIP_TITLE, isForkPr, prHeadFreshness, prHeadLabel, prRevisions } from "../provenance/pullRequests";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { harnessStore, verdictLabel, type Guarded } from "../stores/harnessStore";
   import type {
@@ -1856,9 +1856,12 @@
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
+                        {#if isForkPr(pr)}
+                          <span class="gp-chip" data-tone="warn" title={FORK_CHIP_TITLE}>fork</span>
+                        {/if}
                       </div>
                       <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
+                        {prHeadLabel(pr)} → {pr.base_ref}
                         <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
                         <span class="ml-2" title="{prState === "open" ? "Open for" : "Opened"} {formatAge(openHours(pr, velocityNow))}{prState === "open" ? "" : " ago"}">
                           {prState === "open" ? "open" : "opened"} {formatAge(openHours(pr, velocityNow))}{prState === "open" ? "" : " ago"}

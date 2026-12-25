@@ -414,6 +414,11 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  /** True when the head branch lives in a fork: `head_ref` then names a
+   *  branch of the contributor's repository, not of this one. */
+  is_cross_repository?: boolean;
+  /** Login of the head repository's owner; empty when gh did not report it. */
+  head_owner?: string;
   /** Individual Check Runs and Status Contexts from `statusCheckRollup`. */
   checks?: PullRequestCheckRun[];
 }

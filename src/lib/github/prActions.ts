@@ -4,6 +4,7 @@
 import type { PrAction, PrReviewComment, PrReviewCommentSide, PullRequestDetail } from "./types";
 import type { ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 import { shortHash } from "../format";
+import { isForkPr, prHeadLabel } from "../provenance/pullRequests";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
 import { askConfirm } from "../stores/modalStore";
@@ -292,12 +293,14 @@ export function describePrAction(
     case "merge": {
       const pr = context.pr;
       const lines = [
-        `Merge #${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
+        `Merge #${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${prHeadLabel(pr)} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
         `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes gh refuse rather than merge commits not shown here.`,
       ];
       if (action.delete_branch) {
         lines.push(
-          `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`,
+          pr && isForkPr(pr)
+            ? `The branch ${prHeadLabel(pr)} is in a fork, so it is not deleted.`
+            : `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`,
         );
       }
       lines.push(`${published} A merge cannot be undone from here.`);
@@ -394,7 +397,7 @@ export function describePrAction(
         title: "Close Pull Request",
         message: [
           `Close ${subject} without merging it?`,
-          `The branch${context.pr ? ` ${context.pr.head_ref}` : ""} is kept, and the pull request can be reopened.`,
+          `The branch${context.pr ? ` ${prHeadLabel(context.pr)}` : ""} is kept, and the pull request can be reopened.`,
           published,
         ].join("\n\n"),
         confirmLabel: "Close Pull Request",
@@ -412,7 +415,7 @@ export function describePrAction(
     }
     case "update_branch": {
       const pr = context.pr;
-      const head = pr ? pr.head_ref : `the branch of #${action.number}`;
+      const head = pr ? prHeadLabel(pr) : `the branch of #${action.number}`;
       const base = pr ? pr.base_ref : "its base branch";
       return {
         title: action.rebase ? "Rebase Pull Request Branch" : "Update Pull Request Branch",

@@ -3755,6 +3755,13 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// The head branch lives in a fork. `head_ref` then names a branch of the
+    /// contributor's repository, not the same-named one here.
+    #[serde(default)]
+    pub is_cross_repository: bool,
+    /// Login of the head repository's owner; empty when gh did not say.
+    #[serde(default)]
+    pub head_owner: String,
     /// Individual Check Runs and Status Contexts from `statusCheckRollup`.
     #[serde(default)]
     pub checks: Vec<PullRequestCheckRun>,
@@ -3795,6 +3802,10 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(rename = "isCrossRepository", default)]
+    is_cross_repository: bool,
+    #[serde(rename = "headRepositoryOwner", default)]
+    head_repository_owner: Option<GhOwner>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -3806,7 +3817,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,isCrossRepository,headRepositoryOwner",
     ]
 }
 
@@ -3848,6 +3859,11 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        is_cross_repository: pr.is_cross_repository,
+        head_owner: pr
+            .head_repository_owner
+            .map(|owner| owner.login)
+            .unwrap_or_default(),
         checks: parse_check_runs(&pr.status_check_rollup),
     })
 }
@@ -8319,7 +8335,31 @@ mod tests {
             PR_BODY_DISPLAY_BYTES - 1,
             "cut before the 2-byte é"
         );
+        assert!(!detail.is_cross_repository);
+        assert_eq!(detail.head_owner, "");
         assert!(parse_pr_view(b"not json").is_err());
+    }
+
+    /// A fork's `main` must not read as this repository's `main`.
+    #[test]
+    fn parse_pr_view_says_whose_branch_a_fork_offers() {
+        for (owner, expected) in [
+            (
+                serde_json::json!({ "id": "X", "login": "contrib" }),
+                "contrib",
+            ),
+            // The fork was deleted.
+            (Value::Null, ""),
+        ] {
+            let json = serde_json::json!({
+                "number": 6, "title": "T", "state": "OPEN", "url": "https://github.com/acme/gitpulse/pull/6",
+                "headRefName": "main", "baseRefName": "main",
+                "isCrossRepository": true, "headRepositoryOwner": owner,
+            });
+            let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+            assert!(detail.is_cross_repository);
+            assert_eq!(detail.head_owner, expected);
+        }
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.

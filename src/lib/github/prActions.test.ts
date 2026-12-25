@@ -77,6 +77,16 @@ describe("describePrAction", () => {
     expect(confirmation.message).toContain("cannot be undone");
   });
 
+  it("names a fork's branch with its owner, and does not promise to delete it", () => {
+    const fork = { ...pr, head_ref: "main", is_cross_repository: true, head_owner: "contributor" };
+    const merge = { kind: "merge", number: 7, method: "squash", delete_branch: true, head_oid: pr.head_oid } as const;
+    const message = describePrAction(merge, "acme/gitpulse", { pr: fork }).message;
+    expect(message).toContain("from contributor:main into main as one squashed commit?");
+    expect(message).toContain("The branch contributor:main is in a fork, so it is not deleted.");
+    expect(message).not.toContain("deleted on GitHub and locally");
+    expect(describePrAction({ kind: "close", number: 7 }, "acme/gitpulse", { pr: fork }).message).toContain("contributor:main is kept");
+  });
+
   it("states that creating never pushes, and quotes a review's text", () => {
     const create = describePrAction(
       { kind: "create", title: " Add search ", body: "", base: "main", draft: true },

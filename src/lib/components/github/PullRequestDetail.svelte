@@ -54,6 +54,7 @@
     PullRequestTimelinePage,
   } from "../../github/types";
   import { shortHash } from "../../format";
+  import { FORK_CHIP_TITLE, isForkPr, prHeadLabel } from "../../provenance/pullRequests";
   import MarkdownBody from "../MarkdownBody.svelte";
   import type { MarkdownCheckboxToggleEvent } from "../../files/markdownLinks";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
@@ -774,7 +775,7 @@
     if (!detail || addingTask) return;
     addingTask = true;
     actionError = null;
-    const target = { number, title: detail.title, url: detail.url, headRef: detail.head_ref, headOid: detail.head_oid };
+    const target = { number, title: detail.title, url: detail.url, headRef: prHeadLabel(detail), headOid: detail.head_oid };
     try {
       const { created } = await addPullRequestTask(repoPath, target, subject);
       toastStore.add({
@@ -806,12 +807,12 @@
 
   function checkMessage(check: PullRequestCheckRun, logs: CheckRunLogsReport | undefined): string {
     if (!detail) return "";
-    return failedCheckMessage({ check, logs, pr: { number, title: detail.title }, branch: detail.head_ref, headOid: detail.head_oid });
+    return failedCheckMessage({ check, logs, pr: { number, title: detail.title }, branch: prHeadLabel(detail), headOid: detail.head_oid });
   }
 
   const threadsMessage = $derived(
     detail && threads
-      ? reviewThreadsMessage({ number, title: detail.title, headRef: detail.head_ref, headOid: detail.head_oid }, threads.threads, threads.truncated)
+      ? reviewThreadsMessage({ number, title: detail.title, headRef: prHeadLabel(detail), headOid: detail.head_oid }, threads.threads, threads.truncated)
       : "",
   );
 
@@ -1100,7 +1101,8 @@
   {:else}
     <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta text-textMuted font-mono">
       <span>by {detail.author || "unknown"}</span>
-      <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
+      <span>{prHeadLabel(detail)} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
+      {#if isForkPr(detail)}<span class="gp-chip" data-tone="warn" title={FORK_CHIP_TITLE}>fork</span>{/if}
       <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
       <span>CI {detail.ci_status}</span>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
@@ -1941,8 +1943,8 @@
         {:else}
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "ready", number, undo: true }, `Converted #${number} to a draft.`)}>Convert to draft…</button>
         {/if}
-        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Merge {detail.base_ref} into {detail.head_ref} on GitHub" onclick={() => void run({ kind: "update_branch", number }, `Updated the branch of #${number}.`)}>Update branch…</button>
-        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Rebase {detail.head_ref} onto {detail.base_ref} on GitHub" onclick={() => void run({ kind: "update_branch", number, rebase: true }, `Rebased the branch of #${number}.`)}>Rebase branch…</button>
+        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Merge {detail.base_ref} into {prHeadLabel(detail)} on GitHub" onclick={() => void run({ kind: "update_branch", number }, `Updated the branch of #${number}.`)}>Update branch…</button>
+        <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Rebase {prHeadLabel(detail)} onto {detail.base_ref} on GitHub" onclick={() => void run({ kind: "update_branch", number, rebase: true }, `Rebased the branch of #${number}.`)}>Rebase branch…</button>
         <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "close", number }, `Closed #${number}.`)}>Close…</button>
       </div>
     {:else if detail.state === "CLOSED"}

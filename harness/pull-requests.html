@@ -29,6 +29,7 @@
         number, title: number === 7 ? "Add search" : `PR ${number}`, state: number === 9 ? "CLOSED" : "OPEN",
         url: `https://github.com/acme/gitpulse/pull/${number}`, is_draft: number === 8, author: "ada",
         head_ref: "feat/search", base_ref: "main", head_oid: HEAD,
+        is_cross_repository: number === 10, head_owner: number === 10 ? "contributor" : "acme",
         body: number === 8 ? LONG_BODY : number === 9 ? "" : number === 10 ? pr10Body : "Adds repository search.",
         body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
@@ -372,6 +373,11 @@
           button(pane(10), "Try again").click();
           await until(() => pane(10).textContent.includes("by ada"));
           check("and Try again reads it again and draws it", () => !pane(10).textContent.includes("Couldn't load"));
+          check("a fork's branch is named with its owner and marked", () =>
+            pane(10).textContent.includes("contributor:feat/search → main") && !!button(pane(10), "Close…") &&
+            [...pane(10).querySelectorAll(".gp-chip")].some(chip => chip.textContent.trim() === "fork"));
+          check("and a branch of this repository is not", () =>
+            open.textContent.includes("feat/search → main") && !open.textContent.includes("acme:feat/search"));
 
           // --- review --------------------------------------------------------
           button(open, "Approve…").click();

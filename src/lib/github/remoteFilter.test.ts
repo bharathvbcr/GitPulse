@@ -126,6 +126,8 @@ describe("filterPullRequests", () => {
     expect(filterPullRequests(rows, "all", "fix-login")).toHaveLength(1);
     expect(filterPullRequests(rows, "all", "main")).toHaveLength(2);
     expect(prSearchText(rows[0])).toContain("#1");
+    const fork = pr(3, { head_ref: "main", is_cross_repository: true, head_owner: "octocat" });
+    expect(filterPullRequests([...rows, fork], "all", "octocat:main")).toEqual([fork]);
   });
 
   it("applies facet and query together, and keeps payload order", () => {
