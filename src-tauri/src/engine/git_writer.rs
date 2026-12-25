@@ -14632,11 +14632,12 @@ mod tests {
     ) -> std::thread::JoinHandle<(usize, usize)> {
         let canonical = local.path().canonicalize().unwrap();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while !marker.exists() {
-                assert!(std::time::Instant::now() < deadline, "fetch never started");
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+            assert!(
+                crate::test_support::wait_until(std::time::Duration::from_secs(20), || {
+                    marker.exists()
+                }),
+                "fetch never started"
+            );
             (
                 crate::engine::git_cli::cancel_hooked_git(&canonical),
                 crate::engine::git_cli::cancel_remote_git(&canonical),
