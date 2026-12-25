@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { Check } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
   import { graphStore } from "../stores/graphStore";
   import {
     appendCoAuthorTrailer,

@@ -33,7 +33,8 @@
    * `score` is comparable only within one answer. It is rendered as a rank and
    * a bar relative to the top hit, never as a percentage or a probability.
    */
-  import { Bug, Loader2 } from "@lucide/svelte";
+  import Bug from "@lucide/svelte/icons/bug";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import {

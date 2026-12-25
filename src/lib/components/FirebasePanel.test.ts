@@ -192,3 +192,12 @@ describe("FirebasePanel live deploy polling stays inside the click-only rule", (
     expect(source).toContain("driver.dispose()");
   });
 });
+
+describe("FirebasePanel store publishes", () => {
+  it("reads the global surface through a strictly-equal derived, so the rollout clock survives unrelated publishes", () => {
+    expect(source).toContain("const globalSurface = $derived($interfaceStore.globalSurface);");
+    expect(source).toContain('const surfaceActive = $derived(active && globalSurface === "repository");');
+    expect(source).toContain("createSurfaceActivity(() => surfaceActive)");
+    expect(source).not.toMatch(/createSurfaceActivity\(\(\) => [^)]*\$interfaceStore/);
+  });
+});

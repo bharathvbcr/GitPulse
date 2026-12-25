@@ -5,7 +5,8 @@
   import { onMount } from "svelte";
   import HealthSection from "./HealthSection.svelte";
   import { createListenerTracker } from "../../dom/listenerTracker";
-  import { ShieldCheck, RotateCw } from "@lucide/svelte";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
   import EmptyState from "../EmptyState.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";

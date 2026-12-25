@@ -4,23 +4,21 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
-  import {
-    AlertTriangle,
-    Award,
-    Copy,
-    Download,
-    FileDiff,
-    GitBranch,
-    Play,
-    Plus,
-    RefreshCw,
-    Scale,
-    ShieldCheck,
-    Trophy,
-    Workflow,
-    X,
-    XCircle,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Award from "@lucide/svelte/icons/award";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Download from "@lucide/svelte/icons/download";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import Play from "@lucide/svelte/icons/play";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Scale from "@lucide/svelte/icons/scale";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Trophy from "@lucide/svelte/icons/trophy";
+  import Workflow from "@lucide/svelte/icons/workflow";
+  import X from "@lucide/svelte/icons/x";
+  import XCircle from "@lucide/svelte/icons/x-circle";
   import { fade, scale } from "svelte/transition";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import {

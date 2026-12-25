@@ -45,7 +45,12 @@
 </script>
 
 <script lang="ts">
-  import { Copy, Flame, LoaderCircle, RefreshCw, Rocket, Server } from "@lucide/svelte";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Flame from "@lucide/svelte/icons/flame";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Rocket from "@lucide/svelte/icons/rocket";
+  import Server from "@lucide/svelte/icons/server";
   import { keyedList } from "../ui/eachKeys";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { harnessStore, verdictLabel, type PolicyVerdict } from "../stores/harnessStore";
@@ -84,7 +89,13 @@
 
   /** Null while no repository is open; the panel renders nothing for it. */
   let { repoPath, active = true }: { repoPath: string | null; active?: boolean } = $props();
-  const surface = createSurfaceActivity(() => active && $interfaceStore.globalSurface === "repository");
+  // `createAdaptiveTimer` reads `isActive()` inside the effects below, so the
+  // surface goes through strictly-equal deriveds: interfaceStore publishes a
+  // fresh object per preference write, and a bare `$interfaceStore` read
+  // restarts the timers (and fires the immediate tick) on every one.
+  const globalSurface = $derived($interfaceStore.globalSurface);
+  const surfaceActive = $derived(active && globalSurface === "repository");
+  const surface = createSurfaceActivity(() => surfaceActive);
 
   let status = $state<FirebaseStatus | null>(null);
   let statusError = $state<string | null>(null);

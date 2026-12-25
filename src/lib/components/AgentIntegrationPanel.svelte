@@ -19,7 +19,10 @@
    * is not agreeing to edit `~/.claude.json`, and one merged total would hide
    * that.
    */
-  import { AlertTriangle, Check, ChevronRight, RefreshCw } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
   import { askConfirm } from "../stores/modalStore";

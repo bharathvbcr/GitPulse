@@ -3,7 +3,8 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { AlertTriangle, Coins } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Coins from "@lucide/svelte/icons/coins";
   import {
     computeLiveSpendHud,
     fetchSpendSummaryWhenReady,

@@ -16,7 +16,11 @@
    * screen reader starts at the request, but focus alone answers nothing.
    */
   import { onDestroy, tick } from "svelte";
-  import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
+  import ShieldQuestion from "@lucide/svelte/icons/shield-question";
+  import Check from "@lucide/svelte/icons/check";
+  import X from "@lucide/svelte/icons/x";
+  import Copy from "@lucide/svelte/icons/copy";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import type { ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";

@@ -10,7 +10,7 @@
   import { createLiveLoader, liveOnScreen } from "../workbench/liveLoader";
   import { formatRelativeTime } from "../format";
   import { buriedUnread, notificationPile, pileToggleLabel } from "../ui/notificationPile";
-  import { X } from "@lucide/svelte";
+  import X from "@lucide/svelte/icons/x";
   import { automaticUpdates, explainError, sameAutomaticUpdate, getAttention, listAttention, type Attention, type AttentionFilter, type AttentionRow, type AutomaticUpdate, type Page, type Scope } from "../workbench/client";
   import { createAttentionDismiss, withAttentionUpdate, type DismissAction } from "../workbench/attentionDismiss";
 

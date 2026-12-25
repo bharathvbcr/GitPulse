@@ -207,9 +207,32 @@ describe("DiffViewer source contracts", () => {
   it("renders merge parent switcher, includes selectedCommitParentIndex in viewSelectionKey, and resolves image previousRev from selected parent", () => {
     expect(source).toContain('data-testid="diff-merge-parents"');
     expect(source).toContain("repoStore.setCommitParentIndex(parentNum)");
-    expect(source).toContain("$repoStore.selectedCommitParentIndex ?? 1");
+    expect(source).toContain("const selectedParentIndex = $derived($repoStore.selectedCommitParentIndex);");
+    expect(source).toContain("const activeParentIndex = $derived(selectedParentIndex ?? 1);");
+    // The commit-files fetch keys on the derived, not on a whole-store read.
+    expect(source).toContain("const parentIndex: number | null = selectedParentIndex;");
     expect(source).toContain("...(parentIndex != null && parentIndex > 1 ? { parentIndex } : {})");
     expect(source).toContain("request.parentOid ??");
     expect(source).toContain("`${request.commitId}^${request.parentIndex}`");
+  });
+});
+
+describe("DiffViewer file rail and selection read strictly-equal store fields", () => {
+  const viewer = readFileSync(new URL("./DiffViewer.svelte", import.meta.url), "utf8");
+
+  it("builds the rail, its position and the path key without a whole-store read", () => {
+    // `changeSetPathsKey` sorts every rail entry; with `$repoStore.statuses`
+    // inside `rail` it re-sorted on every commit-message keystroke.
+    const rail = viewer.slice(viewer.indexOf("const rail = $derived("), viewer.indexOf("// --- History tab"));
+    expect(rail).toContain("statuses: repoStatuses,");
+    expect(rail).not.toMatch(/\$(repoStore|graphStore)\b/);
+    expect(viewer).toContain("const repoStatuses = $derived($repoStore.statuses);");
+    expect(viewer).toContain("const selectionKind = $derived($repoStore.selectionKind);");
+  });
+
+  it("resolves the merge row from the rows already read, not from the whole graph store", () => {
+    const row = viewer.slice(viewer.indexOf("let selectedGraphRow = $derived.by("), viewer.indexOf("let emptyCopy"));
+    expect(row).toContain("historyRows.find(");
+    expect(row).not.toMatch(/\$(repoStore|graphStore)\b/);
   });
 });

@@ -25,34 +25,32 @@
   import ClaimGuardSettings from "./ClaimGuardSettings.svelte";
   import CompilerCacheSettings from "./CompilerCacheSettings.svelte";
   import { LAYERS } from "../ui/layers";
-  import {
-    Settings,
-    ShieldCheck,
-    Palette,
-    PanelsTopLeft,
-    Eye,
-    ToggleRight,
-    GitBranch,
-    FileCode,
-    FlaskConical,
-    RefreshCw,
-    Plug,
-    Lock,
-    Copy,
-    Check,
-    AlertTriangle,
-    RotateCcw,
-    Search,
-    Keyboard,
-    X,
-    Puzzle,
-    SquareTerminal,
-    Sliders,
-    ArrowUp,
-    ArrowDown,
-    EyeOff,
-    Moon,
-  } from "@lucide/svelte";
+  import Settings from "@lucide/svelte/icons/settings";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Palette from "@lucide/svelte/icons/palette";
+  import PanelsTopLeft from "@lucide/svelte/icons/panels-top-left";
+  import Eye from "@lucide/svelte/icons/eye";
+  import ToggleRight from "@lucide/svelte/icons/toggle-right";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import FlaskConical from "@lucide/svelte/icons/flask-conical";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Plug from "@lucide/svelte/icons/plug";
+  import Lock from "@lucide/svelte/icons/lock";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Check from "@lucide/svelte/icons/check";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Search from "@lucide/svelte/icons/search";
+  import Keyboard from "@lucide/svelte/icons/keyboard";
+  import X from "@lucide/svelte/icons/x";
+  import Puzzle from "@lucide/svelte/icons/puzzle";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import Sliders from "@lucide/svelte/icons/sliders";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import Moon from "@lucide/svelte/icons/moon";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
@@ -94,7 +92,7 @@
   import { openExternal } from "../desktop/openExternal";
   import { formatError } from "../ui/formatError";
   import { askConfirm } from "../stores/modalStore";
-  import { repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { productTour } from "../tools/productTour";
   import {
     SETTINGS_SECTIONS,
@@ -325,8 +323,13 @@
       : "",
   );
 
+  // Keyed on the preference itself (identity-compared; the store keeps the
+  // value across unrelated writes). A bare `$interfaceStore` read re-ran this
+  // on every preference write and put the saved template back over one the
+  // reader was still typing.
+  const preferredEditor = $derived($interfaceStore.preferredEditor);
   $effect(() => {
-    const pref = $interfaceStore.preferredEditor;
+    const pref = preferredEditor;
     if (isCustomEditorChoice(pref)) {
       customEditorSelected = true;
       customEditorTemplate = pref.custom;
@@ -2037,7 +2040,7 @@
                   <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
                     <IsolationSettingsSection
                       active={isOpen && activeSection === "agents"}
-                      repoPath={$repoStore.currentPath}
+                      repoPath={$currentRepoPath}
                     />
                   </div>
                 </section>
@@ -2164,7 +2167,7 @@
                   <LocalModelServers />
                 </div>
                 <div data-setting="manvi-steward" hidden={!shown("manvi-steward")}>
-                  <ManviStewardSettings active={isOpen && activeSection === "agents"} repoPath={$repoStore.currentPath} />
+                  <ManviStewardSettings active={isOpen && activeSection === "agents"} repoPath={$currentRepoPath} />
                 </div>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["apple-intelligence"])}>
                   <h3 class="gp-label">Apple Intelligence</h3>
@@ -2422,7 +2425,7 @@
                     <ExternalToolsPanel onInstalled={(tool) => { if (tool === "manvi") void harnessStore.reconnect(); }} />
                     <div class="pt-3">
                       <DevcouncilSuitePanel
-                        repoPath={$repoStore.currentPath}
+                        repoPath={$currentRepoPath}
                         active={isOpen && activeSection === "agents"}
                       />
                     </div>

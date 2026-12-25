@@ -7,7 +7,11 @@
    * Used both in editable composer mode (with remove buttons) and in
    * read-only timeline user messages (clicking a non-directory path opens it).
    */
-  import { FileText, Folder, Image, TriangleAlert, X } from "@lucide/svelte";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import Folder from "@lucide/svelte/icons/folder";
+  import Image from "@lucide/svelte/icons/image";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import X from "@lucide/svelte/icons/x";
   import { formatBytes } from "../../mavi/attachments";
   import { relativeTo } from "../../mavi/rows";
   import type { MaviAttachmentDraft, MaviAttachmentInfo } from "../../mavi/types";

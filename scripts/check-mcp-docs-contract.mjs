@@ -101,7 +101,8 @@ export function loadCanonicalTools(snapshotPath) {
  *
  * @param {string} rootDir
  * @param {string[]} entries
- * @param {Set<string>} [allowedExts]
+ * @param {Set<string> | null} [allowedExts] every extension when absent
+ * @returns {string[]}
  */
 export function collectFiles(rootDir, entries, allowedExts) {
   /** @type {string[]} */
@@ -136,9 +137,11 @@ export function collectFiles(rootDir, entries, allowedExts) {
  * Verify every canonical tool appears with word boundaries in at least one file.
  *
  * @param {string[]} tools
- * @param {Array<{ content: string, absPath?: string }>} fileRecords
+ * @param {Array<{ absPath: string, content: string }>} fileRecords
+ * @returns {string[]}
  */
 export function checkToolCoverage(tools, fileRecords) {
+  /** @type {string[]} */
   const missing = [];
   for (const tool of tools) {
     const found = fileRecords.some((rec) => hasWholeToken(rec.content, tool));
@@ -154,10 +157,13 @@ export function checkToolCoverage(tools, fileRecords) {
  * fenced lines with empty strings).
  *
  * @param {string} content
+ * @returns {string[]}
  */
 export function maskFencedCodeLines(content) {
   const lines = content.split(/\r?\n/);
+  /** @type {string[]} */
   const output = new Array(lines.length);
+  /** @type {{ char: string, len: number } | null} */
   let activeFence = null;
 
   for (let i = 0; i < lines.length; i++) {
@@ -223,8 +229,10 @@ function normalizeLinkTarget(rawTarget) {
  * inline code spans, and URL-decoding percent-encoded paths.
  *
  * @param {{ rootDir: string, absPath: string, content: string }} input
+ * @returns {Array<{ file: string, line: number, target: string, resolved: string }>}
  */
 export function checkRelativeLinksInFile({ rootDir, absPath, content }) {
+  /** @type {Array<{ file: string, line: number, target: string, resolved: string }>} */
   const broken = [];
   const relFile = path.relative(rootDir, absPath);
   const fileDir = path.dirname(absPath);
@@ -298,6 +306,7 @@ function isHistoricalOrDoNotSayLine(line) {
  *   waylodeCount: number,
  *   devmapCount: number,
  * }} input
+ * @returns {Array<{ file: string, line: number, found: string, expected: string }>}
  */
 export function checkStaleToolCounts({
   rootDir,
@@ -306,6 +315,7 @@ export function checkStaleToolCounts({
   waylodeCount,
   devmapCount,
 }) {
+  /** @type {Array<{ file: string, line: number, found: string, expected: string }>} */
   const issues = [];
 
   for (const relPath of trackedFiles) {

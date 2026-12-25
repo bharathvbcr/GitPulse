@@ -3,7 +3,12 @@
 
 <script lang="ts">
   import { onMount, untrack, type Snippet } from "svelte";
-  import { AlertTriangle, Bug, CheckCircle2, ListPlus, LoaderCircle, RefreshCw } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Bug from "@lucide/svelte/icons/bug";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import ListPlus from "@lucide/svelte/icons/list-plus";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import { bindForegroundChanges } from "../runtime/foreground";
   import { isTauri } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";

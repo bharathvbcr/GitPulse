@@ -461,11 +461,14 @@ describe("App display preferences", () => {
    * persists, it renders as selected, and it changes nothing on screen.
    */
   it.each([
-    ["applyAccent", "applyAccent($interfaceStore.accent, $themeStore)"],
-    ["applyReduceMotion", "applyReduceMotion($interfaceStore.reduceMotion)"],
-    ["applyTabWidth", "applyTabWidth($interfaceStore.tabWidth)"],
-  ])("applies %s from the store", (name, call) => {
+    ["applyAccent", "const accent = $derived($interfaceStore.accent);", "applyAccent(accent, $themeStore)"],
+    ["applyReduceMotion", "const reduceMotion = $derived($interfaceStore.reduceMotion);", "applyReduceMotion(reduceMotion)"],
+    ["applyTabWidth", "const tabWidth = $derived($interfaceStore.tabWidth);", "applyTabWidth(tabWidth)"],
+  ])("applies %s from the store", (name, field, call) => {
     expect(source, `${name} is never imported`).toContain(`import { ${name} }`);
+    // Through a strictly-equal derived of its own field: interfaceStore
+    // publishes a fresh object for every preference write.
+    expect(source, `${name} does not read its own field`).toContain(field);
     expect(source, `${name} is imported but never called from the store`).toContain(call);
   });
 
@@ -486,7 +489,7 @@ describe("App display preferences", () => {
     // Each accent is a light/dark pair; keying only on the choice would leave
     // the dark shade painted on a light window.
     const { script } = scriptAndTemplate(source);
-    const call = script.indexOf("applyAccent($interfaceStore.accent");
+    const call = script.indexOf("applyAccent(accent");
     expect(call).toBeGreaterThan(-1);
     expect(script.slice(call)).toContain("$themeStore");
   });
@@ -535,7 +538,7 @@ describe("the two header rows", () => {
     // One signal: the status bar says whether it is on screen, the surface says whether it is visible.
     expect(source).toContain('bind:shown={statusBarShown}');
     expect(source).toMatch(
-      /manviInStatusBar = \$derived\(\$interfaceStore\.globalSurface === "repository" && statusBarShown\)/,
+      /manviInStatusBar = \$derived\(globalSurface === "repository" && statusBarShown\)/,
     );
   });
 
@@ -716,5 +719,19 @@ describe("detached popout windows are not the main window", () => {
     ]) {
       expect(popout.permissions, permission).not.toContain(permission);
     }
+  });
+});
+
+describe("startup chunk warming", () => {
+  it("warms the Code and History views with the shared loaders, through the same idle schedule", () => {
+    // The loader identities LazyView mounts with, so the warmed import is the one it reuses.
+    expect(source).toContain(
+      "warmLazyChunks(undefined, [...WARMED_LOADERS, loadCodeView, loadHistoryView])",
+    );
+    expect(source).toContain("load={loadCodeView}");
+    expect(source).toContain("load={loadHistoryView}");
+    // Both startup paths (cold and waking from hibernation) warm the same set.
+    expect(source.match(/warmStartupChunks\(\);/g)).toHaveLength(2);
+    expect(source).not.toMatch(/\bwarmLazyChunks\(\);/);
   });
 });

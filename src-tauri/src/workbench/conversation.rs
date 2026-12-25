@@ -1422,6 +1422,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_unreadable_store_is_unknown_not_absent() {
+        if !crate::test_support::mode_000_denies("an_unreadable_store_is_unknown_not_absent") {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let projects = home.path().join("projects");
@@ -1481,6 +1484,11 @@ mod tests {
 
     #[test]
     fn antigravity_transcript_is_found_when_db_file_exists() {
+        if !crate::test_support::mode_000_denies(
+            "antigravity_transcript_is_found_when_db_file_exists",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         assert_eq!(
             super::search_antigravity(home.path(), ID),

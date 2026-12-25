@@ -16,29 +16,27 @@
 
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import {
-    AlertCircle,
-    ArrowUpRight,
-    Check,
-    ChevronRight,
-    Clipboard,
-    Clock,
-    Columns2,
-    FileText,
-    GitBranch,
-    LoaderCircle,
-    MessagesSquare,
-    Pin,
-    PinOff,
-    Play,
-    RotateCw,
-    Search,
-    Shield,
-    Sparkles,
-    SquareTerminal,
-    Terminal,
-    X,
-  } from "@lucide/svelte";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import Clock from "@lucide/svelte/icons/clock";
+  import Columns2 from "@lucide/svelte/icons/columns-2";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import MessagesSquare from "@lucide/svelte/icons/messages-square";
+  import Pin from "@lucide/svelte/icons/pin";
+  import PinOff from "@lucide/svelte/icons/pin-off";
+  import Play from "@lucide/svelte/icons/play";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
+  import Search from "@lucide/svelte/icons/search";
+  import Shield from "@lucide/svelte/icons/shield";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import X from "@lucide/svelte/icons/x";
   import {
     getConsoleContext,
     previewConsolePolicy,

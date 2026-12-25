@@ -13,7 +13,10 @@
    * A supplied `hint` (the graph gutter's layout math) wins over DOM
    * measurement; everyone else is observed.
    */
-  import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
   import {
     EMPTY_OVERFLOW_HINT,
     NO_CUE_YIELD,

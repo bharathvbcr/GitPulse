@@ -49,7 +49,11 @@
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { themeStore } from "../stores/themeStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { Filter, Info, Minus, Network, Plus } from "@lucide/svelte";
+  import Filter from "@lucide/svelte/icons/filter";
+  import Info from "@lucide/svelte/icons/info";
+  import Minus from "@lucide/svelte/icons/minus";
+  import Network from "@lucide/svelte/icons/network";
+  import Plus from "@lucide/svelte/icons/plus";
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";

@@ -427,6 +427,9 @@ fn a_candidate_outside_its_scope_is_refused_whatever_it_claims() {
 
 #[test]
 fn a_young_unreadable_or_oversized_target_is_kept() {
+    if !crate::test_support::mode_000_denies("a_young_unreadable_or_oversized_target_is_kept") {
+        return;
+    }
     let (_temp, root) = temp_root();
     let pad = scratchpad(&root, OLD);
     cargo_target(&pad.join("young"), 1);
@@ -1627,6 +1630,11 @@ fn marked_targets(parent: &Path, count: usize) {
 #[cfg(unix)]
 #[test]
 fn a_folder_gitpulse_may_not_read_is_kept_and_the_scan_stays_complete() {
+    if !crate::test_support::mode_000_denies(
+        "a_folder_gitpulse_may_not_read_is_kept_and_the_scan_stays_complete",
+    ) {
+        return;
+    }
     let (_temp, root) = temp_root();
     let sealed = root.join("a/b/c");
     fs::create_dir_all(&sealed).unwrap();
@@ -1741,6 +1749,9 @@ fn a_profile_needs_real_directories_and_a_real_lock_file() {
 #[cfg(unix)]
 #[test]
 fn a_root_that_cannot_be_listed_is_kept_not_empty() {
+    if !crate::test_support::mode_000_denies("a_root_that_cannot_be_listed_is_kept_not_empty") {
+        return;
+    }
     let (_temp, root) = temp_root();
     let sealed = root.join("sealed");
     fs::create_dir_all(&sealed).unwrap();
@@ -1767,6 +1778,9 @@ fn a_root_that_cannot_be_listed_is_kept_not_empty() {
 #[cfg(unix)]
 #[test]
 fn a_wrapper_that_cannot_be_listed_or_holds_too_many_is_said_so_and_a_symlink_is_not_followed() {
+    if !crate::test_support::mode_000_denies("a_wrapper_that_cannot_be_listed_or_holds_too_many_is_said_so_and_a_symlink_is_not_followed") {
+        return;
+    }
     let (_temp, root) = temp_root();
     let pad = scratchpad(&root, OLD);
     // Listable by neither: x but no r (its markers can be stat'ed, not listed).
@@ -1870,6 +1884,11 @@ fn a_session_the_detector_cannot_see_is_kept_while_its_folder_is_recent() {
 #[cfg(unix)]
 #[test]
 fn a_session_folder_whose_age_cannot_be_read_or_trusted_is_not_quiet() {
+    if !crate::test_support::mode_000_denies(
+        "a_session_folder_whose_age_cannot_be_read_or_trusted_is_not_quiet",
+    ) {
+        return;
+    }
     let (_temp, root) = temp_root();
     let pad = scratchpad(&root, OLD);
     let session = pad.parent().unwrap().to_path_buf();
@@ -1992,6 +2011,9 @@ fn a_nested_target_and_a_triple_directory_are_checked_not_waved_through() {
 #[cfg(unix)]
 #[test]
 fn the_layout_rule_names_what_it_could_not_read() {
+    if !crate::test_support::mode_000_denies("the_layout_rule_names_what_it_could_not_read") {
+        return;
+    }
     let (_temp, root) = temp_root();
     let target = root.join("target-x");
     cargo_target(&target, 30);
@@ -2236,6 +2258,9 @@ fn each_parent_has_its_own_first_removal_instant() {
 #[cfg(unix)]
 #[test]
 fn an_unreadable_marker_is_kept_not_no_markers() {
+    if !crate::test_support::mode_000_denies("an_unreadable_marker_is_kept_not_no_markers") {
+        return;
+    }
     let (_temp, root) = temp_root();
     let target = root.join("target-x");
     cargo_target(&target, 30);
@@ -2269,6 +2294,11 @@ fn denied_and_complete(scan: &Scan) -> bool {
 #[cfg(unix)]
 #[test]
 fn a_folder_that_cannot_be_inspected_is_kept_in_every_scan() {
+    if !crate::test_support::mode_000_denies(
+        "a_folder_that_cannot_be_inspected_is_kept_in_every_scan",
+    ) {
+        return;
+    }
     // Sessions: the scope root listable, a project folder not inspectable.
     let (_temp, root) = temp_root();
     let pad = scratchpad(&root, OLD);
@@ -2318,6 +2348,11 @@ fn a_folder_that_cannot_be_inspected_is_kept_in_every_scan() {
 #[cfg(unix)]
 #[test]
 fn a_judgement_that_could_not_look_or_ran_out_of_time_is_unexamined() {
+    if !crate::test_support::mode_000_denies(
+        "a_judgement_that_could_not_look_or_ran_out_of_time_is_unexamined",
+    ) {
+        return;
+    }
     let (_temp, root) = temp_root();
     let pad = scratchpad(&root, OLD);
     let target = pad.join("cargo-target");

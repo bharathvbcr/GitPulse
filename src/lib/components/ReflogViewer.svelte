@@ -27,7 +27,10 @@
   import { filterStore } from "../stores/filterStore";
   import { filterReflogEntries } from "../branches/reflogFilter";
   import { invoke } from "../ipc/invoke";
-  import { AlertCircle, Ellipsis, History, RotateCcw } from "@lucide/svelte";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import Ellipsis from "@lucide/svelte/icons/ellipsis";
+  import History from "@lucide/svelte/icons/history";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
   import CommitActionsMenu from "./CommitActionsMenu.svelte";
@@ -301,9 +304,11 @@
    * the same repository only — a repository switch is the effect below's.
    */
   let seenHead: { repo: string | null; head: string | null } | null = null;
+  // Compared by value: graphStore publishes a fresh object per emission.
+  const graphHeadId = $derived($graphStore.headId);
   $effect(() => {
     const repo = $currentRepoPath;
-    const head = $graphStore.headId;
+    const head = graphHeadId;
     untrack(() => {
       const prev = seenHead;
       seenHead = { repo, head };

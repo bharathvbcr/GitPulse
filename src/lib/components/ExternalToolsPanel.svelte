@@ -10,7 +10,9 @@
    * path answered or what command runs.
    */
   import { onMount } from "svelte";
-  import { Download, RefreshCw, X } from "@lucide/svelte";
+  import Download from "@lucide/svelte/icons/download";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import X from "@lucide/svelte/icons/x";
   import { formatError } from "../ui/formatError";
   import {
     cancelExternalToolInstall,

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import TurnCheckpointsSetting from "./TurnCheckpointsSetting.svelte";
-import { TURN_CHECKPOINT_CAPTURE_UNSUPPORTED } from "../ui/platformCopy";
+import { turnCheckpointCaptureAvailability } from "../ui/platformCopy";
 
 const source = readFileSync(new URL("./TurnCheckpointsSetting.svelte", import.meta.url), "utf8");
 
@@ -17,8 +17,9 @@ describe("TurnCheckpointsSetting", () => {
     expect(source).toContain("SettingToggle");
     expect(source).toContain("getTurnCheckpointSettings");
     expect(source).toContain("saveTurnCheckpointSettings");
-    expect(source).toContain("{TURN_CHECKPOINT_CAPTURE_UNSUPPORTED}");
-    expect(TURN_CHECKPOINT_CAPTURE_UNSUPPORTED).toContain("macOS only");
+    // The platform note's wording is owned by src/lib/ui/platformCopy.ts.
+    expect(source).toContain("turnCheckpointCaptureAvailability");
+    expect(turnCheckpointCaptureAvailability("linux")).toContain("macOS only");
   });
 
   it("renders off-by-default toggle with turn checkpoint description", () => {

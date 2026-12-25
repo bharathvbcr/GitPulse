@@ -712,6 +712,11 @@ fn with_codex_home<T>(
 #[cfg(unix)]
 #[test]
 fn w07_a_codex_home_that_becomes_unreachable_between_passes_forgets_nothing() {
+    if !crate::test_support::mode_000_denies(
+        "w07_a_codex_home_that_becomes_unreachable_between_passes_forgets_nothing",
+    ) {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let pair = Pair::new();
     let w1 = &pair.wt[0];

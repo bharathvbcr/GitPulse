@@ -9,7 +9,13 @@
    * line; a call with output expands again to show it.
    */
   import { onDestroy, untrack } from "svelte";
-  import { ChevronRight, LoaderCircle, TriangleAlert, FileCode2, Ban, Copy, Check } from "@lucide/svelte";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import FileCode2 from "@lucide/svelte/icons/file-code-2";
+  import Ban from "@lucide/svelte/icons/ban";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Check from "@lucide/svelte/icons/check";
   import type { ToolItem } from "../../mavi/types";
   import { describeTool, isEditTool, toolPath, shortPath } from "../../mavi/rows";
   import { copyText } from "../../desktop/clipboard";

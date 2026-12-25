@@ -16,7 +16,7 @@
    * contract tests tie to Rust — never written here.
    */
   import { onMount, type Snippet } from "svelte";
-  import { AlertTriangle } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
   import type { AgentDefaults } from "../terminal/agentDefaults";
   import { formatError } from "../ui/formatError";
