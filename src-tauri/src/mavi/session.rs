@@ -174,6 +174,10 @@ struct Core {
     last_activity_ms: u64,
     exit: Option<String>,
     stderr_tail: VecDeque<String>,
+    /// What the running child has printed on stderr, for telling a refusal
+    /// from a dropped link when it exits. An earlier child's lines are not in
+    /// it.
+    child_stderr: VecDeque<String>,
     interrupts: u64,
     mode_requests: u64,
     pending_mode_switch: Option<PendingModeSwitch>,
@@ -211,6 +215,13 @@ pub(crate) struct ReconnectPolicy {
     pub factory: ReconnectFactory,
 }
 
+/// Ends what the session may have left running on its host. `Err` when that
+/// could not be done, or not confirmed.
+pub(crate) type RemoteEnd = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// Refuses what a thread cannot do while its connection is being brought back.
+const RECONNECTING: &str = "Reconnecting SSH session; try again in a moment.";
+
 pub(crate) struct Session {
     pub id: String,
     pub backend: MaviBackend,
@@ -247,6 +258,9 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    /// Run once after a stop: ending the local ssh does not end the agent on
+    /// the host when the link is down.
+    remote_end: Mutex<Option<RemoteEnd>>,
     emit: Emit,
 }
 
@@ -443,7 +457,7 @@ pub(crate) enum Msg {
         attempt: usize,
         max: usize,
     },
-    /// A transient SSH transport drop recovered with a new child process.
+    /// The new child's agent is about to start on the host: it is connected.
     Reconnected {
         attempt: usize,
     },
@@ -808,6 +822,7 @@ impl Session {
                 last_activity_ms: now,
                 exit: None,
                 stderr_tail: VecDeque::new(),
+                child_stderr: VecDeque::new(),
                 interrupts: 0,
                 mode_requests: 0,
                 pending_mode_switch: None,
@@ -820,6 +835,7 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            remote_end: Mutex::new(None),
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -835,7 +851,7 @@ impl Session {
 
         let (tx, rx) = mpsc::channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
-        let (readers, done_rx) = Self::attach_pipes(stdin, stdin_rx, stdout, stderr, &tx)?;
+        let (readers, done_rx) = Self::attach_pipes(stdin, stdin_rx, stdout, stderr, &tx, None)?;
         *session.child.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
 
         let wait_session = Arc::clone(&session);
@@ -954,6 +970,7 @@ impl Session {
                 last_activity_ms: now,
                 exit: None,
                 stderr_tail: VecDeque::new(),
+                child_stderr: VecDeque::new(),
                 interrupts: 0,
                 mode_requests: 0,
                 pending_mode_switch: None,
@@ -966,6 +983,7 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            remote_end: Mutex::new(None),
             emit,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -980,12 +998,16 @@ impl Session {
         Ok((session, tx))
     }
 
+    /// `reconnect` is the attempt that started this child, if one did: its
+    /// first [`super::ssh::REMOTE_UP_MARK`] line is taken out of the output and
+    /// becomes [`Msg::Reconnected`]. ssh running is not ssh connected.
     fn attach_pipes(
         mut stdin: std::process::ChildStdin,
         stdin_rx: mpsc::Receiver<String>,
         stdout: std::process::ChildStdout,
         stderr: Option<std::process::ChildStderr>,
         tx: &mpsc::Sender<Msg>,
+        mut reconnect: Option<usize>,
     ) -> Result<(usize, mpsc::Receiver<()>), String> {
         crate::supervisor::spawn_one_of_many("mavi-stdin", SUBSYSTEM, move || {
             for line in stdin_rx {
@@ -1004,7 +1026,14 @@ impl Session {
         let out_done = done_tx.clone();
         crate::supervisor::spawn_one_of_many("mavi-stdout", SUBSYSTEM, move || {
             read_lines_admitting(stdout, wire::from_process, |line| {
-                let _ = out_tx.send(Msg::Line(line));
+                let msg = match reconnect {
+                    Some(attempt) if line == super::ssh::REMOTE_UP_MARK => {
+                        reconnect = None;
+                        Msg::Reconnected { attempt }
+                    }
+                    _ => Msg::Line(line),
+                };
+                let _ = out_tx.send(msg);
             });
             let _ = out_done.send(());
         })
@@ -1064,7 +1093,7 @@ impl Session {
                     && attempts < policy.delays.len()
                     && {
                         // The readers hand each line to the processor, and the
-                        // processor is what files stderr in `stderr_tail`.
+                        // processor is what files stderr in `child_stderr`.
                         // They have finished, but their last lines may still be
                         // queued behind a batch it is emitting, and a refusal
                         // ssh printed as it exited would then read as a dropped
@@ -1075,15 +1104,16 @@ impl Session {
                         if wait_tx.send(Msg::Drained(taken_tx)).is_ok() {
                             let _ = taken_rx.recv_timeout(READER_DRAIN);
                         }
-                        let tail: Vec<String> = self
-                            .core
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .stderr_tail
-                            .iter()
-                            .cloned()
-                            .collect();
-                        super::ssh::is_transient_ssh_disconnect(exit_code, &tail)
+                        // Taken, so the next child starts with none of it.
+                        let said: Vec<String> = std::mem::take(
+                            &mut self
+                                .core
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .child_stderr,
+                        )
+                        .into();
+                        super::ssh::is_transient_ssh_disconnect(exit_code, &said)
                     }
             });
 
@@ -1092,6 +1122,15 @@ impl Session {
                 let _ = wait_tx.send(Msg::Exit(exit_pair));
                 return;
             }
+
+            // Nothing more goes to the dead child: its input channel still
+            // takes lines after the pipe is gone, and one queued there is lost.
+            // The flag first, so a send that finds no input says why.
+            self.core
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reconnecting = true;
+            self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
 
             let policy = reconnect.as_ref().expect("checked");
             // Retry loop: sleep through bounded backoff slices, rebuild the SSH
@@ -1164,8 +1203,14 @@ impl Session {
                 };
                 let new_stderr = new_child.stderr.take();
                 let (new_stdin_tx, new_stdin_rx) = mpsc::channel::<String>();
-                match Self::attach_pipes(new_stdin, new_stdin_rx, new_stdout, new_stderr, &wait_tx)
-                {
+                match Self::attach_pipes(
+                    new_stdin,
+                    new_stdin_rx,
+                    new_stdout,
+                    new_stderr,
+                    &wait_tx,
+                    Some(attempts),
+                ) {
                     Ok((new_readers, new_done_rx)) => {
                         let new_reg_arc = Arc::new(new_reg);
                         *self.registration.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -1176,7 +1221,6 @@ impl Session {
                         done_rx = new_done_rx;
                         current_reg = new_reg_arc;
                         spawned_at = std::time::Instant::now();
-                        let _ = wait_tx.send(Msg::Reconnected { attempt: attempts });
                         break;
                     }
                     Err(err) => {
@@ -1326,7 +1370,15 @@ impl Session {
             Some(tx) => tx
                 .send(line)
                 .map_err(|_| "The agent is no longer reading input.".to_string()),
-            None => Err("The agent has ended.".into()),
+            None => {
+                drop(guard);
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                Err(if core.reconnecting && core.phase != MaviPhase::Ended {
+                    RECONNECTING.into()
+                } else {
+                    "The agent has ended.".into()
+                })
+            }
         }
     }
 
@@ -1383,7 +1435,7 @@ impl Session {
                 }
                 MaviPhase::Ready | MaviPhase::Idle => {
                     if core.reconnecting {
-                        return Err("Reconnecting SSH session; try again in a moment.".into());
+                        return Err(RECONNECTING.into());
                     }
                 }
             }
@@ -1396,22 +1448,7 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
-        let turn = {
-            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            if matches!(
-                core.phase,
-                MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
-            ) {
-                return Err("The thread changed state; try again.".into());
-            }
-            core.turns += 1;
-            core.phase = MaviPhase::Working;
-            core.baseline = baseline;
-            core.no_repo = baseline_note == Some("no_repo");
-            core.interrupting = false;
-            core.last_activity_ms = now_ms();
-            core.turns
-        };
+        let turn = self.begin_turn(baseline, baseline_note)?;
         let mut note = json!({
             "text": text.trim_end(),
             "turn": turn,
@@ -1442,6 +1479,33 @@ impl Session {
         }
         self.emit_status();
         Ok(u64::from(turn))
+    }
+
+    /// Opens the next turn, unless the thread moved on while its worktree was
+    /// read. Returns the turn's number.
+    fn begin_turn(
+        &self,
+        baseline: Option<Fingerprint>,
+        baseline_note: Option<&'static str>,
+    ) -> Result<u32, String> {
+        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(
+            core.phase,
+            MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
+        ) {
+            return Err("The thread changed state; try again.".into());
+        }
+        // The link can drop while the fingerprint is read over it.
+        if core.reconnecting {
+            return Err(RECONNECTING.into());
+        }
+        core.turns += 1;
+        core.phase = MaviPhase::Working;
+        core.baseline = baseline;
+        core.no_repo = baseline_note == Some("no_repo");
+        core.interrupting = false;
+        core.last_activity_ms = now_ms();
+        Ok(core.turns)
     }
 
     /// Answers one open permission request.
@@ -1554,6 +1618,9 @@ impl Session {
             if core.phase == MaviPhase::Ended {
                 return Err("The agent has ended. Choose the mode and resume.".into());
             }
+            if core.reconnecting {
+                return Err(RECONNECTING.into());
+            }
             if core.pending_mode_switch.is_some() {
                 return Err("A permission mode change is already in progress.".into());
             }
@@ -1621,11 +1688,54 @@ impl Session {
             return;
         }
         self.ask_to_stop();
+        self.end_on_host();
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-stop", SUBSYSTEM, move || {
             std::thread::sleep(STOP_GRACE);
             me.note_descendants();
             me.kill_now();
+        });
+    }
+
+    /// What a stop runs once the local ssh is gone ([`RemoteEnd`]).
+    pub(crate) fn set_remote_end(&self, end: RemoteEnd) {
+        *self.remote_end.lock().unwrap_or_else(|p| p.into_inner()) = Some(end);
+    }
+
+    /// Ends the agent on the host too, off the caller's thread, and says so in
+    /// the thread when that could not be confirmed: with the link down the
+    /// stop reached only this computer's ssh. An app that is quitting does not
+    /// wait for it; the next resume of the conversation ends what is left.
+    fn end_on_host(self: &Arc<Self>) {
+        let MaviTarget::Ssh { host, .. } = &self.target else {
+            return;
+        };
+        let end = self
+            .remote_end
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let Some(end) = end else { return };
+        let host = host.clone();
+        // An agent that was never sent a message has done nothing.
+        let unused = self.core.lock().unwrap_or_else(|p| p.into_inner()).phase == MaviPhase::Ready;
+        let me = Arc::clone(self);
+        let _ = crate::supervisor::spawn_one_of_many("mavi-remote-end", SUBSYSTEM, move || {
+            // After the exit line, which this may have to correct.
+            let deadline = std::time::Instant::now() + STOP_GRACE + READER_DRAIN * 2;
+            while me.is_live() && std::time::Instant::now() < deadline {
+                std::thread::sleep(WAIT_POLL);
+            }
+            let Err(why) = end() else { return };
+            log::warn!(target: "mavi", "a stopped agent was not confirmed ended on its host: {why}");
+            if unused {
+                return;
+            }
+            me.core.lock().unwrap_or_else(|p| p.into_inner()).exit_ok = false;
+            me.notice(&format!(
+                "The agent may still be running on {host}: Waylode could not confirm that it ended there. Resuming this conversation ends it first."
+            ));
+            me.emit_status();
         });
     }
 
@@ -1775,6 +1885,10 @@ impl Session {
                             .take(2000)
                             .collect();
                         core.stderr_tail.push_back(text.clone());
+                        if core.child_stderr.len() >= MAX_STDERR_LINES {
+                            core.child_stderr.pop_front();
+                        }
+                        core.child_stderr.push_back(text.clone());
                         Self::push(
                             &mut core,
                             wire::synthetic("mavi_stderr", json!({"text": text})),
@@ -1788,15 +1902,15 @@ impl Session {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = true;
                         core.pending.clear();
-                        if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
-                            let baseline = core.baseline.take();
-                            core.finishing = baseline.is_some();
-                            core.last_turn = Some("interrupted".to_owned());
-                            core.phase = MaviPhase::Idle;
-                            Some((baseline, core.turns))
-                        } else {
-                            None
+                        // They ran on the connection that is gone.
+                        core.background.clear();
+                        if let Some(pending) = core.pending_mode_switch.take() {
+                            let _ = pending.tx.send(Err(
+                                "The connection dropped before the mode change was confirmed."
+                                    .into(),
+                            ));
                         }
+                        Self::drop_turn(&mut core)
                     };
                     self.flush(&mut batch, &mut status_dirty);
                     if let Some((baseline, turn)) = unfinished {
@@ -1820,6 +1934,16 @@ impl Session {
                     continue;
                 }
                 Some(Msg::Reconnected { attempt }) => {
+                    // Sending is refused until this clears `reconnecting`, so a
+                    // turn still open here went to the old connection.
+                    let lost = {
+                        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                        Self::drop_turn(&mut core)
+                    };
+                    if let Some((baseline, turn)) = lost {
+                        self.flush(&mut batch, &mut status_dirty);
+                        self.finish_turn(baseline, turn);
+                    }
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = false;
@@ -1930,6 +2054,19 @@ impl Session {
         self.flush(&mut batch, &mut status_dirty);
     }
 
+    /// Closes the running turn, if there is one, as interrupted: its agent is
+    /// gone with the connection. Returns what [`Session::finish_turn`] takes.
+    fn drop_turn(core: &mut Core) -> Option<(Option<Fingerprint>, u32)> {
+        if !matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
+            return None;
+        }
+        let baseline = core.baseline.take();
+        core.finishing = baseline.is_some();
+        core.last_turn = Some("interrupted".to_owned());
+        core.phase = MaviPhase::Idle;
+        Some((baseline, core.turns))
+    }
+
     fn flush(&self, batch: &mut Vec<MaviEntry>, status_dirty: &mut bool) {
         self.emit_entries(std::mem::take(batch));
         if std::mem::take(status_dirty) {
@@ -1961,7 +2098,6 @@ impl Session {
         let prepared = wire::prepare(line);
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         core.last_activity_ms = now_ms();
-        core.reconnecting = false;
         let mut dirty = false;
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
@@ -2897,7 +3033,7 @@ read never
             stable_after: Duration::from_secs(30),
             factory: Arc::new(move |_: Option<&str>, _: &str| -> Result<Command, String> {
                 let script = format!(
-                    "{FORGED}\necho '{{\"type\":\"system\",\"subtype\":\"marker\"}}'\nread hold\n"
+                    "echo MAVI_UP\n{FORGED}\necho '{{\"type\":\"system\",\"subtype\":\"marker\"}}'\nread hold\n"
                 );
                 let mut command = Command::new("sh");
                 command.args(["-c", &script]).current_dir(&cwd);
@@ -2947,6 +3083,7 @@ if [ "$count" -eq 1 ]; then
   echo 'Connection closed by remote host' >&2
   exit 255
 fi
+echo MAVI_UP
 read next
 echo '{{"type":"result","subtype":"success","total_cost_usd":0.2}}'
 read hold
@@ -3264,7 +3401,8 @@ exit 255
                 move |_, mode: &str| {
                     std::fs::write(&marker, mode).map_err(|e| e.to_string())?;
                     let mut cmd = Command::new("sh");
-                    cmd.args(["-c", "read hold"]).current_dir(&root);
+                    cmd.args(["-c", "echo MAVI_UP; read hold"])
+                        .current_dir(&root);
                     Ok(cmd)
                 }
             }),
@@ -3298,6 +3436,258 @@ exit 255
         wait_for(&seen, |s| {
             lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
         });
+    }
+
+    /// An ssh thread whose first child runs `first` and every later one
+    /// `later`, `delay` after each drop.
+    #[cfg(unix)]
+    fn flapping(
+        dir: &std::path::Path,
+        first: &str,
+        later: &str,
+        delay: Duration,
+    ) -> (Arc<Session>, Seen) {
+        let child = {
+            let root = dir.to_path_buf();
+            move |script: &str| {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", script]).current_dir(&root);
+                cmd
+            }
+        };
+        let initial = child(first);
+        let later = later.to_owned();
+        let (emit, seen) = collector();
+        let session = Session::spawn_with_reconnect(
+            "ssh-flapping".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "edit".into(),
+            None,
+            initial,
+            emit,
+            super::super::history::History::default(),
+            Some(ReconnectPolicy {
+                delays: vec![delay],
+                stable_after: Duration::from_secs(30),
+                factory: Arc::new(move |_, _| Ok(child(&later))),
+            }),
+        )
+        .unwrap();
+        (session, seen)
+    }
+
+    #[cfg(unix)]
+    fn saw(seen: &Seen, kind: &str) -> bool {
+        lines_of(&seen.lock().unwrap())
+            .iter()
+            .any(|l| l["type"] == kind)
+    }
+
+    /// ssh running is not ssh connected: the thread takes messages again only
+    /// once the host has answered, whatever is printed before that.
+    #[cfg(unix)]
+    #[test]
+    fn a_reconnect_is_announced_only_when_the_host_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, seen) = flapping(
+            dir.path(),
+            "echo 'Connection closed by remote host' >&2; exit 255",
+            r#"echo '{"type":"system","subtype":"early"}'
+i=0; while [ ! -e up ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+echo MAVI_UP; echo MAVI_UP; read next; echo "$next" > got; read hold"#,
+            Duration::from_millis(10),
+        );
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["subtype"] == "early")
+        });
+        assert!(!saw(&seen, "mavi_reconnected"), "announced before the host");
+        assert_eq!(session.send("too soon").unwrap_err(), RECONNECTING);
+        assert_eq!(
+            session.set_mode("inspect".into(), "plan").unwrap_err(),
+            RECONNECTING
+        );
+        std::fs::write(dir.path().join("up"), "").unwrap();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
+        });
+        session.send("now").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || std::fs::read_to_string(dir.path().join("got"))
+                .is_ok_and(|line| line.contains("now"))
+        ));
+        // Only the first mark is Waylode's; the next line is the agent's own.
+        let marks = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| *name == EVENT)
+            .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+            .filter(|e| e["line"] == "MAVI_UP")
+            .count();
+        assert_eq!(marks, 1);
+        session.stop();
+    }
+
+    /// A child that never prints the mark ends like any other.
+    #[cfg(unix)]
+    #[test]
+    fn a_reconnect_the_host_refuses_ends_the_thread_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, seen) = flapping(
+            dir.path(),
+            "echo 'Connection closed by remote host' >&2; exit 255",
+            "echo 'still running on this host' >&2; exit 93",
+            Duration::from_millis(10),
+        );
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| {
+                l["type"] == "mavi_exit"
+                    && l["exit"] == "exited with code 93"
+                    && l["stderr"].to_string().contains("still running")
+            })
+        });
+        assert!(!saw(&seen, "mavi_reconnected"));
+        assert_eq!(session.summary().phase, MaviPhase::Ended);
+    }
+
+    /// The link can drop between the two checks of a send, while the worktree
+    /// is read over it: the turn is not opened, and a line already on its way
+    /// is refused instead of queued for the dead child.
+    #[cfg(unix)]
+    #[test]
+    fn a_send_that_overlaps_a_drop_is_refused_and_leaves_no_turn_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, seen) = flapping(
+            dir.path(),
+            "echo 'Connection closed by remote host' >&2; exit 255",
+            "i=0; while [ ! -e up ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; echo MAVI_UP; read hold",
+            Duration::from_millis(1500),
+        );
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_reconnecting")
+        });
+        assert_eq!(session.begin_turn(None, None).unwrap_err(), RECONNECTING);
+        assert_eq!(session.summary().turns, 0);
+        assert_eq!(session.write("lost".into()).unwrap_err(), RECONNECTING);
+        // A turn that slipped through all the same is closed when the new
+        // connection is up: it went to the old one.
+        session.core.lock().unwrap().phase = MaviPhase::Working;
+        std::fs::write(dir.path().join("up"), "").unwrap();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
+        });
+        let summary = session.summary();
+        assert_eq!(summary.phase, MaviPhase::Idle);
+        assert_eq!(summary.last_turn.as_deref(), Some("interrupted"));
+        session.stop();
+    }
+
+    /// A drop answers a mode change that was waiting on the lost agent, and
+    /// forgets the background tasks that ran on it.
+    #[cfg(unix)]
+    #[test]
+    fn a_drop_answers_the_waiting_mode_change_and_clears_background_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, seen) = flapping(
+            dir.path(),
+            r#"echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1"}]}'
+read change; echo 'Connection reset by peer' >&2; exit 255"#,
+            "echo MAVI_UP; read hold",
+            Duration::from_millis(10),
+        );
+        wait_for(&seen, |_| session.summary().background_tasks == 1);
+        assert_eq!(
+            session.set_mode("inspect".into(), "plan").unwrap_err(),
+            "The connection dropped before the mode change was confirmed."
+        );
+        assert_eq!(session.summary().background_tasks, 0);
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
+        });
+        session.stop();
+    }
+
+    /// The remote program shares ssh's stderr: its own "Permission denied" is
+    /// not ssh refusing to sign in.
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_programs_permission_error_does_not_stop_a_later_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, seen) = flapping(
+            dir.path(),
+            "echo 'bash: /etc/foo: Permission denied' >&2; echo 'mcp: authentication failed' >&2; \
+             echo 'client_loop: send disconnect: Broken pipe' >&2; exit 255",
+            "echo MAVI_UP; read hold",
+            Duration::from_millis(10),
+        );
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
+        });
+        session.stop();
+    }
+
+    /// Ending the local ssh is not ending the agent on the host. A stop asks
+    /// the host once, and says so when it could not be confirmed there.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_the_host_does_not_confirm_is_not_shown_as_a_clean_end() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (sent, answer, warned) in [
+            (true, Err("no route".to_owned()), true),
+            (true, Ok(()), false),
+            // It was never given anything to do.
+            (false, Err("no route".to_owned()), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (session, seen) = flapping(
+                dir.path(),
+                "read a; read hold",
+                "exit 1",
+                Duration::from_millis(10),
+            );
+            let asked = Arc::new(AtomicUsize::new(0));
+            session.set_remote_end({
+                let asked = Arc::clone(&asked);
+                let answer = answer.clone();
+                Box::new(move || {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    answer.clone()
+                })
+            });
+            if sent {
+                session.send("work").unwrap();
+            }
+            session.stop();
+            session.stop();
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || asked.load(Ordering::SeqCst) == 1
+            ));
+            if warned {
+                wait_for(&seen, |s| {
+                    s.last()
+                        .is_some_and(|(n, v)| *n == STATUS_EVENT && v["exit_ok"] == false)
+                });
+                let lines = lines_of(&seen.lock().unwrap());
+                assert!(
+                    lines.iter().any(|l| l["type"] == "mavi_notice"
+                        && l["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("may still be running on devbox"))),
+                    "{lines:?}"
+                );
+            } else {
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!saw(&seen, "mavi_notice"));
+                assert!(session.summary().exit_ok);
+            }
+            assert_eq!(session.summary().phase, MaviPhase::Ended);
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[cfg(unix)]
@@ -3502,9 +3892,9 @@ exit 255
                 let run = runs.fetch_add(1, Ordering::SeqCst);
                 let script = if run < 4 {
                     // Stay alive past `stable_after` (50ms), then drop like a transient SSH flap.
-                    "sleep 0.15; echo 'Connection reset by peer' >&2; exit 255"
+                    "echo MAVI_UP; sleep 0.15; echo 'Connection reset by peer' >&2; exit 255"
                 } else {
-                    "read hold"
+                    "echo MAVI_UP; read hold"
                 };
                 let mut cmd = Command::new("sh");
                 cmd.args(["-c", script]).current_dir(&root);

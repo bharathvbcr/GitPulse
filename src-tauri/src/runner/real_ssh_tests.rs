@@ -15,7 +15,6 @@
 //! its recipe (`podman rmi <tag>` removes it).
 //!
 //! The tests that use this are `#[ignore]`: run them with
-//! `scripts/real-ssh-test.sh` or
 //! `cargo test --lib real_ssh -- --ignored --nocapture`.
 //! With no podman they fail loudly; they never pass by returning early.
 
@@ -1148,7 +1147,9 @@ fn real_ssh_waylode_ptyd_tmuxless_lifecycle() {
     );
 
     // Detach + Attach without re-running the agent.
-    client.detach(&remote_id).expect("Detach succeeds");
+    client
+        .detach(&remote_id, "real-tab-1")
+        .expect("Detach succeeds");
     client
         .attach(
             &remote_id,

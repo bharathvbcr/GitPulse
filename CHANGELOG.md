@@ -13,6 +13,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Runners panel.** Rename a runner, check all runners at once, pick a host from your
+  ssh config, and see why a check failed and how many places have a session open. The
+  host key is optional when ssh already trusts the host: the key ssh verified is
+  pinned and shown before you confirm.
+
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →
   Browser → Only open local addresses** brings the old limit back, on every plan.
@@ -253,6 +258,27 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   named by its whole hash.
 
 ### Fixed
+
+- **The phone and the desktop speak the same protocol.** The phone's own types had
+  drifted from the desktop's, so an inbox snapshot failed, terminal output came
+  through empty and answered approvals stayed listed. Both now read one shared set
+  of event examples. Signed decisions are kept until the desktop settles them, lost
+  or reordered frames are noticed, and a dead link is replaced. Pairing a phone is
+  still not available.
+- **Runner connections end cleanly and can be taken over.** A runner tab whose link
+  drops says why and offers **Reconnect** in the same place. Opening a session that
+  another tab shows moves it. A computer that lost its link no longer locks you out
+  of a runner: a new connection ends the old one. Runners need the updated
+  `waylode-ptyd` for this.
+- **Stopping a runner session holds.** The desktop app now retries a stop that could
+  not reach its host, and a session stopped while it is being sent never starts its
+  agent. One slow runner no longer holds up the list for the others.
+- **Personal ssh settings no longer change runner connections.** Shared connections
+  and `RemoteCommand` from `~/.ssh/config` are turned off for them, and a pinned host
+  key follows `HostKeyAlias`.
+- **Mavi over ssh.** Resuming a conversation first ends an agent left running for it
+  on the host. "Reconnected" shows only once the host has answered, a turn cut off by
+  a drop is closed, and a changed host key is told apart from an unknown one.
 
 - **A file linked from a Markdown note opens in the pane that shows the note.** In the terminal dock's file pane the click changed the Code page instead, and the pane stayed where it was. A link to a line (`#L12`) opens at that line, a link to a folder or a missing file says so, and the notes listed as linking here can be clicked.
 - One unreadable line in the old terminal session list no longer keeps every new session from being saved, and Waylode tells you when it can't open the list.

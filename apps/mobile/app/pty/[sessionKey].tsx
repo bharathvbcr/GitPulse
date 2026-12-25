@@ -8,7 +8,7 @@ import { WebView } from "react-native-webview";
 import { WaylodeCrypto } from "@waylode/crypto";
 import { isPtyInputUnlocked } from "@/client/ControlPlaneClient";
 import { PtyAccessoryBar } from "@/components/PtyAccessoryBar";
-import { PtyTextBuffer } from "@/pty/ptyTextBuffer";
+import { PtyTextBuffer } from "@/state/ptyTextBuffer";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 

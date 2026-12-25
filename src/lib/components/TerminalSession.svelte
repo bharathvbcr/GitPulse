@@ -396,7 +396,9 @@
     rememberEndedTail,
     shouldReleaseEndedBuffer,
   } from "../terminal/endedBuffer";
-  import { isRunnerSession } from "../terminal/runnerSessions";
+  import { isRunnerSession, runnerSessionIdFor } from "../terminal/runnerSessions";
+  import { reconnectRunnerTab } from "../terminal/runnerReconnect";
+  import { reconnectRunnerSession } from "../runners/client";
   import { afterPendingWrites, createEndedHydrator, formatSessionClosedBanner } from "../terminal/endedHydration";
   import type { AgentArtifactRead, TerminalSpawned } from "../terminal/runResult";
   import type { EffectiveIsolation } from "../isolation/types";
@@ -2266,11 +2268,37 @@
    * `attachSpawned` (set for nothing else), or, after a reload or from
    * Sessions, known by its id (`runnerSessions`). Such a tab has no restart: the only start this
    * view can make is a local `cmd_terminal_spawn` in `workPath`, which would
-   * run a local agent under the runner's title. Reconnecting is the runners
-   * panel's, which hands over a new tab.
+   * run a local agent under the runner's title. Reconnecting opens a new tab:
+   * the runners panel's, or `reconnectRunner` below in this one's place.
    */
   const runnerAdopted = untrack(() => Boolean(attachSpawned) || isRunnerSession(attachSessionId));
-  const RUNNER_NO_RESTART = "This tab showed a remote runner session, so it is not restarted here. Reconnect it from Remote SSH Runners in Fleet.";
+  /** The runner session this tab shows, when the hand-over named it. */
+  const runnerSessionId = untrack(() => (runnerAdopted ? runnerSessionIdFor(attachSessionId) : null));
+  const RUNNER_NO_RESTART = runnerSessionId
+    ? "This tab showed a remote runner session, so it is not restarted here. Use Reconnect once it has ended."
+    : "This tab showed a remote runner session, so it is not restarted here. Reconnect it from Remote SSH Runners in Fleet.";
+  /** Nothing is attached here any more; a lost chunk or a failed close is an error with the session still held. */
+  let runnerDetached = $state(false);
+  let runnerReconnecting = $state(false);
+
+  /** Attaches to the runner's session again, in a new tab that takes this one's place. Never starts an agent. */
+  async function reconnectRunner() {
+    if (!runnerSessionId || !runnerDetached || runnerReconnecting) return;
+    runnerReconnecting = true;
+    warning = null;
+    try {
+      await reconnectRunnerTab({
+        runnerSessionId,
+        reconnect: reconnectRunnerSession,
+        open: (terminal) => terminalLaunchRequests.requestAttach(repoPath, { terminal, launcher, runnerSessionId, replacesTabId: tabId }),
+        describe: (cause) => describeError(cause, "terminal"),
+      });
+    } catch (cause: unknown) {
+      warning = describeError(cause, "terminal");
+    } finally {
+      runnerReconnecting = false;
+    }
+  }
 
   /**
    * Runs a command that starts or takes over a session with that session's
@@ -2439,6 +2467,7 @@
             stopAgentMeta = null;
           }
           exited = status === "exited";
+          runnerDetached = exited || (status === "error" && !lifecycle?.isCurrent(nativeSessionId));
           if (exited) {
             // A server the session ran ended with it; nothing is left to preview.
             devServer.reset();
@@ -4398,6 +4427,12 @@
   });
 </script>
 
+{#snippet reconnectButton()}
+  <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-reconnect-runner" onclick={() => void reconnectRunner()} disabled={runnerReconnecting} title="Attach to this session on its runner again">
+    <RotateCw size={12} class={runnerReconnecting ? "animate-spin" : ""} /> Reconnect
+  </button>
+{/snippet}
+
 <div class="h-full w-full flex flex-col min-h-0 min-w-0">
   <!-- Mounted from the start, so the text that lands in it later is announced;
        a status inserted together with its words is mostly left unread. The
@@ -4610,6 +4645,8 @@
           <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
             <RotateCw size={12} /> Try again
           </button>
+        {:else if runnerSessionId && runnerDetached}
+          {@render reconnectButton()}
         {:else}
           <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
             <RotateCw size={12} /> {taskRunId ? "Reconnect run" : "Try again"}
@@ -4631,6 +4668,9 @@
           <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-resume-claude" onclick={() => void resumeEnded()} title={launcher === "agy" ? (resumeOffer === AGY_CONTINUE_SENTINEL ? "Resume Antigravity's latest conversation in this workspace with --continue" : "Resume this Antigravity conversation with --conversation, in the same directory and permission mode") : "Resume this Claude Code conversation with --resume, in the same directory and permission mode"}>
             <RotateCw size={12} /> Resume
           </button>
+        {/if}
+        {#if runnerSessionId}
+          {@render reconnectButton()}
         {/if}
         <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId || runnerAdopted} title={taskRunId ? "Start a new run from the task details." : runnerAdopted ? RUNNER_NO_RESTART : "Restart this terminal"}>
           <RotateCw size={12} /> Restart

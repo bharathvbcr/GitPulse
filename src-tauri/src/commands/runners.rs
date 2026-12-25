@@ -146,6 +146,18 @@ pub async fn cmd_runner_probe(runner_id: String) -> Result<RunnerProbe, IpcError
     .await
 }
 
+/// Changes the label a runner is shown under. Local: the host is not asked, and
+/// its sessions and approvals stay.
+#[tauri::command(async)]
+pub async fn cmd_runner_rename(id: String, label: String) -> Result<RunnerView, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .rename(&id, &label)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
 /// The approvals of one runner, or of all of them, after ending those whose host
 /// is no longer the approved one. Needs no confirmation: it only reads.
 #[tauri::command(async)]

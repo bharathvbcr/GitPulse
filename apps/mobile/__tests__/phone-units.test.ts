@@ -8,7 +8,7 @@ import {
   PTY_MAX_COLUMNS,
   PTY_MAX_LINES,
   PtyTextBuffer,
-} from "../src/pty/ptyTextBuffer";
+} from "../src/state/ptyTextBuffer";
 import { bindConnectionToAppState } from "../src/state/appLifecycle";
 import { PendingDenials, type DenialLinkState } from "../src/state/pendingDenials";
 

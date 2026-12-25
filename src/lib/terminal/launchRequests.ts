@@ -5,6 +5,7 @@ import { writable } from "svelte/store";
 import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
 import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
 import type { TerminalSpawned } from "./runResult";
+import { rememberRunnerSession } from "./runnerSessions";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { AGENT_PROMPT_MAX_BYTES } from "./agentPromptText";
 import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
@@ -110,6 +111,8 @@ interface LaunchRequest {
   permissionMode?: PermissionMode;
   /** A session already started, with its output already bound on the PTY bus, to show in a tab (`requestAttach`). */
   attachTerminal?: TerminalSpawned;
+  /** The ended tab `attachTerminal`'s tab takes the place of. */
+  replacesTabId?: string;
   complete(error?: string): void;
 }
 
@@ -261,16 +264,26 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      */
     async requestAttach(
       repoPath: string,
-      options: { terminal: TerminalSpawned; launcher?: LauncherKind; title?: string },
+      options: {
+        terminal: TerminalSpawned;
+        launcher?: LauncherKind;
+        title?: string;
+        /** The runner session the terminal shows, kept so its tab can reconnect it. */
+        runnerSessionId?: string;
+        /** An ended tab this one takes the place of. */
+        replacesTabId?: string;
+      },
       signal?: AbortSignal,
     ): Promise<void> {
       if (!options.terminal.id.trim()) throw new Error("A terminal tab needs the session it is to show.");
+      if (options.runnerSessionId) rememberRunnerSession(options.terminal.id, options.runnerSessionId);
       const trimmedTitle = options.title?.trim();
       return enqueue(
         {
           repoPath,
           launcher: options.launcher ?? "shell",
           attachTerminal: options.terminal,
+          ...(options.replacesTabId ? { replacesTabId: options.replacesTabId } : {}),
           ...(trimmedTitle ? { name: trimmedTitle } : {}),
         },
         signal,

@@ -24,6 +24,7 @@
     TriangleAlert,
   } from "@lucide/svelte";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
+  import { checkRemote } from "../../mavi/remoteCheck";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import {
@@ -600,9 +601,12 @@
     probing = true;
     error = null;
     try {
-      probe = await maviClient.sshProbe(host.trim(), dir.trim());
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      const answer = await checkRemote(
+        () => ({ host: host.trim(), dir: dir.trim() }),
+        (h, d) => maviClient.sshProbe(h, d),
+      );
+      if (answer && "probe" in answer) probe = answer.probe;
+      else if (answer) error = answer.error;
     } finally {
       probing = false;
     }
