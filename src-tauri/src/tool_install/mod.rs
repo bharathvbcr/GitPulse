@@ -4065,6 +4065,8 @@ if [ "$1" = "--version" ]; then
   printf '{{"ok":true,"id":"dc-compat","component":"dc-compat","protocol_version":{},"manifest_digest":"{}"}}\n'
   exit 0
 fi
+# Read the request first, as the real one does: exiting early breaks the pipe.
+cat >/dev/null
 printf '{{"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"{}","ok":false,"status":"incompatible","expected":{{"expected_schema_version":30,"code_graph_schema_version":5}},"reported":{{"expected_schema_version":22,"code_graph_schema_version":2}},"mismatches":[{{"field":"expected_schema_version","expected":30,"reported":22}}],"missing_fields":[],"detail":"devmap expected_schema_version mismatch: expected 30, reported 22","remediation":"Upgrade devmap."}}]}}\n'
 exit 0
 "#,
