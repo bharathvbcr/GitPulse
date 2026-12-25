@@ -95,7 +95,7 @@
     splitRecipesStore,
     type SavedSplitRecipe,
   } from "../terminal/splitRecipes";
-  import { broadcastRecipients } from "../terminal/broadcastInput";
+  import { broadcastRecipients } from "../terminal/broadcastPanes";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";

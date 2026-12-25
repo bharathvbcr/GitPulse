@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { adaptBroadcastInput, broadcastRecipients } from "./broadcastInput";
+import { adaptBroadcastInput, broadcastRecipients } from "./broadcastPanes";
 import { PASTE_END, PASTE_START } from "./pasteGuard";
 
 describe("broadcastRecipients", () => {
