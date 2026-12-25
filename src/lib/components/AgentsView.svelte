@@ -232,14 +232,16 @@
   const scopeLabel = $derived.by(surface.derive(() => ($agentsRepositoryScope ? displayName($agentsRepositoryScope) : "")));
   // Mavi threads are agents too: listed under the plane's rows, in its
   // columns, under the same filter and scope, and counted in the headline.
-  const rawMaviRows = $derived.by(
-    surface.derive(() =>
-      maviAgentRows(maviStore.records, (record) => maviStore.summaryOf(record), (record) => maviStore.status(record), {
-        filter,
-        scope: $agentsRepositoryScope || null,
-        sameRepo: (a, b) => sameRepo(a, b, pathOpts),
-      }),
-    ),
+  const maviRowsUnder = (shown: AgentFilter) =>
+    maviAgentRows(maviStore.records, (record) => maviStore.summaryOf(record), (record) => maviStore.status(record), {
+      filter: shown,
+      scope: $agentsRepositoryScope || null,
+      sameRepo: (a, b) => sameRepo(a, b, pathOpts),
+    });
+  const rawMaviRows = $derived.by(surface.derive(() => maviRowsUnder(filter)));
+  /** Threads the filter alone hides: an empty page must not say there is no agent work. */
+  const maviHiddenByFilter = $derived.by(
+    surface.derive(() => (filter !== "all" && rawMaviRows.length === 0 ? maviRowsUnder("all").length : 0)),
   );
   const maviRows = $derived(searchMaviRows(rawMaviRows, searchQuery));
   const groupMode = $derived.by(surface.derive(() => $interfaceStore.agentsGroupByRepo));
@@ -1327,6 +1329,18 @@
           <div class="gp-notice" data-tone="unknown" role="status">Sessions couldn't be read. The notes above are the reason, not an empty workspace.</div>
         {:else if plane.gaps.length > 0 || scanning}
           <div class="gp-notice" data-tone="unknown" role="status">Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div>
+        {:else if maviHiddenByFilter > 0}
+          <EmptyState
+            compact
+            icon={Bot}
+            title="Nothing matches this filter"
+            hint="It hides {plural(maviHiddenByFilter, "Mavi thread", "Mavi threads")}."
+            action={{
+              label: "Show all",
+              onClick: () => interfaceStore.setAgentsFilter("all"),
+              icon: X,
+            }}
+          />
         {:else}
           <EmptyState compact icon={Bot} title="No agent work yet" hint="No agent checkouts, terminals or task runs in the open repositories. A checkout appears when its path is an agent worktree. A terminal appears when this window started it." />
         {/if}
