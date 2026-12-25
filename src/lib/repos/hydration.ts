@@ -92,6 +92,11 @@ export function repositoryTrustRefused(cause: unknown): boolean {
   return ipcErrorKind(cause) === "repository_trust_required";
 }
 
+/** True when the path is a folder that is not a Git repository. */
+export function notAGitRepository(cause: unknown): boolean {
+  return ipcErrorKind(cause) === "not_a_git_repository";
+}
+
 export function branchStatsKey(
   name: string,
   isRemote: boolean,

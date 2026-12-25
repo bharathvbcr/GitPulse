@@ -142,6 +142,22 @@ pub async fn cmd_cancel_clone(progress_id: String) -> Result<bool, IpcError> {
     off_thread(move || Ok(GitWriter::cancel_clone(&progress_id))).await
 }
 
+/// The folder the Clone dialog starts with. `last_used` is where the last clone
+/// went, used while it still exists.
+#[tauri::command(async)]
+pub async fn cmd_default_clone_dir(last_used: Option<String>) -> Result<Option<String>, IpcError> {
+    off_thread(move || Ok(GitWriter::default_clone_dir(last_used.as_deref()))).await
+}
+
+/// Where a clone would land and what would stop it. Reads the filesystem only.
+#[tauri::command(async)]
+pub async fn cmd_preview_clone_destination(
+    url: String,
+    target_dir: String,
+) -> Result<CloneDestinationPreview, IpcError> {
+    off_thread(move || GitWriter::preview_clone_destination(&url, &target_dir)).await
+}
+
 /// Whether a usable git is installed: missing, older than 2.36, or broken,
 /// each with a message the user can act on. Asked once at startup.
 #[tauri::command(async)]

@@ -2,12 +2,20 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import Checkbox from "./Checkbox.svelte";
   import { invoke, ipcErrorKind } from "../ipc/invoke";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { guardedDismiss } from "./modalGuard";
   import { fade, scale } from "svelte/transition";
   import { repoStore } from "../stores/repoStore";
+  import { toastStore } from "../stores/toastStore";
+  import {
+    defaultCloneDir,
+    rememberCloneParent,
+    trustClone,
+    type CloneDestinationPreview,
+  } from "../repos/cloneDestination";
   import {
     backdropFade,
     backdropFadeOut,
@@ -37,6 +45,9 @@
   let branch = $state("");
   let depthText = $state("");
   let recurseSubmodules = $state(false);
+  /** Off until asked for: trust lets the repository's own code run. */
+  let trustAfterClone = $state(false);
+  let destination = $state<CloneDestinationPreview | null>(null);
   let progress = $state<{ phase: string; percent: number | null } | null>(null);
   /** The clone git is running now; null before it starts and once it has ended. */
   let runningCloneId = $state<string | null>(null);
@@ -61,6 +72,42 @@
     percent: number | null;
   }
 
+  // Fills an empty destination when the dialog opens; a typed one is kept.
+  $effect(() => {
+    if (!isOpen) return;
+    let closed = false;
+    void defaultCloneDir()
+      .then((dir) => {
+        if (!closed && !untrack(() => targetDir).trim()) targetDir = dir;
+      })
+      .catch(() => {
+        // The field stays empty, as it was before there was a default.
+      });
+    return () => {
+      closed = true;
+    };
+  });
+
+  $effect(() => {
+    if (!isOpen || !targetDir.trim()) {
+      destination = null;
+      return;
+    }
+    const args = { url, targetDir };
+    let stale = false;
+    const timer = setTimeout(() => {
+      void invoke<CloneDestinationPreview>("cmd_preview_clone_destination", args)
+        .catch(() => null)
+        .then((preview) => {
+          if (!stale) destination = preview;
+        });
+    }, 150);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  });
+
   async function pickTargetDir() {
     try {
       const folder = await invoke<string | null>("cmd_pick_folder");
@@ -77,6 +124,20 @@
     cancelNote = null;
     cancelAsked = false;
     progress = null;
+    // Asked again now: the preview on screen may be older than the disk, and git
+    // would only fail on a taken folder after downloading everything.
+    try {
+      destination = await invoke<CloneDestinationPreview>("cmd_preview_clone_destination", { url, targetDir });
+    } catch {
+      // The clone checks the destination itself and says what is wrong with it.
+      // An older preview may be for another folder, so it must not decide.
+      destination = null;
+    }
+    if (destination?.problem) {
+      errorMsg = destination.problem;
+      isCloning = false;
+      return;
+    }
     // The id ties progress events to this clone, not another window's.
     const progressId = `clone-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     let unlisten: UnlistenFn | null = null;
@@ -107,7 +168,21 @@
         cancelNote = `The clone finished before it was cancelled. It is in ${clonedPath}.`;
         return;
       }
-      await repoStore.openRepo(clonedPath);
+      rememberCloneParent(clonedPath);
+      let deferTrust = false;
+      if (trustAfterClone) {
+        // One clone's answer is not the next one's.
+        trustAfterClone = false;
+        progress = { phase: "Waiting for you to confirm trust…", percent: null };
+        try {
+          await trustClone(clonedPath);
+        } catch (err: unknown) {
+          // The clone stands; open it untrusted and do not ask twice.
+          deferTrust = true;
+          toastStore.warning(`Cloned, but not trusted: ${reportPanelError("clone", err)}`);
+        }
+      }
+      await repoStore.openRepo(clonedPath, { deferTrust });
       onClose?.();
     } catch (err: unknown) {
       if (ipcErrorKind(err) === "remote_cancelled") cancelNote = "Clone cancelled.";
@@ -214,7 +289,23 @@
               <FolderOpen size={14} />
             </button>
           </div>
+          {#if destination && !isCloning}
+            <p class="mt-1 text-micro text-textMuted break-all">Clones into <span class="font-mono">{destination.resolved_path}</span></p>
+            {#if destination.problem}<p role="status" class="mt-1 text-micro text-warn break-all">{destination.problem}</p>{/if}
+          {/if}
         </div>
+
+        {#if destination?.trusted_folder}
+          <p class="text-meta text-textMuted break-all">In the trusted folder <span class="font-mono">{destination.trusted_folder}</span>, so this repository is trusted once it is cloned.</p>
+        {:else}
+          <Checkbox
+            label="Trust this repository after cloning"
+            description="Lets its scripts, agents and terminals run here. You confirm it once it is cloned."
+            checked={trustAfterClone}
+            disabled={isCloning}
+            onchange={(next) => (trustAfterClone = next)}
+          />
+        {/if}
 
         <details bind:open={showOptions} class="text-meta">
           <summary class="cursor-pointer text-textMuted select-none">Settings</summary>

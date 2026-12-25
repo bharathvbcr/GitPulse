@@ -53,7 +53,42 @@ describe("CloneModal cancel", () => {
     const clone = between("async function handleClone()", "async function cancelClone()");
     const finished = clone.indexOf("if (cancelAsked) {");
     expect(finished).toBeGreaterThan(-1);
-    expect(finished).toBeLessThan(clone.indexOf("repoStore.openRepo(clonedPath)"));
+    expect(finished).toBeLessThan(clone.indexOf("repoStore.openRepo(clonedPath"));
     expect(clone).toMatch(/if \(cancelAsked\) \{[\s\S]*?\$\{clonedPath\}[\s\S]*?return;/);
+  });
+});
+
+describe("CloneModal destination", () => {
+  it("fills only an empty destination, and previews where the clone lands", () => {
+    expect(source).toContain("if (!closed && !untrack(() => targetDir).trim()) targetDir = dir;");
+    expect(source).toContain("Clones into <span");
+    expect(source).toContain("{destination.problem}</p>");
+  });
+
+  it("checks the destination again before it downloads anything", () => {
+    const clone = between("async function handleClone()", "async function cancelClone()");
+    const check = clone.indexOf('"cmd_preview_clone_destination"');
+    const refused = clone.indexOf("if (destination?.problem) {");
+    expect(check).toBeGreaterThan(-1);
+    expect(refused).toBeGreaterThan(check);
+    // A check that failed leaves no older preview behind to refuse the clone.
+    expect(clone.slice(check, refused)).toMatch(/catch \{[^}]*destination = null;/);
+    expect(clone.indexOf('"cmd_clone_repo"')).toBeGreaterThan(refused);
+  });
+});
+
+describe("CloneModal trust", () => {
+  it("offers trust unticked, and forgets the answer after each clone", () => {
+    const { body } = render(CloneModal, { props: { isOpen: true } });
+    expect(body).toContain("Trust this repository after cloning");
+    expect(body).not.toMatch(/<input[^>]*\schecked/);
+    expect(source).toContain("let trustAfterClone = $state(false);");
+    expect(source).toMatch(/if \(trustAfterClone\) \{[^}]*trustAfterClone = false;/);
+  });
+
+  it("still opens a clone whose trust was declined, without asking twice", () => {
+    const clone = between("async function handleClone()", "async function cancelClone()");
+    expect(clone).toMatch(/catch \(err: unknown\) \{[^}]*deferTrust = true;/);
+    expect(clone).toContain("repoStore.openRepo(clonedPath, { deferTrust })");
   });
 });

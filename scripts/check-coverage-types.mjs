@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 218 contracts over
- * 587 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 219 contracts over
+ * 588 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -208,6 +208,9 @@ export const CONTRACTS = Object.freeze([
   // A commit refused for want of an identity offers to set one from these;
   // a renamed field would prefill nothing and look like "no identity".
   { label: "git-identity", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "gitPreflight.ts"), structs: ["GitIdentity"] },
+  // Where a clone would land: a renamed `problem` would show a destination that
+  // cannot take the clone as free.
+  { label: "clone-destination", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "cloneDestination.ts"), structs: ["CloneDestinationPreview"] },
   { label: "git-preflight", rustPath: rust("engine", "git_cli", "preflight.rs"), tsPath: ts("repos", "gitPreflight.ts"), structs: ["GitPreflight"] },
   { label: "insights", rustPath: rust("insights", "mod.rs"), tsPath: ts("insights", "types.ts"), structs: [
     "WorktreeSummary", "AgentKindCount", "AgentSummary", "WorktreeFacet", "ChangesFacet",

@@ -20,9 +20,9 @@ use crate::engine::git_reader::{
 };
 use crate::engine::git_writer::{
     list_rebase_commits, reworded_message, validate_oid_or_revision, validate_ref_name,
-    AutoFetchOutcome, CloneOptions, CloneProgress, FetchOptions, GitIdentity, IdentityScope,
-    IndexAction, MergeMode, PullOptions, RebaseOutcome, RebaseRangeCommit, RebaseStep,
-    StashSaveOptions,
+    AutoFetchOutcome, CloneDestinationPreview, CloneOptions, CloneProgress, FetchOptions,
+    GitIdentity, IdentityScope, IndexAction, MergeMode, PullOptions, RebaseOutcome,
+    RebaseRangeCommit, RebaseStep, StashSaveOptions,
 };
 use crate::engine::process::read_cancel::ReadScope;
 use crate::engine::{

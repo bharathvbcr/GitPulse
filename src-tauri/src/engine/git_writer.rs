@@ -3,10 +3,10 @@
 
 use crate::diff::IndexEntry;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_global_observed_with_env, git_rebase_with_todo,
-    git_text, git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
-    read_objects_batch, resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
-    BatchObject,
+    find_git_root, git_captured, git_captured_with_stdin, git_global, git_global_observed_with_env,
+    git_rebase_with_todo, git_text, git_text_network, git_with_stdin, git_with_timeout,
+    is_git_repository, is_transient_git_lock_error, read_objects_batch, resolve_git_common_dir,
+    resolve_git_dir, sandbox_join, validate_repo, BatchObject,
 };
 use crate::engine::git_reader::parse_status_records;
 use crate::engine::git_reader::{
@@ -6176,6 +6176,157 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         Ok(clone_str)
     }
+
+    /// Runs `git init` in an existing folder and returns its canonical path.
+    ///
+    /// Refuses a symlink, the filesystem root, a folder every account can write
+    /// to (its `.git` could be replaced), and a folder that is or sits inside a
+    /// repository: one nested in another hides its files from the outer one.
+    pub fn init_repo(dir_path: &str) -> Result<String, CommandError> {
+        if dir_path.is_empty() || dir_path.chars().any(char::is_control) {
+            return Err("Invalid folder path".into());
+        }
+        let path = Path::new(dir_path);
+        if !path.is_absolute() {
+            return Err("Folder path must be absolute".into());
+        }
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("Cannot access folder '{}': {error}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Folder '{}' is a symlink; choose the folder it points to",
+                path.display()
+            )
+            .into());
+        }
+        if !meta.is_dir() {
+            return Err(format!("Not a directory: {}", path.display()).into());
+        }
+        let canonical = crate::engine::process::canonicalize_plain(path)
+            .map_err(|error| format!("Cannot resolve folder '{}': {error}", path.display()))?;
+        if canonical.parent().is_none() {
+            return Err("The filesystem root cannot be made a Git repository".into());
+        }
+        if is_git_repository(&canonical) {
+            return Err(format!("Already a Git repository: {}", canonical.display()).into());
+        }
+        if let Some(enclosing) = find_git_root(&canonical) {
+            return Err(format!(
+                "'{}' is inside the Git repository at {}",
+                canonical.display(),
+                enclosing.display()
+            )
+            .into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o002 != 0 {
+                return Err(format!(
+                    "Every account on this computer can write to '{}'; remove that permission \
+                     before making it a Git repository",
+                    canonical.display()
+                )
+                .into());
+            }
+        }
+        let folder = canonical.to_str().ok_or("Folder path is not UTF-8")?;
+        git_global(&["-C", folder, "init"])?;
+        Ok(folder.to_string())
+    }
+
+    /// The folder the Clone dialog starts with: the parent of the last clone
+    /// while it still exists, else `Projects` in the home folder when there is
+    /// one, else the home folder.
+    pub fn default_clone_dir(last_used: Option<&str>) -> Option<String> {
+        let home = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+            .map(PathBuf::from);
+        default_clone_dir_in(last_used, home.as_deref())
+    }
+
+    /// Where [`Self::clone_repo_with`] would put a clone of `url`, and what
+    /// would stop it, read from the filesystem alone. An empty `url` previews
+    /// the destination folder itself.
+    pub fn preview_clone_destination(
+        url: &str,
+        target_dir: &str,
+    ) -> Result<CloneDestinationPreview, CommandError> {
+        let url = url.trim();
+        let dest = resolve_clone_destination(Path::new(target_dir.trim()))?;
+        let is_parent_directory = dest.is_dir();
+        let dest_is_repo = dest.join(".git").exists();
+        let clone_path = if is_parent_directory && !url.is_empty() {
+            resolve_clone_destination(&dest.join(crate::engine::git_cli::repo_name_from_url(url)))?
+        } else {
+            dest
+        };
+        let problem = if dest_is_repo {
+            Some("Destination is already a Git repository".to_string())
+        } else if is_parent_directory && url.is_empty() {
+            None
+        } else if clone_path.join(".git").exists() {
+            Some(format!("Already cloned at {}", clone_path.display()))
+        } else if std::fs::symlink_metadata(&clone_path).is_ok() {
+            Some(format!("Already exists: {}", clone_path.display()))
+        } else {
+            None
+        };
+        Ok(CloneDestinationPreview {
+            problem,
+            trusted_folder: covering_trusted_folder(&clone_path),
+            resolved_path: clone_path.to_string_lossy().into_owned(),
+        })
+    }
+}
+
+/// Where a clone would land. Mirrors `CloneDestinationPreview` in
+/// `src/lib/repos/cloneDestination.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloneDestinationPreview {
+    pub resolved_path: String,
+    /// Why a clone there would fail, when it would.
+    pub problem: Option<String>,
+    /// The trusted folder the clone would sit in, which trusts it with no
+    /// further question.
+    pub trusted_folder: Option<String>,
+}
+
+fn default_clone_dir_in(last_used: Option<&str>, home: Option<&Path>) -> Option<String> {
+    /// Resolved, because a clone refuses a destination that is itself a symlink
+    /// (a linked `~/Projects`), and one that names no entry, such as `/`.
+    fn usable(dir: &Path) -> Option<PathBuf> {
+        if !dir.is_absolute() {
+            return None;
+        }
+        crate::engine::process::canonicalize_plain(dir)
+            .ok()
+            .filter(|dir| dir.is_dir() && dir.file_name().is_some())
+    }
+    last_used
+        .and_then(|dir| usable(Path::new(dir)))
+        .or_else(|| {
+            let home = home?;
+            usable(&home.join("Projects")).or_else(|| usable(home))
+        })
+        .map(|dir| dir.to_string_lossy().into_owned())
+}
+
+/// The deepest live trusted folder `path` is in. A store that cannot be read
+/// names none: the preview then promises nothing, and trust is judged again
+/// when the clone is opened.
+fn covering_trusted_folder(path: &Path) -> Option<String> {
+    crate::repository_trust::folder::list_all()
+        .ok()?
+        .folders
+        .into_iter()
+        .filter(|entry| entry.live)
+        // The store spells a folder `\\?\C:\...` on Windows and `path` is plain.
+        .filter_map(|entry| crate::engine::process::canonicalize_plain(&entry.folder).ok())
+        .filter(|folder| path.starts_with(folder))
+        .max_by_key(|folder| folder.components().count())
+        .map(|folder| folder.to_string_lossy().into_owned())
 }
 
 fn allocate_clone_staging(parent: &Path) -> Result<PathBuf, CommandError> {
@@ -15049,6 +15200,126 @@ mod tests {
             "the diagnosis survives: {missing}",
             missing = missing.message()
         );
+    }
+
+    #[test]
+    fn init_repo_makes_a_plain_folder_a_repository_and_refuses_it_twice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let folder = dir.path().join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.to_str().unwrap();
+        let before = validate_repo(folder).unwrap_err();
+        assert_eq!(before.kind(), IpcErrorKind::NotAGitRepository, "{before:?}");
+
+        let made = GitWriter::init_repo(folder).unwrap();
+        assert!(Path::new(&made).join(".git").is_dir());
+
+        let again = GitWriter::init_repo(folder).unwrap_err();
+        assert!(again.contains("Already a Git repository"), "{again:?}");
+    }
+
+    #[test]
+    fn init_repo_refuses_a_folder_inside_a_repository_and_paths_it_cannot_use() {
+        let outer = init_repo_with_commit();
+        let nested = outer.path().join("docs").join("deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        let err = GitWriter::init_repo(nested.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("is inside the Git repository at"), "{err:?}");
+        assert!(!nested.join(".git").exists());
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(GitWriter::init_repo(file.to_str().unwrap()).is_err());
+        assert!(GitWriter::init_repo(dir.path().join("missing").to_str().unwrap()).is_err());
+        assert!(GitWriter::init_repo("relative/folder").is_err());
+        assert!(GitWriter::init_repo("").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_repo_refuses_a_symlink_and_a_folder_everyone_can_write_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = GitWriter::init_repo(link.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("symlink"), "{err:?}");
+
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = GitWriter::init_repo(real.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("Every account"), "{err:?}");
+        assert!(!real.join(".git").exists());
+    }
+
+    #[test]
+    fn clone_preview_names_the_folder_and_what_would_stop_the_clone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let parent = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        let parent_text = parent.to_str().unwrap();
+        let url = "https://example.com/team/starter.git";
+        let landing = parent.join("starter");
+        let preview = || GitWriter::preview_clone_destination(url, parent_text).unwrap();
+
+        let free = preview();
+        assert_eq!(Path::new(&free.resolved_path), landing);
+        assert_eq!(free.problem, None);
+        let no_url = GitWriter::preview_clone_destination(" ", parent_text).unwrap();
+        assert_eq!(Path::new(&no_url.resolved_path), parent);
+        assert_eq!(no_url.problem, None);
+
+        std::fs::create_dir(&landing).unwrap();
+        let taken = preview().problem.unwrap();
+        assert!(taken.starts_with("Already exists"), "{taken}");
+        std::fs::create_dir(landing.join(".git")).unwrap();
+        let cloned = preview().problem.unwrap();
+        assert!(cloned.starts_with("Already cloned at"), "{cloned}");
+        let inside = GitWriter::preview_clone_destination(url, landing.to_str().unwrap()).unwrap();
+        assert_eq!(
+            inside.problem.as_deref(),
+            Some("Destination is already a Git repository")
+        );
+
+        let missing = parent.join("no").join("such");
+        assert!(GitWriter::preview_clone_destination(url, missing.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn default_clone_dir_prefers_the_last_one_that_still_exists() {
+        let home = tempfile::TempDir::new().unwrap();
+        let last = tempfile::TempDir::new().unwrap();
+        let text = |path: &Path| {
+            let resolved = crate::engine::process::canonicalize_plain(path).unwrap();
+            Some(resolved.to_str().unwrap().to_string())
+        };
+        let pick = |used: Option<&str>| default_clone_dir_in(used, Some(home.path()));
+
+        assert_eq!(pick(last.path().to_str()), text(last.path()));
+        let gone = last.path().join("gone");
+        assert_eq!(pick(gone.to_str()), text(home.path()));
+        assert_eq!(pick(Some("relative")), text(home.path()));
+        let projects = home.path().join("Projects");
+        std::fs::create_dir(&projects).unwrap();
+        assert_eq!(pick(None), text(&projects));
+        assert_eq!(default_clone_dir_in(None, None), None);
+        assert_eq!(default_clone_dir_in(None, Some(Path::new("/"))), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_clone_dir_is_one_a_clone_accepts_when_projects_is_a_symlink() {
+        let home = tempfile::TempDir::new().unwrap();
+        let real = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(real.path(), home.path().join("Projects")).unwrap();
+
+        let picked = default_clone_dir_in(None, Some(home.path())).unwrap();
+        assert_eq!(Path::new(&picked), real.path().canonicalize().unwrap());
+        let preview =
+            GitWriter::preview_clone_destination("https://example.com/team/starter.git", &picked)
+                .unwrap();
+        assert_eq!(preview.problem, None);
     }
 
     /// What a clone into `parent` may leave there: nothing, once cancelled.

@@ -109,12 +109,15 @@ pub enum IpcErrorKind {
     /// (`GitWriter::cancel_clone`). The frontend says it was cancelled
     /// instead of showing a fault.
     RemoteCancelled,
+    /// The path is a directory that is not a Git repository. The folder picker
+    /// offers to initialize one there.
+    NotAGitRepository,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -130,6 +133,7 @@ impl IpcErrorKind {
         Self::GraphSessionEvicted,
         Self::RestoreWouldOverwrite,
         Self::RemoteCancelled,
+        Self::NotAGitRepository,
     ];
 }
 
