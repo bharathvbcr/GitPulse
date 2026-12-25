@@ -21,6 +21,7 @@
   import BringBackReview from "./BringBackReview.svelte";
   import UngatedChip from "./UngatedChip.svelte";
   import {
+    VM_LIFETIME_HOURS,
     VM_SIZES,
     RUNNER_LAUNCHERS,
     RUNNER_PERMISSION_MODES,
@@ -132,6 +133,9 @@
   let vmSize = $state<(typeof VM_SIZES)[number]>("medium");
   let vmRegion = $state("us-east-1");
   let vmIdleSeconds = $state("3600");
+  /** Blank uses the configured lifetime, else 24 hours (`DEFAULT_MAX_LIFETIME_S`). */
+  let vmMaxLifetimeHours = $state("");
+  const defaultLifetimeHours = $derived(Math.ceil((cloudConfig?.max_lifetime_s ?? 24 * 3600) / 3600));
   // Only used when the configured instance type is one Waylode has no price for.
   // `<input type="number">` binds a number, or null once cleared.
   let vmHourlyCents = $state<string | number | null>("");
@@ -434,6 +438,8 @@
       monthly_budget_cap_cents: capCents,
       instance_type: cfgInstanceType.trim() || null,
       idle_destroy_after_s: idle.value,
+      // Not in this form: kept, since it sets what each VM reserves.
+      max_lifetime_s: cloudConfig?.max_lifetime_s ?? null,
     };
     busyId = "save-cloud-cfg";
     error = null;
@@ -471,6 +477,7 @@
         region: vmRegion.trim() || cfgRegion.trim() || "us-east-1",
         idle_destroy_after_s: idle.value,
         estimated_hourly_cents: estimate.value,
+        max_lifetime_s: vmMaxLifetimeHours ? Number(vmMaxLifetimeHours) * 3600 : null,
       });
       vmAlias = "";
       vmLabel = "";
@@ -748,14 +755,14 @@
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
           <div class="flex items-center justify-between text-meta">
-            <span class="font-medium text-textPrimary">Committed hourly estimates / cap</span>
+            <span class="font-medium text-textPrimary">Reserved for <span data-testid="cloud-budget-period">{budget.period_ym}</span> (UTC) / cap</span>
             <span class="font-mono text-textMuted">
               {formatCentsUsd(budget.current_spend_cents)} / {budget.cap_set ? formatCentsUsd(budget.monthly_cap_cents) : "not set"}
               ({formatCentsUsd(budget.remaining_cents)} remaining)
             </span>
           </div>
           <div class="text-micro text-textMuted" data-testid="cloud-budget-honesty">
-            A sum of one-hour estimates, one added per VM provisioned, from Waylode's price table or the value you typed. It is not AWS billing and does not grow while a VM runs.
+            Each VM reserves its whole maximum lifetime at launch, at the hourly price from Waylode's table or the value you typed. Teardown in the same UTC month returns the unused hours, and each UTC month starts from zero. It is not AWS billing.
           </div>
           {#if cloudConfig}
             <div class="text-micro text-textMuted">
@@ -805,6 +812,15 @@
           <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={vmIdleSeconds} aria-label="VM idle TTL" />
           <input type="number" min="1" class="gp-field" placeholder="Est. ¢/hr (only for an unpriced instance type)" bind:value={vmHourlyCents} aria-label="Estimated hourly cents" />
         </div>
+        <select class="gp-select" bind:value={vmMaxLifetimeHours} aria-label="VM maximum lifetime" data-testid="vm-max-lifetime-select">
+          <option value="">Maximum lifetime: {defaultLifetimeHours}h (default)</option>
+          {#each VM_LIFETIME_HOURS as hours (hours)}
+            <option value={String(hours)}>Maximum lifetime: {hours}h</option>
+          {/each}
+        </select>
+        <p class="text-micro text-textMuted" data-testid="vm-lifetime-note">
+          Launch reserves all {vmMaxLifetimeHours || defaultLifetimeHours}h against the monthly cap; choose a shorter lifetime to reserve less.
+        </p>
         <div class="flex justify-end">
           <button
             type="submit"
@@ -832,7 +848,7 @@
                     {#if vm.ungated}<UngatedChip />{/if}
                   </div>
                   <div class="text-micro text-textMuted">
-                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd}/hr · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
+                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd} · {formatCentsUsd(vm.reserved_cents)} reserved · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
                   </div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">

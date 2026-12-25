@@ -68,6 +68,19 @@ describe("RunnersPanel", () => {
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
 
+  it("shows the month's reservation and offers a maximum lifetime for each VM", () => {
+    // `hourly_cost_usd` already ends in "/hr".
+    expect(source).not.toContain("{vm.hourly_cost_usd}/hr");
+    expect(source).toContain("{budget.period_ym}");
+    expect(source).toContain("{formatCentsUsd(vm.reserved_cents)} reserved");
+    expect(source).toContain("max_lifetime_s: vmMaxLifetimeHours ? Number(vmMaxLifetimeHours) * 3600 : null,");
+    // The config form has no lifetime field; saving it must not drop the configured one.
+    expect(source).toContain("max_lifetime_s: cloudConfig?.max_lifetime_s ?? null,");
+    const { body } = render(RunnersPanel, { props: { active: false } });
+    expect(body).toContain('data-testid="vm-max-lifetime-select"');
+    expect(body).toContain("Launch reserves all 24h against the monthly cap");
+  });
+
   it("hands a started or reconnected session's terminal to its host to show in a tab", () => {
     expect(source).toContain("await showTerminalTab(started.session, started.terminal, repo);");
     expect(source).toContain("await showTerminalTab(session, term, $currentRepoPath ?? \"\");");

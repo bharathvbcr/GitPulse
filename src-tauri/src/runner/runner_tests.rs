@@ -1351,6 +1351,7 @@ fn assert_provision_refused_off_platform(service: &RunnerService, cloud: &Counti
             region: "us-east".into(),
             idle_destroy_after_s: 3600,
             estimated_hourly_cents: 12,
+            max_lifetime_s: None,
         })
         .map(|view| view.id);
     let calls = cloud.calls.load(Ordering::SeqCst);
@@ -3483,6 +3484,7 @@ fn remove_refuses_provisioned_cloud_vm_without_teardown() {
                 created_at: NOW_MS,
                 idle_destroy_after_s: 3600,
                 hourly_cost_cents: Some(12),
+                reserved_cents: Some(288),
                 region: Some("us-east".into()),
                 size: Some("small".into()),
             }),
