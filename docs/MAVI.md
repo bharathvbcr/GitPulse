@@ -234,6 +234,12 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
 - **Permission mode** is expanded only by the shared policy table
   (`apply_permission_mode`), so **Bypass** needs the same acknowledgement as an
   agent terminal and the default is **Ask first**.
+- **The command gate.** A Claude Code thread on this computer is started with
+  Waylode's command gate, as an agent terminal is, in every permission mode and
+  whether or not the Waylode plugin is on. If the app cannot find the
+  `waylode-hook` binary the thread starts without it and the log says so. SSH
+  threads have no gate, which is why they refuse the unattended modes. Codex
+  and ACP threads run no hook.
 - **Answers are the host's.** The page sends a request id and allow or deny.
   The host echoes back the input the agent proposed, from the request it
   received, so what was shown is what runs. There is no "allow for the session":
