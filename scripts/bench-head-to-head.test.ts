@@ -2,9 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { changedSamples, parseArgs, SAME_STATE, schedule, startupTimes, tiles, tilesIn } from "./bench-head-to-head.mjs";
+import { changedSamples, parseArgs, SAME_STATE, schedule, startupTimes, statusDelayMs, tiles, tilesIn } from "./bench-head-to-head.mjs";
 
 describe("bench-head-to-head", () => {
+  it("meets a ten-second poll at a different point in each of five rounds", () => {
+    const delays = [0, 1, 2, 3, 4].map(statusDelayMs).sort((a, b) => a - b);
+    const gaps = delays.map((d, i) => (delays[i + 1] ?? delays[0] + 10_000) - d);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(500);
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(2_500);
+  });
+
   it("runs every app once a round and gives each a turn at going first", () => {
     const rounds = schedule(["a", "b", "c"], 3);
     for (const round of rounds) expect([...round].sort()).toEqual(["a", "b", "c"]);

@@ -16,7 +16,9 @@
  *   graph         the same, for the commit list alone (`graphRect`)
  *   status        a tracked file is modified, until the part of the window that
  *                 lists changed files changes (`statusRect`), so a clock or a
- *                 gauge elsewhere does not count
+ *                 gauge elsewhere does not count. Each round waits a
+ *                 different time first, so an app that polls is met at
+ *                 different points of its cycle
  *   scroll        distinct pictures per second while the wheel turns
  *   memory        proportional resident memory (PSS) of the app's whole process
  *                 tree, at the end of the watch
@@ -235,8 +237,15 @@ function pssBytes(pids) {
   return total;
 }
 
-/** @param {any} app @param {any} repo @param {string | null} shot */
-async function runOnce(app, repo, shot) {
+/**
+ * How long a round waits before the file change. Without this every round hits
+ * an app that polls at the same point of its cycle, and N rounds are one sample.
+ * @param {number} round
+ */
+export const statusDelayMs = (round) => (round * 2_300) % 10_000;
+
+/** @param {any} app @param {any} repo @param {string | null} shot @param {number} round */
+async function runOnce(app, repo, shot, round) {
   const touched = path.join(repo.path, repo.touch);
   const original = readFileSync(touched);
   const dir = mkdtempSync(path.join(os.tmpdir(), "h2h-"));
@@ -323,6 +332,7 @@ async function runOnce(app, repo, shot) {
     /** @type {number | null} */
     let statusMs = null;
     if (before) {
+      await sleep(statusDelayMs(round));
       const statusStart = now();
       writeFileSync(touched, Buffer.concat([original, Buffer.from("\nbench\n")]));
       while (statusMs === null && now() - statusStart < STATUS_TIMEOUT_MS) {
@@ -405,7 +415,7 @@ async function main(argv) {
         const shot = opts.shots && round === 0 ? path.join(opts.shots, `${repo.id}-${app.id}.ppm`) : null;
         let run;
         try {
-          run = await runOnce(app, repo, shot);
+          run = await runOnce(app, repo, shot, round);
         } catch (error) {
           run = { error: String(error) };
         }
