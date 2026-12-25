@@ -74,13 +74,15 @@ describe("normalized Codex and ACP streams through reduce.ts", () => {
     expect(assistant[0]).toMatchObject({ text: "Updated src/lib.rs.", final: true });
   });
 
-  it("drops a delta that names no block, which is why the drivers index them", () => {
+  it("still shows a delta that names no block, for a driver that does not index them", () => {
     const state = emptyThread();
     feed(state, [
       live[0],
-      { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "lost" } } },
+      { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "bare" } } },
     ]);
 
-    expect(state.items.filter((i) => i.kind === "assistant")).toHaveLength(0);
+    const assistant = state.items.filter((i) => i.kind === "assistant");
+    expect(assistant).toHaveLength(1);
+    expect(assistant[0]).toMatchObject({ text: "bare", streaming: true });
   });
 });
