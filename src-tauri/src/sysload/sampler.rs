@@ -73,11 +73,11 @@ pub const MAX_PULSE_HISTORY: usize = 60;
 /// How long an on-screen page may go without a pulse when nothing it displays
 /// changed. The moving wallpaper reads silence as "load unknown" after 10 s
 /// (`PULSE_EXPIRY_MS` in `wallpaperMotion.ts`), so [`should_emit_pulse`] alone
-/// would stop it on exactly the machines that are quiet. Shorter than the calm
-/// cadence, so every calm tick is sent.
-pub const PULSE_HEARTBEAT: Duration = Duration::from_secs(5);
-const _: () = assert!(PULSE_HEARTBEAT.as_millis() < CALM_ACTIVE_CADENCE_MS as u128);
-const _: () = assert!(PULSE_HEARTBEAT.as_millis() + (CADENCE_MS as u128) < 10_000);
+/// would stop it on exactly the machines that are quiet. The longest silence is
+/// a tick held back just under this long, then one calm sleep, when active work
+/// ends at that tick.
+pub const PULSE_HEARTBEAT: Duration = Duration::from_secs(3);
+const _: () = assert!(PULSE_HEARTBEAT.as_millis() + (CALM_ACTIVE_CADENCE_MS as u128) < 10_000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SleepMode {

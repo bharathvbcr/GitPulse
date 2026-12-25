@@ -170,6 +170,9 @@ An agent must not run `waylode-mcp trust`, and its grant forms refuse inside
 an agent session (`--list` and `--revoke` are not gated: they grant nothing);
 the person runs it. `waylode-mcp --help` lists every form.
 
+To move a set-up host, or rebuild it elsewhere, pack it into one file instead of
+repeating these steps: [Portable environments](PORTABLE_ENVIRONMENTS.md).
+
 ## Where `waylode-mcp` is not provided
 
 On a cloud session `waylode-mcp` is not provided at all, and on an SSH host it
