@@ -51,9 +51,9 @@
         graphId,
         repoInRows: inRows,
         prev: reconcileSeen,
-        // A whole range names no file, so its kind alone says it is one.
+        // A whole range or stash names no file, so its kind alone says it is one.
         foreignSelection:
-          repo.selectionKind === "range" || (repo.selectionKind !== "commit" && repo.selectedFilePath !== null),
+          repo.selectionKind === "range" || repo.selectionKind === "stash" || (repo.selectionKind !== "commit" && repo.selectedFilePath !== null),
         diff: {
           loaded: repo.selectedDiff !== null,
           pending: repo.selectedDiffPending,

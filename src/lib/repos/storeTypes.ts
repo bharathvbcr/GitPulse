@@ -99,7 +99,7 @@ export interface CommitTarget {
 }
 
 /** How the current selection was created; decides what a preference flip may refetch. */
-export type SelectionKind = "file" | "commit" | "range" | "compare";
+export type SelectionKind = "file" | "commit" | "range" | "compare" | "stash";
 
 export interface FileStatus {
   path: string;
@@ -276,6 +276,8 @@ export interface RepoSession {
    */
   selectedRangeFrom: string | null;
   selectedRangeTo: string | null;
+  /** The object id of the stash entry on screen, only while `selectionKind` is "stash". */
+  selectedStash: string | null;
   selectedFilePath: string | null;
   /** Which worktree side `selectedDiff` was fetched from; false for commit diffs. */
   selectedIsStaged: boolean;
@@ -452,6 +454,8 @@ export interface RepoState {
   /** See the session fields: the range's ends while selectionKind is "range". */
   selectedRangeFrom: string | null;
   selectedRangeTo: string | null;
+  /** See the session field: the stash entry while selectionKind is "stash". */
+  selectedStash: string | null;
   selectedFilePath: string | null;
   selectedIsStaged: boolean;
   selectedIgnoreWhitespace: boolean;

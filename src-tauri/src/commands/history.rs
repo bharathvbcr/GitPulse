@@ -192,8 +192,50 @@ pub async fn cmd_stash_list(
 
 /// Renders the diff a stash entry holds, addressed by object id.
 #[tauri::command(async)]
-pub async fn cmd_stash_show(repo_path: String, oid: String) -> Result<DiffPayload, IpcError> {
-    off_thread(move || crate::engine::stash::show(&repo_path, &oid)).await
+pub async fn cmd_stash_show(
+    repo_path: String,
+    oid: String,
+    ignore_whitespace: Option<bool>,
+    request_id: Option<String>,
+) -> Result<DiffPayload, IpcError> {
+    let read = ReadScope::open(request_id.as_deref());
+    off_thread(move || {
+        let _cancellable = read.enter();
+        crate::engine::stash::show_with_options(
+            &repo_path,
+            &oid,
+            ignore_whitespace.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+/// The files a stash entry holds, untracked ones included.
+#[tauri::command(async)]
+pub async fn cmd_stash_files(repo_path: String, oid: String) -> Result<CompareFiles, IpcError> {
+    off_thread(move || crate::engine::stash::files(&repo_path, &oid)).await
+}
+
+/// One file of [`cmd_stash_show`], for an entry too large to read whole.
+#[tauri::command(async)]
+pub async fn cmd_stash_file_diff(
+    repo_path: String,
+    oid: String,
+    file_path: String,
+    ignore_whitespace: Option<bool>,
+    request_id: Option<String>,
+) -> Result<DiffPayload, IpcError> {
+    let read = ReadScope::open(request_id.as_deref());
+    off_thread(move || {
+        let _cancellable = read.enter();
+        crate::engine::stash::show_file(
+            &repo_path,
+            &oid,
+            &file_path,
+            ignore_whitespace.unwrap_or(false),
+        )
+    })
+    .await
 }
 
 /// Applies, pops, or drops a stash entry, or makes a branch from it.

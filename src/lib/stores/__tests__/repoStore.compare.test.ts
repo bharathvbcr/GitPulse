@@ -177,6 +177,48 @@ describe("range selection", () => {
     });
   });
 
+  it("a stash entry is read by its object id, whole and one file at a time", async () => {
+    const { store, calls } = makeStore(() => patch("x"));
+    await store.openRepo("/r/stash");
+    const oid = "a".repeat(40);
+    await store.selectStashDiff(oid);
+    expect(calls.at(-1)).toEqual({
+      cmd: "cmd_stash_show",
+      args: { repoPath: "/r/stash", oid, ignoreWhitespace: false },
+    });
+    expect(get(store)).toMatchObject({
+      selectionKind: "stash",
+      selectedStash: oid,
+      selectedFilePath: null,
+      selectedCommitId: null,
+      activeTab: "history",
+    });
+    await store.selectStashFileDiff(oid, "src/a.ts");
+    expect(calls.at(-1)).toEqual({
+      cmd: "cmd_stash_file_diff",
+      args: { repoPath: "/r/stash", oid, filePath: "src/a.ts", ignoreWhitespace: false },
+    });
+    expect(get(store)).toMatchObject({ selectionKind: "stash", selectedStash: oid, selectedFilePath: "src/a.ts" });
+    const before = calls.length;
+    store.setIgnoreWhitespace(true);
+    await Promise.resolve();
+    expect(calls.slice(before)).toEqual([
+      { cmd: "cmd_stash_file_diff", args: { repoPath: "/r/stash", oid, filePath: "src/a.ts", ignoreWhitespace: true } },
+    ]);
+    for (const next of [
+      () => store.selectCommitDiff("c1"),
+      () => store.selectRangeDiff("main", "feat"),
+      () => store.previewUncommitted(),
+      async () => store.inspectCommitInHistory("c1"),
+      async () => store.selectFilePath("a.ts"),
+    ]) {
+      await store.selectStashDiff(oid);
+      expect(get(store).selectedStash).toBe(oid);
+      await next();
+      expect(get(store).selectedStash).toBeNull();
+    }
+  });
+
   it("is cleared by every other kind of selection", async () => {
     const { store } = makeStore(() => patch("x"));
     await store.openRepo("/r/range-clear");

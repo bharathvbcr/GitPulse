@@ -1323,6 +1323,7 @@
               <p class="mt-0.5 font-mono text-meta text-textMuted">{stashSubtitle(entry)}</p>
               <div class="mt-2 flex flex-wrap items-center gap-1.5">
                 <button type="button" class="gp-btn" data-size="sm" aria-expanded={previewKey === stashEntryKey(entry)} onclick={() => void previewStash(entry)}>{previewKey === stashEntryKey(entry) ? "Close preview" : "Preview"}</button>
+                <button type="button" class="gp-btn" data-size="sm" title="Opens this stash in History's Diff, with every file listed" onclick={() => void repoStore.selectStashDiff(entry.oid)}>Open in Diff</button>
                 {#each STASH_ACTIONS as action (action)}
                   {@const key = `stash-${action}-${stashEntryKey(entry)}`}
                   {@const isArmed = armed?.kind === "stash" && armed.key === key}
@@ -1371,7 +1372,7 @@
                 <div class="mt-3" aria-label="Stash preview">
                   {#if previewError}<p role="alert" class="text-meta text-danger">{previewError}</p>
                   {:else if preview}
-                    {#if preview.truncated}<p class="mb-2 text-meta text-warn">Preview is incomplete. {preview.truncation_reason ?? "The diff exceeds the display limit."}</p>{/if}
+                    {#if preview.truncated}<p class="mb-2 text-meta text-warn">Preview is incomplete. {preview.truncation_reason ?? "The diff exceeds the display limit."} Open in Diff lists every file, and reads each on its own.</p>{/if}
                     <div class="h-80 overflow-hidden rounded-lg border border-edgeSoft"><LazyView load={loadCodeViewer} name="Stash preview" props={{ filePath: `stash-${entry.index}.diff`, content: preview.text, readOnly: true }} /></div>
                   {:else}<Skeleton variant="rect" height="20rem" />{/if}
                 </div>

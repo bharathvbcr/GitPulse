@@ -244,6 +244,23 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     });
   }
 
+  /** A stash entry, by object id: its position on the stack is anyone's to move. */
+  function selectStash(oid: string, filePath: string | null): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
+    return diffSelection.select({
+      read: (invoke, repoPath, ignoreWhitespace) =>
+        filePath === null
+          ? invoke<DiffPayload>("cmd_stash_show", { repoPath, oid, ignoreWhitespace })
+          : invoke<DiffPayload>("cmd_stash_file_diff", { repoPath, oid, filePath, ignoreWhitespace }),
+      filePath,
+      commitId: null,
+      stash: oid,
+      isStaged: false,
+      kind: "stash",
+      history: "always",
+    });
+  }
+
   async function previewUncommitted(
     repoPath?: string,
     isStaged?: boolean,
@@ -286,6 +303,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       selectedCompareBase: null,
       selectedRangeFrom: null,
       selectedRangeTo: null,
+      selectedStash: null,
       selectedDiff: null,
       selectedDiffTruncated: false,
       selectedDiffTruncationReason: null,
@@ -317,6 +335,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedCompareBase: null,
         selectedRangeFrom: null,
         selectedRangeTo: null,
+        selectedStash: null,
         selectionKind: "file",
         selectedDiffPending: false,
       });
@@ -332,6 +351,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedCompareBase: compareBase,
         selectedRangeFrom: rangeFrom,
         selectedRangeTo: rangeTo,
+        selectedStash: stash,
         selectedIsStaged: isStaged,
         selectionKind,
       } = session;
@@ -348,6 +368,8 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         if (rangeFrom && rangeTo) void selectRange(rangeFrom, rangeTo, filePath);
       } else if (selectionKind === "compare") {
         if (compareBase && commitId) void selectComparison(compareBase, commitId, filePath);
+      } else if (selectionKind === "stash") {
+        if (stash) void selectStash(stash, filePath);
       }
     },
     setCommitParentIndex: (parentIndex: number) => {
@@ -374,6 +396,8 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     selectRangeDiff: (from: string, to: string) => selectRange(from, to, null),
     selectRangeFileDiff: (from: string, to: string, filePath: string) =>
       selectRange(from, to, filePath),
+    selectStashDiff: (oid: string) => selectStash(oid, null),
+    selectStashFileDiff: (oid: string, filePath: string) => selectStash(oid, filePath),
     selectCompareDiff: (base: string, target: string) =>
       selectComparison(base, target, null),
     selectCompareFileDiff: (base: string, target: string, filePath: string) =>
@@ -454,6 +478,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedCompareBase: null,
         selectedRangeFrom: null,
         selectedRangeTo: null,
+        selectedStash: null,
         selectedFilePath: null,
         selectedDiff: null,
         selectedDiffTruncated: false,

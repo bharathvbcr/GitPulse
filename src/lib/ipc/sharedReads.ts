@@ -36,7 +36,7 @@
  *
  * Only reads a newer click or refresh supersedes and whose git work can run
  * long enough for the kill to matter: working-tree status, the graph window,
- * and the commit, compare and range diffs. Each is called with an abort signal
+ * and the commit, compare, range and stash diffs. Each is called with an abort signal
  * by its owning store/controller (`hydration`, `graphStore`, `diffSelection`);
  * a read nobody aborts gains nothing from an id, so it is not listed. The id
  * is only ever sent for a call that carries a signal, and `invoke` adds it
@@ -49,6 +49,8 @@ export const CANCELLABLE_READ_COMMANDS: ReadonlySet<string> = new Set([
   "cmd_get_commit_file_diff",
   "cmd_get_range_diff",
   "cmd_get_compare_diff",
+  "cmd_stash_show",
+  "cmd_stash_file_diff",
 ]);
 
 /**

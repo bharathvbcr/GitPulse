@@ -19,6 +19,7 @@ const nothing: DiffSelectionState = {
   selectedCompareBase: null,
   selectedRangeFrom: null,
   selectedRangeTo: null,
+  selectedStash: null,
   selectedIsStaged: false,
 };
 
@@ -30,6 +31,8 @@ function fakeStore() {
     selectCommitFileDiff: vi.fn(async () => {}),
     selectRangeDiff: vi.fn(async () => {}),
     selectRangeFileDiff: vi.fn(async () => {}),
+    selectStashDiff: vi.fn(async () => {}),
+    selectStashFileDiff: vi.fn(async () => {}),
     selectCompareDiff: vi.fn(async () => {}),
     selectCompareFileDiff: vi.fn(async () => {}),
   };
@@ -58,6 +61,13 @@ const SELECTIONS: Array<[string, Partial<DiffSelectionState>, Call, unknown[]]> 
     { selectionKind: "range", selectedRangeFrom: "main", selectedRangeTo: "feat/x", selectedFilePath: "a.ts" },
     "selectRangeFileDiff",
     ["main", "feat/x", "a.ts"],
+  ],
+  ["a stash entry", { selectionKind: "stash", selectedStash: "abc" }, "selectStashDiff", ["abc"]],
+  [
+    "one file of a stash entry",
+    { selectionKind: "stash", selectedStash: "abc", selectedFilePath: "a.ts" },
+    "selectStashFileDiff",
+    ["abc", "a.ts"],
   ],
   [
     "a comparison",
@@ -97,6 +107,7 @@ describe("the diff a detached window opens on", () => {
       "select=range&base=main",
       "select=range&commit=feat",
       "select=compare&commit=new",
+      "select=stash&file=a.ts",
     ]) {
       expect(readSelectionParams(new URLSearchParams(query)), query).toBeNull();
     }

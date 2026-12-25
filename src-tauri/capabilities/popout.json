@@ -357,6 +357,8 @@
     "allow-cmd-stash-backups",
     "allow-cmd-stash-bring-back",
     "allow-cmd-stash-clear",
+    "allow-cmd-stash-file-diff",
+    "allow-cmd-stash-files",
     "allow-cmd-stash-list",
     "allow-cmd-stash-save",
     "allow-cmd-stash-show",

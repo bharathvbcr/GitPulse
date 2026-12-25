@@ -281,7 +281,7 @@ pub const MAX_NOTES_BATCH: usize = 200;
 /// What a patch is read from: one commit against its first parent, or the
 /// direct change between two commits.
 #[derive(Debug, Clone, Copy)]
-enum PatchSource<'a> {
+pub(crate) enum PatchSource<'a> {
     Commit(&'a str),
     Between {
         from: &'a str,
@@ -2279,7 +2279,7 @@ impl GitReader {
 
     /// One path of a patch from `source`, with renames and copies paired to
     /// their sources so the file reads as the rename it is.
-    fn file_diff_paired(
+    pub(crate) fn file_diff_paired(
         repo: &Path,
         source: PatchSource<'_>,
         file_path: &str,
@@ -7996,7 +7996,7 @@ fn parse_numstat_with_issues(stdout: &str) -> NumstatParse {
 /// Same wire format as [`parse_numstat`], but every record becomes a
 /// [`CommitFileChange`]; renames are reported once under their post-image
 /// path with status "R", binary files keep status "B".
-fn parse_numstat_files(stdout: &str) -> Vec<CommitFileChange> {
+pub(crate) fn parse_numstat_files(stdout: &str) -> Vec<CommitFileChange> {
     parse_numstat_records(stdout)
         .records
         .into_iter()

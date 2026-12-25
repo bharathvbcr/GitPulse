@@ -1125,6 +1125,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_repo_operation_action,
             cmd_stash_list,
             cmd_stash_show,
+            cmd_stash_files,
+            cmd_stash_file_diff,
             cmd_stash_action,
             cmd_stash_clear,
             cmd_stash_backups,

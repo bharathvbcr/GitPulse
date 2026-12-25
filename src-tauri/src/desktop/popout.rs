@@ -59,7 +59,7 @@ fn popout_page(
     if let Some(selection) = selection.filter(|_| kind == "diff") {
         if !matches!(
             selection.kind.as_str(),
-            "file" | "commit" | "range" | "compare"
+            "file" | "commit" | "range" | "compare" | "stash"
         ) {
             return Err(format!("Unknown diff selection: {:?}", selection.kind));
         }
@@ -214,6 +214,15 @@ mod tests {
         assert_eq!(
             popout_page("diff", None, Some(&compare)).unwrap(),
             "index.html?popout=diff&select=compare&commit=feat&base=main"
+        );
+        let stash = PopoutSelection {
+            kind: "stash".into(),
+            compare_base: None,
+            ..compare
+        };
+        assert_eq!(
+            popout_page("diff", None, Some(&stash)).unwrap(),
+            "index.html?popout=diff&select=stash&commit=feat"
         );
         let staged = PopoutSelection {
             kind: "file".into(),

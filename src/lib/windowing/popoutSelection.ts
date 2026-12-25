@@ -7,7 +7,7 @@ import type { SelectionKind } from "../repos/storeTypes";
 export interface PopoutDiffSelection {
   kind: SelectionKind;
   filePath: string | null;
-  /** The commit; for a range, its newer end. */
+  /** The commit; for a range, its newer end; for a stash, its entry. */
   commitId: string | null;
   /** 1-based merge parent the commit is compared with; null for the first. */
   parentIndex: number | null;
@@ -25,6 +25,7 @@ export interface DiffSelectionState {
   selectedCompareBase: string | null;
   selectedRangeFrom: string | null;
   selectedRangeTo: string | null;
+  selectedStash: string | null;
   selectedIsStaged: boolean;
 }
 
@@ -35,11 +36,13 @@ export interface DiffSelectionStore {
   selectCommitFileDiff(commitId: string, filePath: string, parentIndex?: number | null): Promise<void>;
   selectRangeDiff(from: string, to: string): Promise<void>;
   selectRangeFileDiff(from: string, to: string, filePath: string): Promise<void>;
+  selectStashDiff(oid: string): Promise<void>;
+  selectStashFileDiff(oid: string, filePath: string): Promise<void>;
   selectCompareDiff(base: string, target: string): Promise<void>;
   selectCompareFileDiff(base: string, target: string, filePath: string): Promise<void>;
 }
 
-const KINDS: readonly SelectionKind[] = ["file", "commit", "range", "compare"];
+const KINDS: readonly SelectionKind[] = ["file", "commit", "range", "compare", "stash"];
 
 /** The selection with only the fields its kind uses, or null when it names no diff. */
 function complete(selection: PopoutDiffSelection): PopoutDiffSelection | null {
@@ -53,6 +56,8 @@ function complete(selection: PopoutDiffSelection): PopoutDiffSelection | null {
     case "range":
     case "compare":
       return compareBase && commitId ? { ...empty, commitId, compareBase } : null;
+    case "stash":
+      return commitId ? { ...empty, commitId } : null;
   }
 }
 
@@ -62,7 +67,7 @@ export function popoutSelectionFrom(state: DiffSelectionState): PopoutDiffSelect
   return complete({
     kind: state.selectionKind,
     filePath: state.selectedFilePath || null,
-    commitId: (range ? state.selectedRangeTo : state.selectedCommitId) || null,
+    commitId: (range ? state.selectedRangeTo : (state.selectedStash ?? state.selectedCommitId)) || null,
     parentIndex: state.selectedCommitParentIndex ?? null,
     compareBase: (range ? state.selectedRangeFrom : state.selectedCompareBase) || null,
     staged: state.selectedIsStaged,
@@ -111,6 +116,10 @@ export function showPopoutSelection(store: DiffSelectionStore, selection: Popout
     return filePath
       ? store.selectCompareFileDiff(compareBase, commitId, filePath)
       : store.selectCompareDiff(compareBase, commitId);
+  }
+  if (kind === "stash") {
+    if (!commitId) return Promise.resolve();
+    return filePath ? store.selectStashFileDiff(commitId, filePath) : store.selectStashDiff(commitId);
   }
   if (kind === "commit") {
     if (!commitId) return Promise.resolve();

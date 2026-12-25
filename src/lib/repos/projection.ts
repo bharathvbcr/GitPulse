@@ -45,6 +45,7 @@ export function emptyProjected(): RepoState {
     selectedCompareBase: null,
     selectedRangeFrom: null,
     selectedRangeTo: null,
+    selectedStash: null,
     selectedFilePath: null,
     selectedIsStaged: false,
     selectedIgnoreWhitespace: false,
@@ -102,6 +103,7 @@ export function createSession(
     selectedCompareBase: extras.selectedCompareBase ?? null,
     selectedRangeFrom: extras.selectedRangeFrom ?? null,
     selectedRangeTo: extras.selectedRangeTo ?? null,
+    selectedStash: extras.selectedStash ?? null,
     selectedFilePath: extras.selectedFilePath ?? null,
     selectedIsStaged: extras.selectedIsStaged ?? false,
     // Seeded from the Settings > Diff & code preference rather than hardcoded
@@ -329,6 +331,7 @@ function projectRest(
     selectedCompareBase: active?.selectedCompareBase ?? null,
     selectedRangeFrom: active?.selectedRangeFrom ?? null,
     selectedRangeTo: active?.selectedRangeTo ?? null,
+    selectedStash: active?.selectedStash ?? null,
     selectedFilePath: active?.selectedFilePath ?? null,
     selectedIsStaged: active?.selectedIsStaged ?? false,
     selectedIgnoreWhitespace: active?.selectedIgnoreWhitespace ?? false,

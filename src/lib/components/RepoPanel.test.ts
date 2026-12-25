@@ -259,6 +259,14 @@ describe("RepoPanel stash of staged changes only", () => {
   });
 });
 
+describe("RepoPanel reading a stash", () => {
+  it("opens an entry in the diff viewer by object id, beside the quick preview", () => {
+    expect(source).toContain("repoStore.selectStashDiff(entry.oid)");
+    expect(source).toContain("Open in Diff lists every file");
+    expect(source).toContain("previewStash(entry)");
+  });
+});
+
 describe("RepoPanel bringing a stash back", () => {
   it("offers the staged state for apply and pop, off until it is ticked", () => {
     expect(source).toContain("let restoreIndex = $state(false);");

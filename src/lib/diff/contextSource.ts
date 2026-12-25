@@ -24,6 +24,7 @@ export function contextSourceFor(selection: PopoutDiffSelection | null): Context
     case "commit":
     case "compare":
     case "range":
+    case "stash":
       return selection.commitId ? { commitId: selection.commitId, fromIndex: false } : null;
   }
 }

@@ -26,7 +26,9 @@ use crate::engine::git_cli::{
     is_transient_git_lock_error, parse_git_version, resolve_git_dir, validate_repo, GitPreflight,
     STASH_STAGED,
 };
-use crate::engine::git_reader::{symbolic_ref_target, DiffPayload};
+use crate::engine::git_reader::{
+    parse_numstat_files, symbolic_ref_target, CompareFiles, DiffPayload, GitReader, PatchSource,
+};
 use crate::engine::git_writer::{
     config_get_exact, repo_mutation_lock, validate_oid, validate_short_ref_name,
     worktree_mutation_lock, GitWriter,
@@ -1298,23 +1300,36 @@ pub(super) fn list_in(repo: &Path) -> Result<StashList, CommandError> {
 /// Addressed by object id, so a shifting stack cannot make this show the wrong
 /// entry — it is a read, and a read of the wrong thing is still wrong.
 pub fn show(repo_path: &str, oid: &str) -> Result<DiffPayload, CommandError> {
+    show_with_options(repo_path, oid, false)
+}
+
+/// [`show`] with optional `-w` whitespace filtering.
+pub fn show_with_options(
+    repo_path: &str,
+    oid: &str,
+    ignore_whitespace: bool,
+) -> Result<DiffPayload, CommandError> {
     let repo = validate_repo(repo_path)?;
     validate_oid(oid)?;
     // `-u` includes files the stash captured as untracked, which are otherwise
     // invisible in the preview and then appear on apply.
     // Budgeted like every other diff: a stash of a large refactor is the same
     // 40 MB payload a commit diff is, and it lands in the same viewer.
+    let mut args = vec![
+        "stash",
+        "show",
+        "-p",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-u",
+    ];
+    if ignore_whitespace {
+        args.push("-w");
+    }
+    args.push(oid);
     let (text, incomplete) = crate::engine::git_cli::git_text_capped(
         repo.as_path(),
-        &[
-            "stash",
-            "show",
-            "-p",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-u",
-            oid,
-        ],
+        &args,
         crate::engine::budget::MAX_DIFF_BYTES,
     )?;
     Ok(DiffPayload {
@@ -1326,6 +1341,70 @@ pub fn show(repo_path: &str, oid: &str) -> Result<DiffPayload, CommandError> {
         truncated: incomplete.is_some(),
         truncation_reason: incomplete.map(|reason| reason.describe()),
     })
+}
+
+/// The files [`show`] changes, untracked ones included, with their counts. The
+/// list has a budget of its own, so it names files past the end of a cut patch.
+pub fn files(repo_path: &str, oid: &str) -> Result<CompareFiles, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_oid(oid)?;
+    let (stdout, cut) = crate::engine::git_cli::git_text_capped(
+        repo.as_path(),
+        &[
+            "stash",
+            "show",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-u",
+            oid,
+        ],
+        crate::engine::budget::MAX_COMMIT_NUMSTAT_BYTES,
+    )?;
+    Ok(CompareFiles {
+        files: parse_numstat_files(&stdout),
+        truncated: cut.is_some(),
+        truncation_reason: cut.map(|reason| reason.describe()),
+    })
+}
+
+/// One file of [`show`].
+///
+/// `git stash show` takes no path, so this reads what it reads: the entry
+/// against its first parent, and for a path that is not in there the third
+/// parent, a commit without parents that holds the untracked files.
+pub fn show_file(
+    repo_path: &str,
+    oid: &str,
+    file_path: &str,
+    ignore_whitespace: bool,
+) -> Result<DiffPayload, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_oid(oid)?;
+    let base = format!("{oid}^1");
+    let tracked = GitReader::file_diff_paired(
+        &repo,
+        PatchSource::Between {
+            from: &base,
+            to: oid,
+        },
+        file_path,
+        ignore_whitespace,
+    )?;
+    if tracked.truncated || !tracked.text.is_empty() {
+        return Ok(tracked);
+    }
+    let untracked = format!("{oid}^3");
+    if !git_captured(&repo, &["rev-parse", "--verify", "--quiet", &untracked])?.success {
+        return Ok(tracked);
+    }
+    GitReader::file_diff_paired(
+        &repo,
+        PatchSource::Commit(&untracked),
+        file_path,
+        ignore_whitespace,
+    )
 }
 
 /// The argv an action would execute against `selector`.
@@ -1907,6 +1986,82 @@ mod tests {
                     assert_eq!(oids(path).len(), kept);
                 }
             }
+        }
+
+        #[test]
+        fn a_stash_lists_every_file_and_each_reads_on_its_own() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let repo = path.to_str().unwrap();
+            let long = "one\ntwo\nthree\nfour\nfive\n";
+            std::fs::write(path.join("old.txt"), long).unwrap();
+            std::fs::write(path.join("gone.txt"), "gone\n").unwrap();
+            git(path, &["add", "."]);
+            git(path, &["commit", "-m", "more"]);
+            std::fs::write(path.join("a.txt"), "base \nadded").unwrap();
+            std::fs::remove_file(path.join("gone.txt")).unwrap();
+            git(path, &["mv", "old.txt", "new.txt"]);
+            std::fs::write(path.join("fresh [1].txt"), "fresh\n").unwrap();
+            git(path, &["stash", "push", "-u", "-m", "mixed"]);
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+
+            let listed = files(repo, &oid).unwrap();
+            assert!(!listed.truncated);
+            let names: BTreeSet<&str> = listed.files.iter().map(|f| f.path.as_str()).collect();
+            let all = ["a.txt", "fresh [1].txt", "gone.txt", "new.txt"];
+            assert_eq!(names, BTreeSet::from(all));
+            let one = |file: &str, ignore| show_file(repo, &oid, file, ignore).unwrap().text;
+            assert!(one("a.txt", false).contains("-base"));
+            assert!(one("gone.txt", false).contains("-gone"));
+            assert!(one("new.txt", false).contains("rename from old.txt"));
+            assert!(one("fresh [1].txt", false).contains("+fresh"));
+            for (file, other) in [("a.txt", "fresh"), ("fresh [1].txt", "a.txt")] {
+                assert!(!one(file, false).contains(other), "{file}");
+            }
+            assert_eq!(one("absent.txt", false), "");
+            assert!(!one("a.txt", true).contains("-base\n"));
+            assert!(show_with_options(repo, &oid, true)
+                .unwrap()
+                .text
+                .contains("+added"));
+        }
+
+        #[test]
+        fn a_stash_without_untracked_files_reads_the_same_way() {
+            let dir = split_stash();
+            let path = dir.path();
+            let repo = path.to_str().unwrap();
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+            assert_eq!(files(repo, &oid).unwrap().files.len(), 1);
+            let file = |name| show_file(repo, &oid, name, false);
+            assert!(file("a.txt").unwrap().text.contains("+edited"));
+            assert_eq!(file("absent.txt").unwrap().text, "");
+            assert!(file("../outside.txt").is_err());
+            let missing = "deadbeef".repeat(5);
+            assert!(files(repo, &missing).is_err());
+            assert!(show_file(repo, &missing, "a.txt", false).is_err());
+            assert!(files(repo, "--stat").is_err());
+        }
+
+        #[test]
+        fn a_file_past_the_size_limit_of_the_whole_patch_can_still_be_read() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let repo = path.to_str().unwrap();
+            let line = format!("{}\n", "0123456789abcdef".repeat(64));
+            let lines = crate::engine::budget::MAX_DIFF_BYTES / line.len() + 1;
+            std::fs::write(path.join("a.txt"), line.repeat(lines)).unwrap();
+            std::fs::write(path.join("zz.txt"), "past the end\n").unwrap();
+            git(path, &["add", "."]);
+            git(path, &["stash", "push", "-m", "large"]);
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+
+            let whole = show(repo, &oid).unwrap();
+            assert!(whole.truncated && !whole.text.contains("past the end"));
+            let listed = files(repo, &oid).unwrap();
+            assert!(listed.files.iter().any(|f| f.path == "zz.txt"));
+            let last = show_file(repo, &oid, "zz.txt", false).unwrap();
+            assert!(!last.truncated && last.text.contains("+past the end"));
         }
 
         fn named(name: &str) -> StashActionOptions {

@@ -29,6 +29,7 @@ describe("contextSourceFor", () => {
       fromIndex: false,
     });
     expect(contextSourceFor(pick({ kind: "range", compareBase: "main" }))).toBeNull();
+    expect(contextSourceFor(pick({ kind: "stash", commitId: "abc" }))).toEqual({ commitId: "abc", fromIndex: false });
   });
 
   it("reads a commit and a comparison at the commit on screen", () => {

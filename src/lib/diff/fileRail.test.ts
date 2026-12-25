@@ -96,6 +96,17 @@ describe("buildFileRail", () => {
     expect(truncationNote(rail)).toBe("showing the first 2 files");
   });
 
+  it("lists a stash entry's files, untracked ones included, never the working tree's", () => {
+    const files = [
+      { path: "src/a.ts", status_code: "M", additions: 1, deletions: 1 },
+      { path: "untracked.txt", status_code: "M", additions: 1, deletions: 0 },
+    ];
+    const rail = buildFileRail(input({ selectionKind: "stash", commitFiles: files }));
+    expect(rail.source).toBe("stash");
+    expect(rail.entries.map((entry) => entry.path)).toEqual(["src/a.ts", "untracked.txt"]);
+    expect(buildFileRail(input({ selectionKind: "stash", commitFiles: null }))).toEqual(EMPTY_RAIL);
+  });
+
   it("renders nothing for a range whose files have not landed", () => {
     // Parsing names out of the diff text instead would produce a list that
     // silently disagrees with what is on screen.

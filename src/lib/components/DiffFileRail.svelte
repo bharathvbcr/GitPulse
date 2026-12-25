@@ -138,7 +138,9 @@
         ? "Compared files"
         : rail.source === "range"
           ? "Range files"
-          : "Changed files",
+          : rail.source === "stash"
+            ? "Stashed files"
+            : "Changed files",
   );
 
   const viewedCount = $derived(

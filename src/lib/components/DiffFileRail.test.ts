@@ -220,15 +220,23 @@ describe("DiffViewer wiring", () => {
     expect(source).toContain("selectRangeFileDiff(rangeFrom, rangeTo, entry.path)");
   });
 
-  it("keeps a range's viewed marks and review comments apart from the working tree's", () => {
-    const scopes = source.match(/compareBase \?\? rangeLabel \?\? ""/g) ?? [];
+  it("lists a stash entry's files from the entry, and opens them in it", () => {
+    expect(source).toContain('"cmd_stash_files"');
+    expect(source).toContain("selectStashFileDiff(stashOid, entry.path)");
+    // Untracked files are in the entry's third parent, so their pictures are too.
+    expect(source).toContain("`${request.commitId}^3`");
+  });
+
+  it("keeps a range's or stash's viewed marks and review comments apart from the working tree's", () => {
+    expect(source).toContain("const pairLabel = $derived(rangeLabel ?? (stashOid ? `stash ${stashOid}` : null));");
+    const scopes = source.match(/compareBase \?\? pairLabel \?\? ""/g) ?? [];
     expect(scopes).toHaveLength(3); // viewed marks, review comments, the scroll reset
   });
 
   it("reads a range's old picture at the merge base, not at the base branch's tip", () => {
     const load = source.slice(source.indexOf("async function loadImageBlobs"), source.indexOf("function retryImage"));
     expect(load).toContain("await rangeStart(request.repo, request.rangeFrom, request.commitId)");
-    expect(source).toContain("const commitId = currentCommitId ?? rangeTo;");
+    expect(source).toContain("const commitId = currentCommitId ?? rangeTo ?? stashOid;");
   });
 
   it("toggles the History tab with ⌥H by physical key", () => {

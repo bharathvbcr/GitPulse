@@ -329,6 +329,7 @@
     type LfsObjectPreview,
     type RepoTaskProgressEvent,
   } from "../repos/lfs";
+  import { stashTitle } from "../repos/stash";
   import {
     isSvgFile,
     svgBlobToPreviewResult,
@@ -629,9 +630,22 @@
   const rangeFrom = $derived($repoStore.selectionKind === "range" ? $repoStore.selectedRangeFrom : null);
   const rangeTo = $derived($repoStore.selectionKind === "range" ? $repoStore.selectedRangeTo : null);
   const rangeLabel = $derived(rangeFrom && rangeTo ? `${rangeFrom}...${rangeTo}` : null);
-  /** False for a range that ends somewhere else than the checkout: the code map's lines are not its lines. */
+  /** The stash entry on screen, by object id. */
+  const stashOid = $derived($repoStore.selectionKind === "stash" ? $repoStore.selectedStash : null);
+  const stashEntries = $derived($repoStore.stashEntries);
+  const stashName = $derived.by(() => {
+    if (!stashOid) return null;
+    const entry = stashEntries.find((candidate) => candidate.oid === stashOid);
+    return entry ? stashTitle(entry) : stashOid.slice(0, 8);
+  });
+  /** What tells one selection without a commit from another: the range, or the stash entry. */
+  const pairLabel = $derived(rangeLabel ?? (stashOid ? `stash ${stashOid}` : null));
+  /**
+   * False for a stash, and for a range that ends somewhere else than the checkout: the code
+   * map's lines are not its lines.
+   */
   const endsAtHead = $derived(
-    rangeTo === null || rangeTo === $repoStore.currentBranch || rangeTo === $currentHeadTip,
+    stashOid === null && (rangeTo === null || rangeTo === $repoStore.currentBranch || rangeTo === $currentHeadTip),
   );
 
   /**
@@ -792,6 +806,7 @@
       outline,
       $repoStore.selectedFilePath ||
         rangeLabel ||
+        (stashName ? `stash ${stashName}` : null) ||
         (compareBase && $repoStore.selectedCommitId
           ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId)}`
           : $repoStore.selectedCommitId
@@ -1160,7 +1175,7 @@
   let discardableId = $derived(isWorkingTreeFile && !isStaged ? discardableWorktreeId(lines) : null);
 
   const viewedScopeKey = $derived(
-    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? rangeLabel ?? ""}\u0000${isStaged ? "1" : "0"}`,
+    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? pairLabel ?? ""}\u0000${isStaged ? "1" : "0"}`,
   );
   const viewedFiles = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
   let collapseViewed = $state(false);
@@ -1186,7 +1201,7 @@
   });
 
   const reviewScopeKey = $derived(
-    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? rangeLabel ?? ""}`,
+    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? pairLabel ?? ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const reviewCommentsByFile = $derived.by(() => {
@@ -1578,7 +1593,7 @@
     compareKey !== null && fetchedCompare?.key === compareKey ? fetchedCompare : null,
   );
 
-  /** The range's file list, while a range is on screen. */
+  /** The file list of the range or the stash entry on screen. */
   let fetchedRange = $state<
     | { key: string; files: CompareFiles; error: null }
     | { key: string; files: null; error: string }
@@ -1589,7 +1604,7 @@
   let rangeFetchedText: string | null = null;
   let rangeGuard: AsyncGuard | null = null;
   // Branch names repeat across repositories, unlike a comparison's commit ids.
-  const rangeKey = $derived(rangeLabel ? `${$currentRepoPath ?? ""}\u0000${rangeLabel}` : null);
+  const rangeKey = $derived(pairLabel ? `${$currentRepoPath ?? ""}\u0000${pairLabel}` : null);
   /** The whole range's patch while it is what is shown; null under one file of it. */
   const rangeWholeText = $derived(rangeKey !== null && currentFilePath === null ? $repoStore.selectedDiff : null);
 
@@ -1598,9 +1613,10 @@
     const key = rangeKey;
     const from = rangeFrom;
     const to = rangeTo;
+    const stash = stashOid;
     const text = rangeWholeText;
     void filesRetry;
-    if (!repo || !key || !from || !to) {
+    if (!repo || !key) {
       rangeFetchedFor = null;
       return;
     }
@@ -1614,7 +1630,9 @@
     rangeGuard = guard;
     void (async () => {
       try {
-        const files = await invoke<CompareFiles>("cmd_get_range_files", { repoPath: repo, from, to });
+        const files = stash
+          ? await invoke<CompareFiles>("cmd_stash_files", { repoPath: repo, oid: stash })
+          : await invoke<CompareFiles>("cmd_get_range_files", { repoPath: repo, from, to });
         if (guard.isLive()) fetchedRange = { key, files, error: null };
       } catch (error) {
         if (guard.isLive()) fetchedRange = { key, files: null, error: formatError(error) };
@@ -1624,7 +1642,7 @@
 
   $effect(() => () => rangeGuard?.cancel());
 
-  /** The file list the comparison or range on screen was answered with, once it has landed. */
+  /** The file list the comparison, range or stash on screen was answered with, once it has landed. */
   const pairRead = $derived(
     rangeKey !== null ? (fetchedRange?.key === rangeKey ? fetchedRange : null) : compareRead,
   );
@@ -1657,7 +1675,9 @@
             verb: "list",
             object:
               rangeKey !== null
-                ? "the files of this range"
+                ? stashOid
+                  ? "the files of this stash"
+                  : "the files of this range"
                 : compareBase !== null
                   ? "the files of the compared commits"
                   : "the files of this commit",
@@ -1712,6 +1732,7 @@
   const changeLabel = $derived.by(() => {
     const commitId = currentCommitId;
     if (!commitId) {
+      if (stashName) return `Stash: ${stashName}`;
       return rangeLabel ? `Range ${rangeLabel}` : "Uncommitted changes";
     }
     const row = historyRows.find((r) => r.id === commitId || r.id.startsWith(commitId));
@@ -2261,6 +2282,10 @@
       void repoStore.selectRangeFileDiff(rangeFrom, rangeTo, entry.path);
       return;
     }
+    if (rail.source === "stash" && stashOid) {
+      void repoStore.selectStashFileDiff(stashOid, entry.path);
+      return;
+    }
     if (rail.source === "commit" && commitId) {
       void repoStore.selectCommitFileDiff(commitId, entry.path);
       return;
@@ -2559,7 +2584,7 @@
       $repoStore.selectedFilePath,
       $repoStore.selectedCommitId,
       $repoStore.selectedCommitParentIndex ?? 1,
-      compareBase ?? rangeLabel ?? "",
+      compareBase ?? pairLabel ?? "",
       $repoStore.selectedIsStaged,
       $repoStore.selectedIgnoreWhitespace,
     ].join("\u0000"),
@@ -2723,6 +2748,8 @@
     baseId: string | null;
     /** The older end of a range; its old side is where `commitId` left it, not the end itself. */
     rangeFrom: string | null;
+    /** A stash entry keeps its untracked files in its third parent, not in itself. */
+    stash: boolean;
     oldLfsPointer: LfsPointer | null;
     newLfsPointer: LfsPointer | null;
     isLfsPointerDiff: boolean;
@@ -2731,7 +2758,7 @@
   $effect(() => {
     const path = singleSection?.path ?? currentFilePath;
     const repo = $currentRepoPath;
-    const commitId = currentCommitId ?? rangeTo;
+    const commitId = currentCommitId ?? rangeTo ?? stashOid;
     const from = rangeFrom;
     const parentIndex = activeParentIndex;
     const parentOid =
@@ -2764,6 +2791,7 @@
       parentOid,
       baseId,
       rangeFrom: from,
+      stash: stashOid !== null,
       oldLfsPointer: pointerDiff?.oldPointer ?? null,
       newLfsPointer: pointerDiff?.newPointer ?? null,
       isLfsPointerDiff: Boolean(pointerDiff),
@@ -2856,6 +2884,8 @@
     parentOid: string | null;
     baseId: string | null;
     rangeFrom: string | null;
+    /** A stash entry keeps its untracked files in its third parent, not in itself. */
+    stash: boolean;
     oldLfsPointer: LfsPointer | null;
     newLfsPointer: LfsPointer | null;
     isLfsPointerDiff: boolean;
@@ -2891,7 +2921,13 @@
           }),
     ]);
     if (imageBlobKey !== request.key) return;
-    newImageSide = current;
+    if (request.stash && !current.blob && !request.isLfsPointerDiff) {
+      const untracked = await readImageSide(request.repo, request.path, `${request.commitId}^3`);
+      if (imageBlobKey !== request.key) return;
+      newImageSide = untracked.blob ? untracked : current;
+    } else {
+      newImageSide = current;
+    }
     oldImageSide = previous;
     imageLoading = false;
   }
@@ -2913,6 +2949,7 @@
       selectedCompareBase: base,
       selectedRangeFrom: from,
       selectedRangeTo: to,
+      selectedStash: stash,
       selectedFilePath: path,
       selectedIsStaged: staged,
       selectionKind,
@@ -2920,6 +2957,9 @@
     if (selectionKind === "range" && from && to) {
       if (path) void repoStore.selectRangeFileDiff(from, to, path);
       else void repoStore.selectRangeDiff(from, to);
+    } else if (selectionKind === "stash" && stash) {
+      if (path) void repoStore.selectStashFileDiff(stash, path);
+      else void repoStore.selectStashDiff(stash);
     } else if (selectionKind === "compare" && base && commitId) {
       if (path) void repoStore.selectCompareFileDiff(base, commitId, path);
       else void repoStore.selectCompareDiff(base, commitId);
@@ -3486,7 +3526,7 @@
             consumer="diff-history"
             idPrefix="diff-history"
             width={railWidth}
-            selectedCommitId={currentCommitId}
+            selectedCommitId={currentCommitId ?? stashOid}
             {compareBase}
             onOpenCommit={pickHistoryCommit}
             onCompare={compareCommits}
