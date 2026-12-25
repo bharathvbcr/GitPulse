@@ -1907,7 +1907,7 @@
                 ? "No files match these filters."
                 : report.diff_coverage
                   ? "No uncommitted edits to tracked source files. Untracked files are not checked."
-                  : "The uncommitted changes could not be read, so this is unknown."}
+                  : "The uncommitted changes couldn't be read, so this is unknown."}
               <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Show all files</button>
             </div>
           {/if}
