@@ -20,6 +20,8 @@
  * What it gives up: a bridged drag cannot leave the window.
  */
 
+import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../runtime/adaptiveTimer";
+
 /** Pause between `dragover` events while the pointer rests, as browsers do. */
 const TICK_MS = 80;
 /** Distance from a scroller's edge at which a held drag scrolls it. */
@@ -102,6 +104,8 @@ export interface PageDragOptions {
   enabled?: () => boolean;
   /** Which `dragstart` is the browser's own. Tests pass their own rule. */
   isNative?: (event: Event) => boolean;
+  /** Where the held-drag timer runs; the window by default. */
+  timerHost?: AdaptiveHost;
   /** Stacking order of the image that follows the pointer. */
   ghostZIndex?: number;
 }
@@ -119,7 +123,7 @@ interface PageDrag {
   over: Element | null;
   accepted: boolean;
   ghost: HTMLElement | null;
-  timer: ReturnType<typeof setInterval>;
+  stopTimer: () => void;
 }
 
 function keysOf(event: MouseEvent): PageDrag["keys"] {
@@ -188,7 +192,7 @@ export function installPageDragBridge(win: Window, options: PageDragOptions = {}
       over: null,
       accepted: false,
       ghost,
-      timer: setInterval(tick, TICK_MS),
+      stopTimer: createAdaptiveTimer(tick, TICK_MS, options.timerHost ?? browserAdaptiveHost()),
     };
     listenWhileDragging(true);
     move();
@@ -230,7 +234,7 @@ export function installPageDragBridge(win: Window, options: PageDragOptions = {}
     const current = drag;
     if (!current) return;
     drag = null;
-    clearInterval(current.timer);
+    current.stopTimer();
     listenWhileDragging(false);
     current.ghost?.remove();
     delete doc.documentElement.dataset.pageDrag;

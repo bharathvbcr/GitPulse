@@ -117,7 +117,14 @@ describe("installPageDragBridge", () => {
       transfer.setData("Text", "/repo/a.ts");
       transfer.effectAllowed = "copy";
     });
-    stop = installPageDragBridge(win as unknown as Window, { isNative: () => true });
+    const timerHost = {
+      setTimeout: (handler: () => void, ms: number) => setTimeout(handler, ms),
+      clearTimeout: (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      isHidden: () => false,
+    };
+    stop = installPageDragBridge(win as unknown as Window, { isNative: () => true, timerHost });
   });
   afterEach(() => {
     stop();
