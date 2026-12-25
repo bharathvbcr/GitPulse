@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// How the native diff viewer words and colours what the Rust engine found.
+//
+// Ported from `outline.ts` (outlineTitle, churnSummary, sectionStatus) and
+// `wordDiff.ts` (emptyDiffCopy). The host runs this once per diff, never per
+// row, and with no I/O. The colours are the native views' own dark palette.
+
+/// Colours are 0xRRGGBB. `label` is read out before the line by screen readers.
+pub fn tone(name) {
+    match name {
+        "add" => style(0x16301f, 0xd7f5df, 0x2a6b3f, 0x3fb950, "+", "Added"),
+        "del" => style(0x3a1a1e, 0xffdcd7, 0x8a2f38, 0xf85149, "-", "Removed"),
+        "mod" => style(0x1f222b, 0xe6e9f2, 0x1f222b, 0xd29922, " ", "Changed"),
+        "hunk" => style(0x1b2740, 0x9ab8f0, 0x1b2740, 0x4f8cff, " ", "Hunk"),
+        "file" => style(0x262a35, 0xe6e9f2, 0x262a35, 0x9aa0b2, " ", "File"),
+        "context" => style(0x171921, 0xc5cad8, 0x171921, 0x171921, " ", ""),
+        _ => style(0x171921, 0x9aa0b2, 0x171921, 0x171921, " ", ""),
+    }
+}
+
+fn style(background, text, word, mark, marker, label) {
+    #{ background, text, word, mark, marker, label }
+}
+
+/// Names a diff only when it is about exactly one file; otherwise counts.
+pub fn title(named_files, first_path, headerless, fallback) {
+    if headerless || named_files == 0 {
+        fallback
+    } else if named_files == 1 {
+        first_path
+    } else {
+        `${named_files} files`
+    }
+}
+
+/// `+42 −7`, or nothing when no line changed.
+pub fn churn(additions, deletions) {
+    if additions == 0 && deletions == 0 {
+        ""
+    } else {
+        `+${grouped(additions)} −${grouped(deletions)}`
+    }
+}
+
+/// Git's one-letter status.
+pub fn section_status(created, deleted, renamed) {
+    if created {
+        "A"
+    } else if deleted {
+        "D"
+    } else if renamed {
+        "R"
+    } else {
+        "M"
+    }
+}
+
+pub fn empty_copy(is_merge) {
+    if is_merge {
+        #{
+            title: "Merge commit — no textual diff",
+            hint: "Git omits the combined diff for merges that resolved cleanly. Open one of its parents or pick a changed file from the commit details.",
+        }
+    } else {
+        #{
+            title: "No diff selected",
+            hint: "Select a changed file from the sidebar or a commit from the graph to view diffs.",
+        }
+    }
+}
+
+/// Said above a diff that is not all here.
+pub fn cut_notice(cut_by_viewer, limit) {
+    if cut_by_viewer {
+        `Diff exceeds ${grouped(limit)} lines — showing the first ${grouped(limit)}.`
+    } else {
+        "Partial data — the diff was cut before it reached this view."
+    }
+}
+
+/// 1234567 → "1,234,567".
+fn grouped(n) {
+    if n < 1000 {
+        `${n}`
+    } else {
+        let tail = n % 1000;
+        let pad = if tail < 10 {
+            "00"
+        } else if tail < 100 {
+            "0"
+        } else {
+            ""
+        };
+        `${grouped(n / 1000)},${pad}${tail}`
+    }
+}
