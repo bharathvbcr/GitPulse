@@ -654,6 +654,46 @@ function onMavi(state: ThreadState, line: Json): void {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
       }
       break;
+    case "mavi_reconnecting": {
+      // The SSH connection took the agent down with it: its requests can no
+      // longer be answered, and nothing it was writing or running will finish.
+      const s = scratchOf(state);
+      s.streams.clear();
+      s.summary = null;
+      state.activity = null;
+      // Children of the agent that is gone: the one started next lists its own.
+      state.backgroundTasks = [];
+      for (const item of state.items) {
+        if (item.kind === "tool") {
+          if (item.approval?.state === "open") item.approval.state = "void";
+          if (item.status === "running" && !item.background) item.status = "interrupted";
+        } else if ((item.kind === "assistant" || item.kind === "thinking") && !item.final) {
+          item.streaming = false;
+          item.final = true;
+        }
+      }
+      const attempt = num(line.attempt);
+      const max = num(line.max);
+      const progress = attempt !== null && max !== null ? ` (attempt ${attempt} of ${max})` : "";
+      push(state, {
+        kind: "notice",
+        id: `reconnect:${uid(state)}`,
+        turn: state.turn,
+        tone: "warn",
+        text: `The SSH connection dropped. Reconnecting${progress}…`,
+      });
+      break;
+    }
+    case "mavi_reconnected":
+      // The host says this once `ssh` runs again, before the far side answers.
+      push(state, {
+        kind: "notice",
+        id: `reconnect:${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: "Started the agent again over SSH. A request or turn the drop cut off has to be sent again.",
+      });
+      break;
     case "mavi_codex_diff": {
       // Codex reports a file change as an `Edit` call with no result of its
       // own; this line is what says the change was made. A diff of the whole
