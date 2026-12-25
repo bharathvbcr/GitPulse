@@ -15,7 +15,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
-  import { createBranchAt, resetKeepTo, startBisectFrom } from "../branches/commitActions";
+  import { createBranchAt, replayCommit, resetKeepTo, startBisectFrom } from "../branches/commitActions";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
@@ -96,19 +96,19 @@
   function cherryPickHere() {
     const id = row.id;
     onClose();
-    void repoStore.cherryPick([id]);
+    void replayCommit("cherry-pick", id);
   }
 
   function cherryPickWithOriginHere() {
     const id = row.id;
     onClose();
-    void repoStore.cherryPick([id], false, true);
+    void replayCommit("cherry-pick", id, true);
   }
 
   function revertHere() {
     const id = row.id;
     onClose();
-    void repoStore.revertCommits([id]);
+    void replayCommit("revert", id);
   }
 
   async function bisectHere() {

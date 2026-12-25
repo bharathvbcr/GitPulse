@@ -19,9 +19,9 @@ describe("CommitActionsMenu", () => {
     expect(source).toContain("await createBranchAt(id, actionLabel)");
     expect(source).toContain("await resetKeepTo(id, actionLabel)");
     expect(source).toContain("await repoStore.checkoutDetached(id)");
-    expect(source).toContain("void repoStore.cherryPick([id])");
-    expect(source).toContain("void repoStore.cherryPick([id], false, true)");
-    expect(source).toContain("void repoStore.revertCommits([id])");
+    expect(source).toContain('void replayCommit("cherry-pick", id)');
+    expect(source).toContain('void replayCommit("cherry-pick", id, true)');
+    expect(source).toContain('void replayCommit("revert", id)');
     expect(source).toContain("await startBisectFrom(id, actionLabel)");
   });
 

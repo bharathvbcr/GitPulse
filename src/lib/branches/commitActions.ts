@@ -26,6 +26,7 @@ import { plural, shortHash } from "../format";
 import { describeResetPreview } from "./resetPreview";
 import { historySelectionLabel } from "../views/historyList";
 import { RestoreNeedsConfirmation, type RestoreLoss } from "../repos/storeTypes";
+import type { CommitDetails } from "../stores/graphStore";
 import type { ResetPreview } from "./types";
 
 /**
@@ -184,6 +185,66 @@ export async function resetKeepTo(commitId: string, label?: string): Promise<boo
       (preview.leaving_total > 0 ? ` — ${plural(preview.leaving_total, "commit")} left the branch` : ""),
   );
   return true;
+}
+
+/**
+ * Cherry-picks or reverts one commit on the current branch.
+ *
+ * Git replays a merge commit only against a named parent, so for a merge this
+ * asks which. The parents are read from the repository: a graph row's are the
+ * nearest commits its filter kept, and a reflog row has none. When that read
+ * fails the commit is replayed as asked and git says what is wrong with it.
+ * Resolves true when the commit was replayed.
+ */
+export async function replayCommit(
+  action: "cherry-pick" | "revert",
+  commitId: string,
+  recordOrigin = false,
+): Promise<boolean> {
+  const repo = get(repoStore).currentPath;
+  if (!repo || !commitId) return false;
+  const target = repoStore.captureTarget();
+  let parents: string[] = [];
+  try {
+    const details = await invoke<CommitDetails>("cmd_get_commit_details", {
+      repoPath: repo,
+      commitId,
+    });
+    parents = details.parent_ids;
+  } catch {
+    // Git refuses a merge replayed without a parent, and names it.
+  }
+  let mainline: number | undefined;
+  if (parents.length > 1) {
+    const answer = await askText({
+      title: action === "revert" ? "Revert Merge Commit" : "Cherry-pick Merge Commit",
+      message:
+        `${shortHash(commitId, 8)} is a merge. ` +
+        (action === "revert"
+          ? "Which parent's side stays? What the merge added to that side is undone.\n"
+          : "Which parent is it compared with? What the merge added to that side is applied.\n") +
+        parents
+          .map((id, i) => `${i + 1}. ${shortHash(id, 8)}${i === 0 ? " (the branch it was merged into)" : ""}`)
+          .join("\n"),
+      placeholder: "1",
+      initialValue: "1",
+      confirmLabel: action === "revert" ? "Revert" : "Cherry-pick",
+      validate: (value) =>
+        parents.some((_, i) => String(i + 1) === value.trim())
+          ? null
+          : `Enter a number from 1 to ${parents.length}.`,
+    });
+    if (answer === null) return false;
+    mainline = Number(answer.trim());
+  }
+  const outcome =
+    action === "revert"
+      ? await repoStore.revertCommits([commitId], false, mainline, target)
+      : await repoStore.cherryPick([commitId], false, recordOrigin, mainline, target);
+  return reportFailure(
+    outcome,
+    action === "revert" ? "Couldn't revert the commit" : "Couldn't cherry-pick the commit",
+  );
 }
 
 /**

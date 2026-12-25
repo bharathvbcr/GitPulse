@@ -263,7 +263,8 @@ pub async fn cmd_stash_bring_back(
 
 // --- replaying and rewinding commits -----------------------------------
 
-/// Replays commits onto the current branch.
+/// Replays commits onto the current branch. A merge commit needs `mainline`, the
+/// 1-based parent its changes are read against.
 ///
 /// A conflict parks the repository mid-cherry-pick, which `cmd_repo_operation`
 /// then reports and the banner offers continue/skip/abort for. That is a
@@ -274,30 +275,35 @@ pub async fn cmd_cherry_pick(
     commits: Vec<String>,
     no_commit: Option<bool>,
     record_origin: Option<bool>,
+    mainline: Option<u32>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let no_commit = no_commit.unwrap_or(false);
         let record_origin = record_origin.unwrap_or(false);
-        let argv = GitWriter::replay_argv("cherry-pick", &commits, no_commit, record_origin);
-        let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::cherry_pick(&repo_path, &commits, no_commit, record_origin)?;
+        let argv =
+            GitWriter::replay_argv("cherry-pick", &commits, no_commit, record_origin, mainline)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output =
+            GitWriter::cherry_pick(&repo_path, &commits, no_commit, record_origin, mainline)?;
         Ok(Guarded { policy, output })
     })
     .await
 }
 
-/// Records the inverse of the given commits as new commits.
+/// Records the inverse of the given commits as new commits, with `mainline` as
+/// for [`cmd_cherry_pick`].
 #[tauri::command(async)]
 pub async fn cmd_revert(
     repo_path: String,
     commits: Vec<String>,
     no_commit: Option<bool>,
+    mainline: Option<u32>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let no_commit = no_commit.unwrap_or(false);
-        let argv = GitWriter::replay_argv("revert", &commits, no_commit, false);
-        let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::revert(&repo_path, &commits, no_commit)?;
+        let argv = GitWriter::replay_argv("revert", &commits, no_commit, false, mainline)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::revert(&repo_path, &commits, no_commit, mainline)?;
         Ok(Guarded { policy, output })
     })
     .await

@@ -6666,6 +6666,27 @@ describe("repository config and local exclude store actions", () => {
 });
 
 describe("repoStore.cherryPick recordOrigin and batch replay forwarding", () => {
+  it("names a merge commit's parent only when one was chosen", async () => {
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const record = async (_cmd: string, args?: Record<string, unknown>) => {
+      calls.push(args);
+      return { policy: null, output: "" } as never;
+    };
+    const { store } = makeStore(makeInvoke({ cmd_cherry_pick: record, cmd_revert: record }));
+    await store.openRepo("/r/a");
+
+    await store.cherryPick(["aaa1111"], false, true, 1);
+    await store.revertCommits(["aaa1111"], false, 2);
+    await store.revertCommits(["aaa1111"]);
+
+    const base = { repoPath: "/r/a", commits: ["aaa1111"], noCommit: false };
+    expect(calls).toEqual([
+      { ...base, recordOrigin: true, mainline: 1 },
+      { ...base, mainline: 2 },
+      base,
+    ]);
+  });
+
   it("forwards recordOrigin=false by default and recordOrigin=true with multi-commit arrays to cmd_cherry_pick", async () => {
     const calls: Array<Record<string, unknown> | undefined> = [];
     const { store } = makeStore(

@@ -27,6 +27,8 @@ const forceMoveBranch = vi.fn(async (..._args: unknown[]) => ({
   output: "9".repeat(40),
 }));
 const resetTo = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const cherryPick = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const revertCommits = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const bisectStart = vi.fn(async (..._args: unknown[]): Promise<{ ok: boolean; surfaced: boolean; output?: string; error?: string }> => ({
   ok: true,
   surfaced: false,
@@ -49,8 +51,13 @@ const askConfirm = vi.fn(async (_opts: unknown) => {
 });
 let preview: ResetPreview;
 let previewError: Error | null = null;
-const invoke = vi.fn(async (cmd: string, _args: unknown) => {
+let parents: string[] | null = [];
+const invoke = vi.fn(async (cmd: string, _args: unknown): Promise<unknown> => {
   order.push(cmd);
+  if (cmd === "cmd_get_commit_details") {
+    if (!parents) throw new Error("git is busy");
+    return { parent_ids: parents };
+  }
   if (previewError) throw previewError;
   return preview;
 });
@@ -67,6 +74,8 @@ vi.mock("../stores/repoStore", () => ({
     createBranch: (...args: unknown[]) => createBranch(...args),
     forceMoveBranch: (...args: unknown[]) => forceMoveBranch(...args),
     resetTo: (...args: unknown[]) => resetTo(...args),
+    cherryPick: (...args: unknown[]) => cherryPick(...args),
+    revertCommits: (...args: unknown[]) => revertCommits(...args),
     bisectStart: (...args: unknown[]) => bisectStart(...args),
     restoreFileFromCommit: (...args: unknown[]) => restoreFileFromCommit(...args),
   },
@@ -90,9 +99,15 @@ vi.mock("../stores/toastStore", () => ({
   },
 }));
 
-const { createBranchAt, forceMoveBranchTo, resetKeepTo, restoreFileFromCommitAction, restoreLossMessage, startBisectFrom } = await import(
-  "./commitActions"
-);
+const {
+  createBranchAt,
+  forceMoveBranchTo,
+  replayCommit,
+  resetKeepTo,
+  restoreFileFromCommitAction,
+  restoreLossMessage,
+  startBisectFrom,
+} = await import("./commitActions");
 
 const OID = "a".repeat(40);
 const TARGET = "b".repeat(40);
@@ -339,5 +354,55 @@ describe("startBisectFrom", () => {
     expect(await startBisectFrom(OID)).toBe(false);
     expect(toasts).toHaveLength(1);
     expect(toasts[0]).toMatch(/^err:Couldn't start the bisect/);
+  });
+});
+
+describe("replayCommit", () => {
+  const FROM = { tabId: "tab-a", path: "/r/a" };
+
+  beforeEach(() => {
+    parents = ["1".repeat(40)];
+    cherryPick.mockClear();
+    revertCommits.mockClear();
+    askText.mockClear();
+  });
+
+  it("replays an ordinary commit without a question or a parent", async () => {
+    expect(await replayCommit("cherry-pick", OID, true)).toBe(true);
+    expect(await replayCommit("revert", OID)).toBe(true);
+    expect(askText).not.toHaveBeenCalled();
+    expect(cherryPick).toHaveBeenCalledWith([OID], false, true, undefined, FROM);
+    expect(revertCommits).toHaveBeenCalledWith([OID], false, undefined, FROM);
+  });
+
+  it("asks which parent of a merge, listing them, and accepts only one it has", async () => {
+    parents = ["1".repeat(40), "2".repeat(40), "3".repeat(40)];
+    textAnswer = " 2 ";
+    expect(await replayCommit("revert", OID)).toBe(true);
+    expect(order).toEqual(["capture", "cmd_get_commit_details", "askText"]);
+    const asked = askText.mock.lastCall![0] as {
+      message: string;
+      initialValue: string;
+      validate: (value: string) => string | null;
+    };
+    expect(asked.initialValue).toBe("1");
+    expect(asked.message).toContain("1. 11111111 (the branch it was merged into)");
+    expect(asked.message).toContain("3. 33333333");
+    expect(asked.validate(" 3 ")).toBeNull();
+    for (const wrong of ["0", "4", "1.0", "", "x"]) expect(asked.validate(wrong), wrong).not.toBeNull();
+    expect(revertCommits).toHaveBeenCalledWith([OID], false, 2, FROM);
+  });
+
+  it("changes nothing when the question is dismissed", async () => {
+    parents = ["1".repeat(40), "2".repeat(40)];
+    textAnswer = null;
+    expect(await replayCommit("cherry-pick", OID)).toBe(false);
+    expect(cherryPick).not.toHaveBeenCalled();
+  });
+
+  it("lets Git judge the commit when its parents can't be read", async () => {
+    parents = null;
+    expect(await replayCommit("cherry-pick", OID)).toBe(true);
+    expect(cherryPick).toHaveBeenCalledWith([OID], false, false, undefined, FROM);
   });
 });

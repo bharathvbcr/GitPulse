@@ -31,7 +31,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
-  import { createBranchAt, forceMoveBranchTo, resetKeepTo, startBisectFrom } from "../branches/commitActions";
+  import { createBranchAt, forceMoveBranchTo, replayCommit, resetKeepTo, startBisectFrom } from "../branches/commitActions";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -218,8 +218,8 @@
       );
       return;
     }
-    if (!isBatchReplay && !recordOrigin) {
-      void repoStore.cherryPick([row.id]);
+    if (!isBatchReplay) {
+      void replayCommit("cherry-pick", row.id, recordOrigin);
       return;
     }
     void repoStore.cherryPick(replayCommitIds, false, recordOrigin);
@@ -234,7 +234,7 @@
       return;
     }
     if (!isBatchReplay) {
-      void repoStore.revertCommits([row.id]);
+      void replayCommit("revert", row.id);
       return;
     }
     void repoStore.revertCommits(replayCommitIds);

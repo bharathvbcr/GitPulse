@@ -1277,13 +1277,44 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (!session) throw new Error("No repository is open.");
       return invokeFn<DiffPayload>("cmd_stash_show", { repoPath: session.path, oid });
     },
-    cherryPick: async (commits: string[], noCommit = false, recordOrigin = false) =>
-      runMutating("cherry-pick", commits.join(", "), (path) =>
-        invokeFn("cmd_cherry_pick", { repoPath: path, commits, noCommit, recordOrigin }),
+    // `mainline` is the 1-based parent a merge commit is replayed against.
+    cherryPick: async (
+      commits: string[],
+      noCommit = false,
+      recordOrigin = false,
+      mainline?: number,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "cherry-pick",
+        commits.join(", "),
+        (path) =>
+          invokeFn("cmd_cherry_pick", {
+            repoPath: path,
+            commits,
+            noCommit,
+            recordOrigin,
+            ...(mainline === undefined ? {} : { mainline }),
+          }),
+        { target: repository },
       ),
-    revertCommits: async (commits: string[], noCommit = false) =>
-      runMutating("revert", commits.join(", "), (path) =>
-        invokeFn("cmd_revert", { repoPath: path, commits, noCommit }),
+    revertCommits: async (
+      commits: string[],
+      noCommit = false,
+      mainline?: number,
+      repository?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "revert",
+        commits.join(", "),
+        (path) =>
+          invokeFn("cmd_revert", {
+            repoPath: path,
+            commits,
+            noCommit,
+            ...(mainline === undefined ? {} : { mainline }),
+          }),
+        { target: repository },
       ),
     bisectStart: async (bad: string, good: string, repository?: MutationTarget | null) =>
       runMutating<string>(
