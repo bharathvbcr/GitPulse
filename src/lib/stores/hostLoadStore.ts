@@ -916,9 +916,15 @@ export function hostLoadPulseDisplayEqual(a: HostLoadPulse | null, b: HostLoadPu
   return true;
 }
 
-/** Records an arrived pulse; display subscribers hear of it only when it differs. */
-function receivePulse(pulse: HostLoadPulse | null): void {
-  arrivalStore.set(pulse);
+/**
+ * Records an arrived pulse; display subscribers hear of it only when it differs.
+ * A status read (`reread`) may return the reading already seen, which is no new
+ * arrival: counting it would let polling hide a sampler that has stopped.
+ */
+function receivePulse(pulse: HostLoadPulse | null, reread = false): void {
+  const last = get(arrivalStore);
+  const repeated = reread && last?.snapshot_seq === pulse?.snapshot_seq && hostLoadPulseDisplayEqual(last, pulse);
+  if (!repeated) arrivalStore.set(pulse);
   if (hostLoadPulseDisplayEqual(lastPulse, pulse)) return;
   lastPulse = pulse;
   pulseStore.set(pulse);
@@ -1063,7 +1069,7 @@ export function refreshHostLoad(): Promise<HostLoadStatus | null> {
     const status = await invoke<HostLoadStatus>("cmd_host_load_status");
     statusStore.set(status);
     const pulse = pulseOf(status);
-    receivePulse(pulse);
+    receivePulse(pulse, true);
     if (historyConsumers > 0) appendHistory(pulse, true);
     return status;
   })().finally(() => {
@@ -1296,7 +1302,8 @@ export function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promi
 
 export const hostLoadPulse: Readable<HostLoadPulse | null> = { subscribe: pulseStore.subscribe };
 /**
- * Every pulse that arrives, including one that reads the same as the last. For
+ * Every reading that arrives, including one that reads the same as the last, but
+ * not a status read that returns a reading already seen. For
  * consumers that count pulses or time their arrival; a display reads
  * {@link hostLoadPulse}, which stays quiet while nothing visible changed.
  */
