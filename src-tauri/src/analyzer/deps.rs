@@ -1519,10 +1519,30 @@ fn scanner_unanswered(program: &str, probe: Option<&ToolProbe>) -> Option<String
     match probe? {
         ToolProbe::Present(_) | ToolProbe::NotFound(_) => None,
         ToolProbe::FoundButFailed(detail) => Some(format!(
-            "{program} was found but could not be run: {detail}"
+            "{program} was found but could not be run: {}",
+            probe_detail(detail)
         )),
-        ToolProbe::NotRun(detail) => Some(format!("{program} could not be checked: {detail}")),
+        ToolProbe::NotRun(detail) => Some(format!(
+            "{program} could not be checked: {}",
+            probe_detail(detail)
+        )),
     }
+}
+
+/// A probe's diagnosis as part of one sentence: its first line, or a Python
+/// traceback's last (the exception), cut short and without a closing period.
+fn probe_detail(detail: &str) -> String {
+    let mut lines = detail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let line = if detail.contains("Traceback (most recent call last)") {
+        lines.next_back()
+    } else {
+        lines.next()
+    }
+    .unwrap_or_default();
+    crate::engine::budget::truncate_chars_ellipsis(line.trim_end_matches('.'), 200)
 }
 
 fn cargo_family_note(
@@ -2919,9 +2939,18 @@ fn run_json_cli(
 /// collapsing "never started" into it blamed a busy machine on the toolchain.
 fn probe_tool_version(program: &str, args: &[&str], env: &ScanEnv, timeout: Duration) -> ToolProbe {
     let result = capture_scanner_command(env, program, args, None, timeout, &[]);
-    // A probe the scan deadline refused or cut never established whether the
-    // tool exists. It is `NotRun`, never "not installed" and never "found but
-    // failed": the report must not tell the reader to install what is there.
+    classify_scan_probe(program, result, env)
+}
+
+/// [`classify_tool_probe`], except that a probe the scan deadline refused or
+/// cut never established whether the tool exists. It is `NotRun`, never "not
+/// installed" and never "found but failed": the report must not tell the
+/// reader to install what is there.
+fn classify_scan_probe(
+    program: &str,
+    result: Result<crate::engine::process::CapturedOutput, CommandError>,
+    env: &ScanEnv,
+) -> ToolProbe {
     if let (Some(scan), Err(error)) = (env.scan.as_ref(), result.as_ref()) {
         if error.message().starts_with(DEADLINE_REFUSED) || scan.deadline_cut_probe(error.message())
         {
@@ -3323,11 +3352,25 @@ fn probe_cargo_audit(env: &ScanEnv) -> Result<(&'static str, ToolProbe), ToolPro
     if direct.version().is_some() {
         return Ok(("cargo-audit", direct));
     }
-    match probe_cargo_tool("cargo", &["audit", "--version"], env) {
+    let fallback = probe_cargo_tool("cargo", &["audit", "--version"], env);
+    merge_cargo_audit_probes(direct, fallback)
+}
+
+/// What both spellings together say about cargo-audit, once `cargo-audit`
+/// itself gave no version.
+fn merge_cargo_audit_probes(
+    direct: ToolProbe,
+    fallback: ToolProbe,
+) -> Result<(&'static str, ToolProbe), ToolProbe> {
+    match fallback {
         // `cargo` exits non-zero for a subcommand nobody installed, so that
         // answer is about cargo-audit's own absence.
         ToolProbe::FoundButFailed(detail) if !is_timed_out(&detail) => Err(direct),
         found if found.version().is_some() => Ok(("cargo", found)),
+        // It was `cargo` that was found and hung, not cargo-audit.
+        ToolProbe::FoundButFailed(detail) if matches!(direct, ToolProbe::NotFound(_)) => {
+            Err(ToolProbe::NotRun(detail))
+        }
         unanswered if matches!(direct, ToolProbe::NotFound(_)) => Err(unanswered),
         _ => Err(direct),
     }
@@ -3346,7 +3389,7 @@ fn probe_cargo_tool(program: &str, args: &[&str], env: &ScanEnv) -> ToolProbe {
     );
     match result {
         Ok(out) if out.success => ToolProbe::Present(program.to_string()),
-        result => classify_tool_probe(program, result),
+        result => classify_scan_probe(program, result, env),
     }
 }
 
@@ -7284,11 +7327,10 @@ mod tests {
             "cargo",
             "#!/bin/sh\necho 'error: no such command: `audit`' >&2\nexit 101\n",
         );
-        let path_var =
-            std::env::join_paths([stubs.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        // Only the stubs: a cargo-crev installed on this machine must not answer.
         let env = ScanEnv::from_options(&ScanOptions {
             run_cli: true,
-            path_var: Some(path_var),
+            path_var: Some(stubs.path().into()),
             home: Some(stubs.path().into()),
         });
         let (report, _) = local_scan(repo.path(), &env).expect("scan");
@@ -7339,6 +7381,28 @@ mod tests {
         for text in [busy, slow] {
             assert!(!text.contains("Install cargo-audit"), "{text}");
         }
+        // `cargo` hung; that `cargo-audit` is missing is all that is known.
+        assert_eq!(
+            merge_cargo_audit_probes(
+                ToolProbe::NotFound("no such file".into()),
+                ToolProbe::FoundButFailed("cargo timed out after 5s".into())
+            ),
+            Err(ToolProbe::NotRun("cargo timed out after 5s".into()))
+        );
+    }
+
+    #[test]
+    fn a_probes_diagnosis_fits_in_a_sentence() {
+        let traceback = "Traceback (most recent call last):\n  File \"x\", line 1\nModuleNotFoundError: No module named 'pip'\n";
+        assert_eq!(
+            probe_detail(traceback),
+            "ModuleNotFoundError: No module named 'pip'"
+        );
+        assert_eq!(
+            probe_detail("the database is locked.\nhint"),
+            "the database is locked"
+        );
+        assert!(probe_detail(&"x".repeat(5_000)).chars().count() <= 201);
     }
 
     /// A module no go.work in the checkout lists is scanned with `GOWORK=off`.
@@ -9454,6 +9518,21 @@ mod fail_closed_tests {
         assert!(logged(&log).is_empty());
         assert!(!report.audit_complete);
         assert!(report.manifests.is_empty() && report.vulnerabilities.is_empty());
+    }
+
+    /// The cargo tools' probes too: refused at the deadline is not "found".
+    #[test]
+    fn a_cargo_probe_refused_at_the_deadline_is_not_run() {
+        let mut env = ScanEnv::from_options(&ScanOptions {
+            run_cli: true,
+            path_var: None,
+            home: None,
+        });
+        env.scan =
+            Some(ScanClock::new(crate::deadline::ScanDeadline::after(Duration::ZERO)).into());
+        assert!(matches!(probe_cargo_crev(&env), ToolProbe::NotRun(_)));
+        assert!(matches!(probe_cargo_audit(&env), Err(ToolProbe::NotRun(_))));
+        assert!(env.scan.as_ref().unwrap().probes_unresolved());
     }
 
     /// A probe the deadline refused never ran, so it says nothing about

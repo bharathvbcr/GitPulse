@@ -3319,6 +3319,13 @@ fn at_line(
 /// Whether the shell of a child is seen waiting at its line. Not seen and not
 /// readable answer alike.
 fn shell_at_line(state: &TerminalSessions, session_id: &str) -> bool {
+    shell_at_line_after(state, session_id, false)
+}
+
+/// [`shell_at_line`]. `prompted`: the shell itself has reported its first
+/// prompt, so what shares its process group is a job its start-up files left
+/// running, or part of drawing that prompt.
+fn shell_at_line_after(state: &TerminalSessions, session_id: &str, prompted: bool) -> bool {
     #[cfg(test)]
     if let Some(at_line) = AT_LINE.with(std::cell::Cell::get) {
         return at_line;
@@ -3336,7 +3343,11 @@ fn shell_at_line(state: &TerminalSessions, session_id: &str) -> bool {
         front.busy,
         front.process.as_deref(),
         context.agent.as_deref(),
-        context.beside,
+        if prompted {
+            Some(false)
+        } else {
+            context.beside
+        },
     )
 }
 
@@ -3437,14 +3448,14 @@ const JUST_STARTED: Duration = Duration::from_secs(30);
 const NO_PROMPT: &str = "child_state_unseen: this shell has not shown its first prompt, so only ctrl+c and ctrl+d are sent to it. Wait and send again; if something in its start-up files is asking a question, ask the person to answer it in the tab. If a start-up file replaces the shell with another one, agents cannot type here";
 
 /// Why an `exec` did not run in the shell it had started for it.
-const NEW_SHELL_NO_PROMPT: &str = "child_state_unseen: the new shell did not show its first prompt, so the command was not run and that shell was closed. If something in its start-up files is asking a question, open a shell with waylode_terminal_spawn, ask the person to answer it in the tab, then exec with that child_session_id. If a start-up file replaces the shell with another one, agents cannot type here";
+const NEW_SHELL_NO_PROMPT: &str = "child_state_unseen: the new shell did not get to its first prompt, or a program its start-up files run is still in front of it, so the command was not run and that shell was closed. If something in its start-up files is asking a question, open a shell with waylode_terminal_spawn, ask the person to answer it in the tab, then exec with that child_session_id. If a start-up file replaces the shell with another one, agents cannot type here";
 
 /// Holds a `send` or `exec` into a shell that was just started until it is at its first
-/// prompt, once per terminal and for `wait` at most. It decides
+/// prompt, once per terminal and for [`FIRST_PROMPT_WAIT`] at most. It decides
 /// nothing: [`refuse_typing`] does, afterwards. No lock is held while it
 /// sleeps, and it ends with the terminal, or with whatever else holds typing.
-fn await_first_prompt(state: &TerminalSessions, session_id: &str, wait: Duration) {
-    let until = Instant::now() + wait;
+fn await_first_prompt(state: &TerminalSessions, session_id: &str) {
+    let until = Instant::now() + FIRST_PROMPT_WAIT;
     loop {
         let _ = settle_screen(state, session_id, Duration::ZERO);
         let ready = {
@@ -3488,6 +3499,52 @@ fn await_first_prompt(state: &TerminalSessions, session_id: &str, wait: Duration
     {
         startup.waited = true;
     }
+}
+
+/// Whether the shell an `exec` has just started may be given its command.
+/// Less strict than [`refuse_typing`] where that would refuse a healthy shell
+/// for good: a job its start-up files leave running does not count once the
+/// shell has reported its prompt.
+fn refuse_new_shell(
+    state: &TerminalSessions,
+    parent_key: &str,
+    session_id: &str,
+    canonical_repo: &str,
+) -> Result<(), String> {
+    let prompted = {
+        let now_ms = clock_ms();
+        let inner = state.orchestration.lock();
+        let rec = authorize_child(&inner, parent_key, session_id, canonical_repo)?;
+        let tel = rec
+            .telemetry
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(why) = typing_hold(rec, &tel, now_ms) {
+            return Err(why.into());
+        }
+        // A terminal host from before prompts were reported says nothing about
+        // a start: its shells are typed into as they always were.
+        let Some(startup) = rec.startup.as_ref() else {
+            return Ok(());
+        };
+        let silent = tel.last_output_ms == 0 && rec.observed_bytes == 0;
+        if startup.prompt_unreported() || (startup.prompt_key.is_none() && silent) {
+            return Err(NO_PROMPT.into());
+        }
+        startup.reported
+    };
+    if shell_at_line_after(state, session_id, prompted) {
+        Ok(())
+    } else {
+        Err(NO_PROMPT.into())
+    }
+}
+
+/// Whether a new shell refused with `why` may still come to its prompt: it is
+/// starting, or a person is typing, such as the answer its start-up files want.
+fn may_come_to_its_prompt(why: &str) -> bool {
+    why.starts_with("child_state_unseen") || why.starts_with("human_typing_active")
 }
 
 /// Whether a caller may type into a child that is already running. `send` and
@@ -6081,7 +6138,7 @@ pub(crate) fn execute_with_shell_reads(
                     let inner = state.orchestration.lock();
                     resolve_child_target(&inner, caller.parent_key(), &cid, &canonical_repo)?
                 };
-                await_first_prompt(state, &resolved_cid, FIRST_PROMPT_WAIT);
+                await_first_prompt(state, &resolved_cid);
                 let _ = settle_screen(state, &resolved_cid, SCREEN_SYNC_BUDGET);
                 let inner = state.orchestration.lock();
                 let rec =
@@ -6150,8 +6207,18 @@ pub(crate) fn execute_with_shell_reads(
 
             // Before the baseline: what the start-up files print is not the
             // command's.
+            let prompt_by = Instant::now() + NEW_SHELL_WAIT;
             if spawned_new {
-                await_first_prompt(state, &target_id, NEW_SHELL_WAIT);
+                loop {
+                    let _ = settle_screen(state, &target_id, Duration::ZERO);
+                    match refuse_new_shell(state, caller.parent_key(), &target_id, &canonical_repo)
+                    {
+                        Err(why) if may_come_to_its_prompt(&why) && Instant::now() < prompt_by => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        _ => break,
+                    }
+                }
             }
             let _ = state
                 .orchestration
@@ -6176,20 +6243,29 @@ pub(crate) fn execute_with_shell_reads(
             let exec_tag = format!("gpexec_{}", &nonce[SESSION_TOKEN_PREFIX.len()..21]);
             let exit_after = !keep && spawned_new;
             let wire = encode_exec_wrapper(&command, &exec_tag, exit_after);
-            // A new shell is asked like any other: its start-up files may be
-            // asking the person something, and the command would answer it.
-            let run_write = {
+            // `Ok(Some(why))`: refused before anything was typed.
+            let run_write = || {
+                let wire = wire.clone();
                 let state_cloned = state.clone();
                 let write_to = target_id.clone();
                 let parent_key = caller.parent_key().to_owned();
                 let repo = canonical_repo.clone();
-                move || -> Result<(), String> {
-                    write_checked(
+                move || -> Result<Option<String>, String> {
+                    let mut refused = None;
+                    let written = write_checked(
                         enter_endings(wire, cfg!(windows)).as_bytes(),
                         None,
                         || {
                             let _ = settle_screen(&state_cloned, &write_to, SCREEN_SYNC_BUDGET);
-                            refuse_typing(&state_cloned, &parent_key, &write_to, &repo, false)
+                            // Its start-up files may be asking the person
+                            // something, and the command would answer it.
+                            let judged = if spawned_new {
+                                refuse_new_shell(&state_cloned, &parent_key, &write_to, &repo)
+                            } else {
+                                refuse_typing(&state_cloned, &parent_key, &write_to, &repo, false)
+                            };
+                            refused = judged.as_ref().err().cloned();
+                            judged
                         },
                         |bytes| {
                             write_input_with_origin(
@@ -6200,19 +6276,49 @@ pub(crate) fn execute_with_shell_reads(
                             )
                         },
                         || {},
-                    )
-                    .map_err(|(why, _)| why)
+                    );
+                    match (written, refused) {
+                        (Err(_), Some(why)) => Ok(Some(why)),
+                        (written, _) => written.map(|()| None).map_err(|(why, _)| why),
+                    }
                 }
             };
-            let written = match state.input_lane(&target_id) {
-                Ok(lane) => lane.run_blocking("terminal_orchestrate_exec", run_write),
-                Err(_) => run_write(),
-            };
-            if let Err(why) = written {
-                if !spawned_new {
-                    return Err(why);
+            let written = loop {
+                let written = match state.input_lane(&target_id) {
+                    Ok(lane) => lane.run_blocking("terminal_orchestrate_exec", run_write()),
+                    Err(_) => run_write()(),
+                };
+                match &written {
+                    // Nothing was typed, so asking again types it once.
+                    Ok(Some(why))
+                        if spawned_new
+                            && may_come_to_its_prompt(why)
+                            && Instant::now() < prompt_by =>
+                    {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    _ => break written,
                 }
-                // Nobody has its id, so nobody could use or close it.
+            };
+            let failed = match written {
+                Ok(None) => None,
+                Ok(Some(why)) if !spawned_new => return Err(why),
+                Err(why) if !spawned_new => return Err(why),
+                Ok(Some(why)) => Some((why, true)),
+                Err(why) => Some((why, false)),
+            };
+            if let Some((why, refused)) = failed {
+                let typed_in = state
+                    .orchestration
+                    .lock()
+                    .sessions
+                    .get(&target_id)
+                    .is_some_and(|rec| !rec.ended && rec.last_human_input_ms.is_some());
+                if refused && typed_in {
+                    return Err(format!("{why}. The command was not run. A person has typed in the new shell, so it was left open: exec again with child_session_id {target_id}"));
+                }
+                // The caller never learned its id, so nobody could use or
+                // close it.
                 let _ = close_child_internal(
                     state,
                     ui,
@@ -6221,10 +6327,12 @@ pub(crate) fn execute_with_shell_reads(
                     &canonical_repo,
                     KillOrigin::AgentExecCleanup,
                 );
-                return Err(if why == NO_PROMPT {
+                return Err(if !refused {
+                    format!("{why}. The new shell was closed")
+                } else if why.starts_with("child_state_unseen") {
                     NEW_SHELL_NO_PROMPT.into()
                 } else {
-                    why
+                    format!("{why}. The command was not run, and the new shell was closed")
                 });
             }
 
@@ -6731,7 +6839,7 @@ pub(crate) fn execute_with_shell_reads(
             // Before anything is read off the session: a shell that is
             // starting changes all of it.
             if !asks_interrupt && !asks_end && child_shell_is_posix() {
-                await_first_prompt(state, &resolved_id, FIRST_PROMPT_WAIT);
+                await_first_prompt(state, &resolved_id);
             }
             let _ = settle_screen(
                 state,
@@ -8243,6 +8351,77 @@ pub(crate) mod tests {
             .expect("typed at the prompt");
             assert_eq!(ran["exit_code"], 0, "{ran}");
             assert_eq!(ran["text"].as_str().map(str::trim), Some("ready"), "{ran}");
+            let child = ran["child_session_id"].as_str().unwrap();
+            let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
+        });
+    }
+
+    /// What a start-up file leaves running shares the shell's process group for
+    /// as long as it runs. The shell is at its prompt all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_the_start_up_files_leave_running_does_not_refuse_an_exec() {
+        with_start_up_file("sleep 300 &\nleft=$!\n", |_| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let ran = execute(
+                &state,
+                &ui,
+                exec_in_a_new_shell(&repo, &token, "kill \"$left\" && echo ended"),
+            )
+            .expect("typed at the prompt");
+            assert_eq!(ran["exit_code"], 0, "{ran}");
+            let child = ran["child_session_id"].as_str().unwrap();
+            let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_person_who_answers_the_start_up_question_gets_the_command_run_after_it() {
+        let profile = concat!(
+            "printf 'Update now? [y/N] '\n",
+            "read -r answer\n",
+            "printf '%s' \"$answer\" > \"$HOME/answer\"\n",
+        );
+        with_start_up_file(profile, |home| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let token = state
+                .orchestration
+                .register_test_parent("term-100-a", Path::new(&repo));
+            let person = {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    crate::test_support::wait_until(Duration::from_secs(10), || {
+                        let asked = {
+                            let inner = state.orchestration.lock();
+                            inner
+                                .sessions
+                                .iter()
+                                .find(|(_, rec)| rec.startup.is_some() && rec.observed_bytes > 0)
+                                .map(|(id, _)| id.clone())
+                        };
+                        asked.is_some_and(|id| {
+                            write_input_with_origin(&state, &id, b"n\r", InputOrigin::Human).is_ok()
+                        })
+                    })
+                })
+            };
+            let ran = execute(
+                &state,
+                &ui,
+                exec_in_a_new_shell(&repo, &token, "echo ready"),
+            )
+            .expect("run once the person had answered");
+            assert!(person.join().expect("person"), "nothing was asked");
+            assert_eq!(ran["exit_code"], 0, "{ran}");
+            assert_eq!(std::fs::read_to_string(home.join("answer")).unwrap(), "n");
             let child = ran["child_session_id"].as_str().unwrap();
             let _ = close_repo_session(&state, &ui, &repo, child, None, None, true);
         });

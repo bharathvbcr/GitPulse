@@ -230,7 +230,7 @@ describe("formatHealthReport", () => {
     ];
     const text = formatHealthReport(report);
     expect(text).toContain(
-      "NOTE: checks that did NOT run (CLI missing): npm audit/outdated.",
+      "NOTE: checks that did NOT run (CLI not available): npm audit/outdated.",
     );
     // A skipped check must never coexist with the explicit all-clear.
     expect(text).not.toContain(
@@ -261,7 +261,7 @@ describe("formatHealthReport", () => {
     const text = formatHealthReport(report);
     expect(text).not.toContain("No known vulnerabilities");
     expect(text).toContain("Audit summary: audit did not run");
-    expect(text).toContain("CLI missing: npm audit/outdated");
+    expect(text).toContain("CLI not available: npm audit/outdated");
   });
 
   it("keeps the clean-audit wording only when a scanner actually ran and found nothing", () => {
@@ -760,7 +760,7 @@ describe("audits that ran and failed", () => {
 
     expect(skippedAudits(report)).toEqual(["npm audit/outdated"]);
     expect(failedAudits(report)).toEqual(["govulncheck"]);
-    expect(coverageGap(report)).toBe("not installed: npm audit/outdated; failed: govulncheck");
+    expect(coverageGap(report)).toBe("not available: npm audit/outdated; failed: govulncheck");
   });
 
   it("stays silent when every discovered audit completed", () => {
