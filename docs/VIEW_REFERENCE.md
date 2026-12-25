@@ -288,7 +288,7 @@ Needs you, Working, Failed, Ready for review, Done, Idle, Not running), the
 conversation (tool runs collapsed by verb, permission requests answered in
 place against the change they propose, a queue while a turn runs), and a
 Changes column showing what a turn or the whole thread changed, including
-paths changed outside the agent's edit tools. ⌥⌘4 on macOS, Ctrl+Shift+4
+paths changed outside the agent's edit tools. ⌘F finds in the conversation. ⌥⌘4 on macOS, Ctrl+Shift+4
 elsewhere. Full write-up: [Mavi](MAVI.md).
 
 ## 2. Code (`code`)

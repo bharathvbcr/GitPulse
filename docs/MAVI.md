@@ -58,7 +58,11 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
 - **Resume**: quitting Waylode ends every agent. A thread keeps the
   conversation id, and **Resume** continues the conversation with
   `--resume`, and shows the earlier turns read from Claude Code's transcript (see
-  below).
+  below). A stopped thread shows those turns, read-only, before you resume it.
+- **Find in the conversation**: the magnifier in the thread's header, or ⌘F
+  (Ctrl+F elsewhere) while the pane is in use. Enter and Shift+Enter step
+  through the matching rows; Esc closes it. It searches the loaded timeline:
+  a match inside a collapsed row marks that row.
 
 ## The live changes view
 
@@ -180,6 +184,17 @@ turns read "Earlier turn".
   A conversation saved for another directory on the host is refused, as it is
   locally. If the host cannot be read, the thread says why and starts at the
   resume.
+
+**Reading a stopped thread.** Opening a thread whose agent is not running, or
+sharing or summarizing one, reads the same transcript with the same bounds and
+redaction (`cmd_mavi_history`) and starts no agent. A thread on an SSH host is
+read over ssh, so opening it connects to that host. When there is nothing to
+show, the thread says why (saved for another directory, not saved, or not
+readable; the last is tried again the next time the thread is opened).
+
+A transcript shared into another thread, or given to the work summary, is cut
+at 24,000 characters. A longer one keeps its first message and its newest
+turns, and says that earlier turns were left out.
 
 ## How it works
 

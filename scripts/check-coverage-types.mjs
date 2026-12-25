@@ -17,7 +17,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 215 contracts over
- * 570 structs, spanning both wire surfaces: command returns and event payloads.
+ * 571 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -151,7 +151,7 @@ export const CONTRACTS = Object.freeze([
   // and the Live pulse strip, and the replay is how a page that mounts late
   // catches up. A renamed field here would read as a thread that never ends.
   { label: "mavi-session", rustPath: rust("mavi", "session.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviSummary", "MaviEntry"] },
-  { label: "mavi", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviReplay", "MaviFileDiff"] },
+  { label: "mavi", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviReplay", "MaviFileDiff", "MaviHistory"] },
   { label: "mavi-ssh", rustPath: rust("mavi", "ssh.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProbe"] },
   // What forgetting a thread closed (`cmd_mavi_close_thread_children`): the
   // thread's terminal children stopped, and the protected ones left running.

@@ -39,6 +39,8 @@ import type {
   MaviAttachmentDraft,
   MaviBackend,
   MaviEntry,
+  MaviHistoryRequest,
+  MaviHistoryStatus,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
@@ -49,6 +51,8 @@ import type {
 } from "./types";
 
 const MAX_CLIENT_TRANSCRIPT_CHARS = 24_000;
+const MAX_OPENING_PROMPT_CHARS = 2_000;
+const OMITTED_TURNS_MARKER = "[earlier turns omitted]";
 
 function toolPrimaryArg(tool: ToolItem): string | null {
   const input = tool.input;
@@ -62,13 +66,18 @@ function toolPrimaryArg(tool: ToolItem): string | null {
   return null;
 }
 
-/** Extracts a concise, bounded transcript from a thread's loaded timeline. */
+/**
+ * Extracts a concise, bounded transcript from a thread's loaded timeline.
+ * Uses tail-first budgeting past `MAX_CLIENT_TRANSCRIPT_CHARS`: reserves up to
+ * 2,000 characters for the opening user prompt, inserts `[earlier turns omitted]`,
+ * and fills the remaining budget backward from the newest item in chronological order.
+ */
 export function buildClientTranscript(timeline: ThreadState | null | undefined): string {
   if (!timeline?.items.length) return "";
-  const lines: string[] = [];
-  let totalChars = 0;
+  const entries: { line: string; isUser: boolean }[] = [];
   for (const item of timeline.items) {
     let line: string | null = null;
+    let isUser = false;
     if (item.kind === "user") {
       // Context shared in from another thread is that thread's, not this one's:
       // naming it keeps a share back from nesting one transcript in another.
@@ -80,8 +89,10 @@ export function buildClientTranscript(timeline: ThreadState | null | undefined):
       if (text) {
         const clipped = text.length > 2000 ? `${text.slice(0, 1999)}…` : text;
         line = attNote ? `User: ${clipped} ${attNote}` : `User: ${clipped}`;
+        isUser = true;
       } else if (attNote) {
         line = `User: ${attNote}`;
+        isUser = true;
       }
     } else if (item.kind === "assistant") {
       const text = item.text.trim();
@@ -101,13 +112,45 @@ export function buildClientTranscript(timeline: ThreadState | null | undefined):
     } else if (item.kind === "notice" && item.tone === "error") {
       line = `Notice: ${item.text.trim()}`;
     }
-    if (!line) continue;
-    const nextLen = totalChars + line.length + (lines.length > 0 ? 1 : 0);
-    if (nextLen > MAX_CLIENT_TRANSCRIPT_CHARS) break;
-    lines.push(line);
-    totalChars = nextLen;
+    if (line) entries.push({ line, isUser });
   }
-  return lines.join("\n");
+  if (entries.length === 0) return "";
+  let fullLength = entries.length - 1;
+  for (const entry of entries) fullLength += entry.line.length;
+  if (fullLength <= MAX_CLIENT_TRANSCRIPT_CHARS) {
+    return entries.map((e) => e.line).join("\n");
+  }
+
+  const firstUserIdx = entries.findIndex((e) => e.isUser);
+  const prefix: string[] = [];
+  if (firstUserIdx >= 0) {
+    const opening = entries[firstUserIdx]!.line;
+    prefix.push(
+      opening.length > MAX_OPENING_PROMPT_CHARS ? `${opening.slice(0, MAX_OPENING_PROMPT_CHARS - 1)}…` : opening,
+    );
+  }
+  prefix.push(OMITTED_TURNS_MARKER);
+  const prefixText = prefix.join("\n");
+  const budget = MAX_CLIENT_TRANSCRIPT_CHARS - prefixText.length - 1;
+  if (budget <= 0) return prefixText.slice(0, MAX_CLIENT_TRANSCRIPT_CHARS);
+
+  const tail: string[] = [];
+  let tailChars = 0;
+  for (let i = entries.length - 1; i > firstUserIdx; i--) {
+    const line = entries[i]!.line;
+    const added = tail.length > 0 ? line.length + 1 : line.length;
+    if (tailChars + added <= budget) {
+      tail.push(line);
+      tailChars += added;
+    } else {
+      if (tail.length === 0 && budget > 1) {
+        tail.push(`${line.slice(0, budget - 1)}…`);
+      }
+      break;
+    }
+  }
+  tail.reverse();
+  return tail.length > 0 ? `${prefixText}\n${tail.join("\n")}` : prefixText;
 }
 
 function storage(): Storage | null {
@@ -248,6 +291,8 @@ class MaviStore {
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<MaviComposeRequest | null>(null);
   errors = $state<Record<string, string>>({});
+  /** How reading each stopped thread's saved transcript went; absent for a thread whose timeline came from a session. */
+  historyStatus = $state<Record<string, { status: MaviHistoryStatus; reason: string | null }>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
@@ -579,23 +624,83 @@ class MaviStore {
     await this.#ensureLoaded(record);
   }
 
-  /** Fills a thread's timeline once: live events reach only timelines that exist. */
+  /**
+   * Fills a thread's timeline once: live events reach only timelines that
+   * exist. A thread with no session reads Claude Code's saved transcript,
+   * without starting an agent; one that could not be read is tried again.
+   */
   async #ensureLoaded(record: ThreadRecord): Promise<void> {
     const key = record.key;
-    if (this.timelines[key] || !record.sessionId) {
-      if (!this.timelines[key]) this.timelines[key] = emptyThread();
+    const retry = !record.sessionId && this.historyStatus[key]?.status === "unavailable";
+    if (this.timelines[key] && !retry) return;
+    if (record.sessionId) {
+      await this.#load(record);
       return;
     }
-    await this.#load(record);
+    if (record.conversationId && !record.backend) {
+      await this.#loadHistory(record);
+      return;
+    }
+    this.timelines[key] = emptyThread();
+    // Codex and ACP ids name nothing in Claude Code's store.
+    if (record.conversationId) {
+      this.historyStatus[key] = { status: "absent", reason: "Saved transcripts can be read only for Claude Code threads." };
+    }
   }
 
   /** Replays a thread's session once at a time: a second caller joins the first. */
   #load(record: ThreadRecord): Promise<void> {
     const running = this.#loads.get(record.key);
     if (running) return running;
-    const load = this.#replay(record).finally(() => this.#loads.delete(record.key));
+    const load = this.#replay(record).finally(() => {
+      if (this.#loads.get(record.key) === load) this.#loads.delete(record.key);
+    });
     this.#loads.set(record.key, load);
     return load;
+  }
+
+  /** Reads a stopped thread's saved transcript once at a time, as `#load` does a session. */
+  #loadHistory(record: ThreadRecord): Promise<void> {
+    const running = this.#loads.get(record.key);
+    if (running) return running;
+    const load = this.#fetchHistory(record).finally(() => {
+      if (this.#loads.get(record.key) === load) this.#loads.delete(record.key);
+    });
+    this.#loads.set(record.key, load);
+    return load;
+  }
+
+  /** The thread has a session now: `#load` must replay it, not join a transcript read still on its way. */
+  #leaveHistory(key: string): void {
+    delete this.historyStatus[key];
+    this.#loads.delete(key);
+  }
+
+  async #fetchHistory(record: ThreadRecord): Promise<void> {
+    if (!record.conversationId || record.sessionId) return;
+    const key = record.key;
+    const request: MaviHistoryRequest =
+      record.target.kind === "local"
+        ? { conversationId: record.conversationId, repoPath: record.target.root }
+        : { conversationId: record.conversationId, host: record.target.host, dir: record.target.dir };
+    try {
+      const history = await maviClient.history(request);
+      // Forgotten or resumed while the transcript was on its way: the session's replay fills it.
+      const current = this.record(key);
+      if (!current || current.sessionId) return;
+      this.timelines[key] = emptyThread();
+      const timeline = this.timelines[key]!;
+      for (const line of history.lines) applyLine(timeline, line);
+      this.historyStatus[key] = { status: history.status, reason: history.reason };
+    } catch (error) {
+      const current = this.record(key);
+      if (!current || current.sessionId) return;
+      this.timelines[key] = emptyThread();
+      this.historyStatus[key] = {
+        status: "unavailable",
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 
   async #replay(record: ThreadRecord): Promise<void> {
@@ -697,6 +802,7 @@ class MaviStore {
     delete this.errors[key];
     const summary = await maviClient.start(base);
     record.sessionId = summary.id;
+    this.#leaveHistory(key);
     this.summaries[summary.id] = summary;
     // Only Claude Code's transcript is replayed; a Codex thread continues its
     // conversation, but what it said before is only what this page kept.
@@ -769,6 +875,7 @@ class MaviStore {
       record.movedToTerminalAt = null;
       record.lastActivityAt = now;
       key = record.key;
+      this.#leaveHistory(key);
     } else {
       key = mintedKey;
       record = {
@@ -856,10 +963,13 @@ class MaviStore {
       text = from.workSummary?.text ?? "";
       if (!text.trim()) return { ok: false, reason: `“${from.title}” has no work summary yet.` };
     } else {
-      // A thread never opened this run has no timeline: replay it first.
+      // A thread never opened this run has no timeline: fill it first.
       await this.#ensureLoaded(from);
       text = buildClientTranscript(this.timelines[fromKey]);
-      if (!text.trim()) return { ok: false, reason: `“${from.title}” has no conversation to share yet.` };
+      if (!text.trim()) {
+        const why = this.historyStatus[fromKey]?.reason;
+        return { ok: false, reason: why ? `“${from.title}” has nothing to share: ${why}` : `“${from.title}” has no conversation to share yet.` };
+      }
     }
     const others = (this.sharedContext[toKey] ?? []).filter((c) => c.fromKey !== fromKey);
     if (others.length >= MAX_SHARED_CONTEXTS) {
@@ -980,6 +1090,8 @@ class MaviStore {
     this.summarizing[key] = true;
     delete this.summaryErrors[key];
     try {
+      // A thread never opened this run has no timeline: fill it first.
+      await this.#ensureLoaded(record);
       const summary = this.summaryOf(record);
       const timeline = this.timelines[key];
       const touched = new Set<string>(summary?.touched ?? []);
@@ -1051,6 +1163,7 @@ class MaviStore {
     delete this.sharedContext[key];
     this.#saveUnsent();
     delete this.errors[key];
+    delete this.historyStatus[key];
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);

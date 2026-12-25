@@ -92,6 +92,26 @@ export interface MaviConversationCheck {
   readonly root: string | null;
 }
 
+/** `MaviHistoryStatus` in mavi/mod.rs: whether a stopped thread's transcript could be read. */
+export type MaviHistoryStatus = "found" | "elsewhere" | "absent" | "unavailable";
+
+/** `HistoryRequest` in mavi/mod.rs: `repoPath` for a local thread, `host` and `dir` for an SSH one. */
+export interface MaviHistoryRequest {
+  readonly conversationId: string;
+  readonly repoPath?: string;
+  readonly host?: string;
+  readonly dir?: string;
+}
+
+/** `MaviHistory` in mavi/mod.rs (`cmd_mavi_history`). */
+export interface MaviHistory {
+  readonly status: MaviHistoryStatus;
+  readonly lines: string[];
+  readonly turns: number;
+  readonly truncated: boolean;
+  readonly reason: string | null;
+}
+
 /** The `mavi-event` payload: a batch of one thread's lines. */
 export interface MaviEventPayload {
   readonly id: string;

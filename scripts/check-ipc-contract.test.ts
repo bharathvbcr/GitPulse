@@ -475,7 +475,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 553 with cmd_add_to_gitignore (one rule for the checkout's .gitignore).
     // 555 with cmd_discard_selective_patch and cmd_undo_selective_discard.
     // 556 with cmd_open_popout_window.
-    expect(found.size).toBe(556);
+    // 557 with cmd_mavi_history (a stopped Mavi thread's saved transcript, read
+    // without starting an agent).
+    expect(found.size).toBe(557);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
