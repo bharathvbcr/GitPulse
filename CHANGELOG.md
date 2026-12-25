@@ -133,6 +133,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   them back. A backup stays until you remove it, and with it any password that was in
   a stash; the app shows the line that removes it. `git push --mirror` sends the
   backups to the remote as well.
+
+- **Task search: ways out of an empty result, counts in completions, and search for agents.**
+  When the filters leave nothing on the board, it offers each filter taken out on its own
+  with how many tasks that would show ("Remove `priority:high` · 4 tasks"). Value
+  completions say how many loaded tasks hold each value. The agents' `waylode_list_tasks`
+  tool takes `query` (every word, as a prefix, in a title or description) and `label` (one
+  exact label).
+
 - **Homebrew cask.** Publishing a stable or beta release runs `publish-homebrew.yml`,
   which checks that the DMG and the app are notarized and then opens a pull request
   for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
@@ -378,6 +386,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **`waylode_merge_queue_plan` obeys the insights switch.** It belonged to no MCP tool
   family, so nothing in `tools.json` could turn it off. Turning `insights` off now
   turns it off too.
+
+- **Task search is one state, and it finds what descriptions say.** The Filters bar's
+  priority, type, owner, label, severity, due and repository selects now read and write
+  the search, like the status select already did: a typed `priority:high` and the select
+  can no longer disagree, each choice shows as a removable chip, and quick filters move
+  their select. Saved views from before keep their choices, brought in as filters. The
+  board asks the store's full-text index for up to three of the search's words, one
+  request each, so a task whose description holds two of the words is a full match, not
+  a partial one. A new word no longer re-reads the whole board from its first page: the
+  tasks already loaded stay, and only the new word is asked for. `-ci` no longer drops
+  "Specific" (an exclusion matches whole words and their forms); `owner:pat` finds "Pat
+  Lee"; label and severity filters ignore case and accents. The archive no longer sends
+  stopwords to the store, which made "crash in the login" demand words starting "in" and
+  "the", and it finds "dependency" for "dependencies".
 
 - **The land queue no longer leaves out tests of code that is new on the target.** The
   tests for a landing were picked from the code map of the checkout, which may not be

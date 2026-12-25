@@ -38,9 +38,9 @@
 
 import type { Repository, TaskCard, TaskStatus } from "./client";
 import { STATUSES, STATUS_LABELS, asTaskStatus } from "./vocabulary";
-import { dayStartSec, dueInRange, dueState } from "./taskOrganize";
+import { dayStartSec, dueInRange, dueState, normalizePriority, type TaskFacet } from "./taskOrganize";
 import { PRIORITY_LABELS, parsePriority } from "./taskPriority";
-import { fold, STOPWORDS, words as lexiconWords } from "./taskLexicon";
+import { fold, stem, STOPWORDS, words as lexiconWords } from "./taskLexicon";
 
 export type QueryKey = "kind" | "status" | "priority" | "owner" | "label" | "repo" | "due" | "severity" | "title";
 
@@ -346,10 +346,44 @@ export function isEmptyQuery(parsed: ParsedTaskQuery): boolean {
   return parsed.terms.length === 0 && !parsed.words;
 }
 
+/** Case-, width- and accent-folded, trimmed, a leading `@` dropped: how two spellings of a name compare. */
+function sameName(value: string): string {
+  return fold(value).trim().replace(/^@/, "");
+}
+
 /** A plural kind (`bugs`) reads as its singular when no kind is spelled that way. */
 function kindMatches(kind: string, value: string): boolean {
-  const k = kind.trim().toLowerCase();
-  return k === value || (value.length > 1 && value.endsWith("s") && k === value.slice(0, -1));
+  const k = sameName(kind), v = sameName(value);
+  return k === v || (v.length > 1 && v.endsWith("s") && k === v.slice(0, -1));
+}
+
+/**
+ * Whether `needle`'s words occur in `haystack` as a run of whole words, each
+ * compared by `same`. Whole words, not a substring: `-ci` must not drop
+ * "Specific", nor `owner:al` match "Sal".
+ */
+function holdsRun(haystack: readonly string[], needle: readonly string[], same: (a: string, b: string) => boolean): boolean {
+  if (needle.length === 0 || needle.length > haystack.length) return false;
+  // The last word of a quoted run may still be being typed (`-"button mis"`);
+  // a single word may not, or `-ci` would drop "circle".
+  const last = needle.length - 1;
+  const holds = (word: string, typed: string, k: number) => same(word, typed) || (last > 0 && k === last && word.startsWith(typed));
+  for (let i = 0; i + needle.length <= haystack.length; i++) {
+    if (needle.every((typed, k) => holds(haystack[i + k], typed, k))) return true;
+  }
+  return false;
+}
+
+/** A word or one of its forms (`-test` drops "tests" and "testing"). */
+const sameWordForm = (a: string, b: string) => a === b || stem(a) === stem(b);
+
+/**
+ * `owner:pat` holds for "Pat", "@pat" and "Pat Lee": the whole folded name,
+ * or a run of its words. A quoted full name (`owner:"pat lee"`) is a run too.
+ */
+function ownerMatches(owner: string, value: string): boolean {
+  if (sameName(owner) === sameName(value)) return true;
+  return holdsRun(lexiconWords(owner), lexiconWords(value), (a, b) => a === b);
 }
 
 /**
@@ -395,20 +429,22 @@ function termHolds(card: TaskCard, term: QueryTerm, ctx: QueryContext): boolean 
     case "status": return term.value === "open" ? card.status !== "done" : card.status === term.value;
     case "priority": return String(card.priority) === term.value;
     case "owner": {
-      const owner = (card.owner ?? "").trim().toLowerCase();
-      return none ? owner === "" : owner === term.value;
+      const owner = (card.owner ?? "").trim();
+      return none ? owner === "" : owner !== "" && ownerMatches(owner, term.value);
     }
     case "label": {
-      const labels = card.labels.map((label) => label.trim().toLowerCase()).filter(Boolean);
-      return none ? labels.length === 0 : labels.includes(term.value);
+      const labels = card.labels.map(sameName).filter(Boolean);
+      return none ? labels.length === 0 : labels.includes(sameName(term.value));
     }
     case "severity": {
-      const severity = (card.severity ?? "").trim().toLowerCase();
-      return none ? severity === "" : severity === term.value;
+      const severity = sameName(card.severity ?? "");
+      return none ? severity === "" : severity === sameName(term.value);
     }
     case "repo": return repoMatches(card, term.value, ctx);
     case "due": return dueMatches(card, term.value, ctx.nowSec);
-    case "title": return card.title.toLowerCase().includes(term.value);
+    // Whole words or their forms, folded like the words that rank: `-ci`
+    // keeps "Specific", `-test` drops "tests", `-"wont fix"` is a phrase.
+    case "title": return holdsRun(lexiconWords(card.title), lexiconWords(term.value), sameWordForm);
   }
 }
 
@@ -496,15 +532,25 @@ export function toggleQueryTerm(search: string, filter: string): string {
 }
 
 /**
- * The Filters bar's status select and due-date range are views of the search,
- * not a second state: they read and write `status:` and `due:FROM..TO`, so a
- * saved view (which keeps the search) keeps them and a chip and a control can
- * never disagree about what is applied.
+ * Every Filters bar control is a view of the search, not a second state: the
+ * selects read and write `status:`, `priority:`, `type:`, `owner:`, `label:`,
+ * `severity:`, `due:` and `repo:`, and the date pair `due:FROM..TO`. A saved
+ * view (which keeps the search) keeps them, a chip shows and removes each,
+ * a quick filter moves its select, and a control and a typed term can never
+ * disagree about what is applied.
  */
-export type QueryControl = "status" | "due-range";
+export type QueryControl = "status" | "due-range" | "due" | "priority" | "kind" | "owner" | "label" | "severity" | "repo";
+
+/** The key a control's terms are written under. */
+function controlKey(control: QueryControl): Exclude<QueryKey, "title"> {
+  return control === "due-range" ? "due" : control;
+}
 
 function controlTerm(term: QueryTerm, control: QueryControl): boolean {
-  return control === "status" ? term.key === "status" : term.key === "due" && term.value.includes("..");
+  if (term.key !== controlKey(control)) return false;
+  if (control === "due-range") return term.value.includes("..");
+  if (control === "due") return !term.value.includes("..");
+  return true;
 }
 
 /**
@@ -517,14 +563,62 @@ function controlTerm(term: QueryTerm, control: QueryControl): boolean {
  * alone. The search keeps the say then; the control never pretends to hold it.
  */
 export function queryControlValue(parsed: ParsedTaskQuery, control: QueryControl): string | null {
-  const key = control === "status" ? "status" : "due";
+  const key = controlKey(control);
   const ofKey = parsed.terms.filter((term) => term.key === key);
   if (ofKey.length > 1) return null;
   const held = ofKey.filter((term) => controlTerm(term, control));
   if (held.length === 0) return "";
   const [only] = held;
   const alone = !only.negated && parsed.terms.every((term) => term === only || term.start !== only.start);
-  return alone ? only.value : null;
+  if (!alone) return null;
+  // `owner:unassigned`, `label:no` … all read as the one "none" a select offers.
+  const valued = control === "owner" || control === "label" || control === "severity";
+  return valued && NONE_WORDS.has(only.value) ? "none" : only.value;
+}
+
+/** The filter a select writes for a value it offers: `priority:high`, `owner:"Pat Lee"`, `owner:none`; "" for none. */
+export function controlFilter(control: Exclude<QueryControl, "due-range">, value: string): string {
+  const clean = value.trim();
+  if (clean === "") return "";
+  if (control === "priority") {
+    const priority = priorityValue(clean);
+    return priority === null ? "" : `priority:${PRIORITY_NAMES[Number(priority)]}`;
+  }
+  const name = control === "kind" ? "type" : control;
+  return `${name}:${quoteValue(clean)}`;
+}
+
+/**
+ * A saved view's Filters choices (views saved before the selects wrote the
+ * search kept them apart) as filters, in the order the bar shows them: an
+ * empty owner or severity was "unassigned" or "none". "" when it held none.
+ */
+export function facetToQuery(facet: TaskFacet): string {
+  const out: string[] = [];
+  const priority = normalizePriority(facet.priority);
+  if (priority !== "all") out.push(controlFilter("priority", String(priority)));
+  if (facet.kind !== "all" && facet.kind.trim()) out.push(controlFilter("kind", facet.kind));
+  if (facet.owner !== "all") out.push(facet.owner.trim() ? controlFilter("owner", facet.owner) : "owner:none");
+  if (facet.label !== "all" && facet.label.trim()) out.push(controlFilter("label", facet.label));
+  if (facet.severity !== "all") out.push(facet.severity.trim() ? controlFilter("severity", facet.severity) : "severity:none");
+  if (facet.due !== "all") out.push(`due:${facet.due}`);
+  if (facet.repository !== "all") out.push(controlFilter("repo", facet.repository));
+  return out.filter(Boolean).join(" ");
+}
+
+/**
+ * `search` with each filter of `filters` it does not already apply appended
+ * (`queryHas`), so a legacy view's choices join its search once. A filter that
+ * would push the search past the store's limit is left out.
+ */
+export function mergeFilters(search: string, filters: string): string {
+  let next = search.trim();
+  for (const token of queryTokens(filters)) {
+    if (queryHas(parseTaskQuery(next), token.text)) continue;
+    const joined = next ? `${next} ${token.text}` : token.text;
+    if (joined.length <= MAX_QUERY_TEXT) next = joined;
+  }
+  return next;
 }
 
 /**
@@ -581,13 +675,43 @@ export function queryChips(parsed: ParsedTaskQuery): QueryTerm[] {
   return parsed.terms.filter((term) => !seen.has(term.start) && Boolean(seen.add(term.start)));
 }
 
+/** A way out of an empty result: the search without one filter, and how many tasks it shows. */
+export interface Relaxation { term: QueryTerm; search: string; matches: number }
+
+/**
+ * For a search that shows nothing: each filter chip taken out on its own
+ * (`removeQueryTerm`), with what `count` says the board would then show,
+ * best first, at most `limit`. Only removals that show something are
+ * offered. `count` is the board's own test over its loaded tasks, so a
+ * number here is the number the reader will see; at most `MAX_QUERY_TERMS`
+ * passes, over at most the loaded candidates.
+ */
+export function relaxations(search: string, count: (parsed: ParsedTaskQuery) => number, limit = 3): Relaxation[] {
+  const out: Relaxation[] = [];
+  for (const term of queryChips(parseTaskQuery(search))) {
+    const next = removeQueryTerm(search, term);
+    if (next === search) continue;
+    const matches = count(parseTaskQuery(next));
+    if (matches > 0) out.push({ term, search: next, matches });
+  }
+  return out.sort((a, b) => b.matches - a.matches || a.term.start - b.term.start).slice(0, limit);
+}
+
 // ---- Completions -----------------------------------------------------------
 
 /** One completion row: what it shows and the token it puts in place of the one being typed. */
 export interface QuerySuggestion { label: string; detail: string; insert: string }
 
-/** Values the loaded board can offer per key; fixed vocabularies are offered whatever loaded. */
-export type SuggestionSources = Partial<Record<"kind" | "owner" | "label" | "severity" | "repo", readonly string[]>>;
+export type SuggestionKey = "kind" | "owner" | "label" | "severity" | "repo";
+
+/**
+ * Values the loaded board can offer per key; fixed vocabularies are offered
+ * whatever loaded. `count`, when given, says how many loaded tasks hold a
+ * value, shown beside it.
+ */
+export type SuggestionSources = Partial<Record<SuggestionKey, readonly string[]>> & {
+  count?: (key: SuggestionKey, value: string) => number | undefined;
+};
 
 export const MAX_SUGGESTIONS = 8;
 
@@ -642,10 +766,16 @@ export function suggest(prefix: string, sources: SuggestionSources): QuerySugges
     const values = [...new Set(valuesFor(match[2], sources).filter((value) => value.trim()))];
     const starts = values.filter((value) => fold(value).startsWith(partial));
     const contains = values.filter((value) => !fold(value).startsWith(partial) && fold(value).includes(partial));
+    const key = KEY_ALIASES[match[2].toLowerCase()];
+    const counted = key === "kind" || key === "owner" || key === "label" || key === "severity" || key === "repo" ? key : null;
+    const detail = (value: string) => {
+      const n = counted && !NONE_WORDS.has(value) ? sources.count?.(counted, value) : undefined;
+      return n === undefined ? "" : `${n.toLocaleString("en-US")} loaded ${n === 1 ? "task" : "tasks"}`;
+    };
     return [...starts, ...contains]
       .filter((value) => fold(value) !== partial || partial === "")
       .slice(0, MAX_SUGGESTIONS)
-      .map((value) => ({ label: `${match[2]}:${value}`, detail: "", insert: `${match[1]}${match[2]}:${head}${quoteValue(value)}` }));
+      .map((value) => ({ label: `${match[1]}${match[2]}:${value}`, detail: detail(value), insert: `${match[1]}${match[2]}:${head}${quoteValue(value)}` }));
   }
   const word = fold(prefix.replace(/^-/, ""));
   if (word.length < 2 || !/^[a-z]+$/.test(word)) return [];
@@ -683,12 +813,12 @@ export const QUERY_HELP: readonly { example: string; meaning: string }[] = [
   { example: "priority:high", meaning: "urgent, high, normal, low, or p0–p3" },
   { example: "status:review", meaning: "A column, or status:open for not done" },
   { example: "repo:gitpulse", meaning: "A linked repository: part of its name, a folder or owner, or a path with /" },
-  { example: "owner:pat", meaning: "Owner; owner:none for unassigned" },
+  { example: "owner:pat", meaning: "Owner, or a word of their name; owner:none for unassigned" },
   { example: "label:ci", meaning: "Label; label:none for unlabelled" },
   { example: "severity:high", meaning: "Severity; severity:none for unset" },
   { example: "due:overdue", meaning: "overdue, soon, later, none, any" },
   { example: "due:2026-11-01..2026-11-30", meaning: "Due within those days; leave one end open with due:2026-11-01.." },
-  { example: "-is:bug", meaning: "A leading - excludes; -word excludes titles holding it" },
+  { example: "-is:bug", meaning: "A leading - excludes; -word excludes titles holding that word or its forms" },
   { example: "label:ui,ci", meaning: "A comma list is any of its values" },
   { example: 'label:"needs review"', meaning: "Quote a value with spaces" },
 ];
