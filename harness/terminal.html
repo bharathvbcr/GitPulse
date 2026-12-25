@@ -2532,9 +2532,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await output(lastWriteId, "\u001b[?2004h");
             await wait(100);
             written = [];
-            const delivered = await terminalLaunchRequests.requestReference(repo, block, repo).then(() => null, (error) => error.message);
+            const deliver = () => terminalLaunchRequests.requestReference(repo, block, repo).then(() => null, (error) => error.message);
+            // A busy page takes the mode later than 100 ms; until then the block is refused and nothing is typed.
+            let delivered = await deliver(), refusals = 0;
+            for (; refusals < 50 && /bracketed-paste/.test(delivered ?? ""); refusals += 1) { await wait(100); delivered = await deliver(); }
             await wait(150);
-            check(`with bracketed paste on, the block arrives as one bracketed paste (${delivered ?? "ok"})`, () =>
+            check(`with bracketed paste on, the block arrives as one bracketed paste (${delivered ?? "ok"}; refused ${refusals} times before)`, () =>
               delivered === null && written.join("") === `\u001b[200~${block.replaceAll("\n", "\r")}\u001b[201~`);
             await output(lastWriteId, "\u001b[?2004l");
             await wait(100);
