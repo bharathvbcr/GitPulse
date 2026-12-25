@@ -41,6 +41,48 @@ fn role_line(role: DelegationRole) -> &'static str {
     }
 }
 
+/// A message that waits for a delegated thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Waiting {
+    pub text: String,
+    /// The parent agent sent it, not the person.
+    pub from_agent: bool,
+}
+
+/// Said ahead of what a parent agent sends: the thread must not take it for the
+/// person's word, least of all as the answer to a question it asked them.
+pub(super) const FROM_AGENT: &str =
+    "From the agent that delegated this to you, not from the person:";
+
+/// The waiting messages, each as the thread is to read it.
+pub(super) fn as_sent(waiting: &[Waiting]) -> Vec<String> {
+    waiting
+        .iter()
+        .map(|message| match message.from_agent {
+            true => format!("{FROM_AGENT}\n{}", message.text),
+            false => message.text.clone(),
+        })
+        .collect()
+}
+
+const EARLIER: &str = "[Its result before it was sent more, which you had not been given:]\n";
+const LATER: &str = "\n\n[Its result after that:]\n";
+
+/// A result with the undelivered ones before it, in the room of one. Each gets
+/// at least half, and what one does not need goes to the other. Also returns
+/// whether anything was left out.
+pub(super) fn with_earlier(earlier: &str, result: Option<&str>) -> (String, bool) {
+    let room = MAX_RESULT_BYTES - EARLIER.len();
+    let Some(result) = result else {
+        let (earlier, cut) = bounded(earlier, room);
+        return (format!("{EARLIER}{earlier}"), cut);
+    };
+    let room = room - LATER.len();
+    let (earlier, some) = bounded(earlier, (room / 2).max(room.saturating_sub(result.len())));
+    let (result, more) = bounded(result, room - earlier.len());
+    (format!("{EARLIER}{earlier}{LATER}{result}"), some || more)
+}
+
 /// The first turn of a delegated thread.
 pub(super) fn child_prompt(
     d: &Delegation,
@@ -102,12 +144,24 @@ pub(super) fn status_word(status: DelegationStatus) -> &'static str {
     }
 }
 
+/// `text` as part of one line of the host's own words: a file name or an error
+/// that holds a line break must not start a line of its own.
+fn one_line(text: &str) -> String {
+    text.chars().fold(String::new(), |mut out, c| {
+        match devmap_extract::agent_text::is_agent_unsafe(c) {
+            true => out.extend(c.escape_default()),
+            false => out.push(c),
+        }
+        out
+    })
+}
+
 fn listed(names: &[String], shown: usize) -> String {
     let more = names.len().saturating_sub(shown);
     let mut out = names
         .iter()
         .take(shown)
-        .map(String::as_str)
+        .map(|name| one_line(name))
         .collect::<Vec<_>>()
         .join(", ");
     if more > 0 {
@@ -121,7 +175,7 @@ fn listed(names: &[String], shown: usize) -> String {
 fn facts(d: &Delegation) -> String {
     let mut lines = Vec::new();
     if let Some(branch) = &d.branch {
-        lines.push(format!("Branch: {branch}"));
+        lines.push(format!("Branch: {}", one_line(branch)));
     }
     match &d.outcome {
         None => lines.push("Changes: unknown.".to_owned()),
@@ -139,10 +193,10 @@ fn facts(d: &Delegation) -> String {
             if !outcome.impact_available {
                 lines.push(format!(
                     "Impact unknown: {}",
-                    outcome.impact_reason.as_deref().unwrap_or("not checked.")
+                    one_line(outcome.impact_reason.as_deref().unwrap_or("not checked."))
                 ));
             } else if let Some(reason) = &outcome.impact_reason {
-                lines.push(format!("Impact: {reason}"));
+                lines.push(format!("Impact: {}", one_line(reason)));
             }
             if !outcome.affected_tests.is_empty() {
                 lines.push(format!(
@@ -165,7 +219,7 @@ fn facts(d: &Delegation) -> String {
                 DelegationVerdict::Passed => format!("Review: passed at {short}."),
                 DelegationVerdict::Failed => format!("Review: failed at {short}."),
                 DelegationVerdict::Inconclusive => {
-                    format!("Review: not verified. {}", review.detail)
+                    format!("Review: not verified. {}", one_line(&review.detail))
                 }
             }
         }
@@ -174,14 +228,14 @@ fn facts(d: &Delegation) -> String {
         for overlap in &scope.overlaps {
             lines.push(format!(
                 "Overlaps with \"{}\" ({}): {}",
-                overlap.title,
+                one_line(&overlap.title),
                 overlap.delegation_id,
                 listed(&overlap.files, 5)
             ));
         }
     }
     if let Some(error) = &d.error {
-        lines.push(format!("Error: {error}"));
+        lines.push(format!("Error: {}", one_line(error)));
     }
     lines.join("\n")
 }
@@ -189,7 +243,13 @@ fn facts(d: &Delegation) -> String {
 /// Every line of `text` marked as quoted, so nothing a child writes can pass
 /// for a heading or for the end of its own result.
 fn quoted(text: &str) -> String {
-    text.lines()
+    // The other characters that readers take for the end of a line.
+    text.replace("\r\n", "\n")
+        .replace(
+            ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'],
+            "\n",
+        )
+        .lines()
         .map(|line| format!("> {line}\n"))
         .collect::<String>()
 }
@@ -206,7 +266,7 @@ pub(super) fn results(finished: &[Delegation]) -> String {
     for d in finished {
         let mut head = format!(
             "\n\n### {} [{}] (delegation {})\n",
-            d.title,
+            one_line(&d.title),
             status_word(d.status),
             d.id
         );

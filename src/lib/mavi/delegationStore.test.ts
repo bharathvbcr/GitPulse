@@ -144,6 +144,44 @@ describe("delegated threads", () => {
     expect(store.record("c1")!.sessionId).toBe("s1");
     emitDelegation(delegation({ status: "completed", session_id: "s-next", delivery: "delivered" }));
     expect(store.record("c1")!.sessionId).toBe("s1");
+
+    // Nor once that session has ended: the host repeats the session it knew.
+    await store.loadTimeline("c1");
+    const timeline = store.timelines.c1;
+    host.status!(summary("s1", { phase: "ended" }));
+    host.list = list(delegation({ status: "completed", session_id: "s-next", delivery: "delivered" }));
+    await store.refreshDelegations();
+    emitDelegation(delegation({ status: "completed", session_id: "s-next", delivery: "acknowledged" }));
+    expect(store.record("c1")!.sessionId).toBe("s1");
+    expect(store.timelines.c1).toBe(timeline);
+    // A move the host does make is still followed.
+    emitDelegation(delegation({ status: "working", session_id: "s-later" }));
+    expect(store.record("c1")!.sessionId).toBe("s-later");
+  });
+
+  it("come back when a finished one that was removed is put to work again", async () => {
+    const store = await fresh();
+    emitDelegation(delegation({ status: "completed", finished_at_ms: 9 }));
+    store.forget("c1");
+    emitDelegation(delegation({ status: "completed", finished_at_ms: 9, delivery: "delivered" }));
+    expect(store.record("c1")).toBeUndefined();
+    emitDelegation(delegation({ status: "queued" }));
+    emitDelegation(delegation({ status: "needs_you", session_id: "s-next" }));
+    expect(store.record("c1")).toMatchObject({ sessionId: "s-next", delegationId: "d1" });
+  });
+
+  it("are unknown, not none, for a local thread until the list is read, and its removal tells the host", async () => {
+    host.listError = new Error("no answer");
+    const store = await fresh();
+    const parent = await store.create(parentStart);
+    expect(store.delegationsUnknown(parent)).toBe(true);
+    host.listError = null;
+    await store.refreshDelegations();
+    expect(store.delegationsUnknown(parent)).toBe(false);
+    host.listError = new Error("no answer");
+    await store.refreshDelegations();
+    store.forget(parent);
+    expect(called("cmd_mavi_delegations_forget")).toEqual([{ parentKey: parent }]);
   });
 
   it("end when their parent is removed, stay in the list, and are not brought back", async () => {

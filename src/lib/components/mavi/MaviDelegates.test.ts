@@ -79,6 +79,23 @@ describe("the delegated-threads panel", () => {
   });
 });
 
+describe("a list of delegated threads that could not be read", () => {
+  it("is said even when nothing is known to be delegated, with a way to ask again", () => {
+    maviStore.records = [rec("p")];
+    maviStore.delegationsState = "failed";
+    maviStore.delegationsError = "no answer";
+    const html = panel();
+    expect(html).toContain("some may be running: no answer");
+    expect(html).toContain("Try again");
+  });
+
+  it("is not claimed of a thread that can have none", () => {
+    maviStore.delegationsState = "failed";
+    maviStore.records = [rec("p", { target: { kind: "ssh", host: "box", dir: "~" } })];
+    expect(panel()).not.toContain("Try again");
+  });
+});
+
 describe("where a child shows its parent", () => {
   it("in its pane header, its rail row and the Agents window", () => {
     maviStore.panes = [{ id: "p1", key: "c1" }];
@@ -134,6 +151,15 @@ describe("ending and results", () => {
       expect(read(file), file).toMatch(/delegated > 0[\s\S]{0,400} too[.;]/);
     }
     expect(read("./MaviView.svelte")).toContain("maviStore.unfinishedDelegations(endDialogTarget.key).length");
+  });
+
+  it("says in every place that ends a parent when its delegated threads are not known", () => {
+    for (const file of ["./MaviRail.svelte", "./MaviAgentsTable.svelte", "./MaviView.svelte", "./MaviContinueDialog.svelte"]) {
+      expect(read(file), file).toContain("maviStore.delegationsUnknown(");
+    }
+    for (const file of ["./MaviEndSessionDialog.svelte", "./MaviRail.svelte", "./MaviAgentsTable.svelte", "./MaviContinueDialog.svelte"]) {
+      expect(read(file).match(/DELEGATIONS_UNKNOWN/g)?.length, file).toBe(2);
+    }
   });
 
   it("compiles without accessibility or other warnings", () => {

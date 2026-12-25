@@ -298,6 +298,8 @@ site | src/logging/performance.rs | wait_until | 0 | bounded-poll
 site | src/mavi/delegate/tests.rs | FakeCouncil::brief | 0 | unbounded-poll   # a start is held open until the test lets it go on
 site | src/mavi/delegate/tests.rs | Bench::pause | 0 | linger
 site | src/mavi/delegate/tests.rs | background_work_and_the_turn_it_starts_are_waited_for | 0 | linger
+site | src/mavi/delegate/tests.rs | results_a_codex_parent_refuses_are_held_for_the_person | 0 | linger
+site | src/mavi/delegate/tests.rs | a_turn_the_agent_began_itself_may_outlast_the_background_limit | 0 | linger
 site | src/mavi/delegate/tests.rs | a_stop_at_any_moment_of_a_start_leaves_no_agent | 0 | race-widen
 
 # src/mavi/session.rs

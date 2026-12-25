@@ -100,6 +100,9 @@ pub(in crate::mcp) fn sample_answer(call: &ThreadCall) -> Value {
             reason: Some("Not registered.".into()),
         }),
     };
+    // As the app shows it: without the key the child's agent acts as.
+    let mut d = serde_json::to_value(d).unwrap();
+    d.as_object_mut().unwrap().remove("child_key");
     let many = json!({ "delegations": [d], "results_not_shown": [], "not_listed": 0, "note": "n" });
     match call {
         ThreadCall::Status { .. } => many,

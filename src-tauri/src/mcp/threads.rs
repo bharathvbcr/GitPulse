@@ -35,7 +35,7 @@ super::tool_args! {
             MAX_TASK_BYTES,
         ),
         agent: String = Spec::one_of(
-            "Which agent runs the thread. 'acp' is a custom agent the person set up, named by launcher_id",
+            "Which agent runs the thread. 'acp' is a custom agent the person set up, named by launcher_id. It decides for itself when to ask, so it is refused where the mode would be 'inspect' or 'ask', and for review_of",
             AGENTS,
         ),
         launcher_id: Option<String> = Spec::bytes(
@@ -58,7 +58,7 @@ super::tool_args! {
             MAX_TITLE_CHARS,
         ),
         files: Option<Vec<String>> = Spec::bytes_array(
-            "Repository-relative files or folders the work is expected to touch. They are checked against other work under way, so name them for anything that edits",
+            "Repository-relative files or folders the work is expected to touch. They are checked against other work under way, so name them for anything that edits. Commit your own changes to them first: a file with uncommitted changes is refused",
             MAX_FILES,
             1024,
         ),
@@ -108,7 +108,7 @@ super::tool_args! {
         delegation_id: String = delegation_spec("The delegation to send more to"),
         message: String = Spec::bytes("What it should do next, or what changed", 1, MAX_MESSAGE_BYTES),
         interrupt: Option<bool> = Spec::flag(
-            "End its running turn first (default false: the message waits for that turn to end)",
+            "End its running turn first (default false: the message waits for that turn to end). Refused while the thread waits for the person",
         ),
     }
 }
@@ -146,7 +146,6 @@ fn delegation_schema() -> Value {
     let mut schema = record(json!({
         "id": { "type": "string" },
         "parent_key": { "type": "string" },
-        "child_key": { "type": "string" },
         "session_id": maybe("string"),
         "title": { "type": "string" },
         "role": { "type": "string" },
@@ -290,7 +289,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_thread_message",
             "Send a delegated thread more to do",
-            "Send a delegation of this Mavi thread a further message: into its next turn while it works, or at once with interrupt: true. A finished Claude or Codex thread goes on in the same conversation and worktree; a custom ACP agent cannot. If its last result was still unread, it is returned here as previous_result. This does not answer a permission request or a question: only the person does that",
+            "Send a delegation of this Mavi thread a further message: into its next turn while it works, or at once with interrupt: true. A finished Claude or Codex thread goes on in the same conversation and worktree; a custom ACP agent cannot. If its last result was still unread, it is returned here as previous_result. The thread is told that the message is from you, not from the person. This does not answer a permission request or a question: only the person does that",
             ThreadMessageArgs::properties(),
             &ThreadMessageArgs::required(),
             json!({

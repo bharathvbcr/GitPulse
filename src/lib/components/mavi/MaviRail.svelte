@@ -16,7 +16,7 @@
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { DELEGATION_STATUS_LABEL } from "../../mavi/delegation";
+  import { DELEGATION_STATUS_LABEL, DELEGATIONS_UNKNOWN } from "../../mavi/delegation";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import { conversationKeptBy, providerLabel } from "../../mavi/providers";
   import { railGroups } from "../../mavi/rail";
@@ -116,6 +116,7 @@
         (delegated > 0
           ? `${delegated === 1 ? "The thread it delegated is still running and ends" : `${delegated} threads it delegated are still running and end`} too; what they changed stays in their worktrees. `
           : "") +
+        (maviStore.delegationsUnknown(record.key) ? `${DELEGATIONS_UNKNOWN} ` : "") +
         conversationKeptBy(record),
       confirmLabel: "Remove",
     });

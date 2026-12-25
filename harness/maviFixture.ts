@@ -126,7 +126,8 @@ export const SNAPSHOT_PATCH = `diff --git a/src/__snapshots__/charge.test.ts.sna
 
 export { ROOT };
 
-/** What the host says about the threads "k-main" delegated: one in each state worth drawing. */
+/** What the host says about the threads "k-main" delegated: one in each state worth drawing. The parent
+ * is in Edit files here: the host refuses a custom ACP agent in Inspect only and Ask first. */
 export function delegationList() {
   const now = Date.now();
   const base = {
@@ -174,7 +175,7 @@ export function delegationList() {
       },
       {
         ...base,
-        id: "d-codes", child_key: "k-codes", session_id: "s-codes", title: "List every transport timeout code undici raises", backend: "acp", launcher_id: "goose", role: "research",
+        id: "d-codes", child_key: "k-codes", session_id: "s-codes", title: "List every transport timeout code undici raises", backend: "acp", launcher_id: "goose", role: "research", mode: "edit",
         status: "completed", task: "Find every timeout code undici raises.", worktree: "/Users/me/code/payments-mavi-codes", branch: "mavi/codes",
         created_at_ms: now - 700_000, started_at_ms: now - 690_000, finished_at_ms: now - 400_000,
         delivery: "held",

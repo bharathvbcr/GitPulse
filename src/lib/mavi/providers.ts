@@ -56,11 +56,12 @@ export function providerOf(record: Pick<ThreadRecord, "backend" | "launcherId">)
 }
 
 /**
- * The agent chosen in an unsent new-thread form, by its draft key. The draft
- * store saves only the agents it already knew, so a Codex or custom choice is
- * remembered here while the app runs and falls back to the default after.
+ * The agent chosen in an unsent new-thread form, and its model, by the form's
+ * draft key. The draft store saves only the agents it already knew, so a Codex
+ * or custom choice is remembered here while the app runs and falls back to the
+ * default after.
  */
-export const newThreadProviders = new Map<string, ProviderChoice>();
+export const newThreadProviders = new Map<string, ProviderChoice & { readonly model: string }>();
 
 /** Claude Code and Codex keep their conversations; an ACP agent's ends with its process. */
 export function canResumeConversation(backend: MaviBackend): boolean {

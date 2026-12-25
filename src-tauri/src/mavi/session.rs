@@ -62,6 +62,9 @@ const READER_DRAIN: Duration = Duration::from_millis(1500);
 /// drained, so 30s gives the initial handshake room while late responses are
 /// still reconciled on the processor thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a turn that must be known to have arrived waits for the backend to
+/// say so: a little more than a Codex call may take.
+const TAKEN_WAIT: Duration = Duration::from_secs(17);
 
 /// Something that delivers an event to the page. Tauri's `emit` in the app; a
 /// collector in tests.
@@ -235,6 +238,17 @@ impl Core {
     fn in_own_turn(&self) -> bool {
         self.own_turn && now_ms().saturating_sub(self.last_activity_ms) < OWN_TURN_SILENCE_MS
     }
+}
+
+/// A turn that is not the person's own `send`.
+struct HostTurn<'a> {
+    /// Who it is from, for the timeline. None when it speaks for whoever asked
+    /// for the thread's work.
+    origin: Option<&'a str>,
+    /// Asked in the step that begins the turn.
+    proceed: &'a dyn Fn() -> bool,
+    /// Whether to return only once the backend has taken it.
+    confirmed: bool,
 }
 
 /// Whether this line is the agent itself at work, not one of its subagents.
@@ -1550,21 +1564,46 @@ impl Session {
     /// `proceed` is asked in the same step that begins the turn: after it
     /// answers yes nothing else can take the thread first, and the text is on
     /// its way unless this returns an error. It must not call the session.
+    ///
+    /// Waits, holding no lock, until a Codex or ACP agent has taken the turn: it
+    /// can refuse one that was put on its way. No answer in time counts as taken,
+    /// because the turn may have begun and sending it again would repeat it.
     pub(crate) fn send_delegation_results(
         &self,
         text: &str,
         proceed: &dyn Fn() -> bool,
     ) -> Result<u64, String> {
-        self.send_turn(text, &[], Some(("delegation", proceed)))
+        self.send_turn(
+            text,
+            &[],
+            Some(HostTurn {
+                origin: Some("delegation"),
+                proceed,
+                confirmed: true,
+            }),
+        )
     }
 
-    /// `host` names who the turn is from when it is not the person, with what
-    /// is asked before it begins.
+    /// [`send`](Self::send), refused while the agent is in a turn of its own:
+    /// the end of that turn would pass for the end of this one.
+    pub(crate) fn send_between_turns(&self, text: &str) -> Result<u64, String> {
+        self.send_turn(
+            text,
+            &[],
+            Some(HostTurn {
+                origin: None,
+                proceed: &|| true,
+                confirmed: false,
+            }),
+        )
+    }
+
+    /// `host` is set when it is not the person who sends it.
     fn send_turn(
         &self,
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
-        host: Option<(&str, &dyn Fn() -> bool)>,
+        host: Option<HostTurn<'_>>,
     ) -> Result<u64, String> {
         // A Codex or ACP backend takes a turn as text only: refuse attachments
         // rather than send the turn without them.
@@ -1613,7 +1652,10 @@ impl Session {
             ) {
                 return Err("The thread changed state; try again.".into());
             }
-            if host.is_some_and(|(_, proceed)| core.in_own_turn() || !proceed()) {
+            if host
+                .as_ref()
+                .is_some_and(|host| core.in_own_turn() || !(host.proceed)())
+            {
                 return Err("The thread is no longer free for this.".into());
             }
             core.turns += 1;
@@ -1635,13 +1677,20 @@ impl Session {
         if !timeline_attachments.is_empty() {
             note["attachments"] = json!(timeline_attachments);
         }
-        if let Some((origin, _)) = host {
+        if let Some(origin) = host.as_ref().and_then(|host| host.origin) {
             note["origin"] = json!(origin);
         }
         self.note("mavi_user", note);
+        let mut answer = None;
         let deliver = if self.has_backend_ctrl() {
+            let taken = host.is_some_and(|host| host.confirmed).then(|| {
+                let (tx, rx) = mpsc::channel();
+                answer = Some(rx);
+                tx
+            });
             self.send_backend(super::codex::BackendControl::SendTurn {
                 text: text.trim_end().to_owned(),
+                taken,
             })
         } else {
             self.write(line)
@@ -1658,7 +1707,14 @@ impl Session {
             return Err(e);
         }
         self.emit_status();
-        Ok(u64::from(turn))
+        // The driver ends a refused turn itself, so the phase is left to it.
+        match answer.map(|answer| answer.recv_timeout(TAKEN_WAIT)) {
+            Some(Ok(Err(why))) => Err(format!("The agent did not take it: {why}")),
+            Some(Err(RecvTimeoutError::Disconnected)) => {
+                Err("The agent ended before it took this.".into())
+            }
+            None | Some(Ok(Ok(())) | Err(RecvTimeoutError::Timeout)) => Ok(u64::from(turn)),
+        }
     }
 
     /// Answers one open permission request.
@@ -1752,7 +1808,7 @@ impl Session {
         self.set_mode_with_timeout(mavi_mode, wire_mode, CONTROL_TIMEOUT)
     }
 
-    fn set_mode_with_timeout(
+    pub(super) fn set_mode_with_timeout(
         &self,
         mavi_mode: String,
         wire_mode: &'static str,
@@ -2204,7 +2260,7 @@ impl Session {
         let prepared = wire::prepare(line);
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         core.last_activity_ms = now_ms();
-        core.reconnecting = false;
+        let reconnected = std::mem::take(&mut core.reconnecting);
         let mut dirty = false;
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
@@ -2264,6 +2320,15 @@ impl Session {
                 dirty = true;
             }
             Signal::Init { session_id } => {
+                // Claude Code opens every turn with one, seconds before its
+                // first word. Between turns it opens one nobody here sent;
+                // after a reconnect it is only the new process.
+                if self.backend == MaviBackend::Claude
+                    && core.phase == MaviPhase::Idle
+                    && !reconnected
+                {
+                    core.own_turn = true;
+                }
                 if core.conversation_id.as_deref() != Some(session_id) {
                     core.conversation_id = Some(session_id.clone());
                     dirty = true;

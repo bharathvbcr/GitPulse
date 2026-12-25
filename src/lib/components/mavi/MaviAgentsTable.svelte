@@ -10,6 +10,7 @@
    */
   import { MessagesSquare, Square, ArrowUpRight, Loader2, Plus, AlertCircle, ShieldAlert, CheckCircle2 } from "@lucide/svelte";
   import type { MaviAgentRow } from "../../mavi/agentsRows";
+  import { DELEGATIONS_UNKNOWN } from "../../mavi/delegation";
   import { maviStore } from "../../mavi/store.svelte";
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
   import { statusTone, type ThreadStatus } from "../../mavi/threads";
@@ -39,11 +40,19 @@
   async function end(row: MaviAgentRow) {
     // Ending one thread alone needs no question; ending others with it does.
     const delegated = maviStore.unfinishedDelegations(row.key).length;
-    if (delegated > 0) {
+    const unknown = maviStore.delegationsUnknown(row.key);
+    if (delegated > 0 || unknown) {
+      const parts: string[] = [];
+      if (delegated > 0) {
+        parts.push(
+          `${delegated === 1 ? "A thread" : `${delegated} threads`} “${row.title}” delegated ${delegated === 1 ? "is still running and ends" : "are still running and end"} too. What they changed stays in their worktrees.`,
+        );
+      }
+      if (unknown) parts.push(DELEGATIONS_UNKNOWN);
       const ok = await askConfirm({
         title: "End this thread's agent",
-        message: `${delegated === 1 ? "A thread" : `${delegated} threads`} “${row.title}” delegated ${delegated === 1 ? "is still running and ends" : "are still running and end"} too. What they changed stays in their worktrees.`,
-        confirmLabel: "End agents",
+        message: parts.join(" "),
+        confirmLabel: delegated > 0 ? "End agents" : "End agent",
       });
       if (!ok) return;
     }

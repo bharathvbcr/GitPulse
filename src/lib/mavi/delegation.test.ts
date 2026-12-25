@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { IpcError } from "../ipc/invoke";
 import {
+  acpRefusal,
   childStatus,
   countResults,
   delegateModes,
@@ -17,6 +18,7 @@ import {
   reviewBlocked,
   reviewLine,
   sortDelegations,
+  undelivered,
 } from "./delegation";
 import { delegation, outcome } from "./delegationFixture";
 
@@ -49,6 +51,19 @@ describe("what a delegation says", () => {
     expect(reviewLine({ review: { ...review, verdict: "inconclusive" } })).toContain("not verified");
     expect(reviewLine({ review: { ...review, verdict: "passed" } })).toBe("Review passed at abcdef12");
     expect(recordLine({ state: "not_recorded", task_id: null, run_id: null, reason: "Work is off" })).toContain("Work is off");
+  });
+
+  it("says when a run's end did not reach the board it is recorded on", () => {
+    const record = { state: "recorded" as const, task_id: "T-1", run_id: "R-1" };
+    expect(recordLine({ ...record, reason: null })).toBe("On the Work board as T-1.");
+    expect(recordLine({ ...record, reason: "Its end could not be written to the board: locked" })).toBe(
+      "On the Work board as T-1. Its end could not be written to the board: locked",
+    );
+  });
+
+  it("counts a result as undelivered until the parent's agent has it", () => {
+    const list = (["none", "pending", "held", "delivered", "acknowledged"] as const).map((delivery) => delegation({ id: delivery, delivery }));
+    expect(undelivered(list).map((d) => d.id)).toEqual(["pending", "held"]);
   });
 
   it("offers a review only of finished, committed work", () => {
@@ -86,6 +101,13 @@ describe("the delegate form's rules", () => {
     expect(delegateModes("something-new").map((m) => m.id)).toEqual(["inspect"]);
     expect(inheritedMode("bypass")).toBe("auto_review");
     expect(inheritedMode("edit")).toBe("edit");
+  });
+
+  it("rules a custom ACP agent out where the host does: Inspect, Ask first and any review", () => {
+    expect(acpRefusal("ask", false)).toContain("Ask first");
+    expect(acpRefusal("inspect", false)).toContain("Waylode can't hold it");
+    for (const mode of ["edit", "auto_review", "preapproved"]) expect(acpRefusal(mode, false)).toBeNull();
+    expect(acpRefusal("edit", true)).toContain("Can't review");
   });
 
   it("reads files as repository paths and refuses any outside it", () => {

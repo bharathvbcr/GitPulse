@@ -332,6 +332,16 @@ class MaviStore {
     return Object.values(this.delegations).filter((d) => d.parent_key === key && isUnfinished(d));
   }
 
+  /**
+   * Whether `key` may have delegated threads this page does not know of: the
+   * host's list has not been read. Only a local thread that is not itself
+   * delegated can have any.
+   */
+  delegationsUnknown(key: string): boolean {
+    const record = this.record(key);
+    return this.delegationsState !== "ready" && record?.target.kind === "local" && !record.parentKey;
+  }
+
   /** The delegation a child thread belongs to, while the host still knows it. */
   delegationOf(record: Pick<ThreadRecord, "delegationId">): Delegation | null {
     return record.delegationId ? (this.delegations[record.delegationId] ?? null) : null;
@@ -385,6 +395,10 @@ class MaviStore {
     if (this.#forgotten.has(delegation.parent_key)) return;
     const before = this.delegations[delegation.id] ?? null;
     this.delegations[delegation.id] = delegation;
+    // A finished child removed from the list and then sent another message is
+    // at work again, and its requests can only be answered in a thread. One
+    // removed while it ran is being stopped, and stays away.
+    if (before && !isUnfinished(before) && isUnfinished(delegation)) this.#forgotten.delete(delegation.child_key);
     this.#adoptChild(delegation, before);
   }
 
@@ -425,11 +439,12 @@ class MaviStore {
       changed = true;
     }
     // The host starts a new session when it sends a settled child another
-    // message. A session the person started here themselves is left alone.
+    // message. A session the person started here themselves is left alone, also
+    // once it has ended: only a move the host makes is followed.
     const next = delegation.session_id;
     const current = this.summaryOf(record);
     const live = !!current && current.phase !== "ended";
-    if (next && next !== record.sessionId && (!live || (before !== null && before.session_id !== next))) {
+    if (next && next !== record.sessionId && (!record.sessionId || (before ? before.session_id !== next : !live))) {
       record.sessionId = next;
       changed = true;
       const timeline = this.timelines[record.key];
@@ -1198,7 +1213,7 @@ class MaviStore {
     // Threads it delegated end with it, the queued ones too. Asked when the
     // list could not be read as well: the host then knows better than we do.
     const delegated = Object.values(this.delegations).filter((d) => d.parent_key === key);
-    if (delegated.length > 0 || (this.delegationsState === "failed" && this.records.some((r) => r.parentKey === key))) {
+    if (delegated.length > 0 || this.delegationsUnknown(key)) {
       void delegationClient.forget(key).catch(() => {});
       for (const delegation of delegated) delete this.delegations[delegation.id];
     }

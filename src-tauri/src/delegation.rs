@@ -558,6 +558,24 @@ fn mode_rank(mode: &str) -> Option<usize> {
     MODES.iter().position(|known| *known == mode)
 }
 
+/// Whether `mode` lets an agent do more than `limit` does. A mode nobody knows
+/// is taken for more.
+pub fn allows_more(mode: &str, limit: &str) -> bool {
+    match (mode_rank(mode), mode_rank(limit)) {
+        (Some(mode), Some(limit)) => mode > limit,
+        _ => true,
+    }
+}
+
+/// The mode of the two that allows less.
+pub fn narrower<'a>(a: &'a str, b: &'a str) -> &'a str {
+    if mode_rank(a) <= mode_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
 fn known_child_mode(mode: &str) -> Result<usize, String> {
     if mode == "bypass" {
         return Err("A delegated thread never runs in bypass.".into());
@@ -740,6 +758,15 @@ mod tests {
         }
         assert!(child_mode("ask", Some("yolo")).is_err());
         assert!(child_mode("yolo", None).is_err(), "an unknown parent mode");
+    }
+
+    #[test]
+    fn the_narrower_mode_allows_less_and_an_unknown_one_counts_as_more() {
+        assert_eq!(narrower("edit", "ask"), "ask");
+        assert_eq!(narrower("inspect", "ask"), "inspect");
+        assert!(allows_more("edit", "ask"));
+        assert!(!allows_more("ask", "ask") && !allows_more("inspect", "ask"));
+        assert!(allows_more("odd", "bypass") && allows_more("inspect", "odd"));
     }
 
     #[test]

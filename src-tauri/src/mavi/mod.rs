@@ -52,7 +52,7 @@ use session::{MaviSummary, MaviTarget, Session, ThreadTies};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::State;
@@ -129,6 +129,9 @@ pub struct MaviState {
     /// Worktrees and conversations a start in progress has claimed, so two
     /// quick starts (a double click) cannot both pass the checks.
     starting: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// The app is closing: no start gets past its claim. Set and read under
+    /// `starting`.
+    closing: Arc<AtomicBool>,
     /// The threads these threads handed work to.
     delegates: Arc<delegate::Registry>,
 }
@@ -179,6 +182,14 @@ impl MaviState {
     pub(crate) fn send_prompt(&self, id: &str, text: &str) -> Result<u64, CommandError> {
         self.get(id)?
             .send_with_attachments(text, &[])
+            .map_err(CommandError::plain)
+    }
+
+    /// [`send_prompt`](Self::send_prompt), refused while the agent is in a turn
+    /// of its own.
+    pub(crate) fn send_between_turns(&self, id: &str, text: &str) -> Result<u64, CommandError> {
+        self.get(id)?
+            .send_between_turns(text)
             .map_err(CommandError::plain)
     }
 
@@ -263,11 +274,22 @@ impl MaviState {
 pub fn stop_all(state: &MaviState) {
     // First, so no delegated thread starts behind this.
     state.delegates.close();
+    // Nor any other. A start that holds its claim by now is waited for below.
+    {
+        let _claims = state.starting.lock().unwrap_or_else(|p| p.into_inner());
+        state.closing.store(true, Ordering::Release);
+    }
     let deadline = std::time::Instant::now() + session::STOP_GRACE;
     let mut live: Vec<Arc<Session>> = Vec::new();
     loop {
         // Looked at again each time: a start under way when this began adds its
-        // agent only when it is done.
+        // agent only when it is done. The starts first: one that ends between
+        // the two looks has added its agent by then.
+        let starting = !state
+            .starting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty();
         for session in state.all() {
             if !session.has_exited() && !live.iter().any(|known| known.id == session.id) {
                 session.stop();
@@ -275,11 +297,6 @@ pub fn stop_all(state: &MaviState) {
             }
         }
         live.retain(|session| !session.has_exited());
-        let starting = !state
-            .starting
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_empty();
         if (live.is_empty() && !starting) || std::time::Instant::now() >= deadline {
             break;
         }
@@ -806,6 +823,9 @@ fn start_inner(
     let _claim = {
         let sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let mut starting = state.starting.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closing.load(Ordering::Acquire) {
+            return Err(CommandError::plain("Waylode is closing."));
+        }
         if keys.iter().any(|key| starting.contains(key)) {
             return Err(CommandError::plain(
                 "A thread is already starting for this worktree or conversation.",
@@ -1209,18 +1229,29 @@ pub async fn cmd_mavi_set_mode(
     acknowledged: Option<bool>,
 ) -> Result<MaviSummary, IpcError> {
     let state = state.inner().clone();
-    off_thread(move || {
-        let trimmed = mode.trim().to_owned();
-        let session = state.get(&id)?;
-        check_mode_for(&session.target, &trimmed)?;
-        refuse_delegate_bypass(session.ties.parent_key.as_deref(), &trimmed)?;
-        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
-            &trimmed,
-            acknowledged.unwrap_or(false),
-        )?;
-        Ok(session.set_mode(trimmed, wire_mode)?)
-    })
-    .await
+    off_thread(move || person_sets_mode(&state, &id, &mode, acknowledged.unwrap_or(false))).await
+}
+
+/// The person changes the mode of session `id`. Threads it delegated that would
+/// then be allowed more than it is go down with it.
+fn person_sets_mode(
+    state: &MaviState,
+    id: &str,
+    mode: &str,
+    acknowledged: bool,
+) -> Result<MaviSummary, CommandError> {
+    let mode = mode.trim().to_owned();
+    let session = state.get(id)?;
+    check_mode_for(&session.target, &mode)?;
+    refuse_delegate_bypass(session.ties.parent_key.as_deref(), &mode)?;
+    let wire_mode =
+        crate::workbench::terminal_command::claude_control_permission_mode(&mode, acknowledged)?;
+    let before = session.summary().mode;
+    let now = session.set_mode(mode, wire_mode)?;
+    if let Some(key) = &now.thread_key {
+        delegate::parent_mode_changed(state, key, &before, &now.mode);
+    }
+    Ok(now)
 }
 
 /// Ends a thread's agent.

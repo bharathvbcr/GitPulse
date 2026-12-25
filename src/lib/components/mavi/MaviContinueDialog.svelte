@@ -10,6 +10,7 @@
   import { untrack } from "svelte";
   import { LoaderCircle } from "@lucide/svelte";
   import { MAVI_MODES, type MaviModeId } from "../../mavi/client";
+  import { DELEGATIONS_UNKNOWN, undelivered } from "../../mavi/delegation";
   import { canContinueWithAgent, continueWithAgent, isSameAgent } from "../../mavi/handoff";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import { canResumeConversation, noResumeNote, providerLabel, sameProvider, type ProviderChoice, type ProviderOption } from "../../mavi/providers";
@@ -46,6 +47,8 @@
   let fromLabel = $derived(record ? providerLabel(record.backend ?? "claude", record.launcherId, acpLaunchers.profiles) : "");
   let toLabel = $derived(choice ? providerLabel(choice.backend, choice.launcherId, acpLaunchers.profiles) : "another agent");
   let allowed = $derived(record ? canContinueWithAgent(record) : { ok: false as const, reason: "That thread is gone." });
+  /** Results still on their way to this thread's agent: they do not follow to the next one. */
+  let waiting = $derived(threadKey ? undelivered(maviStore.delegationsFor(threadKey)) : []);
   // The host's list says which agents are installed; without it each is offered
   // and a missing one is refused with its reason when it is started.
   let options = $derived<ProviderOption[]>(
@@ -137,6 +140,14 @@
       <p class="gp-notice text-meta mx-0" data-tone="warn" role="status">
         {summary.background_tasks === 1 ? "A background task is" : `${summary.background_tasks} background tasks are`} still running and end with {fromLabel}.
       </p>
+    {/if}
+    {#if waiting.length > 0}
+      <p class="gp-notice text-meta mx-0" data-tone="warn" role="status" data-testid="mavi-continue-undelivered">
+        {fromLabel} has not been given {waiting.length === 1 ? "the result" : "the results"} of {waiting.map((d) => `“${d.title}”`).join(", ")}, and {toLabel} will not get {waiting.length === 1 ? "it" : "them"} either. Send {waiting.length === 1 ? "it" : "them"} first, or find {waiting.length === 1 ? "it" : "them"} later in this thread's Delegated list.
+      </p>
+    {/if}
+    {#if threadKey && maviStore.delegationsUnknown(threadKey)}
+      <p class="gp-notice text-meta mx-0" data-tone="warn" role="status">{DELEGATIONS_UNKNOWN}</p>
     {/if}
     {#if !allowed.ok}
       <p class="gp-notice text-meta mx-0" data-tone="warn" role="status">{allowed.reason}</p>

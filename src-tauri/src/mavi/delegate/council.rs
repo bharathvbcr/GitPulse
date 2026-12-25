@@ -43,8 +43,30 @@ pub(crate) struct ScopeAsk {
     pub edits: bool,
     pub reviews: bool,
     pub force: bool,
-    /// The parent's unfinished delegations: id, title and files.
-    pub siblings: Vec<(String, String, Vec<String>)>,
+    /// The conversation of the thread that asks. What it claimed itself is not in
+    /// the way of what it delegates.
+    pub session: Option<String>,
+    pub siblings: Vec<Sibling>,
+}
+
+/// An unfinished delegation of the same parent.
+#[derive(Debug, Clone)]
+pub(crate) struct Sibling {
+    pub id: String,
+    pub title: String,
+    pub files: Vec<String>,
+    pub symbols: Vec<String>,
+    /// Whether it may change files.
+    pub edits: bool,
+}
+
+/// An accepted delegation's scope.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Judged {
+    pub scope: DelegationScope,
+    /// The symbols its task names, where nothing names a file. They are all that is
+    /// known of what it will touch, so they are claimed in place of files.
+    pub symbols: Vec<String>,
 }
 
 /// Who holds file claims, where.
@@ -54,6 +76,9 @@ pub(crate) struct Lane {
     pub worktree: String,
     pub branch: String,
     pub files: Vec<String>,
+    /// Claimed only where no file is known: beside a file they would narrow its claim
+    /// to these symbols, and they are read from prose.
+    pub symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +109,7 @@ pub(crate) trait Council: Send + Sync {
     /// Judges a delegation before it is accepted. `Err` is a refusal, in words
     /// for the asker. One the asker may go over with `force` is typed
     /// `PreflightBlocked`: that is what the page offers "Delegate anyway" for.
-    fn scope(&self, ask: &ScopeAsk) -> Result<DelegationScope, CommandError>;
+    fn scope(&self, ask: &ScopeAsk) -> Result<Judged, CommandError>;
     /// What the code index has for a task, or one line saying it has nothing.
     fn brief(&self, worktree: &Path, task: &str) -> String;
     fn claim(&self, lane: &Lane) -> Result<(), String>;
@@ -113,13 +138,14 @@ impl DevCouncil {
 }
 
 impl Council for DevCouncil {
-    fn scope(&self, ask: &ScopeAsk) -> Result<DelegationScope, CommandError> {
+    fn scope(&self, ask: &ScopeAsk) -> Result<Judged, CommandError> {
+        let mut symbols = Vec::new();
         let mut scope = DelegationScope {
             files: ask.files.clone(),
             ..Default::default()
         };
         if ask.edits {
-            pass_gate(ask, &mut scope)?;
+            symbols = pass_gate(ask, &mut scope)?;
         }
         match uncommitted(Path::new(&ask.repo_root)) {
             Ok(files) if files.is_empty() => {}
@@ -134,12 +160,12 @@ impl Council for DevCouncil {
         }
         // A reviewer reads one commit. It meets nobody's edits.
         if !ask.reviews {
-            scope.overlaps = overlaps(&scope.files, &ask.siblings);
+            compare(&mut scope, &symbols, ask.edits, &ask.siblings);
             reach(ask, &mut scope);
         } else {
             scope.reason = Some("A review covers one commit.".to_owned());
         }
-        Ok(scope)
+        Ok(Judged { scope, symbols })
     }
 
     fn brief(&self, worktree: &Path, task: &str) -> String {
@@ -214,14 +240,23 @@ impl Council for DevCouncil {
             &lane.files,
             crate::insights::claims::now_ms(),
         )?;
-        crate::engine::agent_bus::register_or_update_lane(
+        let symbols: &[String] = match lane.files.is_empty() {
+            true => &lane.symbols,
+            false => &[],
+        };
+        // Owned by this app's process, so that nothing holds the files once it is gone,
+        // however it ended.
+        crate::engine::agent_bus::register_or_update_lane_with_owner(
             &lane.worktree,
             &holder(lane),
             &lane.branch,
             Some(&lane.worktree),
             &[],
             &lane.files,
-            &[],
+            symbols,
+            Some(std::process::id()),
+            None,
+            None,
         )
         .map(drop)
         .map_err(CommandError::into_message)
@@ -342,8 +377,9 @@ fn words(error: WorkbenchError) -> String {
 
 /// The gate a terminal agent's isolated launch passes, asked the same way
 /// (`waylode_terminal_spawn`): who else works on these files, and whether it is
-/// known at all which files they are.
-fn pass_gate(ask: &ScopeAsk, scope: &mut DelegationScope) -> Result<(), CommandError> {
+/// known at all which files they are. Returns the symbols the task names, if they are
+/// all that is known.
+fn pass_gate(ask: &ScopeAsk, scope: &mut DelegationScope) -> Result<Vec<String>, CommandError> {
     let trusted = crate::repository_trust::TrustedRepoRoot::require(Path::new(&ask.repo_root))?;
     let passed = crate::preflight_policy::LaunchCoordinator::for_repo(&ask.repo_root)
         .enforce_launch_gate(
@@ -354,6 +390,7 @@ fn pass_gate(ask: &ScopeAsk, scope: &mut DelegationScope) -> Result<(), CommandE
                     checkout_path: Some(ask.repo_root.clone()),
                     target_branch: Some(ask.branch.clone()),
                     candidate_files: ask.files.clone(),
+                    exclude_session_id: ask.session.clone(),
                     isolate_worktree: true,
                     ..Default::default()
                 },
@@ -365,7 +402,7 @@ fn pass_gate(ask: &ScopeAsk, scope: &mut DelegationScope) -> Result<(), CommandE
                 ..Default::default()
             },
         )
-        .map_err(|refusal| gate_refusal(*refusal))?;
+        .map_err(|refusal| gate_refusal(*refusal, &ask.repo_root))?;
     for file in passed.inferred_scope.files {
         if !scope.files.contains(&file) {
             scope.files.push(file);
@@ -382,22 +419,49 @@ fn pass_gate(ask: &ScopeAsk, scope: &mut DelegationScope) -> Result<(), CommandE
         ));
     }
     scope.warnings.extend(passed.policy.warnings);
-    Ok(())
+    Ok(match scope.files.is_empty() {
+        true => passed.inferred_scope.symbols,
+        false => Vec::new(),
+    })
 }
 
 /// The gate's refusal, with the kind and the detail that tell the page whether
 /// `force` lifts it. A repository that is not trusted keeps its own kind: no
-/// `force` makes it trusted.
-fn gate_refusal(refusal: crate::preflight_policy::LaunchGateRefusal) -> CommandError {
+/// `force` makes it trusted. Where the parent's own uncommitted edits are in the way,
+/// in `parent`, it says what the parent can do about them.
+fn gate_refusal(refusal: crate::preflight_policy::LaunchGateRefusal, parent: &str) -> CommandError {
     use crate::ipc_error::IpcErrorKind::{PreflightBlocked, RepositoryTrustRequired};
     match refusal.error {
         Some(error) if error.origin() == Some(RepositoryTrustRequired) => error,
         _ => CommandError::typed_with_detail(
             PreflightBlocked,
-            refusal.reason,
+            match own_edits(refusal.verdict.as_ref(), parent) {
+                Some(files) => format!(
+                    "{} This thread's own worktree has uncommitted changes in {files}. Commit them first: the delegated thread starts from the last commit and would not have them.",
+                    refusal.reason
+                ),
+                None => refusal.reason,
+            },
             json!({"code": refusal.code, "override_hint": refusal.policy.override_hint}),
         ),
     }
+}
+
+/// The uncommitted files of the worktree `parent` that refused a launch, for a sentence.
+fn own_edits(
+    verdict: Option<&crate::engine::agent_bus::LaunchPreflightVerdict>,
+    parent: &str,
+) -> Option<String> {
+    let own = verdict?
+        .dirty_hits
+        .iter()
+        .find(|hit| crate::engine::agent_bus::same_worktree_path(&hit.worktree, parent))?;
+    let named: Vec<&str> = own.paths.iter().take(3).map(String::as_str).collect();
+    let more = match own.paths.len().saturating_sub(named.len()) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Some(format!("{}{more}", named.join(", ")))
 }
 
 /// Whether one path is the other, or a folder that holds it.
@@ -409,21 +473,57 @@ fn meets(a: &str, b: &str) -> bool {
     holds(a, b) || holds(b, a)
 }
 
-fn overlaps(
-    files: &[String],
-    siblings: &[(String, String, Vec<String>)],
-) -> Vec<DelegationOverlap> {
+/// Compares the scope of a delegation with its unfinished siblings': what they share,
+/// and which of them may turn out to share something. Says nothing twice, so it can be
+/// asked again when the siblings have changed.
+pub(super) fn compare(
+    scope: &mut DelegationScope,
+    symbols: &[String],
+    edits: bool,
+    siblings: &[Sibling],
+) {
+    scope.overlaps = overlaps(&scope.files, siblings);
+    let mut said = Vec::new();
+    for sibling in siblings {
+        let shared: Vec<&str> = sibling
+            .symbols
+            .iter()
+            .filter(|theirs| symbols.contains(theirs))
+            .map(String::as_str)
+            .collect();
+        if !shared.is_empty() {
+            said.push(format!(
+                "\"{}\" is also about {}.",
+                sibling.title,
+                shared.join(", ")
+            ));
+        } else if edits && sibling.edits && sibling.files.is_empty() {
+            said.push(format!(
+                "It is not known which files \"{}\" will change, so the two may overlap.",
+                sibling.title
+            ));
+        }
+    }
+    for warning in said {
+        if !scope.warnings.contains(&warning) {
+            scope.warnings.push(warning);
+        }
+    }
+}
+
+fn overlaps(files: &[String], siblings: &[Sibling]) -> Vec<DelegationOverlap> {
     siblings
         .iter()
-        .filter_map(|(id, title, theirs)| {
-            let shared: Vec<String> = theirs
+        .filter_map(|sibling| {
+            let shared: Vec<String> = sibling
+                .files
                 .iter()
                 .filter(|theirs| files.iter().any(|ours| meets(ours, theirs)))
                 .cloned()
                 .collect();
             (!shared.is_empty()).then(|| DelegationOverlap {
-                delegation_id: id.clone(),
-                title: title.clone(),
+                delegation_id: sibling.id.clone(),
+                title: sibling.title.clone(),
                 files: shared,
             })
         })
@@ -467,13 +567,14 @@ fn reach(ask: &ScopeAsk, scope: &mut DelegationScope) {
     scope.symbols_available = true;
     bound.sort();
     bound.dedup();
-    for (_, title, theirs) in &ask.siblings {
+    for sibling in &ask.siblings {
         let hit = bound
             .iter()
-            .find(|(_, other)| theirs.iter().any(|file| meets(file, other)));
+            .find(|(_, other)| sibling.files.iter().any(|file| meets(file, other)));
         if let Some((file, other)) = hit {
             scope.warnings.push(format!(
-                "{file} is bound to {other}, which \"{title}\" works on."
+                "{file} is bound to {other}, which \"{}\" works on.",
+                sibling.title
             ));
         }
     }
@@ -590,6 +691,17 @@ fn judge_impact(worktree: &Path, base: &str, facts: &GitFacts, outcome: &mut Del
         None,
         crate::codeintel::WalkBounds::default(),
     );
+    let blast = crate::codeintel::blast::blast_since(&path, base, None);
+    weigh(tests, &blast, facts, outcome);
+}
+
+/// What the two answers of the index about a change come to.
+fn weigh(
+    tests: crate::codeintel::CodeintelAffectedTests,
+    blast: &crate::codeintel::blast::CodeintelBlastPayload,
+    facts: &GitFacts,
+    outcome: &mut DelegationOutcome,
+) {
     outcome.affected_tests = tests
         .tests
         .items
@@ -605,7 +717,6 @@ fn judge_impact(worktree: &Path, base: &str, facts: &GitFacts, outcome: &mut Del
     outcome.run_full_suite = !tests_whole;
     // The change-set answer covers commits only, and only up to the one the
     // index was made for.
-    let blast = crate::codeintel::blast::blast_since(&path, base, None);
     let whole = blast.response.available
         && blast.complete
         && !blast.response.truncated
@@ -625,7 +736,7 @@ fn judge_impact(worktree: &Path, base: &str, facts: &GitFacts, outcome: &mut Del
             tests
                 .fail_closed_reason
                 .or(tests.reason)
-                .or(blast.response.reason)
+                .or_else(|| blast.response.reason.clone())
                 .unwrap_or_else(|| "the code index answered only in part.".to_owned()),
         );
     }

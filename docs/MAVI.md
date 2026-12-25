@@ -244,12 +244,23 @@ MCP server. See [the agents guide](AGENTS_GUIDE.md#delegating-to-other-mavi-thre
   branch at the parent's last commit. Uncommitted changes are not included, and
   the delegation says so. Waylode never deletes work it made.
 - **No more permission than the parent.** It takes the parent's mode or a
-  narrower one, never Bypass, and it cannot delegate further.
+  narrower one, never Bypass, and it cannot delegate further. When you lower the
+  parent's mode, running Claude Code children are lowered with it. Codex and
+  custom ACP children cannot change mode while they run, so they are stopped,
+  with the reason in the list; their worktrees stay. A child you had let do more
+  than its parent stays as you set it. A child you lowered stays lowered when it
+  is sent more.
+- **A custom ACP agent needs a mode that may edit.** Waylode cannot hold one to
+  Plan only or Ask first, so it is refused as a child there, and as a reviewer.
 - **You answer for it.** Its permission requests and questions wait for you. No
-  tool lets the parent agent answer them.
+  tool lets the parent agent answer them, and it cannot interrupt a child that
+  waits for you. A child is told which messages came from the parent agent.
 - **Files are checked first.** Work that edits is refused when the files it will
-  touch are unknown, or when other work is in the way. When you may overrule
-  the refusal, the form offers **Delegate anyway**.
+  touch are unknown, or when other work is in the way. A worktree with nothing
+  the parent's last commit does not have is not in the way. Uncommitted changes
+  to the very files are, the parent's own included: commit those first, because
+  the child would start without them. When you may overrule the refusal, the form
+  offers **Delegate anyway**.
 - **Threads on another machine** cannot delegate.
 
 ### What comes back
@@ -259,13 +270,19 @@ turns, marked as output to check: the child's last message, what it changed, and
 the tests its changes may affect. Credentials are redacted and the text is cut at
 16,000 bytes. A result the parent already read with a tool is not sent again.
 
-After five such messages without one from you, after you interrupt the parent, or
-when the parent is not running, results are held until you send them.
+After five such messages without one from you, after you interrupt the parent,
+when the parent is not running, or when its agent refused the message, results
+are held until you send them.
+
+When you message a finished child whose result the parent has not had, that result
+goes to the parent together with the next one. A message of the parent agent that
+is still waiting is dropped, and the child's end says so, when you let the child
+do more than the parent may, or when the parent's agent has ended.
 
 **A review** gives the reviewer the finished child's commit, read-only. The child
 must have committed its work and left nothing uncommitted. The reviewer ends with
 `VERDICT: PASS <commit>` or `VERDICT: FAIL <commit>`; anything else counts as not
-verified.
+verified, and so does a verdict on work that got another commit meanwhile.
 
 ### Limits
 
@@ -280,7 +297,8 @@ verified.
 | One `waylode_thread_wait` call | 45 seconds |
 
 Ending the parent ends its children; interrupting its turn does not. Their
-worktrees and branches stay. After Waylode restarts, children are ordinary
+worktrees and branches stay. A finished child that you opened again yourself is
+your own thread: ending the parent leaves it running. After Waylode restarts, children are ordinary
 threads and no longer report to a parent.
 
 ### What DevCouncil does here

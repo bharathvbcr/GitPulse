@@ -17,12 +17,13 @@
    * Gives part of a thread's work to another agent. The host makes the
    * worktree, starts the agent and brings its result back; this only asks.
    * Modes stop at what the thread itself holds now. When the host refuses over
-   * scope, its reason is shown with "Delegate anyway"; no other refusal can be
-   * overridden from here.
+   * scope, its reason is shown with "Delegate anyway", for as long as the request
+   * is the one it refused; no other refusal can be overridden from here.
    */
   import { untrack } from "svelte";
   import { LoaderCircle } from "@lucide/svelte";
   import {
+    acpRefusal,
     delegateModes,
     inheritedMode,
     isForceable,
@@ -65,7 +66,8 @@
   let pickedAgent = $state<ProviderChoice | null>(null);
   let sending = $state(false);
   let error = $state<string | null>(null);
-  let forceable = $state(false);
+  /** The request the host refused over scope, as it was sent. */
+  let refused = $state<string | null>(null);
   let taskEl: HTMLTextAreaElement | undefined = $state();
 
   let parent = $derived(request ? maviStore.record(request.parentKey) : undefined);
@@ -74,14 +76,23 @@
   let inherited = $derived(MAVI_MODES.find((m) => m.id === inheritedMode(parentMode))!);
   let reviewed = $derived(request?.reviewOf ? (maviStore.delegations[request.reviewOf] ?? null) : null);
   let reviewing = $derived(!!request?.reviewOf);
+  /** The parent's mode can be lowered while the form is open, and takes the choice with it. */
+  let mode = $derived(modes.some((m) => m.id === pickedMode) ? pickedMode : "");
   let options = $derived<ProviderOption[]>(
-    maviStore.delegateAgents.map((a) => ({
-      backend: a.backend,
-      launcherId: a.launcher_id,
-      label: a.label || providerLabel(a.backend, a.launcher_id),
-      available: a.available,
-      reason: a.available ? null : (a.reason ?? "Not available here."),
-    })),
+    maviStore.delegateAgents.map((a) => {
+      const reason = a.available
+        ? a.backend === "acp"
+          ? acpRefusal(mode || inherited.id, reviewing)
+          : null
+        : (a.reason ?? "Not available here.");
+      return {
+        backend: a.backend,
+        launcherId: a.launcher_id,
+        label: a.label || providerLabel(a.backend, a.launcher_id),
+        available: reason === null,
+        reason,
+      };
+    }),
   );
   // A second pair of eyes is worth more from another agent than the author's own.
   let suggested = $derived.by<ProviderChoice | null>(() => {
@@ -92,10 +103,28 @@
     return first ? { backend: first.backend, launcherId: first.launcherId } : null;
   });
   let choice = $derived(pickedAgent ?? suggested);
-  /** The parent's mode can be lowered while the form is open, and takes the choice with it. */
-  let mode = $derived(modes.some((m) => m.id === pickedMode) ? pickedMode : "");
+  /** An agent picked first and ruled out by the mode after stays picked, with its reason, and cannot be sent. */
+  let choiceUsable = $derived(!!choice && options.some((o) => o.available && sameProvider(o, choice)));
   let taskTooLong = $derived(new TextEncoder().encode(task).length > MAX_TASK_BYTES);
-  let ready = $derived(!!parent && !!choice && task.trim().length > 0 && !taskTooLong && !sending);
+  let ready = $derived(!!parent && choiceUsable && task.trim().length > 0 && !taskTooLong && !sending);
+  let parsedFiles = $derived(parseDelegateFiles(files));
+  /** What the fields ask for now; null while they cannot be sent. */
+  let body = $derived.by<Omit<DelegateRequest, "force"> | null>(() => {
+    if (!request || !choice || "error" in parsedFiles) return null;
+    return {
+      parent_key: request.parentKey,
+      task: task.trim(),
+      ...(title.trim() ? { title: title.trim() } : {}),
+      backend: choice.backend,
+      ...(choice.launcherId ? { launcher_id: choice.launcherId } : {}),
+      ...(model.trim() ? { model: model.trim() } : {}),
+      ...(request.reviewOf ? { mode: "inspect" as const, review_of: request.reviewOf } : mode ? { mode } : {}),
+      role,
+      ...(parsedFiles.files.length > 0 ? { files: parsedFiles.files } : {}),
+    };
+  });
+  // An edited request is one the host has not checked, so it is asked again first.
+  let forceable = $derived(refused !== null && !!body && JSON.stringify(body) === refused);
 
   // Each opening starts from its own request; what was typed for another is not carried over.
   $effect(() => {
@@ -110,43 +139,31 @@
       files = "";
       model = "";
       error = null;
-      forceable = false;
+      refused = null;
       pickedAgent = null;
       // Installed agents change while the app runs, so the list is asked for again.
       void maviStore.refreshDelegations();
     });
   });
   async function submit(force: boolean) {
-    if (!ready || !request || !choice) return;
-    const parsed = parseDelegateFiles(files);
-    if ("error" in parsed) {
-      error = parsed.error;
-      forceable = false;
+    if (!ready || !request) return;
+    if ("error" in parsedFiles) {
+      error = parsedFiles.error;
       return;
     }
+    if (!body || (force && !forceable)) return;
     const from = request;
-    const body: DelegateRequest = {
-      parent_key: from.parentKey,
-      task: task.trim(),
-      ...(title.trim() ? { title: title.trim() } : {}),
-      backend: choice.backend,
-      ...(choice.launcherId ? { launcher_id: choice.launcherId } : {}),
-      ...(model.trim() ? { model: model.trim() } : {}),
-      ...(from.reviewOf ? { mode: "inspect" as const, review_of: from.reviewOf } : mode ? { mode } : {}),
-      role,
-      ...(parsed.files.length > 0 ? { files: parsed.files } : {}),
-      force,
-    };
+    const sent = body;
     sending = true;
     error = null;
-    forceable = false;
+    refused = null;
     try {
-      await maviStore.delegate(body);
+      await maviStore.delegate({ ...sent, force });
       open = false;
       onDone?.(from);
     } catch (e) {
       error = refusalText(e instanceof Error ? e.message : String(e));
-      forceable = isForceable(e);
+      refused = isForceable(e) ? JSON.stringify(sent) : null;
     } finally {
       sending = false;
     }

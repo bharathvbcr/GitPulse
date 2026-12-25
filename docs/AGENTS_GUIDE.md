@@ -181,11 +181,13 @@ An agent in a Mavi thread can hand work to other Mavi threads. The tools are:
 | `waylode_thread_delegate` | Start a thread on a separate piece of work with Claude Code, Codex or a custom ACP agent, or have a finished one reviewed (`review_of`). It returns at once |
 | `waylode_thread_status` | Read one delegation or all of them: state, result, changes, review verdict and affected tests |
 | `waylode_thread_wait` | Hold the turn for up to 45 seconds until one (`any`) or all have finished, or one needs you |
-| `waylode_thread_message` | Send a delegated thread more to do, with `interrupt: true` to end its running turn first |
+| `waylode_thread_message` | Send a delegated thread more to do, with `interrupt: true` to end its running turn first (refused while it waits for you) |
 | `waylode_thread_stop` | End one. Its worktree, branch and changes stay |
 
-Each delegated thread works in its own new worktree from the parent's last commit, never gets more permission
-than its parent has, and cannot delegate further. Its questions and permission requests wait for you: no tool
+Each delegated thread works in its own new worktree from the parent's last commit, so commit what it needs first; it
+is refused while the files it is for have uncommitted changes, in any worktree. It never gets more permission
+than its parent has, and cannot delegate further. A custom ACP agent is refused where the mode would be `inspect`
+or `ask`, and for `review_of`, because Waylode cannot hold it to them. Its questions and permission requests wait for you: no tool
 lets the parent answer them. Its result goes to the parent as a new message, marked as output to check. The
 tools need the running app and work from a Mavi thread only; an agent in a terminal uses `waylode_terminal_spawn`.
 They are off when the `terminal` or the `worktrees` family is off in `tools.json`. See [Mavi](MAVI.md#delegating-to-other-agents).

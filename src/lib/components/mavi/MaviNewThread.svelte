@@ -198,6 +198,7 @@
     untrack(
       () =>
         initialModel ??
+        (heldProvider?.backend === firstAgent ? heldProvider.model : undefined) ??
         initialDraft?.model ??
         seededModelFor(firstAgent),
     ),
@@ -420,6 +421,7 @@
         agentChosen = true;
         agent = held.backend;
         launcherId = held.launcherId;
+        model = held.model;
       }
       if (saved.model !== undefined) model = saved.model;
       if (saved.mode) mode = saved.mode;
@@ -473,7 +475,7 @@
         mode,
         attachments: [...attachments],
       });
-      if (agent === "codex" || agent === "acp") newThreadProviders.set(key, { backend: agent, launcherId });
+      if (agent === "codex" || agent === "acp") newThreadProviders.set(key, { backend: agent, launcherId, model });
       else newThreadProviders.delete(key);
     } else if (composerDraftStore.has(key)) {
       composerDraftStore.delete(key);

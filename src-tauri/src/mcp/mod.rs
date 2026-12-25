@@ -9300,6 +9300,15 @@ fn task_view(a: TaskViewArgs) -> Result<Value, String> {
     Ok(out)
 }
 
+/// The board part of `waylode_task_view`, read from the board `profile`.
+#[cfg(test)]
+pub(crate) fn board_view_of(profile: &std::path::Path, repo_path: &str) -> Value {
+    PROFILE_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(profile.to_owned()));
+    let view = read_reconciled_board_view(repo_path, None);
+    PROFILE_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+    view
+}
+
 fn read_reconciled_board_view(repo_path: &str, task_id: Option<&str>) -> Value {
     let profile_path = task_profile_path()
         .map(|p| p.to_string_lossy().into_owned())
@@ -9392,6 +9401,14 @@ fn read_reconciled_board_view(repo_path: &str, task_id: Option<&str>) -> Value {
                     false
                 })
                 .take(20)
+                .map(|mut run| {
+                    // The key a delegated Mavi thread's agent acts as. Its board
+                    // run needs it; the agents that read the board do not.
+                    if let Some(fields) = run.as_object_mut() {
+                        fields.remove("mavi_thread_key");
+                    }
+                    run
+                })
                 .collect(),
             Err(e) => {
                 if error.is_empty() {

@@ -270,8 +270,21 @@ export function reviewLine(delegation: Pick<Delegation, "review">): string {
 
 export function recordLine(record: DelegationRecord | null): string {
   if (!record) return "Not on the Work board.";
-  if (record.state === "recorded") return record.task_id ? `On the Work board as ${record.task_id}.` : "On the Work board.";
+  if (record.state === "recorded") {
+    // A reason here is something that went wrong after it was recorded, such as its end not being written.
+    const reason = record.reason?.trim();
+    return `${record.task_id ? `On the Work board as ${record.task_id}.` : "On the Work board."}${reason ? ` ${reason}` : ""}`;
+  }
   return `Not on the Work board: ${record.reason?.trim() || "no reason given"}`;
+}
+
+/** Said wherever ending a thread ends what it delegated, when the host's list could not be read. */
+export const DELEGATIONS_UNKNOWN =
+  "The list of threads it delegated has not been read. Any still running end too; what they changed stays in their worktrees.";
+
+/** The settled delegations whose result the parent's agent has not been given. */
+export function undelivered(list: readonly Delegation[]): Delegation[] {
+  return list.filter((d) => d.delivery === "pending" || d.delivery === "held");
 }
 
 export function deliveryLine(delegation: Pick<Delegation, "delivery">): string {
@@ -341,6 +354,17 @@ export function delegateModes(parent: string): readonly (typeof MAVI_MODES)[numb
 export function inheritedMode(parent: string): MaviModeId {
   const known = MAVI_MODES.find((m) => m.id === parent)?.id ?? "inspect";
   return known === "bypass" ? "auto_review" : known;
+}
+
+/**
+ * Why the host refuses a custom ACP agent for this work, or null. It decides
+ * for itself when to ask, so Waylode cannot hold it to a mode that must not
+ * edit unasked, nor trust it to only read in a review.
+ */
+export function acpRefusal(mode: string, reviewing: boolean): string | null {
+  if (reviewing) return "Can't review: Waylode can't keep it from changing files.";
+  if (mode !== "inspect" && mode !== "ask") return null;
+  return `Waylode can't hold it to ${MAVI_MODES.find((m) => m.id === mode)?.label ?? mode} mode.`;
 }
 
 /** Repository-relative paths from a box with one per line (or comma separated), or why not. */

@@ -295,8 +295,9 @@
         void triggerAttach();
         return;
       }
-      void applyReplacement("");
-      onSlashAction?.(cmd.id);
+      // The action goes last: a dialog it opens must take focus after the box
+      // has it back, or the keys typed next still go to this draft.
+      void applyReplacement("").then(() => onSlashAction?.(cmd.id));
       return;
     }
     void applyReplacement(cmd.insertText ?? "");

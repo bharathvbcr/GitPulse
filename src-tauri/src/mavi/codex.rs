@@ -13,7 +13,7 @@ use crate::acp::protocol::{
 };
 use crate::acp::{AcpClient, AcpEvent, AcpLaunchConfig};
 use crate::remote::codex_app_server::{
-    CodexAppServerClient, CodexApprovalPolicy, CodexApprovalRequest, CodexLaunchConfig,
+    CodexAppServerClient, CodexApprovalPolicy, CodexApprovalRequest, CodexError, CodexLaunchConfig,
     CodexNotification, CodexSandboxMode,
 };
 use serde_json::{json, Value};
@@ -531,6 +531,8 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
 pub(crate) enum BackendControl {
     SendTurn {
         text: String,
+        /// Told whether the agent took the turn, when someone waits to know.
+        taken: Option<std::sync::mpsc::Sender<Result<(), String>>>,
     },
     Answer {
         request_id: String,
@@ -538,6 +540,16 @@ pub(crate) enum BackendControl {
     },
     Interrupt,
     Stop,
+}
+
+/// Answers whoever waits to know whether a turn was taken.
+fn tell_taken(
+    taken: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+    outcome: Result<(), String>,
+) {
+    if let Some(taken) = taken {
+        let _ = taken.send(outcome);
+    }
 }
 
 /// How long an agent's last output is waited for once it has exited, and its
@@ -690,11 +702,12 @@ pub(crate) fn spawn_codex_driver(
                     break ("ended".to_owned(), false);
                 };
                 match cmd {
-                    BackendControl::SendTurn { text } => {
+                    BackendControl::SendTurn { text, taken } => {
                         match client.turn_start(&thread_id, &text, None).await {
                             Ok(tid) => {
                                 *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(tid);
+                                tell_taken(taken, Ok(()));
                             }
                             Err(err) => {
                                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
@@ -707,6 +720,13 @@ pub(crate) fn spawn_codex_driver(
                                     })
                                     .to_string(),
                                 ));
+                                // Without an answer in time the turn may have
+                                // begun all the same.
+                                let outcome = match err {
+                                    CodexError::RpcTimeout(_) => Ok(()),
+                                    refused => Err(refused.to_string()),
+                                };
+                                tell_taken(taken, outcome);
                             }
                         }
                     }
@@ -851,7 +871,9 @@ pub(crate) fn spawn_acp_driver(
                     break ("ended".to_owned(), false);
                 };
                 match cmd {
-                    BackendControl::SendTurn { text } => {
+                    BackendControl::SendTurn { text, taken } => {
+                        // Its answer comes only when the turn is over.
+                        tell_taken(taken, Ok(()));
                         let c = Arc::clone(&client);
                         let sid = session_id.clone();
                         let tx = msg_tx.clone();
