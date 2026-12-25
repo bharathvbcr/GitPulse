@@ -398,6 +398,27 @@ const press = async (target, key, init = {}) => { target.dispatchEvent(new Keybo
   await typed("");
   check("a complete filter has neither the caption nor the floor", () => !/Filter stopped at its time budget/.test(host.textContent) && !counter().textContent.includes("≥"));
 
+  // --- the keys after the focused row is scrolled out ------------------------
+  const pane = tree().querySelector(".gp-scroll");
+  const activeId = () => tree().getAttribute("aria-activedescendant") ?? "";
+  const focusIsHere = () => tree().contains(document.activeElement);
+  // Keys go to whatever has the focus, as the browser sends them.
+  const pressFocused = key => press(document.activeElement, key);
+  const openRow = async () => { pane.scrollTop = 0; await wait(80); const row = items().find(el => nameOf(el).includes("file-")); row.focus(); row.click(); await wait(80); return row.id; };
+  const clicked = await openRow();
+  check("clicking a row focuses it", () => activeId() === clicked && document.activeElement.id === clicked);
+  let last = clicked, moved = 0;
+  for (let i = 0; i < 70; i++) { await pressFocused("ArrowDown"); if (activeId() !== last) moved++; last = activeId(); }
+  check("ArrowDown goes on past the rows that were drawn when a row was clicked, with the focus still in the tree", () => moved === 70 && focusIsHere() && !document.getElementById(clicked) && Boolean(active()));
+  const again = await openRow();
+  pane.scrollTop = 6000; await wait(120);
+  check("wheeling the clicked row away keeps the focus in the tree, on no other row", () => !document.getElementById(again) && focusIsHere() && document.activeElement.getAttribute("role") !== "treeitem");
+  await pressFocused("ArrowDown");
+  check("and ArrowDown then goes on from the selected row and brings it back", () => activeId() !== again && Boolean(active()) && pane.scrollTop < 5000);
+  await pressFocused("End"); await pressFocused("ArrowUp");
+  check("End and then ArrowUp reach the second to last row", () => activeName() === nameOf(items().at(-2)) && focusIsHere());
+  await pressFocused("Home");
+
   // --- a re-list refreshes in place and a failed one keeps the rows ------------
   const skeleton = () => host.querySelector('[aria-label="Loading content"]');
   const staleBanner = () => host.querySelector('[data-testid="file-tree-stale"]');
