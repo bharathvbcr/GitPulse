@@ -243,10 +243,9 @@ where
     });
 
     let repo_lock = repo_mutation_lock(&repo);
-    let _guard = repo_lock
+    let result = repo_lock
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let result = git_text_network(&repo, &argv.args());
+        .and_then(|_guard| git_text_network(&repo, &argv.args()));
 
     match result {
         Ok(output) => {

@@ -2793,7 +2793,7 @@ impl LandQueueRegistry {
             }
             PublishOutcome::LostCas(msg) => Err(LandError::CasExhausted { message: msg }),
             PublishOutcome::Rejected(msg) => Err(LandError::Rejected { message: msg }),
-            PublishOutcome::Failed(err) => Err(err),
+            PublishOutcome::Failed(err) | PublishOutcome::Unlocked(err) => Err(err),
         }
     }
 
@@ -4128,7 +4128,8 @@ impl LandQueueRegistry {
                     // invalidate downstream slots and fall back cleanly to full bisecting execution.
                     PublishOutcome::LostCas(_)
                     | PublishOutcome::Rejected(_)
-                    | PublishOutcome::Failed(_) => {
+                    | PublishOutcome::Failed(_)
+                    | PublishOutcome::Unlocked(_) => {
                         self.emit_train_transition(
                             &lane.key,
                             &repo,
@@ -4881,6 +4882,7 @@ impl LandQueueRegistry {
                 );
                 drop(ticket_guard);
 
+                let may_split = !matches!(publish, PublishOutcome::Unlocked(_));
                 match publish {
                     PublishOutcome::Applied {
                         checkout_advanced,
@@ -5115,7 +5117,7 @@ impl LandQueueRegistry {
                             );
                         }
                     }
-                    PublishOutcome::Failed(err) => {
+                    PublishOutcome::Failed(err) | PublishOutcome::Unlocked(err) => {
                         #[cfg(feature = "research-speculative-train")]
                         pipeline.abort_and_drain(self, lane);
                         bisect_or_fail_sub_batch(
@@ -5132,7 +5134,7 @@ impl LandQueueRegistry {
                             speculative_hits,
                             train_invalidations,
                             sub.from_hook_rejection,
-                            true,
+                            may_split,
                             &lane_plan_meta,
                             &mut bisection_steps,
                             tree_verify_cache_hits,
@@ -6123,6 +6125,7 @@ impl LandQueueRegistry {
                 batch_route(batch),
             );
 
+            let may_split = !matches!(publish, PublishOutcome::Unlocked(_));
             match publish {
                 PublishOutcome::Applied {
                     checkout_advanced,
@@ -6256,7 +6259,7 @@ impl LandQueueRegistry {
                     }
                     false
                 }
-                PublishOutcome::Failed(err) => {
+                PublishOutcome::Failed(err) | PublishOutcome::Unlocked(err) => {
                     bisect_or_fail_sub_batch(
                         &probe_sub,
                         &attempt.members,
@@ -6271,7 +6274,7 @@ impl LandQueueRegistry {
                         speculative_hits,
                         train_invalidations,
                         from_hook_rejection,
-                        true,
+                        may_split,
                         lane_plan_meta,
                         bisection_steps,
                         tree_verify_cache_hits,
@@ -7010,9 +7013,15 @@ impl LandQueueRegistry {
         }
 
         let repo_lock = repo_mutation_lock(repo);
-        let _guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = match repo_lock.lock() {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = abort_land_intent(repo, &invocation_id);
+                return PublishOutcome::Unlocked(LandError::Failed {
+                    message: err.into_message(),
+                });
+            }
+        };
 
         let actual_tip = match read_target_tip(repo, target_branch) {
             Ok(tip) => tip,
@@ -8607,6 +8616,9 @@ enum PublishOutcome {
     LostCas(String),
     Rejected(String),
     Failed(LandError),
+    /// The repository's mutation lock could not be taken. Nothing in the
+    /// candidate is at fault, so its batch is not split to find a culprit.
+    Unlocked(LandError),
 }
 
 fn lane_key(repo: &Path, target_branch: &str) -> LaneKey {
@@ -13269,6 +13281,39 @@ mod tests {
             !green.success,
             "refs/gitpulse/green/main must NOT advance on failed verification"
         );
+    }
+
+    /// The mutation lock used to panic here, with the land intent left open.
+    #[test]
+    fn a_landing_that_cannot_take_the_mutation_lock_fails_and_can_be_retried() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "blocked", "b.txt", "b\n", &base);
+        // A directory where the lock file belongs cannot be opened for writing.
+        let lock = repo.join(".git").join("gitpulse").join("mutation.lock");
+        std::fs::create_dir_all(&lock).unwrap();
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            passing_scratch_verifier(),
+        ));
+        let request = app_request(repo, "blocked", "main", oid);
+        let refused = registry
+            .submit(request.clone())
+            .expect_err("nothing lands without the lock");
+        assert!(
+            refused
+                .to_string()
+                .contains("cannot open repository mutation lock"),
+            "{refused}"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+
+        std::fs::remove_dir(&lock).unwrap();
+        let landed = registry.submit(request).expect("lands with the lock back");
+        assert!(!landed.already_landed);
+        assert_eq!(git(repo, &["show", "main:b.txt"]), "b");
     }
 
     #[test]

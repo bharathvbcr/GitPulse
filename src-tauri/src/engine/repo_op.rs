@@ -951,9 +951,7 @@ where
 {
     let repo = validate_repo(repo_path)?;
     let lock = worktree_mutation_lock(&repo);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock.lock()?;
 
     // Re-detect under the lock. Detecting outside it and acting inside would
     // let a concurrent abort land first, turning this call into

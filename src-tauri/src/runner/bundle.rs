@@ -21,7 +21,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
 use std::time::Duration;
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -1063,7 +1062,7 @@ pub fn import_into_quarantine(
 ) -> Result<SnapshotReview, LocalBundleError> {
     let repo = validate_repo(repo_text).map_err(LocalBundleError::Command)?;
     let lock = repo_mutation_lock(&repo);
-    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let guard = lock.lock().map_err(LocalBundleError::Command)?;
     let meta = std::fs::symlink_metadata(bundle)
         .map_err(|_| snapshot_refused("Bundle file does not exist."))?;
     if !meta.is_file() || meta.len() > MAX_BUNDLE_BYTES {
@@ -1246,7 +1245,7 @@ pub fn quarantine_accept<V>(
     }
 
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock.lock().map_err(LocalBundleError::Command)?;
     let tip = entry.tip_oid.as_str();
     if entry_in(&repo, id)?.tip_oid != tip {
         return Err(snapshot_refused(
@@ -1337,7 +1336,7 @@ pub fn quarantine_reject(
         ));
     }
     let lock = repo_mutation_lock(&repo);
-    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock.lock().map_err(LocalBundleError::Command)?;
     delete_entry(&repo, &entry)
 }
 
