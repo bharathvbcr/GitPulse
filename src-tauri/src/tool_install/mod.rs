@@ -623,6 +623,18 @@ pub fn install_target(tool: ExternalTool, root: &Path) -> Result<PathBuf, String
     }
 }
 
+/// The packages a Manvi checkout installs. `anthropic-account` pairs a Claude
+/// key with its workspace (`harness::anthropic_account`). `go install` refuses
+/// every package when one is missing, so a checkout from before it was added
+/// installs `manvi` alone.
+fn manvi_packages(target: &Path) -> &'static [&'static str] {
+    if target.join("cmd/anthropic-account").is_dir() {
+        &["./cmd/manvi", "./cmd/anthropic-account"]
+    } else {
+        &["./cmd/manvi"]
+    }
+}
+
 fn documented_command(tool: ExternalTool, target: Option<&Path>) -> String {
     match (tool, target) {
         (ExternalTool::Devmap, Some(path)) => {
@@ -632,9 +644,15 @@ fn documented_command(tool: ExternalTool, target: Option<&Path>) -> String {
             "cargo install --path <DevCouncil>/rust/devmap-cli --locked --force".into()
         }
         (ExternalTool::Manvi, Some(path)) => {
-            format!("go -C {} install ./cmd/manvi", path.display())
+            format!(
+                "go -C {} install {}",
+                path.display(),
+                manvi_packages(path).join(" ")
+            )
         }
-        (ExternalTool::Manvi, None) => "go -C <Manvi>/manvi install ./cmd/manvi".into(),
+        (ExternalTool::Manvi, None) => {
+            "go -C <Manvi>/manvi install ./cmd/manvi ./cmd/anthropic-account".into()
+        }
     }
 }
 
@@ -1960,12 +1978,8 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
                 }
             };
             let mut cmd = Command::new(&go);
-            cmd.args([
-                "-C",
-                &target.display().to_string(),
-                "install",
-                "./cmd/manvi",
-            ]);
+            cmd.args(["-C", &target.display().to_string(), "install"])
+                .args(manvi_packages(&target));
             cmd
         }
     };
@@ -3270,6 +3284,25 @@ mod tests {
     }
 
     #[test]
+    fn a_manvi_checkout_installs_the_account_launcher_when_it_has_one() {
+        let tmp = TempDir::new().unwrap();
+        make_manvi_checkout(tmp.path());
+        let module = tmp.path().join("manvi");
+        let documented = || documented_command(ExternalTool::Manvi, Some(&module));
+
+        // `go install` fails as a whole on a package that is not there.
+        assert_eq!(manvi_packages(&module), ["./cmd/manvi"]);
+        assert!(documented().ends_with(" install ./cmd/manvi"));
+
+        fs::create_dir_all(module.join("cmd/anthropic-account")).unwrap();
+        assert_eq!(
+            manvi_packages(&module),
+            ["./cmd/manvi", "./cmd/anthropic-account"]
+        );
+        assert!(documented().ends_with(" install ./cmd/manvi ./cmd/anthropic-account"));
+    }
+
+    #[test]
     fn ladder_omits_remote_source_build_rung_and_points_to_local_checkout() {
         for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
             let ladder = assess_ladder_for_status(tool);
@@ -3625,6 +3658,7 @@ mod tests {
                 .unwrap()
                 .success());
             std::fs::create_dir_all(repo.join("manvi/cmd/manvi")).unwrap();
+            std::fs::create_dir_all(repo.join("manvi/cmd/anthropic-account")).unwrap();
             std::fs::write(repo.join("manvi/go.mod"), "module fixture\n").unwrap();
             let checkout = if nested {
                 repo.join("manvi")
@@ -3642,7 +3676,11 @@ mod tests {
             let bin = root.path().join("bin");
             std::fs::create_dir(&bin).unwrap();
             let go = bin.join("go");
-            std::fs::write(&go, "#!/bin/sh\nprintf ran > \"$0.marker\"\nexit 7\n").unwrap();
+            std::fs::write(
+                &go,
+                "#!/bin/sh\nprintf '%s ' \"$@\" > \"$0.marker\"\nexit 7\n",
+            )
+            .unwrap();
             std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o700)).unwrap();
             let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
                 std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
@@ -3683,6 +3721,11 @@ mod tests {
             assert!(
                 bin.join("go.marker").exists(),
                 "approved installer did not start"
+            );
+            let args = std::fs::read_to_string(bin.join("go.marker")).unwrap();
+            assert!(
+                args.ends_with(" install ./cmd/manvi ./cmd/anthropic-account "),
+                "{args}"
             );
             assert_eq!(admitted.exit_code, Some(7));
         }

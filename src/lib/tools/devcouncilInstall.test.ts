@@ -186,7 +186,7 @@ describe("buildManviInstallCommand", () => {
   it("installs manvi from a local checkout on Unix", () => {
     const got = buildManviInstallCommand({ sourceCheckout: "/Users/me/Manvi" });
     expect(got.runnable).toBe(true);
-    expect(got.command).toBe("go -C '/Users/me/Manvi/manvi' install ./cmd/manvi");
+    expect(got.command).toBe("go -C '/Users/me/Manvi/manvi' install ./cmd/manvi ./cmd/anthropic-account...");
   });
 
   it("installs manvi from a local checkout on Windows", () => {
@@ -195,7 +195,7 @@ describe("buildManviInstallCommand", () => {
       windows: true,
     });
     expect(got.runnable).toBe(true);
-    expect(got.command).toBe("go -C 'C:\\Users\\me\\Manvi\\manvi' install ./cmd/manvi");
+    expect(got.command).toBe("go -C 'C:\\Users\\me\\Manvi\\manvi' install ./cmd/manvi ./cmd/anthropic-account...");
   });
 
   it("falls back to go install at the pinned revision when no checkout exists", () => {
@@ -210,20 +210,21 @@ describe("buildManviInstallCommand", () => {
     const quoted = buildManviInstallCommand({ sourceCheckout: "/Users/o'brien/Manvi" });
     expect(quoted.runnable).toBe(true);
     expect(quoted.command).toContain("/Users/o'\\''brien/Manvi/manvi");
-    expect(quoted.argv).toEqual(["go", "-C", "/Users/o'brien/Manvi/manvi", "install", "./cmd/manvi"]);
+    expect(quoted.argv).toEqual(["go", "-C", "/Users/o'brien/Manvi/manvi", "install", "./cmd/manvi", "./cmd/anthropic-account..."]);
 
     const winQuoted = buildManviInstallCommand({
       sourceCheckout: "C:\\Users\\O'Brien\\Manvi",
       windows: true,
     });
     expect(winQuoted.runnable).toBe(true);
-    expect(winQuoted.command).toBe("go -C 'C:\\Users\\O''Brien\\Manvi\\manvi' install ./cmd/manvi");
+    expect(winQuoted.command).toBe("go -C 'C:\\Users\\O''Brien\\Manvi\\manvi' install ./cmd/manvi ./cmd/anthropic-account...");
     expect(winQuoted.argv).toEqual([
       "go",
       "-C",
       "C:\\Users\\O'Brien\\Manvi\\manvi",
       "install",
       "./cmd/manvi",
+      "./cmd/anthropic-account...",
     ]);
 
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\nbad" }).runnable).toBe(false);

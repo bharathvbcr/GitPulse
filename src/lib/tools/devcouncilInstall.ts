@@ -22,6 +22,14 @@ export const PUBLIC_MANVI_GIT = "https://github.com/bharathvbcr/Manvi.git";
 export const MANVI_GO_INSTALL =
   `go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@${manvi_rev}`;
 
+/**
+ * What a Manvi checkout installs: `manvi`, and the launcher that pairs a Claude
+ * key with its workspace. `go install` refuses every package when a plain path
+ * is missing, but only warns when a `...` pattern matches nothing, so a checkout
+ * from before the launcher still installs `manvi`.
+ */
+const MANVI_PACKAGES = ["./cmd/manvi", "./cmd/anthropic-account..."];
+
 /** Wall-clock budget matching the in-app install deadline (20 minutes). */
 export const INSTALL_TIMEOUT_SECS = 1200;
 
@@ -369,8 +377,8 @@ export function buildManviInstallCommand(input: ManviInstallCommandInput): Insta
     const moduleDir = windows ? joinWin(checkout, "manvi") : joinUnix(checkout, "manvi");
     const quoted = windows ? quoteWin(moduleDir) : quoteUnix(moduleDir);
     return {
-      command: `go -C ${quoted} install ./cmd/manvi`,
-      argv: ["go", "-C", moduleDir, "install", "./cmd/manvi"],
+      command: `go -C ${quoted} install ${MANVI_PACKAGES.join(" ")}`,
+      argv: ["go", "-C", moduleDir, "install", ...MANVI_PACKAGES],
       label: "Install Manvi from local checkout",
       timeoutSecs,
       runnable: true,
