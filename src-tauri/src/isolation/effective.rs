@@ -102,20 +102,27 @@ pub(crate) fn managed_dirs_for(file: &str) -> Vec<PathBuf> {
     dirs.retain(|dir| {
         let path = dir.join(file);
         let passed_over = is_a_users_file(&path);
-        // Asked on every settings read, so said once.
-        static SAID: std::sync::Once = std::sync::Once::new();
-        if passed_over {
-            SAID.call_once(|| {
-                log::warn!(
-                    target: "enterprise_policy",
-                    "ignoring '{}': it does not belong to an administrator",
-                    path.display()
-                );
-            });
+        if passed_over && first_mention(&path) {
+            log::warn!(
+                target: "enterprise_policy",
+                "ignoring '{}': it does not belong to an administrator",
+                path.display()
+            );
         }
         !passed_over
     });
     dirs
+}
+
+/// Whether `path` is named here for the first time. The managed files are asked
+/// about on every settings read, so each ignored one is logged once.
+fn first_mention(path: &Path) -> bool {
+    static MENTIONED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    MENTIONED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path.to_path_buf())
 }
 
 #[cfg(windows)]
@@ -348,6 +355,18 @@ pub fn effective_isolation_policy() -> Result<IsolationPolicy, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One ignored managed file does not hide the warning about another.
+    #[test]
+    fn each_ignored_file_is_mentioned_once() {
+        let dir = Path::new("each_ignored_file_is_mentioned_once");
+        let floor = dir.join(ENTERPRISE_FLOOR_FILE);
+        let policy = dir.join("policy.json");
+        assert!(first_mention(&policy));
+        assert!(!first_mention(&policy));
+        assert!(first_mention(&floor));
+        assert!(!first_mention(&floor));
+    }
 
     /// The managed directories are an argument of the core: a floor bundle in
     /// one given is read (and fails closed when it does not verify), and the
