@@ -7617,10 +7617,7 @@ pub(crate) mod tests {
         };
         let pressed = inject_governor(GovernorInput::test_pressure(Level::Critical));
         let refusal = open_shell().unwrap_err();
-        assert!(
-            refusal.contains("Agent launch refused (pty_spawn)"),
-            "{refusal}"
-        );
+        assert!(refusal.contains("Agent launch refused (pty_spawn)"));
         drop(pressed);
 
         let _calm = inject_governor(GovernorInput::test_pressure(Level::Normal));
