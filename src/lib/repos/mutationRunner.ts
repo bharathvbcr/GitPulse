@@ -52,6 +52,7 @@ export const REFETCH_SELECTION_KINDS = new Set([
   "stage-patch",
   "unstage-patch",
   "discard",
+  "undo-discard",
   "restore",
   "commit",
 ]);

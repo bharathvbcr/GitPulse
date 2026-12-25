@@ -5014,6 +5014,77 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// The file operation [`Self::add_to_gitignore`] will perform.
+    pub fn gitignore_file_op(repo_path: &str) -> Result<&'static str, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        Ok(
+            if std::fs::symlink_metadata(repo.join(".gitignore")).is_ok() {
+                "modify"
+            } else {
+                "create"
+            },
+        )
+    }
+
+    /// Adds `pattern` as the last line of the `.gitignore` at the root of the
+    /// checkout, making the file if there is none. Every other byte stays, and
+    /// the file's own line ending is used. `false` when the line is there
+    /// already, and nothing was written.
+    ///
+    /// The pattern is one ignore rule as Git reads it: a comment, a rule that
+    /// un-ignores and anything longer than one line are refused.
+    pub fn add_to_gitignore(repo_path: &str, pattern: &str) -> Result<bool, CommandError> {
+        if pattern.chars().any(char::is_control) {
+            return Err("An ignore rule is one line of plain text".into());
+        }
+        if pattern.trim_matches(['/', ' ']).is_empty() || pattern.starts_with(['#', '!']) {
+            return Err(format!("Not a rule that ignores a file: {pattern:?}").into());
+        }
+        if pattern.len() > 4096 {
+            return Err("The ignore rule is longer than 4096 bytes".into());
+        }
+        let repo = validate_repo(repo_path)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dest = crate::engine::git_cli::sandbox_join_write_entry(&repo, ".gitignore")?;
+        // Git does not follow a linked `.gitignore`.
+        if std::fs::symlink_metadata(&dest).is_ok_and(|meta| !meta.is_file()) {
+            return Err(".gitignore is not an ordinary file, so nothing was added to it".into());
+        }
+        let mut present = false;
+        let written =
+            crate::diff::write_regular_expecting(&dest, crate::diff::Expect::Any, |existing| {
+                let mut bytes = existing.unwrap_or_default().to_vec();
+                present = bytes
+                    .split(|byte| *byte == b'\n')
+                    .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == pattern.as_bytes());
+                if present {
+                    return Err("already there".to_string());
+                }
+                let ending: &[u8] = if bytes.windows(2).any(|two| two == b"\r\n") {
+                    b"\r\n"
+                } else {
+                    b"\n"
+                };
+                if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                    bytes.extend_from_slice(ending);
+                }
+                bytes.extend_from_slice(pattern.as_bytes());
+                bytes.extend_from_slice(ending);
+                Ok(bytes)
+            });
+        if present {
+            return Ok(false);
+        }
+        written.map(|_| true).map_err(|failure| {
+            crate::engine::git_cli::FileWriteError::from_failure(failure, ".gitignore", None)
+                .to_string()
+                .into()
+        })
+    }
+
     /// Arguments after `git` for a push. The command gate judges this exact
     /// argv; [`Self::push_planned`] executes it, so a missing upstream cannot
     /// be judged as a bare `git push` and then run as `git push -u …`.
@@ -10548,6 +10619,60 @@ mod tests {
         assert!(
             !dir.path().join("fresh.txt").exists(),
             "untracked file should be gone"
+        );
+    }
+
+    #[test]
+    fn a_gitignore_rule_is_added_once_and_every_other_byte_stays() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let file = dir.path().join(".gitignore");
+        let add = |pattern: &str| GitWriter::add_to_gitignore(root, pattern);
+
+        assert_eq!(GitWriter::gitignore_file_op(root).unwrap(), "create");
+        assert!(add("/a [1].txt").unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), b"/a [1].txt\n");
+        assert_eq!(GitWriter::gitignore_file_op(root).unwrap(), "modify");
+        assert!(!add("/a [1].txt").unwrap());
+
+        // No newline at the end, CRLF, and a byte that is not UTF-8.
+        std::fs::write(&file, b"# \xff\r\n*.log\r\n/dist/").unwrap();
+        assert!(!add("*.log").unwrap());
+        assert!(!add("/dist/").unwrap());
+        assert!(add("*.tmp").unwrap());
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"# \xff\r\n*.log\r\n/dist/\r\n*.tmp\r\n"
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_one_ignore_rule_is_refused() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let long = "a".repeat(4097);
+        for pattern in [
+            "", "  ", "/", "# note", "!keep", "a\nb", "a\rb", "a\0b", &long,
+        ] {
+            assert!(
+                GitWriter::add_to_gitignore(root, pattern).is_err(),
+                "{pattern:?}"
+            );
+        }
+        assert!(!dir.path().join(".gitignore").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_gitignore_is_left_as_it_is() {
+        let dir = init_repo_with_commit();
+        std::fs::write(dir.path().join("rules"), "*.log\n").unwrap();
+        std::os::unix::fs::symlink("rules", dir.path().join(".gitignore")).unwrap();
+        let root = dir.path().to_str().unwrap();
+        assert!(GitWriter::add_to_gitignore(root, "*.tmp").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("rules")).unwrap(),
+            "*.log\n"
         );
     }
 

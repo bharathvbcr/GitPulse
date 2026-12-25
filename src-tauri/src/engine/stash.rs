@@ -586,11 +586,27 @@ fn drop_once(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
     })
 }
 
+/// Refuses a `git stash push` of `chosen` where [`refuse_symbolic_list`],
+/// [`changed_places`] and [`refuse_filtered_loss`] do and, for the whole working
+/// tree, where [`refuse_marked_edits`] does. Writes nothing.
+pub(crate) fn refuse_push(
+    repo: &Path,
+    chosen: &[String],
+    untracked: bool,
+) -> Result<(), CommandError> {
+    refuse_symbolic_list(repo)?;
+    changed_places(repo, chosen)?;
+    // A selection leaves a marked file alone.
+    if chosen.is_empty() {
+        refuse_marked_edits(repo, "Stash a selection, or clear the mark")?;
+    }
+    changed_paths(repo, chosen, untracked)
+        .and_then(|paths| refuse_filtered_loss(repo, &paths, Kept::Disk))
+}
+
 /// Runs a `git stash push`, given without `git`, with the paths it chooses
 /// (none for the whole working tree) and the message it carries. Refuses first,
-/// for every caller, where [`refuse_symbolic_list`], [`changed_places`] and
-/// [`refuse_filtered_loss`] do and, for the whole working tree, where
-/// [`refuse_marked_edits`] does.
+/// for every caller, where [`refuse_push`] does.
 /// Returns what Git printed and the entry it made.
 ///
 /// `git stash push` can save the entry, take the changes out of the files and
@@ -601,16 +617,7 @@ pub(crate) fn push(
     chosen: &[String],
     message: Option<&str>,
 ) -> Result<(String, Made), PushError> {
-    refuse_symbolic_list(repo).map_err(PushError::Refused)?;
-    changed_places(repo, chosen).map_err(PushError::Refused)?;
-    // A selection leaves a marked file alone.
-    if chosen.is_empty() {
-        refuse_marked_edits(repo, "Stash a selection, or clear the mark")
-            .map_err(PushError::Refused)?;
-    }
-    changed_paths(repo, chosen, args.contains(&"-u"))
-        .and_then(|paths| refuse_filtered_loss(repo, &paths, Kept::Disk))
-        .map_err(PushError::Refused)?;
+    refuse_push(repo, chosen, args.contains(&"-u")).map_err(PushError::Refused)?;
     let before = before(repo).map_err(PushError::NothingSaved)?;
     against_the_list(repo, &before, message, stash_once(repo, args))
 }

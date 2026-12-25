@@ -21,6 +21,7 @@
     "core:window:allow-available-monitors",
     "opener:allow-open-url",
     "opener:allow-default-urls",
+    "allow-cmd-add-to-gitignore",
     "allow-cmd-add-worktree",
     "allow-cmd-agent-connect-apply",
     "allow-cmd-agent-connect-plan",

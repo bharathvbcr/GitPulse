@@ -42,6 +42,7 @@ export const loadCoAuthorsPopover: MountLoader = () => import("./CoAuthorsPopove
 export const loadHarnessBadge: MountLoader = () => import("./HarnessBadge.svelte");
 export const loadAgentCommitMenu: MountLoader = () => import("./AgentCommitMenu.svelte");
 export const loadCommitComposer: MountLoader = () => import("./CommitComposer.svelte");
+export const loadSidebarFileMenu: MountLoader = () => import("./SidebarFileMenu.svelte");
 export const loadMaviBridge: MountLoader = () => import("./mavi/MaviBridge.svelte");
 
 /**

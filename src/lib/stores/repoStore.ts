@@ -47,7 +47,7 @@ import { autoInit } from "../codeintel/autoInit";
 import { liveIndex } from "../codeintel/liveIndex";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
-import { type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
+import { parseStashList, type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
 import type { MergeMode } from "../branches/mergeSelection";
 import type { StashBackups, StashesBroughtBack, StashesCleared } from "../repos/stashBackup";
 import type { MovedByHand, Relocation } from "../worktrees/relocate";
@@ -824,6 +824,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return repoFacts().map(toWipInput);
   }
 
+  /** The entry's place in the list as it is now, not as it was last hydrated. */
+  async function findStashEntry(path: string, oid: string): Promise<StashEntry | undefined> {
+    const list = parseStashList(await invokeFn<unknown>("cmd_stash_list", { repoPath: path }));
+    return list.entries.find((entry) => entry.oid === oid);
+  }
+
   async function runStageBatch(kind: IndexAction): Promise<MutationOutcome> {
     const session = activeSession();
     if (!session) return { ok: false, error: "No active repository" };
@@ -951,11 +957,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
         { target, ...WORKTREE_ONLY },
       ),
-    /** What discarding the target checkout's unstaged changes would take. */
-    previewDiscard: async (newOnly: boolean, target: MutationTarget): Promise<DiscardPlan> => {
+    /** What discarding the target checkout's unstaged changes, or only `filePath`, would take. */
+    previewDiscard: async (
+      newOnly: boolean,
+      target: MutationTarget,
+      filePath?: string,
+    ): Promise<DiscardPlan> => {
       const session = resolveTarget(target);
       if (!session) throw new Error(REPOSITORY_CHANGED);
-      return invokeFn<DiscardPlan>("cmd_preview_discard", { repoPath: session.path, newOnly });
+      return invokeFn<DiscardPlan>("cmd_preview_discard", {
+        repoPath: session.path,
+        newOnly,
+        ...(filePath === undefined ? {} : { filePath }),
+      });
     },
     /**
      * Discards exactly the files of a preview, into one stash entry. The whole
@@ -971,6 +985,40 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             files: shown.map(({ path, token }) => ({ path, token })),
           }),
         { target },
+      ),
+    /** Pops the stash entry a discard made, wherever it stands in the list by now. */
+    undoDiscard: async (stashOid: string, target: MutationTarget): Promise<MutationOutcome> => {
+      const session = resolveTarget(target);
+      if (!session) return { ok: false, error: REPOSITORY_CHANGED, refused: true, surfaced: false };
+      let entry: StashEntry | undefined;
+      try {
+        entry = await findStashEntry(session.path, stashOid);
+      } catch (err) {
+        return { ok: false, error: formatErrorRaw(err), surfaced: false };
+      }
+      if (!entry) {
+        return {
+          ok: false,
+          error: "The stash entry of this discard is no longer in the Stash list.",
+          surfaced: false,
+        };
+      }
+      const { index, oid, selector } = entry;
+      return runMutating(
+        "undo-discard",
+        selector,
+        (path) =>
+          invokeFn("cmd_stash_action", { repoPath: path, action: "pop", index, expectedOid: oid }),
+        { target },
+      );
+    },
+    /** Adds one rule to the checkout's `.gitignore`; the output is false when it was there. */
+    addToGitignore: async (pattern: string, target?: MutationTarget | null) =>
+      runMutating<boolean>(
+        "gitignore",
+        pattern,
+        (path) => invokeFn("cmd_add_to_gitignore", { repoPath: path, pattern }),
+        { target, ...WORKTREE_ONLY },
       ),
     restoreFileFromCommit: async (
       commitId: string,

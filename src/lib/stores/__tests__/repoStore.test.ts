@@ -5239,6 +5239,7 @@ describe("repoStore mutation targets", () => {
         calls.push({ cmd: "cmd_preview_clean_untracked", repoPath: String(args?.repoPath) });
         return ["u1.txt", "u2.txt"] as never;
       },
+      cmd_add_to_gitignore: track("cmd_add_to_gitignore"),
       cmd_restore_file_from_commit: track("cmd_restore_file_from_commit"),
       cmd_reset: track("cmd_reset"),
       cmd_delete_branch: track("cmd_delete_branch"),
@@ -5257,6 +5258,54 @@ describe("repoStore mutation targets", () => {
     await store.openRepo("/r/b");
     return { a, b: store.captureTarget()! };
   }
+
+  it("undoDiscard pops the discard's own entry wherever it stands, in the repository it was made in", async () => {
+    const actions: unknown[] = [];
+    const { store } = recording({
+      cmd_stash_list: async () =>
+        ({
+          entries: ["aaaa1111", "bbbb2222"].map((oid, index) => ({
+            index,
+            oid,
+            selector: `stash@{${index}}`,
+            subject: "",
+            message: "",
+            branch: null,
+            timestamp: 0,
+          })),
+          truncated: false,
+        }) as never,
+      cmd_stash_action: async (_cmd, args) => {
+        actions.push(args);
+        return "" as never;
+      },
+    });
+    const { a } = await openAB(store);
+    expect((await store.undoDiscard("bbbb2222", a)).ok).toBe(true);
+    expect(actions).toEqual([{ repoPath: "/r/a", action: "pop", index: 1, expectedOid: "bbbb2222" }]);
+
+    const gone = await store.undoDiscard("cccc3333", a);
+    expect(gone.ok).toBe(false);
+    expect(gone.error).toContain("no longer in the Stash list");
+    expect(actions).toHaveLength(1);
+  });
+
+  it("previewDiscard names a path only when one was asked about", async () => {
+    const asked: unknown[] = [];
+    const { store } = recording({
+      cmd_preview_discard: async (_cmd, args) => {
+        asked.push(args);
+        return { checkout: "/r/a", files: [], left: [] } as never;
+      },
+    });
+    const { a } = await openAB(store);
+    await store.previewDiscard(false, a);
+    await store.previewDiscard(false, a, "f.txt");
+    expect(asked).toEqual([
+      { repoPath: "/r/a", newOnly: false },
+      { repoPath: "/r/a", newOnly: false, filePath: "f.txt" },
+    ]);
+  });
 
   it("captureTarget names the active tab and is null with none open", async () => {
     const { store } = recording();
@@ -5316,6 +5365,7 @@ describe("repoStore mutation targets", () => {
       (s: Mutating, t: never) => s.discardChangesBatch([{ path: "f1", kind: "new", token: "1" }], t),
       "cmd_discard_changes_batch",
     ],
+    ["addToGitignore", (s: Mutating, t: never) => s.addToGitignore("/f", t), "cmd_add_to_gitignore"],
     [
       "restoreFileFromCommit",
       (s: Mutating, t: never) => s.restoreFileFromCommit("a".repeat(40), "f", false, t),

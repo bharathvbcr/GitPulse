@@ -31,6 +31,7 @@
     "allow-cmd-updater-readiness",
     "allow-cmd-updater-apply",
     "allow-cmd-updater-rollback",
+    "allow-cmd-add-to-gitignore",
     "allow-cmd-add-worktree",
     "allow-cmd-agent-connect-apply",
     "allow-cmd-agent-connect-plan",

@@ -60,11 +60,11 @@
   import VirtualList from "./VirtualList.svelte";
   import LazyMount from "./LazyMount.svelte";
   import LazyView from "./LazyView.svelte";
-  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadWorktreesPanel } from "./lazyLoaders";
+  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadSidebarFileMenu, loadWorktreesPanel } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
-  import { hasUnstagedChanges, statusForSide, summarizeStatuses, understatedTotalTitle, uniqueRowKeys } from "../files/fileStatus";
+  import { hasUnstagedChanges, isUntrackedStatusCode, statusForSide, summarizeStatuses, understatedTotalTitle, uniqueRowKeys } from "../files/fileStatus";
   import {
     layoutStore,
     loadSections,
@@ -405,6 +405,7 @@
       fileFilter = "";
       stagedScroll = 0;
       unstagedScroll = 0;
+      fileMenu = null;
       if (bodyScroller) bodyScroller.scrollTop = 0;
     },
   );
@@ -465,6 +466,50 @@
 
   function pathClass(conflicted: boolean): string {
     return conflicted ? "text-warn font-semibold" : "text-textPrimary";
+  }
+
+  /* --- Menu of a changed file ----------------------------------------------- */
+
+  let fileMenu = $state<{
+    path: string;
+    staged: boolean;
+    untracked: boolean;
+    x: number;
+    y: number;
+    opener: HTMLElement;
+  } | null>(null);
+
+  function openFileMenu(
+    file: { path: string; status_code: string },
+    staged: boolean,
+    event: MouseEvent & { currentTarget: HTMLElement },
+  ) {
+    event.preventDefault();
+    const opener = event.currentTarget;
+    // The keyboard's own request can come without a pointer position.
+    const box = opener.getBoundingClientRect();
+    const pointed = event.clientX !== 0 || event.clientY !== 0;
+    fileMenu = {
+      path: file.path,
+      staged,
+      untracked: isUntrackedStatusCode(file.status_code),
+      x: pointed ? event.clientX : box.left,
+      y: pointed ? event.clientY : box.bottom,
+      opener,
+    };
+  }
+
+  /** The menu key and Shift+F10, which not every webview turns into `contextmenu`. */
+  function fileMenuKey(event: KeyboardEvent & { currentTarget: HTMLElement }) {
+    if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    event.preventDefault();
+    event.currentTarget.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+  }
+
+  function closeFileMenu(restoreFocus = false) {
+    const opener = fileMenu?.opener;
+    fileMenu = null;
+    if (restoreFocus && opener?.isConnected) opener.focus();
   }
 
   /* --- Drag-to-resize (Pointer Events + capture) ---------------------------- */
@@ -877,6 +922,8 @@
                           ondragend={endSidebarFileDrag}
                           class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
                           onclick={() => repoStore.selectFileDiff(f.path, true)}
+                          oncontextmenu={(e) => openFileMenu(f, true, e)}
+                          onkeydown={fileMenuKey}
                           title={f.path}
                         >
                           {#if parts.dir}
@@ -969,6 +1016,8 @@
                           ondragend={endSidebarFileDrag}
                           class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
                           onclick={() => repoStore.selectFileDiff(f.path, false)}
+                          oncontextmenu={(e) => openFileMenu(f, false, e)}
+                          onkeydown={fileMenuKey}
                           title={f.path}
                         >
                           {#if parts.dir}
@@ -1262,4 +1311,19 @@
       {@render rail()}
     {/if}
   </aside>
+{/if}
+
+{#if fileMenu}
+  <LazyMount
+    load={loadSidebarFileMenu}
+    name="File menu"
+    props={{
+      path: fileMenu.path,
+      staged: fileMenu.staged,
+      untracked: fileMenu.untracked,
+      x: fileMenu.x,
+      y: fileMenu.y,
+      onClose: closeFileMenu,
+    }}
+  />
 {/if}

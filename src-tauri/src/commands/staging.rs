@@ -237,15 +237,20 @@ pub async fn cmd_discard_changes(
 }
 
 /// Lists what discarding this checkout's unstaged changes would take, for the
-/// person to confirm. With `new_only`, only the files that are not in Git.
+/// person to confirm. With `new_only`, only the files that are not in Git. With
+/// `file_path`, only that path, and why when Git cannot save it first.
 #[tauri::command(async)]
 pub async fn cmd_preview_discard(
     repo_path: String,
     new_only: bool,
+    file_path: Option<String>,
 ) -> Result<discard::DiscardPlan, IpcError> {
     off_thread(move || {
         crate::engine::process::mark_user_action(&repo_path);
-        discard::plan(&repo_path, new_only)
+        match file_path {
+            Some(path) => discard::plan_path(&repo_path, &path),
+            None => discard::plan(&repo_path, new_only),
+        }
     })
     .await
 }
@@ -269,6 +274,22 @@ pub async fn cmd_discard_changes_batch(
             .into_iter()
             .reduce(strictest_verdict)
             .ok_or("No files were evaluated")?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Adds one rule to the `.gitignore` at the root of the checkout. The output is
+/// false when the rule was already there and nothing was written.
+#[tauri::command(async)]
+pub async fn cmd_add_to_gitignore(
+    repo_path: String,
+    pattern: String,
+) -> Result<Guarded<bool>, IpcError> {
+    off_thread(move || {
+        let op = GitWriter::gitignore_file_op(&repo_path)?;
+        let policy = guard_file(&repo_path, ".gitignore", op)?;
+        let output = GitWriter::add_to_gitignore(&repo_path, &pattern)?;
         Ok(Guarded { policy, output })
     })
     .await

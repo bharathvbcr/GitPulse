@@ -423,6 +423,7 @@
   import { askConfirm } from "../stores/modalStore";
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
+  import { runFileDiscard } from "../files/discardFlow";
   import { observeResize } from "../dom/observeResize";
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
@@ -1758,15 +1759,7 @@
   async function discardSelectedFile() {
     const path = $repoStore.selectedFilePath;
     if (!path || stagingBlocked) return;
-    const target = repoStore.captureTarget();
-    const confirmed = await askConfirm({
-      title: "Discard changes",
-      message: `Discard all uncommitted changes to ${path}? This cannot be undone.`,
-      confirmLabel: "Discard changes",
-    });
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChanges(path, target);
-    reportFailure(outcome, "Couldn't discard the changes");
+    await runFileDiscard({ store: repoStore, ask: askConfirm, say: toastStore.add, path });
   }
 
   function runDiffKeyAction(action: string): boolean {
@@ -2826,6 +2819,18 @@
       {/if}
 
       {#if isWorkingTreeFile}
+        {#if !isStaged && !stagingBlocked}
+          <button
+            type="button"
+            onclick={() => void discardSelectedFile()}
+            class="gp-btn text-danger"
+            data-size="sm"
+            title="Discard every unstaged change to this file"
+          >
+            <Trash2 size={13} />
+            <span>Discard file</span>
+          </button>
+        {/if}
         <button
           onclick={() => void toggleSelectedFileStaged()}
           class="gp-btn"

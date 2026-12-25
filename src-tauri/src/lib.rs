@@ -1124,6 +1124,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_discard_changes,
             cmd_preview_discard,
             cmd_discard_changes_batch,
+            cmd_add_to_gitignore,
             cmd_restore_file_from_commit,
             cmd_github_context,
             cmd_github_runs,

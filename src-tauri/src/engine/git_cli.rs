@@ -690,7 +690,7 @@ impl FileWriteError {
         }
     }
 
-    fn from_failure(failure: WriteFailure, path: &str, expected: Option<&str>) -> Self {
+    pub(crate) fn from_failure(failure: WriteFailure, path: &str, expected: Option<&str>) -> Self {
         match failure {
             WriteFailure::AlreadyExists => Self::AlreadyExists {
                 message: format!("'{path}' already exists"),
