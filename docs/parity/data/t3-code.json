@@ -1,0 +1,548 @@
+{
+  "schema": 1,
+  "id": "t3-code",
+  "name": "T3 Code",
+  "version": "0.1.17 (npm latest, 19 December 2026)",
+  "checked": "2026-12-25",
+  "sources": {
+    "readme": {
+      "kind": "web",
+      "title": "T3 Code README",
+      "url": "https://raw.githubusercontent.com/pingdotgg/t3code/main/README.md",
+      "checked": "2026-12-25"
+    },
+    "licence": {
+      "kind": "web",
+      "title": "T3 Code LICENSE",
+      "url": "https://raw.githubusercontent.com/pingdotgg/t3code/main/LICENSE",
+      "checked": "2026-12-25"
+    },
+    "keys": {
+      "kind": "web",
+      "title": "T3 Code default keybindings (source)",
+      "url": "https://raw.githubusercontent.com/pingdotgg/t3code/main/packages/shared/src/keybindings.ts",
+      "checked": "2026-12-25"
+    },
+    "sidebar": {
+      "kind": "web",
+      "title": "Working with threads (T3 Code docs)",
+      "url": "https://t3.codes/docs/thread-sidebar.md",
+      "checked": "2026-12-25"
+    },
+    "project": {
+      "kind": "web",
+      "title": "Project settings (T3 Code docs)",
+      "url": "https://t3.codes/docs/project-settings.md",
+      "checked": "2026-12-25"
+    },
+    "sc": {
+      "kind": "web",
+      "title": "Source control (T3 Code docs)",
+      "url": "https://t3.codes/docs/source-control.md",
+      "checked": "2026-12-25"
+    },
+    "multirepo": {
+      "kind": "web",
+      "title": "Projects with several repositories (T3 Code docs)",
+      "url": "https://t3.codes/docs/multi-repo-projects.md",
+      "checked": "2026-12-25"
+    },
+    "subagents": {
+      "kind": "web",
+      "title": "Subagents (T3 Code docs)",
+      "url": "https://t3.codes/docs/subagents.md",
+      "checked": "2026-12-25"
+    },
+    "outside": {
+      "kind": "web",
+      "title": "Outside agents (T3 Code docs)",
+      "url": "https://t3.codes/docs/outside-agents.md",
+      "checked": "2026-12-25"
+    },
+    "faq": {
+      "kind": "web",
+      "title": "FAQ (T3 Code docs)",
+      "url": "https://t3.codes/docs/faq.md",
+      "checked": "2026-12-25"
+    },
+    "activity": {
+      "kind": "web",
+      "title": "Activity log (T3 Code docs)",
+      "url": "https://t3.codes/docs/activity-log.md",
+      "checked": "2026-12-25"
+    },
+    "perms": {
+      "kind": "web",
+      "title": "Permission modes (T3 Code docs)",
+      "url": "https://t3.codes/docs/permission-modes.md",
+      "checked": "2026-12-25"
+    },
+    "composer": {
+      "kind": "web",
+      "title": "Composer (T3 Code docs)",
+      "url": "https://t3.codes/docs/composer.md",
+      "checked": "2026-12-25"
+    },
+    "updating": {
+      "kind": "web",
+      "title": "Updating (T3 Code docs)",
+      "url": "https://t3.codes/docs/updating.md",
+      "checked": "2026-12-25"
+    },
+    "diffs": {
+      "kind": "web",
+      "title": "Diffs (T3 Code docs)",
+      "url": "https://t3.codes/docs/diffs.md",
+      "checked": "2026-12-25"
+    },
+    "terminal": {
+      "kind": "web",
+      "title": "Terminal (T3 Code docs)",
+      "url": "https://t3.codes/docs/terminal.md",
+      "checked": "2026-12-25"
+    },
+    "browser": {
+      "kind": "web",
+      "title": "Browser (T3 Code docs)",
+      "url": "https://t3.codes/docs/browser.md",
+      "checked": "2026-12-25"
+    },
+    "keybindings": {
+      "kind": "web",
+      "title": "Keybindings (T3 Code docs)",
+      "url": "https://t3.codes/docs/keybindings.md",
+      "checked": "2026-12-25"
+    },
+    "welcome": {
+      "kind": "web",
+      "title": "Welcome page (T3 Code docs)",
+      "url": "https://t3.codes/docs/welcome-page.md",
+      "checked": "2026-12-25"
+    },
+    "telemetry": {
+      "kind": "web",
+      "title": "Product usage data and diagnostics (T3 Code docs)",
+      "url": "https://t3.codes/docs/telemetry.md",
+      "checked": "2026-12-25"
+    },
+    "palette": {
+      "kind": "web",
+      "title": "T3 Code source: command palette actions",
+      "url": "https://raw.githubusercontent.com/pingdotgg/t3code/main/apps/web/src/components/CommandPalette.tsx",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "unverified"
+    },
+    "git.interactive_rebase": {
+      "status": "unverified"
+    },
+    "git.conflict_editor": {
+      "status": "unverified",
+      "note": "The docs describe keeping both texts when an agent and a user edit one file, not resolving Git merge conflicts."
+    },
+    "git.undo": {
+      "status": "unverified",
+      "note": "The documented undo covers sidebar actions such as archive, not Git operations."
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "A thread can start in its own worktree and branch, and automatic cleanup can remove old worktrees.",
+      "quote": "when a task needs its own Git branch and working directory",
+      "sources": [
+        "sidebar",
+        "project"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "yes",
+      "note": "The Pull requests page shows stack layers and can rebase a stack on the host.",
+      "quote": "The Pull requests page displays stack layer positions and navigation",
+      "sources": [
+        "sc"
+      ]
+    },
+    "git.blame_history": {
+      "status": "unverified"
+    },
+    "git.submodules_lfs": {
+      "status": "partial",
+      "note": "Submodules are checked out and shown as their own repositories; LFS files are only described when moving a thread.",
+      "quote": "Checked out automatically when creating a worktree",
+      "sources": [
+        "multirepo"
+      ]
+    },
+    "graph.lanes": {
+      "status": "unverified",
+      "note": "The docs describe a list of commits in the diff view, not a drawn graph."
+    },
+    "graph.search": {
+      "status": "unverified"
+    },
+    "graph.actions": {
+      "status": "unverified"
+    },
+    "graph.compare": {
+      "status": "unverified"
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "Pull requests are opened from the Git actions of a thread.",
+      "quote": "Commit, push, and open PRs from a thread's",
+      "sources": [
+        "sc"
+      ]
+    },
+    "pr.review": {
+      "status": "yes",
+      "note": "Reads the pull request diff and sends draft line comments as a review.",
+      "quote": "Draft line comments stay local until submitted",
+      "sources": [
+        "sc"
+      ]
+    },
+    "pr.checks": {
+      "status": "yes",
+      "note": "The pull request view shows checks next to the diff and comments.",
+      "quote": "to inspect diffs, comments, checks, commits, and request reviewers",
+      "sources": [
+        "sc"
+      ]
+    },
+    "pr.merge": {
+      "status": "yes",
+      "note": "Merges a pull request, or a stack of them, from the app.",
+      "quote": "Merges the selected PR and every open layer below it together",
+      "sources": [
+        "sc"
+      ]
+    },
+    "pr.hosts": {
+      "status": "yes",
+      "note": "GitHub, GitLab, Forgejo, Gitea, Bitbucket Cloud and Data Center, and Azure DevOps among others.",
+      "quote": "T3 Code integrates with GitHub, GitLab, Forgejo, Gitea, Bitbucket Cloud and Data Center, Azure DevOps",
+      "sources": [
+        "sc"
+      ]
+    },
+    "agents.parallel": {
+      "status": "yes",
+      "note": "Several agent threads run at once and are listed in the sidebar.",
+      "quote": "T3 Code supports running parallel agents",
+      "sources": [
+        "subagents"
+      ]
+    },
+    "agents.isolation": {
+      "status": "yes",
+      "note": "Threads can each get a worktree made by the app.",
+      "quote": "Sending starts a separate thread and worktree for each model",
+      "sources": [
+        "sidebar"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "yes",
+      "note": "Runs Claude Code, Codex, OpenCode, Grok Build, Antigravity and other agents.",
+      "quote": "It works with Claude Code, Codex, OpenCode, Grok Build, Antigravity",
+      "sources": [
+        "readme"
+      ]
+    },
+    "agents.messaging": {
+      "status": "yes",
+      "note": "One thread can send messages to another thread.",
+      "quote": "covers sends from another thread, an outside agent, or a",
+      "sources": [
+        "outside"
+      ]
+    },
+    "agents.collision": {
+      "status": "unverified"
+    },
+    "agents.board": {
+      "status": "unverified",
+      "note": "The docs describe browsing issues and linking them to threads; starting an agent from an issue list was not found."
+    },
+    "agents.cloud": {
+      "status": "partial",
+      "note": "Agents run on whichever machine hosts the server, including a VPS the user supplies; no hosting by the vendor was found.",
+      "quote": "Your agents run wherever the T3 Code server runs (desktop, server, or VPS)",
+      "sources": [
+        "faq"
+      ]
+    },
+    "agents.load": {
+      "status": "unverified",
+      "note": "The docs describe a low-memory notice and a concurrency cap for workflow runs, but no hold on agent launches and no limit on the number of agents."
+    },
+    "agents.batch_land": {
+      "status": "unverified"
+    },
+    "chat.timeline": {
+      "status": "yes",
+      "note": "Commands, edits, searches and tool calls appear as expandable items in the conversation.",
+      "quote": "shell commands, file edits, searches, and tool calls",
+      "sources": [
+        "activity"
+      ]
+    },
+    "chat.approvals": {
+      "status": "yes",
+      "note": "A permission mode asks for approval of commands and file changes in the app.",
+      "quote": "Requests approval for commands and file changes.",
+      "sources": [
+        "perms"
+      ]
+    },
+    "chat.steer": {
+      "status": "yes",
+      "note": "A message can be queued, or injected into the running turn when the agent supports it.",
+      "quote": "Injects the message into the running turn (when supported by the agent)",
+      "sources": [
+        "composer"
+      ]
+    },
+    "chat.resume": {
+      "status": "yes",
+      "note": "Threads are kept, and supported active threads resume after an update, crash or reboot.",
+      "quote": "After an update, crash, or reboot (once T3 Code starts again), supported active threads automatically resume",
+      "sources": [
+        "updating"
+      ]
+    },
+    "chat.attachments": {
+      "status": "yes",
+      "note": "Images and other files can be attached within size limits.",
+      "quote": "Up to 10 MiB each, 80 MiB total per message",
+      "sources": [
+        "composer"
+      ]
+    },
+    "chat.rewind": {
+      "status": "yes",
+      "note": "Rewinds the conversation, and in worktree threads can also restore files to the matching checkpoint.",
+      "quote": "Restores workspace files to the checkpoint before that message",
+      "sources": [
+        "composer"
+      ]
+    },
+    "chat.model": {
+      "status": "yes",
+      "note": "Provider, model and options are chosen in the composer.",
+      "quote": "T3 Code remembers your last provider, model, and options for new threads",
+      "sources": [
+        "composer"
+      ]
+    },
+    "chat.diff": {
+      "status": "yes",
+      "note": "Lines selected in a diff become review comments for the agent.",
+      "quote": "Select lines in any diff or workspace file to leave a review comment",
+      "sources": [
+        "diffs"
+      ]
+    },
+    "chat.remote": {
+      "status": "yes",
+      "note": "A phone or browser connects to the computer through T3 Connect or a pairing link.",
+      "quote": "app and connect it to your computer with T3 Connect or a pairing link",
+      "sources": [
+        "faq"
+      ]
+    },
+    "terminal.builtin": {
+      "status": "yes",
+      "note": "Terminals run on the environment's host machine.",
+      "quote": "T3 Code includes integrated terminals running on the environment's host machine",
+      "sources": [
+        "terminal"
+      ]
+    },
+    "terminal.splits": {
+      "status": "yes",
+      "note": "Default shortcuts exist to split a terminal, split it vertically, open a new one and move between them.",
+      "quote": "key: \"mod+shift+d\", command: \"terminal.splitVertical\", when: \"terminalFocus\"",
+      "sources": [
+        "keys"
+      ]
+    },
+    "terminal.persist": {
+      "status": "partial",
+      "note": "Scrollback persists across reconnects; survival of the process after quitting the desktop app is not stated.",
+      "quote": "with persistent scrollback across reconnects",
+      "sources": [
+        "terminal"
+      ]
+    },
+    "terminal.browser": {
+      "status": "yes",
+      "note": "A preview browser opens beside the conversation.",
+      "quote": "T3 Code includes a built-in preview browser beside your conversation",
+      "sources": [
+        "browser"
+      ]
+    },
+    "code.graph": {
+      "status": "unverified"
+    },
+    "code.search": {
+      "status": "yes",
+      "note": "The command palette has a Search project contents action.",
+      "quote": "\"find in files\", \"grep\", \"content search\", \"text search\"",
+      "sources": [
+        "palette"
+      ]
+    },
+    "code.editor": {
+      "status": "yes",
+      "note": "Workspace files can be read and edited in the Files and Diff panes.",
+      "quote": "the file picker, or the Diff pane to read or edit them",
+      "sources": [
+        "diffs"
+      ]
+    },
+    "code.mcp_server": {
+      "status": "yes",
+      "note": "Outside agents connect to the environment over MCP to read projects and start or message threads.",
+      "quote": "to your T3 Code environment over MCP to read projects/threads, launch and message threads",
+      "sources": [
+        "outside"
+      ]
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "yes",
+      "note": "A screen reader announcements setting reports turn starts, requests for input and finishes.",
+      "quote": "Announces when a turn starts, needs approval or input, and finishes",
+      "sources": [
+        "activity"
+      ]
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "Cmd or Ctrl+K opens a command palette.",
+      "quote": "Open the command palette (`Cmd/Ctrl+K`) and run",
+      "sources": [
+        "outside"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "yes",
+      "note": "Shortcuts are edited in Settings or in keybindings.json.",
+      "quote": "Customize keyboard shortcuts in Settings → Keybindings on web and desktop",
+      "sources": [
+        "keybindings"
+      ]
+    },
+    "a11y.vision": {
+      "status": "partial",
+      "note": "A colour-blind friendly palette covers diff colours only; no app-wide theme for this was found.",
+      "quote": "Diff colors: Standard or colorblind-friendly palettes",
+      "sources": [
+        "diffs"
+      ]
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "A desktop app is offered for macOS.",
+      "quote": "for macOS, Windows, or Linux",
+      "sources": [
+        "readme"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "A desktop app is offered for Windows.",
+      "quote": "for macOS, Windows, or Linux",
+      "sources": [
+        "readme"
+      ]
+    },
+    "platform.linux": {
+      "status": "yes",
+      "note": "A desktop app is offered for Linux.",
+      "quote": "for macOS, Windows, or Linux",
+      "sources": [
+        "readme"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "partial",
+      "note": "Project settings can be edited on all connected environments at once, while device preferences stay on each device.",
+      "quote": "Bulk-edits every currently connected environment",
+      "sources": [
+        "project"
+      ]
+    },
+    "platform.import": {
+      "status": "yes",
+      "note": "Imports projects and recent conversations from Claude Code, Codex and Pi.",
+      "quote": "Conversations active in the last 30 days are imported so you can continue them in T3 Code",
+      "sources": [
+        "welcome"
+      ]
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "The app costs nothing; model and agent providers are paid separately.",
+      "quote": "Nothing. You pay your own model/agent providers",
+      "sources": [
+        "faq"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "yes",
+      "note": "The MIT licence allows use without restriction, which includes private and commercial work.",
+      "quote": "to deal in the Software without restriction",
+      "sources": [
+        "licence"
+      ]
+    },
+    "licence.no_account": {
+      "status": "yes",
+      "note": "Signing in can be skipped during setup.",
+      "quote": "goes straight to agent setup, and you can sign in later",
+      "sources": [
+        "welcome"
+      ]
+    },
+    "licence.open_source": {
+      "status": "yes",
+      "note": "MIT licence.",
+      "quote": "Permission is hereby granted, free of charge, to any person obtaining a copy",
+      "sources": [
+        "licence",
+        "readme"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "yes",
+      "note": "On by default at the Minimal level; a setting turns it off.",
+      "quote": "stops usage events, automatic error reports, connection diagnostics and agent feedback delivery",
+      "sources": [
+        "telemetry"
+      ]
+    }
+  }
+}

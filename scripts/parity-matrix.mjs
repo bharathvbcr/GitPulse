@@ -1,0 +1,356 @@
+#!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/**
+ * Validates `docs/parity/data/*.json` and renders `docs/parity/MATRIX.md`.
+ *
+ * The matrix has one rule: a cell states what a dated source says, or it says
+ * `unverified`. This script is what holds that rule, so a cell cannot be filled
+ * in from memory:
+ *
+ *   - `yes`, `partial`, `no` and `na` need at least one source.
+ *   - `no` needs `basis: "stated"` or `basis: "structural"`. Not finding a
+ *     feature in the docs is `unverified`, never `no`.
+ *   - A performance cell accepts only a reproduced run (`kind: "run"`), never a
+ *     vendor's own claim.
+ *   - Only Waylode may cite this repository, and the path must exist.
+ *   - A Waylode cell that rests on work in no published release says
+ *     `unreleased: true` and is drawn with a dagger, because every other product
+ *     is judged on what it ships.
+ *
+ * Usage:
+ *   node scripts/parity-matrix.mjs                 # regenerate MATRIX.md
+ *   node scripts/parity-matrix.mjs --check         # fail on invalid data or drift
+ *   node scripts/parity-matrix.mjs --stale [days]  # list web sources due a re-check
+ *   node scripts/parity-matrix.mjs --verify-quotes [product]
+ *                                                  # fetch each source, look for its quote
+ *
+ * `--check` never looks at the clock or the network, so an unchanged commit
+ * cannot start failing. `--stale` and `--verify-quotes` do, and are run by hand
+ * or by the monthly re-check.
+ */
+
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+export const STATUSES = ["yes", "partial", "no", "na", "unverified"];
+const SYMBOLS = { yes: "✅", partial: "◐", no: "❌", na: "n/a", unverified: "?" };
+const DEFAULT_STALE_DAYS = 31;
+const DAY_MS = 86_400_000;
+
+/** @param {string} root */
+export function loadMatrix(root = REPO_ROOT) {
+  const dir = path.join(root, "docs", "parity");
+  const criteria = JSON.parse(readFileSync(path.join(dir, "criteria.json"), "utf8"));
+  /** @type {Record<string, any>} */
+  const products = {};
+  for (const file of readdirSync(path.join(dir, "data")).sort()) {
+    if (!file.endsWith(".json")) continue;
+    products[file.slice(0, -5)] = JSON.parse(readFileSync(path.join(dir, "data", file), "utf8"));
+  }
+  return { criteria, products };
+}
+
+/** @param {unknown} value */
+function isDate(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+/**
+ * Returns every problem found; an empty list means the data is valid.
+ * @param {{ criteria: any, products: Record<string, any> }} matrix
+ * @param {(relative: string) => boolean} [pathExists]
+ */
+export function validateMatrix(matrix, pathExists = (p) => existsSync(path.join(REPO_ROOT, p))) {
+  /** @type {string[]} */
+  const problems = [];
+  const { criteria, products } = matrix;
+  const all = criteria.areas.flatMap((/** @type {any} */ a) => a.criteria);
+  const ids = new Set(all.map((/** @type {any} */ c) => c.id));
+  if (ids.size !== all.length) problems.push("criteria.json: duplicate criterion id");
+
+  const listed = [...criteria.groups.flatMap((/** @type {any} */ g) => g.products)];
+  for (const id of listed) if (!products[id]) problems.push(`${id}: listed in criteria.json but has no data file`);
+  for (const id of Object.keys(products)) if (!listed.includes(id)) problems.push(`${id}: data file not listed in criteria.json`);
+
+  for (const [id, product] of Object.entries(products)) {
+    const sources = product.sources ?? {};
+    const used = new Set();
+    if (product.id !== id) problems.push(`${id}: id is '${product.id}', expected the file name`);
+    if (!product.name || !product.version) problems.push(`${id}: name and version are required`);
+    if (!isDate(product.checked)) problems.push(`${id}: checked is not a YYYY-MM-DD date`);
+
+    for (const [key, source] of Object.entries(sources)) {
+      const at = `${id}: source '${key}'`;
+      if (!isDate(source.checked)) problems.push(`${at} has no valid checked date`);
+      else if (isDate(product.checked) && source.checked > product.checked) problems.push(`${at} was checked after the file's own checked date`);
+      if (source.kind === "web") {
+        let protocol = "";
+        try {
+          protocol = new URL(source.url).protocol;
+        } catch {
+          // Reported below.
+        }
+        if (protocol !== "https:") problems.push(`${at} needs an https url`);
+      } else if (source.kind === "repo" || source.kind === "run") {
+        const rel = String(source.path ?? "");
+        if (!rel || path.isAbsolute(rel) || rel.split(/[\\/]/).includes("..")) problems.push(`${at} needs a path inside this repository`);
+        else if (!pathExists(rel)) problems.push(`${at} points at a missing file: ${rel}`);
+        if (source.kind === "repo" && id !== "waylode") problems.push(`${at}: only Waylode may cite this repository`);
+      } else problems.push(`${at} has unknown kind '${source.kind}'`);
+    }
+
+    const cells = product.cells ?? {};
+    for (const key of Object.keys(cells)) if (!ids.has(key)) problems.push(`${id}.${key}: unknown criterion`);
+    for (const criterion of all) {
+      const cell = cells[criterion.id];
+      const at = `${id}.${criterion.id}`;
+      if (!cell) {
+        problems.push(`${at}: missing; use status 'unverified' when nothing was found`);
+        continue;
+      }
+      if (!STATUSES.includes(cell.status)) problems.push(`${at}: unknown status '${cell.status}'`);
+      const refs = cell.sources ?? [];
+      for (const ref of refs) {
+        used.add(ref);
+        if (!Object.hasOwn(sources, ref)) problems.push(`${at}: cites unknown source '${ref}'`);
+      }
+      if (cell.status !== "unverified" && refs.length === 0) problems.push(`${at}: '${cell.status}' needs a source`);
+      if (cell.status !== "unverified" && !cell.note) problems.push(`${at}: '${cell.status}' needs a note`);
+      if (cell.status === "no" && !["stated", "structural"].includes(cell.basis)) {
+        problems.push(`${at}: 'no' needs basis 'stated' or 'structural'; a feature not found is 'unverified'`);
+      }
+      if (cell.unreleased !== undefined && (cell.unreleased !== true || id !== "waylode" || !["yes", "partial"].includes(cell.status))) {
+        problems.push(`${at}: 'unreleased' may only be true, on a Waylode 'yes' or 'partial'`);
+      }
+      if (criterion.evidence === "run" && cell.status !== "unverified" && !(refs.length > 0 && refs.every((/** @type {string} */ r) => sources[r]?.kind === "run"))) {
+        problems.push(`${at}: a performance cell needs a reproduced run, not a claim`);
+      }
+    }
+    for (const key of Object.keys(sources)) if (!used.has(key)) problems.push(`${id}: source '${key}' is never cited`);
+  }
+  return problems;
+}
+
+/** @param {string} text */
+function escapeCell(text) {
+  return text.replaceAll("\\", "\\\\").replaceAll("|", "\\|").replaceAll("<", "&lt;").replace(/\s+/g, " ").trim();
+}
+
+/** @param {any} cell */
+function symbolOf(cell) {
+  return SYMBOLS[/** @type {keyof typeof SYMBOLS} */ (cell.status)] + (cell.unreleased ? "†" : "");
+}
+
+/** @param {any} source */
+function sourceTarget(source) {
+  return source.kind === "web" ? source.url : `../../${source.path.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+/** @param {{ criteria: any, products: Record<string, any> }} matrix */
+export function renderMatrix({ criteria, products }) {
+  const out = [
+    "<!-- Generated by `node scripts/parity-matrix.mjs` from docs/parity/data/*.json. Do not edit. -->",
+    "",
+    "# Parity matrix",
+    "",
+    "[About this matrix](README.md) · [Gaps and owners](GAPS.md) · [What changed](CHANGES.md)",
+    "",
+    "✅ yes · ◐ partial (the limit is in the evidence) · ❌ the source rules it out · n/a does not apply · **?** unverified: not found in the pages read, or not measured. A **?** is not a no.",
+    "",
+    "† on Waylode's `main` branch but in no published release. Every other product is judged on what it ships, so read a † as \"not available yet\" when choosing a tool today.",
+    "",
+    "## Versions compared",
+    "",
+    "| Product | Version read | Checked | Verified cells |",
+    "| --- | --- | --- | ---: |",
+  ];
+  const total = criteria.areas.reduce((/** @type {number} */ n, /** @type {any} */ a) => n + a.criteria.length, 0);
+  const order = criteria.groups.flatMap((/** @type {any} */ g) => g.products);
+  for (const id of new Set(order)) {
+    const p = products[id];
+    const verified = Object.values(p.cells).filter((c) => c.status !== "unverified").length;
+    out.push(`| [${escapeCell(p.name)}](#${id}) | ${escapeCell(p.version)} | ${p.checked} | ${verified} / ${total} |`);
+  }
+  for (const group of criteria.groups) {
+    out.push("", `## ${group.title}`);
+    for (const area of criteria.areas) {
+      out.push("", `### ${area.title}: ${group.short}`, "");
+      out.push(`| Capability | ${group.products.map((/** @type {string} */ id) => escapeCell(products[id].name)).join(" | ")} |`);
+      out.push(`| --- |${group.products.map(() => " :---: |").join("")}`);
+      for (const c of area.criteria) {
+        const row = group.products.map((/** @type {string} */ id) => symbolOf(products[id].cells[c.id]));
+        out.push(`| ${escapeCell(c.label)} | ${row.join(" | ")} |`);
+      }
+    }
+  }
+  out.push("", "## Evidence", "", "One table per product. Unverified cells are listed by name under it.");
+  for (const id of new Set(order)) {
+    const p = products[id];
+    out.push("", `<a id="${id}"></a>`, "", `### ${p.name}`, "", "| Capability | | Evidence | Source, date checked |", "| --- | :---: | --- | --- |");
+    /** @type {string[]} */
+    const unverified = [];
+    for (const area of criteria.areas) {
+      for (const c of area.criteria) {
+        const cell = p.cells[c.id];
+        if (cell.status === "unverified") {
+          unverified.push(cell.note ? `${c.label} (${escapeCell(cell.note)})` : c.label);
+          continue;
+        }
+        const refs = cell.sources.map((/** @type {string} */ r) => `[${escapeCell(p.sources[r].title)}](${sourceTarget(p.sources[r])}) ${p.sources[r].checked}`);
+        out.push(`| ${escapeCell(c.label)} | ${symbolOf(cell)} | ${escapeCell(cell.note)} | ${refs.join("<br>")} |`);
+      }
+    }
+    if (unverified.length) out.push("", `**Unverified:** ${unverified.join("; ")}.`);
+  }
+  return `${out.join("\n")}\n`;
+}
+
+/**
+ * Web sources older than `days` on `today`.
+ * @param {{ products: Record<string, any> }} matrix
+ * @param {number} days
+ * @param {Date} today
+ */
+export function staleSources({ products }, days, today) {
+  const rows = [];
+  for (const [product, data] of Object.entries(products)) {
+    for (const [key, source] of Object.entries(data.sources)) {
+      if (source.kind !== "web") continue;
+      const age = Math.floor((today.getTime() - Date.parse(`${source.checked}T00:00:00Z`)) / DAY_MS);
+      if (age > days) rows.push({ product, key, url: source.url, age });
+    }
+  }
+  return rows.sort((a, b) => b.age - a.age);
+}
+
+/**
+ * Folds the differences between a page's markup and its visible text, so a quote
+ * matches whichever of the two was copied.
+ * @param {string} text
+ */
+export function normalizeText(text) {
+  return text
+    .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;|&#160;/g, " ")
+    .replace(/&#x27;|&#39;|&apos;|&rsquo;|[‘’]/g, "'")
+    .replace(/&quot;|&ldquo;|&rdquo;|[“”]/g, '"')
+    .replace(/&amp;/g, "&")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .toLowerCase()
+    .trim();
+}
+
+/** @param {{ products: Record<string, any> }} matrix @param {string | undefined} only */
+async function verifyQuotes({ products }, only) {
+  let failed = 0;
+  /** @type {Map<string, Promise<{ raw: string, text: string } | { error: string }>>} */
+  const pages = new Map();
+  const load = (/** @type {string} */ url) => {
+    const found = pages.get(url);
+    if (found) return found;
+    const page = fetch(url, { headers: { "user-agent": "parity-check" }, signal: AbortSignal.timeout(30_000) })
+      .then(async (r) => {
+        if (!r.ok) return { error: `HTTP ${r.status}` };
+        const raw = await r.text();
+        return { raw: normalizeText(raw.replace(/<[^>]*>/g, "")), text: normalizeText(raw) };
+      })
+      .catch((e) => ({ error: String(e?.cause?.code ?? e?.name ?? e) }));
+    pages.set(url, page);
+    return page;
+  };
+  // Hosts are read side by side, but each host gets one request at a time.
+  /** @type {Map<string, Set<string>>} */
+  const byHost = new Map();
+  for (const [id, product] of Object.entries(products)) {
+    if (only && id !== only) continue;
+    for (const cell of Object.values(product.cells)) {
+      if (!cell.quote) continue;
+      for (const ref of cell.sources) {
+        const { kind, url } = product.sources[ref];
+        if (kind !== "web") continue;
+        const { host } = new URL(url);
+        byHost.set(host, (byHost.get(host) ?? new Set()).add(url));
+      }
+    }
+  }
+  await Promise.all([...byHost.values()].map(async (urls) => {
+    for (const url of urls) await load(url);
+  }));
+  for (const [id, product] of Object.entries(products)) {
+    if (only && id !== only) continue;
+    for (const [criterion, cell] of Object.entries(product.cells)) {
+      if (!cell.quote) continue;
+      const wanted = normalizeText(cell.quote);
+      const outcomes = [];
+      let hit = false;
+      for (const ref of cell.sources) {
+        const source = product.sources[ref];
+        if (source.kind !== "web") continue;
+        const page = await load(source.url);
+        if ("error" in page) outcomes.push(`${source.url} ${page.error}`);
+        else if (page.text.includes(wanted) || page.raw.includes(wanted)) hit = true;
+        else outcomes.push(`${source.url} quote not on the page`);
+      }
+      if (!hit) {
+        failed += 1;
+        console.log(`${id}.${criterion}: ${outcomes.join("; ") || "no web source"}`);
+      }
+    }
+  }
+  return failed;
+}
+
+/** @param {string[]} argv */
+export async function main(argv, root = REPO_ROOT) {
+  const matrix = loadMatrix(root);
+  const problems = validateMatrix(matrix, (p) => existsSync(path.join(root, p)));
+  if (problems.length) {
+    console.error(`parity-matrix: ${problems.length} problem(s)\n${problems.map((p) => `  ${p}`).join("\n")}`);
+    return 1;
+  }
+  const [mode, value] = argv;
+  if (mode === "--stale") {
+    const days = value === undefined ? DEFAULT_STALE_DAYS : Number(value);
+    if (!Number.isInteger(days) || days < 0) {
+      console.error("parity-matrix: --stale takes a whole number of days");
+      return 2;
+    }
+    const rows = staleSources(matrix, days, new Date());
+    for (const row of rows) console.log(`${row.age}d  ${row.product}  ${row.url}`);
+    console.log(`${rows.length} source(s) older than ${days} days`);
+    return 0;
+  }
+  if (mode === "--verify-quotes") {
+    if (value !== undefined && !Object.hasOwn(matrix.products, value)) {
+      console.error(`parity-matrix: no product '${value}'`);
+      return 2;
+    }
+    const failed = await verifyQuotes(matrix, value);
+    console.log(`${failed} quote(s) could not be confirmed`);
+    return failed ? 1 : 0;
+  }
+  const target = path.join(root, "docs", "parity", "MATRIX.md");
+  const rendered = renderMatrix(matrix);
+  if (mode === "--check") {
+    if (existsSync(target) && readFileSync(target, "utf8") === rendered) return 0;
+    console.error("parity-matrix: docs/parity/MATRIX.md is out of date; run `node scripts/parity-matrix.mjs`");
+    return 1;
+  }
+  if (mode !== undefined) {
+    console.error(`parity-matrix: unknown argument '${mode}'`);
+    return 2;
+  }
+  writeFileSync(target, rendered);
+  return 0;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main(process.argv.slice(2));
+}
