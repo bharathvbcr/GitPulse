@@ -90,13 +90,20 @@ pub(crate) fn acl_private(acl: &[u8], mine: &[Vec<u8>]) -> bool {
 /// on Unix. Others may read it. A missing DACL lets everyone write.
 #[cfg(any(windows, test))]
 pub(crate) fn admin_owned_non_writable(owner: &[u8], dacl: Option<&[u8]>) -> bool {
-    let admin = |sid: &[u8]| sid == ADMINISTRATORS_SID || sid == SYSTEM_SID;
-    admin(owner)
+    admin_owner(owner)
         && dacl.is_some_and(|acl| {
             acl_grants_only(acl, WRITE_ACCESS, |sid| {
-                admin(sid) || sid == OWNER_RIGHTS_SID
+                admin_owner(sid) || sid == OWNER_RIGHTS_SID
             })
         })
+}
+
+/// Whether `owner` is the Administrators group or SYSTEM, which own what an
+/// elevated or a management program creates. A standard user cannot give a
+/// file either owner.
+#[cfg(any(windows, test))]
+pub(crate) fn admin_owner(owner: &[u8]) -> bool {
+    owner == ADMINISTRATORS_SID || owner == SYSTEM_SID
 }
 
 /// Whether the ACL in `acl` grants the access bits in `bits` to `trusted` SIDs
@@ -393,6 +400,17 @@ pub(crate) mod sys {
         ))
     }
 
+    /// Whether the plain file at `path` exists and does not belong to an
+    /// administrator. A link, and a file whose owner cannot be read, are not
+    /// said to be: the caller's own checks refuse those.
+    pub(crate) fn is_a_users_file(path: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            && of_path(path).is_some_and(|security| !super::admin_owner(&security.owner))
+    }
+
     /// The machine's `ProgramData` directory, never taken from the environment
     /// variable, which whoever starts the process can set: the one on the
     /// system drive, then the one Windows has on record if that is elsewhere.
@@ -621,6 +639,16 @@ mod tests {
     }
 
     #[test]
+    fn only_administrators_and_system_are_an_administrators_owner() {
+        assert!(admin_owner(&ADMINISTRATORS_SID));
+        assert!(admin_owner(&SYSTEM_SID));
+        assert!(!admin_owner(&USER));
+        assert!(!admin_owner(&EVERYONE));
+        assert!(!admin_owner(&OWNER_RIGHTS_SID));
+        assert!(!admin_owner(&[]));
+    }
+
+    #[test]
     fn an_administrators_file_others_only_read_is_not_writable() {
         const FILE_GENERIC_READ: u32 = 0x0012_0089;
         let dacl = acl(&[
@@ -679,6 +707,7 @@ mod tests {
         sys::make_private(dir.path()).expect("made private");
         assert_eq!(sys::is_admin_owned_non_writable(dir.path()), Ok(false));
         assert!(sys::is_admin_owned_non_writable(&dir.path().join("absent")).is_err());
+        assert!(!sys::is_a_users_file(&dir.path().join("absent")));
     }
 
     /// The real calls, on a real directory: a new one is this user's; once

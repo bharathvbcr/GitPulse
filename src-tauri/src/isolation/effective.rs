@@ -91,6 +91,45 @@ pub(crate) fn managed_enterprise_dirs() -> Vec<PathBuf> {
     }
 }
 
+/// The [`managed_enterprise_dirs`] to read `file` from. Windows lets every user
+/// create folders in `ProgramData`, so a `file` there that is not an
+/// administrator's says nothing about the machine: it is passed over, or any
+/// user could refuse the policy for everyone. Only the file's own owner counts.
+/// An administrator's file in a folder others can write to is still refused,
+/// so a folder made ready beforehand does not hide a policy.
+pub(crate) fn managed_dirs_for(file: &str) -> Vec<PathBuf> {
+    let mut dirs = managed_enterprise_dirs();
+    dirs.retain(|dir| {
+        let path = dir.join(file);
+        let passed_over = is_a_users_file(&path);
+        // Asked on every settings read, so said once.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if passed_over {
+            SAID.call_once(|| {
+                log::warn!(
+                    target: "enterprise_policy",
+                    "ignoring '{}': it does not belong to an administrator",
+                    path.display()
+                );
+            });
+        }
+        !passed_over
+    });
+    dirs
+}
+
+#[cfg(windows)]
+fn is_a_users_file(path: &Path) -> bool {
+    crate::win_private::sys::is_a_users_file(path)
+}
+
+/// The managed directories elsewhere are root's: a user's file in one means
+/// that something is wrong, and it is refused.
+#[cfg(not(windows))]
+fn is_a_users_file(_path: &Path) -> bool {
+    false
+}
+
 #[cfg(unix)]
 pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt;
@@ -230,7 +269,7 @@ pub(crate) fn read_and_verify_floor_in_dir(
 pub(crate) fn load_active_verified_floor(
     user_config_dir: Option<&Path>,
 ) -> Result<Option<VerifiedFloor>, String> {
-    load_active_verified_floor_in_dirs(&managed_enterprise_dirs(), user_config_dir)
+    load_active_verified_floor_in_dirs(&managed_dirs_for(ENTERPRISE_FLOOR_FILE), user_config_dir)
 }
 
 /// Core of [`load_active_verified_floor`] with the managed directories given
@@ -255,7 +294,7 @@ fn load_active_verified_floor_in_dirs(
 pub fn effective_isolation_policy_from_dir(
     config_dir: Option<&Path>,
 ) -> Result<EnforcedIsolationPolicy, String> {
-    effective_isolation_policy_in_dirs(&managed_enterprise_dirs(), config_dir)
+    effective_isolation_policy_in_dirs(&managed_dirs_for(ENTERPRISE_FLOOR_FILE), config_dir)
 }
 
 /// Core of [`effective_isolation_policy_from_dir`] with the managed enterprise

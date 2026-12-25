@@ -956,6 +956,8 @@ flowchart TD
   folder on Windows. The file, its folder and the folder above must belong to an administrator
   and be writable by no one else. On Windows a new folder in `ProgramData` normally lets every
   user add files: turn off inheritance on `Waylode` and give `Users` read access only.
+  A file there that does not belong to an administrator is ignored, so a user cannot refuse
+  the policy for everyone on the machine.
 - `locked_tool_config` in that file holds settings in the form `tools.json` has. They are in
   force over the person's own, and `tools.json` keeps the person's values. While the policy
   is refused, or a locked value cannot be applied, the settings cannot be read, safe defaults

@@ -17,14 +17,14 @@
 //!   read, and the gated MCP tools are refused.
 
 use crate::isolation::effective::{
-    is_admin_owned_non_writable, managed_enterprise_dirs, verify_managed_paths_ownership,
+    is_admin_owned_non_writable, managed_dirs_for, verify_managed_paths_ownership,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use url::Url;
 
-/// Managed enterprise policy file name inside [`managed_enterprise_dirs`].
+/// Managed enterprise policy file name inside the managed directories.
 pub const ENTERPRISE_POLICY_FILE: &str = "policy.json";
 
 /// Supported `policy.json` schema version.
@@ -161,7 +161,10 @@ pub fn load_enterprise_policy() -> PolicyLoadOutcome {
     if let Some(dir) = test_managed::dir() {
         return load_enterprise_policy_in_dirs(&[dir], |_| Ok(true));
     }
-    load_enterprise_policy_in_dirs(&managed_enterprise_dirs(), is_admin_owned_non_writable)
+    load_enterprise_policy_in_dirs(
+        &managed_dirs_for(ENTERPRISE_POLICY_FILE),
+        is_admin_owned_non_writable,
+    )
 }
 
 /// Testable core of [`load_enterprise_policy`] accepting explicit directories
@@ -268,7 +271,7 @@ pub(crate) fn managed_policy_stamp() -> PolicyStamp {
     if let Some(dir) = test_managed::dir() {
         return policy_stamp_in_dirs(&[dir]);
     }
-    policy_stamp_in_dirs(&managed_enterprise_dirs())
+    policy_stamp_in_dirs(&managed_dirs_for(ENTERPRISE_POLICY_FILE))
 }
 
 fn policy_stamp_in_dirs(dirs: &[PathBuf]) -> PolicyStamp {
