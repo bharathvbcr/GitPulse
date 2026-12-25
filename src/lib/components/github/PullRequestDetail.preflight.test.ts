@@ -136,4 +136,12 @@ describe("PullRequestDetail merge consent across an in-place reload", () => {
     expect(effect).toContain("overridePreflight = false;");
     expect(effect).toContain('overrideReason = "";');
   });
+
+  it("records a diff under the head it was requested for, so a reload in between reads it again", () => {
+    expect(source).toContain('let loadedDiffKey = $state("");');
+    const load = source.slice(source.indexOf("async function loadDiff("), source.indexOf("function selectTab("));
+    expect(load).toContain("loadedDiffKey = key;");
+    // Only the key is built from the live detail, and only before the request.
+    expect(load.slice(load.indexOf("await invoke"))).not.toContain("detail?.head_oid");
+  });
 });

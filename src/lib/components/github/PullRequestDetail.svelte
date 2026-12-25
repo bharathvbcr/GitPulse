@@ -583,7 +583,7 @@
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
-  let loadedDiffKey = "";
+  let loadedDiffKey = $state("");
   let sendingComments = $state(false);
   let showFilesReviewForm = $state(false);
   let filesReviewVerdict = $state<PrReviewVerdict>("comment");
@@ -675,7 +675,9 @@
       const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
       if (guard.isLive()) {
         diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        // The head this was asked for. If the detail reloaded onto a newer one
+        // meanwhile, the keys differ and the effect below reads the diff again.
+        loadedDiffKey = key;
         if ((!triage || triage.diff.source === "empty") && next.patch) {
           void refreshTriage();
         }
