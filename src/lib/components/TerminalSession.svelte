@@ -499,6 +499,7 @@
   } from "../terminal/commandBlocks";
   import { renderBlockChip, type BlockChipAction } from "../terminal/blockChip";
   import { formatDroppedPathsForSession } from "../terminal/dropFormatting";
+  import { absoluteIn } from "../files/fileDrag";
   import {
     agentPromptKeymap, clampTerminalFontSize, commandJumpChord, hasRenderedBox, macLineEditing, macOptionOptions, spawnGridSize, terminalScrollbackFor,
     terminalViewChord, terminalSearchSummary,
@@ -3100,6 +3101,11 @@
     });
   }
 
+  /** The absolute folder the session is in: what its shell last reported, else where it was started. */
+  export function currentDirectory(): string {
+    return activeOsc7Path ?? (startDir ? absoluteIn(workPath, startDir) : workPath);
+  }
+
   export function isLive(): boolean {
     return !disposed && !exited;
   }
@@ -3541,6 +3547,8 @@
           const formatted = formatDroppedPathsForSession([savedPath], {
             launcher,
             repoPath: workPath,
+            cwd: currentDirectory(),
+            windows: get(hostPlatform).os === "windows",
           });
           insertText(formatted, { focus: true });
         })
@@ -3571,6 +3579,8 @@
               const formatted = formatDroppedPathsForSession(paths, {
                 launcher,
                 repoPath: workPath,
+                cwd: currentDirectory(),
+                windows: get(hostPlatform).os === "windows",
               });
               insertText(formatted, { focus: true });
               return;

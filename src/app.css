@@ -2913,6 +2913,37 @@ html.dark {
 }
 /* ===== END STATUS POPOVER TOKENS ===== */
 
+/* A drag the page runs itself (`desktop/pageDrag.ts`): the lifted copy, and
+   the cursor that says what a release here does. The cursor is set on every
+   element because the row under the pointer has one of its own. */
+.gp-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background-color: rgb(var(--c-surface));
+  box-shadow: var(--shadow-float);
+  opacity: 0.9;
+  pointer-events: none;
+}
+.gp-drag-ghost * {
+  pointer-events: none;
+}
+html[data-page-drag],
+html[data-page-drag] * {
+  cursor: no-drop !important;
+  user-select: none;
+}
+html[data-page-drag="copy"],
+html[data-page-drag="copy"] * {
+  cursor: copy !important;
+}
+html[data-page-drag="move"],
+html[data-page-drag="move"] * {
+  cursor: grabbing !important;
+}
+
 /* Recovery doors that sit inside a moddable region (the palette and shortcuts
    buttons, Diagnostics) carry data-waylode-protected. A mod's selectors never
    match them or their children (the scoper appends a :not() guard), and they

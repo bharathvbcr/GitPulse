@@ -79,23 +79,14 @@ describe("TerminalDock", () => {
 
   it("routes cross-repo and browse-folder Code-view navigation through onOpenExternalInCodeView", () => {
     expect(source).toContain("onOpenExternalInCodeView: openExternalInCodeView");
-    const inRepo = source.slice(
-      source.indexOf("function openInCodeView("),
-      source.indexOf("async function openExternalInCodeView("),
-    );
-    expect(inRepo).toContain("clearExplorerBrowseFolder();");
     const handler = source.slice(
       source.indexOf("async function openExternalInCodeView("),
-      source.indexOf("function openExplorerPage("),
+      source.indexOf("async function addAgentWorktree("),
     );
-    expect(handler).toContain("listFolderFiles(rootPath)");
-    expect(handler).toContain("repoStore.selectFilePath(null)");
-    expect(handler).toContain("setExplorerBrowseFolder({");
-    expect(handler).toContain("sourceRepoPath: $currentRepoPath");
-    expect(handler).toContain("await repoStore.openRepo(rootPath)");
-    expect(handler).toContain("sameRepo(activePath, rootPath, { caseInsensitive: isCaseInsensitiveFs() })");
-    expect(handler).toContain("clearExplorerBrowseFolder();");
-    expect(handler).toContain('repoStore.setActiveTab("code", "explorer")');
+    // files/openInCode.ts owns what an open takes, and is tested there.
+    expect(handler).toContain("await openFolderInCode(rootPath, filePath, line)");
+    expect(handler).toContain("await openFileInCode({ root: rootPath, path: filePath, line, column, keep })");
+    expect(handler).toContain("toastStore.error(formatError(err))");
   });
 
   it("a clicked session alert jumps through the same owner as Go to", () => {
@@ -267,7 +258,7 @@ describe("App hosts the terminal as a dock, not a view", () => {
     expect(app).toContain("bind:expanded={() => $terminalDockExpanded, (next) => terminalDockExpanded.set(next)}");
     expect(app).toContain("const viewCoveredByTerminal = $derived(terminalDockOpen && $terminalDockExpanded);");
     expect(app).toMatch(
-      /<div class="gp-view[^"]*" style:visibility=\{viewCoveredByTerminal \? "hidden" : null\} inert=\{viewCoveredByTerminal\}>/,
+      /<div bind:this=\{pageEl\} class="gp-view[^"]*" style:visibility=\{viewCoveredByTerminal \? "hidden" : null\} inert=\{viewCoveredByTerminal\}>/,
     );
   });
 

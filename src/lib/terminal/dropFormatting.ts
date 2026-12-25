@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { isCaseInsensitiveFs } from "../repos/paths";
 import { isPromptLauncher } from "./launchRequests";
 import type { LauncherKind } from "./tabs";
 
@@ -25,8 +26,24 @@ export function posixShellQuote(rawPath: string): string {
   return `'${clean.replace(/'/g, "'\\''")}'`;
 }
 
+/**
+ * Forward slashes, and a Windows path without the `\\?\` prefix that
+ * canonicalizing adds: the repository carries it and a dropped file does not.
+ * A path that starts with `/` is POSIX, where a backslash is part of a name.
+ */
 function normalizeSlashes(path: string): string {
-  return stripNul(path).replace(/\\/g, "/");
+  const clean = stripNul(path);
+  if (/^\/(?!\/)/.test(clean)) return clean;
+  return clean
+    .replace(/\\/g, "/")
+    .replace(/^\/\/[?.]\/UNC\//i, "//")
+    .replace(/^\/\/[?.]\//, "");
+}
+
+/** One path segment as the file system compares it. */
+function segmentKey(segment: string, caseInsensitive: boolean): string {
+  const composed = segment.normalize("NFC");
+  return caseInsensitive ? composed.toLowerCase() : composed;
 }
 
 function isAbsoluteAnyPlatform(path: string): boolean {
@@ -57,9 +74,13 @@ function normalizePosixSegments(path: string): string[] | null {
  * resides inside `repoPath`, or `null` when it lies outside `repoPath`
  * (including `..` traversals that climb out of `repoPath`).
  */
-export function relativeToRepo(filePath: string, repoPath: string): string | null {
-  const normFile = normalizeSlashes(filePath).trim();
-  if (!normFile) return null;
+export function relativeToRepo(
+  filePath: string,
+  repoPath: string,
+  caseInsensitive = isCaseInsensitiveFs(),
+): string | null {
+  const normFile = normalizeSlashes(filePath);
+  if (!normFile.trim()) return null;
 
   if (!isAbsoluteAnyPlatform(normFile)) {
     if (normFile === "." || normFile === "./") return ".";
@@ -76,7 +97,7 @@ export function relativeToRepo(filePath: string, repoPath: string): string | nul
   if (!repoSegs || !fileSegs || repoSegs.length === 0) return null;
   if (fileSegs.length < repoSegs.length) return null;
   for (let i = 0; i < repoSegs.length; i++) {
-    if (fileSegs[i] !== repoSegs[i]) return null;
+    if (segmentKey(fileSegs[i], caseInsensitive) !== segmentKey(repoSegs[i], caseInsensitive)) return null;
   }
   const relSegs = fileSegs.slice(repoSegs.length);
   return relSegs.length > 0 ? relSegs.join("/") : ".";
@@ -91,8 +112,8 @@ export function formatAgentReference(
   repoPath: string,
   range?: { startLine: number; endLine?: number },
 ): string {
-  const cleanTarget = stripNul(targetPath).trim();
-  if (!cleanTarget) return "";
+  const cleanTarget = stripNul(targetPath);
+  if (!cleanTarget.trim()) return "";
   const display = relativeToRepo(cleanTarget, repoPath) ?? normalizeSlashes(cleanTarget);
   let suffix = "";
   if (range && Number.isFinite(range.startLine) && range.startLine >= 1) {
@@ -112,26 +133,36 @@ export function formatAgentReference(
 }
 
 /**
+ * Quotes a path for a Windows shell. Double quotes are what `cmd.exe` knows,
+ * and PowerShell reads them too; inside them PowerShell still expands `$` and
+ * the backtick, so a path with either is single-quoted, which only it can run.
+ */
+export function windowsShellQuote(rawPath: string): string {
+  const clean = stripNul(rawPath);
+  if (/^[A-Za-z0-9_.:\\/@+][A-Za-z0-9_.:\\/@+-]*$/.test(clean)) return clean;
+  return /[$`]/.test(clean) ? `'${clean.replace(/'/g, "''")}'` : `"${clean}"`;
+}
+
+/**
  * Formats one or more dropped/pasted file paths for the target terminal
  * session, trailing with a single space so multiple drops compose cleanly.
+ *
+ * `cwd` is the folder the session is in. A relative path is read from there, so
+ * a path is shortened against it and stays absolute when it lies outside.
  */
 export function formatDroppedPathsForSession(
   paths: readonly string[],
-  options: { launcher: LauncherKind; repoPath: string },
+  options: { launcher: LauncherKind; repoPath: string; cwd?: string | null; windows?: boolean },
 ): string {
-  const valid = paths.map((p) => stripNul(p).trim()).filter((p) => p.length > 0);
+  const valid = paths.map(stripNul).filter((p) => p.trim().length > 0);
   if (valid.length === 0) return "";
+  const base = options.cwd || options.repoPath;
 
   if (isPromptLauncher(options.launcher)) {
-    const refs = valid
-      .map((p) => formatAgentReference(p, options.repoPath))
-      .filter((r) => r.length > 0);
+    const refs = valid.map((p) => formatAgentReference(p, base)).filter((r) => r.length > 0);
     return refs.length > 0 ? `${refs.join(" ")} ` : "";
   }
 
-  const quoted = valid.map((p) => {
-    const rel = relativeToRepo(p, options.repoPath);
-    return posixShellQuote(rel ?? p);
-  });
-  return `${quoted.join(" ")} `;
+  const quote = options.windows ? windowsShellQuote : posixShellQuote;
+  return `${valid.map((p) => quote(relativeToRepo(p, base) ?? p)).join(" ")} `;
 }

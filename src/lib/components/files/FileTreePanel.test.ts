@@ -49,7 +49,7 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain("openInPreferredEditor(repo, filePath)");
     expect(source).toContain("reportEditorFailure(err)");
     expect(source.match(/<span>Open in editor<\/span>/g)).toHaveLength(1);
-    expect(source.match(/<span>Open in viewer<\/span>/g)).toHaveLength(1);
+    expect(source.match(/<span>Open in Code<\/span>/g)).toHaveLength(1);
   });
 
   /**
@@ -341,7 +341,9 @@ describe("FileTreePanel source contracts", () => {
     const block = source.slice(source.indexOf("{#if !isOverrideRepo}"), source.indexOf("Rename or move…"));
     expect(block).toContain("View in diff tab");
     expect(block).toContain("View Git blame");
-    expect(source).toContain("if (!isOverrideRepo) repoStore.setActiveTab('code', 'explorer');");
+    // "Open in Code" names the checkout the row is in, so it brings that one forward.
+    expect(functionBody(source, "openInCodeView")).toContain("openFileInCode({ root: effectiveRepoPath, path })");
+    expect(functionBody(source, "openInDock")).toContain("openFileInDock(path, effectiveRepoPath, mode)");
     expect(source.match(/setActiveTab\('(history', 'diff|code', 'blame)'\)/g)).toHaveLength(2);
   });
 

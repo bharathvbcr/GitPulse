@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { reduceFileDrop, type FileDropGesture } from "./fileDrop";
+import { droppedPaths, reduceFileDrop, type FileDropGesture } from "./fileDrop";
 
 const idle: FileDropGesture = { sawFiles: false };
 const draggingFiles: FileDropGesture = { sawFiles: true };
@@ -64,6 +64,13 @@ describe("reduceFileDrop", () => {
       overlay: false,
       dropped: null,
     });
+  });
+});
+
+describe("droppedPaths", () => {
+  it("keeps what is on disk and drops web addresses a dragged link carries", () => {
+    expect(droppedPaths(["/a", "", "https://example.com/x.png", "C:\\b"])).toEqual(["/a", "C:\\b"]);
+    expect(droppedPaths(undefined)).toEqual([]);
   });
 });
 

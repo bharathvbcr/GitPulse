@@ -13,6 +13,7 @@
     syncBrowseFolderWithRepo,
   } from "../files/explorerFolder";
   import { opensExplorerPage } from "../files/explorerPageGesture";
+  import { showExplorerPage } from "../files/openInCode";
   import { requestPin } from "../files/pinRequests";
   import { requestReveal, treeRevealRequest } from "../files/revealRequests";
   import {
@@ -64,7 +65,7 @@
     if (!opened) return;
     if (relativePath) {
       repoStore.selectFilePath(relativePath);
-      repoStore.setActiveTab("code", "explorer");
+      showExplorerPage();
     }
   }
 
@@ -72,11 +73,6 @@
     inflightOpen?.controller.abort();
     inflightOpen = null;
   });
-
-  /** The full Explorer page, through the page owner every Explorer entry uses. */
-  function openExplorerPage() {
-    repoStore.setActiveTab("code", "explorer");
-  }
 
   /**
    * Moves the tree to the dock rather than copying it there: one file tree per
@@ -141,7 +137,7 @@
       if (pin) requestPin(targetRepo, path);
       if (line !== null) requestReveal(path, line, column);
       repoStore.selectFilePath(path);
-      repoStore.setActiveTab("code", "explorer");
+      showExplorerPage();
       return;
     }
 
@@ -184,7 +180,7 @@
   class="flex-1 min-h-0 flex flex-col overflow-hidden"
   data-testid="sidebar-explorer-pane"
   ondblclick={(event) => {
-    if (opensExplorerPage(event)) openExplorerPage();
+    if (opensExplorerPage(event)) showExplorerPage();
   }}
   onpointerdowncapture={(event) => {
     lastClickMods = {
@@ -222,7 +218,7 @@
           data-testid="sidebar-explorer-open-page"
           aria-label="Open the Explorer page"
           title="Open the Explorer page · or double-click empty space in this pane"
-          onclick={openExplorerPage}
+          onclick={showExplorerPage}
         >
           <Maximize2 size={13} />
         </button>

@@ -132,6 +132,8 @@
     terminalDropZones.register({
       id: `mavi-chat:${paneId}`,
       getRect: () => paneEl?.getBoundingClientRect() ?? null,
+      // Not where a floating dock covers the chat: the dock takes that drop.
+      element: () => paneEl ?? null,
       isVisible: () => Boolean(paneEl && !paneEl.closest("[inert]") && paneEl.offsetParent !== null),
       canSplitEdges: () => false,
       onHover: (region) => {

@@ -7,6 +7,7 @@ import {
   formatDroppedPathsForSession,
   posixShellQuote,
   relativeToRepo,
+  windowsShellQuote,
 } from "./dropFormatting";
 
 describe("dropFormatting", () => {
@@ -57,5 +58,35 @@ describe("dropFormatting", () => {
       "src/a.ts 'docs/Read Me.md' '/tmp/ext'\\''s.png' ",
     );
     expect(formatDroppedPathsForSession([], { launcher: "claude", repoPath: "/repo" })).toBe("");
+  });
+
+  it("shortens a path against the folder the session is in, and leaves the rest absolute", () => {
+    const at = (cwd: string) =>
+      formatDroppedPathsForSession(["/repo/src/a.ts"], { launcher: "shell", repoPath: "/repo", cwd });
+    expect(at("/repo/src")).toBe("a.ts ");
+    // `src/a.ts` typed in /repo/docs named a file that is not there.
+    expect(at("/repo/docs")).toBe("/repo/src/a.ts ");
+    expect(formatDroppedPathsForSession(["/repo/src/a.ts"], { launcher: "claude", repoPath: "/repo", cwd: "/repo/docs" })).toBe(
+      "@/repo/src/a.ts ",
+    );
+  });
+
+  it("matches a Windows or composed-differently path to its repository", () => {
+    expect(relativeToRepo("C:\\Work\\App\\src\\a.ts", "\\\\?\\c:\\work\\app", true)).toBe("src/a.ts");
+    expect(relativeToRepo("\\\\srv\\share\\app\\a.ts", "\\\\?\\UNC\\srv\\share\\app", true)).toBe("a.ts");
+    expect(relativeToRepo("/Users/x/cafe\u0301/A.ts", "/users/x/caf\u00e9", true)).toBe("A.ts");
+    expect(relativeToRepo("/Repo/a.ts", "/repo", false)).toBeNull();
+  });
+
+  it("keeps a backslash and outer spaces that are part of a POSIX name", () => {
+    expect(relativeToRepo("/repo/odd\\name.ts", "/repo")).toBe("odd\\name.ts");
+    expect(formatDroppedPathsForSession(["/repo/end "], { launcher: "shell", repoPath: "/repo" })).toBe("'end ' ");
+  });
+
+  it("quotes for a Windows shell", () => {
+    expect(windowsShellQuote("C:\\a\\b.ts")).toBe("C:\\a\\b.ts");
+    expect(windowsShellQuote("C:\\My Files\\b.ts")).toBe('"C:\\My Files\\b.ts"');
+    expect(windowsShellQuote("C:\\a & b")).toBe('"C:\\a & b"');
+    expect(windowsShellQuote("C:\\$x's.ts")).toBe("'C:\\$x''s.ts'");
   });
 });
