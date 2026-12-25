@@ -20864,6 +20864,11 @@ some-future-field whatever
     #[cfg(unix)]
     #[test]
     fn the_sweep_deletes_nothing_when_the_worktree_records_cannot_be_read() {
+        if !crate::test_support::mode_000_denies(
+            "the_sweep_deletes_nothing_when_the_worktree_records_cannot_be_read",
+        ) {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let (dir, _wt) = teardown_fixture(None);
         let aside = plant_aside(dir.path(), "1-31-1");
@@ -20886,6 +20891,11 @@ some-future-field whatever
     #[cfg(unix)]
     #[test]
     fn the_sweep_deletes_nothing_when_one_records_gitdir_cannot_be_read() {
+        if !crate::test_support::mode_000_denies(
+            "the_sweep_deletes_nothing_when_one_records_gitdir_cannot_be_read",
+        ) {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let (dir, _wt) = teardown_fixture(None);
         let aside = plant_aside(dir.path(), "1-32-1");
@@ -23187,6 +23197,9 @@ mod scan_once_tests {
     /// A stamp that cannot be proven never skips and is never kept.
     #[test]
     fn an_unprovable_stamp_measures_every_time() {
+        if !crate::test_support::mode_000_denies("an_unprovable_stamp_measures_every_time") {
+            return;
+        }
         let _serial = crate::test_support::env::env_serial();
         let (main, _parent, linked) = repo_with_worktrees(1);
         let dir = linked[0].clone();

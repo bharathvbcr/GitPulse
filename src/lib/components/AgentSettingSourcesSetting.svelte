@@ -18,7 +18,7 @@
    * other agent defaults through unchanged.
    */
   import { onMount } from "svelte";
-  import { AlertTriangle } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
   import {
     CLAUDE_SETTING_SOURCES,

@@ -3,16 +3,14 @@
 
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import {
-    AlertTriangle,
-    Bell,
-    ExternalLink,
-    FolderLock,
-    Lock,
-    RefreshCw,
-    ShieldCheck,
-    ShieldOff,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Bell from "@lucide/svelte/icons/bell";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import FolderLock from "@lucide/svelte/icons/folder-lock";
+  import Lock from "@lucide/svelte/icons/lock";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import ShieldOff from "@lucide/svelte/icons/shield-off";
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { askConfirm } from "../stores/modalStore";

@@ -28,7 +28,19 @@
    */
   import { onDestroy, onMount, tick } from "svelte";
   import { get } from "svelte/store";
-  import { AlertCircle, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, RefreshCw, RotateCw, Server } from "@lucide/svelte";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import ArrowRight from "@lucide/svelte/icons/arrow-right";
+  import Camera from "@lucide/svelte/icons/camera";
+  import CornerUpLeft from "@lucide/svelte/icons/corner-up-left";
+  import Crosshair from "@lucide/svelte/icons/crosshair";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import FileCode2 from "@lucide/svelte/icons/file-code-2";
+  import Globe from "@lucide/svelte/icons/globe";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
+  import Server from "@lucide/svelte/icons/server";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { openExternal } from "../desktop/openExternal";

@@ -3,7 +3,8 @@
 
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
-  import { Trash2, X } from "@lucide/svelte";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import X from "@lucide/svelte/icons/x";
   import { portal } from "../dom/portal";
   import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";

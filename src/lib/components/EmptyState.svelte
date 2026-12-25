@@ -8,7 +8,7 @@
    * "nothing here yet" renders through this so the quiet screens speak the same
    * language as the busy ones.
    */
-  import { Loader2 } from "@lucide/svelte";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
 
   export interface EmptyStateAction {
     label: string;

@@ -2147,6 +2147,11 @@ fn adversarial_an_unread_destination_hidden_by_the_cap_is_still_refused() {
 #[cfg(unix)]
 #[test]
 fn adversarial_an_unreadable_note_is_counted_and_untouched() {
+    if !crate::test_support::mode_000_denies(
+        "adversarial_an_unreadable_note_is_counted_and_untouched",
+    ) {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let dir = repo_with(&[
         ("a.md", "[b](b.md)\n"),

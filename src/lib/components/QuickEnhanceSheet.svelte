@@ -3,7 +3,8 @@
 
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Sparkles, X } from "@lucide/svelte";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import X from "@lucide/svelte/icons/x";
   import { portal } from "../dom/portal";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";

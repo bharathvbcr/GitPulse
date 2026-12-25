@@ -21,7 +21,10 @@
    *   trusted repository to run in; without one the warnings section says so
    *   instead of showing an empty, reassuring list.
    */
-  import { AlertTriangle, Check, RefreshCw, Wrench } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Check from "@lucide/svelte/icons/check";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Wrench from "@lucide/svelte/icons/wrench";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
   import { getDevcouncilSuite } from "../codeintel/client";

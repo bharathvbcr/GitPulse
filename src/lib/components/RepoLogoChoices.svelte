@@ -8,7 +8,8 @@
 </script>
 
 <script lang="ts">
-  import { FolderOpen, WandSparkles } from "@lucide/svelte";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import WandSparkles from "@lucide/svelte/icons/wand-sparkles";
   import { logoInitials, monogramColor } from "../repos/repoLogo";
   import { logoSubject, repoLogos, type LogoTab } from "../repos/repoLogos";
   import type { LogoCandidate, LogoChoice } from "../repos/repoLogoStore";

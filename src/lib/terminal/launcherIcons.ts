@@ -14,7 +14,8 @@
  * decorative.
  */
 
-import { FileText, Globe } from "@lucide/svelte";
+import FileText from "@lucide/svelte/icons/file-text";
+import Globe from "@lucide/svelte/icons/globe";
 import type { BrandMarkKind } from "../components/BrandMark.svelte";
 import type { TabKind } from "./tabs";
 

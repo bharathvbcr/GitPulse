@@ -64,7 +64,7 @@
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
-  import { hasUnstagedChanges, statusForSide, summarizeStatuses, uniqueRowKeys } from "../files/fileStatus";
+  import { hasUnstagedChanges, statusForSide, summarizeStatuses, understatedTotalTitle, uniqueRowKeys } from "../files/fileStatus";
   import {
     layoutStore,
     loadSections,
@@ -82,27 +82,25 @@
     SIDEBAR_MIN_WIDTH,
     SIDEBAR_RESIZE_STEP,
   } from "../sidebar/metrics";
-  import {
-    AlertTriangle,
-    Archive,
-    ArrowDownToLine,
-    ArrowUpFromLine,
-    CheckCircle2,
-    ChevronDown,
-    ChevronRight,
-    DownloadCloud,
-    FolderGit2,
-    FolderTree,
-    GitBranch,
-    GitGraph,
-    Minus,
-    PanelLeftClose,
-    PanelLeftOpen,
-    Pin,
-    PinOff,
-    Plus,
-    Search,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Archive from "@lucide/svelte/icons/archive";
+  import ArrowDownToLine from "@lucide/svelte/icons/arrow-down-to-line";
+  import ArrowUpFromLine from "@lucide/svelte/icons/arrow-up-from-line";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import DownloadCloud from "@lucide/svelte/icons/download-cloud";
+  import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitGraph from "@lucide/svelte/icons/git-graph";
+  import Minus from "@lucide/svelte/icons/minus";
+  import PanelLeftClose from "@lucide/svelte/icons/panel-left-close";
+  import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
+  import Pin from "@lucide/svelte/icons/pin";
+  import PinOff from "@lucide/svelte/icons/pin-off";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Search from "@lucide/svelte/icons/search";
   import ScrollCue from "./ScrollCue.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { prefersReducedMotion } from "../motion/easing";
@@ -423,6 +421,8 @@
   let dirtyCount = $derived(statusSummary.dirty);
   let totalAdditions = $derived(statusSummary.additions);
   let totalDeletions = $derived(statusSummary.deletions);
+  /** Set when any row's count was flagged: the totals are then a lower bound. */
+  let totalsUnderstated = $derived(understatedTotalTitle(statusSummary));
   let conflictedCount = $derived(statusSummary.conflicted);
   let changeSegments = $derived(workingTreeSegments(statusSummary));
   let changeBarLabel = $derived(
@@ -659,10 +659,10 @@
                 <button type="button" onclick={() => void repoStore.previewUncommitted()} class="flex items-center gap-1.5 min-w-0 flex-1 text-left hover:text-accent" title="Preview uncommitted files and modifications">
                   <span
                     class="font-mono text-meta shrink-0"
-                    title="Total added / deleted lines across all changed files"
+                    title={totalsUnderstated ?? "Total added / deleted lines across all changed files"}
                   >
-                    <span class="text-ok">+{totalAdditions}</span>
-                    <span class="text-danger">−{totalDeletions}</span>
+                    <span class={totalsUnderstated ? "text-warn" : "text-ok"}>{totalsUnderstated ? "~" : ""}+{totalAdditions}</span>
+                    <span class={totalsUnderstated ? "text-warn" : "text-danger"}>−{totalDeletions}</span>
                   </span>
                   <span class="truncate" title={`${dirtyCount} file${dirtyCount === 1 ? "" : "s"} with uncommitted changes`}>
                     {dirtyCount} changed file{dirtyCount === 1 ? "" : "s"}
@@ -690,10 +690,10 @@
               <button type="button" onclick={() => void repoStore.previewUncommitted()} class="flex items-center gap-1.5 min-w-0 flex-1 text-left hover:text-accent" title="Preview uncommitted files and modifications">
                 <span
                   class="font-mono text-meta shrink-0"
-                  title="Total added / deleted lines across all changed files"
+                  title={totalsUnderstated ?? "Total added / deleted lines across all changed files"}
                 >
-                  <span class="text-ok">+{totalAdditions}</span>
-                  <span class="text-danger">−{totalDeletions}</span>
+                  <span class={totalsUnderstated ? "text-warn" : "text-ok"}>{totalsUnderstated ? "~" : ""}+{totalAdditions}</span>
+                  <span class={totalsUnderstated ? "text-warn" : "text-danger"}>−{totalDeletions}</span>
                 </span>
                 <span class="truncate" title={`${dirtyCount} file${dirtyCount === 1 ? "" : "s"} with uncommitted changes`}>
                   {dirtyCount} changed file{dirtyCount === 1 ? "" : "s"}

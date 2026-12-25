@@ -202,7 +202,11 @@ describe("DiffViewer wiring", () => {
     // The regression: `commitId ? "commit" : filePath ? "file" : "range"` read
     // a range selection (filePath `from...to`, no commit) as a worktree file,
     // and offered the working tree's files beside a branch comparison.
-    expect(source).toContain("selectionKind: $repoStore.selectionKind,");
+    // Through a strictly-equal derived of the store's own field, so the rail
+    // is not rebuilt on every keystroke-driven repoStore publish.
+    expect(source).toContain("const selectionKind = $derived($repoStore.selectionKind);");
+    const rail = source.slice(source.indexOf("const rail = $derived("), source.indexOf("// --- History tab"));
+    expect(rail).toContain("      selectionKind,\n");
     expect(source).not.toMatch(/selectedFilePath\s*\?\s*"file"\s*:\s*"range"/);
   });
 

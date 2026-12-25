@@ -9,7 +9,11 @@
   import { describeFailure } from "../../ui/copy/describeFailure";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
-  import { Users, AlertTriangle, ShieldCheck, FileWarning, RefreshCw } from "@lucide/svelte";
+  import Users from "@lucide/svelte/icons/users";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import FileWarning from "@lucide/svelte/icons/file-warning";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
 
   let {
     knowledge = null,

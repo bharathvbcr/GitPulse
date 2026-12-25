@@ -91,3 +91,11 @@ describe("LanguageSegment", () => {
     expect(source).toContain('data-testid="empty-code-files"');
   });
 });
+
+describe("LanguageSegment percentage mode", () => {
+  it("rebuilds the mix when the mode changes, not on every interfaceStore publish", () => {
+    expect(source).toContain("const percentageMode = $derived($interfaceStore.codePercentageMode);");
+    expect(source).toContain("mix = describeLanguageMix(rawSnapshot, percentageMode);");
+    expect(source).not.toContain("describeLanguageMix(rawSnapshot, $interfaceStore");
+  });
+});

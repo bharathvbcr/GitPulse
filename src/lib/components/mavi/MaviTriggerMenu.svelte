@@ -7,23 +7,21 @@
    * `@`, or `&` is active at the caret. Keyboard navigation stays owned by the
    * parent textarea so typing is never interrupted.
    */
-  import {
-    ArrowUpRight,
-    Eraser,
-    FileCode2,
-    FileDiff,
-    GitBranch,
-    Minimize2,
-    Plus,
-    Power,
-    RefreshCw,
-    SlidersHorizontal,
-    Sparkles,
-    Square,
-    Terminal,
-    Wrench,
-    X,
-  } from "@lucide/svelte";
+  import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
+  import Eraser from "@lucide/svelte/icons/eraser";
+  import FileCode2 from "@lucide/svelte/icons/file-code-2";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import Minimize2 from "@lucide/svelte/icons/minimize-2";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Power from "@lucide/svelte/icons/power";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import Square from "@lucide/svelte/icons/square";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import Wrench from "@lucide/svelte/icons/wrench";
+  import X from "@lucide/svelte/icons/x";
   import { LAYERS } from "../../ui/layers";
   import LauncherIcon from "../LauncherIcon.svelte";
   import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";

@@ -33,7 +33,10 @@
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { markEnter, markExit } from "../ui/headerMotion";
-  import { CloudDownload, AlertTriangle, CircleCheck, X } from "@lucide/svelte";
+  import CloudDownload from "@lucide/svelte/icons/cloud-download";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import CircleCheck from "@lucide/svelte/icons/circle-check";
+  import X from "@lucide/svelte/icons/x";
 
   let running = $state<"fetch" | "pull" | null>(null);
   let progress = $state<{ done: number; total: number } | null>(null);

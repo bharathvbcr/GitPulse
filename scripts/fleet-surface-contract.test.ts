@@ -85,7 +85,10 @@ describe("Fleet is swapped by hiding, never by unmounting", () => {
     // An `{#if fleetOpen}` / `{:else}` swap would destroy that subtree on
     // every toggle: the PTY dies with its pane, and coming back re-hydrates
     // every open tab from scratch.
-    expect(app).toContain('class:hidden={$interfaceStore.globalSurface !== "repository"}');
+    expect(app).toContain('class:hidden={globalSurface !== "repository"}');
+    // The surface is read through a derived string, so a publish of another
+    // interface field does not re-run the swap.
+    expect(app).toContain("const globalSurface = $derived($interfaceStore.globalSurface);");
     expect(app).toContain('class:hidden={!fleetOpen}');
   });
 

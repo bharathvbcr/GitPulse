@@ -16,7 +16,7 @@
    * primary button with a verb (UI_RULES §3) and no magnifier.
    */
   import { tick } from "svelte";
-  import { Loader2 } from "@lucide/svelte";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
   import { currentRepoPath } from "../stores/repoStore";
   import {
     suspectsQuery,
