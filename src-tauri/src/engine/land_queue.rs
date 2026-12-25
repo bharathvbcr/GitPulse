@@ -1436,10 +1436,30 @@ struct QueueEntry {
     state: Mutex<EntryState>,
     outcome: Mutex<Option<Result<LandOutcome, LandError>>>,
     plan_meta: Mutex<LandPlanMeta>,
+    /// Why the secret scan refuses this request, if it does. Scanned once, not
+    /// again for every retry and bisection step.
+    secret_refusal: OnceLock<Option<String>>,
     done_cv: Condvar,
 }
 
 impl QueueEntry {
+    /// Compares with the target branch itself, not with the attempt's tip: a
+    /// speculative tip exists only in a quarantine.
+    fn secret_refusal(&self, target_branch: &str) -> Option<&str> {
+        self.secret_refusal
+            .get_or_init(|| {
+                crate::leak_scan::range::guard_land(
+                    &self.req.repo,
+                    &self.req.source_oid,
+                    &format!("refs/heads/{target_branch}"),
+                    self.req.squash,
+                )
+                .err()
+                .map(crate::ipc_error::CommandError::into_message)
+            })
+            .as_deref()
+    }
+
     fn is_canceled(&self) -> bool {
         self.req
             .cancel
@@ -2625,6 +2645,12 @@ impl LandQueueRegistry {
         // after that, gc can remove it.
         quarantine.pack_and_migrate()?;
         drop(quarantine);
+
+        // The source's commits and what the resolution added to them.
+        crate::leak_scan::range::guard_land(&req.repo, &candidate_commit_oid, &actual_tip, false)
+            .map_err(|e| LandError::Rejected {
+            message: e.into_message(),
+        })?;
 
         // Fail-closed scratch verification on the merge commit.
         let policy = self
@@ -6555,6 +6581,13 @@ impl LandQueueRegistry {
         refuse_partial_clone(repo).map_err(|e| LandError::PermissionDenied {
             message: e.into_message(),
         })?;
+        // Before the quarantine opens: its deadline is already running then, and
+        // its git stream holds a spawn slot these scans would wait for.
+        for &idx in remaining {
+            if is_full_oid(&batch[idx].req.source_oid) {
+                batch[idx].secret_refusal(target_branch);
+            }
+        }
         let mut quarantine = QuarantineSession::open_with_parent_quarantines(
             repo,
             Instant::now() + DEFAULT_TIMEOUT,
@@ -6645,6 +6678,19 @@ impl LandQueueRegistry {
                     StepResult::AlreadyLanded {
                         landed_oid: req.source_oid.clone(),
                         reverted_by: None,
+                    },
+                ));
+                continue;
+            }
+
+            if let Some(message) = batch[orig_idx].secret_refusal(target_branch) {
+                steps.push((
+                    orig_idx,
+                    StepResult::Fail {
+                        err: LandError::Rejected {
+                            message: message.to_string(),
+                        },
+                        tip_independent: true,
                     },
                 ));
                 continue;
@@ -11174,6 +11220,7 @@ fn submit_with_plan_inner_with_spawner(
             state: Mutex::new(EntryState::Queued),
             outcome: Mutex::new(None),
             plan_meta: Mutex::new(LandPlanMeta::default()),
+            secret_refusal: OnceLock::new(),
             done_cv: Condvar::new(),
         });
 
@@ -11286,6 +11333,7 @@ fn enqueue_entry(
         state: Mutex::new(EntryState::Queued),
         outcome: Mutex::new(None),
         plan_meta: Mutex::new(LandPlanMeta::default()),
+        secret_refusal: OnceLock::new(),
         done_cv: Condvar::new(),
     });
 
@@ -11494,6 +11542,7 @@ mod tests {
                 state: Mutex::new(EntryState::Queued),
                 outcome: Mutex::new(None),
                 plan_meta: Mutex::new(LandPlanMeta::default()),
+                secret_refusal: OnceLock::new(),
                 done_cv: Condvar::new(),
             })
         };
@@ -11555,6 +11604,53 @@ mod tests {
         let oid = git(repo, &["rev-parse", "HEAD"]);
         git(repo, &["checkout", "-q", "main"]);
         oid
+    }
+
+    /// A lane whose commits hold a credential is refused on its own. One that
+    /// deleted the credential again lands as a squash, which leaves its history
+    /// out, and not as a merge, which would keep it.
+    #[test]
+    fn a_lane_with_a_credential_is_refused_and_its_siblings_land() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let token = crate::leak_scan::tests::github_pat();
+        let secret = format!("TOKEN={token}\n");
+        let dirty = make_branch_commit(repo, "lane-secret", "secrets.env", &secret, &base);
+        let clean = make_branch_commit(repo, "lane-clean", "clean.txt", "all good\n", &base);
+        let added = make_branch_commit(repo, "lane-added", "gone.env", &secret, &base);
+        let deleted = make_branch_commit(repo, "lane-deleted", "gone.env", "TOKEN=\n", &added);
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| Ok(())),
+        ));
+        let results = registry.submit_batch(vec![
+            app_request(repo, "lane-secret", "main", &dirty),
+            app_request(repo, "lane-clean", "main", &clean),
+            app_request(repo, "lane-deleted", "main", &deleted),
+        ]);
+        let mut squashed = app_request(repo, "lane-deleted", "main", &deleted);
+        squashed.squash = true;
+        let squashed = registry.submit(squashed);
+
+        for (index, place) in [(0, "secrets.env:1"), (2, "gone.env:1")] {
+            let Err(LandError::Rejected { message }) = &results[index] else {
+                panic!("lane {index} must be refused, got {:?}", results[index]);
+            };
+            assert!(
+                message.contains("Landing blocked by the secret scan"),
+                "{message}"
+            );
+            assert!(message.contains(place), "{message}");
+            assert!(!message.contains(&token), "the refusal repeats the value");
+        }
+        assert!(results[1].is_ok(), "{:?}", results[1]);
+        assert!(squashed.is_ok(), "{squashed:?}");
+        assert!(repo.join("clean.txt").exists());
+        assert!(repo.join("gone.env").exists());
+        assert!(!repo.join("secrets.env").exists());
+        assert!(!git(repo, &["log", "-p", "--format=", "main"]).contains(&token));
     }
 
     /// `verify_in_scratch` in a repository with no verification command to run
@@ -16878,6 +16974,7 @@ qa = "require_full_suite"
                     state: Mutex::new(EntryState::Queued),
                     outcome: Mutex::new(None),
                     plan_meta: Mutex::new(LandPlanMeta::default()),
+                    secret_refusal: OnceLock::new(),
                     done_cv: Condvar::new(),
                 }));
             }
@@ -17237,6 +17334,7 @@ qa = "require_full_suite"
                     state: Mutex::new(EntryState::Queued),
                     outcome: Mutex::new(None),
                     plan_meta: Mutex::new(LandPlanMeta::default()),
+                    secret_refusal: OnceLock::new(),
                     done_cv: Condvar::new(),
                 }));
             }
@@ -18643,6 +18741,7 @@ exit 0
             state: Mutex::new(EntryState::Queued),
             outcome: Mutex::new(None),
             plan_meta: Mutex::new(LandPlanMeta::default()),
+            secret_refusal: OnceLock::new(),
             done_cv: Condvar::new(),
         });
 
@@ -23164,6 +23263,7 @@ exit 0
                 state: Mutex::new(EntryState::Queued),
                 outcome: Mutex::new(None),
                 plan_meta: Mutex::new(LandPlanMeta::default()),
+                secret_refusal: OnceLock::new(),
                 done_cv: Condvar::new(),
             })
         })
@@ -24330,6 +24430,7 @@ exit {code}
                 state: Mutex::new(EntryState::Queued),
                 outcome: Mutex::new(None),
                 plan_meta: Mutex::new(LandPlanMeta::default()),
+                secret_refusal: OnceLock::new(),
                 done_cv: Condvar::new(),
             })
         })
@@ -24536,6 +24637,7 @@ exit {code}
                     state: Mutex::new(EntryState::Queued),
                     outcome: Mutex::new(None),
                     plan_meta: Mutex::new(LandPlanMeta::default()),
+                    secret_refusal: OnceLock::new(),
                     done_cv: Condvar::new(),
                 })
             })
@@ -24636,6 +24738,7 @@ exit {code}
                     state: Mutex::new(EntryState::Queued),
                     outcome: Mutex::new(None),
                     plan_meta: Mutex::new(LandPlanMeta::default()),
+                    secret_refusal: OnceLock::new(),
                     done_cv: Condvar::new(),
                 }));
             }

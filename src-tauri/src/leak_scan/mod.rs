@@ -16,7 +16,7 @@
 //! opt-in deep scan, which also reads the files git ignores.
 //!
 //! The module is pure over bytes. [`staged`] (what a commit adds), [`range`]
-//! (what a push sends) and [`worktree`] (every tracked and untracked,
+//! (what a push sends or a landing adds) and [`worktree`] (every tracked and untracked,
 //! non-ignored file on disk, the Health panel's Secrets scan) are the places
 //! that run git.
 
@@ -595,6 +595,6 @@ mod recall_tests;
 #[cfg(test)]
 mod staged_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod worktree_tests;

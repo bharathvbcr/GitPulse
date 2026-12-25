@@ -8,7 +8,10 @@
 use super::super::staged::Policy;
 use super::super::tests::{aws_key_id, github_pat};
 use super::super::{scans_completed, SkipReason};
-use super::{guard_push_within, resolve_push, scan_range, PushRefs, RangeLimits};
+use super::{
+    guard_land, guard_land_within, guard_push_within, resolve_push, scan_range, PushRefs,
+    RangeLimits,
+};
 use crate::engine::git_writer::GitWriter;
 use crate::ipc_error::IpcErrorKind;
 use crate::procguard::LockedSpawn;
@@ -792,4 +795,30 @@ fn a_missing_tag_object_fails_closed() {
         &mut super::Tally::default(),
     )
     .expect_err("a tag that cannot be read is not clean");
+}
+
+#[test]
+fn a_landing_is_refused_for_a_finding_and_not_for_what_was_not_read() {
+    let pair = Pair::new();
+    let repo = pair.work.path();
+    let onto = pair.head();
+    let secret = pair.commit("k.env", &format!("AWS={}\n", aws_key_id()), "key");
+    let gone = pair.commit("k.env", "AWS=\n", "key deleted");
+
+    for (source, squash) in [(&secret, false), (&secret, true), (&gone, false)] {
+        let err = guard_land(repo, source, &onto, squash).expect_err("the branch adds a key");
+        assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
+        assert!(!err.message().contains(&aws_key_id()), "{}", err.message());
+    }
+    guard_land(repo, &gone, &onto, true).expect("a squash lands the net change only");
+    guard_land(repo, &gone, &secret, false).expect("the target already has the key");
+
+    let newest_only = RangeLimits {
+        commits: 1,
+        ..RangeLimits::LAND
+    };
+    guard_land_within(repo, &gone, &onto, false, newest_only)
+        .expect("a bound that is reached does not refuse a landing");
+    guard_land(repo, &"0".repeat(40), &onto, false)
+        .expect("a scan that fails does not refuse a landing");
 }

@@ -343,6 +343,39 @@ fn prepare_with_message_records_custom_commit_message() {
     );
 }
 
+#[test]
+fn prepare_refuses_a_branch_that_adds_a_credential() {
+    let (dir, lane) = lane_fixture();
+    let repo = dir.path();
+    let key = crate::leak_scan::tests::aws_key_id();
+    std::fs::write(lane.path().join("aws.env"), format!("KEY={key}\n")).unwrap();
+    git(lane.path(), &["add", "aws.env"]);
+    git(lane.path(), &["commit", "-q", "-m", "adds a key"]);
+    let target_sha = git(repo, &["rev-parse", "refs/heads/main"]);
+    let branch_sha = git(repo, &["rev-parse", "refs/heads/feature-x"]);
+    for squash in [false, true] {
+        let refused = crate::engine::merge_tree::prepare(
+            repo,
+            "feature-x",
+            "main",
+            &target_sha,
+            &branch_sha,
+            squash,
+            &mut allow_all,
+        )
+        .unwrap_err();
+        let crate::engine::merge_tree::IntegrateFailure::Refused { message } = refused else {
+            panic!("squash {squash}: {refused:?}");
+        };
+        assert!(
+            message.contains("Landing blocked by the secret scan"),
+            "{message}"
+        );
+        assert!(message.contains("aws.env:1"), "{message}");
+        assert!(!message.contains(&key), "the refusal repeats the value");
+    }
+}
+
 /// A sibling whose directory is gone cannot be shown clean, so it refuses.
 #[test]
 fn a_sibling_checkout_that_cannot_be_read_refuses() {

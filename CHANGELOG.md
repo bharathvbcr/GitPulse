@@ -535,6 +535,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **Landing a branch scans it for credentials.** The land queue and lane merges
+  that Waylode builds without a checkout run no commit hook, and nothing scanned
+  what they added. A branch whose commits hold a credential is now refused, with
+  the file and line, and the other branches in the batch still land. A squash is
+  judged on its net change, so a key that was added and deleted again does not
+  stop it. If a finding is not a real credential, merge the branch in a checkout.
+
 - **Brackets around a command no longer hide the settings or hook file it writes.**
   An agent's command in a subshell, such as `(echo '{}' > .mcp.json)`, was not
   recognized as writing a protected file, because the closing bracket was read as

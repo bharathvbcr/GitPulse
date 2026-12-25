@@ -115,7 +115,7 @@ another checkout of the same repository are refused too. Hooks never answer `all
 cannot override your own permission rules, and a hook failure never blocks a tool call, except that
 a long command is refused while Manvi's answer is missing.
 
-**Other guards.** The secret gate (`dc-redact`) scans commits and pushes that Waylode makes; it does not
+**Other guards.** The secret gate (`dc-redact`) scans commits and pushes that Waylode makes and branches it lands without a checkout; it does not
 catch an agent's own raw `git commit`. Claude Code's gated git commands record pre-operation snapshots under
 `refs/gitpulse/ops/` (macOS only, best effort: a command is logged as unsnapshotted if the snapshot deadline is missed; Waylode's own UI git operations snapshot too), which you can restore with a checked undo from HEAD moves. Agents can list them over MCP but not undo one. Opt-in turn checkpoints
 under `refs/gitpulse/turns/` capture the working tree (macOS only; off by default — toggle **Settings → Agents → Agent safety and checkpoints** or click **Enable turn checkpoints** in the Turn checkpoints panel): Claude Code at a turn's start and end,

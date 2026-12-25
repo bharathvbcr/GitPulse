@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Secret scan of what a push sends, and the push gate on it.
+//! Secret scan of what a push sends, and the push gate on it. [`guard_land`]
+//! is the same scan for a branch landing on a target.
 //!
 //! A push sends every commit reachable from the refs it updates that the
 //! remote does not already have. For each of those commits this reads what
@@ -60,7 +61,7 @@
 //! fetched from a promisor remote: a commit whose objects are not all here
 //! fails the scan.
 
-use super::staged::{refusal, scan_blobs, scan_message, Gate, Policy, ScanFailure};
+use super::staged::{refusal, scan_blobs, scan_diff, scan_message, Gate, Policy, ScanFailure};
 use super::{
     note_scan_completed, pair_sections, parse_patch, parse_raw, Paired, RawEntry, SkipReason,
     Tally, ENGINE,
@@ -97,6 +98,13 @@ impl RangeLimits {
         commits: 2_000,
         patch_bytes: 256 * 1024 * 1024,
         time: Duration::from_secs(60),
+    };
+
+    /// What a landing is scanned within. Less time than a push: the lanes
+    /// behind it wait, and reaching a bound does not refuse a landing.
+    pub const LAND: Self = Self {
+        time: Duration::from_secs(20),
+        ..Self::DEFAULT
     };
 }
 
@@ -911,6 +919,67 @@ pub fn guard_push_within(
         }
         Ok(scan) => Err(refusal(Gate::Push, Some(&scan.tally), None)),
         Err(failure) => Err(refusal(Gate::Push, None, Some(&failure))),
+    }
+}
+
+/// The landing gate, for merges built in the object database, where no commit
+/// hook runs. Refuses when what `source` adds to `onto` (a commit or a full
+/// ref name) holds a credential: in any of its commits, or for a squash,
+/// which leaves those commits out of the target's history, in the net change.
+///
+/// Unlike the commit and push gates, only a finding refuses. Input that could
+/// not be read is logged and the landing goes on: a landing stays in this
+/// repository, no one can override it here, and [`guard_push`] still refuses
+/// to send what it cannot read.
+pub fn guard_land(repo: &Path, source: &str, onto: &str, squash: bool) -> Result<(), CommandError> {
+    guard_land_within(repo, source, onto, squash, RangeLimits::LAND)
+}
+
+/// [`guard_land`] within `limits` rather than the default ones.
+fn guard_land_within(
+    repo: &Path,
+    source: &str,
+    onto: &str,
+    squash: bool,
+    limits: RangeLimits,
+) -> Result<(), CommandError> {
+    let scan = if squash {
+        without_lazy_fetch(|| scan_diff(repo, &format!("{onto}...{source}"), &[]))
+            .map(|scan| scan.tally)
+    } else {
+        let range = PushRange {
+            remote: String::new(),
+            include: vec![source.to_string()],
+            exclude: vec![onto.to_string()],
+            non_commits: Vec::new(),
+            tags: Vec::new(),
+        };
+        scan_range(repo, &range, limits).map(|scan| scan.tally)
+    };
+    match scan {
+        Ok(tally) if tally.hits_total > 0 => Err(refusal(Gate::Land, Some(&tally), None)),
+        Ok(tally) if tally.is_clean() => {
+            log::info!(
+                target: "leak_scan",
+                "landing scanned clean by {ENGINE}: {} inputs, {} lines, {} bytes",
+                tally.inputs_scanned,
+                tally.lines_scanned,
+                tally.bytes_scanned
+            );
+            Ok(())
+        }
+        Ok(tally) => {
+            log::warn!(
+                target: "leak_scan",
+                "landing goes on with {} inputs unscanned; no credential in the rest",
+                tally.skipped_total
+            );
+            Ok(())
+        }
+        Err(failure) => {
+            log::warn!(target: "leak_scan", "landing goes on unscanned: {}", failure.0);
+            Ok(())
+        }
     }
 }
 

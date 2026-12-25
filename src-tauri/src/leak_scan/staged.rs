@@ -47,8 +47,7 @@ const _: () = assert!(STREAM_BUDGET_BYTES < MAX_DRAINED_OUTPUT_BYTES as u64);
 /// no colour codes, no nested submodule diff (`diff.submodule=diff` would add
 /// sections no listing entry names), renames detected the same way in both
 /// listings.
-const DIFF_OPTIONS: [&str; 6] = [
-    "--cached",
+const DIFF_OPTIONS: [&str; 5] = [
     "--no-ext-diff",
     "--no-textconv",
     "--no-color",
@@ -68,10 +67,11 @@ pub struct StagedScan {
     pub duration_ms: u64,
 }
 
-fn diff_args<'a>(extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
+fn diff_args<'a>(what: &'a str, extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
     let mut args = vec!["diff"];
     args.extend_from_slice(&DIFF_OPTIONS);
     args.extend_from_slice(extra);
+    args.push(what);
     if !pathspec.is_empty() {
         args.push("--");
         args.extend(pathspec.iter().map(String::as_str));
@@ -91,13 +91,26 @@ pub(super) fn scan_message(label: &str, message: &[u8], tally: &mut Tally) {
 /// empty. Pass the exact pathspec strings the commit itself is given, so the
 /// scan and the commit cannot select different files.
 pub fn scan_staged(repo: &Path, pathspec: &[String]) -> Result<StagedScan, ScanFailure> {
+    scan_diff(repo, "--cached", pathspec)
+}
+
+/// Scan what one `git diff` adds. `what` is the argument that says which:
+/// `--cached`, or a revision range.
+pub(super) fn scan_diff(
+    repo: &Path,
+    what: &str,
+    pathspec: &[String],
+) -> Result<StagedScan, ScanFailure> {
     let started = Instant::now();
-    let raw = git(repo, &diff_args(&["--raw", "-z", "--no-abbrev"], pathspec))
-        .map_err(|_| ScanFailure("git could not list the staged changes".into()))?;
+    let raw = git(
+        repo,
+        &diff_args(what, &["--raw", "-z", "--no-abbrev"], pathspec),
+    )
+    .map_err(|_| ScanFailure("git could not list the staged changes".into()))?;
     let entries = parse_raw(&raw).ok_or_else(|| {
         ScanFailure("the staged-change listing was not in the expected form".into())
     })?;
-    let patch = git(repo, &diff_args(&["-p", "-U0"], pathspec))
+    let patch = git(repo, &diff_args(what, &["-p", "-U0"], pathspec))
         .map_err(|_| ScanFailure("git could not produce the staged diff".into()))?;
     let sections = parse_patch(&patch).map_err(|e| ScanFailure(e.describe().into()))?;
     // Both listings come from one diff queue; `pair_sections` is the one place
@@ -373,6 +386,9 @@ pub enum Gate {
     Push,
     /// The creation of an annotated tag ([`guard_tag_message`]).
     Tag,
+    /// Landing a branch on a target in the object database
+    /// ([`super::range::guard_land`]).
+    Land,
 }
 
 impl Gate {
@@ -398,6 +414,13 @@ impl Gate {
                 unread: "The tag message could not be scanned",
                 remedy: "An annotated tag's message is pushed with the tag: remove the credential from the message.",
                 inputs: "tag message",
+            },
+            Self::Land => GateWording {
+                name: "land",
+                stopped: "Landing blocked by the secret scan. Nothing was merged.",
+                unread: "What this branch would land could not be scanned",
+                remedy: "Landing would put each of these in the target's history. Rewrite the commits that added it, or delete it on the branch and land a squash. If none of them is a real credential, a person can merge the branch in a checkout.",
+                inputs: "input the branch would land",
             },
         }
     }
