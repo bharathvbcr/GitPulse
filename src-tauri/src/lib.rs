@@ -777,6 +777,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
+            // Also off the setup path: it runs the user's shell profile.
+            #[cfg(unix)]
+            engine::process::start_login_shell_path_probe();
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(e) = desktop::install_menu(app.handle()) {

@@ -3245,15 +3245,6 @@ fn default_shell() -> String {
         .unwrap_or_else(|| fallback.into())
 }
 
-/// Shells that accept `-l` as "start as a login shell".
-///
-/// A closed set rather than "append `-l` to whatever `$SHELL` names": an
-/// unknown shell handed an unknown flag fails to start at all, and a terminal
-/// that will not open is strictly worse than one with a short `PATH`.
-const LOGIN_FLAG_SHELLS: &[&str] = &[
-    "zsh", "bash", "sh", "dash", "ksh", "mksh", "fish", "tcsh", "csh",
-];
-
 /// The login flag `shell` must be started with, or `None` to start it plain.
 ///
 /// A GUI-launched macOS app inherits launchd's environment, not the user's, so
@@ -3270,7 +3261,9 @@ fn login_flag(shell: &str) -> Option<&'static str> {
         return None;
     }
     let name = std::path::Path::new(shell).file_name()?.to_str()?;
-    LOGIN_FLAG_SHELLS.contains(&name).then_some("-l")
+    crate::engine::process::LOGIN_FLAG_SHELLS
+        .contains(&name)
+        .then_some("-l")
 }
 
 /// Terminal-identity variables the child needs that a GUI launch does not set.
@@ -16046,6 +16039,38 @@ mod tests {
         );
         // The inherited entries are still there, ahead of the fallbacks.
         assert!(std::env::split_paths(&child_path).any(|p| p == std::path::Path::new("/usr/bin")));
+    }
+
+    /// The same, for a directory only the user's login shell knows.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_cli_on_the_login_shell_path_resolves_and_the_child_can_find_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("corp/tools");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A name no host can have: the real directories come first or after.
+        let agent = bin.join("waylode-login-path-agent");
+        std::fs::write(&agent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let build = || {
+            build_pty_command(
+                "waylode-login-path-agent",
+                false,
+                None,
+                None,
+                home.path(),
+                &gui_launch_env(home.path()),
+            )
+        };
+        assert_eq!(build().resolved, "waylode-login-path-agent");
+
+        let built =
+            crate::engine::process::with_login_shell_path_for_test(vec![bin.clone()], build);
+        assert_eq!(built.resolved, agent.to_string_lossy());
+        let child_path = env_of(&built.cmd, "PATH").expect("child PATH is set");
+        assert!(std::env::split_paths(&child_path).any(|p| p == bin));
     }
 
     /// A name that resolves nowhere passes through unchanged, so the spawn

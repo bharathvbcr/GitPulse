@@ -958,6 +958,11 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             }
         });
     }
+    if install_shutdown_hook {
+        // This process resolves the agent CLIs it starts, and it outlives the
+        // app that started it, so it asks for itself.
+        crate::engine::process::start_login_shell_path_probe();
+    }
     log::info!(target: "terminal_host", "terminal host (protocol {PROTOCOL}, build {}) listening", crate::updates::CURRENT_VERSION);
     // SAFETY: `getuid` reads this process's real user id and cannot fail.
     let own = unsafe { libc::getuid() };
