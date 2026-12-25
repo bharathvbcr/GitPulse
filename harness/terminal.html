@@ -3239,6 +3239,31 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             }
           }
           button("Close split view").click(); await wait(250);
+
+          // A stacked sash dragged to the top of a dock too short for it: the canvas keeps its height, and both panes their minimum.
+          button("Split terminal down").click(); await wait(360);
+          const stacked = visible(".terminal-split-sash")[0];
+          check("a split down has a sash to drag", () => stacked?.getAttribute("aria-orientation") === "horizontal");
+          if (stacked) {
+            const canvas = document.querySelector(".terminal-panes-canvas");
+            const area = canvas.parentElement;
+            const areaStyle = area.getAttribute("style");
+            area.style.flex = "none"; area.style.height = "300px";
+            await wait(200);
+            const before = canvas.clientHeight;
+            const box = stacked.getBoundingClientRect(), top = canvas.getBoundingClientRect().top;
+            stacked.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerId: 42, clientX: box.left + 20, clientY: box.top + 2 }));
+            window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 42, clientX: box.left + 20, clientY: top + 20 }));
+            await frame(); await frame();
+            window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 42 }));
+            await wait(200);
+            const heights = shownPanels().map((el) => Math.round(el.getBoundingClientRect().height));
+            check(`dragging a stacked sash to the top leaves the canvas ${before}px tall, not ${canvas.clientHeight}, and the panes ${JSON.stringify(heights)}`, () =>
+              before === 400 && canvas.clientHeight === before && heights.length === 2 && heights.every((height) => height >= 199));
+            if (areaStyle === null) area.removeAttribute("style"); else area.setAttribute("style", areaStyle);
+            await wait(200);
+          }
+          button("Close split view").click(); await wait(250);
         });
 
         await section(async (check) => { check("no runtime errors", () => report.errors.length === 0); });

@@ -637,6 +637,8 @@
   let browsers = $state<Record<string, BrowserSession | undefined>>({});
   let filePanes = $state<Record<string, TerminalFilePane | undefined>>({});
   let panesContainerEl = $state<HTMLDivElement | null>(null);
+  /** The height the dock gives the pane area, 0 until measured; a hidden dock keeps the last one. */
+  let paneAreaHeight = $state(0);
   /** The session types this host can open; browser sessions are macOS-only. */
   const sessionTypes = $derived(sessionTypesFor($hostPlatform.browser_sessions));
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
@@ -895,7 +897,7 @@
     });
   });
   const splitIds = $derived(splitRoot ? visibleIds : null);
-  const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
+  const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId, paneAreaHeight));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
   /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
   const broadcastEligible = $derived(
@@ -3749,10 +3751,20 @@
   });
   $effect(() => {
     const canvas = panesContainerEl;
-    if (!canvas || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => scheduleSplitGridReport());
+    if (!canvas) return;
+    const area = canvas.parentElement;
+    const measureArea = () => {
+      const height = area?.clientHeight ?? 0;
+      if (height > 0) paneAreaHeight = height;
+    };
+    measureArea();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      measureArea();
+      scheduleSplitGridReport();
+    });
     observer.observe(canvas);
-    if (canvas.parentElement) observer.observe(canvas.parentElement);
+    if (area) observer.observe(area);
     return () => observer.disconnect();
   });
 
@@ -4419,7 +4431,7 @@
       ) {
         if (zoomedPaneId) zoomedPaneId = null;
         const dir = splitAction.slice("focus-".length) as "left" | "right" | "up" | "down";
-        const neighbor = activeId ? adjacentPane(splitRoot, activeId, dir) : null;
+        const neighbor = activeId ? adjacentPane(splitRoot, activeId, dir, paneAreaHeight) : null;
         if (neighbor) selectTab(neighbor);
       }
       return true;
