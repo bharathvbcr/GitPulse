@@ -698,6 +698,7 @@ impl CoverageScanner {
         let mut truncated = detected.listing_partial;
         let mut limit_notices: Vec<CoverageScanLimit> = Vec::new();
         let mut probed = BTreeSet::new();
+        let mut package_dirs = BTreeSet::new();
         let candidates = {
             let mut c = collect_candidates(
                 &families,
@@ -708,11 +709,10 @@ impl CoverageScanner {
             if extend_directory_candidates(
                 repo,
                 &families,
-                &detected.cargo_dirs,
-                &detected.jvm_dirs,
-                &detected.package_swift_dirs,
+                &detected,
                 &mut c,
                 &mut probed,
+                &mut package_dirs,
             ) {
                 // A probed directory dropped an artifact-shaped entry beyond
                 // the MAX_DIR_ENTRIES window; readdir order is arbitrary, so
@@ -723,7 +723,8 @@ impl CoverageScanner {
         };
         // Recorded before any artifact is read, so a report rewritten while
         // this scan runs still differs from what the watcher was told.
-        let watch = ArtifactLocations::new(repo, &candidates, probed);
+        let mut watch = ArtifactLocations::new(repo, &candidates, probed);
+        watch.packages = package_dirs;
 
         // Stat once up front and consider existing artifacts first: static
         // spec paths that don't exist must not burn the `max_artifacts` cap
@@ -1146,6 +1147,9 @@ pub(crate) struct ArtifactLocations {
     pub(crate) files: BTreeMap<String, BTreeSet<String>>,
     /// Repo-relative directories listed for artifact-shaped names.
     pub(crate) probed: BTreeSet<String>,
+    /// The directories above that only a nested package put here. There can be
+    /// hundreds, so a watch with few places takes the others first.
+    pub(crate) packages: BTreeSet<String>,
     /// The artifacts on disk just before this scan read them.
     pub(crate) seen: ArtifactStamps,
 }
@@ -3237,6 +3241,9 @@ struct FamilyScan {
     /// Non-root directories holding a Maven or Gradle build file: the modules
     /// whose own `target/site/jacoco` or `build/reports/jacoco` is probed.
     jvm_dirs: Vec<String>,
+    /// Non-root packages of the ecosystems [`nested_manifest_family`] names,
+    /// by family: each writes its report under itself, never at the root.
+    nested_dirs: BTreeMap<&'static str, Vec<String>>,
     go_work_at_root: bool,
     package_swift_dirs: Vec<String>,
     has_python_tests: bool,
@@ -3269,6 +3276,7 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
     let mut cargo_dirs: Vec<String> = Vec::new();
     let mut go_mod_dirs: Vec<String> = Vec::new();
     let mut jvm_dirs: Vec<String> = Vec::new();
+    let mut nested_dirs: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut go_work_at_root = false;
     let mut package_swift_dirs: Vec<String> = Vec::new();
     let mut has_python_tests = false;
@@ -3328,6 +3336,17 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
                 has_dotnet_proj = true;
             }
         }
+        if let Some(family) = nested_manifest_family(name) {
+            let dir = rel_parent_dir(&rel);
+            let dirs = nested_dirs.entry(family).or_default();
+            if !dir.is_empty() && !coverage_third_party_dir(&dir) && !dirs.contains(&dir) {
+                if dirs.len() >= MAX_NESTED_PACKAGES {
+                    listing_partial = true;
+                } else {
+                    dirs.push(dir);
+                }
+            }
+        }
         if is_python_test_path(&rel) {
             has_python_tests = true;
         }
@@ -3380,12 +3399,14 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
     cargo_dirs.sort();
     go_mod_dirs.sort();
     jvm_dirs.sort();
+    nested_dirs.values_mut().for_each(|dirs| dirs.sort());
     package_swift_dirs.sort();
     Ok(FamilyScan {
         families,
         cargo_dirs,
         go_mod_dirs,
         jvm_dirs,
+        nested_dirs,
         go_work_at_root,
         package_swift_dirs,
         has_python_tests,
@@ -3471,6 +3492,31 @@ fn collect_candidates(
 /// monorepo with hundreds of build files must not turn a scan into hundreds of
 /// stats; hitting it marks the scan capped.
 const MAX_JVM_MODULES: usize = 128;
+
+/// Cap on the packages of one ecosystem probed for their own reports. Each
+/// costs a handful of stats, so it is well above a real monorepo; hitting it
+/// marks the scan capped.
+const MAX_NESTED_PACKAGES: usize = 512;
+
+/// The family whose package a manifest named `name` declares, for the
+/// ecosystems where the tool writes the report beside the manifest. A
+/// `CMakeLists.txt` is not one: most of them belong to the build above.
+fn nested_manifest_family(name: &str) -> Option<&'static str> {
+    match name {
+        "package.json" => Some("javascript"),
+        "pyproject.toml" | "setup.py" | "setup.cfg" => Some("python"),
+        "composer.json" => Some("php"),
+        "Gemfile" => Some("ruby"),
+        "pubspec.yaml" => Some("dart"),
+        _ if [".csproj", ".fsproj", ".vbproj"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix)) =>
+        {
+            Some("dotnet")
+        }
+        _ => None,
+    }
+}
 
 /// Report locations relative to a non-root Maven or Gradle module directory.
 fn nested_jvm_specs() -> &'static [(&'static str, CoverageFormat)] {
@@ -3594,15 +3640,15 @@ fn swift_codecov_dirs(repo: &Path, package_dir: &str) -> (Vec<String>, bool) {
 /// fires exactly once, at the first hit.
 ///
 /// Every directory looked in is added to `probed`, whether or not it exists
-/// yet: that is where a later report can appear.
+/// yet: that is where a later report can appear. `package_dirs` gets the
+/// directories looked in for a nested package and for nothing else.
 fn extend_directory_candidates(
     repo: &Path,
     families: &BTreeMap<String, CoverageFamilyStatus>,
-    cargo_dirs: &[String],
-    jvm_dirs: &[String],
-    package_swift_dirs: &[String],
+    detected: &FamilyScan,
     out: &mut Vec<Candidate>,
     probed: &mut BTreeSet<String>,
+    package_dirs: &mut BTreeSet<String>,
 ) -> bool {
     let mut seen: BTreeSet<String> = out.iter().map(|c| c.rel.clone()).collect();
     let mut was_truncated = false;
@@ -3610,7 +3656,8 @@ fn extend_directory_candidates(
                         max_depth: usize,
                         family: &str,
                         seen: &mut BTreeSet<String>,
-                        out: &mut Vec<Candidate>| {
+                        out: &mut Vec<Candidate>,
+                        probed: &mut BTreeSet<String>| {
         let mut pending = VecDeque::from([(root.trim_end_matches('/').to_string(), 0usize)]);
         let mut queued = 1usize;
         while let Some((dir, depth)) = pending.pop_front() {
@@ -3671,36 +3718,76 @@ fn extend_directory_candidates(
             } else {
                 0
             };
-            scan_dir(dir, max_depth, family, &mut seen, out);
+            scan_dir(dir, max_depth, family, &mut seen, out, probed);
         }
     }
-    for dir in cargo_dirs {
+    for dir in &detected.cargo_dirs {
         if dir.is_empty() {
             continue; // root extras already cover the repo root
         }
         for tail in nested_rust_dirs() {
-            scan_dir(&format!("{dir}/{tail}"), 0, "rust", &mut seen, out);
+            scan_dir(&format!("{dir}/{tail}"), 0, "rust", &mut seen, out, probed);
         }
     }
     if families.contains_key("jvm") {
-        for dir in jvm_dirs {
+        for dir in &detected.jvm_dirs {
             for tail in nested_jvm_dirs() {
-                scan_dir(&format!("{dir}/{tail}"), 0, "jvm", &mut seen, out);
+                scan_dir(&format!("{dir}/{tail}"), 0, "jvm", &mut seen, out, probed);
             }
         }
     }
     let mut swift_capped = false;
     if families.contains_key("swift") {
-        swift_capped = package_swift_dirs.len() > MAX_SWIFT_PROBES;
-        for package_dir in package_swift_dirs.iter().take(MAX_SWIFT_PROBES) {
+        swift_capped = detected.package_swift_dirs.len() > MAX_SWIFT_PROBES;
+        for package_dir in detected.package_swift_dirs.iter().take(MAX_SWIFT_PROBES) {
             let (dirs, capped) = swift_codecov_dirs(repo, package_dir);
             swift_capped |= capped;
             for dir in dirs {
-                scan_dir(&dir, 0, "swift", &mut seen, out);
+                scan_dir(&dir, 0, "swift", &mut seen, out, probed);
             }
         }
     }
+    let earlier_dirs = looked_in(out, probed);
+    // Last, so that many packages cannot push a report found above past the
+    // artifact cap; and one format at a time, so that the cap keeps a report
+    // of each package before the second format of any.
+    for (family, dirs) in &detected.nested_dirs {
+        if !families.contains_key(*family) {
+            continue;
+        }
+        for (tail, format) in specs_for(family) {
+            for dir in dirs {
+                let rel = format!("{dir}/{tail}");
+                if seen.insert(rel.clone()) {
+                    out.push(Candidate {
+                        rel,
+                        format: *format,
+                        family: (*family).to_string(),
+                    });
+                }
+            }
+        }
+        for tail in extra_dirs_for(family) {
+            if *tail == DART_REPORT_DIR {
+                continue; // a mirrored test tree, too deep to walk per package
+            }
+            for dir in dirs {
+                scan_dir(&format!("{dir}/{tail}"), 0, family, &mut seen, out, probed);
+            }
+        }
+    }
+    package_dirs.extend(looked_in(out, probed).difference(&earlier_dirs).cloned());
     was_truncated || swift_capped
+}
+
+/// The directories of `candidates` and the `probed` ones.
+fn looked_in(candidates: &[Candidate], probed: &BTreeSet<String>) -> BTreeSet<String> {
+    candidates
+        .iter()
+        .map(|cand| cand.rel.rsplit_once('/').map_or("", |(dir, _)| dir))
+        .map(str::to_string)
+        .chain(probed.iter().cloned())
+        .collect()
 }
 
 /// [`format_from_filename`] plus the names only one family's tooling writes,
@@ -9250,6 +9337,131 @@ mod mapping_tests {
 
     fn lines(n: usize) -> String {
         "x\n".repeat(n)
+    }
+
+    /// A monorepo's packages each write their report under themselves, and only
+    /// Cargo, Go and JVM ones were looked for there.
+    #[test]
+    fn reports_of_nested_packages_are_found_and_mapped_into_them() {
+        let repo = git_repo();
+        let cobertura = |file: &str| {
+            format!(
+                r#"<coverage><packages><package><classes><class name="x" filename="{file}"><lines><line number="1" hits="1"/></lines></class></classes></package></packages></coverage>"#
+            )
+        };
+        for (path, text) in [
+            ("packages/web/package.json", "{}".to_string()),
+            ("packages/web/src/index.ts", lines(2)),
+            (
+                "packages/web/coverage/lcov.info",
+                "SF:src/index.ts\nDA:1,1\nDA:2,0\nend_of_record\n".into(),
+            ),
+            ("packages/ui/package.json", "{}".into()),
+            ("packages/ui/src/index.ts", lines(2)),
+            // A name only the directory listing knows.
+            (
+                "packages/ui/coverage/unit.info",
+                "SF:src/index.ts\nDA:1,1\nend_of_record\n".into(),
+            ),
+            ("services/api/pyproject.toml", "[project]\n".into()),
+            ("services/api/app.py", lines(2)),
+            ("services/api/coverage.xml", cobertura("app.py")),
+            ("services/shop/composer.json", "{}".into()),
+            ("services/shop/src/App.php", lines(2)),
+            (
+                "services/shop/build/logs/clover.xml",
+                r#"<coverage><project><file name="src/App.php"><line num="1" type="stmt" count="1"/></file></project></coverage>"#.into(),
+            ),
+            ("services/jobs/Gemfile", String::new()),
+            ("services/jobs/lib/job.rb", lines(2)),
+            (
+                "services/jobs/coverage/lcov.info",
+                "SF:lib/job.rb\nDA:1,1\nend_of_record\n".into(),
+            ),
+            ("apps/mobile/pubspec.yaml", "name: mobile\n".into()),
+            ("apps/mobile/lib/main.dart", lines(2)),
+            (
+                "apps/mobile/coverage/lcov.info",
+                "SF:lib/main.dart\nDA:1,1\nend_of_record\n".into(),
+            ),
+            ("services/bill/Bill.csproj", "<Project/>".into()),
+            ("services/bill/Bill.cs", lines(2)),
+            (
+                "services/bill/TestResults/coverage.cobertura.xml",
+                cobertura("Bill.cs"),
+            ),
+        ] {
+            write(repo.path(), path, &text);
+        }
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan");
+        let mut found: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                "apps/mobile/lib/main.dart",
+                "packages/ui/src/index.ts",
+                "packages/web/src/index.ts",
+                "services/api/app.py",
+                "services/bill/Bill.cs",
+                "services/jobs/lib/job.rb",
+                "services/shop/src/App.php",
+            ],
+            "{:?}",
+            report.artifacts
+        );
+        assert!(!report.truncated, "{:?}", report.limit_notices);
+        for family in &report.families {
+            assert!(family.found, "{}", family.family);
+        }
+    }
+
+    #[test]
+    fn nested_package_probes_are_bounded_and_skip_vendored_packages() {
+        let repo = git_repo();
+        for i in 0..=MAX_NESTED_PACKAGES {
+            write(repo.path(), &format!("packages/p{i:03}/package.json"), "{}");
+        }
+        write(repo.path(), "framework/lib/setup.py", "");
+        let detected = detect_families(repo.path()).expect("families");
+        assert_eq!(
+            detected.nested_dirs["javascript"].len(),
+            MAX_NESTED_PACKAGES
+        );
+        assert!(detected.listing_partial, "the cut must be disclosed");
+        assert!(detected.nested_dirs["python"].is_empty());
+    }
+
+    /// The artifact cap must keep one report of every package before a second
+    /// format of any, and everything else before both.
+    #[test]
+    fn nested_reports_queue_behind_the_others_one_format_at_a_time() {
+        let repo = git_repo();
+        for dir in ["a", "b"] {
+            write(repo.path(), &format!("{dir}/package.json"), "{}");
+            write(repo.path(), &format!("{dir}/x.js"), "x\n");
+        }
+        let detected = detect_families(repo.path()).expect("families");
+        let mut out = collect_candidates(&detected.families, &[], &[], &[]);
+        let root = out.len();
+        extend_directory_candidates(
+            repo.path(),
+            &detected.families,
+            &detected,
+            &mut out,
+            &mut BTreeSet::new(),
+            &mut BTreeSet::new(),
+        );
+        let order: Vec<&str> = out[root..].iter().map(|c| c.rel.as_str()).collect();
+        assert_eq!(
+            order[..4],
+            [
+                "a/coverage/lcov.info",
+                "b/coverage/lcov.info",
+                "a/lcov.info",
+                "b/lcov.info"
+            ]
+        );
     }
 
     /// Every file opened ran a version probe of each toolchain the repository
