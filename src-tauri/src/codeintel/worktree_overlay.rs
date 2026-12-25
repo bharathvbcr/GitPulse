@@ -633,6 +633,47 @@ pub fn provision_worktree_devmap(
     })
 }
 
+/// Records the lease of every lane the collection would not find.
+///
+/// It knows a lane by a record filed under the lane's path. A lane that moved
+/// (`git worktree move`, or the repository's own folder) still reads its base,
+/// but its record names the old path, so the collection would call that base
+/// unleased and could remove it.
+fn register_moved_lanes(anchor: &Path) -> Result<(), String> {
+    use devmap_extract::paths;
+    use devmap_query::stacked::{lease_registry_path, BaseLeaseRecord, StackLease};
+
+    let Some(common) = paths::registered_common_git_dir(anchor) else {
+        return Err(format!("{} is not a Git checkout", anchor.display()));
+    };
+    for lane in paths::registered_worktrees_of_common_dir(&common) {
+        let lease_path = paths::stack_lease_path(&lane);
+        let record_path = lease_registry_path(&common, &lane);
+        if !lease_path.is_file() || record_path.exists() || paths::store_path(&lane).is_file() {
+            continue;
+        }
+        // An unreadable lease opens no base, and an older one has its own copy.
+        let Ok(lease) = StackLease::read_from(&lease_path) else {
+            continue;
+        };
+        let Some(blob_sha256) = lease.base_blob_sha256 else {
+            continue;
+        };
+        let record = BaseLeaseRecord {
+            format_version: lease.format_version,
+            worktree_root: lane.to_string_lossy().into_owned(),
+            blob_sha256,
+            generation_id: lease.generation_id,
+            head_sha: lease.head_sha,
+            source_repo_root: lease.source_repo_root,
+            leased_at_unix_ms: lease.leased_at_unix_ms,
+        };
+        let bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+        crate::fs_entry::install_inside(&common, &record_path, &mut bytes.as_slice(), None)?;
+    }
+    Ok(())
+}
+
 /// Logs what a provision's collection of old bases did. A collection that
 /// failed has cost disk, not the lane, so it is not the provision's error.
 fn report_collected_bases<E: std::fmt::Display>(
@@ -821,11 +862,23 @@ pub fn provision_worktree_devmap_zero_copy(
 
     // Each DevMap generation publishes a base of its own, so this is where the
     // ones nothing leases any more are collected. The automatic policy bounds
-    // the pass and keeps every base a lane still reads.
+    // the pass and keeps every base a lane still reads; when that cannot be told,
+    // nothing is collected.
+    let gc_policy = match register_moved_lanes(&anchor) {
+        Ok(()) => Some(devmap_query::stacked::GcBasesPolicy::automatic()),
+        Err(e) => {
+            log::warn!(
+                target: "codeintel",
+                "old DevMap bases of {} were not collected: {e}",
+                anchor.display()
+            );
+            None
+        }
+    };
     let (stack_lease, collected) = devmap_query::stacked::provision_stacked_worktree_with_gc(
         &anchor,
         &worktree,
-        Some(&devmap_query::stacked::GcBasesPolicy::automatic()),
+        gc_policy.as_ref(),
     )
     .map_err(|e| CommandError::from(format!("failed to acquire DevMap stack lease: {e}")))?;
     report_collected_bases(&anchor, collected);
@@ -3771,6 +3824,58 @@ mod tests {
             assert!(hits.available, "{} lost its base: {hits:?}", lane.display());
             assert!(!hits.items.is_empty(), "{hits:?}");
         }
+    }
+
+    /// The collection finds a lane by its path, and a moved lane was recorded
+    /// under the old one: its base counted as unleased.
+    #[test]
+    fn a_moved_lane_keeps_its_base_leased_when_another_is_provisioned() {
+        let (anchor_dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
+        let anchor = anchor_dir.path();
+        let common = anchor.canonicalize().unwrap().join(".git");
+        let wt_parent = tempfile::tempdir().unwrap();
+        let add = |name: &str| {
+            let wt = wt_parent.path().join(name);
+            let branch = format!("lane/{name}");
+            git(
+                anchor,
+                &["worktree", "add", "-b", &branch, wt.to_str().unwrap()],
+            );
+            crate::test_support::trust_repo(&wt);
+            provision_worktree_devmap_zero_copy(anchor, &wt).expect("zero-copy provision");
+            wt.canonicalize().unwrap()
+        };
+        let old = add("before");
+        let old_record = devmap_query::stacked::lease_registry_path(&common, &old);
+        assert!(old_record.is_file(), "a lane is recorded where it was made");
+
+        let moved = wt_parent.path().join("after");
+        git(
+            anchor,
+            &[
+                "worktree",
+                "move",
+                old.to_str().unwrap(),
+                moved.to_str().unwrap(),
+            ],
+        );
+        let moved = moved.canonicalize().unwrap();
+        add("other");
+
+        assert!(!old_record.exists(), "the collection ran");
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(devmap_query::stacked::lease_registry_path(&common, &moved))
+                .expect("the moved lane is recorded"),
+        )
+        .unwrap();
+        let lease = devmap_query::stacked::StackLease::read_from(
+            &devmap_extract::paths::stack_lease_path(&moved),
+        )
+        .unwrap();
+        assert_eq!(
+            record["blob_sha256"].as_str(),
+            lease.base_blob_sha256.as_deref()
+        );
     }
 
     #[test]
