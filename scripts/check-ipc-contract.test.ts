@@ -472,7 +472,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 550 with cmd_stash_clear, cmd_stash_backups and cmd_stash_bring_back.
     // 552 with cmd_browser_settings and cmd_browser_settings_save (whether Browser
     // sessions open any website or local addresses only).
-    expect(found.size).toBe(552);
+    // 554 with cmd_palette_files and cmd_palette_warm (the palette's file index).
+    expect(found.size).toBe(554);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

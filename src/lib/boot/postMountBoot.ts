@@ -16,9 +16,14 @@ import { featureStore } from "../features/featureStore";
 import { loadGithubAlerts, maybeNotifyGithubAlerts } from "../health/githubAlerts";
 import { isTauri } from "../platform";
 import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+import { warmFiles } from "../palette/files";
+import { preparePalette } from "../palette/prepare";
+import { trackRecentFiles } from "../palette/recentFiles";
+import { readBackgroundDocument } from "../runtime/foreground";
 import { startIdleShedder, stopIdleShedder } from "../runtime/idleShedderWiring";
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore } from "../stores/repoStore";
+import { parsePopoutQuery } from "../windowing/popout";
 import { startResourceBudgets } from "../stores/resourceBudgetWiring";
 import { toastStore } from "../stores/toastStore";
 import { formatError } from "../ui/formatError";
@@ -53,6 +58,17 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
     onFlushBeforeHibernate,
   });
   track(() => stopIdleShedder());
+
+  // ⌘K answers at once: its code is loaded and the open repository's files are
+  // indexed before it is pressed. A detached diff or terminal has no palette.
+  if (typeof window === "undefined" || !parsePopoutQuery(window.location?.search ?? "")) {
+    track(trackRecentFiles(repoStore));
+    track(preparePalette(repoStore, {
+      warm: warmFiles,
+      loadPalette: () => import("../components/CommandPalette.svelte"),
+      onScreen: () => !readBackgroundDocument(),
+    }));
+  }
 
   // Window geometry is remembered like everything else about a session.
   // Detached from runBootSequence: a slow monitor enumeration must not delay

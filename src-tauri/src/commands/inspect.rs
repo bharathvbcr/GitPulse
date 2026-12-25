@@ -432,6 +432,37 @@ pub async fn cmd_list_repo_files(repo_path: String) -> Result<Vec<String>, IpcEr
     off_thread(move || GitReader::list_repo_files(&repo_path)).await
 }
 
+/// Has the palette's file index for `revision` ready, listing the repository
+/// if it is not. Answers how many files are indexed.
+#[tauri::command(async)]
+pub async fn cmd_palette_warm(repo_path: String, revision: String) -> Result<usize, IpcError> {
+    off_thread(move || crate::palette::warm(&repo_path, &revision)).await
+}
+
+/// One page of the files matching `query`, best first. `revision` names the
+/// repository state the caller sees; an answer from an older one is `stale`.
+#[tauri::command(async)]
+pub async fn cmd_palette_files(
+    repo_path: String,
+    revision: String,
+    query: String,
+    context: Option<crate::palette::PaletteContext>,
+    offset: usize,
+    limit: usize,
+) -> Result<crate::palette::PaletteFileReport, IpcError> {
+    off_thread(move || {
+        crate::palette::search(
+            &repo_path,
+            &revision,
+            &query,
+            &context.unwrap_or_default(),
+            offset,
+            limit,
+        )
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_resolve_path_target(
     path: String,

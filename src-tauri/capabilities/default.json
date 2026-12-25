@@ -352,6 +352,8 @@
     "allow-cmd-open-in-editor",
     "allow-cmd-open-system-settings-pane",
     "allow-cmd-open-worktree-path",
+    "allow-cmd-palette-files",
+    "allow-cmd-palette-warm",
     "allow-cmd-pick-folder",
     "allow-cmd-preview-conflict",
     "allow-cmd-preview-worktree-hooks",
