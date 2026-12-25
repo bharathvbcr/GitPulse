@@ -4,7 +4,44 @@
 //! Repository analysis: pulse, coverage, dependency health, secrets, storage, hygiene.
 
 use super::*;
+use crate::analyzer::coverage::ArtifactLocations;
 use crate::ipc_error::CommandError;
+use std::path::Path;
+
+type CoverageScan = Result<(CoverageReport, ArtifactLocations), CommandError>;
+type CoverageFlights = crate::singleflight::SingleFlight<String, CoverageScan>;
+
+/// Panels and the coverage artifact watcher can ask for the same scan at once.
+fn coverage_flights() -> &'static CoverageFlights {
+    static FLIGHTS: std::sync::OnceLock<CoverageFlights> = std::sync::OnceLock::new();
+    FLIGHTS.get_or_init(CoverageFlights::default)
+}
+
+/// Joins the scan of `repo_path` already running, or runs one.
+///
+/// A generate step rescans to see what it produced, so a joined scan that
+/// started before the report was written is no answer. It is taken only while
+/// the reports it read are still the ones on disk. Otherwise this asks again:
+/// a flight answers a moment before it is retired, so the next one joined can
+/// still be the same one.
+fn scan_coverage_once(
+    flights: &CoverageFlights,
+    repo_path: &str,
+    scan: impl Fn() -> CoverageScan,
+) -> CoverageScan {
+    loop {
+        let started_here = std::cell::Cell::new(false);
+        let answer = flights.run(repo_path.to_string(), || {
+            started_here.set(true);
+            scan()
+        });
+        let predates_the_reports = !started_here.get()
+            && matches!(&answer, Ok((_, locations)) if !locations.still_current(Path::new(repo_path)));
+        if !predates_the_reports {
+            return answer;
+        }
+    }
+}
 
 #[tauri::command(async)]
 pub async fn cmd_get_pulse_report(
@@ -70,7 +107,9 @@ pub async fn cmd_scan_coverage(
 ) -> Result<CoverageReport, IpcError> {
     let watcher_state = state.inner().clone();
     off_thread(move || {
-        let (report, locations) = CoverageScanner::scan_for_watch(&repo_path)?;
+        let (report, locations) = scan_coverage_once(coverage_flights(), &repo_path, || {
+            CoverageScanner::scan_for_watch(&repo_path)
+        })?;
         // A repository on screen hears about the next report written there.
         crate::watcher::coverage_watch::follow(&app, &watcher_state, &repo_path, locations);
         Ok(report)
@@ -323,3 +362,7 @@ pub async fn cmd_hygiene_execute(
 #[cfg(test)]
 #[path = "analysis_deps_flight_tests.rs"]
 mod deps_flight_tests;
+
+#[cfg(test)]
+#[path = "analysis_coverage_flight_tests.rs"]
+mod coverage_flight_tests;

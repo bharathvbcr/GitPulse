@@ -21,7 +21,7 @@ use crate::engine::git_cli::{
     git_text_partial, is_sandbox_symlink_escape, sandbox_join, sandbox_join_canonical,
     validate_repo,
 };
-use crate::engine::process::{capture_command, find_external_tool};
+use crate::engine::process::{capture_command, find_external_tool, is_spawn_not_found};
 use crate::fs_entry::BoundedRead;
 use crate::ipc_error::CommandError;
 use crate::terminal::console_context::js_package_manager;
@@ -583,16 +583,22 @@ impl CoverageScanner {
         if rel.is_empty() {
             return Err("Invalid file path".into());
         }
-        let (report, maps) =
-            Self::scan_with_limits(repo_path, ScanLimits::default().with_audit_deadline())?;
+        // Only the hits: planning the commands runs version probes of every
+        // toolchain in the repository, and a file view shows none of them.
+        let (
+            Scanned {
+                report, hit_maps, ..
+            },
+            _,
+        ) = Self::scan_artifacts(&repo, ScanLimits::default().with_audit_deadline())?;
         // Exact key first. On case-insensitive filesystems (APFS default,
         // NTFS) a user-facing path can differ in case from the artifact's
         // recorded path; fall back to an ASCII-case-insensitive match so the
         // detail view doesn't report "no coverage" for covered files.
-        let lines_map = maps
+        let lines_map = hit_maps
             .get(&rel)
             .cloned()
-            .or_else(|| lookup_folded(&maps, &rel))
+            .or_else(|| lookup_folded(&hit_maps, &rel))
             .unwrap_or_default();
         let lang = LanguageDetector::detect_from_path(&rel);
         let totals = CoverageTotals::from_map(&lines_map);
@@ -626,11 +632,48 @@ impl CoverageScanner {
         Self::scan_repo(&repo, limits).map(|scanned| (scanned.report, scanned.hit_maps))
     }
 
+    /// The artifacts as measured, with the commands that would measure them.
     fn scan_repo(repo: &Path, limits: ScanLimits) -> Result<Scanned, CommandError> {
+        let (mut scanned, detected) = Self::scan_artifacts(repo, limits)?;
+        let report = &mut scanned.report;
+        if report.families.is_empty() {
+            return Ok(scanned);
+        }
+        // Suggestions read live manifests (package.json, Cargo.toml), not the
+        // artifact fingerprint, so a cached scan must refresh them too.
+        fill_suggested_commands(
+            repo,
+            &mut report.families,
+            CoverageCommandLayout::from_scan(&detected),
+        );
+        // Populated for exactly the repositories whose plan contains a
+        // root-level `go test ./...`, which is the command that can answer
+        // "directory prefix . does not contain main module":
+        //
+        //   - a root `go.work`, where that command is planned unconditionally
+        //     because a workspace root normally covers every used module; and
+        //   - no module directory in the listing, where it is the fallback.
+        //
+        // Keying this on an empty listing alone missed the first case
+        // entirely: a workspace plans the root command however many modules
+        // the listing found.
+        let go_root_command_planned = detected.go_work_at_root || detected.go_mod_dirs.is_empty();
+        if go_root_command_planned && family_present(&report.families, "go") {
+            (report.go_modules, report.go_modules_partial) = discover_go_modules(repo);
+        }
+        Ok(scanned)
+    }
+
+    /// Reads the artifacts and nothing else: the families carry no commands
+    /// and the report no Go modules. [`Self::scan_repo`] adds both.
+    fn scan_artifacts(
+        repo: &Path,
+        limits: ScanLimits,
+    ) -> Result<(Scanned, FamilyScan), CommandError> {
         let mut detected = detect_families(repo)?;
         let mut families = std::mem::take(&mut detected.families);
         if families.is_empty() {
-            return Ok(Scanned {
+            let scanned = Scanned {
                 report: CoverageReport {
                     families: Vec::new(),
                     languages: Vec::new(),
@@ -648,7 +691,8 @@ impl CoverageScanner {
                 hit_maps: Arc::default(),
                 report_times: Arc::default(),
                 watch: ArtifactLocations::default(),
-            });
+            };
+            return Ok((scanned, detected));
         }
 
         let mut truncated = detected.listing_partial;
@@ -750,8 +794,8 @@ impl CoverageScanner {
                         && entry.fingerprint == fingerprint
                         && !fingerprint.is_empty() =>
                 {
-                    // The report is cloned (its suggestions are refreshed
-                    // below); the hit maps are shared, never copied.
+                    // The report is cloned (a full scan adds its suggestions
+                    // to it); the hit maps are shared, never copied.
                     Some((
                         entry.report.as_ref().clone(),
                         Arc::clone(&entry.hit_maps),
@@ -761,20 +805,14 @@ impl CoverageScanner {
                 _ => None,
             }
         };
-        if let Some((mut report, hit_maps, report_times)) = cache_hit {
-            // Suggestions read live manifests (package.json, Cargo.toml), not
-            // the artifact fingerprint, so a cache hit must still refresh them.
-            fill_suggested_commands(
-                repo,
-                &mut report.families,
-                CoverageCommandLayout::from_scan(&detected),
-            );
-            return Ok(Scanned {
+        if let Some((report, hit_maps, report_times)) = cache_hit {
+            let scanned = Scanned {
                 report,
                 hit_maps,
                 report_times,
                 watch,
-            });
+            };
+            return Ok((scanned, detected));
         }
 
         let mut artifacts = Vec::new();
@@ -1018,30 +1056,6 @@ impl CoverageScanner {
 
         let mut family_list: Vec<CoverageFamilyStatus> = families.into_values().collect();
         family_list.sort_by(|a, b| a.family.cmp(&b.family));
-        fill_suggested_commands(
-            repo,
-            &mut family_list,
-            CoverageCommandLayout::from_scan(&detected),
-        );
-
-        // Populated for exactly the repositories whose plan contains a
-        // root-level `go test ./...`, which is the command that can answer
-        // "directory prefix . does not contain main module":
-        //
-        //   - a root `go.work`, where that command is planned unconditionally
-        //     because a workspace root normally covers every used module; and
-        //   - no module directory in the listing, where it is the fallback.
-        //
-        // Keying this on an empty listing alone missed the first case
-        // entirely: a workspace plans the root command however many modules
-        // the listing found.
-        let go_root_command_planned = detected.go_work_at_root || detected.go_mod_dirs.is_empty();
-        let (go_modules, go_modules_partial) =
-            if go_root_command_planned && family_list.iter().any(|f| f.family == "go") {
-                discover_go_modules(repo)
-            } else {
-                (Vec::new(), false)
-            };
 
         let report = CoverageReport {
             families: family_list,
@@ -1051,8 +1065,8 @@ impl CoverageScanner {
             overall,
             truncated,
             limit_notices,
-            go_modules,
-            go_modules_partial,
+            go_modules: Vec::new(),
+            go_modules_partial: false,
             diff_coverage: None,
         };
 
@@ -1063,12 +1077,13 @@ impl CoverageScanner {
         let report_times = Arc::new(report_times);
         let merged_entries: usize = merged.values().map(BTreeMap::len).sum();
         if deadline_cut || merged_entries > CACHE_MAX_ENTRIES_PER_REPO {
-            return Ok(Scanned {
+            let scanned = Scanned {
                 report,
                 hit_maps: merged,
                 report_times,
                 watch,
-            });
+            };
+            return Ok((scanned, detected));
         }
 
         let mut guard = cache
@@ -1109,12 +1124,13 @@ impl CoverageScanner {
             }
         }
 
-        Ok(Scanned {
+        let scanned = Scanned {
             report,
             hit_maps: merged,
             report_times,
             watch,
-        })
+        };
+        Ok((scanned, detected))
     }
 }
 
@@ -1162,6 +1178,11 @@ impl ArtifactLocations {
                     .filter(|dir| !self.files.contains_key(*dir)),
             )
             .map(String::as_str)
+    }
+
+    /// True while the reports on disk are the ones this scan set out to read.
+    pub(crate) fn still_current(&self, repo: &Path) -> bool {
+        self.stamps(repo, self.dirs()) == self.seen
     }
 
     /// The regular artifact files now in `dirs`, by repo-relative path.
@@ -2310,8 +2331,12 @@ fn cargo_llvm_cov_available() -> bool {
 /// True when `program` can be spawned. A non-zero `--version` still counts:
 /// the binary exists. Spawn failure (os error 2) does not.
 fn program_on_path(program: &str) -> bool {
-    capture_command(program, &["--version"], None, TOOL_PROBE_TIMEOUT, &[]).is_ok()
-        || capture_command(program, &["version"], None, TOOL_PROBE_TIMEOUT, &[]).is_ok()
+    match capture_command(program, &["--version"], None, TOOL_PROBE_TIMEOUT, &[]) {
+        Ok(_) => true,
+        // Nothing by that name exists, so asking it differently cannot help.
+        Err(err) if is_spawn_not_found(err.message()) => false,
+        Err(_) => capture_command(program, &["version"], None, TOOL_PROBE_TIMEOUT, &[]).is_ok(),
+    }
 }
 
 /// A toolchain version the repository pins for itself, and how to materialize it.
@@ -3123,7 +3148,9 @@ fn fill_suggested_commands(
         !family_present(families, "go") || program_on_path("go"),
     );
     let jvm = if family_present(families, "jvm") {
-        let mvn_needed = manifest_is_file(repo, "pom.xml");
+        let mvn_needed = manifest_is_file(repo, "pom.xml")
+            && !manifest_is_file(repo, "mvnw")
+            && !manifest_is_file(repo, "mvnw.cmd");
         jvm_coverage_plan(repo, !mvn_needed || program_on_path("mvn"))
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
@@ -3151,11 +3178,16 @@ fn fill_suggested_commands(
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
-    let php = php_coverage_plan(
-        repo,
-        !family_present(families, "php") || program_on_path("php"),
-    );
-    let ruby = ruby_coverage_plan(repo);
+    let php = if family_present(families, "php") {
+        php_coverage_plan(repo, program_on_path("php"))
+    } else {
+        LanguageCoveragePlan::ready(Vec::new(), "")
+    };
+    let ruby = if family_present(families, "ruby") {
+        ruby_coverage_plan(repo)
+    } else {
+        LanguageCoveragePlan::ready(Vec::new(), "")
+    };
     let dart = if family_present(families, "dart") {
         dart_coverage_plan(
             repo,
@@ -9218,6 +9250,82 @@ mod mapping_tests {
 
     fn lines(n: usize) -> String {
         "x\n".repeat(n)
+    }
+
+    /// Every file opened ran a version probe of each toolchain the repository
+    /// uses, and the file view showed none of the answers.
+    #[test]
+    fn opening_a_file_runs_no_toolchain_probe() {
+        let repo = git_repo();
+        write(repo.path(), "src/lib.rs", "fn a() {}\nfn b() {}\n");
+        write(repo.path(), "Cargo.toml", "[package]\nname = \"demo\"\n");
+        write(repo.path(), "Gemfile", "source 'https://rubygems.org'\n");
+        write(repo.path(), "app.rb", "a\n");
+        write(
+            repo.path(),
+            "lcov.info",
+            "SF:src/lib.rs\nDA:1,2\nDA:2,0\nend_of_record\n",
+        );
+        let path = repo.path().to_str().unwrap();
+        for lookup in ["cold", "cached"] {
+            let (file, spawned) = crate::engine::process::spawn_labels_during(|| {
+                CoverageScanner::file_coverage(path, "src/lib.rs").expect("lookup")
+            });
+            assert_eq!(file.totals.lines_hit, 1, "{lookup}");
+            let probes: Vec<&String> = spawned
+                .iter()
+                .filter(|label| !label.starts_with("git"))
+                .collect();
+            assert!(probes.is_empty(), "{lookup}: {probes:?}");
+        }
+
+        // The entry the lookup cached must not answer a scan without commands.
+        let report = CoverageScanner::scan(path).expect("scan");
+        let rust = report.families.iter().find(|f| f.family == "rust").unwrap();
+        assert!(rust.found);
+        assert!(!rust.suggested_commands.is_empty());
+    }
+
+    #[test]
+    fn a_missing_program_is_probed_once() {
+        let missing = "waylode-no-such-coverage-tool";
+        let (present, spawned) =
+            crate::engine::process::spawn_labels_during(|| program_on_path(missing));
+        assert!(!present);
+        assert_eq!(spawned.len(), 1, "{spawned:?}");
+    }
+
+    /// Manifests of an ecosystem the scan did not detect start no probe, and a
+    /// Maven wrapper answers for `mvn`.
+    #[test]
+    fn planning_probes_only_the_tools_its_families_need() {
+        let repo = git_repo();
+        write(repo.path(), "src/Main.java", "class Main {}\n");
+        write(repo.path(), "pom.xml", "<project/>\n");
+        write(repo.path(), "mvnw", "#!/bin/sh\nexit 0\n");
+        let mut families: Vec<CoverageFamilyStatus> = detect_families(repo.path())
+            .expect("families")
+            .families
+            .into_values()
+            .filter(|status| status.family == "jvm")
+            .collect();
+        assert_eq!(families.len(), 1);
+        write(repo.path(), "composer.json", "{}\n");
+        write(repo.path(), "Gemfile", "source 'https://rubygems.org'\n");
+        let layout = CoverageCommandLayout {
+            cargo_dirs: &[],
+            go_mod_dirs: &[],
+            go_work_at_root: false,
+            package_swift_dirs: &[],
+            has_python_tests: false,
+            has_pubspec: false,
+            has_dotnet_proj: false,
+        };
+        let ((), spawned) = crate::engine::process::spawn_labels_during(|| {
+            fill_suggested_commands(repo.path(), &mut families, layout)
+        });
+        assert!(spawned.is_empty(), "{spawned:?}");
+        assert_eq!(families[0].suggested_commands, vec!["./mvnw verify"]);
     }
 
     #[test]
