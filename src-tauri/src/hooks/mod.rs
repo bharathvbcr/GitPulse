@@ -6406,12 +6406,9 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
 fn report_agent_session_meta(_repo_root: &str, _input: &HookInput) {}
 
 /// Repo-relative edit or Antigravity plan artifact extracted from a successful
-/// file-modifying `PostToolUse` hook payload for live "Follow Agent" split panes.
-///
-/// Only `report_agent_touched_file` (macOS) sends it, and the tests read it on
-/// every host, so it exists on macOS and under `cfg(test)`.
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
+/// file-modifying `PostToolUse` hook payload, for the claim
+/// [`record_finished_edit`] writes and for live "Follow Agent" split panes
+/// (`report_agent_touched_file`, macOS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TouchedFileReport {
     pub repo: String,
@@ -6419,8 +6416,6 @@ pub(crate) struct TouchedFileReport {
     pub artifact: bool,
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 fn normalize_normal_relative(rel: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -6442,8 +6437,6 @@ fn normalize_normal_relative(rel: &Path) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFileReport> {
     if input.incoming.is_none()
         || input.hook_event_name == "PostToolUseFailure"
@@ -6499,6 +6492,50 @@ pub(crate) fn extract_touched_file_report(input: &HookInput) -> Option<TouchedFi
             nested_in_here: None,
             ..
         } => None,
+    }
+}
+
+/// How long a finished edit's claim may hold up the agent. A test waits for the
+/// write itself, not for a busy machine's clock.
+const FINISHED_EDIT_BUDGET: Duration = if cfg!(test) {
+    Duration::from_secs(30)
+} else {
+    Duration::from_millis(500)
+};
+
+/// Claims the file an Antigravity edit just wrote, so the other agents' guard
+/// names its holder.
+///
+/// Every other host claims before the write, in [`record_let_through`], and is
+/// skipped here so one edit is not written twice. Antigravity gets no
+/// `PreToolUse` hook (`workbench::agy_plugin`), so its claim can only follow
+/// the edit; a later edit of the same file replaces the row. A claim that could
+/// not be written goes to the log, as everything `notify` does: the edit is
+/// already on disk.
+fn record_finished_edit(input: &HookInput) {
+    if !input.is_antigravity() || input.session_id.is_empty() {
+        return;
+    }
+    let input = input.clone();
+    let recorded = within_budget(FINISHED_EDIT_BUDGET, move || {
+        // A plan in the conversation's own folder is not a file of the repository.
+        match extract_touched_file_report(&input).filter(|report| !report.artifact) {
+            Some(edit) => crate::insights::claims::record_observed(
+                Path::new(&edit.repo),
+                &input.session_id,
+                &edit.path,
+                &input.cwd,
+                crate::insights::claims::now_ms(),
+            ),
+            None => Ok(()),
+        }
+    });
+    match recorded {
+        Some(Ok(())) => {}
+        Some(Err(why)) => {
+            log::warn!(target: "hooks", "a finished edit was not claimed: {why}");
+        }
+        None => log::warn!(target: "hooks", "a finished edit was not claimed in time"),
     }
 }
 
@@ -7616,6 +7653,7 @@ fn run_notify(
         transport_available,
     );
     if argument == Some("tool_finished") {
+        record_finished_edit(input);
         report_agent_touched_file(input);
     }
     out
@@ -15692,6 +15730,76 @@ done
                 }
             }));
             assert_eq!(extract_touched_file_report(&failed_edit), None);
+        }
+
+        /// Antigravity has no hook before a tool runs, so its claim is written
+        /// by the report after it. A host that has one already claimed.
+        #[test]
+        fn a_finished_antigravity_edit_is_claimed_once_and_no_other_hosts_is() {
+            let serial = crate::test_support::env::env_serial();
+            let artifacts = tempfile::tempdir().unwrap();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(crate::alerts::bridge::SESSION_ENV)
+                .remove(crate::alerts::bridge::LEGACY_SESSION_ENV)
+                .set(
+                    crate::alerts::bridge::SOCKET_ENV,
+                    artifacts.path().join("hook.sock"),
+                );
+            let repo = crate::test_support::git_repo();
+            let root = std::fs::canonicalize(repo.path()).unwrap();
+            let finished = |payload: Value| {
+                // No terminal to report to: the claim does not depend on one.
+                let _ = run_notify(
+                    Some("tool_finished"),
+                    &HookInput::from_value(&payload),
+                    |_, _| Ok(()),
+                    INJECTED_TRANSPORT,
+                );
+            };
+            let agy = |tool: &str, file: &Path, error: &str| {
+                json!({
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "agy-session",
+                    "workspacePaths": [root.to_string_lossy()],
+                    "artifactDirectoryPath": artifacts.path().to_string_lossy(),
+                    "error": error,
+                    "toolCall": { "name": tool, "args": { "Path": file.to_string_lossy() } }
+                })
+            };
+            // Edited twice: one row, refreshed.
+            finished(agy("write_file", &root.join("src/agy.rs"), ""));
+            finished(agy("edit_file", &root.join("src/agy.rs"), ""));
+            // Nothing was edited, the edit failed, or it was no repository file.
+            finished(agy("read_file", &root.join("src/read.rs"), ""));
+            finished(agy("write_file", &root.join("src/failed.rs"), "denied"));
+            finished(agy("write_file", &artifacts.path().join("plan.md"), ""));
+            // Claude Code's guard claimed this one before the write.
+            finished(json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "claude-session",
+                "cwd": root.to_string_lossy(),
+                "tool_name": "Write",
+                "tool_input": { "file_path": root.join("src/claude.rs").to_string_lossy() }
+            }));
+
+            let read = crate::insights::claims::read_for_worktree(
+                &root,
+                crate::insights::claims::now_ms(),
+            )
+            .unwrap();
+            let rows: Vec<_> = read
+                .rows
+                .iter()
+                .map(|row| (row.session_id.as_deref(), row.path.as_str(), row.source))
+                .collect();
+            assert_eq!(
+                rows,
+                [(
+                    Some("agy-session"),
+                    "src/agy.rs",
+                    crate::insights::claims::ClaimSource::Observed
+                )]
+            );
         }
     }
 
