@@ -1024,6 +1024,17 @@ impl Provisioner for SshGenericProvisioner {
 /// rendered `user-data` bundles are completely self-contained.
 const BOOTSTRAP_SCRIPT: &str = include_str!("../../../scripts/cloud/bootstrap.sh");
 
+/// [`BOOTSTRAP_SCRIPT`] without its comment lines. EC2 refuses user-data over 16 KiB,
+/// which the whole script passes together with an RSA key.
+fn compact_bootstrap_script() -> String {
+    BOOTSTRAP_SCRIPT
+        .lines()
+        .enumerate()
+        .filter(|(index, line)| *index == 0 || !line.trim_start().starts_with('#'))
+        .map(|(_, line)| format!("{line}\n"))
+        .collect()
+}
+
 fn indent_yaml_block(text: &str, spaces: usize) -> String {
     let prefix = " ".repeat(spaces);
     let mut out = String::with_capacity(text.len() + 256);
@@ -1086,33 +1097,41 @@ pub fn render_cloud_init_user_data(
         }
         None => String::new(),
     };
-    let bootstrap_block = indent_yaml_block(BOOTSTRAP_SCRIPT, 6);
-    Ok(format!(
-        "#cloud-config\n\
-         package_update: true\n\
-         packages:\n\
-           - ca-certificates\n\
-           - curl\n\
-           - git\n\
-           - openssh-server\n\
-           - tar\n\
-           - xz-utils\n\
-         users:\n\
-           - name: {user}\n\
-             shell: /bin/sh\n\
-             sudo: false\n\
-             ssh_authorized_keys:\n\
-               - {pubkey}\n\
-         write_files:\n\
-           - path: /usr/local/share/waylode/bootstrap.sh\n\
-             permissions: '0755'\n\
-             owner: root:root\n\
-             content: |\n\
-         {bootstrap_block}\
-         runcmd:\n\
-           - [sh, -c, \"mkdir -p /usr/local/bin /var/lib/waylode\"]\n\
-           - [sh, -c, \"su - {user} -c '/usr/local/share/waylode/bootstrap.sh{trust_cmd}'\"]\n"
-    ))
+    let bootstrap_block = indent_yaml_block(&compact_bootstrap_script(), 6);
+    // One line per entry: a `\` line continuation drops the next line's indentation,
+    // which in YAML turns a user's key and a file's content into unknown top-level keys.
+    let head = [
+        "#cloud-config",
+        "package_update: true",
+        "packages:",
+        "  - ca-certificates",
+        "  - curl",
+        "  - git",
+        "  - openssh-server",
+        "  - tar",
+        "  - xz-utils",
+        "users:",
+        &format!("  - name: {user}"),
+        "    shell: /bin/sh",
+        "    sudo: false",
+        "    ssh_authorized_keys:",
+        &format!("      - {pubkey}"),
+        "write_files:",
+        "  - path: /usr/local/share/waylode/bootstrap.sh",
+        "    permissions: '0755'",
+        "    owner: root:root",
+        "    content: |",
+    ]
+    .join("\n");
+    let tail = [
+        "runcmd:",
+        "  - [sh, -c, \"mkdir -p /usr/local/bin /var/lib/waylode\"]",
+        &format!(
+            "  - [sh, -c, \"su - {user} -c '/usr/local/share/waylode/bootstrap.sh{trust_cmd}'\"]"
+        ),
+    ]
+    .join("\n");
+    Ok(format!("{head}\n{bootstrap_block}{tail}\n"))
 }
 
 /// Renders a portable `NoCloud` `meta-data` payload for `alias`.

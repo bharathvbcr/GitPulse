@@ -510,6 +510,7 @@ mod tests {
                 "/vm-a/repo",
                 "--output",
                 "/tmp/ws.tar",
+                "--no-index",
                 "--json"
             ])),
             Some(Ok(CliCommand::Workspace(
@@ -517,6 +518,7 @@ mod tests {
                     repo: Some("/vm-a/repo".into()),
                     output: "/tmp/ws.tar".into(),
                     config_dir: None,
+                    include_index: false,
                     json: true,
                 }
             )))
@@ -526,13 +528,15 @@ mod tests {
                 "workspace",
                 "import",
                 "--archive=/tmp/ws.tar",
-                "--repo=/vm-b/repo"
+                "--repo=/vm-b/repo",
+                "--no-replace"
             ])),
             Some(Ok(CliCommand::Workspace(
                 workspace::WorkspaceCommand::Import {
                     archive: "/tmp/ws.tar".into(),
                     repo: Some("/vm-b/repo".into()),
                     config_dir: None,
+                    no_replace: true,
                     json: false,
                 }
             )))
