@@ -18,14 +18,15 @@
 
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
+use crate::hooks::ApprovalVerdict;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 pub(crate) const EVENT: &str = "mavi-event";
@@ -60,6 +61,13 @@ const READER_DRAIN: Duration = Duration::from_millis(1500);
 /// drained, so 30s gives the initial handshake room while late responses are
 /// still reconciled on the processor thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The longest an Allow waits for the check of its request. Longer than the
+/// check's own budgets add up to.
+const GATE_WAIT: Duration = Duration::from_secs(20);
+
+/// What a check says, as the page is told it. It can quote a whole command.
+const MAX_POLICY_CHARS: usize = 4000;
 
 /// Something that delivers an event to the page. Tauri's `emit` in the app; a
 /// collector in tests.
@@ -152,7 +160,29 @@ struct LineOutcome {
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    gate: Option<GateJob>,
 }
+
+/// An open request whose agent runs no hook of ours, to be judged here.
+struct GateJob {
+    request_id: String,
+    ticket: u64,
+    root: String,
+    tool: String,
+    input: Value,
+}
+
+/// The check of one open request.
+struct Gate {
+    /// Tells this request from a later one an agent gives the same id.
+    ticket: u64,
+    /// `None` while it is being judged.
+    verdict: Option<ApprovalVerdict>,
+}
+
+/// Judges a request in place of [`super::approval_gate::judge`].
+#[cfg(test)]
+type Judge = Arc<dyn Fn(&str, &str, &Value) -> ApprovalVerdict + Send + Sync>;
 
 struct Core {
     mode: String,
@@ -160,6 +190,9 @@ struct Core {
     ring_bytes: usize,
     next_seq: u64,
     pending: wire::Pending,
+    /// The check of each open request that has one, by request id.
+    gates: HashMap<String, Gate>,
+    gate_tickets: u64,
     phase: MaviPhase,
     conversation_id: Option<String>,
     turns: u32,
@@ -192,6 +225,14 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+}
+
+impl Core {
+    /// Every open request is void, and with it its check.
+    fn close_requests(&mut self) {
+        self.pending.clear();
+        self.gates.clear();
+    }
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -243,6 +284,10 @@ pub(crate) struct Session {
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
     core: Mutex<Core>,
+    /// Told each time a request's check is done.
+    gated: Condvar,
+    #[cfg(test)]
+    judge: Mutex<Option<Judge>>,
     /// What this thread last told the notification hub it stands asking for
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
@@ -797,6 +842,8 @@ impl Session {
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                gates: HashMap::new(),
+                gate_tickets: 0,
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
@@ -819,6 +866,9 @@ impl Session {
                 last_turn: None,
                 turn_ends: 0,
             }),
+            gated: Condvar::new(),
+            #[cfg(test)]
+            judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
@@ -943,6 +993,8 @@ impl Session {
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                gates: HashMap::new(),
+                gate_tickets: 0,
                 phase: MaviPhase::Ready,
                 conversation_id: None,
                 turns: 0,
@@ -965,6 +1017,9 @@ impl Session {
                 last_turn: None,
                 turn_ends: 0,
             }),
+            gated: Condvar::new(),
+            #[cfg(test)]
+            judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
@@ -1444,15 +1499,19 @@ impl Session {
         Ok(u64::from(turn))
     }
 
-    /// Answers one open permission request.
+    /// Answers one open permission request. One Waylode checks itself is only
+    /// allowed once its check is done, and never when that refused it.
     pub(crate) fn answer(
         &self,
         request_id: &str,
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
-        let (line, tool, input) = {
+        let (line, tool, input, gate) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if decision == wire::Decision::Allow {
+                core = self.await_gate(core, request_id)?;
+            }
             let (tool, input) = core
                 .pending
                 .peek(request_id)
@@ -1461,10 +1520,11 @@ impl Session {
             // question allowed without answers) leaves it open and answerable.
             let line = wire::Pending::respond(request_id, &tool, &input, decision, message)?;
             core.pending.take(request_id);
+            let gate = core.gates.remove(request_id);
             if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
                 core.phase = MaviPhase::Working;
             }
-            (line, tool, input)
+            (line, tool, input, gate)
         };
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::Answer {
@@ -1478,6 +1538,9 @@ impl Session {
             // Not delivered: the request is still open, and still answerable.
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             core.pending.restore(request_id, tool, input);
+            if let Some(gate) = gate {
+                core.gates.insert(request_id.to_owned(), gate);
+            }
             if core.phase == MaviPhase::Working {
                 core.phase = MaviPhase::Approval;
             }
@@ -1495,6 +1558,122 @@ impl Session {
         Ok(())
     }
 
+    /// Waits for the check of `request_id`, if it has one, and refuses when the
+    /// check did.
+    fn await_gate<'a>(
+        &self,
+        mut core: MutexGuard<'a, Core>,
+        request_id: &str,
+    ) -> Result<MutexGuard<'a, Core>, String> {
+        let deadline = std::time::Instant::now() + GATE_WAIT;
+        let ticket = |core: &Core| core.gates.get(request_id).map(|gate| gate.ticket);
+        let asked = ticket(&core);
+        loop {
+            // Answered, voided, or replaced by another the agent gave the same
+            // id: the one that was allowed is gone.
+            if ticket(&core) != asked {
+                return Err("That request is no longer waiting for an answer.".into());
+            }
+            match core.gates.get(request_id).map(|gate| &gate.verdict) {
+                Some(Some(ApprovalVerdict::Refused(why))) => return Err(why.clone()),
+                Some(None) => {}
+                _ => return Ok(core),
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(
+                    "Waylode is still checking this request. Try again in a moment.".into(),
+                );
+            }
+            core = self
+                .gated
+                .wait_timeout(core, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    /// Judges a request off the processor, which must keep taking lines.
+    fn judge_request(self: &Arc<Self>, job: GateJob) {
+        let (request_id, ticket) = (job.request_id.clone(), job.ticket);
+        let me = Arc::clone(self);
+        let work = AtWork::begin(&self.at_work);
+        let started = crate::supervisor::spawn_one_of_many("mavi-gate", SUBSYSTEM, move || {
+            let _work = work;
+            let verdict =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.judged(&job)))
+                    .unwrap_or_else(|_| {
+                        ApprovalVerdict::Noted("Waylode's check of this request failed.".into())
+                    });
+            me.settle_gate(&job.request_id, job.ticket, verdict);
+        });
+        if let Err(error) = started {
+            self.settle_gate(
+                &request_id,
+                ticket,
+                ApprovalVerdict::Noted(format!("Waylode could not check this request: {error}")),
+            );
+        }
+    }
+
+    #[cfg(not(test))]
+    fn judged(&self, job: &GateJob) -> ApprovalVerdict {
+        super::approval_gate::judge(&job.root, &job.tool, &job.input)
+    }
+
+    /// A test's own judge, or a pass: a unit test asks no harness by accident.
+    #[cfg(test)]
+    fn judged(&self, job: &GateJob) -> ApprovalVerdict {
+        let judge = self.judge.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        judge.map_or(ApprovalVerdict::Passed, |judge| {
+            judge(&job.root, &job.tool, &job.input)
+        })
+    }
+
+    /// Takes in a check's answer: shown on the request, and sent as the denial
+    /// when it is a refusal. A request answered or voided meanwhile has none.
+    fn settle_gate(&self, request_id: &str, ticket: u64, verdict: ApprovalVerdict) {
+        let (outcome, text) = match &verdict {
+            ApprovalVerdict::Passed => ("passed", None),
+            ApprovalVerdict::Noted(text) => ("noted", Some(text)),
+            ApprovalVerdict::Refused(text) => ("refused", Some(text)),
+        };
+        // It can quote the command, which the page only ever gets redacted.
+        let text = text.map(|text| {
+            crate::ledger::redact::full_text(text)
+                .chars()
+                .take(MAX_POLICY_CHARS)
+                .collect::<String>()
+        });
+        let verdict = match (verdict, &text) {
+            (ApprovalVerdict::Refused(_), Some(text)) => ApprovalVerdict::Refused(text.clone()),
+            (verdict, _) => verdict,
+        };
+        let open = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            match core.gates.get_mut(request_id) {
+                Some(gate) if gate.ticket == ticket => {
+                    gate.verdict = Some(verdict);
+                    true
+                }
+                _ => false,
+            }
+        };
+        self.gated.notify_all();
+        if !open {
+            return;
+        }
+        self.note(
+            "mavi_policy",
+            json!({"request_id": request_id, "outcome": outcome, "text": text}),
+        );
+        if outcome == "refused" {
+            if let Err(error) = self.answer(request_id, wire::Decision::Deny, text.as_deref()) {
+                log::warn!(target: "mavi", "a refused request could not be denied: {error}");
+            }
+        }
+    }
+
     /// Asks the agent to stop the running turn. Open permission requests are
     /// void: the agent will not act on an answer to an interrupted turn.
     pub(crate) fn interrupt(&self) -> Result<(), String> {
@@ -1505,7 +1684,7 @@ impl Session {
             }
             core.interrupts += 1;
             core.interrupting = true;
-            core.pending.clear();
+            core.close_requests();
             format!("mavi-interrupt-{}", core.interrupts)
         };
         let deliver = if self.has_backend_ctrl() {
@@ -1742,6 +1921,9 @@ impl Session {
                         batch.push(mode_entry);
                     }
                     status_dirty |= outcome.dirty;
+                    if let Some(job) = outcome.gate {
+                        self.judge_request(job);
+                    }
                     if let Some((baseline, turn)) = outcome.turn_ended {
                         self.flush(&mut batch, &mut status_dirty);
                         self.finish_turn(baseline, turn);
@@ -1787,7 +1969,7 @@ impl Session {
                     let unfinished = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = true;
-                        core.pending.clear();
+                        core.close_requests();
                         if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
                             let baseline = core.baseline.take();
                             core.finishing = baseline.is_some();
@@ -1855,7 +2037,7 @@ impl Session {
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
-                        core.pending.clear();
+                        core.close_requests();
                         if let Some(pending) = core.pending_mode_switch.take() {
                             let _ = pending.tx.send(Err(
                                 "The agent ended before confirming the permission mode change."
@@ -1954,6 +2136,35 @@ impl Session {
         ))
     }
 
+    /// Opens the check of a request just recorded. Only a local Codex or ACP
+    /// thread has one: a local Claude agent's own hook has already judged what
+    /// it asks about, and a remote agent's paths mean nothing here.
+    fn gate_request(&self, core: &mut Core, request_id: &str) -> Option<GateJob> {
+        if self.backend == MaviBackend::Claude {
+            return None;
+        }
+        let MaviTarget::Local { root } = &self.target else {
+            return None;
+        };
+        let (tool, input) = core.pending.peek(request_id)?;
+        core.gate_tickets += 1;
+        let ticket = core.gate_tickets;
+        core.gates.insert(
+            request_id.to_owned(),
+            Gate {
+                ticket,
+                verdict: None,
+            },
+        );
+        Some(GateJob {
+            request_id: request_id.to_owned(),
+            ticket,
+            root: root.clone(),
+            tool,
+            input,
+        })
+    }
+
     /// Takes one stdout line into the session. Returns the entry, any synthetic
     /// `mavi_mode` entry produced on the processor thread, whether the summary
     /// changed, whether a turn just ended, and any pending mode-switch reply.
@@ -1967,13 +2178,16 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut gate = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
                 // copy was slimmed or redacted: Allow echoes what the agent
                 // asked to run, never a copy with `[REDACTED]` in it.
                 if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
-                    core.pending.record(request_id, value);
+                    if core.pending.record(request_id, value) {
+                        gate = self.gate_request(&mut core, request_id);
+                    }
                 }
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Approval;
@@ -1985,7 +2199,7 @@ impl Session {
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Idle;
                 }
-                core.pending.clear();
+                core.close_requests();
                 let value = prepared.value.as_ref();
                 let succeeded = value.and_then(|v| v.get("subtype")).and_then(Value::as_str)
                     == Some("success")
@@ -2115,6 +2329,7 @@ impl Session {
             dirty,
             turn_ended,
             mode_reply,
+            gate,
         }
     }
 
@@ -2512,6 +2727,205 @@ mod tests {
             Arc::new(move |name, value| sink.lock().unwrap().push((name, value))),
             seen,
         )
+    }
+
+    #[cfg(unix)]
+    type Answers = tokio::sync::mpsc::UnboundedReceiver<super::super::codex::BackendControl>;
+
+    /// A thread with no process behind it: lines go in, answers come out.
+    #[cfg(unix)]
+    fn backend_thread(
+        backend: MaviBackend,
+        target: MaviTarget,
+        judge: impl Fn(&str, &str, &Value) -> ApprovalVerdict + Send + Sync + 'static,
+    ) -> (Arc<Session>, mpsc::Sender<Msg>, Answers, Seen) {
+        let (ctrl_tx, answers) = tokio::sync::mpsc::unbounded_channel();
+        let (emit, seen) = collector();
+        let (session, lines) = Session::new_backend_session(
+            "mavi-gate-test".into(),
+            backend,
+            target,
+            "ask".into(),
+            None,
+            emit,
+            None,
+            ctrl_tx,
+        )
+        .unwrap();
+        *session.judge.lock().unwrap() = Some(Arc::new(judge));
+        (session, lines, answers, seen)
+    }
+
+    #[cfg(unix)]
+    fn local() -> MaviTarget {
+        MaviTarget::Local {
+            root: "/work/app".into(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn ask(lines: &mpsc::Sender<Msg>, id: &str, command: &str) {
+        let line = json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": {"command": command},
+                "tool_use_id": id,
+            }
+        });
+        lines.send(Msg::Line(line.to_string())).unwrap();
+    }
+
+    /// The next answer the agent is sent, as its request id and whether it
+    /// allows.
+    #[cfg(unix)]
+    fn next_answer(answers: &mut Answers) -> (String, bool) {
+        let mut found = None;
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || {
+                if let Ok(super::super::codex::BackendControl::Answer {
+                    request_id,
+                    decision,
+                }) = answers.try_recv()
+                {
+                    found = Some((request_id, decision == wire::Decision::Allow));
+                }
+                found.is_some()
+            }
+        ));
+        found.unwrap()
+    }
+
+    /// The `mavi_policy` lines the page was sent.
+    #[cfg(unix)]
+    fn policy_lines(events: &[(&'static str, Value)]) -> Vec<Value> {
+        events
+            .iter()
+            .filter(|(name, _)| *name == EVENT)
+            .flat_map(|(_, value)| value["entries"].as_array().cloned().unwrap_or_default())
+            .filter_map(|entry| serde_json::from_str(entry["line"].as_str()?).ok())
+            .filter(|line: &Value| line["type"] == "mavi_policy")
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_or_acp_request_the_checks_refuse_is_denied_without_the_person() {
+        for backend in [MaviBackend::Codex, MaviBackend::Acp] {
+            let (session, lines, mut answers, seen) =
+                backend_thread(backend, local(), |root, tool, input| {
+                    assert_eq!((root, tool), ("/work/app", "Bash"));
+                    assert_eq!(input["command"], "git push --force");
+                    ApprovalVerdict::Refused("blocked by force_push".into())
+                });
+            ask(&lines, "r1", "git push --force");
+            assert_eq!(next_answer(&mut answers), ("r1".to_owned(), false));
+            wait_for(&seen, |events| !policy_lines(events).is_empty());
+            let told = policy_lines(&seen.lock().unwrap());
+            assert_eq!(told[0]["request_id"], "r1");
+            assert_eq!(told[0]["outcome"], "refused");
+            assert_eq!(told[0]["text"], "blocked by force_push");
+            assert_eq!(session.summary().pending, 0);
+            assert!(session.answer("r1", wire::Decision::Allow, None).is_err());
+            lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        }
+    }
+
+    /// Allow pressed before the check is done waits for it: it goes out after a
+    /// pass, and a refusal turns it down.
+    #[cfg(unix)]
+    #[test]
+    fn an_allow_waits_for_the_check_of_its_request() {
+        for refused in [false, true] {
+            let (release, held) = mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            let judged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done = Arc::clone(&judged);
+            let (session, lines, mut answers, _seen) =
+                backend_thread(MaviBackend::Codex, local(), move |_, _, _| {
+                    held.lock().unwrap().recv().unwrap();
+                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if refused {
+                        ApprovalVerdict::Refused("no".into())
+                    } else {
+                        ApprovalVerdict::Noted("not checked".into())
+                    }
+                });
+            ask(&lines, "r1", "cargo test");
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || session.summary().pending == 1
+            ));
+            let asker = Arc::clone(&session);
+            let seen_judged = Arc::clone(&judged);
+            let allow = std::thread::spawn(move || {
+                let answer = asker.answer("r1", wire::Decision::Allow, None);
+                (
+                    answer,
+                    seen_judged.load(std::sync::atomic::Ordering::SeqCst),
+                )
+            });
+            release.send(()).unwrap();
+            let (answer, after_the_check) = allow.join().unwrap();
+            assert!(after_the_check);
+            assert_eq!(answer.is_err(), refused, "{answer:?}");
+            assert_eq!(next_answer(&mut answers), ("r1".to_owned(), !refused));
+            lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        }
+    }
+
+    /// A Deny is never held up, and the late answer of a check changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_denied_request_drops_its_check() {
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (session, lines, mut answers, seen) =
+            backend_thread(MaviBackend::Acp, local(), move |_, _, _| {
+                held.lock().unwrap().recv().unwrap();
+                ApprovalVerdict::Refused("late".into())
+            });
+        ask(&lines, "r1", "cargo test");
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || session.summary().pending == 1
+        ));
+        session.answer("r1", wire::Decision::Deny, None).unwrap();
+        assert_eq!(next_answer(&mut answers), ("r1".to_owned(), false));
+        release.send(()).unwrap();
+        lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || session.at_work.load(std::sync::atomic::Ordering::SeqCst) == 0
+        ));
+        assert!(policy_lines(&seen.lock().unwrap()).is_empty());
+        assert!(answers.try_recv().is_err());
+    }
+
+    /// Claude's own hook has judged what it asks about, and a remote agent's
+    /// paths are not this computer's.
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_or_remote_request_is_not_judged_again() {
+        let remote = MaviTarget::Ssh {
+            host: "box".into(),
+            dir: "/work/app".into(),
+        };
+        for (backend, target) in [(MaviBackend::Claude, local()), (MaviBackend::Codex, remote)] {
+            let (session, lines, _answers, _seen) = backend_thread(backend, target, |_, _, _| {
+                ApprovalVerdict::Refused("judged".into())
+            });
+            ask(&lines, "r1", "cargo test");
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || session.summary().pending == 1
+            ));
+            assert!(session.core.lock().unwrap().gates.is_empty());
+            lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        }
     }
 
     #[cfg(unix)]

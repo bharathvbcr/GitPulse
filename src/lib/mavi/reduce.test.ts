@@ -196,6 +196,21 @@ describe("approvals and live changes", () => {
     expect(exited.items.at(-1)).toMatchObject({ kind: "notice", tone: "error" });
   });
 
+  it("shows what the host's checks said of an open request, and why it denied one", () => {
+    const state = withOpenEdit();
+    const policy = (outcome: string, text: string | null, request_id = "r1") =>
+      applyLine(state, JSON.stringify({ type: "mavi_policy", request_id, outcome, text }));
+    policy("passed", null);
+    expect(openApprovals(state)[0]?.approval?.policy).toEqual({ outcome: "passed", text: "" });
+    policy("noted", "other request", "r9");
+    policy("allowed", "not an outcome");
+    expect(openApprovals(state)[0]?.approval?.policy?.outcome).toBe("passed");
+    policy("refused", "Outside the plan.");
+    applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "r1", decision: "deny" }));
+    expect(openApprovals(state)).toHaveLength(0);
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", tone: "warn", text: "Waylode denied this request. Outside the plan." });
+  });
+
   it("lists paths the edit tools never named as other changes", () => {
     const state = withOpenEdit();
     applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "r1", decision: "allow" }));

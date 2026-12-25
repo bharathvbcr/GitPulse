@@ -29,6 +29,7 @@
 //! for the same worktree is refused until the first ends; use a worktree.
 
 pub(crate) mod alerts;
+mod approval_gate;
 pub mod codex;
 pub mod history;
 pub mod session;

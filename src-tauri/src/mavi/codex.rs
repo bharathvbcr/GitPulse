@@ -534,10 +534,16 @@ pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
     if let Some(cmd) = parsed_params.get("command") {
         input["command"] = cmd.clone();
     }
+    if let Some(cwd) = parsed_params.get("cwd") {
+        input["cwd"] = cwd.clone();
+    }
     if let Some(reason) = parsed_params.get("reason") {
         input["reason"] = reason.clone();
     }
-    if let Some(changes) = parsed_params.get("changes") {
+    if let Some(changes) = parsed_params
+        .get("changes")
+        .or_else(|| parsed_params.get("fileChanges"))
+    {
         input["changes"] = changes.clone();
     }
 
@@ -663,6 +669,14 @@ pub fn translate_acp_event(tracker: &mut StreamTracker, event: &AcpEvent) -> Tra
                 Some("execute") => "Bash",
                 _ => req.params.tool_call.title.as_deref().unwrap_or("Tool"),
             };
+            let mut input = json!({
+                "title": req.params.tool_call.title,
+                "raw_input": req.params.tool_call.raw_input,
+                "options": req.params.options,
+            });
+            if !req.params.tool_call.locations.is_empty() {
+                input["locations"] = json!(req.params.tool_call.locations);
+            }
             out.lines.push(
                 json!({
                     "type": "control_request",
@@ -670,11 +684,7 @@ pub fn translate_acp_event(tracker: &mut StreamTracker, event: &AcpEvent) -> Tra
                     "request": {
                         "subtype": "can_use_tool",
                         "tool_name": tool_name,
-                        "input": {
-                            "title": req.params.tool_call.title,
-                            "raw_input": req.params.tool_call.raw_input,
-                            "options": req.params.options,
-                        },
+                        "input": input,
                         "tool_use_id": req.request_id,
                     }
                 })
@@ -1458,7 +1468,8 @@ mod tests {
             turn_id: "turn-1".into(),
             method: "item/commandExecution/requestApproval".into(),
             summary: "cargo test".into(),
-            canonical_bytes: r#"{"command":"cargo test","reason":"Run tests"}"#.into(),
+            canonical_bytes: r#"{"command":"cargo test","cwd":"/w/sub","reason":"Run tests"}"#
+                .into(),
             input_sha256: "abc123".into(),
         };
         let line = translate_codex_approval(&req);
@@ -1474,6 +1485,7 @@ mod tests {
         let (tool, input) = pending.peek("item-cmd-7").unwrap();
         assert_eq!(tool, "Bash");
         assert_eq!(input["command"], "cargo test");
+        assert_eq!(input["cwd"], "/w/sub");
     }
 
     #[test]

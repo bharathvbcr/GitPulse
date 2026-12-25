@@ -239,7 +239,13 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   whether or not the Waylode plugin is on. If the app cannot find the
   `waylode-hook` binary the thread starts without it and the log says so. SSH
   threads have no gate, which is why they refuse the unattended modes. Codex
-  and ACP threads run no hook.
+  and ACP threads run no hook, so Waylode judges each permission request of a
+  local one itself (`mavi/approval_gate.rs`), with the hooks' own code: a
+  command, or every file an edit names. A refusal is sent as the denial, with
+  the reason in the thread. Anything else is shown on the request and left to
+  the person, and Allow waits until the check is done. A check that could not
+  run, and a request that names no command or file, say so. Only what the agent
+  asks about is judged: in a mode where it does not ask, nothing is.
 - **Answers are the host's.** The page sends a request id and allow or deny.
   The host echoes back the input the agent proposed, from the request it
   received, so what was shown is what runs. There is no "allow for the session":

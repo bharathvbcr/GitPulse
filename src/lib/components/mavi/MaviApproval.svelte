@@ -184,6 +184,14 @@
         This thread is in Bypass, and Claude Code still asked: some of its own safety checks stay on in Bypass. Read it before you allow it.
       </p>
     {/if}
+    {#if tool.approval?.policy}
+      {@const policy = tool.approval.policy}
+      <p
+        class="mavi-policy text-meta mb-2 {policy.outcome === 'passed' ? 'text-textMuted' : 'text-warn'}"
+        role="note"
+        data-policy={policy.outcome}
+      >{policy.outcome === "passed" ? "Waylode's checks did not refuse this." : policy.text}</p>
+    {/if}
     {#if tool.approval?.hiddenBytes !== undefined}
       <p class="text-meta text-warn">
         This request's input ({tool.approval.hiddenBytes.toLocaleString()} bytes) was too large to show safely. Allowing runs it exactly as the agent sent it; deny it if you can't tell what it does.
@@ -288,6 +296,12 @@
   }
   .mavi-approval-body {
     padding: 14px 16px;
+  }
+  .mavi-policy {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 9rem;
+    overflow: auto;
   }
   .mavi-command {
     padding: 8px 10px;
