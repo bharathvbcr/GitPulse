@@ -895,6 +895,16 @@ tool_args! {
         ),
         limit: Option<u64> = Spec::int("Maximum tasks to return (default 50, max 200)", 1, 200),
         cursor: Option<String> = Spec::chars("next_cursor from a previous page", 1, 180),
+        query: Option<String> = Spec::chars(
+            "Only tasks whose title or description holds every word, each as a word prefix (\"auth crash\" matches \"authentication crashes\"); plain words, no filters or OR. Keep the same query when paging with cursor",
+            1,
+            512,
+        ),
+        label: Option<String> = Spec::chars(
+            "Only tasks carrying exactly this label (case-sensitive). Keep the same label when paging with cursor",
+            1,
+            128,
+        ),
     }
 }
 
@@ -3950,7 +3960,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_list_tasks",
             "List tasks",
-            "List the tasks on the GitPulse task board for this repository, in board order. Done tasks stay on the board until a person archives them; archived tasks are off the board and are listed only with archived: true (the archive, most recently completed first). Each task carries archived and completed_at. repository null means no task has ever been filed under it — not that its tasks are done. A page is never cut to fit the result budget (that would skip rows or leave `has_more` with no `next_cursor`): a page too large to return is a tool error telling you to retry with a smaller `limit`.",
+            "List the tasks on the GitPulse task board for this repository, in board order; query narrows to tasks whose title or description holds every word (as word prefixes), label to one exact label. Done tasks stay on the board until a person archives them; archived tasks are off the board and are listed only with archived: true (the archive, most recently completed first). Each task carries archived and completed_at. repository null means no task has ever been filed under it — not that its tasks are done. A page is never cut to fit the result budget (that would skip rows or leave `has_more` with no `next_cursor`): a page too large to return is a tool error telling you to retry with a smaller `limit`.",
             ListTasksArgs::properties(),
             &ListTasksArgs::required(),
             json!({
@@ -6990,6 +7000,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 a.archived.unwrap_or(false),
                 a.limit.unwrap_or(50),
                 a.cursor.as_deref(),
+                intake::TaskFilter {
+                    query: a.query.as_deref(),
+                    label: a.label.as_deref(),
+                },
             )
             .map_err(workbench_message)
         }
@@ -9330,7 +9344,15 @@ fn read_reconciled_board_view(repo_path: &str, task_id: Option<&str>) -> Value {
             Err(err) if err.code == "not_found" => (Vec::new(), 0usize, String::new()),
             Err(err) => (Vec::new(), 0usize, workbench_message(err)),
         },
-        None => match intake::list_tasks(&store, repo_path, None, false, 50, None) {
+        None => match intake::list_tasks(
+            &store,
+            repo_path,
+            None,
+            false,
+            50,
+            None,
+            intake::TaskFilter::default(),
+        ) {
             Ok(val) => {
                 let items = val
                     .get("tasks")
@@ -22929,18 +22951,21 @@ done
 
         let err = commit(&paths).expect_err("the staged credential must stop the commit");
         let log = std::fs::read_to_string(&log_path)
-            .unwrap_or_else(|e| panic!("no command was judged ({e}): {err}"));
+            .unwrap_or_else(|e| panic!("no command was judged: {e}"));
         assert!(
             log.contains("zz-config.txt"),
             "the path was not judged: {log}"
         );
-        assert!(err.contains("zz-config.txt"), "{err}");
+        assert!(
+            err.contains("zz-config.txt"),
+            "the refusal does not name the file"
+        );
         assert!(!err.contains(&secret), "the refusal repeats the secret");
         assert_eq!(git(&["rev-parse", "HEAD"]), head_before);
 
         assert!(
             err.contains("left out of `paths`") && !err.contains("is not enough"),
-            "the refusal must say how to get out: {err}"
+            "the refusal must say how to get out"
         );
 
         let ok = commit(&clean).expect("without that file it commits");

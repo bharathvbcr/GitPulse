@@ -1,0 +1,453 @@
+{
+  "schema": 1,
+  "id": "claude-code-desktop",
+  "name": "Claude Code Desktop",
+  "version": "docs read 2026-12-25 (mentions v19.28495.1)",
+  "checked": "2026-12-25",
+  "sources": {
+    "d": {
+      "kind": "web",
+      "title": "Use Claude Code Desktop",
+      "url": "https://code.claude.com/docs/en/desktop.md",
+      "checked": "2026-12-25"
+    },
+    "proj": {
+      "kind": "web",
+      "title": "Let Claude coordinate ongoing work with Projects",
+      "url": "https://code.claude.com/docs/en/claude-projects.md",
+      "checked": "2026-12-25"
+    },
+    "cl": {
+      "kind": "web",
+      "title": "Claude Code changelog",
+      "url": "https://code.claude.com/docs/en/changelog.md",
+      "checked": "2026-12-25"
+    },
+    "mod": {
+      "kind": "web",
+      "title": "Mods: interface",
+      "url": "https://code.claude.com/docs/en/plugins/mods/interface.md",
+      "checked": "2026-12-25"
+    },
+    "linux": {
+      "kind": "web",
+      "title": "Claude desktop app on Linux",
+      "url": "https://code.claude.com/docs/en/desktop-linux.md",
+      "checked": "2026-12-25"
+    },
+    "price": {
+      "kind": "web",
+      "title": "Claude pricing",
+      "url": "https://claude.com/pricing",
+      "checked": "2026-12-25"
+    },
+    "api": {
+      "kind": "web",
+      "title": "Claude Desktop with the Claude API",
+      "url": "https://claude.com/docs/third-party/claude-desktop/claude-api.md",
+      "checked": "2026-12-25"
+    },
+    "tp": {
+      "kind": "web",
+      "title": "Claude Desktop on third-party platforms",
+      "url": "https://claude.com/docs/third-party/claude-desktop/overview.md",
+      "checked": "2026-12-25"
+    },
+    "lic": {
+      "kind": "web",
+      "title": "Claude Code LICENSE.md",
+      "url": "https://raw.githubusercontent.com/anthropics/claude-code/main/LICENSE.md",
+      "checked": "2026-12-25"
+    },
+    "data": {
+      "kind": "web",
+      "title": "Claude Code data usage",
+      "url": "https://code.claude.com/docs/en/data-usage.md",
+      "checked": "2026-12-25"
+    },
+    "conf": {
+      "kind": "web",
+      "title": "Claude Desktop on third-party: Configuration reference",
+      "url": "https://claude.com/docs/third-party/claude-desktop/configuration.md",
+      "checked": "2026-12-25"
+    },
+    "env": {
+      "kind": "web",
+      "title": "Environment variables",
+      "url": "https://code.claude.com/docs/en/env-vars.md",
+      "checked": "2026-12-25"
+    },
+    "setref": {
+      "kind": "web",
+      "title": "Settings reference",
+      "url": "https://code.claude.com/docs/en/settings-reference.md",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "unverified",
+      "note": "Not found in the desktop docs."
+    },
+    "git.interactive_rebase": {
+      "status": "unverified"
+    },
+    "git.conflict_editor": {
+      "status": "unverified"
+    },
+    "git.undo": {
+      "status": "unverified"
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "A session can start in its own worktree; the app removes it after the session is archived, and keeps one with uncommitted changes for about 30 days.",
+      "quote": "before you start a session to run it in its own",
+      "sources": [
+        "d"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "unverified"
+    },
+    "git.blame_history": {
+      "status": "unverified"
+    },
+    "git.submodules_lfs": {
+      "status": "unverified",
+      "note": "Only an error message about a missing Git LFS install was found."
+    },
+    "graph.lanes": {
+      "status": "unverified",
+      "note": "No commit graph found in the desktop docs."
+    },
+    "graph.search": {
+      "status": "unverified"
+    },
+    "graph.actions": {
+      "status": "unverified"
+    },
+    "graph.compare": {
+      "status": "unverified"
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "A button has Claude push the branch and open the pull request with the gh tool.",
+      "quote": "because Claude pushes the branch and runs",
+      "sources": [
+        "d"
+      ]
+    },
+    "pr.review": {
+      "status": "unverified",
+      "note": "Diff comments go to Claude; submitting a review to a pull request was not found."
+    },
+    "pr.checks": {
+      "status": "yes",
+      "note": "The pull request appears in the Changes card with its CI status.",
+      "quote": "with the status of its CI checks",
+      "sources": [
+        "d"
+      ]
+    },
+    "pr.merge": {
+      "status": "partial",
+      "note": "The app can turn on GitHub's auto-merge; a direct merge button was not found.",
+      "quote": "turns on GitHub's auto-merge for the PR",
+      "sources": [
+        "d"
+      ]
+    },
+    "pr.hosts": {
+      "status": "yes",
+      "note": "The Code tab's pull request bar covers GitHub, GitLab merge requests and Gerrit changes.",
+      "quote": "pull request bar stops updating or adding GitLab merge requests and Gerrit changes",
+      "sources": [
+        "conf"
+      ]
+    },
+    "agents.parallel": {
+      "status": "yes",
+      "note": "The sidebar lists sessions that run at the same time.",
+      "quote": "The sidebar lists your sessions and lets you run several in parallel",
+      "sources": [
+        "d"
+      ]
+    },
+    "agents.isolation": {
+      "status": "yes",
+      "note": "A session can be given its own Git worktree.",
+      "quote": "before you start a session to run it in its own",
+      "sources": [
+        "d"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "unverified"
+    },
+    "agents.messaging": {
+      "status": "yes",
+      "note": "Claude can read other sessions and pass messages between them.",
+      "quote": "read what each has been doing, and send messages between them",
+      "sources": [
+        "d"
+      ]
+    },
+    "agents.collision": {
+      "status": "unverified"
+    },
+    "agents.board": {
+      "status": "partial",
+      "note": "Projects, in public beta, start a thread per task and list threads by state; a board the user fills with tasks was not found.",
+      "quote": "it starts a thread for each task",
+      "sources": [
+        "proj"
+      ]
+    },
+    "agents.cloud": {
+      "status": "yes",
+      "note": "Cloud sessions keep going on hosted machines.",
+      "quote": "continue even if you close the app or shut down your computer",
+      "sources": [
+        "d"
+      ]
+    },
+    "agents.load": {
+      "status": "partial",
+      "note": "A fixed limit on subagents running at once in one session, set by a variable; no launch check of current memory or CPU load was found.",
+      "quote": "can be running in one session before the Agent tool refuses to spawn another",
+      "sources": [
+        "env",
+        "d"
+      ]
+    },
+    "agents.batch_land": {
+      "status": "unverified"
+    },
+    "chat.timeline": {
+      "status": "yes",
+      "note": "Tool calls are shown as summary items between the replies.",
+      "quote": "Tool calls collapsed into summaries, with full text responses",
+      "sources": [
+        "d"
+      ]
+    },
+    "chat.approvals": {
+      "status": "yes",
+      "note": "Proposed changes are accepted or rejected in the app.",
+      "quote": "You see a diff and can accept or reject each change",
+      "sources": [
+        "d"
+      ]
+    },
+    "chat.steer": {
+      "status": "yes",
+      "note": "A message can be sent while an action is running.",
+      "quote": "to send it without stopping the running action",
+      "sources": [
+        "d"
+      ]
+    },
+    "chat.resume": {
+      "status": "yes",
+      "note": "Earlier sessions, including ones begun in the CLI, can be continued in the app.",
+      "quote": "It continues in the app with its full conversation and context",
+      "sources": [
+        "d"
+      ]
+    },
+    "chat.attachments": {
+      "status": "yes",
+      "note": "Images, PDFs and other files can be attached.",
+      "quote": "attach images, PDFs, and other files to your prompt",
+      "sources": [
+        "d"
+      ]
+    },
+    "chat.rewind": {
+      "status": "yes",
+      "note": "The conversation can be rewound to an earlier message; the settings reference says the Code tab takes file snapshots, but restoring files there was not confirmed.",
+      "quote": "after you rewind or edit a message in the desktop app",
+      "sources": [
+        "cl",
+        "setref"
+      ]
+    },
+    "chat.model": {
+      "status": "yes",
+      "note": "The model can be changed during a session.",
+      "quote": "You can change the model during the session",
+      "sources": [
+        "d"
+      ]
+    },
+    "chat.diff": {
+      "status": "yes",
+      "note": "Comments on diff lines are sent to Claude, which makes the changes.",
+      "quote": "Claude reads your comments and makes the requested changes",
+      "sources": [
+        "d"
+      ]
+    },
+    "chat.remote": {
+      "status": "yes",
+      "note": "A connected local session can be opened from claude.ai/code and the Claude mobile app.",
+      "quote": "A connected session appears in the session list at",
+      "sources": [
+        "d"
+      ]
+    },
+    "terminal.builtin": {
+      "status": "yes",
+      "note": "A terminal pane runs commands beside the session.",
+      "quote": "The integrated terminal lets you run commands alongside your session without switching to another app",
+      "sources": [
+        "d"
+      ]
+    },
+    "terminal.splits": {
+      "status": "partial",
+      "note": "Terminal tabs are documented; splitting the terminal was not found.",
+      "quote": "To open a second terminal tab, click",
+      "sources": [
+        "d"
+      ]
+    },
+    "terminal.persist": {
+      "status": "unverified"
+    },
+    "terminal.browser": {
+      "status": "yes",
+      "note": "A tabbed browser pane previews local servers.",
+      "quote": "The Browser pane is a tabbed browser",
+      "sources": [
+        "d"
+      ]
+    },
+    "code.graph": {
+      "status": "unverified",
+      "note": "Code intelligence plugins are described for terminal sessions; support in the desktop app was unclear."
+    },
+    "code.search": {
+      "status": "unverified",
+      "note": "Only the agent's own search tools were found, not a search for the user."
+    },
+    "code.editor": {
+      "status": "yes",
+      "note": "Files in the session's folder can be edited in the app.",
+      "quote": "you can edit files inside the session's working directory",
+      "sources": [
+        "d"
+      ]
+    },
+    "code.mcp_server": {
+      "status": "unverified",
+      "note": "An MCP server mode is documented for the CLI only."
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "unverified",
+      "note": "Screen reader mode is documented for the terminal CLI, not the desktop app."
+    },
+    "a11y.palette": {
+      "status": "unverified",
+      "note": "Only a shortcut list was found."
+    },
+    "a11y.keybindings": {
+      "status": "unverified",
+      "note": "The changelog says the CLI's keybindings file has no effect in the desktop app; an in-app setting was not found."
+    },
+    "a11y.vision": {
+      "status": "yes",
+      "note": "A Motion setting in the desktop app controls animation.",
+      "quote": "to System in the Desktop app's Settings > General",
+      "sources": [
+        "mod"
+      ]
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "A universal macOS build is released.",
+      "quote": "Universal build for Intel and Apple Silicon",
+      "sources": [
+        "d"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "Windows builds for x64 and ARM64 are released.",
+      "quote": "For x64 processors, and ARM64 on Windows 11",
+      "sources": [
+        "d"
+      ]
+    },
+    "platform.linux": {
+      "status": "partial",
+      "note": "The Linux build is in beta.",
+      "quote": "Linux support for the Claude desktop app is in beta",
+      "sources": [
+        "linux"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "unverified"
+    },
+    "platform.import": {
+      "status": "unverified",
+      "note": "Only sessions from the vendor's own CLI and chats were found."
+    },
+    "licence.free": {
+      "status": "partial",
+      "note": "The Code tab needs a paid plan, from $20 per month ($17 billed yearly); without a plan it can use a Claude Console account, billed by usage.",
+      "quote": "Usage is billed to that organization",
+      "sources": [
+        "api",
+        "price"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "unverified"
+    },
+    "licence.no_account": {
+      "status": "partial",
+      "note": "The standard app needs a sign-in; organisations can deploy it on another model provider without Claude accounts.",
+      "quote": "A random device identifier, plus an account where the deployment uses one",
+      "sources": [
+        "tp"
+      ]
+    },
+    "licence.open_source": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The Claude Code licence reserves all rights under commercial terms.",
+      "quote": "All rights reserved. Use is subject to Anthropic's",
+      "sources": [
+        "lic"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "partial",
+      "note": "A variable turns off Claude Code metrics; an opt-out for the desktop app's own analytics was found only for third-party deployments.",
+      "quote": "Set DISABLE_TELEMETRY=1 to opt out",
+      "sources": [
+        "data"
+      ]
+    }
+  }
+}

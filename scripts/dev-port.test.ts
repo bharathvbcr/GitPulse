@@ -316,6 +316,27 @@ describe("tauri config helpers", () => {
     }
   });
 
+  /**
+   * Tauri gives every inline `<style>` of a bundled page a nonce and adds the
+   * nonces to that page's `style-src`. A nonce in the directive makes the
+   * webview ignore `'unsafe-inline'`, so a release build refused every style
+   * the app adds at run time (a diagram's stylesheet in its shadow root, a
+   * mod's CSS, the Pulse card's own `<style>`) and every inline style of the
+   * sandboxed HTML preview, whose `srcdoc` inherits this policy; `tauri dev`
+   * carries no nonce and showed them all. The policy as written is the policy
+   * that must ship. Only `style-src` is exempt: Tauri still manages
+   * `script-src`.
+   */
+  it("ships style-src as written: no injected nonce may cancel 'unsafe-inline'", () => {
+    const conf = JSON.parse(
+      readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"),
+    ) as { app: { security: { csp: Record<string, string>; dangerousDisableAssetCspModification?: unknown } } };
+    const security = conf.app.security;
+    const styleSources = (security.csp["style-src"] ?? "").split(/\s+/).filter(Boolean);
+    expect(styleSources).toEqual(["'self'", "'unsafe-inline'"]);
+    expect(security.dangerousDisableAssetCspModification).toEqual(["style-src"]);
+  });
+
   it("detects the Tauri beforeDevCommand hook env that disables WKWebView HMR", () => {
     expect(isTauriHookEnv({})).toBe(false);
     expect(isTauriHookEnv({ TAURI_ENV_PLATFORM: "darwin" })).toBe(true);

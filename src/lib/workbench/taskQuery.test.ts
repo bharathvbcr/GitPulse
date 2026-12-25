@@ -5,7 +5,10 @@ import { describe, expect, it } from "vitest";
 import type { TaskCard } from "./client";
 import {
   cardMatchesQuery,
+  controlFilter,
   dueRangeFilter,
+  facetToQuery,
+  mergeFilters,
   isEmptyQuery,
   MAX_QUERY_TERMS,
   MAX_QUERY_TEXT,
@@ -13,6 +16,7 @@ import {
   queryChips,
   queryControlValue,
   queryHas,
+  relaxations,
   removeQueryTerm,
   replaceToken,
   setQueryControl,
@@ -22,6 +26,7 @@ import {
   type QueryContext,
 } from "./taskQuery";
 import { sanitizeSnapshot } from "../ui/taskBoardViews";
+import { emptyFacet } from "./taskOrganize";
 
 function card(over: Partial<TaskCard> = {}): TaskCard {
   return {
@@ -249,6 +254,34 @@ describe("cardMatchesQuery", () => {
     expect(matches("")).toBe(true);
     expect(matches("crash")).toBe(true);
     expect(matches("priority:huge")).toBe(true);
+  });
+});
+
+describe("exclusions and names compared as words", () => {
+  it("excludes titles holding a whole word or its forms, never a stretch inside another word", () => {
+    expect(matches("-ci", { title: "Specific crash" })).toBe(true);
+    expect(matches("-ci", { title: "Fix CI flake" })).toBe(false);
+    expect(matches("-ui", { title: "Build fails" })).toBe(true);
+    expect(matches("-test", { title: "Flaky tests on CI" })).toBe(false);
+    expect(matches("-cafe", { title: "Café menu" })).toBe(false);
+    expect(matches('-"wont fix"', { title: "Closed as wont fix" })).toBe(false);
+    expect(matches('-"wont fix"', { title: "Wont rewrite, will fix" })).toBe(true);
+  });
+
+  it("reads owner:pat as the owner or a word of their name", () => {
+    expect(matches("owner:pat", { owner: "Pat Lee" })).toBe(true);
+    expect(matches("owner:pat", { owner: "@pat" })).toBe(true);
+    expect(matches("owner:lee", { owner: "Pat Lee" })).toBe(true);
+    expect(matches('owner:"pat lee"', { owner: "Pat Lee" })).toBe(true);
+    expect(matches("owner:pa", { owner: "Pat Lee" })).toBe(false);
+    expect(matches("owner:pat", { owner: "Patricia" })).toBe(false);
+    expect(matches("owner:none", { owner: "  " })).toBe(true);
+    expect(matches("-owner:pat", { owner: "Pat Lee" })).toBe(false);
+  });
+
+  it("folds case, width and accents in labels and severities", () => {
+    expect(matches("label:resume", { labels: ["Résumé"] })).toBe(true);
+    expect(matches("severity:high", { severity: " HIGH " })).toBe(true);
   });
 });
 
@@ -569,5 +602,85 @@ describe("the Filters bar's controls over the search", () => {
     expect(cardMatchesQuery(hit, parsed, ctx)).toBe(true);
     expect(cardMatchesQuery({ ...hit, status: "ready" }, parsed, ctx)).toBe(false);
     expect(cardMatchesQuery({ ...hit, due_at: at(2026, 12, 10) }, parsed, ctx)).toBe(false);
+  });
+});
+
+describe("every Filters select is a view of the search", () => {
+  const value = (search: string, control: Parameters<typeof queryControlValue>[1]) => queryControlValue(parseTaskQuery(search), control);
+
+  it("reads each select's one term, none as none, and several or an exclusion as null", () => {
+    expect(value("crash priority:high", "priority")).toBe("1");
+    expect(value("is:bug", "kind")).toBe("bug");
+    expect(value("owner:unassigned", "owner")).toBe("none");
+    expect(value("is:unassigned", "owner")).toBe("none");
+    expect(value("label:none", "label")).toBe("none");
+    expect(value("due:overdue", "due")).toBe("overdue");
+    expect(value("due:2026-11-01..", "due")).toBe("");
+    expect(value("due:2026-11-01..", "due-range")).toBe("2026-11-01..");
+    expect(value("repo:r1", "repo")).toBe("r1");
+    expect(value("", "label")).toBe("");
+    expect(value("label:ui,ci", "label")).toBeNull();
+    expect(value("label:ui label:ci", "label")).toBeNull();
+    expect(value("-owner:pat", "owner")).toBeNull();
+    expect(value("is:bug,overdue", "kind")).toBeNull();
+  });
+
+  it("writes the filter a choice means, replacing every spelling of the key and nothing else", () => {
+    expect(controlFilter("priority", "1")).toBe("priority:high");
+    expect(controlFilter("kind", "bug")).toBe("type:bug");
+    expect(controlFilter("owner", "pat lee")).toBe('owner:"pat lee"');
+    expect(controlFilter("label", "")).toBe("");
+    expect(setQueryControl("crash is:bug p:low", "kind", controlFilter("kind", "feature"))).toBe("crash p:low type:feature");
+    expect(setQueryControl("crash is:bug,overdue", "kind", "")).toBe("crash is:overdue");
+    expect(setQueryControl("is:unassigned crash", "owner", "owner:pat")).toBe("crash owner:pat");
+    expect(setQueryControl("due:overdue due:2026-11-01..", "due", "due:soon")).toBe("due:2026-11-01.. due:soon");
+    expect(setQueryControl("repo:r1", "repo", "repo:r2")).toBe("repo:r2");
+  });
+
+  it("brings a saved view's old Filters choices in as filters, once", () => {
+    expect(facetToQuery(emptyFacet())).toBe("");
+    const legacy = { ...emptyFacet(), priority: 0, kind: "Bug", owner: "", label: "needs review", severity: "", due: "soon" as const, repository: "r1" };
+    const filters = facetToQuery(legacy);
+    expect(filters).toBe('priority:urgent type:Bug owner:none label:"needs review" severity:none due:soon repo:r1');
+    expect(mergeFilters("crash priority:urgent", filters)).toBe('crash priority:urgent type:Bug owner:none label:"needs review" severity:none due:soon repo:r1');
+    expect(mergeFilters("", "")).toBe("");
+    const merged = parseTaskQuery(mergeFilters("", filters));
+    const hit = { priority: 0, kind: "bug", owner: null, labels: ["Needs Review"], severity: null, due_at: 60 + 3 * 86_400, repository_ids: ["r1"] };
+    expect(cardMatchesQuery(card(hit), merged, ctx)).toBe(true);
+    expect(cardMatchesQuery(card({ ...hit, owner: "pat" }), merged, ctx)).toBe(false);
+  });
+});
+
+describe("relaxations", () => {
+  const cards = [
+    card({ title: "a", kind: "bug", priority: 1, labels: ["ui"] }),
+    card({ title: "b", kind: "bug", priority: 2, labels: ["ci"] }),
+    card({ title: "c", kind: "feature", priority: 1, labels: ["ui"] }),
+  ];
+  const count = (parsed: ReturnType<typeof parseTaskQuery>) => cards.filter((c) => cardMatchesQuery(c, parsed, ctx)).length;
+
+  it("offers each filter taken out on its own, most matches first, and only those that show something", () => {
+    const out = relaxations("crash is:feature priority:normal label:ui", count);
+    // Without is:feature or label:ui nothing shows either; without priority:normal, "c" does.
+    expect(out.map((r) => [r.term.raw, r.search, r.matches])).toEqual([["priority:normal", "crash is:feature label:ui", 1]]);
+    expect(relaxations("is:bug priority:low", count).map((r) => [r.term.raw, r.matches])).toEqual([["priority:low", 2]]);
+  });
+
+  it("takes a comma list out whole, and offers nothing without filters", () => {
+    expect(relaxations("label:docs,api", count).map((r) => [r.search, r.matches])).toEqual([["", 3]]);
+    expect(relaxations("crash", count)).toEqual([]);
+    expect(relaxations("is:bug -is:bug is:feature", count, 1)).toHaveLength(1);
+  });
+});
+
+describe("completion counts and exclusions", () => {
+  const sources = { label: ["ui", "ux"], count: (key: string, value: string) => (key === "label" && value === "ui" ? 3 : 0) };
+  it("says how many loaded tasks hold each value, and never counts none", () => {
+    const rows = suggest("label:u", sources);
+    expect(rows.map((row) => [row.label, row.detail])).toEqual([["label:ui", "3 loaded tasks"], ["label:ux", "0 loaded tasks"]]);
+    expect(suggest("label:no", sources).map((row) => row.detail)).toEqual([""]);
+  });
+  it("keeps the minus of an exclusion in what it shows", () => {
+    expect(suggest("-label:u", sources)[0]).toMatchObject({ label: "-label:ui", insert: "-label:ui" });
   });
 });

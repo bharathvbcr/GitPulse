@@ -144,6 +144,10 @@ impl Screen {
             self.write_rows(&mut writer, true, 0, alt_links);
         }
         self.write_modes(&mut writer);
+        // A shell that waits at its prompt will draw it again on the next new width (`prompt.rs`).
+        if self.prompt.open && !self.alt {
+            writer.out.extend(b"\x1b]133;B\x07");
+        }
         Some(writer.out)
     }
 

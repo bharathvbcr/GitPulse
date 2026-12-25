@@ -5,8 +5,11 @@ The maintained installation guide lives in
 It covers platform packages, signing and quarantine, App Translocation, optional tools, updates,
 and building from source.
 
-[Download the Waylode 0.2.0 beta (`v0.2.0-beta.2`)](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2). It is a
-GitHub pre-release with macOS, Windows and Linux installers; the Windows installers are not code-signed, and Windows and Linux have had no person-driven testing (one scripted Windows 11 x64 run; see the install guide). Betas are tagged `vX.Y.Z-beta.N` and stable releases `vX.Y.Z`; see
+<!-- BEGIN GENERATED: gitpulse-wiki-release-status -->
+The latest published GitHub pre-release is [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) (macos only). `v0.2.0-beta.2` (adding macos, windows, linux installers) is not yet published on GitHub Releases; see [Releases](https://github.com/bharathvbcr/GitPulse/releases) for current downloads.
+<!-- END GENERATED: gitpulse-wiki-release-status -->
+
+From beta.2 there are macOS, Windows and Linux installers; the Windows installers are not code-signed, and Windows and Linux have had no person-driven testing (one scripted Windows 11 x64 run; see the install guide). Betas are tagged `vX.Y.Z-beta.N` and stable releases `vX.Y.Z`; see
 [versions and channels](https://github.com/bharathvbcr/GitPulse/blob/main/docs/INSTALLATION.md#versions-and-channels).
 Use the selected release's assets and notes for availability and signing status.
 A version in a repository checkout is not proof of a published release.

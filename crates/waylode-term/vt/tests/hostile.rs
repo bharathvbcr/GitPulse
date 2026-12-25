@@ -68,7 +68,7 @@ impl Random {
 }
 
 const PIECES: [&str; 41] = [
-    "\x1b]133;A;redraw=1\x07",
+    "\x1b]133;A\x07",
     "\x1b",
     "\x1b[",
     "\x1b]",

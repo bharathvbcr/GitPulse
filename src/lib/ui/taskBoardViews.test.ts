@@ -143,6 +143,11 @@ describe("saved views", () => {
     expect(sameSnapshot(snapshot({ search: "a" }), snapshot({ search: "b" }))).toBe(false);
     expect(sanitizeSnapshot(null)).toEqual(snapshot());
   });
+  it("counts a view saved with Filters choices as the search it applies as", () => {
+    const legacy = snapshot({ search: "crash", facet: { ...emptyFacet(), priority: 1, owner: "" } });
+    expect(sameSnapshot(legacy, snapshot({ search: "crash priority:high owner:none" }))).toBe(true);
+    expect(sameSnapshot(legacy, snapshot({ search: "crash priority:high" }))).toBe(false);
+  });
   it("orders by priority unless a view says board order, including views saved before the order existed", () => {
     expect(sanitizeSnapshot({}).order).toBe("priority");
     expect(sanitizeSnapshot({ order: "board" }).order).toBe("board");
