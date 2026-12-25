@@ -924,6 +924,7 @@ flowchart TD
   at most once a day for the automatic check. Its signature is verified against
   the public keys built into the app. An enterprise `policy.json` can move this to
   its own HTTPS address (`custom_update_base_url`) or turn it off (`updates_disabled`).
+  It can also lock some settings; see [Organization policy](ORGANIZATION_POLICY.md).
 - On the open-source channels (`oss-stable`, `oss-beta`) the request carries no
   token, account, repository path, install ID or hardware telemetry. GitHub sees
   what any download shows it: your IP address, the time, and the file asked for.

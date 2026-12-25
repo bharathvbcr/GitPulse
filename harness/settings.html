@@ -242,6 +242,41 @@
         // The page pins #app to a 1280 px stage; a 375 px frame must lay out in its own width.
         document.getElementById("app").style.width = "100%";
       }
+      // cmd_enterprise_policy_status, as enterprise_status.rs answers. `state`
+      // picks the answer ("throw" for a read that failed), and `?policy=` sets
+      // it for a page opened by hand. The updater and isolation answers below
+      // follow it, as they do in Rust.
+      const noFloor = { trust_level: "none", org_id: null, min_posture: null, violations: [], error: null };
+      const policyAnswer = (state, extra = {}) => ({
+        state, path: null, searched_paths: ["/etc/waylode/policy.json"], reason: null, updates_disabled: false,
+        pinned_channel: null, custom_update_base_url: null, locked_settings: [], problems: [], floor: noFloor, ...extra,
+      });
+      const policyAnswers = {
+        unmanaged: policyAnswer("unmanaged"),
+        unsupported: policyAnswer("unsupported", { searched_paths: [] }),
+        managed: policyAnswer("managed", {
+          path: "/etc/waylode/policy.json", pinned_channel: "oss-stable",
+          custom_update_base_url: "https://updates.acme.example/waylode/",
+          locked_settings: [
+            { path: "mcp.terminal", label: "MCP terminal tools", value: "false" },
+            { path: "shared_checkout_guard", label: "Same-file guard in a shared checkout", value: "enforce" },
+          ],
+          problems: ["locked_tool_config: \"devmap\" is not a setting that can be locked"],
+          floor: { ...noFloor, trust_level: "enterprise_enforced", org_id: "acme", min_posture: "contained", violations: ["posture raised from native to contained"] },
+        }),
+        rejected: policyAnswer("rejected", {
+          path: "/etc/waylode/policy.json",
+          reason: "managed file '/etc/waylode/policy.json' is not root-owned/non-writable",
+          floor: { ...noFloor, error: "failed to parse enterprise isolation bundle: expected value at line 1 column 1" },
+        }),
+      };
+      const isolationPolicy = {
+        posture: "native", runtime: "auto",
+        egress: { mode: "open", allowed_domains: [], deny_raw_ips: true, inject_credential_origins: [], credential_bindings: [] },
+        limits: { memory_mib: 4096, cpus: 4, pids_limit: 512 },
+        deny_read: [], deny_write: [], writable_roots: [], allow_devcontainer: false, break_glass_devcontainer: false,
+      };
+      window.__gpPolicy = { state: new URL(location.href).searchParams.get("policy") ?? "unmanaged" };
       window.__TAURI_INTERNALS__ = {
         invoke: async (cmd, args) => {
           if (cmd === "cmd_agent_defaults") return agentView();
@@ -382,6 +417,40 @@
             };
           }
           if (cmd === "cmd_mcp_info") return mcpInfo;
+          if (cmd === "cmd_enterprise_policy_status") {
+            if (window.__gpPolicy.state === "throw") throw "the policy reader stopped";
+            return structuredClone(policyAnswers[window.__gpPolicy.state]);
+          }
+          if (cmd === "cmd_updater_channel_status") {
+            const { state } = window.__gpPolicy;
+            if (state === "rejected") throw `updates are disabled by enterprise policy: ${policyAnswers.rejected.reason}`;
+            return {
+              current_version: "1.0.0", channel: "oss-stable", track: "oss", config_path: "/home/u/.config/waylode/channel.json",
+              ptyd_preserves_terminals: true, install_kind: "linux_app_image", self_swap_supported: false,
+            };
+          }
+          if (cmd === "cmd_isolation_get_policy" || cmd === "cmd_isolation_enforce_floor") {
+            const { floor } = policyAnswers[window.__gpPolicy.state] ?? policyAnswers.unmanaged;
+            if (floor.error) throw floor.error;
+            const enforced = floor.min_posture !== null;
+            const policy = { ...isolationPolicy, posture: floor.min_posture ?? isolationPolicy.posture };
+            if (cmd === "cmd_isolation_get_policy") return policy;
+            return {
+              saved_policy: isolationPolicy, policy, trust_level: floor.trust_level,
+              violations: enforced ? [{ field: "posture", rule: "enterprise.min_posture", message: floor.violations[0] }] : [],
+              ...(enforced ? { org_id: floor.org_id, floor: { min_posture: floor.min_posture, mandatory_deny_read: [], allowed_domains_cap: [], allow_break_glass_devcontainer: false } } : {}),
+            };
+          }
+          if (cmd === "cmd_isolation_probe_backends") return [];
+          if (cmd === "cmd_isolation_egress_log") {
+            return [
+              { timestamp_secs: 1763550000, method: "CONNECT", target_host: "api.anthropic.com", target_origin: "https://api.anthropic.com", decision: "allowed", credential_injected: true, detail: "allowlist match" },
+              { timestamp_secs: 1763549990, method: "CONNECT", target_host: "169.254.169.254", target_origin: "https://169.254.169.254", decision: "blocked_metadata_ssrf", credential_injected: false, detail: "metadata IP blocked" },
+            ];
+          }
+          if (cmd === "cmd_isolation_signing_log") {
+            return [{ timestamp_secs: 1763550000, lane_id: "lane-7", repo_root: "/repo", object_kind: "commit", format: "ssh", decision: "rejected_repo_mismatch", detail: "commit is not from this lane's repository" }];
+          }
           if (cmd === "cmd_devcouncil_suite_status") return suiteReport;
           if (cmd === "cmd_devmap_integration_survey") {
             return [
@@ -657,8 +726,48 @@
 
           tab("permissions").click();
           await wait(60);
-          check("selecting Privacy & Permissions shows its panel and all four cards", !panel("permissions").hidden
-            && ["permissions-environment", "permissions-macos", "permissions-repo-trust", "permissions-privacy-label"].every((id) => Boolean(row(id))));
+          check("selecting Privacy & Permissions shows its panel and all its cards", !panel("permissions").hidden
+            && ["organization-policy", "permissions-environment", "permissions-macos", "permissions-repo-trust", "permissions-privacy-label"].every((id) => Boolean(row(id))));
+
+          // Organization policy: the row, the Updates page and the isolation level under each answer.
+          const policyRow = () => row("organization-policy").textContent;
+          const refreshPolicy = async (state) => {
+            window.__gpPolicy.state = state;
+            row("organization-policy").querySelector('button[aria-label="Refresh organization policy"]').click();
+          };
+          check("with no policy file the row says where one would be read from", await until(() => policyRow().includes("No policy file is installed") && policyRow().includes("/etc/waylode/policy.json")), policyRow());
+          await refreshPolicy("throw");
+          check("a policy that could not be read is not shown as no policy", await until(() => policyRow().includes("Couldn't read the organization policy") && policyRow().includes("the policy reader stopped")) && !policyRow().includes("No policy file"), policyRow());
+          await refreshPolicy("managed");
+          check("a managed policy shows its file, locked settings and unenforced entries", await until(() =>
+            ["Managed", "Policy file", "MCP terminal tools", "Not enforced", "is not a setting that can be locked", "Contained, set by acme"].every((part) => policyRow().includes(part))), policyRow());
+          const updates = panel("updates");
+          const channelButtons = () => [...updates.querySelectorAll("[data-updater-channel]")];
+          const checkButton = () => row("update-now").querySelector("button");
+          tab("updates").click();
+          check("a pinned channel cannot be changed, and Updates says who fixed it", await until(() => channelButtons().every((b) => b.disabled)
+            && channelButtons()[0].getAttribute("aria-pressed") === "true" && updates.textContent.includes("Managed by your organization") && !checkButton().disabled));
+          window.__gpPolicy.state = "rejected";
+          tab("permissions").click();
+          check("a rejected policy says why and what it blocks", await until(() =>
+            ["Rejected", "is not root-owned", "updates are blocked", "New agent and terminal sessions are blocked"].every((part) => policyRow().includes(part))), policyRow());
+          tab("updates").click();
+          check("under a rejected policy no channel is shown as chosen, and the reason is", await until(() => updates.querySelector("[data-updater-channel-error]")?.textContent.includes("is not root-owned"))
+            && channelButtons().every((b) => b.disabled && b.getAttribute("aria-pressed") === "false") && checkButton().disabled);
+          window.__gpPolicy.state = "managed";
+          tab("agents").click();
+          const isolation = row("agent-isolation");
+          const posture = (name) => [...isolation.querySelectorAll('[aria-label="Runtime isolation level"] button')].find((b) => b.textContent.trim() === name);
+          check("a level below the enforced minimum is unavailable, with the reason beside it", await until(() => posture("Native")?.disabled
+            && !posture("Contained").disabled && isolation.textContent.includes("Native is unavailable: acme requires at least Contained")), isolation.textContent);
+          const logButton = (name) => [...isolation.querySelectorAll("button")].find((b) => b.textContent.trim() === name);
+          logButton("Egress log").click();
+          logButton("Signing log").click();
+          check("both isolation logs open without a repository, with time, detail and credential marker", await until(() =>
+            ["Credential added", "metadata IP blocked", "Refused: a different repository", "lane-7", "2025"].every((part) => isolation.textContent.includes(part))), isolation.textContent);
+          window.__gpPolicy.state = "unmanaged";
+          await open(false);
+          await open(true);
 
           tab("agents").click();
           await wait(60);

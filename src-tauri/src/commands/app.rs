@@ -312,12 +312,17 @@ pub async fn cmd_lappi_settings() -> Result<crate::lappi::LappiView, IpcError> {
 #[tauri::command(async)]
 pub async fn cmd_lappi_settings_save(
     settings: crate::tool_config::LappiSettings,
+    base: Option<crate::tool_config::LappiSettings>,
 ) -> Result<crate::lappi::LappiView, IpcError> {
     off_thread(move || {
         use crate::lappi::backend::{LappiBackend as _, ProductionLappiBackend};
-        ProductionLappiBackend::new()
-            .save(settings)
-            .map_err(CommandError::plain)
+        let backend = ProductionLappiBackend::new();
+        match base {
+            None => backend.save(settings),
+            Some(base) => crate::tool_config::set_lappi_settings_from(settings, &base)
+                .and_then(|()| backend.load()),
+        }
+        .map_err(CommandError::plain)
     })
     .await
 }
@@ -638,12 +643,19 @@ pub async fn cmd_claim_guard_settings() -> Result<ClaimGuardSettingsView, IpcErr
 #[tauri::command(async)]
 pub async fn cmd_claim_guard_settings_save(
     settings: ClaimGuardSettingsView,
+    base: Option<ClaimGuardSettingsView>,
 ) -> Result<ClaimGuardSettingsView, IpcError> {
     off_thread(move || {
-        crate::tool_config::set_shared_checkout_guard(settings.shared_checkout_guard)
-            .map_err(CommandError::from)?;
-        crate::tool_config::set_cross_worktree_claim_guard(settings.cross_worktree_claim_guard)
-            .map_err(CommandError::from)?;
+        // With `base`, what the page was showing, only what it changed is saved.
+        let changed = |pick: fn(&ClaimGuardSettingsView) -> _| {
+            let next = pick(&settings);
+            (base.as_ref().map(pick) != Some(next)).then_some(next)
+        };
+        crate::tool_config::set_claim_guards(
+            changed(|view| view.shared_checkout_guard),
+            changed(|view| view.cross_worktree_claim_guard),
+        )
+        .map_err(CommandError::from)?;
         Ok(ClaimGuardSettingsView {
             shared_checkout_guard: crate::tool_config::shared_checkout_guard(),
             cross_worktree_claim_guard: crate::tool_config::cross_worktree_claim_guard(),
@@ -774,9 +786,11 @@ pub async fn cmd_features() -> Result<crate::tool_config::FeaturesView, IpcError
 #[tauri::command(async)]
 pub async fn cmd_features_save(
     disabled: Vec<String>,
+    base: Option<Vec<String>>,
 ) -> Result<crate::tool_config::FeaturesView, IpcError> {
     off_thread(move || {
-        crate::tool_config::set_features(disabled).map_err(CommandError::from)?;
+        crate::tool_config::set_features_from(disabled, base.as_deref())
+            .map_err(CommandError::from)?;
         Ok(crate::tool_config::features_view())
     })
     .await
@@ -1044,6 +1058,7 @@ mod tests {
                     shared_checkout_guard: SharedCheckoutGuardMode::Enforce,
                     cross_worktree_claim_guard: SharedCheckoutGuardMode::Off,
                 },
+                None,
             ))
             .expect("save claim guards");
             assert_eq!(
@@ -1064,6 +1079,7 @@ mod tests {
                     shared_checkout_guard: SharedCheckoutGuardMode::Ask,
                     cross_worktree_claim_guard: SharedCheckoutGuardMode::Ask,
                 },
+                None,
             ))
             .expect("reset to default ask");
             assert_eq!(reset.shared_checkout_guard, SharedCheckoutGuardMode::Ask);

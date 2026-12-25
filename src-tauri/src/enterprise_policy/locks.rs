@@ -1,0 +1,480 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Settings an administrator locks with `locked_tool_config` in `policy.json`.
+//!
+//! The lockable settings are the closed table [`LOCKABLE`], not "any key of
+//! `tools.json`": a setting is listed only when every reader of it goes through
+//! `tool_config`, so that a lock really holds. Everything else a policy names is
+//! reported as a problem ([`ActiveLocks::problems`]) and never claimed as locked.
+//!
+//! Locks apply to the typed config after `tools.json` was parsed, so a user's
+//! malformed neighbour key cannot discard one, and they are taken out again
+//! before a save, so the person's own value is still there when a lock is lifted.
+
+use super::{load_enterprise_policy, EnterprisePolicy, PolicyLoadOutcome};
+use crate::engine::land_queue::PostLandRestackMode;
+use crate::tool_config::{
+    is_known_feature, validate_feature_ids, FeatureSettings, ReviewGateSettings,
+    SharedCheckoutGuardMode, ToolConfig, PINNED_FEATURES,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The one lock that adds to the person's choice instead of replacing it.
+const FEATURES: &str = "features.disabled";
+
+/// One setting `locked_tool_config` can lock.
+pub struct Lockable {
+    /// `<block>.<key>`, or the key itself for a top-level setting.
+    pub path: &'static str,
+    /// What the setting is, for the person reading why it cannot be changed.
+    pub label: &'static str,
+    validate: fn(&Value) -> Result<(), String>,
+    /// Puts a validated value in force.
+    apply: fn(&mut ToolConfig, &Value),
+    /// Whether `next` leaves this setting as `current` has it.
+    unchanged: fn(&ToolConfig, &ToolConfig) -> bool,
+    /// Puts what the person's own file says back into a config about to be saved.
+    restore: fn(&mut ToolConfig, &ToolConfig, &Value),
+}
+
+fn typed<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
+    T::deserialize(value).map_err(|e| e.to_string())
+}
+
+fn is_bool(value: &Value) -> Result<(), String> {
+    typed::<bool>(value)
+        .map(drop)
+        .map_err(|_| "expected true or false".into())
+}
+
+/// A switch an environment variable can also turn off, so only "off" holds.
+fn is_off(value: &Value) -> Result<(), String> {
+    match typed::<bool>(value) {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            Err("can only be locked to false: an environment variable can still turn it off".into())
+        }
+        Err(_) => Err("expected false".into()),
+    }
+}
+
+fn is_guard_mode(value: &Value) -> Result<(), String> {
+    typed::<SharedCheckoutGuardMode>(value)
+        .map(drop)
+        .map_err(|_| "expected \"off\", \"ask\" or \"enforce\"".into())
+}
+
+/// Automatic restacking rewrites the person's branches, so it stays their own
+/// choice: a policy can hold it down but never turn it on.
+fn is_restack_ceiling(value: &Value) -> Result<(), String> {
+    match typed::<PostLandRestackMode>(value) {
+        Ok(PostLandRestackMode::Off | PostLandRestackMode::Suggest) => Ok(()),
+        Ok(PostLandRestackMode::Auto) => {
+            Err("a policy cannot turn automatic restacking on; use \"off\" or \"suggest\"".into())
+        }
+        Err(_) => Err("expected \"off\" or \"suggest\"".into()),
+    }
+}
+
+fn is_feature_list(value: &Value) -> Result<(), String> {
+    let ids: Vec<String> = typed(value).map_err(|_| "expected a list of feature ids")?;
+    validate_feature_ids(&ids)?;
+    match ids.iter().find(|id| PINNED_FEATURES.contains(&id.as_str())) {
+        Some(id) => Err(format!("{id:?} can never be turned off")),
+        None => Ok(()),
+    }
+}
+
+/// A setting that is one plain field: locked to exactly the policy's value.
+macro_rules! field {
+    ($path:literal, $label:literal, $validate:ident, $($field:ident).+) => {
+        Lockable {
+            path: $path,
+            label: $label,
+            validate: $validate,
+            apply: |cfg, value| {
+                if let Ok(value) = typed(value) {
+                    cfg.$($field).+ = value;
+                }
+            },
+            unchanged: |current, next| current.$($field).+ == next.$($field).+,
+            restore: |next, own, _| next.$($field).+ = own.$($field).+,
+        }
+    };
+}
+
+fn locked_ids(value: &Value) -> Vec<String> {
+    typed(value).unwrap_or_default()
+}
+
+/// Every setting a policy can lock.
+pub static LOCKABLE: &[Lockable] = &[
+    field!("mcp.devmap", "MCP DevMap tools", is_off, mcp.devmap),
+    field!("mcp.tasks", "MCP task tools", is_bool, mcp.tasks),
+    field!("mcp.terminal", "MCP terminal tools", is_bool, mcp.terminal),
+    field!(
+        "mcp.worktrees",
+        "MCP worktree tools",
+        is_bool,
+        mcp.worktrees
+    ),
+    field!("mcp.insights", "MCP insights tools", is_bool, mcp.insights),
+    field!("mcp.browser", "MCP browser tools", is_bool, mcp.browser),
+    field!("mcp.awake", "MCP Keep Awake tool", is_bool, mcp.awake),
+    // A floor, not an exact list: the person can turn more features off.
+    Lockable {
+        path: FEATURES,
+        label: "Features turned off",
+        validate: is_feature_list,
+        apply: |cfg, value| {
+            if cfg.features.unreadable {
+                cfg.features = FeatureSettings::default();
+            }
+            for id in locked_ids(value) {
+                if !cfg.features.disabled.contains(&id) {
+                    cfg.features.disabled.push(id);
+                }
+            }
+        },
+        // Compared for a policy that could not be verified; a verified one asks
+        // `ActiveLocks::refused`, which allows additions.
+        unchanged: |current, next| current.features.disabled == next.features.disabled,
+        restore: |next, own, value| {
+            if own.features.unreadable {
+                next.features = own.features.clone();
+                return;
+            }
+            let locked = locked_ids(value);
+            next.features
+                .disabled
+                .retain(|id| !locked.contains(id) || own.features.disabled.contains(id));
+        },
+    },
+    // Repository overrides would undo the lock, so none is in force under it.
+    Lockable {
+        path: "review_gate.default_on",
+        label: "Review before merging agent work",
+        validate: is_bool,
+        apply: |cfg, value| {
+            cfg.review_gate = ReviewGateSettings {
+                default_on: value.as_bool().unwrap_or(true),
+                ..ReviewGateSettings::default()
+            };
+        },
+        unchanged: |current, next| {
+            current.review_gate.default_on == next.review_gate.default_on
+                && current.review_gate.repositories == next.review_gate.repositories
+        },
+        restore: |next, own, _| next.review_gate = own.review_gate.clone(),
+    },
+    field!(
+        "browser.local_only",
+        "Browser sessions limited to this machine",
+        is_bool,
+        browser.local_only
+    ),
+    field!(
+        "shared_checkout_guard",
+        "Same-file guard in a shared checkout",
+        is_guard_mode,
+        shared_checkout_guard
+    ),
+    field!(
+        "cross_worktree_claim_guard",
+        "Same-file guard across worktrees",
+        is_guard_mode,
+        cross_worktree_claim_guard
+    ),
+    field!(
+        "commit_trailers.assisted_by",
+        "Assisted-by commit trailers",
+        is_bool,
+        commit_trailers.assisted_by
+    ),
+    field!(
+        "lappi.ask_on_ambiguous_commit_type",
+        "Ask Lappi on ambiguous commit types",
+        is_bool,
+        lappi.ask_on_ambiguous_commit_type
+    ),
+    field!(
+        "lappi.ask_on_pr_triage",
+        "Ask Lappi on PR triage",
+        is_bool,
+        lappi.ask_on_pr_triage
+    ),
+    field!(
+        "lappi.record_caller_data",
+        "Record Lappi caller data",
+        is_off,
+        lappi.record_caller_data
+    ),
+    field!(
+        "turn_checkpoints.enabled",
+        "Turn checkpoints",
+        is_bool,
+        turn_checkpoints.enabled
+    ),
+    field!(
+        "land_queue.post_land_restack",
+        "Restacking after a landing",
+        is_restack_ceiling,
+        land_queue.post_land_restack
+    ),
+];
+
+/// A setting in force because the policy says so.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockedSetting {
+    pub path: String,
+    pub label: String,
+    /// The locked value: a string as it is, anything else as JSON text.
+    pub value: String,
+}
+
+#[derive(Default)]
+enum Source {
+    #[default]
+    None,
+    Policy(PathBuf),
+    /// The locked settings are unknown, so none of the lockable ones may be
+    /// changed until the file is fixed.
+    Rejected {
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+/// What the policy locks right now.
+#[derive(Default)]
+pub struct ActiveLocks {
+    source: Source,
+    locks: Vec<(&'static Lockable, Value)>,
+    /// Entries of the policy that are not in force, each with the reason.
+    pub problems: Vec<String>,
+}
+
+impl ActiveLocks {
+    pub fn from_outcome(outcome: &PolicyLoadOutcome) -> Self {
+        match outcome {
+            PolicyLoadOutcome::Absent => Self::default(),
+            PolicyLoadOutcome::Rejected { path, reason } => Self {
+                source: Source::Rejected {
+                    path: path.clone(),
+                    reason: reason.clone(),
+                },
+                ..Self::default()
+            },
+            PolicyLoadOutcome::Loaded { policy, path } => {
+                let (locks, problems) = locks_of(policy);
+                Self {
+                    source: Source::Policy(path.clone()),
+                    locks,
+                    problems,
+                }
+            }
+        }
+    }
+
+    pub fn settings(&self) -> Vec<LockedSetting> {
+        self.locks
+            .iter()
+            .map(|(lockable, value)| LockedSetting {
+                path: lockable.path.into(),
+                label: lockable.label.into(),
+                value: value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned),
+            })
+            .collect()
+    }
+
+    /// Whether the policy decides the setting at `path`.
+    pub fn is_locked(&self, path: &str) -> bool {
+        self.locks.iter().any(|(lockable, _)| lockable.path == path)
+    }
+
+    /// Puts every lock in force on a config read from the person's file.
+    pub(crate) fn apply(&self, cfg: &mut ToolConfig) {
+        for (lockable, value) in &self.locks {
+            (lockable.apply)(cfg, value);
+        }
+    }
+
+    /// Why an edit from `current` (the config in force) to `next` is refused.
+    pub(crate) fn refused(
+        &self,
+        own: &ToolConfig,
+        current: &ToolConfig,
+        next: &ToolConfig,
+    ) -> Option<String> {
+        if let Source::Rejected { path, reason } = &self.source {
+            let lockable = LOCKABLE.iter().find(|l| !(l.unchanged)(current, next))?;
+            return Some(format!(
+                "\"{}\" cannot be changed: the organization policy at {} could not be verified ({reason}). Ask your administrator to fix it.",
+                lockable.label,
+                path.display()
+            ));
+        }
+        for (lockable, value) in &self.locks {
+            let kept = if lockable.path == FEATURES {
+                if own.features.unreadable && current.features != next.features {
+                    return Some(
+                        "the features block in tools.json could not be read; fix or remove it first"
+                            .into(),
+                    );
+                }
+                locked_ids(value)
+                    .iter()
+                    .all(|id| next.features.disabled.contains(id))
+            } else {
+                (lockable.unchanged)(current, next)
+            };
+            if !kept {
+                return Some(self.managed_message(lockable));
+            }
+        }
+        None
+    }
+
+    fn managed_message(&self, lockable: &Lockable) -> String {
+        let place = match &self.source {
+            Source::Policy(path) => format!(" ({})", path.display()),
+            Source::None | Source::Rejected { .. } => String::new(),
+        };
+        format!(
+            "\"{}\" is managed by your organization{place} and cannot be changed here",
+            lockable.label
+        )
+    }
+
+    /// Takes the locks out of a config about to be written to the person's file.
+    pub(crate) fn restore(&self, next: &mut ToolConfig, own: &ToolConfig) {
+        for (lockable, value) in &self.locks {
+            (lockable.restore)(next, own, value);
+        }
+    }
+
+    /// Whether a save has to be compared with the person's file first.
+    pub(crate) fn guards_saves(&self) -> bool {
+        !self.locks.is_empty() || matches!(self.source, Source::Rejected { .. })
+    }
+
+    /// [`Self::restore`] for a whole config that was not checked with
+    /// [`Self::refused`]. With a rejected policy every lockable setting is kept.
+    pub(crate) fn keep_own(&self, next: &mut ToolConfig, own: &ToolConfig) {
+        if matches!(self.source, Source::Rejected { .. }) {
+            next.features = own.features.clone();
+            for lockable in LOCKABLE.iter().filter(|l| l.path != FEATURES) {
+                (lockable.restore)(next, own, &Value::Null);
+            }
+        }
+        self.restore(next, own);
+    }
+}
+
+/// The enforceable locks of `policy`, and why each other entry is not one.
+pub fn locks_of(policy: &EnterprisePolicy) -> (Vec<(&'static Lockable, Value)>, Vec<String>) {
+    let mut locks = Vec::new();
+    let mut problems = Vec::new();
+    let mut take = |path: &str, value: &Value| match LOCKABLE
+        .iter()
+        .find(|lockable| lockable.path == path)
+    {
+        None => problems.push(format!(
+            "locked_tool_config: \"{path}\" is not a setting that can be locked"
+        )),
+        Some(lockable) => match (lockable.validate)(value) {
+            Ok(()) => {
+                if path == FEATURES {
+                    problems.extend(
+                            locked_ids(value)
+                                .iter()
+                                .filter(|id| !is_known_feature(id))
+                                .map(|id| {
+                                    format!("locked_tool_config: \"{path}\": {id:?} is not a feature this version knows")
+                                }),
+                        );
+                }
+                locks.push((lockable, value.clone()));
+            }
+            Err(why) => problems.push(format!("locked_tool_config: \"{path}\": {why}")),
+        },
+    };
+    for (key, value) in policy.locked_tool_config.iter().flatten() {
+        let is_block = LOCKABLE.iter().any(|l| {
+            l.path
+                .strip_prefix(key.as_str())
+                .is_some_and(|r| r.starts_with('.'))
+        });
+        match value.as_object() {
+            Some(block) if is_block => {
+                for (inner, value) in block {
+                    take(&format!("{key}.{inner}"), value);
+                }
+            }
+            _ => take(key, value),
+        }
+    }
+    (locks, problems)
+}
+
+/// How long a read of the policy is reused. Settings are read on hot paths
+/// (hooks, MCP calls), and a new policy may take this long to be in force.
+const REUSE_FOR: Duration = Duration::from_secs(5);
+
+/// The locks in force, read again at most every [`REUSE_FOR`].
+#[cfg_attr(test, allow(dead_code))]
+fn read_active() -> Arc<ActiveLocks> {
+    static READ: Mutex<Option<(Instant, Arc<ActiveLocks>)>> = Mutex::new(None);
+    let mut read = READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, locks)) = read.as_ref() {
+        if at.elapsed() < REUSE_FOR {
+            return locks.clone();
+        }
+    }
+    let locks = Arc::new(ActiveLocks::from_outcome(&load_enterprise_policy()));
+    *read = Some((Instant::now(), locks.clone()));
+    locks
+}
+
+#[cfg(not(test))]
+pub fn active() -> Arc<ActiveLocks> {
+    read_active()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOCKS: std::cell::RefCell<Arc<ActiveLocks>> = std::cell::RefCell::default();
+}
+
+/// Unit tests never see the policy of the machine they run on, only the one
+/// [`with_policy`] gives them.
+#[cfg(test)]
+pub fn active() -> Arc<ActiveLocks> {
+    TEST_LOCKS.with(|locks| locks.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn with_policy<T>(outcome: &PolicyLoadOutcome, run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LOCKS.with(|locks| *locks.borrow_mut() = Arc::default());
+        }
+    }
+    let _reset = Reset;
+    TEST_LOCKS.with(|locks| *locks.borrow_mut() = Arc::new(ActiveLocks::from_outcome(outcome)));
+    run()
+}
+
+#[cfg(test)]
+#[path = "locks_tests.rs"]
+mod tests;

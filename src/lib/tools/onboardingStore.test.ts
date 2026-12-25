@@ -519,11 +519,6 @@ describe("onboardingStore", () => {
 
   it("dismissFirstRun catches config-write failures, sets actionError, and clears it on retry", async () => {
     onboardingStore.actionError.set(null);
-    vi.mocked(invoke).mockRejectedValueOnce(new Error("disk full"));
-
-    await expect(dismissFirstRun()).resolves.toBe(false);
-    expect(get(onboardingStore.actionError)).toContain("disk full");
-
     const saved = {
       config: {
         version: 1,
@@ -534,7 +529,12 @@ describe("onboardingStore", () => {
       path: "/tmp/tools.json",
       stale: [] as Array<{ field: string; path: string; reason: string; detail: string }>,
     };
-    vi.mocked(invoke).mockResolvedValueOnce(saved);
+    // Each attempt reads the file afresh, then writes it.
+    vi.mocked(invoke).mockResolvedValueOnce(saved).mockRejectedValueOnce(new Error("disk full"));
+    await expect(dismissFirstRun()).resolves.toBe(false);
+    expect(get(onboardingStore.actionError)).toContain("disk full");
+
+    vi.mocked(invoke).mockResolvedValueOnce(saved).mockResolvedValueOnce(saved);
     await expect(dismissFirstRun()).resolves.toBe(true);
     expect(get(onboardingStore.actionError)).toBeNull();
     expect(get(onboardingStore.config)?.config.onboarding.dismissed).toBe(true);

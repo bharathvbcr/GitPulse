@@ -147,8 +147,11 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
         return false;
       }
       const next = [...reconcileDisabled(pick(current.disabled)), ...current.unknown];
+      // With what it was changed from, so that Rust saves only the difference:
+      // this copy may hold ids an organization policy turned off.
+      const base = [...current.disabled, ...current.unknown];
       try {
-        adopt(await invoke<FeaturesView>("cmd_features_save", { disabled: next }));
+        adopt(await invoke<FeaturesView>("cmd_features_save", { disabled: next, base }));
         return true;
       } catch (error) {
         state.update((s) => ({ ...s, error: message(error) }));

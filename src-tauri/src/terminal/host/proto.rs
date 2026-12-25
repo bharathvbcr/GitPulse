@@ -17,6 +17,9 @@ use super::super::{
     AgentSessionMeta, SpawnRequest, TerminalContext, TerminalExitPayload, TerminalListing,
     TerminalLossPayload, TerminalSpawned,
 };
+use crate::isolation::effective::{global_egress_audit_log, global_signing_audit_log};
+use crate::isolation::egress_proxy::EgressAuditEntry;
+use crate::isolation::git_signing_broker::SigningAuditEntry;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
@@ -159,7 +162,54 @@ pub enum Request {
     },
     /// Returns orchestration lineage, session token hashes (RAM-only), telemetry,
     /// and `AgentSessionMeta` for live sessions held by `gitpulse-ptyd`.
-    OrchestrationSnapshot,
+    ///
+    /// With `audit`, answers the newest entries of the host's egress and signing
+    /// logs instead ([`IsolationAudit`]). A field rather than a request of its
+    /// own, because a host ends the connection on a request it does not know,
+    /// while one that predates the field ignores it and answers its sessions.
+    OrchestrationSnapshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<usize>,
+    },
+}
+
+/// What the brokers of the sessions a process holds recorded, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IsolationAudit {
+    pub egress: Vec<EgressAuditEntry>,
+    pub signing: Vec<SigningAuditEntry>,
+}
+
+impl IsolationAudit {
+    /// The newest `limit` entries of each log of this process.
+    pub fn of_this_process(limit: usize) -> Self {
+        Self {
+            egress: global_egress_audit_log().snapshot(limit),
+            signing: global_signing_audit_log().snapshot(limit),
+        }
+    }
+
+    /// Drops the oldest entries until the answer fits one frame.
+    pub fn bounded(mut self) -> Self {
+        while serde_json::to_vec(&self).is_ok_and(|json| json.len() > MAX_HEADER_BYTES / 2) {
+            self.egress.truncate(self.egress.len() / 2);
+            self.signing.truncate(self.signing.len() / 2);
+        }
+        self
+    }
+
+    /// This process's entries and the host's, newest first.
+    pub fn merged(mut self, other: Self, limit: usize) -> Self {
+        self.egress.extend(other.egress);
+        self.egress
+            .sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_secs));
+        self.egress.truncate(limit);
+        self.signing.extend(other.signing);
+        self.signing
+            .sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_secs));
+        self.signing.truncate(limit);
+        self
+    }
 }
 
 /// A request with the id its reply will carry.
@@ -450,6 +500,62 @@ pub fn decode<T: for<'de> Deserialize<'de>>(header: &[u8]) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `OrchestrationSnapshot` gained `audit` without a protocol bump: a host
+    /// from before it must read the new request, and this one the old request.
+    #[test]
+    fn the_audit_field_is_invisible_to_a_host_that_predates_it() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum Before {
+            OrchestrationSnapshot,
+        }
+        #[derive(Deserialize)]
+        struct EnvelopeBefore {
+            id: u64,
+            #[serde(flatten)]
+            request: Before,
+        }
+        let asked = |audit| {
+            serde_json::to_string(&Envelope {
+                id: 3,
+                request: Request::OrchestrationSnapshot { audit },
+            })
+            .unwrap()
+        };
+        assert_eq!(asked(None), r#"{"id":3,"op":"orchestration_snapshot"}"#);
+        for sent in [asked(None), asked(Some(50))] {
+            let read: EnvelopeBefore = serde_json::from_str(&sent).unwrap();
+            assert_eq!((read.id, read.request), (3, Before::OrchestrationSnapshot));
+        }
+        let read: Envelope = serde_json::from_str(&asked(None)).unwrap();
+        assert_eq!(read.request, Request::OrchestrationSnapshot { audit: None });
+    }
+
+    #[test]
+    fn an_audit_answer_always_fits_a_frame_and_merges_newest_first() {
+        use crate::isolation::git_signing_broker::SigningDecision;
+        let entry = |secs: u64, detail: usize| SigningAuditEntry {
+            timestamp_secs: secs,
+            lane_id: format!("lane-{secs}"),
+            repo_root: "/repo".into(),
+            object_kind: "commit".into(),
+            format: "ssh".into(),
+            decision: SigningDecision::Signed,
+            detail: "x".repeat(detail),
+        };
+        let audit = |entries| IsolationAudit {
+            egress: Vec::new(),
+            signing: entries,
+        };
+        let large = audit((0..1024).rev().map(|n| entry(n, 2048)).collect()).bounded();
+        assert!(serde_json::to_vec(&large).unwrap().len() <= MAX_HEADER_BYTES / 2);
+        assert_eq!(large.signing[0].timestamp_secs, 1023);
+
+        let merged = audit(vec![entry(5, 0), entry(1, 0)]).merged(audit(vec![entry(3, 0)]), 2);
+        let times: Vec<_> = merged.signing.iter().map(|e| e.timestamp_secs).collect();
+        assert_eq!(times, [5, 3]);
+    }
 
     #[test]
     fn a_frame_round_trips_with_its_raw_payload() {

@@ -738,6 +738,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "devmap manvi install update cargo go checks harness code map cli binary toolchain",
   },
   {
+    id: "organization-policy",
+    section: "permissions",
+    label: "Organization policy",
+    keywords: "organization organisation enterprise company managed policy administrator admin locked enforced pinned mirror policy.json mdm",
+  },
+  {
     id: "permissions-environment",
     section: "permissions",
     label: "App install & signing identity",
