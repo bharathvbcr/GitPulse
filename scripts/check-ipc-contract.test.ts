@@ -488,7 +488,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 568 with cmd_cancel_clone (stops a running clone).
     // 571 with cmd_init_repo, cmd_default_clone_dir and cmd_preview_clone_destination.
     // 572 with cmd_bisect_start.
-    expect(found.size).toBe(572);
+    // 573 with cmd_commit_template.
+    expect(found.size).toBe(573);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);

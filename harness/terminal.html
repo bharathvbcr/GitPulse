@@ -351,7 +351,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           case "cmd_stash_list": return { entries: [], truncated: false };
           case "cmd_list_tags": return { tags: [], truncated: false };
           case "cmd_branch_stats": return {};
-          case "cmd_repo_operation": return null;
+          case "cmd_repo_operation": case "cmd_commit_template": return null;
           case "cmd_workspace_sync": return null;
           // The app reports its recent repositories to the native menu on every change; without a
           // stub each report is recorded as a diagnostics warning, and the diagnostics store keeps

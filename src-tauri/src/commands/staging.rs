@@ -157,6 +157,13 @@ pub(super) fn secret_policy(shown_findings: Option<ShownFindings>) -> SecretPoli
     shown_findings.map_or(SecretPolicy::Enforce, SecretPolicy::HumanOverride)
 }
 
+/// The configured `commit.template`, for the commit view to start a message
+/// from; null when there is none. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_commit_template(repo_path: String) -> Result<Option<String>, IpcError> {
+    off_thread(move || GitReader::commit_template(&repo_path)).await
+}
+
 /// Commits the index, after the harness's command gate has judged the exact
 /// command line this would run and the secret scan has read what it adds.
 // One IPC parameter per option the commit view sends; grouping them would change

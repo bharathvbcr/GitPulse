@@ -177,6 +177,7 @@
         cmd_get_status: (a) => DATA[a.repoPath]?.statuses ?? [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,
+        cmd_commit_template: () => null,
         // The glance checks turn these on (glanceFacts) for their own block; every
         // other check sees the empty stash and unrecorded fetch it always did.
         cmd_stash_list: () => (glanceFacts.on ? { entries: glanceStash, truncated: false } : { entries: [], truncated: false }),

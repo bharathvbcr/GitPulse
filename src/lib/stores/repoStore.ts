@@ -1127,6 +1127,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           expected: (err) => err instanceof RestoreNeedsConfirmation,
         },
       ),
+    /** The text of the file `commit.template` names; null when there is none. */
+    commitTemplate: (repoPath: string) =>
+      invokeFn<string | null>("cmd_commit_template", { repoPath }),
     // `shown` is what the secret scan's refusal of this commit
     // (`secret_scan_blocked`) showed the person who then chose "Commit anyway";
     // nothing else passes it.

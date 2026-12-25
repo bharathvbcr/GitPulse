@@ -1018,6 +1018,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_discard_selective_patch,
             cmd_undo_selective_discard,
             cmd_commit,
+            cmd_commit_template,
             cmd_quick_commit,
             cmd_checkout_branch,
             cmd_checkout_detached,

@@ -271,6 +271,9 @@ pub struct CommitBody {
     pub body: String,
 }
 
+/// The largest `commit.template` file [`GitReader::commit_template`] reads.
+const MAX_COMMIT_TEMPLATE: usize = 64 * 1024;
+
 /// How many commits one notes or bodies read may name: the hover card asks for one at a
 /// time, so this bounds a caller that asks for a whole history.
 pub const MAX_NOTES_BATCH: usize = 200;
@@ -2133,6 +2136,61 @@ impl GitReader {
                 note: note.filter(|text| !text.trim().is_empty()),
             })
             .collect())
+    }
+
+    /// The text of the file `commit.template` names, for a new commit's message.
+    /// `None` when none is configured, or it holds nothing but comments.
+    ///
+    /// Comment lines are left out where git would drop them from an edited
+    /// message: the composer commits with `-m`, which keeps them. The file may
+    /// be anywhere the config says, so it must be a regular file of at most
+    /// [`MAX_COMMIT_TEMPLATE`]; one that is not, or that is missing, is an error.
+    pub fn commit_template(repo_path: &str) -> Result<Option<String>, CommandError> {
+        use crate::fs_entry::{read_bounded_regular, BoundedRead};
+        let repo = validate_repo_git_safe(repo_path)?;
+        let config = config_snapshot(&repo)?;
+        let set = |key: &str| {
+            config
+                .get(key)
+                .map(String::as_str)
+                .filter(|value| !value.is_empty())
+        };
+        if set("commit.template").is_none() {
+            return Ok(None);
+        }
+        // Git expands `~/`, `~user/` and `%(prefix)/`.
+        let configured = git_text(
+            &repo,
+            &["config", "--type=path", "--get", "commit.template"],
+        )?;
+        let path = repo.join(configured.trim_end_matches(['\r', '\n']));
+        let refused = |why: String| {
+            CommandError::from(format!("The commit template {} {why}", path.display()))
+        };
+        let bytes = read_bounded_regular(&path, MAX_COMMIT_TEMPLATE).map_err(|error| {
+            refused(match error {
+                BoundedRead::Io(error) => format!("could not be read: {error}"),
+                BoundedRead::NotRegular => "is not a regular file".to_string(),
+                BoundedRead::TooLarge | BoundedRead::Grew => {
+                    format!("is larger than {} KiB", MAX_COMMIT_TEMPLATE / 1024)
+                }
+            })
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| refused("is not UTF-8 text".into()))?;
+        let keeps_comments = matches!(
+            set("commit.cleanup"),
+            Some("verbatim" | "whitespace" | "scissors")
+        );
+        let comment = set("core.commentstring")
+            .or_else(|| set("core.commentchar"))
+            .filter(|value| *value != "auto")
+            .unwrap_or("#");
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| keeps_comments || !line.starts_with(comment))
+            .collect();
+        let kept = kept.join("\n");
+        Ok((!kept.trim().is_empty()).then(|| kept.trim_end().to_string()))
     }
 
     /// The message body (everything after the summary line) of each of
@@ -17631,6 +17689,52 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
             .into_iter()
             .skip(before)
             .collect()
+    }
+
+    #[test]
+    fn commit_template_is_read_as_git_would_offer_it() {
+        // A repository per case: each is one configuration, read once.
+        let read = |config: &[(&str, &str)], content: &[u8]| {
+            let dir = init_repo_with_remotes(&[], "main");
+            std::fs::write(dir.path().join("message.txt"), content).unwrap();
+            for (key, value) in config {
+                git_in(dir.path(), &["config", key, value]);
+            }
+            GitReader::commit_template(dir.path().to_str().unwrap())
+        };
+        let template = ("commit.template", "message.txt");
+        let text = b"\n# Say why\r\nWhy:\n; Refs\n# end\n";
+
+        assert_eq!(read(&[], text).unwrap(), None, "none is configured");
+        assert_eq!(
+            read(&[template], text).unwrap().as_deref(),
+            Some("\nWhy:\n; Refs"),
+            "relative to the repository, without its comments"
+        );
+        assert_eq!(
+            read(&[template, ("core.commentChar", ";")], text)
+                .unwrap()
+                .as_deref(),
+            Some("\n# Say why\nWhy:\n# end")
+        );
+        assert_eq!(
+            read(&[template, ("commit.cleanup", "whitespace")], text)
+                .unwrap()
+                .as_deref(),
+            Some("\n# Say why\nWhy:\n; Refs\n# end")
+        );
+        assert_eq!(read(&[template], b"# only\n\n# comments\n").unwrap(), None);
+
+        let refused = |config: &[(&str, &str)], content: &[u8]| {
+            read(config, content)
+                .expect_err("must be refused")
+                .into_message()
+        };
+        let too_large = vec![b'a'; MAX_COMMIT_TEMPLATE + 1];
+        assert!(refused(&[template], &too_large).contains("larger than 64 KiB"));
+        assert!(refused(&[template], b"\xff\xfe").contains("not UTF-8"));
+        assert!(refused(&[("commit.template", ".git")], text).contains("not a regular file"));
+        assert!(refused(&[("commit.template", "gone.txt")], text).contains("could not be read"));
     }
 
     /// One click on a commit used to cost two sequential `git show` children

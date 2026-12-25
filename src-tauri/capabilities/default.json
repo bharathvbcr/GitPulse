@@ -123,6 +123,7 @@
     "allow-cmd-commit-graph-write",
     "allow-cmd-commit-graph-write-cancel",
     "allow-cmd-commit-graph-write-plan",
+    "allow-cmd-commit-template",
     "allow-cmd-config-export",
     "allow-cmd-config-import",
     "allow-cmd-conflict-snapshot",

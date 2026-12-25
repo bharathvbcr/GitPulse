@@ -42,7 +42,8 @@ export type PanelSource =
   | "exclude"
   | "conflict"
   | "suspects"
-  | "fleet";
+  | "fleet"
+  | "commit";
 
 export interface ReporterOptions {
   /** Defaults to "warning": a failed panel load is degraded, not fatal. */

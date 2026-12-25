@@ -97,6 +97,7 @@
     "allow-cmd-commit-graph-write",
     "allow-cmd-commit-graph-write-cancel",
     "allow-cmd-commit-graph-write-plan",
+    "allow-cmd-commit-template",
     "allow-cmd-conflict-snapshot",
     "allow-cmd-create-branch",
     "allow-cmd-create-orphan-branch",

@@ -25,6 +25,8 @@
   import X from "@lucide/svelte/icons/x";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import { isCoAuthorTrailerOnly } from "../commit/coAuthors";
+  import { isUneditedTemplate, noteTemplate, templateDraft } from "../commit/commitTemplate";
+  import { reportPanelError } from "../diagnostics/report";
   import {
     resolveCommitSession,
     sessionDisplayLabel,
@@ -97,6 +99,8 @@
   let signOff = $state(false);
   /** This commit's signing: "git" leaves it to `commit.gpgSign`. */
   let signing = $state<"git" | "sign" | "unsigned">("git");
+  /** What `commit.template` starts a new message with, once it has been read. */
+  let commitTemplate = $state<string | null>(null);
   let coAuthorsOpen = $state(false);
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
@@ -124,10 +128,12 @@
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
   let isTrailerOnlyAmend = $derived(isAmending && isCoAuthorTrailerOnly(commitMessage));
+  let uneditedTemplate = $derived(isUneditedTemplate(commitTemplate, commitMessage));
   let commitDisabled = $derived(
     commitRunning ||
       (!commitMessage.trim() && !isAmending && commitTarget === null) ||
       isTrailerOnlyAmend ||
+      uneditedTemplate ||
       conflictedCount > 0 ||
       nothingToCommit,
   );
@@ -138,6 +144,8 @@
         ? AGENT_COMMIT_CLEAN
         : isTrailerOnlyAmend
           ? "Add a commit subject above the Co-authored-by: trailer, or clear the message to keep the existing one"
+        : uneditedTemplate
+          ? "Edit the commit template before you commit"
           : commitTarget
             ? `Create ${commitTarget.kind}! commit targeting ${commitTarget.commitId.slice(0, 8)} (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
             : isAmending && !commitMessage.trim()
@@ -223,6 +231,7 @@
       skipHooks = false;
       signOff = false;
       signing = "git";
+      commitTemplate = null;
       coAuthorsOpen = false;
       repoStore.setCommitTarget(null);
       isGenerating = false;
@@ -241,6 +250,33 @@
       blastLoading = false;
     },
   );
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    untrack(() => {
+      const epoch = tabScope.epoch;
+      repoStore.commitTemplate(repo).then(
+        (text) => {
+          noteTemplate(text);
+          if (tabScope.isCurrent(epoch)) commitTemplate = text;
+        },
+        // A template that can't be read must not stand in the way of a commit.
+        (err: unknown) => reportPanelError("commit", err),
+      );
+    });
+  });
+
+  // Runs when the template arrives and when the kind of commit changes, never
+  // on a keystroke: a box the person emptied stays empty.
+  $effect(() => {
+    const template = commitTemplate;
+    const startsNewMessage = !isAmending && commitTarget === null;
+    untrack(() => {
+      const next = templateDraft(template, commitMessage, startsNewMessage);
+      if (next !== null) commitDraft.set(next);
+    });
+  });
 
   async function generateMessage() {
     const path = $repoStore.currentPath;
@@ -285,7 +321,7 @@
       };
       return;
     }
-    commitDraft.set("");
+    commitDraft.set(commitTemplate ?? "");
     repoStore.setAmending(false);
     repoStore.setCommitTarget(null);
     skipHooks = false;
@@ -308,6 +344,7 @@
     lastAttemptQuick = useQuick;
     if (!message && !isAmending && activeTarget === null) return;
     if (isAmending && isCoAuthorTrailerOnly(message)) return;
+    if (uneditedTemplate) return;
     if (conflictedCount > 0) return;
     if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending) return;
     const epoch = tabScope.epoch;

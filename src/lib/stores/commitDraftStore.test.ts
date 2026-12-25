@@ -9,6 +9,7 @@ import {
   type CommitDraftStorage,
 } from "./commitDraftStore";
 import { flushPendingWrites } from "../async/deferredWrite";
+import { noteTemplate } from "../commit/commitTemplate";
 
 function memoryStorage(initial: Record<string, string> = {}): CommitDraftStorage & { map: Map<string, string> } {
   const map = new Map<string, string>(Object.entries(initial));
@@ -70,6 +71,22 @@ describe("commitDraftStore", () => {
     drafts.move("other-alias", "canonical");
     expect(drafts.read("canonical")).toBe("alias draft");
     expect(drafts.read("other-alias")).toBe("");
+  });
+
+  it("hands a written draft to a tab that holds only the unedited commit template", () => {
+    noteTemplate("Why:\nRefs:");
+    const drafts = createCommitDraftStore();
+    drafts.setActiveTab("reopened");
+    drafts.set("Why:\nRefs:");
+    drafts.keep("reopened", "feat: written before the folder moved");
+    expect(get(drafts)).toBe("feat: written before the folder moved");
+    drafts.keep("reopened", "feat: late");
+    expect(get(drafts)).toBe("feat: written before the folder moved");
+
+    drafts.setActiveTab("successor");
+    drafts.set("Why:\nRefs:");
+    drafts.move("reopened", "successor");
+    expect(get(drafts)).toBe("feat: written before the folder moved");
   });
 
   it("forgets the drafts of tabs that are no longer open", () => {

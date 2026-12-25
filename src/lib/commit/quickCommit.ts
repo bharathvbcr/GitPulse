@@ -8,6 +8,7 @@ import {
   type FileStatus,
   type MutationOutcome,
 } from "../stores/repoStore";
+import { writtenDraft } from "./commitTemplate";
 import { resolveCommitSession } from "./sessionAttribution";
 import { terminalSessions } from "../terminal/sessionRegistry";
 
@@ -42,7 +43,7 @@ export interface QuickCommitPromptDeps {
 
 export function defaultQuickCommitDeps(): QuickCommitPromptDeps {
   return {
-    getState: () => ({ ...get(repoStore), commitDraft: get(repoStore.commitDraft) }),
+    getState: () => ({ ...get(repoStore), commitDraft: writtenDraft(get(repoStore.commitDraft)) }),
     askMessage: (opts) => askText(opts),
     commitAll: (message) => {
       const repoState = get(repoStore);

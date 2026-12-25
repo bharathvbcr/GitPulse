@@ -364,6 +364,32 @@ describe("CommitComposer", () => {
     expect(finish).not.toContain("signOff");
   });
 
+  it("starts a new message from commit.template without tracking the draft", () => {
+    const effect = source.slice(
+      source.indexOf("const template = commitTemplate;"),
+      source.indexOf("async function generateMessage()"),
+    );
+    // The draft is read inside untrack: tracked, clearing the box would refill it.
+    expect(effect.indexOf("untrack(() => {")).toBeGreaterThan(-1);
+    expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("commitMessage"));
+    expect(effect).toContain("templateDraft(template, commitMessage, startsNewMessage)");
+    expect(source).toContain("if (tabScope.isCurrent(epoch)) commitTemplate = text;");
+    const scope = source.slice(
+      source.indexOf("const tabScope = repoScope("),
+      source.indexOf("repoStore.commitTemplate(repo)"),
+    );
+    expect(scope).toContain("commitTemplate = null;");
+    expect(functionBody(source, "finishCommit")).toContain('commitDraft.set(commitTemplate ?? "");');
+  });
+
+  it("doesn't commit a template nobody edited, by button or by keyboard", () => {
+    const disabled = source.slice(source.indexOf("let commitDisabled"), source.indexOf("let commitTitle"));
+    expect(disabled).toContain("uneditedTemplate ||");
+    const handler = functionBody(source, "handleCommit");
+    expect(handler.indexOf("if (uneditedTemplate) return;")).toBeGreaterThan(-1);
+    expect(handler.indexOf("if (uneditedTemplate) return;")).toBeLessThan(handler.indexOf("isCommitting = true;"));
+  });
+
   it("renders a Co-authors picker trigger backed by recent repository authors and validated custom input", () => {
     const { body } = render(CommitComposer);
     expect(body).toContain("Co-authors");
