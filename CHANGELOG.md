@@ -313,6 +313,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **Refreshing a stack whose branches have not moved is fast again.** Reading the
+  branch list in-process skipped the ref cache, so every refresh counted each
+  branch's commits ahead and behind again. The list is kept again until a
+  branch, the remote branches, `HEAD` or the config change: refreshing 20
+  stacked branches takes about 2 ms instead of 19 ms when nothing moved, and
+  about 16 ms instead of 33 ms when only a tag did. A branch whose commit cannot be read
+  for a moment, or a remote branch that points at a tag, is now listed by git
+  instead of being left out or shown with the tagged commit's details.
 - A server set up with the generated cloud-init file got neither your SSH key nor the
   setup script, because the file's nesting was lost.
 - `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not
