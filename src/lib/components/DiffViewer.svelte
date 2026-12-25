@@ -411,6 +411,7 @@
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
   import { composeMaviThread } from "../mavi/navigate";
+  import { contextLines, contextSourceFor } from "../diff/contextSource";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
     NO_REVIEW_COMMENT_SEND_PROGRESS,
@@ -723,7 +724,9 @@
   let expandingHunkKey = $state<string | null>(null);
 
   $effect(() => {
+    // Two versions of a file can have the same diff text and other context.
     void allLines;
+    void viewSelectionKey;
     untrack(() => {
       if (fileContextCache.size > 0) fileContextCache = new Map();
       if (expandedAbove.size > 0) expandedAbove = new Map();
@@ -1381,23 +1384,28 @@
   }
 
   let canExpandContext = $derived(
-    Boolean($currentRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
+    Boolean($currentRepoPath && !truncatedSource),
   );
 
   async function expandHunkContext(meta: HunkExpansionMeta, direction: "above" | "below"): Promise<void> {
     if (!canExpandContext || !meta.filePath || expandingHunkKey === meta.key) return;
     const repoPath = $currentRepoPath;
-    if (!repoPath) return;
+    const source = contextSourceFor(shownDiff());
+    if (!repoPath || !source) return;
+    const diffAtRequest = allLines;
+    const selectionAtRequest = viewSelectionKey;
     expandingHunkKey = meta.key;
     try {
       if (!fileContextCache.has(meta.filePath)) {
         const raw = await invoke<string>("cmd_get_file_content", {
           repoPath,
           filePath: meta.filePath,
-          commitId: currentCommitId || null,
+          commitId: source.commitId,
+          fromIndex: source.fromIndex,
         });
-        const split = raw.split(/\r?\n/);
-        if (split.length > 0 && split[split.length - 1] === "") split.pop();
+        // Another diff is on screen now: this text is not its context.
+        if (allLines !== diffAtRequest || viewSelectionKey !== selectionAtRequest) return;
+        const split = contextLines(raw, source, diffAtRequest);
         const nextCache = new Map(fileContextCache);
         nextCache.set(meta.filePath, split);
         fileContextCache = nextCache;

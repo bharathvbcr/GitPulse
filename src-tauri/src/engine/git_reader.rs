@@ -2412,6 +2412,20 @@ impl GitReader {
         }
     }
 
+    /// `file_path` as staged, which is what a staged diff shows: the working
+    /// tree may already hold later edits.
+    pub fn get_staged_file_content(
+        repo_path: &str,
+        file_path: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        sandbox_join(&repo, file_path)?;
+        let bytes = read_index_blob(&repo, file_path)?;
+        build_file_blob(file_path, &bytes, None)
+            .text
+            .ok_or_else(|| "File is binary".into())
+    }
+
     /// The editor open: the blob carries `disk_base`, the version a save of
     /// the draft is judged against, so it names the very bytes the user saw
     /// and is computed eagerly here.
@@ -12159,6 +12173,26 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             "got: {err}",
             err = err.message()
         );
+    }
+
+    #[test]
+    fn staged_file_content_is_the_index_not_the_working_tree() {
+        let dir = init_git_repo();
+        seed_commit(dir.path());
+        write_and_add_literal(dir.path(), "staged.txt", b"staged one\nstaged two\n");
+        std::fs::write(dir.path().join("staged.txt"), b"edited since\n").unwrap();
+        let repo = dir.path().to_string_lossy();
+
+        assert_eq!(
+            GitReader::get_staged_file_content(&repo, "staged.txt").expect("staged text"),
+            "staged one\nstaged two\n"
+        );
+        assert_eq!(
+            GitReader::get_file_content(&repo, "staged.txt", None).expect("working tree text"),
+            "edited since\n"
+        );
+        assert!(GitReader::get_staged_file_content(&repo, "missing.txt").is_err());
+        assert!(GitReader::get_staged_file_content(&repo, "../outside.txt").is_err());
     }
 
     #[test]
