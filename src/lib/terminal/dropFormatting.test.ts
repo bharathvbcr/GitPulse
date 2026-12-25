@@ -97,6 +97,14 @@ describe("dropFormatting", () => {
     expect(windowsShellQuote("a\u201d;calc;\u201cb.txt", "powershell")).toBe("'a\u201d;calc;\u201cb.txt'");
     expect(windowsShellQuote("a\u2019;calc.txt", "powershell")).toBe("'a\u2019\u2019;calc.txt'");
     expect(windowsShellQuote("@splat.ps1", "powershell")).toBe("'@splat.ps1'");
+    // cmd puts a variable's value there, which names another file.
+    expect(windowsShellQuote("%USERNAME%.txt", "cmd")).toBeNull();
+    expect(windowsShellQuote("100%.txt", "cmd")).toBe('"100%.txt"');
+    expect(windowsShellQuote("%USERNAME%.txt", "powershell")).toBe("'%USERNAME%.txt'");
+    const typed = (path: string) =>
+      formatDroppedPathsForSession([path], { launcher: "shell", repoPath: "C:\\repo", cwd: null, windows: true, shell: "cmd.exe" });
+    expect(typed("\\\\?\\C:\\repo\\a.ts")).toBe("C:\\repo\\a.ts ");
+    expect(typed("\\\\?\\UNC\\srv\\share\\a.ts")).toBe("\\\\srv\\share\\a.ts ");
     // Not known which shell: what no quoting serves in both is refused.
     expect(windowsShellQuote("a b.txt", "windows-unknown")).toBe('"a b.txt"');
     expect(windowsShellQuote("$x&calc&.txt", "windows-unknown")).toBeNull();

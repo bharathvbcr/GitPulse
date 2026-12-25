@@ -323,12 +323,18 @@ export function routePageFileDrags(win: Window, registry: DropZoneRegistry): () 
   // A surface that takes a drop stops the event, and a source the drop removed
   // sends no `dragend`: either way the drag is over once the handlers have run.
   const onAnyDrop = () => setTimeout(onDragEnd, 0);
+  // Where the browser runs the drag itself, a preview's frame would keep the
+  // events: app.css makes frames let them through while this is set.
+  const stopMarking = registry.drag.subscribe((dragged) => {
+    win.document?.documentElement.toggleAttribute("data-file-drag", dragged !== null);
+  });
   win.addEventListener("drop", onAnyDrop, true);
   win.addEventListener("dragover", onDragOver);
   win.addEventListener("dragleave", onDragLeave);
   win.addEventListener("drop", onDrop);
   win.addEventListener("dragend", onDragEnd);
   return () => {
+    stopMarking();
     win.removeEventListener("drop", onAnyDrop, true);
     win.removeEventListener("dragover", onDragOver);
     win.removeEventListener("dragleave", onDragLeave);

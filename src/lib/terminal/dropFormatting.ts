@@ -40,6 +40,11 @@ function normalizeSlashes(path: string): string {
     .replace(/^\/\/[?.]\//, "");
 }
 
+/** A Windows path without the `\\?\` prefix, which Git and `cmd` refuse. */
+function withoutVerbatimPrefix(path: string): string {
+  return path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\(?=[A-Za-z]:)/, "");
+}
+
 /** One path segment as the file system compares it. */
 function segmentKey(segment: string, caseInsensitive: boolean): string {
   const composed = segment.normalize("NFC");
@@ -147,7 +152,8 @@ export function shellQuoting(shell: string | null | undefined, windows: boolean)
  * Quotes a path for a Windows shell, or returns null for a name that cannot be
  * written safely without knowing which shell reads it.
  *
- * `cmd.exe` knows double quotes only, and no file name can hold one. PowerShell
+ * `cmd.exe` knows double quotes only, and no file name can hold one, but it
+ * expands `%NAME%` inside them with no way to escape it. PowerShell
  * expands `$` and the backtick inside those and also ends them at a curly
  * quote, so it gets single quotes, with every quote it reads as one doubled.
  */
@@ -156,6 +162,7 @@ export function windowsShellQuote(rawPath: string, quoting: Exclude<ShellQuoting
   const clean = stripNul(rawPath).replace(/\//g, "\\");
   if (/^[A-Za-z0-9_.:\\][A-Za-z0-9_.:\\@+-]*$/.test(clean)) return clean;
   if (quoting === "powershell") return `'${clean.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
+  if (/%.*%/.test(clean)) return null;
   if (quoting === "windows-unknown" && /[$`\u201c-\u201e]/.test(clean)) return null;
   return `"${clean}"`;
 }
@@ -184,7 +191,7 @@ export function formatDroppedPathsForSession(
 
   const quoting = shellQuoting(options.shell, options.windows ?? false);
   const quoted = valid
-    .map((p) => (options.cwd === null ? p : relativeToRepo(p, base) ?? p))
+    .map((p) => (options.cwd === null ? null : relativeToRepo(p, base)) ?? withoutVerbatimPrefix(p))
     .map((p) => (quoting === "posix" ? posixShellQuote(p) : windowsShellQuote(p, quoting)))
     .filter((p) => p !== null);
   return quoted.length > 0 ? `${quoted.join(" ")} ` : "";

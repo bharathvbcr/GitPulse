@@ -1566,8 +1566,8 @@
     const target = locatePath;
     if (!target) return;
     const idx = rows.findIndex((row) => row.path === target);
-    // Asked for before the first listing arrived: the row is still to come.
-    if (idx < 0 && !hasLoaded && !errorMsg) return;
+    // Before the first listing the rows are the changed files alone, so the row is missing or its place is wrong.
+    if (!hasLoaded && !errorMsg) return;
     untrack(() => {
       if (idx < 0) {
         locatePath = null;
