@@ -10,7 +10,7 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### P1. Installers for Windows and Linux are described but not published
 
-- **Status:** the pages are fixed (2026-12-25); publishing the installers is open and belongs to the distribution work.
+- **Status:** the pages are fixed (2026-12-25); publishing the installers was handed over the same day to the session working on distribution, by message. Not yet accepted.
 - **Evidence:** the only GitHub release on 2026-12-25 is `v0.2.0-beta.1`, with macOS files only. Seven of the eight workbenches ship Windows and Linux builds, two of them with Linux in beta.
 - **Done for the pages:** the download links in `docs/README.md`, `docs/INSTALLATION.md` and `wiki/Installation.md` now come from the release record that `README.md` already used, so they change when that record does. `bun run check:docs` fails if one of those pages links to the unpublished release, and a test in `scripts/gen-docs.test.mjs` proves it for each page without the network.
 - **Done when:** the installers can be downloaded. Only then do the `platform.windows` and `platform.linux` cells change.
@@ -44,10 +44,12 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
   - The other way round: image attachments, the Land Queue button, agents on your own SSH hosts, and Linear and Jira issue import were listed as missing. All are in the app on `main`.
 - **Open:**
   - `docs/WHY_WAYLODE.md` still has its own comparison table, dated 2026-11-27. It now points here, but should be drawn from this matrix.
-  - The runners panel has a heading "Cloud VMs (BYOK AWS)", but its AWS option needs a `gitpulse-cloud` helper that is not in this repository. The panel should say so.
+  - The runners panel has a heading "Cloud VMs (BYOK AWS)", but its AWS option needs a `gitpulse-cloud` helper that is not in this repository. The panel should say so. The session working on Labs was told on 2026-12-25.
 - **Done when:** both open points are closed.
 
 ## Agent sessions
+
+**Status:** open. No loop for this area was found on 2026-12-25, so nothing here has been handed over.
 
 ### S1. The chat view starts only Claude Code
 
@@ -75,6 +77,8 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ## Parallel agents
 
+**Status:** open. No loop for this area was found on 2026-12-25, so nothing here has been handed over.
+
 ### A1. Mavi threads skip the memory check
 
 - **Evidence:** `sysload::admit` is called from `src-tauri/src/terminal/mod.rs` and `src-tauri/src/workbench/terminal_launch.rs`. No call was found under `src-tauri/src/mavi`, so a new thread starts under pressure that refuses a terminal agent. This weakens something no other product in the matrix documents.
@@ -88,6 +92,8 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 - **Done when:** a second agent editing a claimed file produces a visible warning for each supported vendor, tested with recorded hook payloads.
 
 ## Git client
+
+**Status:** open. No loop for this area was found on 2026-12-25, so nothing here has been handed over.
 
 ### G1. No undo command
 
@@ -114,6 +120,8 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ## Commit graph
 
+**Status:** open. No loop for this area was found on 2026-12-25, so nothing here has been handed over.
+
 ### C1. No drag and drop
 
 - **Evidence:** actions run from a commit's menu; no dragging was found.
@@ -121,6 +129,8 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 - **Done when:** a browser test covers each drop, a cancelled one, and the keyboard route.
 
 ## Pull requests
+
+**Status:** handed over on 2026-12-25 to the session working on the pull request view, by message. Not yet accepted.
 
 ### R1. Only GitHub is complete
 
@@ -138,6 +148,8 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 - **Done when:** the walk passes with VoiceOver by hand and its checks run in the browser tests.
 
 ## Performance
+
+**Status:** open. The measuring is with the parity loop. No performance loop was found on 2026-12-25 to take the results.
 
 ### F1. Nothing is measured against another product
 
