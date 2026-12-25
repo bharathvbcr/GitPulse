@@ -44,6 +44,8 @@
     PullRequestCheckRun,
     PullRequestDetail,
     PullRequestDiff,
+    PullRequestFileDiff,
+    PullRequestFilesPage,
     PullRequestTimelineItem,
     PullRequestTimelinePage,
   } from "../../github/types";
@@ -51,6 +53,8 @@
   import MarkdownBody from "../MarkdownBody.svelte";
   import type { MarkdownCheckboxToggleEvent } from "../../files/markdownLinks";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import { appendPullRequestFiles, withLoadedFileDiff } from "../../diff/pullRequestFiles";
+  import type { UnifiedPatchFile, UnifiedPatchFileState } from "../../diff/unifiedPatch";
   import {
     NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
@@ -661,6 +665,13 @@
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
+  /** The changed files one by one, for a diff too large to load whole; null otherwise. */
+  let prFiles = $state.raw<UnifiedPatchFile[] | null>(null);
+  let prFileStates = $state.raw<Record<string, UnifiedPatchFileState>>({});
+  let prFilesPage = $state(0);
+  let prFilesHasMore = $state(false);
+  let prFilesLoading = $state(false);
+  let prFilesError = $state<string | null>(null);
   let loadedDiffKey = $state("");
   let sendingComments = $state(false);
   let showFilesReviewForm = $state(false);
@@ -679,7 +690,7 @@
     triageLoading = true;
     triageError = null;
     try {
-      const paths = diff?.patch ? extractPatchPaths(diff.patch) : null;
+      const paths = prFiles?.map((file) => file.path) ?? (diff?.patch ? extractPatchPaths(diff.patch) : null);
       const next = await runPrTriage({
         repoPath,
         prNumber: number,
@@ -743,20 +754,48 @@
 
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (!force && loadedDiffKey === key && diff !== null) return;
+    if (!force && loadedDiffKey === key && (diff !== null || prFiles !== null)) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
     diffGuard = guard;
     diffLoading = true;
     diffError = null;
+    // The cancelled guard drops these answers, so their flags end here.
+    prFilesLoading = false;
+    prFileStates = Object.fromEntries(
+      Object.entries(prFileStates).map(([path, state]) => [path, { ...state, loading: false }]),
+    );
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      let next: PullRequestDiff | null = null;
+      let firstPage: PullRequestFilesPage | null = null;
+      let listError: string | null = null;
+      try {
+        next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      } catch (error) {
+        // GitHub refuses a very large diff as a whole and still lists its files.
+        if (!guard.isLive()) return;
+        firstPage = await readFilesPage(1).catch(() => null);
+        if (!firstPage?.files.length) throw error;
+      }
+      if (next?.truncated && guard.isLive()) {
+        try {
+          firstPage = await readFilesPage(1);
+        } catch (error) {
+          listError = failure("list", `the files of #${number}`, error);
+        }
+      }
       if (guard.isLive()) {
         diff = next;
+        const listed = firstPage?.files.length ? appendPullRequestFiles([], {}, firstPage.files) : null;
+        prFiles = listed?.files ?? null;
+        prFileStates = listed?.states ?? {};
+        prFilesPage = firstPage?.page ?? 0;
+        prFilesHasMore = firstPage?.has_more ?? false;
+        prFilesError = listError;
         // The head this was asked for. If the detail reloaded onto a newer one
         // meanwhile, the keys differ and the effect below reads the diff again.
         loadedDiffKey = key;
-        if ((!triage || triage.diff.source === "empty") && next.patch) {
+        if ((!triage || triage.diff.source === "empty") && (next?.patch || prFiles)) {
           void refreshTriage();
         }
       }
@@ -764,6 +803,54 @@
       if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
     } finally {
       if (guard.isLive()) diffLoading = false;
+    }
+  }
+
+  function readFilesPage(page: number): Promise<PullRequestFilesPage> {
+    return invoke<PullRequestFilesPage>("cmd_github_pr_files", { repoPath, number, page });
+  }
+
+  async function loadMoreFiles() {
+    const guard = diffGuard;
+    // A reload replaces the list from page 1; a later page added to it would leave a gap.
+    if (!guard || diffLoading || !prFiles || !prFilesHasMore || prFilesLoading) return;
+    prFilesLoading = true;
+    prFilesError = null;
+    try {
+      const next = await readFilesPage(prFilesPage + 1);
+      if (!guard.isLive()) return;
+      const listed = appendPullRequestFiles(prFiles, prFileStates, next.files);
+      prFiles = listed.files;
+      prFileStates = listed.states;
+      prFilesPage = next.page;
+      prFilesHasMore = next.has_more;
+    } catch (error) {
+      if (guard.isLive()) prFilesError = failure("list", `the files of #${number}`, error);
+    } finally {
+      if (guard.isLive()) prFilesLoading = false;
+    }
+  }
+
+  async function loadPrFile(path: string) {
+    const guard = diffGuard;
+    if (!guard || diffLoading || !prFiles || prFileStates[path]?.loading) return;
+    prFileStates = { ...prFileStates, [path]: { missing: true, loading: true } };
+    try {
+      const loaded = await invoke<PullRequestFileDiff>("cmd_github_pr_file_diff", { repoPath, number, filePath: path });
+      if (!guard.isLive()) return;
+      if (!loaded.found) throw new Error("GitHub's diff has no section for this file.");
+      prFiles = withLoadedFileDiff(prFiles, loaded);
+      prFileStates = {
+        ...prFileStates,
+        [path]: { truncated: loaded.truncated, totalBytes: loaded.total_bytes },
+      };
+    } catch (error) {
+      if (guard.isLive()) {
+        prFileStates = {
+          ...prFileStates,
+          [path]: { missing: true, error: failure("load", path, error) },
+        };
+      }
     }
   }
 
@@ -846,6 +933,12 @@
     diff = null;
     diffLoading = false;
     diffError = null;
+    prFiles = null;
+    prFileStates = {};
+    prFilesPage = 0;
+    prFilesHasMore = false;
+    prFilesLoading = false;
+    prFilesError = null;
     loadedDiffKey = "";
     triage = null;
     triageLoading = false;
@@ -1053,14 +1146,14 @@
         </div>
       </div>
     {:else if activeTab === "files"}
-      {#if diffLoading && !diff}
+      {#if diffLoading && !diff && !prFiles}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
           <span>{diffError}</span>
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
-      {:else if diff}
+      {:else if diff || prFiles}
         {#if prComments.length > 0}
           <div class="rounded-lg border border-accent/35 bg-accent/10 overflow-hidden text-micro" data-testid="pr-review-comments-bar">
             <div class="flex flex-wrap items-center gap-2 px-2.5 py-1.5">
@@ -1189,10 +1282,39 @@
             {/if}
           </div>
         {/if}
+        {#if prFiles}
+          <div class="flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted" data-testid="pr-files-listed">
+            <span>
+              {diff ? "This diff is too large to load whole" : "GitHub did not send this diff whole"}, so its files load separately. Listing {prFiles.length} of {detail.changed_files} files.
+              {#if !prFilesHasMore && prFiles.length < detail.changed_files}GitHub lists no more than these; open it there for the rest.{/if}
+            </span>
+            {#if prFilesHasMore}
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                data-testid="pr-files-load-more"
+                disabled={diffLoading || prFilesLoading}
+                onclick={() => void loadMoreFiles()}
+              >
+                {prFilesLoading ? "Loading…" : "List more files"}
+              </button>
+            {/if}
+          </div>
+        {/if}
+        {#if prFilesError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{prFilesError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={diffLoading} onclick={() => void (prFiles ? loadMoreFiles() : loadDiff(true))}>Try again</button>
+          </div>
+        {/if}
         <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
+          patch={diff?.patch ?? ""}
+          fileList={prFiles}
+          fileStates={prFileStates}
+          onLoadFile={(path) => void loadPrFile(path)}
+          truncated={!prFiles && diff?.truncated}
+          totalBytes={diff?.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           draftScopeKey={reviewScopeKey}
           comments={prComments}

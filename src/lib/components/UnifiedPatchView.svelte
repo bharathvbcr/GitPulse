@@ -8,7 +8,12 @@
   import Filter from "@lucide/svelte/icons/filter";
   import MessageSquarePlus from "@lucide/svelte/icons/message-square-plus";
   import Trash2 from "@lucide/svelte/icons/trash-2";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import {
+    splitUnifiedPatch,
+    type UnifiedFileStatus,
+    type UnifiedPatchFile,
+    type UnifiedPatchFileState,
+  } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
   import {
     composerDraftStore,
@@ -19,6 +24,10 @@
 
   interface Props {
     patch: string;
+    /** Files parsed elsewhere, shown instead of `patch`. The list may grow and its files may fill in. */
+    fileList?: readonly UnifiedPatchFile[] | null;
+    fileStates?: Readonly<Record<string, UnifiedPatchFileState>>;
+    onLoadFile?: (path: string) => void;
     truncated?: boolean;
     redacted?: boolean;
     totalBytes?: number;
@@ -32,6 +41,9 @@
 
   let {
     patch,
+    fileList = null,
+    fileStates = {},
+    onLoadFile,
     truncated = false,
     redacted = false,
     totalBytes,
@@ -138,7 +150,7 @@
     return comments.filter((c) => c.filePath === filePath).length;
   }
 
-  const files = $derived(splitUnifiedPatch(patch));
+  const files = $derived(fileList ?? splitUnifiedPatch(patch));
   let fileFilter = $state("");
   const indexedFiles = $derived.by(() => {
     const query = fileFilter.trim().toLowerCase();
@@ -177,6 +189,8 @@
   }
 
   $effect(() => {
+    // A list that grows or fills in is the same diff: keep what the reader opened.
+    if (fileList) return;
     const initial: Record<string, boolean> = {};
     const expandAll = files.length <= defaultExpandLimit;
     for (let i = 0; i < files.length; i += 1) {
@@ -194,8 +208,11 @@
     return files.length <= defaultExpandLimit || (index >= 0 && index < 2);
   }
 
-  function toggleFile(key: string) {
-    expandedMap = { ...expandedMap, [key]: !isExpanded(key) };
+  function toggleFile(key: string, path: string) {
+    const opening = !isExpanded(key);
+    expandedMap = { ...expandedMap, [key]: opening };
+    const state = fileStates[path];
+    if (opening && state?.missing && !state.loading && !state.error) onLoadFile?.(path);
   }
 
   function setAllExpanded(open: boolean) {
@@ -279,12 +296,13 @@
     <div class="space-y-1.5">
       {#each indexedFiles as { file, key } (key)}
         {@const open = isExpanded(key)}
+        {@const fileState = fileStates[file.path]}
         <div class="rounded border border-border bg-background overflow-hidden">
           <button
             type="button"
             class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-background/80 transition-colors"
             aria-expanded={open}
-            onclick={() => toggleFile(key)}
+            onclick={() => toggleFile(key, file.path)}
           >
             <span class="flex items-center gap-1.5 min-w-0 font-mono text-micro text-textPrimary">
               {#if open}
@@ -317,7 +335,25 @@
           </button>
 
           {#if open}
-            {#if file.binary}
+            {#if fileState?.truncated}
+              <div class="px-3 py-1.5 text-micro text-warn" data-testid="unified-file-truncated">
+                This file's diff was cut{fileState.totalBytes ? ` (total size ${formatByteCount(fileState.totalBytes)})` : ""}. Open it on GitHub for the rest.
+              </div>
+            {/if}
+            {#if fileState?.missing}
+              <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-micro text-textMuted" data-testid="unified-file-missing">
+                {#if fileState.error}
+                  <span class="min-w-0 flex-1 text-danger" role="alert">{fileState.error}</span>
+                {:else}
+                  <span>{fileState.loading ? "Loading this file's diff…" : "This file's diff is not loaded yet."}</span>
+                {/if}
+                {#if onLoadFile && !fileState.loading}
+                  <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onLoadFile?.(file.path)}>
+                    {fileState.error ? "Try again" : "Load diff"}
+                  </button>
+                {/if}
+              </div>
+            {:else if file.binary}
               <div class="px-3 py-2 text-micro font-mono text-textMuted">
                 Binary file differs.
               </div>

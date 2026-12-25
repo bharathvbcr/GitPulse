@@ -237,6 +237,8 @@
     "allow-cmd-github-pr-cluster",
     "allow-cmd-github-pr-diff",
     "allow-cmd-github-pr-execute-plan",
+    "allow-cmd-github-pr-file-diff",
+    "allow-cmd-github-pr-files",
     "allow-cmd-github-pr-order",
     "allow-cmd-github-pr-page",
     "allow-cmd-github-pr-plan-dry-run",

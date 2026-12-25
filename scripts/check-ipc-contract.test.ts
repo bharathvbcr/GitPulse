@@ -479,7 +479,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // without starting an agent).
     // 558 with cmd_github_pr_page (one page of open, closed or merged pull requests).
     // 559 with cmd_github_pr_timeline, a pull request's conversation.
-    expect(found.size).toBe(559);
+    // 561 with cmd_github_pr_files and cmd_github_pr_file_diff (a pull request diff
+    // too large to load whole, read file by file).
+    expect(found.size).toBe(561);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

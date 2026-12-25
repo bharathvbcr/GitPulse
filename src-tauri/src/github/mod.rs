@@ -4304,6 +4304,16 @@ pub fn publish_radar_pr_check_with_fallback(
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
 pub const MAX_PR_DIFF_BYTES: usize = 512 * 1024;
 
+/// Cap on one file's section of a pull request diff. Larger than the whole-diff
+/// cap, so a file that alone exceeds that one can still be opened.
+pub const MAX_PR_FILE_DIFF_BYTES: usize = 1024 * 1024;
+
+/// Files asked for per page of `pulls/{number}/files`, GitHub's own maximum.
+pub const PR_FILES_PER_PAGE: usize = 100;
+
+/// GitHub lists at most 3000 files of a pull request, so no page follows this.
+pub const MAX_PR_FILES_PAGE: u32 = 30;
+
 /// Unified diff payload for one pull request (`gh pr diff`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestDiff {
@@ -4313,32 +4323,213 @@ pub struct PullRequestDiff {
     pub total_bytes: usize,
 }
 
+/// One changed file as `pulls/{number}/files` lists it. GitHub leaves `patch`
+/// out for binary files and large diffs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileEntry {
+    pub filename: String,
+    pub previous_filename: Option<String>,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub patch: Option<String>,
+}
+
+/// One page of a pull request's changed files.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFilesPage {
+    pub number: u64,
+    pub page: u32,
+    pub has_more: bool,
+    pub files: Vec<PullRequestFileEntry>,
+}
+
+/// One file's section of a pull request's unified diff. `found` is false when
+/// the diff has no section for that name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileDiff {
+    pub number: u64,
+    pub file_path: String,
+    pub patch: String,
+    pub truncated: bool,
+    pub total_bytes: usize,
+    pub found: bool,
+}
+
+/// REST endpoint of one page of a pull request's changed files.
+pub fn pr_files_endpoint(remote: &GitHubRepoRef, number: u64, page: u32) -> String {
+    format!(
+        "repos/{}/{}/pulls/{number}/files?per_page={PR_FILES_PER_PAGE}&page={page}",
+        remote.owner, remote.name
+    )
+}
+
+/// Parses one page of `pulls/{number}/files`. A full page means another one
+/// may follow, up to the last page GitHub serves.
+pub fn parse_pr_files_page(
+    number: u64,
+    page: u32,
+    raw: &[u8],
+) -> Result<PullRequestFilesPage, String> {
+    let files: Vec<PullRequestFileEntry> = serde_json::from_slice(raw)
+        .map_err(|e| format!("could not parse the pull request's file list: {e}"))?;
+    Ok(PullRequestFilesPage {
+        number,
+        page,
+        has_more: files.len() >= PR_FILES_PER_PAGE && page < MAX_PR_FILES_PAGE,
+        files,
+    })
+}
+
+/// Reads one page of a pull request's changed files via `gh api`. Read-only.
+pub fn fetch_pull_request_files(
+    repo_path: &str,
+    number: u64,
+    page: u32,
+) -> Result<PullRequestFilesPage, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    if !(1..=MAX_PR_FILES_PAGE).contains(&page) {
+        return Err("Invalid pull request files page".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let out = capture_gh_api(
+        &remote,
+        &pr_files_endpoint(&remote, number, page),
+        Duration::from_secs(45),
+    )?;
+    if !out.success {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    parse_pr_files_page(number, page, &out.stdout).map_err(CommandError::from)
+}
+
+/// Whether a name from a diff header, C-quoted or plain, is `path` under
+/// `prefix`.
+fn diff_name_is(raw: &str, prefix: &str, path: &str) -> bool {
+    let is_path = |name: &str| name.strip_prefix(prefix) == Some(path);
+    if raw.starts_with('"') {
+        crate::engine::git_reader::unquote_c_style(raw).is_some_and(|name| is_path(&name))
+    } else {
+        is_path(raw)
+    }
+}
+
+/// Whether one `diff --git` section is about `path`, by its new name. The
+/// header separates two unquoted names with a space either may contain, so it
+/// is read only as the same name twice; a rename or copy names its target on
+/// a line of its own.
+fn diff_section_is_for(section: &str, path: &str) -> bool {
+    let mut lines = section.lines();
+    let names = lines
+        .next()
+        .and_then(|line| line.strip_prefix("diff --git "))
+        .unwrap_or("");
+    let mid = names.len() / 2;
+    if names.as_bytes().get(mid) == Some(&b' ') {
+        let (old, new) = (&names[..mid], &names[mid + 1..]);
+        if diff_name_is(old, "a/", path) && diff_name_is(new, "b/", path) {
+            return true;
+        }
+    }
+    lines
+        .take_while(|line| !line.starts_with("@@ "))
+        .filter_map(|line| {
+            line.strip_prefix("rename to ")
+                .or_else(|| line.strip_prefix("copy to "))
+        })
+        .any(|name| diff_name_is(name, "", path))
+}
+
+/// The part of a whole pull request diff that is about `path`, bounded at
+/// `max_bytes` on a line boundary. A file that changed type has two sections
+/// (a deletion and an addition), so every match is kept.
+pub fn extract_pr_file_diff(
+    number: u64,
+    raw: &str,
+    path: &str,
+    max_bytes: usize,
+) -> PullRequestFileDiff {
+    const HEADER: &str = "diff --git ";
+    // A line of file content always starts with ' ', '+', '-' or '\\', so the
+    // header text at the start of a line is always a header.
+    let mut starts: Vec<usize> = Vec::new();
+    if raw.starts_with(HEADER) {
+        starts.push(0);
+    }
+    starts.extend(
+        raw.match_indices("\ndiff --git ")
+            .map(|(newline, _)| newline + 1),
+    );
+    let section: String = starts
+        .iter()
+        .enumerate()
+        .map(|(i, &start)| &raw[start..starts.get(i + 1).copied().unwrap_or(raw.len())])
+        .filter(|section| diff_section_is_for(section, path))
+        .collect();
+    let patch = cut_at_line(&section, max_bytes);
+    PullRequestFileDiff {
+        number,
+        file_path: path.to_string(),
+        patch: patch.to_string(),
+        truncated: patch.len() < section.len(),
+        total_bytes: section.len(),
+        found: !section.is_empty(),
+    }
+}
+
+/// Reads one file's diff out of `gh pr diff`, for a file whose patch the file
+/// list left out. `file_path` only selects a section; it is never opened or
+/// passed to a process. Read-only.
+pub fn fetch_pull_request_file_diff(
+    repo_path: &str,
+    number: u64,
+    file_path: &str,
+) -> Result<PullRequestFileDiff, CommandError> {
+    if file_path.is_empty() {
+        return Err("File path must not be empty".into());
+    }
+    let raw = read_pull_request_diff(repo_path, number)?;
+    Ok(extract_pr_file_diff(
+        number,
+        &raw,
+        file_path,
+        MAX_PR_FILE_DIFF_BYTES,
+    ))
+}
+
 /// Pure argv builder for `gh pr diff <number> --color=never`.
 pub fn pr_diff_leading_args(number: &str) -> [&str; 4] {
     ["pr", "diff", number, "--color=never"]
 }
 
-/// Parses and safely bounds raw `gh pr diff` output on a UTF-8 line boundary.
-pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
-    let total_bytes = raw.len();
-    if total_bytes <= MAX_PR_DIFF_BYTES {
-        return PullRequestDiff {
-            number,
-            patch: raw.to_string(),
-            truncated: false,
-            total_bytes,
-        };
+/// `raw`, or its start cut at a line boundary when it is over `max_bytes`.
+fn cut_at_line(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
     }
-    let mut end = MAX_PR_DIFF_BYTES;
+    let mut end = max_bytes;
     while end > 0 && !raw.is_char_boundary(end) {
         end -= 1;
     }
     let line_cut = raw[..end].rfind('\n').filter(|pos| *pos > 0).unwrap_or(end);
+    &raw[..line_cut]
+}
+
+/// Parses and safely bounds raw `gh pr diff` output on a UTF-8 line boundary.
+pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
+    let patch = cut_at_line(raw, MAX_PR_DIFF_BYTES);
     PullRequestDiff {
         number,
-        patch: raw[..line_cut].to_string(),
-        truncated: true,
-        total_bytes,
+        patch: patch.to_string(),
+        truncated: patch.len() < raw.len(),
+        total_bytes: raw.len(),
     }
 }
 
@@ -4347,6 +4538,14 @@ pub fn fetch_pull_request_diff(
     repo_path: &str,
     number: u64,
 ) -> Result<PullRequestDiff, CommandError> {
+    Ok(parse_pr_diff(
+        number,
+        &read_pull_request_diff(repo_path, number)?,
+    ))
+}
+
+/// The whole `gh pr diff` output, bounded only by the process output cap.
+fn read_pull_request_diff(repo_path: &str, number: u64) -> Result<String, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
     }
@@ -4363,8 +4562,7 @@ pub fn fetch_pull_request_diff(
         Duration::from_secs(45),
         Some(&repo),
     )?;
-    let patch = String::from_utf8_lossy(&stdout);
-    Ok(parse_pr_diff(number, &patch))
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 /// What a review says.
@@ -9288,6 +9486,115 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn pr_files_page_parses_entries_and_stops_at_githubs_last_page() {
+        let remote = GitHubRepoRef {
+            host: "git.acme.internal".into(),
+            owner: "platform".into(),
+            name: "core".into(),
+        };
+        assert_eq!(
+            pr_files_endpoint(&remote, 128, 2),
+            "repos/platform/core/pulls/128/files?per_page=100&page=2"
+        );
+
+        let raw = serde_json::to_vec(&serde_json::json!([
+            {
+                "sha": "abc", "filename": "src/a.rs", "status": "modified",
+                "additions": 1, "deletions": 0, "changes": 1,
+                "patch": "@@ -1 +1,2 @@\n fn main() {}\n+let x = 1;"
+            },
+            {
+                "sha": "def", "filename": "src/new.rs", "previous_filename": "src/old.rs",
+                "status": "renamed", "additions": 3200, "deletions": 0, "changes": 3200
+            }
+        ]))
+        .unwrap();
+        let page = parse_pr_files_page(128, 1, &raw).unwrap();
+        assert_eq!((page.number, page.page, page.has_more), (128, 1, false));
+        assert!(page.files[0].patch.is_some());
+        assert_eq!(page.files[0].previous_filename, None);
+        assert_eq!(page.files[1].patch, None);
+        assert_eq!(
+            page.files[1].previous_filename.as_deref(),
+            Some("src/old.rs")
+        );
+
+        let full = serde_json::to_vec(
+            &(0..PR_FILES_PER_PAGE)
+                .map(|i| {
+                    serde_json::json!({
+                        "filename": format!("f{i}"), "status": "added",
+                        "additions": 1, "deletions": 0
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(parse_pr_files_page(128, 1, &full).unwrap().has_more);
+        assert!(
+            !parse_pr_files_page(128, MAX_PR_FILES_PAGE, &full)
+                .unwrap()
+                .has_more
+        );
+        assert!(parse_pr_files_page(128, 1, br#"{"message":"Not Found"}"#).is_err());
+    }
+
+    #[test]
+    fn extract_pr_file_diff_reads_a_file_past_the_whole_diff_cap() {
+        let mut raw = String::from(
+            "diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -0,0 +1,20000 @@\n",
+        );
+        while raw.len() <= MAX_PR_DIFF_BYTES {
+            raw.push_str("+padding padding padding padding\n");
+        }
+        raw.push_str(
+            "diff --git a/last.ts b/last.ts\n--- a/last.ts\n+++ b/last.ts\n@@ -1 +1 @@\n-a\n+b\n",
+        );
+        assert!(!parse_pr_diff(7, &raw).patch.contains("last.ts"));
+
+        let last = extract_pr_file_diff(7, &raw, "last.ts", MAX_PR_FILE_DIFF_BYTES);
+        assert!(last.found && !last.truncated);
+        assert!(last.patch.starts_with("diff --git a/last.ts b/last.ts\n"));
+        assert!(last.patch.ends_with("-a\n+b\n"));
+
+        let capped = extract_pr_file_diff(7, &raw, "big.txt", 2048);
+        assert!(capped.found && capped.truncated);
+        assert!(capped.patch.len() <= 2048);
+        assert!(capped.total_bytes > MAX_PR_DIFF_BYTES);
+
+        let missing = extract_pr_file_diff(7, &raw, "ast.ts", MAX_PR_FILE_DIFF_BYTES);
+        assert!(!missing.found && missing.patch.is_empty());
+    }
+
+    #[test]
+    fn extract_pr_file_diff_matches_the_new_name_only() {
+        // `old.ts` was renamed and a new file took its name; `x` is also the
+        // tail of a longer name that contains " b/".
+        let raw = concat!(
+            "diff --git a/old.ts b/new name.ts\nsimilarity index 90%\n",
+            "rename from old.ts\nrename to new name.ts\n@@ -1 +1 @@\n-1\n+renamed\n",
+            "diff --git a/old.ts b/old.ts\nnew file mode 100644\n@@ -0,0 +1 @@\n+fresh\n",
+            "diff --git a/a b/x b/a b/x\n@@ -1 +1 @@\n-1\n+decoy\n",
+            "diff --git a/x b/x\n@@ -1 +1 @@\n-diff --git a/y b/y\n+plain\n",
+            "diff --git \"a/caf\\303\\251.ts\" \"b/caf\\303\\251.ts\"\n@@ -1 +1 @@\n-1\n+quoted\n",
+            "diff --git a/link b/link\ndeleted file mode 120000\n@@ -1 +0,0 @@\n-target\n",
+            "diff --git a/link b/link\nnew file mode 100644\n@@ -0,0 +1 @@\n+contents\n",
+        );
+        let patch = |path: &str| extract_pr_file_diff(7, raw, path, 4096).patch;
+
+        assert!(patch("new name.ts").ends_with("+renamed\n"));
+        assert!(patch("old.ts").ends_with("+fresh\n"));
+        assert!(!patch("old.ts").contains("renamed"));
+        assert!(patch("a b/x").ends_with("+decoy\n"));
+        assert!(patch("x").ends_with("+plain\n"));
+        assert!(!patch("x").contains("decoy"));
+        assert_eq!(patch("y"), "");
+        assert!(patch("caf\u{e9}.ts").ends_with("+quoted\n"));
+        // A symlink replaced by a file is a deletion and an addition.
+        assert!(patch("link").contains("-target\n") && patch("link").ends_with("+contents\n"));
     }
 
     #[test]

@@ -159,6 +159,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   comments, reviews and inline review comments, a page at a time, and a box to post a comment. The description is
   drawn as Markdown, and its checklist items can be ticked: Waylode reads the description again first and refuses if
   it changed on GitHub.
+- **Review every file of a large pull request.** When a pull request's diff is over 512 KiB, or GitHub refuses to
+  send it whole, the **Files** tab lists its files 100 at a time and loads the lines GitHub left out of that list
+  per file, on demand. The files past the cut used to be missing.
 
 - **An interactive rebase can stop.** The rebase dialog has an **edit** step: the rebase
   stops at that commit so you can amend it, and Overview offers to continue, skip or

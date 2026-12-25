@@ -220,6 +220,29 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// One page of a pull request's changed files, for a diff too large to load
+/// whole. Read-only and ungated, like [`cmd_github_pr_diff`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_files(
+    repo_path: String,
+    number: u64,
+    page: u32,
+) -> Result<crate::github::PullRequestFilesPage, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_files(&repo_path, number, page)).await
+}
+
+/// One file's part of a pull request's diff, for a file whose patch
+/// [`cmd_github_pr_files`] left out. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_diff(
+    repo_path: String,
+    number: u64,
+    file_path: String,
+) -> Result<crate::github::PullRequestFileDiff, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_file_diff(&repo_path, number, &file_path))
+        .await
+}
+
 /// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.
 /// Read-only and ungated, with explicit `available: false` unavailable states.
 #[tauri::command(async)]

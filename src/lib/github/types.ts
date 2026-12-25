@@ -444,6 +444,35 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PullRequestFileEntry` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileEntry {
+  filename: string;
+  previous_filename: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  /** `null` when GitHub left it out: a binary file or a large diff. */
+  patch: string | null;
+}
+
+/** Mirrors `PullRequestFilesPage` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFilesPage {
+  number: number;
+  page: number;
+  has_more: boolean;
+  files: PullRequestFileEntry[];
+}
+
+/** Mirrors `PullRequestFileDiff` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileDiff {
+  number: number;
+  file_path: string;
+  patch: string;
+  truncated: boolean;
+  total_bytes: number;
+  found: boolean;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
