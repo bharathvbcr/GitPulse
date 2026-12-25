@@ -1128,14 +1128,25 @@ pub(crate) fn secret_spans(value: &str) -> Vec<SecretSpan> {
         spans = merged(spans);
         (masked, pieces) = with_spans_masked(value, &spans);
     }
-    // Whatever it would still change is taken out as one span.
-    if let Some(changed) = changed_range(&masked, &text(&masked)) {
+    // Whatever it would still change is taken out as one span, and again while
+    // that gives it more to change: a mask next to what was kept can make one
+    // value of the two.
+    for _ in 0..PASSES {
+        let Some(changed) = changed_range(&masked, &text(&masked)) else {
+            break;
+        };
         let changed = original_range(&pieces, &changed);
+        let before = spans.clone();
         spans.push(SecretSpan {
             secret: changed.clone(),
             whole: changed,
         });
         spans = merged(spans);
+        // A mask that `text` puts where a value is empty takes nothing out.
+        if spans == before {
+            break;
+        }
+        (masked, pieces) = with_spans_masked(value, &spans);
     }
     spans
 }
@@ -3527,12 +3538,31 @@ mod span_tests {
         // An argument's trailing backslash goes with an authorization header.
         // `text` also puts a mask where a value is empty, and can then take that
         // mask for the value of something before it.
-        let out = masked(value);
+        let spans = secret_spans(value);
+        let (out, pieces) = with_spans_masked(value, &spans);
         let empty = contextual_spans(&out)
             .iter()
             .any(|span| span.secret.is_empty());
-        if !value.contains('\\') && !empty {
-            assert_eq!(text(&out), out, "{value:?}");
+        if value.contains('\\') || empty {
+            return;
+        }
+        // Putting a mask in, or joining two, takes nothing more of `value` out.
+        if let Some(changed) = changed_range(&out, &text(&out)) {
+            let changed = original_range(&pieces, &changed);
+            let mut more = spans.clone();
+            more.push(SecretSpan {
+                secret: changed.clone(),
+                whole: changed.clone(),
+            });
+            let taken = |spans: &[SecretSpan]| -> Vec<Range<usize>> {
+                spans.iter().map(|span| span.secret.clone()).collect()
+            };
+            assert_eq!(
+                taken(&merged(more)),
+                taken(&spans),
+                "{value:?} still holds {:?}",
+                &value[changed]
+            );
         }
     }
 
@@ -3645,6 +3675,15 @@ mod span_tests {
         }
         let nested = r#"{"body":"{\"token\":\"abcdef\"}","n":1}"#;
         assert!(!masked(nested).contains("abcdef"), "{}", masked(nested));
+    }
+
+    /// Found by `nothing_text_would_remove_is_left_by_the_spans`: taking out
+    /// what `text` changes leaves the `@` against the mask, as one value.
+    #[test]
+    fn what_is_left_against_a_mask_is_taken_out_with_it() {
+        let value = "authorization:\r\n\0[\"a://:@\n[\"";
+        check(value);
+        assert_eq!(masked(value), "authorization:\r<redacted>\n[\"");
     }
 
     #[test]

@@ -144,3 +144,44 @@ The harness runs the real view, layout and scene, but its text system does not s
 ### Gate
 
 The sign-off gate in section 6 applies to this view unchanged: it stays in these two crates until Stages 1 and 2 are signed off.
+
+## 8. Native Diff Viewer (Rust, Rune, GPUI)
+
+A third view, chosen because its engine is hot code and its TypeScript is pure and well tested. It follows the same gate: nothing here is wired into `src-tauri`, and `DiffViewer.svelte` with `src/lib/diff/*.ts` stays the shipping implementation.
+
+| Layer | Where | Ported from |
+| --- | --- | --- |
+| Engine (Rust) | `src/diff/{parse,word_diff,row_model,outline,git_paths,minimap}.rs` | the matching files in `src/lib/diff/` |
+| Wording and tones (Rune) | `src/diff/presentation.rn`, run by `presentation.rs` | `outline.ts`, `emptyDiffCopy` |
+| View (GPUI) | `src/diff/view.rs` | the read-only core of `DiffViewer.svelte` |
+
+Open one in a window (Linux also needs `libxkbcommon-dev` and `libxkbcommon-x11-dev`):
+
+```bash
+git diff HEAD~1 > /tmp/change.diff
+cargo run --release --manifest-path crates/waylode-gpui-views/Cargo.toml --features window -- --diff /tmp/change.diff
+```
+
+Keys: `n`/`p` next and previous change, `]`/`[` next and previous file, `s` unified or split, arrows, Page Up/Down, Home, End. Clicking the minimap jumps.
+
+**Not ported**: staging and line selection, search, syntax colours, context expansion, word wrap, image and LFS diffs, blast-radius badges. In split layout a line wider than its half is clipped.
+
+**Parity.** `src/lib/diff/diffParityFixtures.test.ts` writes `fixtures/diff-parity-fixtures.json` and `tests/diff_parity.rs` runs it, so a change on either side that the other does not follow fails. The Rust half is not in CI, like the rest of this crate. Two known differences are pinned in `git_paths.rs`: inside a quoted path, `gitPaths.ts` cuts a raw non-ASCII character to one byte and reads `\a`, `\b`, `\v` and `\f` as letters. A one-off fuzz of 110,000 generated diffs found no others in anything git writes.
+
+**Why Rune only words and colours.** The script runs once per diff, never per row, so a slow script cannot slow scrolling. It is compiled into the binary, has no I/O, and each call is capped in instructions and memory. Rune adds 26 crates to the lockfile.
+
+**Measured** with `bun scripts/diff-engine-bench.ts` on linux-x64: medians of 15 runs, in ms, with the TypeScript under Bun's JavaScriptCore. This was a shared four-core sandbox, so read the ratios rather than the absolute times.
+
+| Input | Step | TypeScript | Rust | Ratio |
+| --- | --- | ---: | ---: | ---: |
+| Typical commit, 1,680 lines | parse | 0.555 | 0.057 | 9.8× |
+| | derive rows, outline, minimap | 0.105 | 0.032 | 3.3× |
+| | word diff, first screen | 0.189 | 0.031 | 6.2× |
+| Large commit, 252,000 lines | parse | 64.654 | 4.946 | 13.1× |
+| | derive | 21.291 | 9.635 | 2.2× |
+| | word diff, first screen | 0.185 | 0.046 | 4.0× |
+| Long changed lines, 2,401 lines | parse | 0.945 | 0.482 | 2.0× |
+| | derive | 0.145 | 0.045 | 3.2× |
+| | word diff, first screen | 109.638 | 20.828 | 5.3× |
+
+The native view alone, headless, takes 2.1, 25.6 and 26.7 ms to open those three and 1.1, 1.3 and 23.5 ms per page down. That excludes the GPU and text shaping, so a real window costs more. On long changed lines a page down does not fit a 60 Hz frame. There is no measurement against `DiffViewer.svelte` itself.

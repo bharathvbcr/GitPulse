@@ -509,6 +509,7 @@ describe("headless suite archives", () => {
         "scripts/cloud/cloud-init.yaml",
         "Containerfile.headless",
         "sidecar-pins.json",
+        "package.json",
       ];
       for (const rel of files) {
         const dest = path.join(dir, rel);
@@ -516,6 +517,15 @@ describe("headless suite archives", () => {
         writeFileSync(dest, readFileSync(path.join(repoRoot, rel), "utf8"), "utf8");
       }
       expect(inspectHeadlessProvisioningContract(dir).ok).toBe(true);
+
+      // A tree that moved on without the bootstrap's default release.
+      const pkg = path.join(dir, "package.json");
+      const kept = readFileSync(pkg, "utf8");
+      writeFileSync(pkg, JSON.stringify({ version: "9.9.9" }), "utf8");
+      expect(inspectHeadlessProvisioningContract(dir).violations).toEqual([
+        "scripts/cloud/bootstrap.sh default WAYLODE_VERSION is not v9.9.9, the version in package.json",
+      ]);
+      writeFileSync(pkg, kept, "utf8");
 
       // Reintroduce is_default_branch gating and stale Containerfile.headless default.
       writeFileSync(

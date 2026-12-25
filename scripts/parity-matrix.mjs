@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * Validates `docs/parity/data/*.json` and renders `docs/parity/MATRIX.md`.
+ * Validates `docs/parity/data/*.json` and renders `docs/parity/MATRIX.md`, plus the
+ * shorter tables listed under `summaries` in `criteria.json` (docs/WHY_WAYLODE.md).
  *
  * The matrix has one rule: a cell states what a dated source says, or it says
  * `unverified`. This script is what holds that rule, so a cell cannot be filled
@@ -15,12 +16,14 @@
  *   - A performance cell accepts only a reproduced run (`kind: "run"`), never a
  *     vendor's own claim.
  *   - Only Waylode may cite this repository, and the path must exist.
+ *   - A shorter table may leave rows out, but never one where Waylode is behind a
+ *     product in it: `renderSummary` adds those itself.
  *   - A Waylode cell that rests on work in no published release says
  *     `unreleased: true` and is drawn with a dagger, because every other product
  *     is judged on what it ships.
  *
  * Usage:
- *   node scripts/parity-matrix.mjs                 # regenerate MATRIX.md
+ *   node scripts/parity-matrix.mjs                 # regenerate the tables
  *   node scripts/parity-matrix.mjs --check         # fail on invalid data or drift
  *   node scripts/parity-matrix.mjs --stale [days]  # list web sources due a re-check
  *   node scripts/parity-matrix.mjs --verify-quotes [product]
@@ -77,6 +80,12 @@ export function validateMatrix(matrix, pathExists = (p) => existsSync(path.join(
   const listed = [...criteria.groups.flatMap((/** @type {any} */ g) => g.products)];
   for (const id of listed) if (!products[id]) problems.push(`${id}: listed in criteria.json but has no data file`);
   for (const id of Object.keys(products)) if (!listed.includes(id)) problems.push(`${id}: data file not listed in criteria.json`);
+
+  for (const summary of criteria.summaries ?? []) {
+    const at = `criteria.json: summary '${summary.marker}'`;
+    if (!criteria.groups.some((/** @type {any} */ g) => g.title === summary.group)) problems.push(`${at}: unknown group '${summary.group}'`);
+    for (const key of summary.criteria) if (!ids.has(key)) problems.push(`${at}: unknown criterion '${key}'`);
+  }
 
   for (const [id, product] of Object.entries(products)) {
     const sources = product.sources ?? {};
@@ -212,6 +221,63 @@ export function renderMatrix({ criteria, products }) {
 }
 
 /**
+ * How much a person can use today. What is in no published release counts for
+ * less than anything published, even a part of the feature, because nobody can
+ * use it yet. Undefined when there is nothing to compare.
+ * @param {any} cell
+ */
+function standing(cell) {
+  const rank = { yes: 2, partial: 1, no: 0 }[/** @type {"yes" | "partial" | "no"} */ (cell.status)];
+  return rank === undefined ? undefined : cell.unreleased ? rank / 4 : rank;
+}
+
+/**
+ * A shorter table for another page: the rows it lists, and every row where
+ * Waylode is behind a product in it, listed or not.
+ * @param {{ criteria: any, products: Record<string, any> }} matrix
+ * @param {any} summary
+ */
+export function renderSummary({ criteria, products }, summary) {
+  const ids = criteria.groups.find((/** @type {any} */ g) => g.title === summary.group).products;
+  const link = path.posix.relative(path.posix.dirname(summary.file), "docs/parity/MATRIX.md");
+  const names = ids.map((/** @type {string} */ id) => `[${escapeCell(products[id].name)}](${link}#${id})`);
+  const out = [`| Area | Capability | ${names.join(" | ")} |`, `| --- | --- |${ids.map(() => " :---: |").join("")}`];
+  let shownArea = "";
+  for (const [area, c] of criteria.areas.flatMap((/** @type {any} */ a) => a.criteria.map((/** @type {any} */ item) => [a.title, item]))) {
+    const own = products.waylode.cells[c.id];
+    const behind = ids.some((/** @type {string} */ id) => {
+      const theirs = standing(products[id].cells[c.id]);
+      return theirs !== undefined && theirs > (standing(own) ?? -1);
+    });
+    if (!behind && !summary.criteria.includes(c.id)) continue;
+    const areaCell = area === shownArea ? "" : `**${escapeCell(area)}**`;
+    shownArea = area;
+    out.push(`| ${areaCell} | ${escapeCell(c.label)} | ${ids.map((/** @type {string} */ id) => symbolOf(products[id].cells[c.id])).join(" | ")} |`);
+  }
+  return out.join("\n");
+}
+
+/**
+ * Every generated file with the text it should have.
+ * @param {{ criteria: any, products: Record<string, any> }} matrix
+ * @param {string} root
+ */
+function renderFiles(matrix, root) {
+  /** @type {Map<string, string>} */
+  const files = new Map([["docs/parity/MATRIX.md", renderMatrix(matrix)]]);
+  for (const summary of matrix.criteria.summaries ?? []) {
+    const begin = `<!-- BEGIN GENERATED: ${summary.marker} -->`;
+    const end = `<!-- END GENERATED: ${summary.marker} -->`;
+    const page = files.get(summary.file) ?? readFileSync(path.join(root, summary.file), "utf8");
+    const from = page.indexOf(begin);
+    const to = page.indexOf(end);
+    if (from < 0 || to < from) throw new Error(`${summary.file} has no '${summary.marker}' block`);
+    files.set(summary.file, `${page.slice(0, from + begin.length)}\n${renderSummary(matrix, summary)}\n${page.slice(to)}`);
+  }
+  return files;
+}
+
+/**
  * Web sources older than `days` on `today`.
  * @param {{ products: Record<string, any> }} matrix
  * @param {number} days
@@ -336,19 +402,20 @@ export async function main(argv, root = REPO_ROOT) {
     console.log(`${failed} quote(s) could not be confirmed`);
     return failed ? 1 : 0;
   }
-  const target = path.join(root, "docs", "parity", "MATRIX.md");
-  const rendered = renderMatrix(matrix);
-  if (mode === "--check") {
-    if (existsSync(target) && readFileSync(target, "utf8") === rendered) return 0;
-    console.error("parity-matrix: docs/parity/MATRIX.md is out of date; run `node scripts/parity-matrix.mjs`");
-    return 1;
-  }
-  if (mode !== undefined) {
+  if (mode !== undefined && mode !== "--check") {
     console.error(`parity-matrix: unknown argument '${mode}'`);
     return 2;
   }
-  writeFileSync(target, rendered);
-  return 0;
+  let current = true;
+  for (const [file, text] of renderFiles(matrix, root)) {
+    const target = path.join(root, file);
+    if (existsSync(target) && readFileSync(target, "utf8") === text) continue;
+    if (mode === "--check") {
+      console.error(`parity-matrix: ${file} is out of date; run \`node scripts/parity-matrix.mjs\``);
+      current = false;
+    } else writeFileSync(target, text);
+  }
+  return current ? 0 : 1;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

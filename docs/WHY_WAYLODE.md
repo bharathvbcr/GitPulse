@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Features](FEATURES.md) · [Agents guide](AGENTS_GUIDE.md) · [Migrating from Conductor](launch/MIGRATING_FROM_CONDUCTOR.md)
 
-**Comparison verified 2026-11-27** against `main` (checked by hand against `03c546fdc`, ahead of the [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) pre-release, which still uses the pre-rename names for the app and binaries). Every cell comes from each product's official documentation, changelog or public repository, checked directly on `2026-11-27`; claims about code-index tools, agent-coordination tools and merge queues, and the Conductor, Codex, T3 Code, VS Code, Warp and GitKraken cells, were re-checked on `2026-11-28` (see the [Whale field guide](launch/WHALE_FIELD_GUIDE.md)). Cells marked **?** mean the capability was not found in the pages read; a **?** is not a "no".
+The three [comparison tables](#comparison-agent-workbenches) are drawn from the [parity matrix](parity/README.md), which cites a dated source for every claim. The rest of this page was checked by hand on `2026-11-27` and `2026-11-28` against `main` at `03c546fdc` and each product's official documentation, changelog or public repository (see [Sources](#sources-verified-2026-11-27) and the [Whale field guide](launch/WHALE_FIELD_GUIDE.md)). That is ahead of the [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) pre-release, which still uses the pre-rename names for the app and binaries. Where the text and the tables disagree, trust the tables.
 
 ## A workspace, not a chat window
 
@@ -26,7 +26,7 @@ Claude Code, Codex, Antigravity, T3 Code, VS Code and Cursor are agents, or edit
 
 1. **You lose the map (*Whale Pod* · Fleet & Agents Tree).** Which agent is in which repository and worktree, and which one is waiting for you? Waylode shows the live sessions it can detect, including Claude Code, Codex, Antigravity (CLI and IDE), DevCouncil and Manvi sessions it did not launch (not Grok), in one collapsible tree beside Fleet (`⌘⇧F`). If a crash or reboot cuts sessions off, an app-wide notice lists them and "Reopen all" relaunches the Claude Code and Antigravity ones with resume, parents before children (on `main`, not in beta.1).
 2. **Agents collide (*Whale Song* · A2A Peer Bus & 3-Layer Radar).** Two agents edit the same file in different worktrees. The 3-layer CSR/ODB collision radar (on demand, via `waylode_worktree_radar`), file claims, and the Claude Code `PreToolUse` edit hook flag it before the merge does. Agents message each other over a peer bus for Claude Code, Antigravity, Codex, Cursor and Manvi-managed runs (`waylode_agent_*`), with structured asks (`waylode_inbox_*`, any MCP client), worktree lane messages, and **Send to agent** (a live Claude Code or Antigravity session, or a Manvi managed run).
-3. **Agents do damage.** They run commands outside their checkout, commit secrets or force a reset. For Claude Code sessions, Manvi's command gate (eight statuses in Waylode), the edit hook and Signal Guard apply; Waylode's Antigravity plugin registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes), so Antigravity runs without the command gate and edit hook; the Codex plugin names Waylode's shared hooks file (on `main`), which delivers peer messages (`peer-inbox`), and Grok and Cursor get none. Person-granted inode-bound repository trust and the `dc-redact` secret gate on commits and pushes Waylode makes (not an agent's own raw `git commit`) are not tied to one agent. CAS pre-operation undo snapshots (`refs/gitpulse/ops/`) cover Claude Code's gated git commands (macOS only, best effort; a missed deadline is logged as unsnapshotted) and a few of Waylode's own operations: force-moving a branch, creating an orphan branch, resolving conflicts in bulk, restacking and restoring a checkpoint.
+3. **Agents do damage.** They run commands outside their checkout, commit secrets or force a reset. For Claude Code sessions, Manvi's command gate (eight statuses in Waylode), the edit hook and Signal Guard apply (the gate refuses hard rules such as force push or a path outside the checkout; unless the checkout is bound to a task scope, other commands outside its allowlist, `rm -rf /` included, run without a notice); Waylode's Antigravity plugin registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes), so Antigravity runs without the command gate and edit hook; the Codex plugin names Waylode's shared hooks file (on `main`), which delivers peer messages (`peer-inbox`), and Grok and Cursor get none. Person-granted inode-bound repository trust and the `dc-redact` secret gate on commits and pushes Waylode makes (not an agent's own raw `git commit`) are not tied to one agent. CAS pre-operation undo snapshots (`refs/gitpulse/ops/`) cover Claude Code's gated git commands (macOS only, best effort; a missed deadline is logged as unsnapshotted) and a few of Waylode's own operations: force-moving a branch, creating an orphan branch, resolving conflicts in bulk, restacking and restoring a checkpoint.
 4. **Agents do not know the code (*Whale Sonic* · DevMap Code Graph).** For the worktrees Waylode creates for agents, `StackedStore` (`stack_lease.json` + sealed `0444` `base.sqlite` + lazy Tree-sitter `delta.sqlite` overlays; shipped in beta.1) lets DevMap give them and you layered blast radius (flagging unattributed calls via `walk_incomplete`), backward regression suspects, confidence-tiered dead symbols (`0.9` act-on vs `0.4` unconfirmed; the `0.9` tier is earned only for Go, Rust and TS/TSX, other languages cap at `0.4`), and affected tests with scoped `CI:local`. Reads run in-process; building the index and the `delta.sqlite` overlays needs the separately installed `devmap` CLI.
 5. **The laptop melts.** Several parallel `cargo build`s at once leave you a beachball. The Host-Load Governor refuses a terminal or task agent launch (it is not queued; Mavi threads are not checked yet) under memory pressure, swap, compressor or low disk by default, with a human-only **Admit anyway** (it lasts two minutes, after a system dialog), queues heavy cargo/go builds for slots (the lease wrapper is in sessions Waylode launched and in Claude Code sessions with Waylode's hook; Unix), parks idle Claude Code and Antigravity sessions Waylode launched, and isolates background spawns under macOS QoS. A load-gate hook also refuses heavy cargo, go and test commands in any Claude Code session whenever the governor would refuse a launch (even in bypass mode). On `main`, pressure relief also lowers the priority of running agent process trees and, if memory keeps worsening, pauses the heaviest build subtree of a Waylode-launched session in a trusted repo, resuming it when memory recovers.
 6. **You still need Git.** The lane-solved commit graph, `git replay` branch stack tree (on `main`, from the Work view's stack viewer), diffs, 3-way conflicts, an AIMD batched Land Queue (`git merge-tree --stdin`; Worktrees panel, CLI and `waylode_worktree_merge_batch` MCP tool on `main`), opt-in turn checkpoints (macOS), reflog, pull requests and Actions are in the same window, not a second app.
@@ -35,7 +35,7 @@ Every tool before this assumed one person, one checkout and one terminal. Waylod
 
 ### What this does and does not claim
 
-We compare capabilities, not prices: every agent here needs its own plan or API key, whichever workspace runs it. We have not found another agentic workspace that puts a full Git client with a pure-ODB batch lander, an AST code graph across stacked worktrees, cross-vendor agent messaging, agent guards, a load scheduler, and a verification-gated task board that agents write to in one app. "Have not found" is the claim, not "none exists". Some pieces exist elsewhere on their own: cross-vendor agent messaging (Conductor since v0.95.0, Warp's parent and child messaging including third-party agents since 2026.11.19, MCP Agent Mail; Cursor Projects coordinators message each other, and Codex CLI has an agent mailbox since 0.171.0), an MCP server (Conductor since v0.82.0, GitKraken), blast radius with affected tests over MCP (codebase-memory-mcp, CodeGraph), agents filing tasks (Vibe Kanban's MCP server, whose issue tools need a self-hosted Vibe Kanban cloud, and Beads; Cursor Projects has a shared task list and board) and hosted merge queues (GitHub, Graphite, Mergify). What we did not find anywhere on `2026-11-28`: collision warnings that check the call graph, one code index shared across worktrees with each worktree's uncommitted edits layered on top, local pre-push batch landing of agent branches, documented load-based admission before an agent starts with a human override (Conductor's v0.96.0 fix note shows it already gates starting subagents and new chats on memory pressure, but we found no documented feature with a human override), and a built-in `done` gate on passed verification.
+We compare capabilities, not prices: every agent here needs its own plan or API key, whichever workspace runs it. We have not found another agentic workspace that puts a full Git client with a pure-ODB batch lander, an AST code graph across stacked worktrees, cross-vendor agent messaging, agent guards, a load scheduler, and a verification-gated task board that agents write to in one app. "Have not found" is the claim, not "none exists". Some pieces exist elsewhere on their own: cross-vendor agent messaging (Conductor since v0.95.0, Warp's parent and child messaging including third-party agents since 2026.11.19, MCP Agent Mail; Cursor Projects coordinators message each other, and Codex CLI has an agent mailbox since 0.171.0), an MCP server (Conductor since v0.82.0, GitKraken's command-line tool), blast radius with affected tests over MCP (codebase-memory-mcp, CodeGraph), agents filing tasks (Vibe Kanban's MCP server, whose issue tools need a self-hosted Vibe Kanban cloud, and Beads; Cursor Projects has a shared task list and board) and hosted merge queues (GitHub, Graphite, Mergify). What we did not find anywhere on `2026-11-28`: collision warnings that check the call graph, one code index shared across worktrees with each worktree's uncommitted edits layered on top, local pre-push batch landing of agent branches, documented load-based admission before an agent starts with a human override (Conductor's v0.96.0 fix note shows it already gates starting subagents and new chats on memory pressure, but we found no documented feature with a human override), and a built-in `done` gate on passed verification.
 
 ### Platforms
 
@@ -69,45 +69,178 @@ Chat-first and single-vendor ADEs work well for one agent in one checkout, and b
 5. **Verification-Gated, Agent-Writable Task Board** — Five-column cross-repository and saved-workspace Kanban board (Backlog, Ready, In progress, Review, Done; paging up to 2,000 cards shared per fill), one-click agent launch from any card, `waylode_add_task` with duplicate gating and `expected_revision` optimistic concurrency protection, `waylode_import_tasks` (Markdown briefs) and `waylode_merge_tasks` (fold duplicates), `waylode_kickoff_agent` (posts a handoff thread, registers file claims and moves the card to In progress, skipped when there is no board; with its `spawn` argument it also starts a `claude`, `agy` or `codex` lane in a Waylode terminal, with the app running; without `spawn` it starts no agent), and `waylode_complete_task` requiring passed Manvi verification on the worktree's current `HEAD` (otherwise routing to `Review`). A task run is an attempt that gets its own worktree when you choose one or the checkout is busy (a plain dock launch runs in the current checkout): review it, merge the commit that was verified, or discard it; with the opt-in review gate on for a repository (off by default), an attempt's commits cannot be merged or cherry-picked until a person records a review. *Why others break:* out-of-scope discoveries get buried in chat transcripts, and agents mark tasks done on stale or unverified trees. Agents can file tasks elsewhere (Vibe Kanban's MCP server, whose issue tools need a self-hosted Vibe Kanban cloud, and Beads), Cursor Projects (3.26.13+) has a coordinator that starts agents with a shared task list and board, Conductor groups workspaces by status (Backlog to Done) and lets agents create workspaces and set their status (v0.95.0), and Claude Code's `TaskCompleted` hook can block completion if you write the hook yourself. A built-in `done` gate on passed verification of the current `HEAD` was **not found** in the products we checked.
 6. **Manvi Guards, Provenance & Full Native Git GUI in Rust/Tauri 2** — Manvi's command gate (eight statuses in Waylode) (`clean`, `denied`, `granted`, `demoted`, `widened`, `degraded`, `warned`, `unchecked`), enforced through the `PreToolUse` hook for Claude Code sessions only (Waylode's Antigravity plugin registers no `PreToolUse` hook, because Antigravity supports one but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes; the Codex plugin names Waylode's shared hooks file (on `main`), which delivers peer messages (`peer-inbox`), Grok and Cursor get none), `HostScope` checkout fences, person-granted `.git` path/inode/birth-time trust, the `dc-redact` secret gate on commits and pushes Waylode makes (not an agent's own raw `git commit`), Signal Guard (refuses Claude Code agents' `pkill`/`killall` pattern kills that would reach Waylode or an agent session), CAS pre-op undo snapshots (`refs/gitpulse/ops/`; Claude Code's gated git commands, macOS only, best effort, and some of Waylode's own operations), opt-in Turn Checkpoints (macOS only; off by default — toggle **Settings → Agents → Agent safety and checkpoints** or **Enable turn checkpoints** in the Turn checkpoints panel: Claude Code at turn start and end, Antigravity at turn end; capture and `waylode_turn_checkpoints` in beta.1, plus in-app list, diff, guarded **Restore** button with dirty-tree confirmation and pre-restore undo snapshot, and `waylode_checkpoint_restore` on `main`; `refs/gitpulse/turns/`), WAL event ledger + provenance (`waylode_ledger_events`, `waylode_provenance`), persistent `waylode-ptyd` (protocol 5) + localhost Browser pane, and a lane-solved native Git GUI (`34.51 ms` linear / `22.94 ms` merge-heavy lane solve and `57.94 ms` assembly on 100k synthetic commits on `local-macos-aarch64`; git walk, `28.20 ms` serialize, and `137.45 ms` decode are separate — see [PERFORMANCE.md](PERFORMANCE.md)). *Why others break:* Electron chat/editor shells lack a full commit graph, reflog, CAS undo, WAL provenance, and deterministic 8-status command gating, while native Git GUIs lack agent orchestration, code graphs, and load governors.
 
-## Comparison: agentic workspaces & CLIs (As of `2026-11-27`)
+## Comparison: agent workbenches
 
-Legend: ✅ stated by the official source · ◐ partial (the limit is named) · ❌ the source says no / absent from docs · **?** not found in the pages read.
+These three tables are drawn from the [parity matrix](parity/README.md), where every claim has a source and the date it was read. Follow a product's name for its evidence.
 
-The [parity matrix](parity/README.md) covers more products and features, with a source for each claim. Where the two disagree, trust the matrix.
+✅ yes · ◐ partial · ❌ the source rules it out · **?** not found in the pages read, which is not a no · **†** on Waylode's `main` branch but in no published release, so not available to you yet.
 
-| Capability | **Waylode** (`HEAD`) | Claude Code | T3 Code | VS Code (Copilot) | Cursor | Conductor | Codex app |
-|---|---|---|---|---|---|---|---|
-| App runtime | **Rust + system webview (Tauri 2)** | CLI + **Electron** (Claude Desktop) | **Electron** + local server | **Electron** | **Electron** (VS Code fork) | **Electron** since v0.95.0 (Tauri before) | **Electron** (hosted in ChatGPT desktop) |
-| Platforms | macOS hand-tested; beta.2 (not yet published) adds Win and Linux installers (CI-built, not hand-tested) | macOS, Win, Linux | macOS, Win, Linux, web, mobile | macOS, Win, Linux, Web | macOS, Win, Linux | macOS + iOS app (v0.90.0) | macOS, Win, Linux (preview) |
-| Many repos in one window | ✅ tabs (1,000), stacks, Fleet | ◐ Agent View lists its background sessions; `/list-agents` lists its live sessions (not bare mode) | ✅ multi-repo projects | ✅ multi-root (not in the Agents window) | ◐ multi-root | ◐ multi-repo workspaces, experimental (v0.101.0) | ✅ multi-folder projects |
-| Parallel agents in worktrees | ✅ opt-in worktrees (task attempts, Isolated Worktree Agent Split, Claude Code's own via its `WorktreeCreate` hook); APFS CoW caches, `StackedStore` DevMap | ✅ `--worktree` | ✅ per-thread + handoff | ✅ | ✅ (single-root) | ✅ | ✅ |
-| Multi-vendor agents | ✅ Claude, Codex, Manvi, Grok, Antigravity, shell | ❌ Claude only | ✅ widest (ACP/adapters) | ✅ Copilot, Claude, Codex | ❌ Cursor loop only | ✅ Claude, Codex, Cursor, OpenCode | ❌ OpenAI only |
-| Detects unlaunched agents | ✅ process scan + registry (Claude Code, Codex, Antigravity, DevCouncil, Manvi; not Grok) | ◐ its own Claude Code sessions only | ? | ◐ extension-hosted only | ? (not checked) | ? | ? |
-| Cross-agent file collision warning | ◐ 3-layer CSR/ODB radar (on demand) and claims; automatic only in Claude Code (edit hook; shared-checkout guard on `main`) | ❌ (docs warn same-file edits overwrite) | ? (worktree isolation) | ❌ | ❌ | ❌ (warns in docs) | ❌ |
-| A2A messaging | ✅ peer bus, asks, lane bus (Claude Code, Antigravity, Codex, Cursor and Manvi-managed runs) | ✅ Agent Teams + cross-session messaging (Claude Code only) | ◐ cross-provider `delegate_task` subagents; Labs workflows; outside agents message threads over MCP | ❌ | ◐ Projects coordinators message each other (Cursor only, 3.26.13+) | ✅ cross-vendor: Claude Code, Codex, Cursor or OpenCode agents start and message other agents' chats (v0.95.0) | ◐ CLI agent mailbox (0.171.0, 2026-11-20) |
-| Task board launching agents | ✅ 5-col cross-repo Kanban | ❌ Agent Teams file task list | ◐ Thread Sidebar inbox | ❌ | ◐ Projects board; coordinator starts agents (3.26.13+) | ◐ status-grouped sidebar (Backlog to Done) | ◐ Automations + Triage inbox |
-| Agents file follow-up tasks | ✅ `waylode_add_task` (dup-gated) | ◐ shared task list, no board | ? | ◐ external MCP trackers only | ? (Projects has a shared task list; not checked) | ◐ agents create workspaces and set their status (v0.95.0) | ? |
-| Command / policy guard | ◐ Manvi command gate (eight statuses in Waylode) for Claude Code (not Antigravity, Codex or Grok) + desktop trust | ✅ hooks + permissions | ◐ approval prompts | ◐ tool/terminal approvals | ◐ allowlists / hooks | ◐ human approvals | ◐ OS sandbox + approvals |
-| Code-graph impact & affected tests | ✅ DevMap AST graph + suspects | ◐ LSP references + call hierarchy (plugins) | ❌ | ◐ `#usages` (refs/impls; no affected tests) | ? (VS Code fork; agent code-graph tools not checked) | ❌ | ❌ |
-| Load-aware scheduling | ✅ admission refusal + build slots (Unix) + load-gate hook (Claude Code) + pressure relief (on `main`) | ◐ stops idle sessions under low memory | ◐ agents deprioritised on Linux; no admission | ❌ | ? (not checked) | ◐ resource-usage inspector; a v0.96.0 fix note shows starting subagents and new chats is gated on memory pressure | ◐ thread cap |
-| Full Git GUI | ✅ graph, blame, conflicts, reflog, `git replay` stacks, Land Queue (Worktrees panel and CLI on `main`) | ◐ Desktop diff view with line comments, PR + CI status | ◐ diff, commit, PR | ◐ source control graph (full via GitLens) | ? (VS Code fork; its source-control graph not checked) | ◐ diff, PR | ◐ diffs, PR review |
-| GitHub PRs / Actions | ✅ PRs + Actions | ◐ | ◐ PRs + CI checks | ◐ via extensions | ◐ Cloud Agent PRs | ◐ | ◐ |
-| Persistent PTY across quit | ✅ `waylode-ptyd` (Unix) | ◐ | ◐ persistent scrollback + background service | ◐ shell reconnect | ? (VS Code fork; terminal reconnect not checked) | ◐ | ◐ |
-| MCP server exposed | ✅ 105 tools (`92 waylode_*` + `13 devmap_*`) | ✅ `claude mcp serve` | ✅ `/mcp` endpoint | ? no server mode found | ? no server mode found | ✅ Conductor MCP (v0.82.0) | ❌ client only (`codex mcp-server` removed) |
-| Telemetry posture | Local-first (no analytics dependency added; network audit pending) | ◐ opt-out (`DISABLE_TELEMETRY=1`) | ◐ Axiom/analytics opt-out | ◐ opt-out + OTel opt-in | ◐ Privacy Mode / OTLP | ◐ PostHog | ◐ OTel configurable |
-| Cloud / remote execution | beta.1: none. On `main`, Mavi (Claude Code conversations) can run on your own SSH hosts, but there is no remote approval in this build (`wayloded --relay` exits with an error); Claude Code or Codex can run on an SSH host you own (**Fleet → SSH Runners & Cloud VMs**); no hosted agents | ✅ Managed Agents / remote | ✅ T3 Connect / LAN / Tailscale | ◐ SSH, Dev Tunnels, GH agent | ✅ Cloud VMs | ✅ Conductor Cloud (v0.78.0; v0.94.2 says it is not shutting down) | ✅ Cloud tasks + SSH |
+The tables are shorter than the matrix, but they always include every row where Waylode is behind a product shown.
 
-## Comparison: editors, terminals, git clients & 2026 specialists (As of `2026-11-27`)
+On speed, Waylode is behind. We measured it on Linux against Sublime Merge and lazygit, the only two of these products we have run so far:
 
-| Capability | **Waylode** (`HEAD`) | Zed | Warp | GitKraken Desktop | Tower |
-|---|---|---|---|---|---|
-| Category / Runtime | Native ADE + Git GUI (**Rust + Tauri 2**) | Native editor (**Rust + GPUI**) | Native terminal (**Rust**) | Git GUI + Agents (**Electron**) | Native Git GUI (runtime **?**; macOS and Windows) |
-| Many repos / Worktrees | ✅ / ✅ | ✅ / ✅ (per-thread) | ◐ / ✅ (Codebase Context) | ◐ / ✅ (1 per session) | ◐ / ◐ (human-driven) |
-| Multi-vendor / Unlaunched detect | ✅ / ✅ (Claude Code, Codex, Antigravity, DevCouncil, Manvi) | ✅ (ACP) / ◐ (imports) | ✅ / ◐ (CLI agents run in its terminal) | ✅ / ✅ (outside sessions, 6 vendors) | ◐ (commit msg CLIs) / ❌ |
-| Collision radar / A2A / Agent board | ✅ / ✅ / ✅ | ❌ / ❌ / ❌ | ❌ / ✅ (parent and child messaging, incl. third-party agents; 2026.11.19) / ❌ | ◐ (branch/worktree names only) / ❌ / ◐ (Launchpad) | ❌ / ❌ / ❌ |
-| Command guard / Code graph / Load sched. | ◐ (Claude Code) / ✅ / ✅ | ✅ (`tool_permissions`) / ❌ / ❌ | ◐ (profiles with allow and deny lists, plus an admin denylist) / ◐ (context index) / ❌ | ◐ (Allow/Deny) / ❌ / ❌ | ❌ / ❌ / ❌ |
-| Full Git GUI / PRs & Actions | ✅ / ✅ both | ◐ (has a Git Graph since 1.28.1) / ◐ links | ◐ (Code Review panel; no commit graph found) / ◐ Oz PRs | ✅ / ✅ both | ✅ / ✅ PRs (Actions ❌) |
-| MCP server exposed | ✅ 105 tools | ❌ client only | ❌ client only | ✅ 22 tools (official reference) | ❌ (`gittower` CLI + skill) |
+- **Opening a repository:** Waylode's commit list took 2.4 s on a small repository and 32.5 s on the Linux kernel. Sublime Merge took 0.42 s and 0.61 s, lazygit 0.14 s and 24.5 s.
+- **Scrolling:** about 17 frames per second against more than 60, on a machine without a graphics card.
+- **Memory:** 694 MB on the small repository against 125 MB and 43 MB. On the Linux kernel it used 1.5 GB, less than Sublime Merge's 1.8 GB and more than lazygit's 0.7 GB.
+
+[The full run](parity/runs/2026-12-25-linux.md) has every number and its limits.
+
+<!-- BEGIN GENERATED: parity-workbenches -->
+| Area | Capability | [Waylode](parity/MATRIX.md#waylode) | [T3 Code](parity/MATRIX.md#t3-code) | [Orca](parity/MATRIX.md#orca) | [Conductor](parity/MATRIX.md#conductor) | [Cursor (now Grok Build Desktop)](parity/MATRIX.md#cursor) | [Claude Code Desktop](parity/MATRIX.md#claude-code-desktop) | [Codex app (ChatGPT desktop app)](parity/MATRIX.md#codex-app) | [Vibe Kanban](parity/MATRIX.md#vibe-kanban) | [Warp](parity/MATRIX.md#warp) |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Git workflows** | Built-in conflict editor | ✅ | ? | ✅ | ◐ | ◐ | ? | ? | ◐ | ? |
+|  | Stacked branches | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ? |
+|  | Submodules and Git LFS | ✅† | ◐ | ? | ? | ? | ? | ? | ? | ? |
+|  | Several repositories in one window | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Commit graph** | Multi-branch commit graph | ✅ | ? | ? | ? | ? | ? | ? | ? | ? |
+| **Pull request review** | Create a pull request | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Review in the app | ✅ | ✅ | ✅ | ✅ | ◐ | ? | ✅ | ◐ | ? |
+|  | Show CI checks | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | ? | ? |
+|  | Merge a pull request | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ? | ? | ? |
+|  | More than one host | ◐† | ✅ | ✅ | ? | ✅ | ✅ | ✅ | ✅ | ◐ |
+| **Parallel agents** | Run agents in parallel | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Isolated checkout per agent | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Agents from several vendors | ✅ | ✅ | ✅ | ✅ | ? | ? | ? | ✅ | ✅ |
+|  | Agents message each other | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ✅ |
+|  | Warn before edits collide | ✅ | ? | ? | ? | ? | ? | ? | ? | ? |
+|  | Task board | ✅ | ? | ✅ | ◐ | ✅ | ◐ | ? | ✅ | ? |
+|  | Agents file follow-up tasks | ✅ | ◐ | ✅ | ? | ✅ | ◐ | ? | ✅ | ? |
+|  | Run with the computer off | ◐† | ◐ | ◐ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ |
+|  | Launch gate on machine load | ✅ | ? | ? | ? | ? | ◐ | ◐ | ? | ◐ |
+|  | Land several branches together | ✅† | ? | ? | ? | ? | ? | ? | ? | ? |
+|  | Finds agents it did not start | ✅ | ◐ | ◐ | ◐ | ? | ✅ | ◐ | ? | ? |
+|  | Command and policy guard | ◐ | ◐ | ◐ | ◐ | ✅ | ✅ | ✅ | ◐ | ◐ |
+| **Agent chat and session experience** | Structured timeline | ✅† | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Approve actions in the app | ✅† | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Queue or steer while running | ✅† | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Resume past sessions | ✅† | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Attach images | ✅† | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Rewind to an earlier turn | ✅† | ✅ | ✅ | ◐ | ✅ | ✅ | ◐ | ✅ | ✅ |
+|  | Choose model per session | ✅† | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Review the agent's changes | ✅† | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ |
+|  | Follow from a phone or browser | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Terminal** | Survives an app restart | ✅ | ◐ | ✅ | ◐ | ◐ | ? | ? | ? | ◐ |
+|  | Browser pane | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? |
+| **Code intelligence** | Call graph or impact queries | ✅ | ? | ◐ | ? | ? | ? | ? | ? | ◐ |
+|  | Search the repository | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ? | ? | ✅ |
+|  | Edit files | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
+|  | Serves its data over MCP | ✅ | ✅ | ? | ✅ | ? | ? | ? | ✅ | ◐ |
+| **Accessibility and keyboard** | Screen reader support | ◐ | ✅ | ? | ? | ? | ? | ? | ? | ✅ |
+|  | Rebind shortcuts | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ◐ | ✅ |
+| **Platforms and moving in** | macOS | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Windows | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Linux | ❌ | ✅ | ✅ | ❌ | ✅ | ◐ | ◐ | ✅ | ✅ |
+|  | Settings sync | ◐† | ◐ | ◐ | ◐ | ◐ | ? | ? | ? | ✅ |
+|  | Import from other tools | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ? | ✅ |
+| **Pricing, licensing and privacy** | Usable at no cost | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | ✅ |
+|  | Works without an account | ✅ | ✅ | ? | ? | ❌ | ◐ | ✅ | ✅ | ✅ |
+|  | Open source | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ? | ✅ | ✅ |
+|  | Telemetry off by default or can be turned off | ✅ | ✅ | ✅ | ? | ◐ | ◐ | ◐ | ✅ | ✅ |
+<!-- END GENERATED: parity-workbenches -->
+
+## Comparison: Git clients
+
+<!-- BEGIN GENERATED: parity-git-clients -->
+| Area | Capability | [Waylode](parity/MATRIX.md#waylode) | [GitKraken Desktop](parity/MATRIX.md#gitkraken) | [Tower](parity/MATRIX.md#tower) | [Fork](parity/MATRIX.md#fork) | [Sublime Merge](parity/MATRIX.md#sublime-merge) | [GitHub Desktop](parity/MATRIX.md#github-desktop) | [lazygit](parity/MATRIX.md#lazygit) |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Git workflows** | Stage hunks and lines | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Interactive rebase | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ |
+|  | Built-in conflict editor | ✅ | ✅ | ◐ | ✅ | ✅ | ◐ | ✅ |
+|  | Undo Git operations | ◐ | ✅ | ✅ | ◐ | ✅ | ◐ | ✅ |
+|  | Worktree management | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ |
+|  | Stacked branches | ✅ | ✅ | ✅ | ✅ | ? | ? | ✅ |
+|  | Blame and file history | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ◐ |
+|  | Submodules and Git LFS | ✅† | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
+|  | Several repositories in one window | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
+| **Commit graph** | Multi-branch commit graph | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
+|  | Search or filter commits | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
+|  | Act from the graph | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Compare two commits | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ |
+| **Pull request review** | Create a pull request | ✅ | ✅ | ✅ | ◐ | ? | ◐ | ◐ |
+|  | Review in the app | ✅ | ✅ | ✅ | ? | ? | ◐ | ? |
+|  | Show CI checks | ✅ | ✅ | ? | ? | ? | ✅ | ✅ |
+|  | Merge a pull request | ✅ | ✅ | ✅ | ? | ? | ❌ | ? |
+|  | More than one host | ◐† | ✅ | ✅ | ✅ | ? | ? | ◐ |
+| **Parallel agents** | Run agents in parallel | ✅ | ✅ | ❌ | ? | ? | ? | ? |
+|  | Isolated checkout per agent | ✅ | ✅ | ◐ | ? | ? | ? | ? |
+| **Agent chat and session experience** | Approve actions in the app | ✅† | ✅ | ❌ | ? | ? | ? | ? |
+|  | Review the agent's changes | ✅† | ◐ | ◐ | ? | ? | ? | ? |
+| **Code intelligence** | Call graph or impact queries | ✅ | ? | ? | ? | ? | ? | ? |
+| **Performance (reproduced runs only)** | Cold start | ◐ | ? | ? | ? | ◐ | ? | ◐ |
+|  | Graph first paint | ◐ | ? | ? | ? | ◐ | ? | ◐ |
+|  | Scroll frame rate | ◐ | ? | ? | ? | ✅ | ? | ✅ |
+|  | Status refresh | ◐ | ? | ? | ? | ✅ | ? | ◐ |
+|  | Memory | ◐ | ? | ? | ? | ◐ | ? | ✅ |
+| **Accessibility and keyboard** | Screen reader support | ◐ | ? | ? | ? | ? | ✅ | ? |
+|  | Rebind shortcuts | ◐† | ? | ◐ | ? | ✅ | ? | ✅ |
+| **Platforms and moving in** | macOS | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Windows | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+|  | Linux | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ |
+|  | Settings sync | ◐† | ◐ | ◐ | ? | ? | ? | ? |
+| **Pricing, licensing and privacy** | Usable at no cost | ✅ | ✅ | ◐ | ◐ | ◐ | ✅ | ✅ |
+|  | Free for commercial and private repositories | ✅ | ❌ | ? | ❌ | ❌ | ✅ | ✅ |
+|  | Works without an account | ✅ | ❌ | ✅ | ? | ✅ | ✅ | ✅ |
+|  | Open source | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ |
+<!-- END GENERATED: parity-git-clients -->
+
+## Comparison: code editors
+
+<!-- BEGIN GENERATED: parity-editors -->
+| Area | Capability | [Waylode](parity/MATRIX.md#waylode) | [VS Code](parity/MATRIX.md#vscode) | [Zed](parity/MATRIX.md#zed) |
+| --- | --- | :---: | :---: | :---: |
+| **Git workflows** | Stage hunks and lines | ✅ | ✅ | ◐ |
+|  | Interactive rebase | ✅ | ? | ? |
+|  | Built-in conflict editor | ✅ | ✅ | ✅ |
+|  | Worktree management | ✅ | ✅ | ✅ |
+|  | Stacked branches | ✅ | ◐ | ? |
+|  | Blame and file history | ✅ | ✅ | ✅ |
+|  | Submodules and Git LFS | ✅† | ◐ | ? |
+|  | Several repositories in one window | ✅ | ✅ | ✅ |
+| **Commit graph** | Multi-branch commit graph | ✅ | ✅ | ✅ |
+| **Pull request review** | Create a pull request | ✅ | ✅ | ◐ |
+|  | Review in the app | ✅ | ✅ | ? |
+|  | Show CI checks | ✅ | ✅ | ? |
+|  | Merge a pull request | ✅ | ✅ | ? |
+|  | More than one host | ◐† | ? | ◐ |
+| **Parallel agents** | Run agents in parallel | ✅ | ✅ | ✅ |
+|  | Isolated checkout per agent | ✅ | ✅ | ✅ |
+|  | Agents from several vendors | ✅ | ✅ | ✅ |
+|  | Agents message each other | ✅ | ✅ | ? |
+|  | Warn before edits collide | ✅ | ? | ? |
+|  | Task board | ✅ | ◐ | ? |
+|  | Agents file follow-up tasks | ✅ | ? | ? |
+|  | Run with the computer off | ◐† | ✅ | ? |
+|  | Launch gate on machine load | ✅ | ◐ | ? |
+|  | Land several branches together | ✅† | ? | ? |
+|  | Finds agents it did not start | ✅ | ◐ | ◐ |
+|  | Command and policy guard | ◐ | ◐ | ◐ |
+| **Agent chat and session experience** | Structured timeline | ✅† | ✅ | ✅ |
+|  | Approve actions in the app | ✅† | ✅ | ✅ |
+|  | Queue or steer while running | ✅† | ✅ | ✅ |
+|  | Resume past sessions | ✅† | ✅ | ✅ |
+|  | Attach images | ✅† | ✅ | ✅ |
+|  | Rewind to an earlier turn | ✅† | ✅ | ✅ |
+|  | Choose model per session | ✅† | ✅ | ✅ |
+|  | Review the agent's changes | ✅† | ✅ | ◐ |
+|  | Follow from a phone or browser | ❌ | ✅ | ? |
+| **Terminal** | Survives an app restart | ✅ | ◐ | ◐ |
+|  | Browser pane | ✅ | ✅ | ? |
+| **Code intelligence** | Call graph or impact queries | ✅ | ✅ | ✅ |
+|  | Search the repository | ✅ | ✅ | ✅ |
+|  | Edit files | ✅ | ✅ | ✅ |
+|  | Serves its data over MCP | ✅ | ? | ? |
+| **Accessibility and keyboard** | Screen reader support | ◐ | ✅ | ✅ |
+|  | Rebind shortcuts | ◐† | ✅ | ✅ |
+| **Platforms and moving in** | macOS | ✅ | ✅ | ✅ |
+|  | Windows | ❌ | ✅ | ✅ |
+|  | Linux | ❌ | ✅ | ✅ |
+|  | Settings sync | ◐† | ✅ | ? |
+|  | Import from other tools | ◐† | ✅ | ✅ |
+| **Pricing, licensing and privacy** | Usable at no cost | ✅ | ✅ | ✅ |
+|  | Works without an account | ✅ | ✅ | ✅ |
+|  | Open source | ✅ | ◐ | ✅ |
+|  | Telemetry off by default or can be turned off | ✅ | ◐ | ✅ |
+<!-- END GENERATED: parity-editors -->
 
 ### Additional 2026 ADEs & Specialists Checked (`2026-11-27`)
 
@@ -124,12 +257,12 @@ The [parity matrix](parity/README.md) covers more products and features, with a 
   - **Vibe Kanban:** its MCP server gives agents issue tools, but they only work when it is connected to a self-hosted Vibe Kanban cloud. Its maker, bloop, shut down on `2026-04-10`, and the project is community-maintained.
   - **Beads:** an issue tracker built for agents.
   - **GitHub merge queue, Graphite, Mergify:** hosted merge queues that batch PRs after push.
-  - **GitKraken Kepler:** GitKraken's own agent workspace, with parallel agents across repositories and a kanban board. It is a separate product from GitKraken Desktop, and its features are not credited to Desktop in the tables above (checked from search summaries, not read in full).
+  - **GitKraken Kepler:** GitKraken's own agent workspace, with parallel agents across repositories and a kanban board. It is a separate product from GitKraken Desktop, and its features are not credited to Desktop in the table above (checked from search summaries, not read in full).
   - **A2A protocol:** the Linux Foundation protocol for agent-to-agent delegation. Waylode's A2A Peer Bus is a local feature and does not implement it.
 
-### What the tables show
+### What the November check found
 
-- Waylode is not the only app with agent guards (Zed, GitKraken, Claude Code, Kiro), with worktree agents (Zed, GitKraken, Cursor, VS Code, Claude Code, Windsurf, Worktrunk), or with an MCP server (GitKraken, Claude Code, T3 Code, Conductor). Conductor also has cross-vendor agent chats, an iOS app and a cloud, Warp has parent and child agent messaging, and Cursor Projects has a coordinator with a shared board.
+- Waylode is not the only app with agent guards (Zed, GitKraken, Claude Code, Kiro), with worktree agents (Zed, GitKraken, Cursor, VS Code, Claude Code, Windsurf, Worktrunk), or with an MCP server (T3 Code and Conductor; for GitKraken and Claude Code it comes with the command-line tool, not the desktop app). Conductor also has cross-vendor agent chats, an iOS app and a cloud, Warp has parent and child agent messaging, VS Code agents can send follow-up messages to other sessions, and Cursor Projects has a coordinator with a shared board.
 - No product we checked, including the `2026-11-28` additions, showed these: collision warnings that check the call graph, one code index shared across worktrees with uncommitted edits layered on top, local pre-push batch landing of agent branches, documented load-based admission with a human override before an agent starts, and a built-in `done` gate on passed verification. That means "not found in the products we checked", not "no other product has it".
 - The case for Waylode is all of it in one native app, alongside a full Git client and a pure-ODB batch lander (Worktrees panel, CLI and `waylode_worktree_merge_batch` MCP tool on `main`).
 
@@ -145,9 +278,9 @@ Each line names a limit the product's own documentation states. None is an opini
 | Cursor | Cloud environments span up to 300 repos; no MCP server mode found | cursor.com/docs/configuration/worktrees, cursor.com/changelog |
 | Conductor | Announced it is joining Meta, then withdrew its shutdown notice (v0.94.2, `2026-11-13`); PostHog analytics; multi-repo workspaces are experimental; warns agents in one workspace can edit the same files | conductor.build/changelog, conductor.build/docs/concepts/parallel-agents (same-file warning) |
 | Codex app | OpenAI agents only; MCP client only (`codex mcp-server` removed); threads capped by `agents.max_concurrent_threads_per_session` | openai.com/index/introducing-the-codex-app, developers.openai.com/codex, learn.chatgpt.com/docs/changelog |
-| Zed | An editor with a Git Graph (1.28.1); PR and CI only as links; hosted AI and collaboration send server-side data | zed.dev/releases/stable/1.28.1, zed.dev/docs/git, /telemetry |
+| Zed | An editor with a Git Graph; PR and CI only as links; hosted AI and collaboration send server-side data | zed.dev/docs/git, /telemetry |
 | Warp | A terminal; a Code Review panel but no commit graph found; telemetry opt-out | docs.warp.dev/agents/, /platform/harnesses/ |
-| GitKraken | Electron; collision checks cover branch and worktree names only, not files | help.gitkraken.com/gitkraken-desktop/ |
+| GitKraken | Electron; Conflict Prevention warns about overlap with the target branch or teammates' commits, and a warning between two agents' worktrees was not found | help.gitkraken.com/gitkraken-desktop/ |
 | Tower | No agent launching, task board or guards found; no GitHub Actions UI | git-tower.com/features/all-features |
 
 **Coming from Conductor?** See the [Conductor migration guide](launch/MIGRATING_FROM_CONDUCTOR.md) for a 1:1 concept map, what Waylode adds, and honest platform/release limits.
@@ -192,7 +325,7 @@ Each line names a limit the product's own documentation states. None is an opini
 
 - **Antigravity:** [hooks](https://antigravity.google/docs/hooks) (Antigravity supports a `PreToolUse` hook that can deny a tool call; Waylode's Antigravity plugin registers none)
 - **Cursor:** [Projects](https://cursor.com/docs/agent/projects) (coordinator, shared task list and board, coordinator-to-coordinator messaging; 3.26.13+)
-- **Zed:** [1.28.1 release notes](https://zed.dev/releases/stable/1.28.1) (Git Graph, 2026-11-11)
+- **Zed:** [1.28.1 release notes](https://zed.dev/releases/stable/1.28.1) (Git Graph "Refs" column, 2026-11-11; the graph itself is older)
 - **Warp:** [multi-agent runs](https://docs.warp.dev/agent-platform/cloud-agents/orchestration/multi-agent-runs/), [2026 changelog](https://docs.warp.dev/changelog/2026/) (third-party agents can wait for messages, 2026.11.19), [agent profiles and permissions](https://docs.warp.dev/agents/capabilities/agent-profiles-permissions/)
 - **Conductor:** [parallel agents](https://conductor.build/docs/concepts/parallel-agents) (same-file warning), [changelog](https://www.conductor.build/changelog) (v0.85.0 routines, v0.92.0 iOS remote control, v0.96.0 memory-pressure fix note, v0.99.0 auto-resume)
 - **Claude Code:** [cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) (`/list-agents`), [routines](https://code.claude.com/docs/en/routines)
@@ -205,4 +338,4 @@ Each line names a limit the product's own documentation states. None is an opini
 - **CodeGraph:** [github.com/colbymchenry/codegraph](https://github.com/colbymchenry/codegraph) (default `explore` tool includes a blast-radius summary)
 - **GitKraken Kepler:** [gitkraken.com/kepler](https://gitkraken.com/kepler)
 
-**Caveats.** The tables compare capabilities only, not prices. Changelog-derived cells (Conductor, Codex) reflect releases up to `2026-11-25` and can change quickly; a Conductor memory-pressure check is inferred from a fix note, not documented as a feature. Kepler is a separate GitKraken product, and its features are not credited to Desktop.
+**Caveats.** These sources back the text of this page; the tables' sources are in the [matrix](parity/MATRIX.md#evidence). Changelog-derived statements (Conductor, Codex) reflect releases up to `2026-11-25` and can change quickly; a Conductor memory-pressure check is inferred from a fix note, not documented as a feature. Kepler is a separate GitKraken product, and its features are not credited to Desktop.

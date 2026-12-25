@@ -20,8 +20,7 @@ impl From<waylode_lib::tool_config::LappiSettings> for LappiSettings {
             ask_on_ambiguous_commit_type,
             ask_on_pr_triage,
             record_caller_data,
-            // Keys from a newer build. The view cannot show them, and
-            // `WaylodeLappiBackend::save` carries them over from disk.
+            // Kept on save by `to_stored`; the view has nothing to show for it.
             extra: _,
         } = src;
         Self {
@@ -32,19 +31,22 @@ impl From<waylode_lib::tool_config::LappiSettings> for LappiSettings {
     }
 }
 
-impl From<LappiSettings> for waylode_lib::tool_config::LappiSettings {
-    fn from(src: LappiSettings) -> Self {
-        let LappiSettings {
-            ask_on_ambiguous_commit_type,
-            ask_on_pr_triage,
-            record_caller_data,
-        } = src;
-        Self {
-            ask_on_ambiguous_commit_type,
-            ask_on_pr_triage,
-            record_caller_data,
-            extra: Default::default(),
-        }
+/// The view's switches as `tools.json` stores them, with the keys `stored`
+/// holds from newer builds carried over.
+fn to_stored(
+    next: LappiSettings,
+    stored: waylode_lib::tool_config::LappiSettings,
+) -> waylode_lib::tool_config::LappiSettings {
+    let LappiSettings {
+        ask_on_ambiguous_commit_type,
+        ask_on_pr_triage,
+        record_caller_data,
+    } = next;
+    waylode_lib::tool_config::LappiSettings {
+        ask_on_ambiguous_commit_type,
+        ask_on_pr_triage,
+        record_caller_data,
+        extra: stored.extra,
     }
 }
 
@@ -113,9 +115,28 @@ impl LappiBackend for WaylodeLappiBackend {
     }
 
     fn save(&self, settings: LappiSettings) -> Result<LappiViewState, String> {
-        let mut next = waylode_lib::tool_config::LappiSettings::from(settings);
-        next.extra = waylode_lib::tool_config::load()?.lappi.extra;
-        waylode_lib::tool_config::set_lappi_settings(next)?;
+        let stored = waylode_lib::tool_config::load()?.lappi;
+        waylode_lib::tool_config::set_lappi_settings(to_stored(settings, stored))?;
         Ok(LappiViewState::from(waylode_lib::lappi::view()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_keeps_every_switch_and_unknown_keys() {
+        let stored: waylode_lib::tool_config::LappiSettings =
+            serde_json::from_str(r#"{"record_caller_data":true,"from_a_newer_build":7}"#)
+                .expect("settings");
+        let next = LappiSettings {
+            ask_on_ambiguous_commit_type: false,
+            ask_on_pr_triage: true,
+            record_caller_data: false,
+        };
+        let saved = to_stored(next, stored);
+        assert_eq!(saved.extra["from_a_newer_build"], 7);
+        assert_eq!(LappiSettings::from(saved), next);
     }
 }
