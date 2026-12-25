@@ -443,6 +443,15 @@
   /** Neither side contains the other, so a plain push is refused: after an amend, rebase or restack. */
   let isDiverged = $derived(aheadCount > 0 && behindCount > 0);
 
+  // A second press would not be refused, only queued behind the first and run
+  // again, so each button is off while its own operation runs here.
+  const mutationActivity = repoStore.mutationActivity;
+  let running = $derived(($currentRepoPath && $mutationActivity[$currentRepoPath]) || []);
+  let fetchBusy = $derived(running.includes("fetch"));
+  let pullBusy = $derived(running.some((kind) => kind === "pull" || kind.startsWith("pull-")));
+  let pushBusy = $derived(running.some((kind) => kind === "push" || kind.startsWith("push-")));
+  let stashBusy = $derived(running.includes("stash"));
+
   let pushMenuOpen = $state(false);
   let pushMenuTrigger = $state<HTMLButtonElement | null>(null);
 
@@ -787,7 +796,8 @@
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.fetch()}
-            disabled={$repoStore.isLoading}
+            disabled={$repoStore.isLoading || fetchBusy}
+            aria-busy={fetchBusy || undefined}
             title="Fetch from remote"
             aria-label="Fetch from remote"
           >
@@ -798,7 +808,8 @@
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.pull()}
-            disabled={$repoStore.isLoading}
+            disabled={$repoStore.isLoading || pullBusy}
+            aria-busy={pullBusy || undefined}
             title="Pull from upstream"
             aria-label="Pull from upstream"
           >
@@ -809,7 +820,8 @@
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.push()}
-            disabled={$repoStore.isLoading}
+            disabled={$repoStore.isLoading || pushBusy}
+            aria-busy={pushBusy || undefined}
             title="Push to upstream"
             aria-label="Push to upstream"
           >
@@ -823,7 +835,7 @@
               class="gp-btn shrink-0 justify-center px-1! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
               data-sidebar-push-trigger
               onclick={() => (pushMenuOpen = !pushMenuOpen)}
-              disabled={$repoStore.isLoading}
+              disabled={$repoStore.isLoading || pullBusy || pushBusy}
               aria-haspopup="menu"
               aria-expanded={pushMenuOpen}
               title="Pull and push options"
@@ -836,7 +848,8 @@
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.stashSave()}
-            disabled={$repoStore.isLoading}
+            disabled={$repoStore.isLoading || stashBusy}
+            aria-busy={stashBusy || undefined}
             title="Stash changes"
             aria-label="Stash changes"
           >
@@ -1219,7 +1232,8 @@
           type="button"
           class="gp-icon-btn hover:text-accent"
           onclick={() => void repoStore.fetch()}
-          disabled={$repoStore.isLoading}
+          disabled={$repoStore.isLoading || fetchBusy}
+          aria-busy={fetchBusy || undefined}
           title="Fetch from remote"
           aria-label="Fetch from remote"
         >
@@ -1229,7 +1243,8 @@
           type="button"
           class="gp-icon-btn hover:text-accent"
           onclick={() => void repoStore.pull()}
-          disabled={$repoStore.isLoading}
+          disabled={$repoStore.isLoading || pullBusy}
+          aria-busy={pullBusy || undefined}
           title="Pull from upstream"
           aria-label="Pull from upstream"
         >
@@ -1239,7 +1254,8 @@
           type="button"
           class="gp-icon-btn hover:text-accent"
           onclick={() => void repoStore.push()}
-          disabled={$repoStore.isLoading}
+          disabled={$repoStore.isLoading || pushBusy}
+          aria-busy={pushBusy || undefined}
           title="Push to upstream"
           aria-label="Push to upstream"
         >

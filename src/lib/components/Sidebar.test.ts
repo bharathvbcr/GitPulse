@@ -18,6 +18,7 @@ const mockRepo = vi.hoisted(() => ({
   hasHydrated: false,
   statusUnavailableSince: null as number | null,
   statuses: [] as RepoState["statuses"],
+  mutationActivity: {} as Record<string, string[]>,
 }));
 
 vi.mock("../stores/repoStore", async (importOriginal) => {
@@ -49,6 +50,7 @@ vi.mock("../stores/repoStore", async (importOriginal) => {
       isLoading: fieldStore(() => mockRepo.isLoading),
       statusUnavailableSince: fieldStore(() => mockRepo.statusUnavailableSince),
       statuses: fieldStore(() => mockRepo.statuses),
+      mutationActivity: fieldStore(() => mockRepo.mutationActivity),
       repoStatusViewState: fieldStore(viewState),
       subscribe: (run: (value: RepoState) => void) =>
         real.repoStore.subscribe((value) => run(merge(value))),
@@ -65,6 +67,7 @@ afterEach(() => {
     hasHydrated: false,
     statusUnavailableSince: null,
     statuses: [],
+    mutationActivity: {},
   });
 });
 
@@ -307,11 +310,38 @@ describe("Sidebar quick actions", () => {
     expect(source).toContain("void repoStore.pull()");
     expect(source).toContain("void repoStore.push()");
     expect(source).toContain("void repoStore.stashSave()");
-    expect((source.match(/disabled={\$repoStore\.isLoading}/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    expect((source.match(/disabled={\$repoStore\.isLoading \|\| \w+Busy}/g) ?? []).length).toBeGreaterThanOrEqual(4);
     expect(source).toContain('aria-label="Fetch from remote"');
     expect(source).toContain('aria-label="Pull from upstream"');
     expect(source).toContain('aria-label="Push to upstream"');
     expect(source).toContain('aria-label="Stash changes"');
+  });
+
+  it("turns a button off while its own operation runs in this repository, and no other", () => {
+    const labels = ["Fetch from remote", "Pull from upstream", "Push to upstream", "Stash changes"];
+    const off = (activity: Record<string, string[]>) => {
+      Object.assign(mockRepo, { currentPath: "/r/busy", currentBranch: "main", hasHydrated: true, mutationActivity: activity });
+      const buttons = render(Sidebar).body.match(/<button[^>]*>/g) ?? [];
+      return labels.filter((label) => {
+        const tag = buttons.find((html) => html.includes(`aria-label="${label}"`))!;
+        expect(tag, label).toBeDefined();
+        const disabled = /\sdisabled(=|\s|>)/.test(tag);
+        expect(tag.includes('aria-busy="true"'), label).toBe(disabled);
+        return disabled;
+      });
+    };
+    expect(off({})).toEqual([]);
+    expect(off({ "/r/other": ["fetch", "pull", "push", "stash"] })).toEqual([]);
+    expect(off({ "/r/busy": ["fetch"] })).toEqual([labels[0]]);
+    expect(off({ "/r/busy": ["pull-rebase"] })).toEqual([labels[1]]);
+    expect(off({ "/r/busy": ["push-force"] })).toEqual([labels[2]]);
+    expect(off({ "/r/busy": ["stash", "commit"] })).toEqual([labels[3]]);
+    expect(off({ "/r/busy": ["stash-pop"] })).toEqual([]);
+    // The collapsed rail draws the same three from the same flags.
+    const rail = source.slice(source.indexOf("{#snippet rail()}"), source.indexOf("{#snippet resizer()}"));
+    for (const flag of ["fetchBusy", "pullBusy", "pushBusy"]) {
+      expect(rail).toContain(`disabled={$repoStore.isLoading || ${flag}}`);
+    }
   });
 
   it("shows fetch, pull, push, and stash as pills that become icons before they overflow", () => {

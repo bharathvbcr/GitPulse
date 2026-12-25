@@ -105,6 +105,13 @@
   /** Whether the last commit attempt was a commit-all, so "Commit anyway" repeats that one. */
   let lastAttemptQuick = false;
   let isCommitting = $state(false);
+  // `isCommitting` is dropped on a repository switch, so coming back to one
+  // whose commit still runs needs the store's own record of it.
+  const mutationActivity = repoStore.mutationActivity;
+  let commitRunning = $derived(
+    isCommitting ||
+      Boolean($currentRepoPath && $mutationActivity[$currentRepoPath]?.includes("commit")),
+  );
   let lastVerdict = $state<PolicyVerdict | null>(null);
 
   let quickCommit = $derived(includeUnstaged && !isAmending && commitTarget === null);
@@ -114,23 +121,26 @@
   );
   let isTrailerOnlyAmend = $derived(isAmending && isCoAuthorTrailerOnly(commitMessage));
   let commitDisabled = $derived(
-    (!commitMessage.trim() && !isAmending && commitTarget === null) ||
+    commitRunning ||
+      (!commitMessage.trim() && !isAmending && commitTarget === null) ||
       isTrailerOnlyAmend ||
       conflictedCount > 0 ||
       nothingToCommit,
   );
   let commitTitle = $derived(
-    nothingToCommit
-      ? AGENT_COMMIT_CLEAN
-      : isTrailerOnlyAmend
-        ? "Add a commit subject above the Co-authored-by: trailer, or clear the message to keep the existing one"
-        : commitTarget
-          ? `Create ${commitTarget.kind}! commit targeting ${commitTarget.commitId.slice(0, 8)} (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
-          : isAmending && !commitMessage.trim()
-            ? `Amend previous commit keeping existing message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
-            : quickCommit
-              ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
-              : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
+    commitRunning
+      ? "Committing…"
+      : nothingToCommit
+        ? AGENT_COMMIT_CLEAN
+        : isTrailerOnlyAmend
+          ? "Add a commit subject above the Co-authored-by: trailer, or clear the message to keep the existing one"
+          : commitTarget
+            ? `Create ${commitTarget.kind}! commit targeting ${commitTarget.commitId.slice(0, 8)} (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+            : isAmending && !commitMessage.trim()
+              ? `Amend previous commit keeping existing message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+              : quickCommit
+                ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
+                : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
   );
 
   // A1: one preview batch for staged paths — DiffFileRail reads the same store.
@@ -279,6 +289,8 @@
    * (or could not read) and commits past it.
    */
   async function handleCommit(forceQuick = false, allowSecrets = false) {
+    // A second commit would be queued behind this one and run again.
+    if (commitRunning) return;
     const message = commitMessage.trim();
     const activeTarget = commitTarget;
     const useQuick = (forceQuick || includeUnstaged) && !isAmending && activeTarget === null;
@@ -320,6 +332,7 @@
     if (isImeComposition(event)) return;
     if (!(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
     event.preventDefault();
+    if (commitRunning) return;
     if (event.shiftKey && !isAmending && commitTarget === null) {
       includeUnstaged = true;
       void handleCommit(true);

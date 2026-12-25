@@ -9,6 +9,7 @@ import { render } from "svelte/server";
 import CommitComposer from "./CommitComposer.svelte";
 import { preloadMountForTests } from "./LazyMount.svelte";
 import { loadAgentCommitMenu } from "./lazyLoaders";
+import { functionBody } from "../stores/sourceScan";
 
 beforeAll(() => preloadMountForTests(loadAgentCommitMenu));
 
@@ -93,6 +94,19 @@ describe("CommitComposer", () => {
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
     expect(source).toContain("repoStore.quickCommit(message, allowSecrets, skipHooks, sessionContext)");
+  });
+
+  it("starts no second commit while one runs in this repository, by button or by keyboard", () => {
+    expect(source).toMatch(/commitRunning = \$derived\(\s*isCommitting \|\|[^;]*\$mutationActivity\[\$currentRepoPath\]\?\.includes\("commit"\)/);
+    const disabled = source.slice(source.indexOf("let commitDisabled"), source.indexOf("let commitTitle"));
+    expect(disabled).toContain("commitRunning ||");
+    const handler = functionBody(source, "handleCommit");
+    expect(handler.indexOf("if (commitRunning) return;")).toBeGreaterThan(-1);
+    expect(handler.indexOf("if (commitRunning) return;")).toBeLessThan(handler.indexOf("isCommitting = true;"));
+    // The shortcut must not flip "include unstaged" on for a commit it does not start.
+    const keys = functionBody(source, "onMessageKeydown");
+    expect(keys.indexOf("if (commitRunning) return;")).toBeGreaterThan(-1);
+    expect(keys.indexOf("if (commitRunning) return;")).toBeLessThan(keys.indexOf("includeUnstaged = true;"));
   });
 
   it("renders the commit session attribution picker and forwards selection changes to repoStore", () => {
