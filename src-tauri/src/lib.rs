@@ -1154,6 +1154,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_pr_plan_dry_run,
             cmd_github_pr_execute_plan,
             cmd_github_pr_timeline,
+            cmd_github_pr_threads,
             cmd_github_pr_action,
             cmd_github_workflows,
             cmd_firebase_status,

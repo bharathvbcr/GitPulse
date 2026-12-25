@@ -169,6 +169,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   plan itself, so a stopped rebase survives a restart and a terminal can finish it.
   New messages for later commits are kept, and stacked branches move only at the end.
   Moving stacked branches this way needs Git 2.38 or newer.
+- **Answer a pull request's review threads in the app.** The **Files** tab shows each review thread under the line it
+  is on, or above the files when that line is not shown, and you can reply to, resolve and unresolve it. Each of these
+  asks first, because it is published on GitHub.
 
 ### Changed
 

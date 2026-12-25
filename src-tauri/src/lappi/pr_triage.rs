@@ -688,7 +688,9 @@ fn observed_from_pr_action(action: &PrAction) -> Option<PrTriageObservedAction> 
         }),
         PrAction::Create { .. }
         | PrAction::Comment { .. }
-        | PrAction::ToggleChecklistItem { .. } => None,
+        | PrAction::ToggleChecklistItem { .. }
+        | PrAction::ReplyThread { .. }
+        | PrAction::ResolveThread { .. } => None,
     }
 }
 

@@ -37,6 +37,7 @@
   import type {
     CheckRunAnnotationsReport,
     CheckRunLogsReport,
+    PrAction,
     PrMergeMethod,
     PrOrderReport,
     PrPreflightReport,
@@ -46,6 +47,7 @@
     PullRequestDiff,
     PullRequestFileDiff,
     PullRequestFilesPage,
+    PullRequestThreadsReport,
     PullRequestTimelineItem,
     PullRequestTimelinePage,
   } from "../../github/types";
@@ -518,6 +520,8 @@
         await loadTimeline({ append: timelineCursor !== null, force: true });
       } else {
         if (action.kind === "review" && timelineLoaded) void loadTimeline({ force: true });
+        // The inline comments just sent are review threads on GitHub now.
+        if (submittedInline && threads !== null) void loadThreads(true);
         await load();
       }
     } catch (error) {
@@ -673,6 +677,12 @@
   let prFilesLoading = $state(false);
   let prFilesError = $state<string | null>(null);
   let loadedDiffKey = $state("");
+  let threads = $state<PullRequestThreadsReport | null>(null);
+  let threadsLoading = $state(false);
+  let threadsError = $state<string | null>(null);
+  let threadsGuard: AsyncGuard | null = null;
+  let loadedThreadsKey = $state("");
+  const unresolvedThreads = $derived((threads?.threads ?? []).filter((t) => !t.is_resolved).length);
   let sendingComments = $state(false);
   let showFilesReviewForm = $state(false);
   let filesReviewVerdict = $state<PrReviewVerdict>("comment");
@@ -750,6 +760,62 @@
     } finally {
       sendingComments = false;
     }
+  }
+
+  async function loadThreads(force = false) {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedThreadsKey === key && threads !== null) return;
+    threadsGuard?.cancel();
+    const guard = createAsyncGuard();
+    threadsGuard = guard;
+    threadsLoading = true;
+    threadsError = null;
+    try {
+      const next = await invoke<PullRequestThreadsReport>("cmd_github_pr_threads", { repoPath, number });
+      if (guard.isLive()) {
+        threads = next;
+        loadedThreadsKey = key;
+      }
+    } catch (error) {
+      if (guard.isLive()) threadsError = failure("load", `#${number} review threads`, error);
+    } finally {
+      if (guard.isLive()) threadsLoading = false;
+    }
+  }
+
+  /** Confirms and sends one review-thread action; `true` once GitHub took it. */
+  async function runThreadAction(
+    action: Extract<PrAction, { kind: "reply_thread" | "resolve_thread" }>,
+    done: string,
+  ): Promise<boolean> {
+    if (busy || locked) return false;
+    busy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
+      if (!result) return false;
+      onChanged(withVerdict(result.output || done, result.policy));
+      if (action.kind === "reply_thread" && timelineLoaded) void loadTimeline({ force: true });
+      await loadThreads(true);
+      return true;
+    } catch (error) {
+      const verb = action.kind === "reply_thread" ? "reply to" : action.resolved ? "resolve" : "unresolve";
+      actionError = failure(verb, "the review thread", error);
+      return false;
+    } finally {
+      busy = false;
+    }
+  }
+
+  function replyToThread(threadId: string, body: string): Promise<boolean> {
+    return runThreadAction({ kind: "reply_thread", number, thread_id: threadId, body }, "Reply posted.");
+  }
+
+  function resolveThread(threadId: string, resolved: boolean): Promise<boolean> {
+    return runThreadAction(
+      { kind: "resolve_thread", number, thread_id: threadId, resolved },
+      resolved ? "Review thread resolved." : "Review thread unresolved.",
+    );
   }
 
   async function loadDiff(force = false) {
@@ -912,7 +978,10 @@
   function selectTab(tab: "overview" | "conversation" | "files") {
     activeTab = tab;
     if (tab === "conversation") void loadTimeline();
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void loadThreads();
+    }
   }
 
   $effect(() => {
@@ -920,6 +989,7 @@
     diffGuard?.cancel();
     triageGuard?.cancel();
     timelineGuard?.cancel();
+    threadsGuard?.cancel();
     activeTab = "overview";
     showFilesReviewForm = false;
     includeInlineComments = true;
@@ -940,6 +1010,10 @@
     prFilesLoading = false;
     prFilesError = null;
     loadedDiffKey = "";
+    threads = null;
+    threadsLoading = false;
+    threadsError = null;
+    loadedThreadsKey = "";
     triage = null;
     triageLoading = false;
     triageError = null;
@@ -947,6 +1021,7 @@
       diffGuard?.cancel();
       triageGuard?.cancel();
       timelineGuard?.cancel();
+      threadsGuard?.cancel();
     };
   });
 
@@ -954,6 +1029,9 @@
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
+    }
+    if (activeTab === "files" && detail && loadedThreadsKey !== "" && loadedThreadsKey !== key && !threadsLoading && !threadsError) {
+      void loadThreads();
     }
   });
 </script>
@@ -974,6 +1052,11 @@
       <span>CI {detail.ci_status}</span>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
+      {#if threads && threads.threads.length > 0}
+        <span data-testid="pr-unresolved-threads" class:text-warn={unresolvedThreads > 0}>
+          {unresolvedThreads}{threads.truncated ? "+" : ""} unresolved {unresolvedThreads === 1 && !threads.truncated ? "thread" : "threads"}
+        </span>
+      {/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
     <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
@@ -1154,6 +1237,17 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff || prFiles}
+        {#if threadsError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-threads-error">
+            <span>{threadsError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadThreads(true)}>Try again</button>
+          </div>
+        {/if}
+        {#if threads?.truncated}
+          <div class="text-micro text-warn" data-testid="pr-threads-truncated">
+            Showing {threads.threads.length} of {threads.total_count} review threads; the rest are on GitHub.
+          </div>
+        {/if}
         {#if prComments.length > 0}
           <div class="rounded-lg border border-accent/35 bg-accent/10 overflow-hidden text-micro" data-testid="pr-review-comments-bar">
             <div class="flex flex-wrap items-center gap-2 px-2.5 py-1.5">
@@ -1320,6 +1414,11 @@
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          reviewThreads={threads?.threads ?? []}
+          threadsBusy={busy || locked}
+          threadDraftKey={(threadId) => prReplyDraftKey(repoPath, number, threadId)}
+          onReplyThread={replyToThread}
+          onResolveThread={resolveThread}
         />
       {/if}
     {:else}

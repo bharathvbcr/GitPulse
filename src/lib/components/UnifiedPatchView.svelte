@@ -10,11 +10,14 @@
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import {
     splitUnifiedPatch,
+    type UnifiedDiffLine,
     type UnifiedFileStatus,
     type UnifiedPatchFile,
     type UnifiedPatchFileState,
   } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type { PullRequestReviewThread } from "../github/types";
+  import ReviewThreadCard from "./github/ReviewThreadCard.svelte";
   import {
     composerDraftStore,
     confirmDiscardDraft,
@@ -37,6 +40,12 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    /** GitHub review threads, drawn under the line each one is on. */
+    reviewThreads?: readonly PullRequestReviewThread[];
+    threadsBusy?: boolean;
+    threadDraftKey?: (threadId: string) => string;
+    onReplyThread?: (threadId: string, body: string) => Promise<boolean>;
+    onResolveThread?: (threadId: string, resolved: boolean) => Promise<boolean>;
   }
 
   let {
@@ -53,6 +62,11 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    reviewThreads = [],
+    threadsBusy = false,
+    threadDraftKey,
+    onReplyThread,
+    onResolveThread,
   }: Props = $props();
 
   interface DraftAnchor {
@@ -182,6 +196,59 @@
   const LINE_CHUNK_SIZE = 400;
   const MAX_RENDERED_LINES_PER_FILE = 2000;
 
+  /**
+   * Which diff line each review thread goes under, keyed by {@link threadLineKey}.
+   * A thread whose line is not drawn here (outdated, on the whole file, or
+   * past the lines this diff shows so far) goes to `unplaced`, listed above the
+   * files, so none is dropped. "Show more" then moves it under its line.
+   */
+  const threadPlacement = $derived.by(() => {
+    const placed = new Map<string, PullRequestReviewThread[]>();
+    const byFile = new Map<string, { total: number; unresolved: number }>();
+    const unplaced: PullRequestReviewThread[] = [];
+    if (reviewThreads.length === 0) return { placed, byFile, unplaced };
+
+    const drawable = new Set<string>();
+    files.forEach((file, idx) => {
+      const limit = Math.min(lineLimits[`${idx}:${file.path}`] ?? MAX_LINES_PER_FILE, MAX_RENDERED_LINES_PER_FILE);
+      for (const line of file.hunks.flatMap((hunk) => hunk.lines).slice(0, limit)) {
+        for (const key of threadLineKeys(file.path, line)) drawable.add(key);
+      }
+    });
+    for (const thread of reviewThreads) {
+      const key = threadLineKey(thread.path, thread.diff_side, thread.line ?? 0);
+      if (thread.is_outdated || !drawable.has(key)) {
+        unplaced.push(thread);
+        continue;
+      }
+      placed.set(key, [...(placed.get(key) ?? []), thread]);
+      const counts = byFile.get(thread.path) ?? { total: 0, unresolved: 0 };
+      counts.total += 1;
+      if (!thread.is_resolved) counts.unresolved += 1;
+      byFile.set(thread.path, counts);
+    }
+    return { placed, byFile, unplaced };
+  });
+
+  function threadLineKey(filePath: string, side: string, line: number): string {
+    return `${side}:${line}:${filePath}`;
+  }
+
+  /** The keys a drawn line answers to: a context line is on both sides of the diff. */
+  function threadLineKeys(filePath: string, line: UnifiedDiffLine): string[] {
+    const keys: string[] = [];
+    if (line.kind !== "add" && line.oldLine) keys.push(threadLineKey(filePath, "LEFT", line.oldLine));
+    if (line.kind !== "del" && line.newLine) keys.push(threadLineKey(filePath, "RIGHT", line.newLine));
+    return keys;
+  }
+
+  function threadsForLine(filePath: string, line: UnifiedDiffLine): PullRequestReviewThread[] {
+    if (threadPlacement.placed.size === 0) return [];
+    return threadLineKeys(filePath, line).flatMap((key) => threadPlacement.placed.get(key) ?? []);
+  }
+
+  let unplacedOpen = $state(true);
+
   function formatByteCount(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
@@ -237,6 +304,17 @@
   }
 </script>
 
+{#snippet threadCard(thread: PullRequestReviewThread, showLocation: boolean)}
+  <ReviewThreadCard
+    {thread}
+    {showLocation}
+    busy={threadsBusy}
+    draftKey={threadDraftKey?.(thread.id)}
+    onReply={onReplyThread}
+    onResolve={onResolveThread}
+  />
+{/snippet}
+
 <div class="space-y-2 text-meta">
   {#if redacted || truncated}
     <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-textPrimary">
@@ -251,6 +329,32 @@
             Diff output exceeded the inline preview cap and was truncated.
           {/if}
         </span>
+      {/if}
+    </div>
+  {/if}
+
+  {#if threadPlacement.unplaced.length > 0}
+    {@const unplaced = threadPlacement.unplaced}
+    <div class="overflow-hidden rounded border border-border bg-background" data-testid="unified-unplaced-threads">
+      <button
+        type="button"
+        class="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-micro text-textPrimary transition-colors hover:bg-background/80"
+        aria-expanded={unplacedOpen}
+        onclick={() => (unplacedOpen = !unplacedOpen)}
+      >
+        {#if unplacedOpen}
+          <ChevronDown size={13} class="shrink-0 text-textMuted" />
+        {:else}
+          <ChevronRight size={13} class="shrink-0 text-textMuted" />
+        {/if}
+        <span>
+          {unplaced.length} review {unplaced.length === 1 ? "thread" : "threads"} not on a line shown below ({unplaced.filter((t) => !t.is_resolved).length} unresolved)
+        </span>
+      </button>
+      {#if unplacedOpen}
+        {#each unplaced as thread (thread.id)}
+          {@render threadCard(thread, true)}
+        {/each}
       {/if}
     </div>
   {/if}
@@ -297,6 +401,7 @@
       {#each indexedFiles as { file, key } (key)}
         {@const open = isExpanded(key)}
         {@const fileState = fileStates[file.path]}
+        {@const threadCounts = threadPlacement.byFile.get(file.path)}
         <div class="rounded border border-border bg-background overflow-hidden">
           <button
             type="button"
@@ -319,6 +424,11 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if threadCounts}
+                <span class="gp-chip" data-tone={threadCounts.unresolved > 0 ? "warn" : "ok"} data-testid="unified-file-thread-count">
+                  {threadCounts.total} thread{threadCounts.total === 1 ? "" : "s"}
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -414,6 +524,9 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each threadsForLine(file.path, line) as thread (thread.id)}
+                        {@render threadCard(thread, false)}
+                      {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">

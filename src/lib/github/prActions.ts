@@ -277,5 +277,28 @@ export function describePrAction(
         destructive: false,
       };
     }
+    case "reply_thread": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Reply to Review Thread",
+        message: [
+          `Post a reply in a review thread on ${subject}?`,
+          `Reply text:\n${action.body.trim()}`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post Reply",
+        destructive: false,
+      };
+    }
+    case "resolve_thread": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const verb = action.resolved ? "Resolve" : "Unresolve";
+      return {
+        title: `${verb} Review Thread`,
+        message: [`${verb} this review thread on ${subject}?`, published].join("\n\n"),
+        confirmLabel: verb,
+        destructive: false,
+      };
+    }
   }
 }

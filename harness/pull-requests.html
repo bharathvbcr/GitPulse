@@ -88,6 +88,28 @@
           state: "", review_comments: [], review_comments_truncated: false,
         },
       ];
+      /** #7's review threads; thread actions edit them, as GitHub would. */
+      const reviewThreads = [
+        {
+          id: "PRRT_1", path: "src/search.ts", line: 2, original_line: 2, start_line: null, diff_side: "RIGHT",
+          is_resolved: false, is_outdated: false, comments_truncated: false,
+          comments: [{
+            id: "PRRC_T1", author: "grace", body: "Bound this query.", body_truncated: false,
+            path: "src/search.ts", line: 2, created_at: "2026-12-14T10:59:00Z",
+            url: "https://github.com/acme/gitpulse/pull/7#discussion_r2",
+          }],
+        },
+        {
+          id: "PRRT_2", path: "src/search.ts", line: null, original_line: 40, start_line: null, diff_side: "RIGHT",
+          is_resolved: false, is_outdated: true, comments_truncated: false,
+          comments: [{
+            id: "PRRC_T2", author: "linus", body: "This moved.", body_truncated: false,
+            path: "src/search.ts", line: 40, created_at: "2026-12-14T10:59:00Z",
+            url: "https://github.com/acme/gitpulse/pull/7#discussion_r3",
+          }],
+        },
+      ];
+      let threadReads = 0;
       /** Comments sent from here; they follow the last page. */
       const posted = [];
       const sent = [];
@@ -125,7 +147,11 @@
           case "cmd_github_pr_diff":
             // #9 is too large: its diff comes back cut, and #10's is refused whole.
             if (args.number === 10) throw new Error("HTTP 406: Sorry, the diff exceeded the maximum number of files (300).");
-            return { number: args.number, patch: filePatch("src/first.ts", "first file"), truncated: true, total_bytes: 900 * 1024 };
+            if (args.number === 9) return { number: args.number, patch: filePatch("src/first.ts", "first file"), truncated: true, total_bytes: 900 * 1024 };
+            return {
+              number: args.number, truncated: false, total_bytes: 120,
+              patch: "diff --git a/src/search.ts b/src/search.ts\n--- a/src/search.ts\n+++ b/src/search.ts\n@@ -1,1 +1,2 @@\n const a = 1;\n+const b = query();\n",
+            };
           case "cmd_github_pr_files":
             if (args.page === 2 && failFilesPage2) { failFilesPage2 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
             return args.page === 2
@@ -138,6 +164,9 @@
           case "cmd_github_pr_file_diff":
             fileDiffs.push(args.filePath);
             return { number: args.number, file_path: args.filePath, patch: filePatch(args.filePath, "huge file"), truncated: false, total_bytes: 90, found: true };
+          case "cmd_github_pr_threads":
+            threadReads += 1;
+            return { number: args.number, threads: structuredClone(reviewThreads), total_count: reviewThreads.length, truncated: false };
           case "cmd_github_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
@@ -148,6 +177,13 @@
                 url: `https://github.com/acme/gitpulse/pull/${args.action.number}#issuecomment-new`,
                 state: "", review_comments: [], review_comments_truncated: false,
               });
+            }
+            if (args.action.kind === "reply_thread") {
+              const thread = reviewThreads.find(t => t.id === args.action.thread_id);
+              thread.comments.push({ ...thread.comments[0], id: `PRRC_NEW_${sent.length}`, author: "reviewer", body: args.action.body });
+            }
+            if (args.action.kind === "resolve_thread") {
+              reviewThreads.find(t => t.id === args.action.thread_id).is_resolved = args.action.resolved;
             }
             if (args.action.kind === "toggle_checklist_item" && args.action.number === 10) {
               pr10Body = pr10Body.replace("- [ ] Run unit tests", "- [x] Run unit tests");
@@ -420,6 +456,44 @@
           check("and the pages already loaded stay", () =>
             open.textContent.includes("Initial walkthrough notes") && open.textContent.includes("Second page reply") &&
             open.textContent.includes("Showing 4 of 4 entries"));
+
+          // --- review threads on the diff: read, reply, resolve ----------------
+          check("review threads are read only when the Files tab is opened", () => threadReads === 0);
+          [...open.querySelectorAll('[role="tab"]')].find(tab => tab.textContent.includes("Files")).click();
+          const card = id => open.querySelector(`[data-testid="review-thread"][data-thread-id="${id}"]`);
+          await until(() => !!card("PRRT_1") && !!card("PRRT_2"));
+          check("a thread sits under its line, and an outdated one is listed above the files", () =>
+            !open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_1")) &&
+            open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_2")) &&
+            card("PRRT_2").textContent.includes("src/search.ts:40"));
+          check("and the header counts the unresolved ones", () =>
+            open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "2 unresolved threads");
+          card("PRRT_1").querySelector('[data-testid="review-thread-reply-open"]').click();
+          await tick();
+          await set(card("PRRT_1").querySelector("textarea"), "Bounded now");
+          card("PRRT_1").querySelector('[data-testid="review-thread-reply-submit"]').click();
+          await until(() => !!prompt());
+          check("a reply is quoted before it is sent", () =>
+            prompt().options.message.includes("Bounded now") && !sent.some(a => a.kind === "reply_thread"));
+          completePrompt(false); await wait(); await tick();
+          check("a cancelled reply sends nothing and keeps its text", () =>
+            !sent.some(a => a.kind === "reply_thread") && card("PRRT_1").querySelector("textarea").value === "Bounded now");
+          card("PRRT_1").querySelector('[data-testid="review-thread-reply-submit"]').click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => card("PRRT_1").textContent.includes("reviewer") && !card("PRRT_1").querySelector("textarea"));
+          check("a confirmed reply goes to its thread and is shown there", () => {
+            const reply = sent.find(a => a.kind === "reply_thread");
+            return reply.number === 7 && reply.thread_id === "PRRT_1" && reply.body === "Bounded now" && card("PRRT_1").textContent.includes("Bounded now");
+          });
+          card("PRRT_1").querySelector('[data-testid="review-thread-resolve"]').click();
+          await until(() => !!prompt());
+          completePrompt(true);
+          await until(() => card("PRRT_1").textContent.includes("Resolved"));
+          check("a resolved thread folds up and leaves the count", () =>
+            sent.at(-1).kind === "resolve_thread" && sent.at(-1).resolved === true &&
+            card("PRRT_1").querySelector('[data-testid="review-thread-toggle"]').getAttribute("aria-expanded") === "false" &&
+            open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "1 unresolved thread");
 
           // --- a row closed while its comment is on the way ---------------------
           const openRow = async () => {

@@ -131,6 +131,29 @@ describe("describePrAction", () => {
     expect(single.message).toContain("Review text:\nLooks close");
   });
 
+  it("quotes a thread reply, and names whether a thread is resolved or reopened", () => {
+    const reply = describePrAction(
+      { kind: "reply_thread", number: 7, thread_id: "PRRT_1", body: " Fixed in the last commit. " },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(reply.title).toBe("Reply to Review Thread");
+    expect(reply.message).toContain("in a review thread on #7 Add search?");
+    expect(reply.message).toContain("Reply text:\nFixed in the last commit.\n");
+    expect(reply.message).toContain("published on GitHub (acme/gitpulse)");
+
+    for (const [resolved, verb] of [[true, "Resolve"], [false, "Unresolve"]] as const) {
+      const confirmation = describePrAction(
+        { kind: "resolve_thread", number: 7, thread_id: "PRRT_1", resolved },
+        "acme/gitpulse",
+        { pr },
+      );
+      expect(confirmation.confirmLabel).toBe(verb);
+      expect(confirmation.message).toContain(`${verb} this review thread on #7 Add search?`);
+      expect(confirmation.message).toContain("published on GitHub (acme/gitpulse)");
+    }
+  });
+
   it("quotes standalone comments and names checklist toggles with conflict protection", () => {
     const comment = describePrAction(
       { kind: "comment", number: 7, body: "Ready once CI passes" },
