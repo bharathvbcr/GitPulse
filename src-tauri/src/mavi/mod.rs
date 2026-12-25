@@ -1332,9 +1332,9 @@ mod tests {
     #[test]
     fn a_remote_agent_is_filed_under_the_conversation_it_holds() {
         let (args, id) = with_conversation(vec!["-p".into()], None).unwrap();
-        assert!(ssh::is_uuid(&id), "{id}");
-        assert_eq!(args, ["-p", "--session-id", id.as_str()]);
-        assert_ne!(with_conversation(Vec::new(), None).unwrap().1, id);
+        assert!(ssh::is_uuid(&id));
+        assert!(args == ["-p", "--session-id", id.as_str()]);
+        assert!(with_conversation(Vec::new(), None).unwrap().1 != id);
         let (args, id) = with_conversation(
             vec!["-p".into()],
             Some(" 0D235A3D-03CF-44A9-AD04-EFFB59321456 "),

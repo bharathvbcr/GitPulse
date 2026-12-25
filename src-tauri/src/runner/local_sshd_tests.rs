@@ -27,7 +27,7 @@ use crate::runner::ssh;
 use crate::terminal::{
     OutputSink, Place, SessionEnded, SessionEvents, SpawnRequest, TerminalLossPayload,
 };
-use crate::test_support::wait_until;
+use crate::test_support::{coverage_relaxed, wait_until};
 use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -1048,7 +1048,11 @@ fn local_sshd_a_half_open_link_is_taken_over_and_noticed() {
         .reconnect(&sid, &window)
         .expect("a reconnect gets past a frozen link");
     assert!(window.tab().is_moving());
-    assert!(at.elapsed() < Duration::from_secs(12), "{:?}", at.elapsed());
+    assert!(
+        at.elapsed() < coverage_relaxed(Duration::from_secs(12)),
+        "{:?}",
+        at.elapsed()
+    );
     say(&format!(
         "the person's reconnect past a frozen link took {:.1} s",
         at.elapsed().as_secs_f64()
@@ -1105,7 +1109,7 @@ fn local_sshd_floods_arrive_whole_and_in_order() {
         assert_eq!(client.list().unwrap().len(), 1);
         lists.push(asked.elapsed());
         assert!(
-            at.elapsed() < Duration::from_secs(300),
+            at.elapsed() < coverage_relaxed(Duration::from_secs(300)),
             "the flood is stuck"
         );
     }
@@ -1137,7 +1141,7 @@ fn local_sshd_floods_arrive_whole_and_in_order() {
     assert!(silent.bytes() <= 2 * 512 * 1024, "{}", silent.bytes());
     let at = Instant::now();
     assert_eq!(client.list().unwrap().len(), 1, "other calls still answer");
-    assert!(at.elapsed() < Duration::from_secs(2));
+    assert!(at.elapsed() < coverage_relaxed(Duration::from_secs(2)));
     // Acknowledging lets it go on to the end.
     let handle = client.handle_for(remote_id.clone(), "silent".into());
     let mut repaid = 0;

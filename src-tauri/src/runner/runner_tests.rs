@@ -5290,6 +5290,7 @@ fn waylode_ptyd_transport_selector_and_path_validation() {
 
     let cmd = super::ssh::ptyd_connect_command("/usr/local/bin/waylode-ptyd", true).unwrap();
     assert!(!cmd.contains("NO_TAKEOVER"), "{cmd}");
+    #[cfg(unix)]
     assert!(super::ssh::ptyd_connect_command("/w", false)
         .unwrap()
         .contains(crate::terminal::host::takeover::RESPECT_ENV));

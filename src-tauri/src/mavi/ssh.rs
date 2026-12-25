@@ -1085,8 +1085,8 @@ mod tests {
     #[test]
     fn new_uuids_are_uuids_and_differ() {
         let id = new_uuid().unwrap();
-        assert!(is_uuid(&id) && id.as_bytes()[14] == b'4', "{id}");
-        assert_ne!(id, new_uuid().unwrap());
+        assert!(is_uuid(&id) && id.as_bytes()[14] == b'4');
+        assert!(id != new_uuid().unwrap());
     }
 
     #[test]
