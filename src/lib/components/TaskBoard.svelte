@@ -99,7 +99,7 @@
   import { taskAgentSummaries, type TaskAgentSummary } from "../workbench/taskSessions";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { attemptNotices, taskTerminalRequests } from "../terminal/taskLaunches";
-  import { checkTasksReadiness, type ReadinessCheck } from "../workbench/readiness";
+  import { checkTasksReadiness, readinessFailureMessage, sameReadiness, type ReadinessCheck } from "../workbench/readiness";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { sessionActivity } from "../terminal/sessionActivity";
   import { DEFERRED_DELETE_MS, TaskBatch, UNDO_OFFER_MS, bounded, defer, describeTaskAction, MAX_TASK_SELECTION, type TaskAction, type TaskChanges, type UndoPlan } from "../workbench/taskActions";
@@ -179,6 +179,7 @@
   let lineageError = $state("");
   /** DAG dependency readiness for loaded cards (`items.readiness`). */
   let readiness = $state<ReadonlyMap<string, ReadinessCheck>>(new Map());
+  let readinessError = $state("");
   let search = $state(""); let initialized = $state(false); let loading = $state(false);
   /** The host is copying the board of an earlier version; or it could not. */
   let bringingOver = $state(false), notBroughtOver = $state(false);
@@ -412,13 +413,13 @@
    * time instead of blanking it and raising a banner above the board. `held`
    * is when the answer still on screen was read, or null while it is current.
    */
-  const boardGrace = createBusyGrace(), verdictGrace = createBusyGrace(), lineageGrace = createBusyGrace(), catalogGrace = createBusyGrace();
-  let held = $state<Record<"board" | "verdicts" | "lineage" | "catalog", number | null>>({ board: null, verdicts: null, lineage: null, catalog: null });
+  const boardGrace = createBusyGrace(), verdictGrace = createBusyGrace(), lineageGrace = createBusyGrace(), readinessGrace = createBusyGrace(), catalogGrace = createBusyGrace();
+  let held = $state<Record<"board" | "verdicts" | "lineage" | "readiness" | "catalog", number | null>>({ board: null, verdicts: null, lineage: null, readiness: null, catalog: null });
   const heldSince = $derived(Math.min(...Object.values(held).filter((at): at is number => at !== null)));
   const paused = $derived(Number.isFinite(heldSince));
   function forgetHeld() {
-    for (const grace of [boardGrace, verdictGrace, lineageGrace, catalogGrace]) grace.forget();
-    held = { board: null, verdicts: null, lineage: null, catalog: null };
+    for (const grace of [boardGrace, verdictGrace, lineageGrace, readinessGrace, catalogGrace]) grace.forget();
+    held = { board: null, verdicts: null, lineage: null, readiness: null, catalog: null };
   }
   /**
    * A paging control (Load more, Load all) that was pressed and is working. It
@@ -1004,6 +1005,7 @@
         if (candidatesComplete(set) && JSON.stringify(current.scope) === JSON.stringify(target)) inProgressCount = (pages.in_progress?.items ?? []).filter((card) => !hiddenHere(card)).length;
         keepSelected(pages);
         settled(quiet);
+        loadCardReads(set.cards.map((card) => card.id), generation);
         void fillBoard(generation, key, target, current);
         return "applied";
       }
@@ -1094,7 +1096,7 @@
         await readAllCandidates(shown, current.words, read, (next) => {
           // Only over the set it read from: a reload or a Load more that replaced it wins.
           if (!live() || candidates !== shown) return false;
-          candidates = shown = next; columns = bucketByStatus(next.cards);
+          candidates = shown = next; columns = bucketByStatus(next.cards); grew = true;
           return true;
         });
         if (live() && candidates === shown && shown && candidatesComplete(shown)) {
@@ -1176,20 +1178,25 @@
       else { lineage = new Map(); lineageError = explainError(cause); }
     }
   }
+  /**
+   * Which loaded cards are blocked, and by what. A failure is shown, never
+   * drawn as "not blocked"; so is an answer that left some cards out, which
+   * keeps the marks it did return.
+   */
   async function loadReadiness(ids: string[], generation: number, ticket: number) {
     const current = () => generation === revision && ticket === cardTicket && !disposed;
-    if (ids.length === 0) {
-      if (current()) readiness = new Map();
-      return;
-    }
     try {
       const read = await checkTasksReadiness(ids);
-      if (current()) readiness = new Map(read);
-    } catch {
-      if (current()) readiness = new Map();
+      if (current()) { if (!sameReadiness(readiness, read)) readiness = read; readinessError = readinessFailureMessage(read) ?? ""; readinessGrace.succeeded(); held.readiness = null; }
+    } catch (cause) {
+      if (!current()) return;
+      const holding = readinessGrace.failed(cause);
+      held.readiness = readinessGrace.held();
+      if (holding) background.schedule();
+      else { readiness = new Map(); readinessError = explainError(cause); }
     }
   }
-  /** Everything a card shows that the card list does not carry: its verdict and its place in a task tree. */
+  /** Everything a card shows that the card list does not carry: its verdict, its place in a task tree and what blocks it. */
   function loadCardReads(ids: string[], generation: number) {
     const ticket = ++cardTicket;
     cardRun = Promise.all([
@@ -1285,7 +1292,7 @@
       await cardRun;
       await loadUnread();
       // Chips held through a refusal are stale: the loader asks again, backing off, until they land or the grace ends.
-      return failed || outcome === "failed" || held.verdicts !== null || held.lineage !== null ? "failed" : undefined;
+      return failed || outcome === "failed" || held.verdicts !== null || held.lineage !== null || held.readiness !== null ? "failed" : undefined;
     },
     onError: (cause) => { if (!disposed) liveNotice = `${failure("keep", "live updates running", cause)} Use Refresh.`; },
   });
@@ -1436,7 +1443,7 @@
     const copy = describeFailure({ verb: "read", object }, noteCause(reason));
     return [copy.headline, consequence, copy.detail].filter(Boolean).join(" ");
   }
-  const hasReadNotes = $derived.by(surface.derive(() => Boolean(verdictError || lineageError || $boardAgents.error)));
+  const hasReadNotes = $derived.by(surface.derive(() => Boolean(verdictError || lineageError || readinessError || $boardAgents.error)));
   $effect(() => {
     checkoutToken;
     void checkoutKey;
@@ -1885,7 +1892,11 @@
       if (all) await readAllCandidates(set, current.words, read, show);
       else show(await nextCandidates(set, current.words, read));
     } catch (cause) { if (generation === revision && !disposed) error = failure("load", "more tasks", cause); }
-    finally { loadingAll = null; paging = false; if (generation === revision && !disposed) loading = false; }
+    finally {
+      loadingAll = null; paging = false; if (generation === revision && !disposed) loading = false;
+      // Whether or not it read to the end, the cards it added need what a card shows beyond the list.
+      if (candidates && candidates !== set && !stale()) loadCardReads(candidates.cards.map((card) => card.id), generation);
+    }
   }
   /** Whether a column has cards beyond the loaded ones, so the end of what is loaded is not its end. */
   function tailUnknown(status: TaskStatus): boolean {
@@ -3533,6 +3544,7 @@
              claim agents nobody checked. -->
         {#if verdictError}<li class="agents-unread" role="status" data-testid="board-verdicts-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("verification verdicts", verdictError, "Cards show none.")}</span></li>{/if}
         {#if lineageError}<li class="agents-unread" role="status" data-testid="board-lineage-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("subtask progress", lineageError, "Cards show none.")}</span></li>{/if}
+        {#if readinessError}<li class="agents-unread" role="status" data-testid="board-readiness-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("which tasks are blocked", readinessError, readiness.size ? "Some cards may not say they are blocked." : "No card says it is blocked.")}</span></li>{/if}
         {#if $boardAgents.error}<li class="agents-unread" role="status" data-testid="board-agents-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("which agents are working on these tasks", $boardAgents.error, "")}</span></li>{/if}
       </ul>
     {/if}
