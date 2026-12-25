@@ -10857,7 +10857,7 @@ fn commit_refusal_message(error: CommandError, path_scoped: bool) -> String {
     let mut message = error.into_message();
     if blocked {
         message.push_str(if path_scoped {
-            "\nEverything staged for this commit is still staged. To commit the rest, retry with every path named above left out of `paths`. Unstage those too, for example with `git restore --staged -- <path>`, so a later commit of the whole index does not meet them."
+            "\nEverything staged for this commit is still staged. To commit the rest, retry with every path named above left out of `paths`; where `paths` names a folder that holds one, name the folder's other files instead. Unstage those too, for example with `git restore --staged -- <path>`, so a later commit of the whole index does not meet them."
         } else {
             "\nEverything staged for this commit is still staged. Any path named above must be unstaged before retrying, for example with `git restore --staged -- <path>`; leaving it out of `paths` is not enough."
         });
