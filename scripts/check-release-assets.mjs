@@ -19,7 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { SOURCE_MAP_SCANNED_EXTENSIONS, hasSourceMapComment, isSourceMapDocument, isSourceMapPath } from "./build-evidence.mjs";
-import { channelOf, isPrerelease, parseTag } from "./check-release-version.mjs";
+import { channelOf, isPrerelease, parseTag, tagForVersion } from "./check-release-version.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -583,6 +583,17 @@ export function inspectHeadlessProvisioningContract(repoRoot = REPO_ROOT) {
   // bootstrap.sh + cloud-init.yaml suite download, checksums, GPG hook, --from-source bridge, and byte-for-byte parity.
   if (!bootstrapSh.includes('archive="waylode-suite-${VERSION}-${SUITE_TARGET}.tar.gz"')) {
     violations.push("scripts/cloud/bootstrap.sh must download waylode-suite-${VERSION}-${SUITE_TARGET}.tar.gz");
+  }
+  // A default no release carries makes every unattended install fail, so it follows the
+  // tree's own version. A nightly bump leaves it alone: nightlies have no `v` tag.
+  const treeVersion = /** @type {{ version?: unknown }} */ (JSON.parse(readText("package.json") || "{}")).version;
+  if (typeof treeVersion !== "string") {
+    violations.push("package.json has no version");
+  } else if (tagForVersion(treeVersion) === `v${treeVersion}` && !bootstrapSh.includes(`WAYLODE_VERSION="\${WAYLODE_VERSION:-v${treeVersion}}"`)) {
+    violations.push(`scripts/cloud/bootstrap.sh default WAYLODE_VERSION is not v${treeVersion}, the version in package.json`);
+  }
+  if (Buffer.byteLength(cloudInitYaml) > 16 * 1024) {
+    violations.push("scripts/cloud/cloud-init.yaml is over 16 KiB, the most EC2 accepts as user-data");
   }
   if (!bootstrapSh.includes('checksums_asset="Waylode_${VERSION}_SHA256SUMS.txt"')) {
     violations.push("scripts/cloud/bootstrap.sh must verify against Waylode_${VERSION}_SHA256SUMS.txt");

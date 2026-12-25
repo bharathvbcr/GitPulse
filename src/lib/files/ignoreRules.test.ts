@@ -24,6 +24,10 @@ describe("ignoreRulesFor", () => {
     expect(ignoreRulesFor(".env.local").map((rule) => rule.pattern)).toEqual(["/.env.local", "*.local"]);
   });
 
+  it("escapes a backslash in a name", () => {
+    expect(ignoreRulesFor("back\\slash.txt")[0].pattern).toBe("/back\\\\slash.txt");
+  });
+
   it("offers nothing for a name that one line of text cannot hold", () => {
     for (const path of ["", "a\nb", "a\rb", "bad\ufffd.txt"]) expect(ignoreRulesFor(path)).toEqual([]);
   });
@@ -46,7 +50,9 @@ describe("the rules, as Git reads them", () => {
   });
   afterAll(() => rmSync(repo, { recursive: true, force: true }));
 
-  it.each(["star*.txt", "q?.txt", "[1].txt", "!keep.txt", "#note.txt", "end .t ", "back\\slash.txt", "ü/a b.txt"])(
+  // Git on Windows reads a backslash as a folder separator, so no file there has one in its name.
+  const backslash = process.platform === "win32" ? [] : ["back\\slash.txt"];
+  it.each(["star*.txt", "q?.txt", "[1].txt", "!keep.txt", "#note.txt", "end .t ", ...backslash, "ü/a b.txt"])(
     "every rule for %j matches it",
     (path) => {
       for (const { pattern } of ignoreRulesFor(path)) expect(ignored(pattern, path), pattern).toBe(true);
