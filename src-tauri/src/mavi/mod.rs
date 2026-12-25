@@ -575,12 +575,12 @@ fn start_inner(
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
     }
+    let mut guard_notice = None;
     let claude_command_args = if request.backend == MaviBackend::Claude {
         Some(claude_args(&request)?)
     } else {
         None
     };
-    let mut guard_notice = None;
     let (target, claude_command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
@@ -1209,6 +1209,125 @@ mod tests {
     }
 
     #[test]
+    fn a_local_chat_gets_the_collision_guard_and_a_remote_one_or_a_race_does_not() {
+        let hook = HookInjection::Inject("/opt/Waylode App/waylode-hook".into());
+        let guarded = |request: &StartRequest, hook: &HookInjection| {
+            with_collision_guard(request, claude_args(request).unwrap(), hook).unwrap()
+        };
+        let settings = |args: &[String]| {
+            args.iter()
+                .position(|arg| arg == "--settings")
+                .map(|at| args[at + 1].clone())
+        };
+        let (args, notice) = guarded(&request("edit", false), &hook);
+        let passed = settings(&args).expect("a local chat has settings");
+        assert!(passed.contains("collision-guard"), "{passed}");
+        assert!(passed.contains(crate::hooks::CHAT_THREAD), "{passed}");
+        assert_eq!(notice, None);
+
+        let mut remote = request("edit", false);
+        remote.host = Some("devbox".into());
+        let mut candidate = request("preapproved", false);
+        candidate.one_of_many = true;
+        for other in [remote, candidate] {
+            let (args, notice) = guarded(&other, &hook);
+            assert_eq!(settings(&args), None);
+            assert_eq!(notice, None);
+        }
+
+        let missing = HookInjection::BinaryMissing("waylode-hook is not at /x".into());
+        let (args, notice) = guarded(&request("edit", false), &missing);
+        assert_eq!(settings(&args), None);
+        assert!(notice.unwrap().contains("waylode-hook is not at /x"));
+    }
+
+    /// The start itself, not only the arguments it is built from: what the
+    /// agent's process is given, and what the thread says without the hook.
+    #[cfg(unix)]
+    #[test]
+    fn starting_a_chat_hands_the_agent_the_collision_guard_or_says_it_has_none() {
+        use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
+        use std::os::unix::fs::PermissionsExt as _;
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let executable = |name: &str, body: String| {
+            let path = root.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let hook = executable("waylode-hook", "#!/bin/sh\n".into());
+        let given = root.join("given");
+        let agent = executable(
+            "agent",
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.part'\nmv '{0}.part' '{0}'\nsleep 20\n",
+                given.display()
+            ),
+        );
+        let native = IsolationPolicy {
+            posture: IsolationPosture::Native,
+            ..IsolationPolicy::default()
+        };
+        for (at, hook_path) in [hook, root.join("absent")].into_iter().enumerate() {
+            let repo = root.join(format!("repo-{at}"));
+            std::fs::create_dir_all(&repo).unwrap();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("WAYLODE_CONFIG_DIR", root.join("config"))
+                .set("WAYLODE_HOOK_PATH", &hook_path);
+            crate::test_support::git_in(&repo, &["init", "-q"]);
+            crate::test_support::trust_repo(&repo);
+            let mut start = request("auto_review", false);
+            start.repo_path = Some(repo.to_string_lossy().into_owned());
+            let state = MaviState::default();
+            let summary = state
+                .start_with_options(
+                    start,
+                    Arc::new(|_, _| {}),
+                    Some(agent.to_string_lossy().into_owned()),
+                    Some(&native),
+                )
+                .unwrap();
+            let limit = Duration::from_secs(20);
+            assert!(crate::test_support::env::wait_until(limit, || given.exists()));
+            let args = std::fs::read_to_string(&given).expect("the agent started");
+            std::fs::remove_file(&given).unwrap();
+            let (entries, _) = state.get(&summary.id).unwrap().replay(0);
+            state.stop_session(&summary.id);
+            let warned = entries.iter().any(|entry| {
+                entry.line.contains("mavi_notice") && entry.line.contains("are not checked")
+            });
+            let present = at == 0;
+            assert_eq!(
+                args.contains("collision-guard chat-thread"),
+                present,
+                "{args}"
+            );
+            assert_eq!(warned, !present);
+        }
+    }
+
+    /// Both lists say in which modes a person approves the agent's steps. A
+    /// mode in one and not the other would ask nobody, or refuse someone who
+    /// is there to answer.
+    #[test]
+    fn a_chat_mode_is_watched_exactly_when_a_remote_thread_may_use_it() {
+        for mode in crate::workbench::terminal_command::PERMISSION_MODES {
+            let sent = crate::workbench::terminal_command::claude_control_permission_mode(
+                mode,
+                mode == "bypass",
+            )
+            .unwrap();
+            assert_eq!(
+                crate::hooks::WATCHED_MODES.contains(&sent),
+                SSH_MODES.contains(&mode),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
     fn only_a_uuid_thread_key_names_an_owner() {
         let key = "0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b";
         let mut req = request("ask", false);
@@ -1405,127 +1524,6 @@ mod tests {
             .unwrap()
             .iter()
             .any(|a| a == ALLOW_BYPASS_SWITCH));
-    }
-
-    #[test]
-    fn a_local_chat_gets_the_collision_guard_and_a_remote_one_or_a_race_does_not() {
-        let hook = HookInjection::Inject("/opt/Waylode App/waylode-hook".into());
-        let guarded = |request: &StartRequest, hook: &HookInjection| {
-            with_collision_guard(request, claude_args(request).unwrap(), hook).unwrap()
-        };
-        let settings = |args: &[String]| {
-            args.iter()
-                .position(|arg| arg == "--settings")
-                .map(|at| args[at + 1].clone())
-        };
-        let (args, notice) = guarded(&request("edit", false), &hook);
-        let passed = settings(&args).expect("a local chat has settings");
-        assert!(passed.contains("collision-guard"), "{passed}");
-        assert!(passed.contains(crate::hooks::CHAT_THREAD), "{passed}");
-        assert_eq!(notice, None);
-
-        let mut remote = request("edit", false);
-        remote.host = Some("devbox".into());
-        let mut candidate = request("preapproved", false);
-        candidate.one_of_many = true;
-        for other in [remote, candidate] {
-            let (args, notice) = guarded(&other, &hook);
-            assert_eq!(settings(&args), None);
-            assert_eq!(notice, None);
-        }
-
-        let missing = HookInjection::BinaryMissing("waylode-hook is not at /x".into());
-        let (args, notice) = guarded(&request("edit", false), &missing);
-        assert_eq!(settings(&args), None);
-        assert!(notice.unwrap().contains("waylode-hook is not at /x"));
-    }
-
-    /// The start itself, not only the arguments it is built from: what the
-    /// agent's process is given, and what the thread says without the hook.
-    #[cfg(unix)]
-    #[test]
-    fn starting_a_chat_hands_the_agent_the_collision_guard_or_says_it_has_none() {
-        use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
-        use std::os::unix::fs::PermissionsExt as _;
-        let serial = crate::test_support::env::env_serial();
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let executable = |name: &str, body: String| {
-            let path = root.join(name);
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
-        };
-        let hook = executable("waylode-hook", "#!/bin/sh\n".into());
-        let given = root.join("given");
-        let agent = executable(
-            "agent",
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.part'\nmv '{0}.part' '{0}'\nsleep 20\n",
-                given.display()
-            ),
-        );
-        let native = IsolationPolicy {
-            posture: IsolationPosture::Native,
-            ..IsolationPolicy::default()
-        };
-        for (at, hook_path) in [hook, root.join("absent")].into_iter().enumerate() {
-            let repo = root.join(format!("repo-{at}"));
-            std::fs::create_dir_all(&repo).unwrap();
-            let _env = crate::test_support::env::bind_env(&serial)
-                .set("WAYLODE_CONFIG_DIR", root.join("config"))
-                .set("WAYLODE_HOOK_PATH", &hook_path);
-            crate::test_support::git_in(&repo, &["init", "-q"]);
-            crate::test_support::trust_repo(&repo);
-            let mut start = request("auto_review", false);
-            start.repo_path = Some(repo.to_string_lossy().into_owned());
-            let state = MaviState::default();
-            let summary = state
-                .start_with_options(
-                    start,
-                    Arc::new(|_, _| {}),
-                    Some(agent.to_string_lossy().into_owned()),
-                    Some(&native),
-                )
-                .unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            while !given.exists() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let args = std::fs::read_to_string(&given).expect("the agent started");
-            std::fs::remove_file(&given).unwrap();
-            let (entries, _) = state.get(&summary.id).unwrap().replay(0);
-            state.stop_session(&summary.id);
-            let warned = entries.iter().any(|entry| {
-                entry.line.contains("mavi_notice") && entry.line.contains("are not checked")
-            });
-            let present = at == 0;
-            assert_eq!(
-                args.contains("collision-guard chat-thread"),
-                present,
-                "{args}"
-            );
-            assert_eq!(warned, !present);
-        }
-    }
-
-    /// Both lists say in which modes a person approves the agent's steps. A
-    /// mode in one and not the other would ask nobody, or refuse someone who
-    /// is there to answer.
-    #[test]
-    fn a_chat_mode_is_watched_exactly_when_a_remote_thread_may_use_it() {
-        for mode in crate::workbench::terminal_command::PERMISSION_MODES {
-            let sent = crate::workbench::terminal_command::claude_control_permission_mode(
-                mode,
-                mode == "bypass",
-            )
-            .unwrap();
-            assert_eq!(
-                crate::hooks::WATCHED_MODES.contains(&sent),
-                SSH_MODES.contains(&mode),
-                "{mode}"
-            );
-        }
     }
 
     #[test]

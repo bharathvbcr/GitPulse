@@ -13,12 +13,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
-- **Mavi threads check for other agents' work before they edit a file.** A local
-  Claude thread now runs the collision guard that agent terminals have. When
-  another worktree holds the file, a thread that asks for approvals asks you. One
-  that runs without them, Bypass included, refuses the edit and tells the agent
-  who holds the file. SSH, Codex and ACP threads, races and campaigns are not
-  covered.
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →
   Browser → Only open local addresses** brings the old limit back, on every plan.
@@ -51,6 +45,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   program or key. A program that changes, such as after `brew upgrade`, has to be
   confirmed again. With signing on, a session that cannot sign says so in its first
   line, and a commit that needs a signature fails there.
+- **Mavi threads check for other agents' work before they edit a file.** A local
+  Claude thread now runs the collision guard that agent terminals have. When
+  another worktree holds the file, a thread that asks for approvals asks you. One
+  that runs without them, Bypass included, refuses the edit and tells the agent
+  who holds the file. SSH, Codex and ACP threads, races and campaigns are not
+  covered.
 - Stash only the staged changes: the Stash form has an "Only staged changes"
   option that saves what is staged and leaves other changes in place. It is
   refused for a file that has both staged and unstaged changes, and while a
