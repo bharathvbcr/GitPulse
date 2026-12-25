@@ -1025,15 +1025,22 @@
   // The accent is the second input to that palette: the graph reads
   // `--accent-color` for its selection ring, and an accent change writes
   // `--c-accent` without touching the theme class. Listed here so picking a
-  // new accent repaints the graph instead of leaving one blue ring behind.
+  // new accent repaints the graph instead of leaving one blue ring behind. A
+  // custom accent or theme rewrites the same tokens, also without a flip.
   //
   // Read through a strictly-equal derived: interfaceStore publishes a fresh
   // object for every preference write, and `$interfaceStore.accent` here would
   // throw away every cached graph tile on a dock resize or a surface switch.
   const graphAccent = $derived($interfaceStore.accent);
+  const graphCustomAccent = $derived($interfaceStore.customAccent);
+  const graphCustomTheme = $derived($interfaceStore.customTheme);
+  const graphCustomThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);
   $effect(() => {
     $themeStore;
     graphAccent;
+    graphCustomAccent;
+    graphCustomTheme;
+    graphCustomThemeByAppearance;
     cachedTheme = null;
     gutterRect = null;
     rootRect = null;

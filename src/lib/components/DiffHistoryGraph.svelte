@@ -440,10 +440,18 @@
     schedulePaint();
   });
 
+  // A custom accent or theme rewrites the tokens the cached palette was read
+  // from without flipping light/dark, so each drops it (see CommitTable).
   const accent = $derived($interfaceStore.accent);
+  const customAccent = $derived($interfaceStore.customAccent);
+  const customTheme = $derived($interfaceStore.customTheme);
+  const customThemeByAppearance = $derived($interfaceStore.customThemeByAppearance);
   $effect(() => {
     $themeStore;
     accent;
+    customAccent;
+    customTheme;
+    customThemeByAppearance;
     cachedTheme = null;
     graphCache.invalidate();
     schedulePaint();

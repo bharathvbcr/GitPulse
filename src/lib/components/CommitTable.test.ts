@@ -160,6 +160,27 @@ describe("CommitTable palette invalidation", () => {
     expect(effect).toContain("graphCache.invalidate();");
     expect(effect).not.toContain("$interfaceStore");
   });
+
+  it("repaints both commit graphs when a custom accent or theme changes", () => {
+    // Switching between two dark themes rewrites the tokens the palette was
+    // read from without touching the theme class or the accent id.
+    const rail = readFileSync(new URL("./DiffHistoryGraph.svelte", import.meta.url), "utf8");
+    for (const [file, text, prefix] of [
+      ["CommitTable", source, "graphC"],
+      ["DiffHistoryGraph", rail, "c"],
+    ] as const) {
+      const marker = text.indexOf(`    ${prefix}ustomTheme;\n`);
+      expect(marker, file).toBeGreaterThan(-1);
+      const effect = text.slice(text.lastIndexOf("$effect(() => {", marker), text.indexOf("\n  });\n", marker));
+      expect(effect, file).toContain("cachedTheme = null;");
+      expect(effect, file).not.toContain("$interfaceStore");
+      for (const field of ["customAccent", "customTheme", "customThemeByAppearance"]) {
+        const name = `${prefix}${field.slice(1)}`;
+        expect(text, file).toContain(`const ${name} = $derived($interfaceStore.${field});`);
+        expect(effect, file).toContain(`    ${name};\n`);
+      }
+    }
+  });
 });
 
 describe("CommitTable failed and loading reloads", () => {
