@@ -5060,11 +5060,15 @@ pub fn save_confirmed_from(
         return Err("Automatic restacking was not turned on: the change was not confirmed".into());
     }
     save_with(config, |path, next| {
-        if let (Some(base), Ok(own)) = (base, read_disk(path)) {
-            policy_locks::ActiveLocks::keep_unedited(next, base, &own);
+        let own = read_disk(path);
+        if let Some(base) = base {
+            // Without the person's file, a value a policy enforced when `base`
+            // was read cannot be told from their own.
+            let own = own.as_ref().map_err(Clone::clone)?;
+            policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
-        next.browser =
-            read_disk(path).map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
+        next.browser = own.map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
+        Ok(())
     })
 }
 
@@ -5158,14 +5162,14 @@ pub fn update<T>(edit: impl FnOnce(&mut ToolConfig) -> Result<T, String>) -> Res
 
 /// Replaces the whole config under the same locks as [`update`].
 pub fn save(config: &ToolConfig) -> Result<PathBuf, String> {
-    save_with(config, |_, _| {})
+    save_with(config, |_, _| Ok(()))
 }
 
 /// [`save`], after `prepare` has adjusted the copy to write from what is on
-/// disk at that moment.
+/// disk at that moment. `prepare` failing writes nothing.
 fn save_with(
     config: &ToolConfig,
-    prepare: impl FnOnce(&Path, &mut ToolConfig),
+    prepare: impl FnOnce(&Path, &mut ToolConfig) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let path = config_path()?;
     if let Some(parent) = path.parent() {
@@ -5177,7 +5181,7 @@ fn save_with(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _cross_process = FileLock::acquire(&path)?;
     let mut next = config.clone();
-    prepare(&path, &mut next);
+    prepare(&path, &mut next)?;
     // A whole config is sent back by a page that may have read it before the
     // policy changed, so its locked settings are put back rather than refused.
     let locks = policy_locks::active();

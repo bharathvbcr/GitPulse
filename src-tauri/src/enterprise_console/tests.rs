@@ -7,7 +7,7 @@ use std::io::{Read as _, Write as _};
 const PORT: u16 = 4000;
 
 fn console(audit: Option<AuditSource>) -> Console {
-    Console::new(PORT, IDLE, audit)
+    Console::new(PORT, IDLE, audit, true)
 }
 
 fn request(method: &str, path: &str, token: Option<&str>, body: &str) -> Request {
@@ -20,6 +20,7 @@ fn request(method: &str, path: &str, token: Option<&str>, body: &str) -> Request
         path: path.into(),
         headers,
         body: body.as_bytes().to_vec(),
+        other_account: false,
     }
 }
 
@@ -59,6 +60,22 @@ fn a_code_opens_one_session_and_only_its_token_is_admitted() {
     assert_eq!(state(Some(&code)), 401, "a code is not a token");
     assert_eq!(state(Some("")), 401);
     assert_eq!(state(None), 401);
+}
+
+#[test]
+fn another_account_cannot_use_a_code_or_use_it_up() {
+    let console = console(None);
+    let code = code(&console);
+    let mut asked = request(
+        "POST",
+        "/api/session",
+        None,
+        &json!({ "code": code }).to_string(),
+    );
+    asked.other_account = true;
+    assert_eq!(console.answer(&asked).status, 403);
+    asked.other_account = false;
+    assert_eq!(console.answer(&asked).status, 200);
 }
 
 #[test]
@@ -144,6 +161,13 @@ fn it_offers_only_values_a_policy_accepts_and_checks_what_comes_back() {
     }
     assert!(check("{").get("error").unwrap().is_string());
     assert_eq!(check(r#"{"nope":1}"#)["ok"], false);
+    // As the reader has it, so it can be compared with the policy in force.
+    let read = check(r#"{"custom_update_base_url":"https://u.example.com"}"#);
+    assert_eq!(
+        read["policy"]["custom_update_base_url"],
+        "https://u.example.com/"
+    );
+    assert_eq!(read["policy"]["schema_version"], 1);
 }
 
 #[test]
@@ -180,7 +204,7 @@ fn exchange(port: u16, bytes: &[u8]) -> String {
 
 #[test]
 fn it_answers_over_a_socket_and_stops_when_unused() {
-    let (listener, console) = bind(Duration::from_secs(3), None).unwrap();
+    let (listener, console) = bind(Duration::from_secs(8), None, true).unwrap();
     let port = console.port;
     let served = console.clone();
     let server = std::thread::spawn(move || run(listener, served));
@@ -221,6 +245,20 @@ fn it_answers_over_a_socket_and_stops_when_unused() {
             "{bad:?}: {answer}"
         );
     }
+
+    // Connections that say nothing give their places back before long.
+    let silent: Vec<_> = (0..MAX_CONNECTIONS)
+        .map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    let asked = Instant::now();
+    console.access().last_used = asked; // keeps it from stopping meanwhile
+    let page = exchange(
+        port,
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+    );
+    assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+    assert!(asked.elapsed() < READ_TIMEOUT * 2, "{:?}", asked.elapsed());
+    drop(silent);
 
     server.join().unwrap().unwrap();
     assert_eq!(

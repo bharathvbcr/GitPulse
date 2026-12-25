@@ -14,14 +14,18 @@
 //!   someone opens it, and stops after [`IDLE`] without a request.
 //! - The address carries a code that works once and expires after [`CODE_TTL`].
 //!   The page trades it for a token it sends in a header: there is no cookie for
-//!   another site to ride on, and a code read from a process list is already used.
+//!   another site to ride on.
+//! - Launching a browser can show the address to other accounts in the process
+//!   list until the page has used the code. On macOS it is opened without a
+//!   command line, on Windows they cannot read one, and on Linux a code is
+//!   refused from a client of another account.
 //! - A `Host` other than its own address is refused, which stops a website that
 //!   points its own name at this machine.
 
 use crate::engine::campaign_formal::ct_eq_32;
 use crate::enterprise_policy::{
     check_policy, load_enterprise_policy, locks::LOCKABLE, parse_policy, EnterprisePolicy,
-    PINNABLE_CHANNELS,
+    PolicyCheck, PINNABLE_CHANNELS,
 };
 use crate::enterprise_status::{current, EnterprisePolicyStatus};
 use crate::isolation::effective::IsolationAudit;
@@ -36,10 +40,12 @@ use tokio::net::{TcpListener, TcpStream};
 
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const CODE_TTL: Duration = Duration::from_secs(120);
-/// For one whole request and its answer. Reading the logs can wait on the
-/// terminal host.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_CONNECTIONS: usize = 16;
+/// For a request to arrive whole. Short, so connections that say nothing do
+/// not keep a browser waiting for a place.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// For the answer. Reading the logs can wait on the terminal host.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONNECTIONS: usize = 64;
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// As long as an installed policy may be.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -86,15 +92,19 @@ struct Console {
     idle: Duration,
     /// `None` where the process holds no sessions, so its logs would be empty.
     audit: Option<AuditSource>,
+    /// Whether the address goes to a program on its command line, rather than
+    /// to the person's terminal.
+    launched: bool,
     access: Mutex<Access>,
 }
 
 impl Console {
-    fn new(port: u16, idle: Duration, audit: Option<AuditSource>) -> Self {
+    fn new(port: u16, idle: Duration, audit: Option<AuditSource>, launched: bool) -> Self {
         Self {
             port,
             idle,
             audit,
+            launched,
             access: Mutex::new(Access {
                 codes: Vec::new(),
                 tokens: Vec::new(),
@@ -190,6 +200,9 @@ impl Console {
                 return Response::text("text/javascript; charset=utf-8", SCRIPT)
             }
             ("GET", "/console.css") => return Response::text("text/css; charset=utf-8", STYLE),
+            ("POST", "/api/session") if request.other_account => {
+                return Response::error(403, "this address was opened for another account")
+            }
             ("POST", "/api/session") => return self.open_session(&request.body),
             _ => {}
         }
@@ -202,7 +215,13 @@ impl Console {
         match (method, request.path.as_str()) {
             ("GET", "/api/state") => Response::json(&self.state()),
             ("POST", "/api/check") => match std::str::from_utf8(&request.body) {
-                Ok(text) => Response::json(&check_policy(parse_policy(text))),
+                Ok(text) => {
+                    let parsed = parse_policy(text);
+                    Response::json(&ConsoleCheck {
+                        policy: parsed.as_ref().ok().cloned(),
+                        check: check_policy(parsed),
+                    })
+                }
                 Err(_) => Response::error(400, "the policy is not UTF-8 text"),
             },
             ("GET", "/api/audit") => match &self.audit {
@@ -266,6 +285,14 @@ struct ConsoleSetting {
 }
 
 #[derive(Serialize)]
+struct ConsoleCheck {
+    #[serde(flatten)]
+    check: PolicyCheck,
+    /// The policy as it would be read, to compare with the one in force.
+    policy: Option<EnterprisePolicy>,
+}
+
+#[derive(Serialize)]
 struct ConsoleState {
     version: &'static str,
     install_path: Option<String>,
@@ -286,6 +313,8 @@ struct Request {
     /// Names in lower case.
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// It came from another account, and only this one was given the address.
+    other_account: bool,
 }
 
 impl Request {
@@ -313,7 +342,7 @@ impl Request {
             method: method.to_owned(),
             path: path.to_owned(),
             headers,
-            body: Vec::new(),
+            ..Self::default()
         })
     }
 }
@@ -426,20 +455,29 @@ async fn read_request(stream: &mut TcpStream) -> std::io::Result<Result<Request,
     Ok(Ok(request))
 }
 
-async fn connection(mut stream: TcpStream, console: Arc<Console>) {
+async fn connection(mut stream: TcpStream, client: SocketAddr, console: Arc<Console>) {
+    // A browser that went away, or never finished asking, needs no answer.
+    let Ok(Ok(request)) = tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await
+    else {
+        return;
+    };
     let exchange = async {
-        let response = match read_request(&mut stream).await? {
+        let response = match request {
             // Files are read and the terminal host is asked, so off this thread.
-            Ok(request) => tokio::task::spawn_blocking(move || console.answer(&request))
-                .await
-                .unwrap_or_else(|_| Response::error(500, "the console failed on this request")),
+            Ok(mut request) => tokio::task::spawn_blocking(move || {
+                request.other_account = console.launched
+                    && request.path == "/api/session"
+                    && crate::listeners::client_is_ours(client, console.port) == Some(false);
+                console.answer(&request)
+            })
+            .await
+            .unwrap_or_else(|_| Response::error(500, "the console failed on this request")),
             Err(refusal) => refusal,
         };
         stream.write_all(&response.into_bytes()).await?;
         stream.shutdown().await
     };
-    // A browser that went away, or never finished asking, needs no answer.
-    let _ = tokio::time::timeout(REQUEST_TIMEOUT, exchange).await;
+    let _ = tokio::time::timeout(ANSWER_TIMEOUT, exchange).await;
 }
 
 async fn serve(listener: TcpListener, console: Arc<Console>) {
@@ -447,8 +485,8 @@ async fn serve(listener: TcpListener, console: Arc<Console>) {
     loop {
         tokio::select! {
             accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => match accepted {
-                Ok((stream, _)) => {
-                    connections.spawn(connection(stream, console.clone()));
+                Ok((stream, client)) => {
+                    connections.spawn(connection(stream, client, console.clone()));
                 }
                 Err(error) => {
                     log::warn!(target: "enterprise_console", "could not accept a connection: {error}");
@@ -469,11 +507,15 @@ async fn serve(listener: TcpListener, console: Arc<Console>) {
 fn bind(
     idle: Duration,
     audit: Option<AuditSource>,
+    launched: bool,
 ) -> std::io::Result<(std::net::TcpListener, Arc<Console>)> {
     let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
-    Ok((listener, Arc::new(Console::new(port, idle, audit))))
+    Ok((
+        listener,
+        Arc::new(Console::new(port, idle, audit, launched)),
+    ))
 }
 
 /// Serves on this thread until nobody has used it for its idle time.
@@ -498,7 +540,7 @@ pub fn open(audit: Option<AuditSource>) -> Result<String, String> {
         }
     }
     let failed = |error: std::io::Error| format!("Could not start the console: {error}");
-    let (listener, console) = bind(IDLE, audit).map_err(failed)?;
+    let (listener, console) = bind(IDLE, audit, true).map_err(failed)?;
     let address = console
         .address()?
         .ok_or("Could not start the console: it stopped at once")?;
@@ -525,7 +567,7 @@ pub fn open(audit: Option<AuditSource>) -> Result<String, String> {
 /// `wl policy console`: serves on this thread, and hands the address to `show`.
 pub fn serve_here(show: impl FnOnce(&str)) -> Result<(), String> {
     let failed = |error: std::io::Error| format!("Could not start the console: {error}");
-    let (listener, console) = bind(IDLE, None).map_err(failed)?;
+    let (listener, console) = bind(IDLE, None, false).map_err(failed)?;
     if let Some(address) = console.address()? {
         show(&address);
     }

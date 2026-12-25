@@ -16,6 +16,11 @@ let policy = {};
 /** Whether the person changed it since it was opened, cleared or downloaded. */
 let edited = false;
 let audit = null;
+/** The edited policy as Waylode reads it, once checked; null while it would be rejected. */
+let checked = null;
+/** The name the file is downloaded under. New after each edit: a browser renames
+ *  a second "policy.json", and the commands would install the first. */
+let fileName = "policy.json";
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -130,12 +135,15 @@ async function loadState() {
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const own = (object, key) => (isObject(object) && Object.hasOwn(object, key) ? object[key] : undefined);
 
+/** A lock in its block, or under its whole name ("mcp.terminal"), which counts too. */
 function getLock(path) {
-  return path.split(".").reduce(own, policy.locked_tool_config);
+  const nested = path.split(".").reduce(own, policy.locked_tool_config);
+  return nested === undefined ? own(policy.locked_tool_config, path) : nested;
 }
 
 function setLock(path, value) {
   const locks = isObject(policy.locked_tool_config) ? policy.locked_tool_config : {};
+  delete locks[path];
   const [first, second] = path.split(".");
   if (second === undefined) {
     if (value === undefined) delete locks[first];
@@ -209,20 +217,23 @@ function renderForm() {
 
 const policyText = () => `${JSON.stringify(policy, null, 2)}\n`;
 
-/** Every leaf of a policy by its path. */
-function leaves(value, path = "", out = new Map()) {
-  if (isObject(value)) for (const [key, child] of Object.entries(value)) leaves(child, path ? `${path}.${key}` : key, out);
-  else out.set(path, JSON.stringify(value));
+/** Every leaf of a policy by its path, which is a JSON list since a key can hold a dot. */
+function leaves(value, path = [], out = new Map()) {
+  if (isObject(value) && (Object.keys(value).length || !path.length)) {
+    for (const [key, child] of Object.entries(value)) leaves(child, [...path, key], out);
+  } else out.set(JSON.stringify(path), JSON.stringify(value));
   return out;
 }
 
+const pathName = (path) => JSON.parse(path).map((key) => (key.includes(".") ? JSON.stringify(key) : key)).join(".");
+
 function renderChanges() {
-  if (!state.policy) return $("changes").replaceChildren();
+  if (!state.policy || !checked) return $("changes").replaceChildren();
   const before = leaves(state.policy);
-  const after = leaves(policy);
+  const after = leaves(checked);
   const lines = [...new Set([...before.keys(), ...after.keys()])]
     .filter((path) => before.get(path) !== after.get(path))
-    .map((path) => `${path}: ${before.get(path) ?? "not set"} → ${after.get(path) ?? "not set"}`);
+    .map((path) => `${pathName(path)}: ${before.get(path) ?? "not set"} → ${after.get(path) ?? "not set"}`);
   $("changes").replaceChildren(el("div", {},
     el("strong", { textContent: lines.length ? "Changes from the installed policy" : "Same as the installed policy" }),
     lines.length ? list(lines) : null));
@@ -234,7 +245,8 @@ let checkTimer = 0;
 function changed(byPerson = true) {
   if (byPerson) edited = true;
   $("json").textContent = policyText();
-  renderChanges();
+  fileName = `policy-${new Date().toISOString().replace(/\D/g, "")}.json`;
+  renderInstall();
   $("download").disabled = true;
   const run = ++checkRun;
   clearTimeout(checkTimer);
@@ -244,10 +256,14 @@ function changed(byPerson = true) {
       answer = await api("/api/check", policyText());
     } catch (error) {
       if (run !== checkRun) return;
+      checked = null;
+      renderChanges();
       return $("check").replaceChildren(el("div", { className: "danger-edge" },
         el("strong", { className: "danger", textContent: "Could not check this policy" }), el("p", { textContent: error.message })));
     }
     if (run !== checkRun) return; // a newer edit is being checked
+    checked = answer.policy;
+    renderChanges();
     const [tone, title] = answer.error
       ? ["danger", "This policy would be rejected"]
       : answer.problems.length ? ["warn", "Part of this policy would not be in force"] : ["ok", "Valid: all of it would be in force"];
@@ -297,7 +313,7 @@ function renderInstall() {
   const folders = (state.macos ? [parent, folder] : [folder]).map(quoted).join(" ");
   $("commands").textContent = [
     `sudo install -d -m 755 -o root -g ${group} ${folders}`,
-    `sudo install -m 644 -o root -g ${group} policy.json ${quoted(path)}`,
+    `sudo install -m 644 -o root -g ${group} ${fileName} ${quoted(path)}`,
     "wl policy status",
   ].join("\n");
 }
@@ -327,7 +343,8 @@ function renderActivity() {
   const log = LOGS[$("log").value];
   const all = audit?.[$("log").value] ?? [];
   const entries = shownEntries();
-  $("activity-count").textContent = audit ? `Showing ${entries.length} of ${all.length} recent entries, newest first.` : "";
+  // Without logs, the line keeps saying why.
+  if (audit) $("activity-count").textContent = `Showing ${entries.length} of ${all.length} recent entries, newest first.`;
   $("export-csv").disabled = $("export-json").disabled = entries.length === 0;
   $("activity-body").replaceChildren(...(entries.length ? [table(Object.keys(log.columns), entries.map((entry) =>
     Object.values(log.columns).map((key) => {
@@ -348,9 +365,9 @@ async function loadActivity() {
     audit = await api("/api/audit");
     renderActivity();
   } catch (error) {
-    audit = null;
+    // What was read before stays: the process that held it may be gone.
     renderActivity();
-    $("activity-count").textContent = `Could not read the logs: ${error.message}`;
+    $("activity-count").textContent = `Could not read the logs: ${error.message}${audit ? " The entries below are from the last time they were read." : ""}`;
   }
 }
 
@@ -414,15 +431,16 @@ async function copy(button, text) {
 $("form").addEventListener("submit", (event) => event.preventDefault());
 $("start-new").addEventListener("click", () => { if (mayDiscard()) edit({ schema_version: 1 }); });
 $("start-installed").addEventListener("click", () => { if (mayDiscard()) edit(structuredClone(state.policy)); });
-$("start-file").addEventListener("click", () => { if (mayDiscard()) $("file").click(); });
+$("start-file").addEventListener("click", () => $("file").click());
 $("file").addEventListener("change", () => {
   const [file] = $("file").files;
-  if (file) void openFile(file);
+  // Asked here: a browser opens the chooser only straight from the click.
+  if (file && mayDiscard()) void openFile(file);
   $("file").value = "";
 });
 $("copy-json").addEventListener("click", () => void copy($("copy-json"), policyText()));
 $("copy-install").addEventListener("click", () => void copy($("copy-install"), $("commands").textContent));
-$("download").addEventListener("click", () => { save("policy.json", "application/json", policyText()); edited = false; });
+$("download").addEventListener("click", () => { save(fileName, "application/json", policyText()); edited = false; });
 $("activity-refresh").addEventListener("click", () => void loadActivity());
 for (const id of ["log", "outcome"]) $(id).addEventListener("change", renderActivity);
 $("filter").addEventListener("input", renderActivity);
@@ -444,7 +462,6 @@ addEventListener("beforeunload", (event) => { if (edited) event.preventDefault()
   try {
     await signIn();
     await loadState();
-    renderInstall();
     edit(state.policy ? structuredClone(state.policy) : { schema_version: 1 });
     const open = tabs.find((tab) => tab.getAttribute("aria-selected") === "true");
     if (open.id === "tab-activity") void loadActivity();

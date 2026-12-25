@@ -307,6 +307,22 @@ fn a_lock_lifted_before_a_whole_config_save_leaves_the_persons_value() {
     });
 }
 
+/// A copy a page read under a lock is not saved over a file that cannot be read:
+/// nothing would tell the policy's values in it from the person's own.
+#[test]
+fn a_whole_config_with_a_base_is_not_saved_over_a_file_that_cannot_be_read() {
+    with_file(r#"{"version":1,"shared_checkout_guard":"off"}"#, |path| {
+        let base = with_policy(&policy(json!({"shared_checkout_guard":"enforce"})), || {
+            config::load().unwrap()
+        });
+        let mut next = base.clone();
+        next.onboarding.dismissed = true;
+        std::fs::write(path, "{ broken").unwrap();
+        config::save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap_err();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{ broken");
+    });
+}
+
 /// With a rejected policy the locks are unknown: what the policy could lock
 /// stays as it is, and the rest can still be changed.
 #[test]
@@ -337,4 +353,21 @@ fn entries_that_cannot_be_enforced_are_problems_not_locks() {
     assert_eq!(locks.len(), 1);
     assert_eq!(locks[0].0.path, "commit_trailers.assisted_by");
     assert_eq!(problems.len(), 5, "{problems:?}");
+}
+
+#[test]
+fn a_setting_locked_twice_is_reported_and_locked_once() {
+    let PolicyLoadOutcome::Loaded { policy, .. } =
+        policy(json!({"mcp":{"terminal":true},"mcp.terminal":false,"browser.local_only":true}))
+    else {
+        unreachable!()
+    };
+    let (locks, problems) = locks_of(&policy);
+    assert_eq!(
+        locks.iter().map(|(l, _)| l.path).collect::<Vec<_>>().len(),
+        2,
+        "a flat key alone is a lock"
+    );
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("mcp.terminal"), "{problems:?}");
 }

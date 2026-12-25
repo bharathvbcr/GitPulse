@@ -414,7 +414,7 @@ impl ActiveLocks {
 
 /// The enforceable locks of `policy`, and why each other entry is not one.
 pub fn locks_of(policy: &EnterprisePolicy) -> (Vec<(&'static Lockable, Value)>, Vec<String>) {
-    let mut locks = Vec::new();
+    let mut locks: Vec<(&'static Lockable, Value)> = Vec::new();
     let mut problems = Vec::new();
     let mut take = |path: &str, value: &Value| match LOCKABLE
         .iter()
@@ -422,6 +422,10 @@ pub fn locks_of(policy: &EnterprisePolicy) -> (Vec<(&'static Lockable, Value)>, 
     {
         None => problems.push(format!(
             "locked_tool_config: \"{path}\" is not a setting that can be locked"
+        )),
+        // Once in its block and once as "block.key".
+        Some(_) if locks.iter().any(|(taken, _)| taken.path == path) => problems.push(format!(
+            "locked_tool_config: \"{path}\" is there twice, and only the first is in force"
         )),
         Some(lockable) => match (lockable.validate)(value) {
             Ok(()) => {

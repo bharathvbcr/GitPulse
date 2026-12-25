@@ -1094,6 +1094,10 @@ page. Nothing listens until someone opens it.
   a policy it is sent, and the isolation logs.
 - The address holds a random code after `#`. It works once and for two minutes; the page
   trades it for a random token it sends in a header. There are no cookies.
+- Launching a browser can put the address on a command line, which other accounts on a
+  Linux machine can read. There, a code opened from the app is refused from a client of
+  another account (`/proc/net/tcp`; not checked if that cannot be read). On macOS the app
+  opens the address without a command line.
 - A `Host` header other than its own address is refused (DNS rebinding), and so is an
   `Origin` of another site.
 - The page loads only its own files (`default-src 'none'`), cannot be framed, and shows
