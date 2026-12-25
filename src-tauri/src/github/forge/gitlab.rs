@@ -8,9 +8,9 @@
 
 use super::{
     configured_self_hosted_gitlab_hosts, forge_http_request, is_trusted_gitlab_host,
-    lookup_forge_token, validate_https_api_base, ForgeHttpResponse, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgePullRequestPage,
-    ForgeRepoRef,
+    is_valid_forge_authority, is_valid_forge_segment, lookup_forge_token, validate_forge_note_body,
+    validate_https_api_base, ForgeHttpResponse, ForgeIssue, ForgeKind, ForgeNoteReceipt,
+    ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgePullRequestPage, ForgeRepoRef,
 };
 use crate::github::{PrState, PR_PAGE_MAX_SIZE};
 use crate::ipc_error::CommandError;
@@ -49,6 +49,20 @@ impl GitLabProvider {
 
     /// Builds an SSRF-validated GitLab REST v4 URL for a project endpoint.
     pub fn project_endpoint(repo: &ForgeRepoRef, suffix: &str) -> Result<Url, CommandError> {
+        // The host and path can be typed by hand or come from the webview, and
+        // the token goes wherever this URL points.
+        if !is_valid_forge_authority(&repo.host) {
+            return Err(CommandError::from(format!(
+                "Invalid GitLab host {:?}",
+                repo.host
+            )));
+        }
+        if !repo.full_path.split('/').all(is_valid_forge_segment) {
+            return Err(CommandError::from(format!(
+                "Invalid GitLab project path {:?}",
+                repo.full_path
+            )));
+        }
         let encoded = Self::encode_project_path(&repo.full_path);
         let raw = format!("https://{}/api/v4/projects/{encoded}/{suffix}", repo.host);
         validate_https_api_base(&raw)
@@ -154,10 +168,8 @@ impl ForgeProvider for GitLabProvider {
         mr_iid: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError> {
+        validate_forge_note_body(body)?;
         let trimmed = body.trim();
-        if trimmed.is_empty() {
-            return Err(CommandError::from("GitLab note body cannot be empty"));
-        }
         let token = Self::auth_token(&repo.host).ok_or_else(|| {
             CommandError::from(format!(
                 "Posting a GitLab note to {} requires a token in Keychain or GITLAB_TOKEN",

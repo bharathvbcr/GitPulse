@@ -3,6 +3,7 @@
 
 import { invoke } from "../ipc/invoke";
 import type { GitHubContext } from "../github/types";
+import { harnessStore, type Guarded } from "../stores/harnessStore";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -72,16 +73,24 @@ export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
 }
 
-export function postForgeNote(
+/**
+ * Posts a note on `repo`, judged by the policy of the open repository at
+ * `repoPath`. Records the gate verdict once; callers must not record it again.
+ */
+export async function postForgeNote(
+  repoPath: string,
   repo: ForgeRepoRef,
   prNumber: number,
   body: string,
 ): Promise<ForgeNoteReceipt> {
-  return invoke<ForgeNoteReceipt>("cmd_forge_post_note", {
+  const result = await invoke<Guarded<ForgeNoteReceipt>>("cmd_forge_post_note", {
+    repoPath,
     repo,
     prNumber,
     body,
   });
+  harnessStore.recordVerdict(result.policy, repoPath);
+  return result.output;
 }
 
 export function importLinearIssues(

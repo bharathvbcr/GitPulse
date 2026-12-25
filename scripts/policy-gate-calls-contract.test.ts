@@ -79,6 +79,9 @@ const LIST: Record<string, Row[]> = {
     ["cmd_revert", "guard", 1, "own", "git revert."],
     ["cmd_reset", "guard", 1, "own", "git reset in the mode the person chose."],
   ],
+  "commands/intel.rs": [
+    ["cmd_forge_post_note", "guard", 1, "either-way", "A note sent over HTTPS, named as a forge CLI's line; not git."],
+  ],
   "commands/knowledge.rs": [
     ["guard_move", "guard", 1, "own", "git mv."],
   ],

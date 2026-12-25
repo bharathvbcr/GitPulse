@@ -148,11 +148,16 @@
     event.preventDefault();
     const ref = currentForgeRef();
     if (!ref || selectedPrNumber === null || !noteBody.trim()) return;
+    const repoPath = $currentRepoPath;
+    if (!repoPath) {
+      error = "Open a repository before posting a note. Its policy decides whether the note may be sent.";
+      return;
+    }
     busy = true;
     error = null;
     notice = null;
     try {
-      const receipt = await postForgeNote(ref, selectedPrNumber, noteBody.trim());
+      const receipt = await postForgeNote(repoPath, ref, selectedPrNumber, noteBody.trim());
       lastReceipt = receipt;
       noteBody = "";
       notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${selectedPrNumber}.`;

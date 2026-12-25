@@ -10,6 +10,7 @@
 //!   SHA-256 `payload_digest`, and `idempotency_key` matching `dc-store/src/workbench/queue_outbox.sql`.
 
 use super::{forge_http_request, lookup_forge_token, validate_https_api_base};
+use crate::github::{sanitize_gh_body, sanitize_gh_title};
 use crate::ipc_error::CommandError;
 use base64::Engine;
 use http::Method;
@@ -92,9 +93,29 @@ pub struct WorkbenchImportedTask {
     pub outbox_seed: WorkbenchOutboxSeed,
 }
 
+/// The issue with the text a tracker sent made safe to show, by the rules inbound
+/// GitHub issues get, and a link kept only when it is a plain public https one.
+fn displayable(issue: &TrackerIssue) -> TrackerIssue {
+    TrackerIssue {
+        key: sanitize_gh_title(&issue.key),
+        title: sanitize_gh_title(&issue.title),
+        description: sanitize_gh_body(&issue.description),
+        labels: issue
+            .labels
+            .iter()
+            .map(|label| sanitize_gh_title(label))
+            .collect(),
+        url: validate_https_api_base(&issue.url)
+            .map(|url| url.to_string())
+            .unwrap_or_default(),
+        ..issue.clone()
+    }
+}
+
 /// Maps a normalized [`TrackerIssue`] into a [`WorkbenchImportedTask`] with a schema-17
 /// `work_outbox` seed.
 pub fn map_tracker_issue_to_workbench_task(issue: &TrackerIssue) -> WorkbenchImportedTask {
+    let issue = &displayable(issue);
     let status = map_tracker_status(&issue.status_raw).to_string();
     let priority = map_tracker_priority(&issue.priority_raw).to_string();
     let mut labels = issue.labels.clone();
@@ -546,6 +567,37 @@ fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_text_and_unsafe_links_do_not_reach_the_task_board() {
+        let issue = TrackerIssue {
+            tracker: TrackerKind::Linear,
+            external_id: "raw-1".to_string(),
+            key: "RAW-1\u{202E}".to_string(),
+            title: "Fix\u{7} auth\u{202E}".to_string(),
+            description: "Line 1\n\tLine 2\u{202E}\u{1b}[31m".to_string(),
+            status_raw: "started".to_string(),
+            priority_raw: "High".to_string(),
+            labels: vec!["auth\u{2066}".to_string()],
+            assignee: None,
+            url: "javascript:alert(1)".to_string(),
+            updated_at: "2026-03-02T09:00:00Z".to_string(),
+        };
+        let task = map_tracker_issue_to_workbench_task(&issue);
+        assert_eq!(task.external_key, "RAW-1");
+        assert_eq!(task.title, "[RAW-1] Fix auth");
+        assert_eq!(task.description, "Line 1\n\tLine 2[31m");
+        assert_eq!(task.labels, ["auth", "tracker:linear"]);
+        assert_eq!(task.external_url, "");
+        assert_eq!(task.outbox_seed.canonical_payload["title"], "Fix auth");
+
+        let linked = TrackerIssue {
+            url: "https://linear.app/acme/issue/RAW-1".to_string(),
+            ..issue
+        };
+        let task = map_tracker_issue_to_workbench_task(&linked);
+        assert_eq!(task.external_url, linked.url);
+    }
 
     #[test]
     fn parses_linear_graphql_and_maps_to_schema17_outbox() {

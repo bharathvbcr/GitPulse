@@ -7,9 +7,9 @@
 //! (`com.gitpulse.desktop.forge.bitbucket`) with `BITBUCKET_TOKEN` / `BITBUCKET_APP_PASSWORD` fallback.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgePullRequestPage,
-    ForgeRepoRef,
+    forge_http_request, is_valid_forge_segment, lookup_forge_token, validate_forge_note_body,
+    validate_https_api_base, ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun,
+    ForgeProvider, ForgePullRequest, ForgePullRequestPage, ForgeRepoRef,
 };
 use crate::github::{PrState, PR_PAGE_MAX_SIZE};
 use crate::ipc_error::CommandError;
@@ -40,6 +40,14 @@ impl BitbucketProvider {
     }
 
     pub fn repo_endpoint(repo: &ForgeRepoRef, suffix: &str) -> Result<Url, CommandError> {
+        // Pasted into the path as they are, so `..` or `?` would reach another
+        // endpoint with the token attached.
+        if !is_valid_forge_segment(&repo.owner) || !is_valid_forge_segment(&repo.name) {
+            return Err(CommandError::from(format!(
+                "Invalid Bitbucket repository {:?}",
+                repo.slug()
+            )));
+        }
         let raw = format!(
             "https://api.bitbucket.org/2.0/repositories/{}/{}/{suffix}",
             repo.owner, repo.name
@@ -153,10 +161,8 @@ impl ForgeProvider for BitbucketProvider {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError> {
+        validate_forge_note_body(body)?;
         let trimmed = body.trim();
-        if trimmed.is_empty() {
-            return Err(CommandError::from("Bitbucket comment body cannot be empty"));
-        }
         let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
             CommandError::from(
                 "Posting a Bitbucket comment requires a token in Keychain or BITBUCKET_TOKEN",
@@ -582,6 +588,28 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+    }
+
+    #[test]
+    fn a_repository_that_would_reach_another_endpoint_is_refused() {
+        for (owner, name) in [
+            ("..", "app"),
+            ("acme/extra", "app"),
+            ("acme", ".."),
+            ("acme", "app?x=1"),
+            ("acme", "app#x"),
+            ("", "app"),
+        ] {
+            let repo = ForgeRepoRef {
+                kind: ForgeKind::Bitbucket,
+                host: "bitbucket.org".to_string(),
+                owner: owner.to_string(),
+                name: name.to_string(),
+                full_path: format!("{owner}/{name}"),
+            };
+            let endpoint = BitbucketProvider::repo_endpoint(&repo, "pullrequests");
+            assert!(endpoint.is_err(), "{owner:?} {name:?}");
+        }
     }
 
     #[test]

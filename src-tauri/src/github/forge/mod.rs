@@ -14,8 +14,8 @@ pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    bounded_pr_page_size, is_github_host, outcome, ssh_alias, GitHubContext, IssueInfo, PrState,
-    PullRequestInfo, PullRequestPage, WorkflowRunInfo, PR_PAGE_DEFAULT_SIZE,
+    bounded_pr_page_size, is_github_host, outcome, ssh_alias, validate_gh_body, GitHubContext,
+    IssueInfo, PrState, PullRequestInfo, PullRequestPage, WorkflowRunInfo, PR_PAGE_DEFAULT_SIZE,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -231,11 +231,14 @@ pub trait ForgeProvider: Send + Sync {
 /// the repository, so a name that merely starts with `gitlab.` proves nothing.
 pub(crate) fn is_trusted_gitlab_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> bool {
     let h = host.trim().to_ascii_lowercase();
-    h == "gitlab.com"
-        || h.ends_with(".gitlab.com")
-        || self_hosted_gitlab_hosts
-            .iter()
-            .any(|configured| configured.trim().eq_ignore_ascii_case(&h))
+    // The suffix means nothing on text that is not a host name:
+    // `evil.example/x.gitlab.com` would send the request to evil.example.
+    is_valid_forge_host(&h)
+        && (h == "gitlab.com"
+            || h.ends_with(".gitlab.com")
+            || self_hosted_gitlab_hosts
+                .iter()
+                .any(|configured| configured.trim().eq_ignore_ascii_case(&h)))
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
@@ -679,6 +682,79 @@ pub(crate) fn is_valid_forge_host(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
 }
 
+/// A host a person may type for a forge API: a plain host name, with a port when
+/// the server is not on 443.
+fn is_valid_forge_authority(authority: &str) -> bool {
+    match authority.split_once(':') {
+        Some((host, port)) => {
+            is_valid_forge_host(host)
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port != 0)
+        }
+        None => is_valid_forge_host(authority),
+    }
+}
+
+/// The rules a note meets before it leaves the machine: the same size, control
+/// character and bidi limits as a GitHub comment, and no credential in it.
+pub(crate) fn validate_forge_note_body(body: &str) -> Result<(), CommandError> {
+    if body.trim().is_empty() {
+        return Err(CommandError::from("The note is empty"));
+    }
+    validate_gh_body("Note", body)?;
+    if dc_redact::contains_secret(body) {
+        return Err(CommandError::from(
+            "The note looks like it contains a password or token, so it was not posted. Remove it and post again.",
+        ));
+    }
+    Ok(())
+}
+
+/// The line the policy gate judges for a note. Waylode posts it over HTTPS
+/// itself; the line names the same write the way a forge CLI would, with the
+/// host and project the request goes to.
+pub(crate) fn forge_post_note_argv(
+    repo: &ForgeRepoRef,
+    pr_number: u64,
+) -> Result<Vec<String>, CommandError> {
+    if pr_number == 0 {
+        return Err(CommandError::from(
+            "The pull or merge request number must be greater than zero",
+        ));
+    }
+    // The endpoint builders own the host and path rules; ask them, so a target
+    // the gate saw is one the request can go to.
+    let (program, noun, verb, project) = match repo.kind {
+        ForgeKind::GitLab => {
+            gitlab::GitLabProvider::project_endpoint(repo, "merge_requests")?;
+            ("glab", "mr", "note", repo.full_path.clone())
+        }
+        ForgeKind::Bitbucket => {
+            bitbucket::BitbucketProvider::repo_endpoint(repo, "pullrequests")?;
+            let project = format!("{}/{}", repo.owner, repo.name);
+            ("bitbucket", "pr", "comment", project)
+        }
+        ForgeKind::GitHub => {
+            return Err(CommandError::plain(
+                "Use GitHub CLI actions for GitHub pull requests.",
+            ))
+        }
+    };
+    let host = match repo.kind {
+        // Every Bitbucket request goes to the one API host, whatever was typed.
+        ForgeKind::Bitbucket => "bitbucket.org",
+        _ => repo.host.as_str(),
+    };
+    Ok(vec![
+        program.to_string(),
+        noun.to_string(),
+        verb.to_string(),
+        pr_number.to_string(),
+        "--repo".to_string(),
+        format!("{host}/{project}"),
+    ])
+}
+
 fn is_valid_forge_segment(seg: &str) -> bool {
     !seg.is_empty()
         && seg.len() <= MAX_COMPONENT_LEN
@@ -891,6 +967,80 @@ mod tests {
         assert_eq!(bb.host, "bitbucket.org");
         assert_eq!(bb.slug(), "acme/web");
         assert!(!bb.html_url().contains("secret"));
+    }
+
+    fn repo_ref(kind: ForgeKind, host: &str, full_path: &str) -> ForgeRepoRef {
+        let (owner, name) = full_path.rsplit_once('/').unwrap_or((full_path, full_path));
+        ForgeRepoRef {
+            kind,
+            host: host.to_string(),
+            owner: owner.to_string(),
+            name: name.to_string(),
+            full_path: full_path.to_string(),
+        }
+    }
+
+    /// The gate judges the host and project the request goes to, and a target
+    /// that would send it elsewhere never reaches the gate.
+    #[test]
+    fn a_note_is_judged_by_the_target_it_goes_to() {
+        let gitlab = repo_ref(
+            ForgeKind::GitLab,
+            "gitlab.corp.example:8443",
+            "acme/core/app",
+        );
+        assert_eq!(
+            forge_post_note_argv(&gitlab, 42).unwrap(),
+            [
+                "glab",
+                "mr",
+                "note",
+                "42",
+                "--repo",
+                "gitlab.corp.example:8443/acme/core/app"
+            ]
+        );
+        assert!(forge_post_note_argv(&gitlab, 0).is_err());
+        // The request goes to api.bitbucket.org whatever host was typed.
+        let bitbucket = repo_ref(ForgeKind::Bitbucket, "example.com", "acme/app");
+        assert_eq!(
+            forge_post_note_argv(&bitbucket, 7).unwrap(),
+            [
+                "bitbucket",
+                "pr",
+                "comment",
+                "7",
+                "--repo",
+                "bitbucket.org/acme/app"
+            ]
+        );
+        let github = repo_ref(ForgeKind::GitHub, "github.com", "acme/app");
+        assert!(forge_post_note_argv(&github, 42).is_err());
+        for host in [
+            "evil.example/x.gitlab.com",
+            "user@gitlab.com",
+            "gitlab.com:0",
+            "gitlab.com:+443",
+            "gitlab.com?x=",
+            "-gitlab.com",
+            "",
+        ] {
+            let bad = repo_ref(ForgeKind::GitLab, host, "acme/app");
+            assert!(forge_post_note_argv(&bad, 42).is_err(), "{host}");
+        }
+    }
+
+    #[test]
+    fn a_note_with_unsafe_text_is_refused_before_it_is_posted() {
+        assert!(validate_forge_note_body("LGTM!\n\tReady to merge.").is_ok());
+        assert!(validate_forge_note_body("the `token = parse(input)` line is fine").is_ok());
+        for body in ["", " \n ", "nul\0", "bell\u{7}", "sneaky\u{202E}text"] {
+            assert!(validate_forge_note_body(body).is_err(), "{body:?}");
+        }
+        assert!(validate_forge_note_body(&"a".repeat(64 * 1024 + 1)).is_err());
+        let fake = concat!("ghp", "_", "1234567890abcdefghijklmnopqrstuvwxyz");
+        let refused = validate_forge_note_body(&format!("use {fake} here"));
+        assert!(refused.is_err(), "a token must not be posted");
     }
 
     #[test]

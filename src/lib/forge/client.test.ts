@@ -8,6 +8,9 @@ vi.mock("../ipc/invoke", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
 }));
 
+const recordVerdict = vi.hoisted(() => vi.fn());
+vi.mock("../stores/harnessStore", () => ({ harnessStore: { recordVerdict } }));
+
 import {
   buildWorkbenchTaskFromImport,
   discoverForgeRemote,
@@ -52,9 +55,13 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     await loadForgeContext(repo);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
 
-    invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
-    await postForgeNote(repo, 42, "LGTM");
+    const policy = { status: "allow", checked: true };
+    const receipt = { id: "note-1", url: null, body: "LGTM" };
+    invokeMock.mockResolvedValueOnce({ policy, output: receipt });
+    expect(await postForgeNote("/repo", repo, 42, "LGTM")).toEqual(receipt);
+    expect(recordVerdict).toHaveBeenCalledExactlyOnceWith(policy, "/repo");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_post_note", {
+      repoPath: "/repo",
       repo,
       prNumber: 42,
       body: "LGTM",
