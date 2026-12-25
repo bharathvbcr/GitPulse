@@ -2298,7 +2298,7 @@ tool_args! {
             128,
         ),
         mode: Option<String> = Spec::one_of(
-            "Teardown mode: 'single' (default) acts on named terminal_session_id/run_id/peer_id; 'idle_repo_sessions' closes all idle non-caller terminal sessions in this repository",
+            "Teardown mode: 'single' (default) acts on named terminal_session_id/run_id/peer_id; 'idle_repo_sessions' closes all idle non-caller terminal sessions in this repository but the shells a person opened",
             TEARDOWN_MODES,
         ),
         force_busy: Option<bool> = Spec::flag(
@@ -5518,7 +5518,7 @@ fn build_tools() -> Vec<Value> {
         open_world(destructive_tool(
             "waylode_session_teardown",
             "Wrap up idle/kickoff terminal sessions, managed runs, and peer registrations",
-            "Safely tear down sessions in a trusted repository on wrap-up: stop a Manvi managed run (run_id), close a repo-scoped terminal session (terminal_session_id) or all idle non-caller terminal sessions (mode: 'idle_repo_sessions', with optional dry_run and force_busy), and/or deregister a peer from peers.json and release its lane claim",
+            "Safely tear down sessions in a trusted repository on wrap-up: stop a Manvi managed run (run_id), close a repo-scoped terminal session (terminal_session_id) or all idle non-caller terminal sessions but the shells a person opened (mode: 'idle_repo_sessions', with optional dry_run and force_busy), and/or deregister a peer from peers.json and release its lane claim",
             SessionTeardownArgs::properties(),
             &SessionTeardownArgs::required(),
             json!({

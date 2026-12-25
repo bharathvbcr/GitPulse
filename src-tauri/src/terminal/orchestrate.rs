@@ -5926,6 +5926,9 @@ pub(crate) fn close_repo_session(
 /// Closes idle or ended non-protected terminal sessions in the same trusted Git
 /// repository family (never closing `caller_session_id` itself). Used by
 /// `waylode_session_teardown(mode: "idle_repo_sessions")`.
+///
+/// A shell nobody spawned is a tab a person opened: it is skipped and reported,
+/// idle, ended or forced alike. [`close_repo_session`] still closes one by name.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn teardown_idle_repo_sessions(
     state: &TerminalSessions,
@@ -5939,7 +5942,7 @@ pub(crate) fn teardown_idle_repo_sessions(
     let repo_buf = canonical_trusted_repo(repo_path)?;
     let canonical_repo = repo_buf.to_string_lossy().into_owned();
     authorize_teardown_session(state, &canonical_repo, caller_session_id, caller_token)?;
-    let candidates: Vec<(String, bool, bool, String, String, String)> = {
+    let candidates: Vec<(String, bool, bool, bool, String, String, String)> = {
         let inner = state.orchestration.lock();
         inner
             .sessions
@@ -5955,6 +5958,7 @@ pub(crate) fn teardown_idle_repo_sessions(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let ended = rec.ended || tel.ended;
                 let busy = !ended && tel.command_running;
+                let persons = rec.parent_session_id.is_none() && rec.launcher == "shell";
                 let parent = rec
                     .parent_session_id
                     .clone()
@@ -5963,6 +5967,7 @@ pub(crate) fn teardown_idle_repo_sessions(
                     id.clone(),
                     ended,
                     busy,
+                    persons,
                     parent,
                     rec.repo_path.clone(),
                     rec.launcher.clone(),
@@ -5973,9 +5978,13 @@ pub(crate) fn teardown_idle_repo_sessions(
     let mut closed = Vec::new();
     let mut skipped = Vec::new();
     let actor = caller_session_id.unwrap_or("teardown");
-    for (id, ended, busy, parent, session_repo, launcher) in candidates {
+    for (id, ended, busy, persons, parent, session_repo, launcher) in candidates {
         if caller_session_id == Some(id.as_str()) {
             skipped.push(json!({ "session_id": id, "reason": "caller_self" }));
+            continue;
+        }
+        if persons {
+            skipped.push(json!({ "session_id": id, "reason": "opened_by_person" }));
             continue;
         }
         let busy = busy || (!ended && busy_unmarked(state, &id, &launcher));
@@ -8561,6 +8570,67 @@ pub(crate) mod tests {
             Some(2),
             "{plan}"
         );
+    }
+
+    /// An agent's wrap-up closed the idle tabs of the person it works for. A shell
+    /// no session spawned is theirs, whoever asks and however hard; one an agent
+    /// spawned, and an agent's own tab, are still swept.
+    #[test]
+    fn an_idle_sweep_leaves_the_shells_a_person_opened() {
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let (_guard, repo) = init_trusted_repo();
+        let caller = "term-100-a";
+        let token = state
+            .orchestration
+            .register_test_parent(caller, Path::new(&repo));
+        register_idle_child(&state, &repo, "term-100-b", "shell");
+        let theirs = "term-100-c";
+        let telemetry = crate::terminal::new_shared_telemetry();
+        state
+            .orchestration
+            .register_session(
+                theirs,
+                &mint_session_token().unwrap(),
+                Path::new(&repo),
+                Path::new(&repo),
+                "shell",
+                24,
+                80,
+                telemetry.clone(),
+                None,
+            )
+            .unwrap();
+        let kept = json!({ "session_id": theirs, "reason": "opened_by_person" });
+
+        for ended in [false, true] {
+            telemetry.0.lock().unwrap().ended = ended;
+            for (sid, token) in [(Some(caller), Some(token.as_str())), (None, None)] {
+                let plan = teardown_idle_repo_sessions(&state, &ui, &repo, sid, token, true, true)
+                    .expect("a sweep");
+                let closed = plan["closed_terminals"].as_array().unwrap();
+                assert!(closed.contains(&json!("term-100-b")), "{plan}");
+                assert!(!closed.contains(&json!(theirs)), "{plan}");
+                let skipped = plan["skipped_terminals"].as_array().unwrap();
+                assert!(skipped.contains(&kept), "{plan}");
+            }
+        }
+        // For real too: nobody is told its tab closed.
+        telemetry.0.lock().unwrap().ended = false;
+        state.orchestration.mark_ended("term-100-b", None);
+        let swept = teardown_idle_repo_sessions(
+            &state,
+            &ui,
+            &repo,
+            Some(caller),
+            Some(&token),
+            true,
+            false,
+        )
+        .expect("a sweep");
+        assert_eq!(swept["closed_terminals"], json!(["term-100-b"]), "{swept}");
+        assert!(!state.orchestration.lock().sessions[theirs].ended);
+        assert_eq!(ui.closed.lock().unwrap().len(), 1);
     }
 
     /// A registered child with no PTY behind it: everything that is decided
