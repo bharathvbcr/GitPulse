@@ -154,6 +154,18 @@ export interface TabActionsDeps {
   forgetRepository?: (path: string) => void;
 }
 
+export interface OpenReposEntry {
+  path: string;
+  /** Tab group for a tab this call makes. A group the tab already has is kept. */
+  group?: string | null;
+}
+
+export interface OpenReposResult {
+  opened: { path: string; needsTrust: boolean }[];
+  alreadyOpen: string[];
+  failed: { path: string; error: string }[];
+}
+
 /**
  * Owns repository tab lifecycle (open, activate, close/prune, trust, strip
  * navigation, grouping, recents, workspace restore, and mutation target lookup).
@@ -490,6 +502,40 @@ export function createTabActions(deps: TabActionsDeps) {
     deps.flushPersist();
   }
 
+  /**
+   * Queues background tabs that have not been read yet for
+   * `hydrateBackgroundTabs`. Those the watch pool has no room for are read when
+   * they are first shown.
+   */
+  function parkUnread(ids: readonly string[]): void {
+    const releaseParking = deps.holdPublish();
+    try {
+      for (const id of ids) {
+        const session = deps.getInternal().sessions[id];
+        if (
+          !session ||
+          id === deps.getInternal().workspace.activeId ||
+          session.hasHydrated ||
+          session.error ||
+          session.trustRequired
+        ) {
+          continue;
+        }
+        if (watchCoordinator.admitWatch(id, false).admitted) {
+          deferredBackgroundQueue.add(id);
+          deps.applyToSession(id, session.generation, { isLoading: false });
+        } else {
+          deps.applyToSession(id, session.generation, {
+            watch: WATCH_PARKED,
+            isLoading: false,
+          });
+        }
+      }
+    } finally {
+      releaseParking();
+    }
+  }
+
   async function grantTrust(id: string): Promise<boolean> {
     const current = deps.getInternal().sessions[id];
     if (!current?.trustRequired) return false;
@@ -547,6 +593,10 @@ export function createTabActions(deps: TabActionsDeps) {
       skipHydrate?: boolean;
       deferResolve?: boolean;
       deferTrust?: boolean;
+      /** With a tab already open on the repository, changes nothing about it. */
+      leaveOpen?: boolean;
+      /** Which tab holds the repository, and whether this call made it. */
+      onTab?: (id: string, created: boolean) => void;
       restore?: {
         viewTab?: ViewTab;
         viewSections?: Record<string, string>;
@@ -650,6 +700,7 @@ export function createTabActions(deps: TabActionsDeps) {
         (item) => !sameRepo(item, path, options),
       ),
     });
+    extras.onTab?.(opened.id, opened.created);
     if (opened.created && !extras.keepEpoch) {
       placeBesideFamily(
         opened.id,
@@ -659,6 +710,10 @@ export function createTabActions(deps: TabActionsDeps) {
       );
     }
     const existing = deps.getInternal().sessions[opened.id];
+    if (existing && !opened.created && extras.leaveOpen) {
+      deps.publish();
+      return true;
+    }
     const fromResolve = resolved ? hydration.resolvedFields(opened.id, resolved) : null;
     if (!resolved && !existing?.commonDir) familyUnknown.add(opened.id);
     const fallbackError =
@@ -935,7 +990,7 @@ export function createTabActions(deps: TabActionsDeps) {
     return true;
   }
 
-  return {
+  const actions = {
     trustTab: (id: string) => grantTrust(id),
     openRefusal: (rawPath: string): string | null => {
       const probe = openWorkspaceTab(deps.getInternal().workspace, rawPath, options, {
@@ -962,6 +1017,94 @@ export function createTabActions(deps: TabActionsDeps) {
       }
     },
     openRepo,
+    /**
+     * Opens several repositories as tabs in one action.
+     *
+     * Nothing is trusted here: a repository that needs approval opens as a tab
+     * that asks when it is shown, instead of one dialog per repository. One that
+     * cannot be opened is named in the result and does not stop the rest. A tab
+     * that is already open is left as it is.
+     */
+    openRepos: async (
+      entries: readonly OpenReposEntry[],
+      onProgress?: (done: number, total: number) => void,
+    ): Promise<OpenReposResult> => {
+      const result: OpenReposResult = { opened: [], alreadyOpen: [], failed: [] };
+      const created: string[] = [];
+      const epoch = deps.bumpOpenEpoch();
+      const resumePersist = deps.suspendPersist();
+      try {
+        for (const [index, entry] of entries.entries()) {
+          let tabId: string | null = null;
+          let isNew = false;
+          let ok = false;
+          let error: string | null = null;
+          try {
+            ok = await openRepo(entry.path, {
+              activate: false,
+              deferTrust: true,
+              skipHydrate: true,
+              leaveOpen: true,
+              onTab: (id, wasCreated) => {
+                tabId = id;
+                isNew = wasCreated;
+              },
+            });
+            if (!ok) error = deps.getInternal().workspaceError;
+          } catch (err: unknown) {
+            error = describeError(err, "repo");
+          }
+          if (!ok || tabId === null) {
+            result.failed.push({
+              path: entry.path,
+              error: error ?? "Repository is unavailable",
+            });
+          } else if (!isNew && !created.includes(tabId)) {
+            result.alreadyOpen.push(entry.path);
+          } else {
+            // Not new, but made by this call: another spelling of the same folder.
+            if (isNew) {
+              created.push(tabId);
+              result.opened.push({
+                path: entry.path,
+                needsTrust: deps.getInternal().sessions[tabId]?.trustRequired === true,
+              });
+            }
+            const tab = deps.getInternal().workspace.tabs.find((item) => item.id === tabId);
+            if (entry.group && tab && !tab.group) {
+              deps.replaceWorkspace(
+                setWorkspaceTabGroup(deps.getInternal().workspace, tabId, entry.group),
+              );
+              deps.publish();
+            }
+          }
+          onProgress?.(index + 1, entries.length);
+        }
+        // Each failure is in the result, so the window does not show the last one too.
+        if (result.failed.length > 0) {
+          deps.setWorkspaceError(null);
+          deps.publish();
+        }
+        const live = created.filter((id) => deps.getInternal().sessions[id]);
+        const first =
+          live.find((id) => !deps.getInternal().sessions[id]!.trustRequired) ?? live[0];
+        // Someone who opened or picked a tab meanwhile stays where they are,
+        // unless the tab on screen is one of these and was never read.
+        const active = deps.getInternal().workspace.activeId;
+        const show =
+          epoch === deps.getOpenEpoch()
+            ? first
+            : live.find((id) => id === active && !deps.getInternal().sessions[id]!.hasHydrated);
+        const shown = show ? activateTab(show, { force: true }) : Promise.resolve();
+        parkUnread(live);
+        void shown
+          .then(() => actions.hydrateBackgroundTabs())
+          .catch((err: unknown) => deps.setError(describeError(err, "repo")));
+      } finally {
+        resumePersist();
+      }
+      return result;
+    },
     pickAndOpenRepo: async () => {
       try {
         const folder = await invokeFn<string | null>("cmd_pick_folder");
@@ -1320,34 +1463,7 @@ export function createTabActions(deps: TabActionsDeps) {
             deps.publish();
           }
         }
-        const releaseParking = deps.holdPublish();
-        try {
-          for (const tab of deps.getInternal().workspace.tabs) {
-            const session = deps.getInternal().sessions[tab.id];
-            if (
-              !session ||
-              tab.id === deps.getInternal().workspace.activeId ||
-              session.hasHydrated ||
-              session.error ||
-              session.trustRequired
-            ) {
-              continue;
-            }
-            if (watchCoordinator.admitWatch(tab.id, false).admitted) {
-              deferredBackgroundQueue.add(tab.id);
-              deps.applyToSession(tab.id, session.generation, {
-                isLoading: false,
-              });
-            } else {
-              deps.applyToSession(tab.id, session.generation, {
-                watch: WATCH_PARKED,
-                isLoading: false,
-              });
-            }
-          }
-        } finally {
-          releaseParking();
-        }
+        parkUnread(deps.getInternal().workspace.tabs.map((tab) => tab.id));
         statusPoller.ensure();
       } finally {
         resumePersist();
@@ -1525,4 +1641,6 @@ export function createTabActions(deps: TabActionsDeps) {
       );
     },
   };
+
+  return actions;
 }
