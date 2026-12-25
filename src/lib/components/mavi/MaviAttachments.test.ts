@@ -172,6 +172,25 @@ describe("MaviComposer attachments", () => {
     expect(html).toContain('title="2 attached"');
   });
 
+  it("offers to edit and move queued messages, and keeps words being edited when the queue goes out", () => {
+    const button = (html: string, label: string) => new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`).exec(html)?.[0];
+    const props = { ...baseProps, working: true, onEditQueued: vi.fn(), onMoveQueued: vi.fn() };
+    const html = render(MaviComposer, { props: { ...props, queue: ["one", "two"] } }).body;
+    expect(button(html, "Edit queued message #1")).toBeDefined();
+    expect(button(html, "Move queued message #1 up")).toContain("disabled");
+    expect(button(html, "Move queued message #1 down")).not.toContain("disabled");
+    expect(button(html, "Move queued message #2 up")).not.toContain("disabled");
+    expect(button(html, "Move queued message #2 down")).toContain("disabled");
+    // One message has nowhere to move.
+    const single = render(MaviComposer, { props: { ...props, queue: ["one"] } }).body;
+    expect(single).not.toContain("Move queued message");
+    expect(composerSource).toContain("if (!open || items[open.index] === open.original) return;");
+    expect(composerSource).toContain("text = text.trim() ? `${text}\\n\\n${words}` : words;");
+    // Leaving the thread, or its agent ending, takes the composer away mid-edit.
+    expect(composerSource).toMatch(/onDestroy\(\(\) => \{[^}]*onLeaveQueueEdit\?\.\(ownKey, words\);/);
+    expect(paneSource).toContain("onLeaveQueueEdit={(key, words) => maviStore.addToDraft(key, words)}");
+  });
+
   it("wires /attach, isTauri picker vs file input, window drag reset, Escape guard, paste, and clearing on send", () => {
     expect(composerSource).toContain('cmd.id === "attach"');
     expect(composerSource).toContain("isTauri() && onPickFiles");

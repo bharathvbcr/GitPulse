@@ -98,9 +98,9 @@ vi.mock("./client", () => ({
   },
 }));
 
-const closed = vi.hoisted(() => ({ keys: [] as string[] }));
+const closed = vi.hoisted(() => ({ keys: [] as string[], waiting: {} as Record<string, number> }));
 vi.mock("./childTabs.svelte", () => ({
-  childTabs: { forget: () => {} },
+  childTabs: { forget: () => {}, waiting: (key: string) => closed.waiting[key] ?? 0 },
   closeThreadChildren: vi.fn(async (key: string) => {
     closed.keys.push(key);
     return { closed: 0, skippedProtected: 0 };
@@ -460,6 +460,78 @@ describe("maviStore", () => {
     await vi.waitFor(() => expect(host.sent.at(-1)).toEqual({ id: "s1", text: "one\n\ntwo" }));
     expect(store.queues[key]).toEqual([]);
     expect(store.errors[key]).toBeUndefined();
+  });
+
+  it("rewrites and reorders queued messages, each keeping its attachments, and sends them in the new order", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "working" }));
+    const file: MaviAttachmentDraft = {
+      id: "a1",
+      path: "/repo/a.txt",
+      relativePath: "a.txt",
+      name: "a.txt",
+      kind: "file",
+      mimeType: "text/plain",
+      sizeBytes: 3,
+    };
+    await store.send(key, "one");
+    await store.send(key, "two", [file]);
+    await store.send(key, "three");
+
+    store.editQueued(key, 0, "  one, better ");
+    expect(store.queues[key]).toEqual(["one, better", "two", "three"]);
+    store.moveQueued(key, 1, 0);
+    expect(store.queues[key]).toEqual(["two", "one, better", "three"]);
+    expect(store.queuedAttachments[key]).toEqual([[file], [], []]);
+    expect(JSON.parse(storage.getItem("gitpulse.mavi.unsent")!)).toEqual({ [key]: "two\n\none, better\n\nthree" });
+
+    // Places that do not exist change nothing.
+    store.moveQueued(key, 0, -1);
+    store.moveQueued(key, 2, 3);
+    store.editQueued(key, 3, "stray");
+    expect(store.queues[key]).toEqual(["two", "one, better", "three"]);
+
+    // Emptied words leave a message that still carries a file, and remove one that does not.
+    store.editQueued(key, 0, " ");
+    store.editQueued(key, 2, " ");
+    expect(store.queues[key]).toEqual(["", "one, better"]);
+    expect(store.queuedAttachments[key]).toEqual([[file], []]);
+
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
+    await vi.waitFor(() => expect(host.sent.at(-1)).toMatchObject({ id: "s1", text: "one, better" }));
+    expect(host.sent.at(-1)?.attachments).toHaveLength(1);
+  });
+
+  it("adds words from an unfinished edit after the draft, and after a queue the ended agent gave back", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "working" }));
+    await store.send(key, "one");
+    host.status!(summary("s1", { phase: "ended" }));
+    store.addToDraft(key, " one, better ");
+    expect(store.drafts[key]).toBe("one\n\none, better");
+    store.addToDraft(key, "  ");
+    store.addToDraft("gone", "stray");
+    expect(store.drafts[key]).toBe("one\n\none, better");
+    expect(store.drafts.gone).toBeUndefined();
+  });
+
+  it("shows a thread as waiting while a terminal tab it started waits, and its own status apart from that", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "working" }));
+    const rec = store.record(key)!;
+    expect(store.status(rec)).toBe("working");
+    try {
+      closed.waiting[key] = 1;
+      expect(store.status(rec)).toBe("needs_you");
+      expect(store.attention()).toMatchObject({ needsYou: 1, firstNeedsYou: key });
+      expect(store.ownStatus(rec)).toBe("working");
+    } finally {
+      delete closed.waiting[key];
+    }
+    expect(store.status(rec)).toBe("working");
   });
 
   it("turns a queue left when the agent ends into the draft, and keeps drafts across a restart", async () => {

@@ -183,7 +183,10 @@ export function threadStatus(
     Partial<Pick<MaviSummary, "last_turn">> | null,
   state: Pick<ThreadState, "items"> | null,
   open: boolean,
+  /** Terminal tabs the thread's agent started that wait on the person. */
+  waitingChildren = 0,
 ): ThreadStatus {
+  if (waitingChildren > 0) return "needs_you";
   if (!summary) return "not_running";
   const phase: MaviPhase = summary.phase;
   if (phase === "approval") return "needs_you";

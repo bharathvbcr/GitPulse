@@ -299,6 +299,8 @@ describe("thread status from the host alone", () => {
     const summary = { phase: "idle" as const, last_activity_ms: 10, background_tasks: 0, exit_ok: false, last_turn: "failed" };
     expect(threadStatus({ seenAt: 0 }, summary, null, false)).toBe("failed");
     expect(threadStatus({ seenAt: 20 }, summary, null, false)).toBe("idle");
+    expect(threadStatus({ seenAt: 20 }, summary, null, false, 1)).toBe("needs_you");
+    expect(threadStatus({ seenAt: 20 }, null, null, false, 1)).toBe("needs_you");
     expect(threadStatus({ seenAt: 0 }, { ...summary, last_turn: "interrupted" }, null, false)).toBe("done");
   });
 });

@@ -404,8 +404,24 @@ class MaviStore {
     return record.sessionId ? (this.summaries[record.sessionId] ?? null) : null;
   }
 
+  /** What the thread shows: a terminal tab its agent started that waits on the person counts as the thread waiting. */
   status(record: ThreadRecord): ThreadStatus {
-    return threadStatus(record, this.summaryOf(record), this.timelines[record.key] ?? null, this.isShown(record.key));
+    return this.#statusWith(record, childTabs.waiting(record.key));
+  }
+
+  /** The status of the thread's own agent alone. Its terminal tabs announce themselves, so toasts read this one. */
+  ownStatus(record: ThreadRecord): ThreadStatus {
+    return this.#statusWith(record, 0);
+  }
+
+  #statusWith(record: ThreadRecord, waitingChildren: number): ThreadStatus {
+    return threadStatus(
+      record,
+      this.summaryOf(record),
+      this.timelines[record.key] ?? null,
+      this.isShown(record.key),
+      waitingChildren,
+    );
   }
 
   /** The focused pane's thread: what the rail marks as open and the changes column follows. */
@@ -531,6 +547,14 @@ class MaviStore {
     if (text) this.drafts[key] = text;
     else delete this.drafts[key];
     this.#saveUnsent();
+  }
+
+  /** Puts the person's own words after what a thread's draft already holds. */
+  addToDraft(key: string, words: string): void {
+    const added = words.trim();
+    if (!added || !this.record(key)) return;
+    const draft = this.drafts[key]?.trim();
+    this.setDraft(key, draft ? `${draft}\n\n${added}` : added);
   }
 
   /**
@@ -1143,6 +1167,34 @@ class MaviStore {
     if (queuedAtts) {
       this.queuedAttachments[key] = queuedAtts.filter((_, i) => i !== index);
     }
+    this.#saveUnsent();
+  }
+
+  /** Rewrites a queued message in place, keeping its attachments and its turn in the order. */
+  editQueued(key: string, index: number, text: string): void {
+    const queue = this.queues[key];
+    if (!queue || index < 0 || index >= queue.length) return;
+    const next = text.trim();
+    if (!next && !this.queuedAttachments[key]?.[index]?.length) {
+      this.unqueue(key, index);
+      return;
+    }
+    this.queues[key] = queue.map((item, i) => (i === index ? next : item));
+    this.#saveUnsent();
+  }
+
+  /** Moves a queued message, with its attachments, to another place in the order. */
+  moveQueued(key: string, from: number, to: number): void {
+    const queue = this.queues[key];
+    if (!queue || from === to || queue[from] === undefined || queue[to] === undefined) return;
+    const move = <T>(list: readonly T[]): T[] => {
+      const next = [...list];
+      next.splice(to, 0, ...next.splice(from, 1));
+      return next;
+    };
+    const atts = this.queuedAttachments[key] ?? [];
+    this.queuedAttachments[key] = move(queue.map((_, i) => atts[i] ?? []));
+    this.queues[key] = move(queue);
     this.#saveUnsent();
   }
 

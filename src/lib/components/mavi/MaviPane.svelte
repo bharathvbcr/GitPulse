@@ -894,6 +894,10 @@
             onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
             onStop={() => maviStore.interrupt(record.key)}
             onUnqueue={(i) => maviStore.unqueue(record.key, i)}
+            onEditQueued={(i, text) => maviStore.editQueued(record.key, i, text)}
+            threadKey={record.key}
+            onLeaveQueueEdit={(key, words) => maviStore.addToDraft(key, words)}
+            onMoveQueued={(from, to) => maviStore.moveQueued(record.key, from, to)}
             onReviewApproval={reviewApproval}
           />
         {/key}
