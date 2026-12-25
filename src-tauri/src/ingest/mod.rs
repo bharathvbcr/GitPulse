@@ -53,6 +53,14 @@ use crate::ipc_error::CommandError;
 use crate::ledger::{self, ActorKind, Draft, Outcome};
 use flight::{Budget, Phase, Progress};
 
+/// The directory Codex keeps its rollouts in, for a reader that needs one
+/// thread's file. A relative home is no place to look, as the walk has it.
+pub(crate) fn codex_sessions_root() -> Option<std::path::PathBuf> {
+    codex::sessions_root()
+        .filter(|root| root.explicit || root.path.is_absolute())
+        .map(|root| root.path)
+}
+
 /// What one catch-up pass found.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CatchUp {

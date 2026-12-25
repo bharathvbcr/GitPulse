@@ -84,6 +84,26 @@ thread_local! {
     pub(super) static RECOVERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The directory Codex keeps its rollouts in.
+pub(super) fn sessions_root() -> Option<SourceRoot> {
+    if let Some(path) = std::env::var_os(ROOT_ENV).filter(|p| !p.is_empty()) {
+        return Some(SourceRoot {
+            path: PathBuf::from(path),
+            explicit: true,
+        });
+    }
+    // Codex's own home: `CODEX_HOME`, else `~/.codex`; an empty value is
+    // unset (`codex-rs/utils/home-dir/src/lib.rs`). Its sessions are below it.
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| super::dirs_home().map(|home| home.join(".codex")));
+    home.map(|home| SourceRoot {
+        path: home.join("sessions"),
+        explicit: false,
+    })
+}
+
 pub(super) struct CodexSource;
 
 impl TranscriptSource for CodexSource {
@@ -96,22 +116,7 @@ impl TranscriptSource for CodexSource {
     }
 
     fn roots(&self) -> SourceRoots {
-        if let Some(path) = std::env::var_os(ROOT_ENV).filter(|p| !p.is_empty()) {
-            return SourceRoots::one(Some(SourceRoot {
-                path: PathBuf::from(path),
-                explicit: true,
-            }));
-        }
-        // Codex's own home: `CODEX_HOME`, else `~/.codex`; an empty value is
-        // unset (`codex-rs/utils/home-dir/src/lib.rs`). Its sessions are below it.
-        let home = std::env::var_os("CODEX_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| super::dirs_home().map(|home| home.join(".codex")));
-        SourceRoots::one(home.map(|home| SourceRoot {
-            path: home.join("sessions"),
-            explicit: false,
-        }))
+        SourceRoots::one(sessions_root())
     }
 
     fn legacy_floor(&self) -> bool {

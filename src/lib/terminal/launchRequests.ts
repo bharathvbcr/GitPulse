@@ -12,6 +12,7 @@ import { TERMINAL_SESSION_PENDING } from "./sessionMessages";
 import { formatError } from "../ui/formatError";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
+import { agentProvider, type AgentProvider } from "./hostedAgent";
 
 export type PromptLauncher = Extract<LauncherKind, "claude" | "codex" | "grok" | "agy">;
 
@@ -61,9 +62,9 @@ export function agentPromptArgs(launcher: SessionKind, prompt?: string): string[
  * request to `cmd_terminal_spawn` (`S2-07`: the Rust owner `terminal_command::resume`
  * builds `--resume` / `--conversation` / `--continue`, never the frontend).
  */
-export function resumeArgs(sessionId: string, prompt?: string, provider: "claude" | "agy" = "claude"): string[] {
+export function resumeArgs(sessionId: string, prompt?: string, provider: AgentProvider = "claude"): string[] {
   if (!isResumableSessionRef(sessionId, provider)) {
-    throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+    throw new Error("Only a Claude Code, Codex or Antigravity conversation with a valid session id can be resumed.");
   }
   return [...(agentPromptArgs(provider, prompt) ?? [])];
 }
@@ -218,10 +219,10 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
             throw new Error("Forking a conversation requires Claude Code with a valid session UUID.");
           }
         } else if (
-          (launcher !== "claude" && launcher !== "agy")
+          !agentProvider(launcher)
           || !isResumableSessionRef(options.resume.sessionId, launcher)
         ) {
-          throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+          throw new Error("Only a Claude Code, Codex or Antigravity conversation with a valid session id can be resumed.");
         }
       }
       // The one place every session start passes (palette, shortcuts, the pill,

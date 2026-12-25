@@ -6358,9 +6358,20 @@ fn run_session_brief_with(
     }
 }
 
+/// The agent a session report names: `kind` is what this terminal was started as.
+#[cfg(any(target_os = "macos", test))]
+fn session_meta_agent(kind: Option<&str>, antigravity: bool) -> &'static str {
+    match kind {
+        _ if antigravity => "agy",
+        Some("agy") => "agy",
+        Some("codex") => "codex",
+        _ => "claude",
+    }
+}
+
 /// Reports an agent's authoritative `conversationId` and `artifactDirectoryPath`
 /// back to the owning GitPulse PTY session (`GITPULSE_SESSION_ID`) so multi-tab
-/// Antigravity / Claude sessions bind exact resume IDs and companion plan panes.
+/// Antigravity / Claude / Codex sessions bind exact resume IDs and companion plan panes.
 #[cfg(target_os = "macos")]
 fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
     use crate::desktop::instance::{reach_owner, Request};
@@ -6380,14 +6391,8 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
     if ask_backoff::holding(&dir, std::time::Instant::now()).is_some() {
         return;
     }
-    let agent = if input.is_antigravity()
-        || crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV)
-            .is_some_and(|kind| kind == "agy")
-    {
-        "agy"
-    } else {
-        "claude"
-    };
+    let kind = crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV);
+    let agent = session_meta_agent(kind.as_deref(), input.is_antigravity());
     let artifact_dir = (!input.artifact_dir.trim().is_empty()).then(|| input.artifact_dir.clone());
     let request = Request::AgentSessionMeta {
         terminal_id,
@@ -13975,6 +13980,15 @@ done
             notice.detail.as_deref(),
             Some("Claude needs your permission to use Bash")
         );
+    }
+
+    #[test]
+    fn a_session_report_names_the_agent_its_terminal_was_started_as() {
+        assert_eq!(session_meta_agent(Some("codex"), false), "codex");
+        assert_eq!(session_meta_agent(Some("agy"), false), "agy");
+        assert_eq!(session_meta_agent(Some("claude"), false), "claude");
+        assert_eq!(session_meta_agent(None, false), "claude");
+        assert_eq!(session_meta_agent(None, true), "agy");
     }
 
     #[test]

@@ -1196,7 +1196,7 @@ tool_args! {
             1024,
         ),
         resume_conversation_id: Option<String> = Spec::bytes(
-            "Optional native conversation UUID to resume an existing agent session ('claude' or 'agy')",
+            "Optional native conversation UUID to resume an existing agent session ('claude', 'agy' or 'codex')",
             1,
             64,
         ),
