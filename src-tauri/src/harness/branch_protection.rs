@@ -1410,6 +1410,10 @@ mod tests {
             ["git", "branch", "-D", r"mine\\"]
         );
         assert_eq!(words(r"cd 'C:\there'\\)"), ["cd", r"C:\there\"]);
+        // A bracket opened inside the word closes there, however deep.
+        assert_eq!(words("cd $(date))"), ["cd", "$(date)"]);
+        assert_eq!(words("cd $(pwd)/b)"), ["cd", "$(pwd)/b"]);
+        assert_eq!(words("cd $(a$(b)))"), ["cd", "$(a$(b))"]);
     }
 
     /// Each line is run by a real shell afterwards, where there is one, to see

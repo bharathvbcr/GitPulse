@@ -24,6 +24,16 @@ describe("RunnersPanel", () => {
     expect(body).toContain('data-testid="provision-create-btn"');
   });
 
+  it("says before the AWS forms that a VM needs a helper Waylode does not ship", () => {
+    const { body } = render(RunnersPanel, { props: { active: false } });
+    const note = body.indexOf('data-testid="cloud-helper-note"');
+    expect(note).toBeGreaterThan(-1);
+    expect(note).toBeLessThan(body.indexOf('data-testid="cloud-profile-input"'));
+    expect(body.slice(note)).toMatch(/gitpulse-cloud<\/code>, a separate helper that does not come with Waylode/);
+    expect(body).toContain('aria-describedby="cloud-helper-note"');
+    expect(body).not.toContain("Cloud VMs (BYOK AWS)");
+  });
+
   it("wires only safe permission modes (inspect/ask/edit) and all runner lifecycle actions", () => {
     expect(source).toContain("RUNNER_PERMISSION_MODES");
     expect(source).not.toContain('"bypass"');

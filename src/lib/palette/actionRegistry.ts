@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { Layers, Sparkles } from "@lucide/svelte";
+import Layers from "@lucide/svelte/icons/layers";
+import Sparkles from "@lucide/svelte/icons/sparkles";
 import type { PaletteItem } from "./model";
 import { repoStore } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";

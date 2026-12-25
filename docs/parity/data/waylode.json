@@ -1,0 +1,1079 @@
+{
+  "schema": 1,
+  "id": "waylode",
+  "name": "Waylode",
+  "version": "main at f6c00e7f (0.2.0-beta.2, not published)",
+  "checked": "2026-12-25",
+  "sources": {
+    "lib": {
+      "kind": "repo",
+      "title": "IPC handler list",
+      "path": "src-tauri/src/lib.rs",
+      "checked": "2026-12-25"
+    },
+    "app": {
+      "kind": "repo",
+      "title": "App shell and mounted views",
+      "path": "src/App.svelte",
+      "checked": "2026-12-25"
+    },
+    "diff": {
+      "kind": "repo",
+      "title": "Diff view: staging, comments, LFS",
+      "path": "src/lib/components/DiffViewer.svelte",
+      "checked": "2026-12-25"
+    },
+    "staging": {
+      "kind": "repo",
+      "title": "Staging commands",
+      "path": "src-tauri/src/commands/staging.rs",
+      "checked": "2026-12-25"
+    },
+    "rebase": {
+      "kind": "repo",
+      "title": "Rebase planner dialog",
+      "path": "src/lib/components/RebaseModal.svelte",
+      "checked": "2026-12-25"
+    },
+    "writer": {
+      "kind": "repo",
+      "title": "Git write engine",
+      "path": "src-tauri/src/engine/git_writer.rs",
+      "checked": "2026-12-25"
+    },
+    "conflict": {
+      "kind": "repo",
+      "title": "Conflict editor",
+      "path": "src/lib/components/ConflictEditor.svelte",
+      "checked": "2026-12-25"
+    },
+    "reflog": {
+      "kind": "repo",
+      "title": "HEAD moves and operation snapshots",
+      "path": "src/lib/components/ReflogViewer.svelte",
+      "checked": "2026-12-25"
+    },
+    "branchundo": {
+      "kind": "repo",
+      "title": "Undo for deleted branches",
+      "path": "src/lib/repos/branchUndo.ts",
+      "checked": "2026-12-25"
+    },
+    "wt": {
+      "kind": "repo",
+      "title": "Worktrees panel and Land Queue",
+      "path": "src/lib/components/WorktreesPanel.svelte",
+      "checked": "2026-12-25"
+    },
+    "wtcmd": {
+      "kind": "repo",
+      "title": "Worktree commands",
+      "path": "src-tauri/src/commands/worktrees.rs",
+      "checked": "2026-12-25"
+    },
+    "stack": {
+      "kind": "repo",
+      "title": "Branch stack viewer",
+      "path": "src/lib/components/CodeStackViewer.svelte",
+      "checked": "2026-12-25"
+    },
+    "restack": {
+      "kind": "repo",
+      "title": "Stack restack engine",
+      "path": "src-tauri/src/engine/stack_restack.rs",
+      "checked": "2026-12-25"
+    },
+    "blame": {
+      "kind": "repo",
+      "title": "Blame viewer",
+      "path": "src/lib/components/BlameViewer.svelte",
+      "checked": "2026-12-25"
+    },
+    "filehist": {
+      "kind": "repo",
+      "title": "File history menu",
+      "path": "src/lib/components/files/FileHistoryMenu.svelte",
+      "checked": "2026-12-25"
+    },
+    "filehistlib": {
+      "kind": "repo",
+      "title": "File history read and its limits",
+      "path": "src/lib/files/fileHistory.ts",
+      "checked": "2026-12-25"
+    },
+    "repopanel": {
+      "kind": "repo",
+      "title": "Repository panel: submodules",
+      "path": "src/lib/components/RepoPanel.svelte",
+      "checked": "2026-12-25"
+    },
+    "lfs": {
+      "kind": "repo",
+      "title": "Git LFS engine",
+      "path": "src-tauri/src/engine/lfs.rs",
+      "checked": "2026-12-25"
+    },
+    "table": {
+      "kind": "repo",
+      "title": "Commit graph table",
+      "path": "src/lib/components/CommitTable.svelte",
+      "checked": "2026-12-25"
+    },
+    "lanes": {
+      "kind": "repo",
+      "title": "Lane solver",
+      "path": "src-tauri/src/graph/lane_solver.rs",
+      "checked": "2026-12-25"
+    },
+    "history": {
+      "kind": "repo",
+      "title": "History view and commit filter",
+      "path": "src/lib/components/HistoryView.svelte",
+      "checked": "2026-12-25"
+    },
+    "commitmenu": {
+      "kind": "repo",
+      "title": "Commit actions menu",
+      "path": "src/lib/components/CommitActionsMenu.svelte",
+      "checked": "2026-12-25"
+    },
+    "branches": {
+      "kind": "repo",
+      "title": "Branch list and its menu",
+      "path": "src/lib/components/BranchList.svelte",
+      "checked": "2026-12-25"
+    },
+    "commitsel": {
+      "kind": "repo",
+      "title": "Commit selection and compare",
+      "path": "src/lib/graph/commitSelection.ts",
+      "checked": "2026-12-25"
+    },
+    "viewnav": {
+      "kind": "repo",
+      "title": "Compare diff navigation",
+      "path": "src/lib/repos/viewNavigation.ts",
+      "checked": "2026-12-25"
+    },
+    "prcreate": {
+      "kind": "repo",
+      "title": "Pull request create form",
+      "path": "src/lib/components/github/PullRequestCreate.svelte",
+      "checked": "2026-12-25"
+    },
+    "prdetail": {
+      "kind": "repo",
+      "title": "Pull request detail",
+      "path": "src/lib/components/github/PullRequestDetail.svelte",
+      "checked": "2026-12-25"
+    },
+    "forgecmd": {
+      "kind": "repo",
+      "title": "GitHub commands",
+      "path": "src-tauri/src/commands/forge.rs",
+      "checked": "2026-12-25"
+    },
+    "forgeui": {
+      "kind": "repo",
+      "title": "GitLab, Bitbucket and tracker window",
+      "path": "src/lib/components/forge/ForgeImportModal.svelte",
+      "checked": "2026-12-25"
+    },
+    "agents": {
+      "kind": "repo",
+      "title": "Agents view",
+      "path": "src/lib/components/AgentsView.svelte",
+      "checked": "2026-12-25"
+    },
+    "tabs": {
+      "kind": "repo",
+      "title": "Terminal launchers and session types",
+      "path": "src/lib/terminal/tabs.ts",
+      "checked": "2026-12-25"
+    },
+    "launch": {
+      "kind": "repo",
+      "title": "Task and dock agent launch",
+      "path": "src-tauri/src/workbench/terminal_launch.rs",
+      "checked": "2026-12-25"
+    },
+    "agentwt": {
+      "kind": "repo",
+      "title": "Worktrees for agent runs",
+      "path": "src-tauri/src/workbench/agent_worktree.rs",
+      "checked": "2026-12-25"
+    },
+    "mavistart": {
+      "kind": "repo",
+      "title": "Mavi new-worktree start",
+      "path": "src/lib/mavi/worktreeStart.ts",
+      "checked": "2026-12-25"
+    },
+    "a2a": {
+      "kind": "repo",
+      "title": "Agent messaging MCP tools",
+      "path": "src-tauri/src/mcp/a2a.rs",
+      "checked": "2026-12-25"
+    },
+    "work": {
+      "kind": "repo",
+      "title": "Work overview with overlap banner",
+      "path": "src/lib/components/WorkView.svelte",
+      "checked": "2026-12-25"
+    },
+    "collpush": {
+      "kind": "repo",
+      "title": "Collision updates on file changes",
+      "path": "src-tauri/src/insights/collision_push.rs",
+      "checked": "2026-12-25"
+    },
+    "hooks": {
+      "kind": "repo",
+      "title": "Agent hooks, including the edit guard",
+      "path": "src-tauri/src/hooks/mod.rs",
+      "checked": "2026-12-25"
+    },
+    "board": {
+      "kind": "repo",
+      "title": "Task board",
+      "path": "src/lib/components/TaskBoard.svelte",
+      "checked": "2026-12-25"
+    },
+    "taskagent": {
+      "kind": "repo",
+      "title": "Task agent panel",
+      "path": "src/lib/components/TaskAgentPanel.svelte",
+      "checked": "2026-12-25"
+    },
+    "runners": {
+      "kind": "repo",
+      "title": "SSH runners panel",
+      "path": "src/lib/components/runners/RunnersPanel.svelte",
+      "checked": "2026-12-25"
+    },
+    "runnersvc": {
+      "kind": "repo",
+      "title": "Runner service",
+      "path": "src-tauri/src/runner/service.rs",
+      "checked": "2026-12-25"
+    },
+    "cloudvm": {
+      "kind": "repo",
+      "title": "AWS adapter for runners",
+      "path": "src-tauri/src/runner/cloud.rs",
+      "checked": "2026-12-25"
+    },
+    "gov": {
+      "kind": "repo",
+      "title": "Load governor",
+      "path": "src-tauri/src/sysload/governor.rs",
+      "checked": "2026-12-25"
+    },
+    "toolcfg": {
+      "kind": "repo",
+      "title": "Tool settings and defaults",
+      "path": "src-tauri/src/tool_config.rs",
+      "checked": "2026-12-25"
+    },
+    "term": {
+      "kind": "repo",
+      "title": "Terminal host commands",
+      "path": "src-tauri/src/terminal/mod.rs",
+      "checked": "2026-12-25"
+    },
+    "landq": {
+      "kind": "repo",
+      "title": "Land queue engine",
+      "path": "src-tauri/src/engine/land_queue.rs",
+      "checked": "2026-12-25"
+    },
+    "mavitl": {
+      "kind": "repo",
+      "title": "Mavi timeline",
+      "path": "src/lib/components/mavi/MaviTimeline.svelte",
+      "checked": "2026-12-25"
+    },
+    "maviappr": {
+      "kind": "repo",
+      "title": "Mavi approval card",
+      "path": "src/lib/components/mavi/MaviApproval.svelte",
+      "checked": "2026-12-25"
+    },
+    "mavicomp": {
+      "kind": "repo",
+      "title": "Mavi composer",
+      "path": "src/lib/components/mavi/MaviComposer.svelte",
+      "checked": "2026-12-25"
+    },
+    "mavinew": {
+      "kind": "repo",
+      "title": "Mavi new thread form",
+      "path": "src/lib/components/mavi/MaviNewThread.svelte",
+      "checked": "2026-12-25"
+    },
+    "mavistore": {
+      "kind": "repo",
+      "title": "Mavi thread store",
+      "path": "src/lib/mavi/store.svelte.ts",
+      "checked": "2026-12-25"
+    },
+    "mavihost": {
+      "kind": "repo",
+      "title": "Mavi host",
+      "path": "src-tauri/src/mavi/mod.rs",
+      "checked": "2026-12-25"
+    },
+    "maviwire": {
+      "kind": "repo",
+      "title": "Mavi wire format and attachments",
+      "path": "src-tauri/src/mavi/wire.rs",
+      "checked": "2026-12-25"
+    },
+    "agentdef": {
+      "kind": "repo",
+      "title": "Agent default model and effort",
+      "path": "src/lib/components/AgentModelSettings.svelte",
+      "checked": "2026-12-25"
+    },
+    "reviewc": {
+      "kind": "repo",
+      "title": "Review comments sent to agents",
+      "path": "src/lib/diff/reviewComments.ts",
+      "checked": "2026-12-25"
+    },
+    "turnui": {
+      "kind": "repo",
+      "title": "Turn checkpoints panel",
+      "path": "src/lib/components/TurnCheckpointsPanel.svelte",
+      "checked": "2026-12-25"
+    },
+    "turneng": {
+      "kind": "repo",
+      "title": "Turn checkpoint engine",
+      "path": "src-tauri/src/engine/turn_checkpoint.rs",
+      "checked": "2026-12-25"
+    },
+    "turnhook": {
+      "kind": "repo",
+      "title": "Turn checkpoint hook",
+      "path": "src-tauri/src/hooks/turn_checkpoint.rs",
+      "checked": "2026-12-25"
+    },
+    "remote": {
+      "kind": "repo",
+      "title": "Remote relay entry point",
+      "path": "src-tauri/src/remote/mod.rs",
+      "checked": "2026-12-25"
+    },
+    "termpanel": {
+      "kind": "repo",
+      "title": "Terminal dock panel",
+      "path": "src/lib/components/TerminalPanel.svelte",
+      "checked": "2026-12-25"
+    },
+    "splits": {
+      "kind": "repo",
+      "title": "Terminal split tree",
+      "path": "src/lib/terminal/splitTree.ts",
+      "checked": "2026-12-25"
+    },
+    "ptyd": {
+      "kind": "repo",
+      "title": "Terminal host process",
+      "path": "src-tauri/src/bin/waylode-ptyd.rs",
+      "checked": "2026-12-25"
+    },
+    "keepterm": {
+      "kind": "repo",
+      "title": "Setting that states what survives quit",
+      "path": "src/lib/components/KeepTerminalsSetting.svelte",
+      "checked": "2026-12-25"
+    },
+    "browser": {
+      "kind": "repo",
+      "title": "Browser session commands",
+      "path": "src-tauri/src/browser/commands.rs",
+      "checked": "2026-12-25"
+    },
+    "browserui": {
+      "kind": "repo",
+      "title": "Browser pane",
+      "path": "src/lib/components/BrowserSession.svelte",
+      "checked": "2026-12-25"
+    },
+    "blast": {
+      "kind": "repo",
+      "title": "Blast radius panel",
+      "path": "src/lib/components/BlastRadiusPanel.svelte",
+      "checked": "2026-12-25"
+    },
+    "codeintel": {
+      "kind": "repo",
+      "title": "In-process code graph queries",
+      "path": "src-tauri/src/codeintel/mod.rs",
+      "checked": "2026-12-25"
+    },
+    "search": {
+      "kind": "repo",
+      "title": "Content search panel",
+      "path": "src/lib/components/ContentSearch.svelte",
+      "checked": "2026-12-25"
+    },
+    "searcheng": {
+      "kind": "repo",
+      "title": "Content search engine",
+      "path": "src-tauri/src/engine/content_search.rs",
+      "checked": "2026-12-25"
+    },
+    "editor": {
+      "kind": "repo",
+      "title": "Code viewer and editor",
+      "path": "src/lib/components/files/CodeViewer.svelte",
+      "checked": "2026-12-25"
+    },
+    "mcp": {
+      "kind": "repo",
+      "title": "MCP server",
+      "path": "src-tauri/src/mcp/mod.rs",
+      "checked": "2026-12-25"
+    },
+    "termsess": {
+      "kind": "repo",
+      "title": "Terminal session component",
+      "path": "src/lib/components/TerminalSession.svelte",
+      "checked": "2026-12-25"
+    },
+    "termdoc": {
+      "kind": "repo",
+      "title": "Terminal documentation",
+      "path": "docs/TERMINAL.md",
+      "checked": "2026-12-25"
+    },
+    "palette": {
+      "kind": "repo",
+      "title": "Command palette",
+      "path": "src/lib/components/CommandPalette.svelte",
+      "checked": "2026-12-25"
+    },
+    "keys": {
+      "kind": "repo",
+      "title": "Shortcut catalogue and rebinding rules",
+      "path": "src/lib/keyboard/keymap.ts",
+      "checked": "2026-12-25"
+    },
+    "keysui": {
+      "kind": "repo",
+      "title": "Keyboard settings",
+      "path": "src/lib/components/KeybindingsSettings.svelte",
+      "checked": "2026-12-25"
+    },
+    "shortcuts": {
+      "kind": "repo",
+      "title": "Shortcuts window with fixed entries",
+      "path": "src/lib/components/ShortcutsModal.svelte",
+      "checked": "2026-12-25"
+    },
+    "appearance": {
+      "kind": "repo",
+      "title": "Appearance settings",
+      "path": "src/lib/components/AppearanceSettings.svelte",
+      "checked": "2026-12-25"
+    },
+    "css": {
+      "kind": "repo",
+      "title": "App styles with contrast and motion rules",
+      "path": "src/app.css",
+      "checked": "2026-12-25"
+    },
+    "readme": {
+      "kind": "repo",
+      "title": "README release status",
+      "path": "README.md",
+      "checked": "2026-12-25"
+    },
+    "relwf": {
+      "kind": "repo",
+      "title": "Release workflow",
+      "path": ".github/workflows/release.yml",
+      "checked": "2026-12-25"
+    },
+    "profiles": {
+      "kind": "repo",
+      "title": "Profile export and import",
+      "path": "src/lib/components/settings/ProfilesSettingsSection.svelte",
+      "checked": "2026-12-25"
+    },
+    "importui": {
+      "kind": "repo",
+      "title": "Workspace import window",
+      "path": "src/lib/components/settings/WorkspaceImportModal.svelte",
+      "checked": "2026-12-25"
+    },
+    "importers": {
+      "kind": "repo",
+      "title": "Workspace importers",
+      "path": "src-tauri/src/workspace/importers.rs",
+      "checked": "2026-12-25"
+    },
+    "licence": {
+      "kind": "repo",
+      "title": "Licence file",
+      "path": "LICENSE",
+      "checked": "2026-12-25"
+    },
+    "pkg": {
+      "kind": "repo",
+      "title": "Package manifest with licence and version",
+      "path": "package.json",
+      "checked": "2026-12-25"
+    },
+    "telemetry": {
+      "kind": "repo",
+      "title": "Telemetry notice",
+      "path": "TELEMETRY.md",
+      "checked": "2026-12-25"
+    },
+    "cargo": {
+      "kind": "repo",
+      "title": "Rust dependencies",
+      "path": "src-tauri/Cargo.toml",
+      "checked": "2026-12-25"
+    },
+    "iface": {
+      "kind": "repo",
+      "title": "Interface settings and defaults",
+      "path": "src/lib/stores/interfaceStore.ts",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "yes",
+      "note": "The diff view stages and unstages single hunks and selected lines, by button or key.",
+      "sources": [
+        "diff",
+        "staging",
+        "lib"
+      ]
+    },
+    "git.interactive_rebase": {
+      "status": "yes",
+      "note": "A dialog reorders, squashes, fixes up, rewords and drops commits; there is no edit step that stops at a commit.",
+      "sources": [
+        "rebase",
+        "app",
+        "writer",
+        "lib"
+      ]
+    },
+    "git.conflict_editor": {
+      "status": "yes",
+      "note": "An editor shows both sides per conflict and accepts either, both or custom text; very large or binary files need a whole-side choice.",
+      "sources": [
+        "conflict",
+        "app",
+        "lib"
+      ]
+    },
+    "git.undo": {
+      "status": "partial",
+      "note": "A user can reset to an earlier HEAD position after a commit, merge or reset, and restore a just-deleted branch from its notice; there is no single undo command, and the app records operation snapshots for only a few of its own Git actions.",
+      "sources": [
+        "reflog",
+        "branchundo",
+        "commitmenu",
+        "writer"
+      ]
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "A panel creates, opens, locks, moves, repairs and removes worktrees.",
+      "sources": [
+        "wt",
+        "wtcmd",
+        "lib"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "yes",
+      "note": "Shows dependent branches as a tree and restacks them; restacking needs Git 2.53. Restacking is on main, not in a published release.",
+      "sources": [
+        "stack",
+        "restack",
+        "lib"
+      ]
+    },
+    "git.blame_history": {
+      "status": "yes",
+      "note": "Line blame and a per-file history menu; the menu lists the newest 20 commits, does not follow renames, and cannot list a path containing spaces.",
+      "sources": [
+        "blame",
+        "filehist",
+        "filehistlib",
+        "lib"
+      ]
+    },
+    "git.submodules_lfs": {
+      "status": "yes",
+      "note": "Submodules can be updated, synced and deinitialised; LFS covers previewing objects and pulling them, with no controls for tracking patterns or locks.",
+      "sources": [
+        "repopanel",
+        "lfs",
+        "diff",
+        "lib"
+      ],
+      "unreleased": true
+    },
+    "graph.lanes": {
+      "status": "yes",
+      "note": "Branches and merges are drawn as lanes beside the commit rows.",
+      "sources": [
+        "table",
+        "lanes",
+        "lib"
+      ]
+    },
+    "graph.search": {
+      "status": "yes",
+      "note": "Commits can be filtered by message, author, path, or added and removed text, with regular expressions.",
+      "sources": [
+        "history",
+        "table",
+        "lib"
+      ]
+    },
+    "graph.actions": {
+      "status": "yes",
+      "note": "A commit's menu creates a branch, resets, cherry-picks and reverts; there is no dragging of commits or branches.",
+      "sources": [
+        "commitmenu",
+        "table",
+        "branches"
+      ]
+    },
+    "graph.compare": {
+      "status": "yes",
+      "note": "Selecting two commits opens the diff between them.",
+      "sources": [
+        "commitsel",
+        "viewnav",
+        "lib"
+      ]
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "A form opens a GitHub pull request through the installed gh command-line tool.",
+      "sources": [
+        "prcreate",
+        "forgecmd",
+        "lib"
+      ]
+    },
+    "pr.review": {
+      "status": "yes",
+      "note": "Shows the diff and submits inline comments with an approve, comment or request-changes review, on GitHub only.",
+      "sources": [
+        "prdetail",
+        "forgecmd",
+        "lib"
+      ]
+    },
+    "pr.checks": {
+      "status": "yes",
+      "note": "Lists a GitHub pull request's checks, with annotations and job logs for failing ones.",
+      "sources": [
+        "prdetail",
+        "forgecmd"
+      ]
+    },
+    "pr.merge": {
+      "status": "yes",
+      "note": "Merges a GitHub pull request, pinned to the commit that was reviewed.",
+      "sources": [
+        "prdetail",
+        "forgecmd"
+      ]
+    },
+    "pr.hosts": {
+      "status": "partial",
+      "note": "GitLab and Bitbucket are limited to listing requests with CI state and posting a note; diffs, creation, approval and merging work on GitHub only.",
+      "sources": [
+        "forgeui",
+        "lib"
+      ],
+      "unreleased": true
+    },
+    "agents.parallel": {
+      "status": "yes",
+      "note": "Several agents run at once in the terminal dock and are listed together in the Agents view.",
+      "sources": [
+        "agents",
+        "tabs",
+        "app"
+      ]
+    },
+    "agents.isolation": {
+      "status": "yes",
+      "note": "An agent can be given its own worktree made by the app; this is a choice, and a plain launch uses the current checkout.",
+      "sources": [
+        "agentwt",
+        "launch",
+        "mavistart"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "yes",
+      "note": "Launches Claude Code, Codex, Grok, Antigravity and Manvi as terminal sessions; the structured chat view starts Claude Code only.",
+      "sources": [
+        "tabs",
+        "launch"
+      ]
+    },
+    "agents.messaging": {
+      "status": "yes",
+      "note": "Sessions register and send each other messages through the app's MCP tools; delivery without polling depends on the vendor's hooks.",
+      "sources": [
+        "a2a",
+        "hooks",
+        "mcp"
+      ]
+    },
+    "agents.collision": {
+      "status": "yes",
+      "note": "The Work view lists files changed in more than one worktree, and Claude Code sessions with the hook installed are asked before such an edit; other agents get no prompt.",
+      "sources": [
+        "work",
+        "collpush",
+        "hooks"
+      ]
+    },
+    "agents.board": {
+      "status": "yes",
+      "note": "A five-column board starts tracked agent runs from its cards.",
+      "sources": [
+        "board",
+        "taskagent",
+        "app"
+      ]
+    },
+    "agents.cloud": {
+      "status": "partial",
+      "note": "Claude Code or Codex can keep running in a persistent session on an SSH host the user owns; the vendor offers no hosted machines, and the AWS option needs a helper program that is not in this repository.",
+      "sources": [
+        "runners",
+        "runnersvc",
+        "cloudvm"
+      ],
+      "unreleased": true
+    },
+    "agents.load": {
+      "status": "yes",
+      "note": "Terminal and task agent launches are refused by default under critical memory pressure or low disk; structured Mavi threads do not pass this check. The low-disk refusal is on main, not in a published release.",
+      "sources": [
+        "gov",
+        "launch",
+        "term",
+        "toolcfg"
+      ]
+    },
+    "agents.batch_land": {
+      "status": "yes",
+      "note": "Selected worktree branches are merged locally as one batch, with CI steps run on the combined result by default.",
+      "sources": [
+        "wt",
+        "wtcmd",
+        "landq"
+      ],
+      "unreleased": true
+    },
+    "chat.timeline": {
+      "status": "yes",
+      "note": "Messages, tool calls and edits appear as structured items for Claude Code only; the other agents are raw terminals.",
+      "sources": [
+        "mavitl",
+        "mavihost",
+        "app"
+      ],
+      "unreleased": true
+    },
+    "chat.approvals": {
+      "status": "yes",
+      "note": "Claude Code permission requests are allowed or denied on a card in the conversation, with no allow-for-session choice; terminal agents ask in their own terminal.",
+      "sources": [
+        "maviappr",
+        "mavihost",
+        "lib"
+      ],
+      "unreleased": true
+    },
+    "chat.steer": {
+      "status": "yes",
+      "note": "Messages sent during a turn wait in a visible queue and go when the turn ends; they are not injected into the running turn.",
+      "sources": [
+        "mavicomp",
+        "mavistore"
+      ],
+      "unreleased": true
+    },
+    "chat.resume": {
+      "status": "yes",
+      "note": "A Claude Code thread is kept and resumed with its earlier turns after a restart, but its process ends when the app quits.",
+      "sources": [
+        "mavistore",
+        "mavihost"
+      ],
+      "unreleased": true
+    },
+    "chat.attachments": {
+      "status": "yes",
+      "note": "PNG, JPEG, GIF and WebP images up to 5 MiB can be attached to a Claude Code thread.",
+      "sources": [
+        "mavicomp",
+        "maviwire",
+        "lib"
+      ],
+      "unreleased": true
+    },
+    "chat.rewind": {
+      "status": "yes",
+      "note": "Restores files, not the conversation, from a turn checkpoint; checkpoints are off by default and captured on macOS only.",
+      "sources": [
+        "turnui",
+        "turneng",
+        "turnhook",
+        "lib"
+      ],
+      "unreleased": true
+    },
+    "chat.model": {
+      "status": "yes",
+      "note": "The model is chosen when a thread is started; reasoning effort is set for terminal agents, not in the chat view.",
+      "sources": [
+        "mavinew",
+        "agentdef"
+      ],
+      "unreleased": true
+    },
+    "chat.diff": {
+      "status": "yes",
+      "note": "Comments left on diff lines can be sent to an agent terminal or a chat thread.",
+      "sources": [
+        "diff",
+        "reviewc"
+      ],
+      "unreleased": true
+    },
+    "chat.remote": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The remote relay in this build always refuses to start and says hosted relay mode is not included.",
+      "sources": [
+        "remote"
+      ]
+    },
+    "terminal.builtin": {
+      "status": "yes",
+      "note": "An interactive terminal dock sits below every view.",
+      "sources": [
+        "termpanel",
+        "term",
+        "app"
+      ]
+    },
+    "terminal.splits": {
+      "status": "yes",
+      "note": "Tabs and nested row and column splits, with a limit on visible panes.",
+      "sources": [
+        "termpanel",
+        "splits"
+      ]
+    },
+    "terminal.persist": {
+      "status": "yes",
+      "note": "Shells and terminal agents keep running in a separate host process after the app quits, on macOS and Linux code paths; on Windows they end with the app.",
+      "sources": [
+        "ptyd",
+        "term",
+        "keepterm"
+      ]
+    },
+    "terminal.browser": {
+      "status": "yes",
+      "note": "A browser pane opens in the dock on macOS only; other systems return an unsupported error.",
+      "sources": [
+        "browser",
+        "browserui",
+        "termpanel"
+      ]
+    },
+    "code.graph": {
+      "status": "yes",
+      "note": "Shows callers and the effect of a change to people and to agents; the index must first be built by the separately installed devmap tool.",
+      "sources": [
+        "blast",
+        "codeintel",
+        "mcp"
+      ]
+    },
+    "code.search": {
+      "status": "yes",
+      "note": "Searches file contents across the repository and says when results were cut.",
+      "sources": [
+        "search",
+        "searcheng",
+        "lib"
+      ]
+    },
+    "code.editor": {
+      "status": "yes",
+      "note": "A plain text editor saves repository files; it has no completion or language server.",
+      "sources": [
+        "editor",
+        "lib"
+      ]
+    },
+    "code.mcp_server": {
+      "status": "yes",
+      "note": "A bundled MCP server exposes repository, session, task and code-graph tools to other agents, for repositories the user has trusted.",
+      "sources": [
+        "mcp"
+      ]
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "partial",
+      "note": "A screen reader mode exists for the terminal only, is off by default, and does not expose the shell's input line; no named screen reader is documented as supported for the rest of the app.",
+      "sources": [
+        "termsess",
+        "termdoc"
+      ]
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "A searchable command list opens with Cmd or Ctrl and K.",
+      "sources": [
+        "palette",
+        "app"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "partial",
+      "note": "Catalogued actions can be rebound in settings or a file; menu, repository tab and some diff shortcuts are fixed.",
+      "sources": [
+        "keys",
+        "keysui",
+        "shortcuts"
+      ],
+      "unreleased": true
+    },
+    "a11y.vision": {
+      "status": "yes",
+      "note": "A reduce-motion setting, plus styles that follow the system's higher-contrast preference; there is no colour-blind theme.",
+      "sources": [
+        "appearance",
+        "css"
+      ]
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "The only published build is the v0.2.0-beta.1 pre-release for macOS, which is not notarised; there is no stable release.",
+      "sources": [
+        "readme",
+        "relwf"
+      ]
+    },
+    "platform.windows": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The published release holds macOS files only; Windows installers are configured for beta 2, which is not published.",
+      "sources": [
+        "readme",
+        "relwf"
+      ]
+    },
+    "platform.linux": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The published release holds macOS files only; Linux packages are configured for beta 2, which is not published.",
+      "sources": [
+        "readme",
+        "relwf"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "partial",
+      "note": "Settings move between machines only by manually exporting and importing JSON.",
+      "sources": [
+        "profiles",
+        "lib"
+      ],
+      "unreleased": true
+    },
+    "platform.import": {
+      "status": "partial",
+      "note": "Finds repositories from Cursor, VS Code and GitKraken and opens them one at a time; MCP entries are only listed, and no settings or sessions are imported.",
+      "sources": [
+        "importui",
+        "importers"
+      ],
+      "unreleased": true
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "Free, with no paid tier needed for the desktop app; agent plans are paid for separately.",
+      "sources": [
+        "licence",
+        "pkg"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "yes",
+      "note": "The MIT or Apache 2.0 terms allow commercial use, with no limit on private repositories.",
+      "sources": [
+        "licence"
+      ]
+    },
+    "licence.no_account": {
+      "status": "yes",
+      "note": "The desktop app opens and works without a vendor account; GitHub features use the user's own gh sign-in.",
+      "sources": [
+        "readme",
+        "app"
+      ]
+    },
+    "licence.open_source": {
+      "status": "yes",
+      "note": "Source is under MIT or Apache 2.0, at the user's choice.",
+      "sources": [
+        "licence",
+        "pkg"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "yes",
+      "note": "States that it has no product telemetry, and the update check is off by default; its own full network audit is still pending.",
+      "sources": [
+        "telemetry",
+        "cargo",
+        "iface"
+      ]
+    }
+  }
+}

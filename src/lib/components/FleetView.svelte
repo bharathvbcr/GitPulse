@@ -106,27 +106,25 @@
    * goes through `FleetCell`, and every aggregate above the grid goes through
    * `tally` or `fleetPulse`, both of which carry what they could not count.
    */
-  import {
-    Boxes,
-    CircleAlert,
-    Clock,
-    FolderGit2,
-    GitBranch,
-    HardDrive,
-    LayoutGrid,
-    ArrowDownToLine,
-    ChevronDown,
-    ChevronRight,
-    CloudDownload,
-    Columns3,
-    RefreshCw,
-    Search,
-    ShieldAlert,
-    SquareCode,
-    Trash2,
-    Trees,
-    X,
-  } from "@lucide/svelte";
+  import Boxes from "@lucide/svelte/icons/boxes";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import Clock from "@lucide/svelte/icons/clock";
+  import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import LayoutGrid from "@lucide/svelte/icons/layout-grid";
+  import ArrowDownToLine from "@lucide/svelte/icons/arrow-down-to-line";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CloudDownload from "@lucide/svelte/icons/cloud-download";
+  import Columns3 from "@lucide/svelte/icons/columns-3";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Search from "@lucide/svelte/icons/search";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import SquareCode from "@lucide/svelte/icons/square-code";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Trees from "@lucide/svelte/icons/trees";
+  import X from "@lucide/svelte/icons/x";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { terminalLaunchRequests } from "../terminal/launchRequests";

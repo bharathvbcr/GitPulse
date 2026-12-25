@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { ExternalLink } from "@lucide/svelte";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
 
   /**
    * The row-level "open this on GitHub" button.

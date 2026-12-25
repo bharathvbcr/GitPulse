@@ -4,7 +4,9 @@
 <script lang="ts">
   // `ShieldQuestionMark`, not the `ShieldQuestion` alias: that one is
   // deprecated upstream and resolves through the aliases barrel.
-  import { ShieldAlert, ShieldCheck, ShieldQuestionMark } from "@lucide/svelte";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import ShieldQuestionMark from "@lucide/svelte/icons/shield-question-mark";
   import { toneLabel } from "../../health/format";
   import { roleTextClass, roleTone } from "./tone";
   import { healthSectionDomId } from "../../health/sections";

@@ -11,7 +11,9 @@
    * One second ticker, only while something runs and the page is visible.
    * The oldest few are listed; the rest are counted, never dropped.
    */
-  import { Bot, LoaderCircle, SquareTerminal } from "@lucide/svelte";
+  import Bot from "@lucide/svelte/icons/bot";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import type { ThreadState } from "../../mavi/types";
   import { elapsed, progressHeadline, PROGRESS_ROWS, threadProgress } from "../../mavi/progress";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";

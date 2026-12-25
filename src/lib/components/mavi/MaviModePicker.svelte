@@ -10,17 +10,15 @@
    * into an inline danger confirmation step with an explicit acknowledgement
    * checkbox so mid-chat escalation never clutters the composer toolbar.
    */
-  import {
-    Check,
-    ChevronDown,
-    Eye,
-    LoaderCircle,
-    Pencil,
-    ShieldAlert,
-    ShieldCheck,
-    ShieldQuestion,
-    Sparkles,
-  } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import Eye from "@lucide/svelte/icons/eye";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import ShieldQuestion from "@lucide/svelte/icons/shield-question";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
   import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";

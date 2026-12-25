@@ -903,7 +903,16 @@ fn an_agent_lists_the_board_without_the_archive() {
         input.insert("archived".into(), json!(true));
     });
 
-    let board = list_tasks(&store, repo_path, None, false, 200, None).unwrap();
+    let board = list_tasks(
+        &store,
+        repo_path,
+        None,
+        false,
+        200,
+        None,
+        TaskFilter::default(),
+    )
+    .unwrap();
     let ids: Vec<&str> = board["tasks"]
         .as_array()
         .unwrap()
@@ -925,11 +934,93 @@ fn an_agent_lists_the_board_without_the_archive() {
     }
 
     // The archive is asked for by name, and holds only the archived task.
-    let archive = list_tasks(&store, repo_path, None, true, 200, None).unwrap();
+    let archive = list_tasks(
+        &store,
+        repo_path,
+        None,
+        true,
+        200,
+        None,
+        TaskFilter::default(),
+    )
+    .unwrap();
     assert_eq!(archive["total"], 1, "{archive}");
     assert_eq!(archive["tasks"][0]["item_id"], archived.as_str());
     assert_eq!(archive["tasks"][0]["archived"], true);
     assert_eq!(archive["tasks"][0]["completed_at"], Value::Null);
+
+    // An agent can search: every word as a prefix of a title or description
+    // word, and one exact label.
+    person_edits(&store, &open, |input| {
+        input.insert("labels".into(), json!(["ui"]));
+    });
+    let ids_of = |page: &Value| -> Vec<String> {
+        page["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["item_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let found = list_tasks(
+        &store,
+        repo_path,
+        None,
+        false,
+        200,
+        None,
+        TaskFilter {
+            query: Some("fini boar"),
+            label: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(ids_of(&found), vec![done.clone()], "{found}");
+    let labelled = list_tasks(
+        &store,
+        repo_path,
+        None,
+        false,
+        200,
+        None,
+        TaskFilter {
+            query: None,
+            label: Some("ui"),
+        },
+    )
+    .unwrap();
+    assert_eq!(ids_of(&labelled), vec![open.clone()], "{labelled}");
+    let blank = list_tasks(
+        &store,
+        repo_path,
+        None,
+        false,
+        200,
+        None,
+        TaskFilter {
+            query: Some("  "),
+            label: Some(" "),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        blank["total"], 2,
+        "a blank query or label is not given: {blank}"
+    );
+    let none = list_tasks(
+        &store,
+        repo_path,
+        None,
+        false,
+        200,
+        None,
+        TaskFilter {
+            query: Some("never"),
+            label: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(none["total"], 0, "{none}");
 }
 
 /// An archived task is off the board in any column, so it is not open work

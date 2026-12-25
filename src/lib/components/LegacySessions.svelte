@@ -8,7 +8,7 @@
    * them (that is a later stage); it can stop them and read what they printed.
    * The decisions are in `terminal/legacySessions.ts`; this only draws them.
    */
-  import { Archive } from "@lucide/svelte";
+  import Archive from "@lucide/svelte/icons/archive";
   import { describeError } from "../ui/copy/describeFailure";
   import { askConfirm } from "../stores/modalStore";
   import {

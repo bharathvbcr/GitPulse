@@ -3,22 +3,20 @@
 
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import {
-    Cloud,
-    Cpu,
-    Download,
-    HardDrive,
-    Pencil,
-    Play,
-    Plus,
-    RefreshCw,
-    RotateCcw,
-    Server,
-    ShieldCheck,
-    Square,
-    Trash2,
-    Wrench,
-  } from "@lucide/svelte";
+  import Cloud from "@lucide/svelte/icons/cloud";
+  import Cpu from "@lucide/svelte/icons/cpu";
+  import Download from "@lucide/svelte/icons/download";
+  import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import Play from "@lucide/svelte/icons/play";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Server from "@lucide/svelte/icons/server";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Square from "@lucide/svelte/icons/square";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Wrench from "@lucide/svelte/icons/wrench";
   import RunnerApprovals from "./RunnerApprovals.svelte";
   import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
   import BringBackReview from "./BringBackReview.svelte";
@@ -921,8 +919,11 @@
     <div class="flex flex-col gap-3">
       <h4 class="gp-label flex items-center gap-1.5">
         <Cloud size={12} />
-        <span>Cloud VMs (BYOK AWS)</span>
+        <span>Cloud VMs (AWS, helper required)</span>
       </h4>
+      <p id="cloud-helper-note" class="text-meta text-textMuted" data-testid="cloud-helper-note">
+        Creating or tearing down a VM needs <code class="font-mono">gitpulse-cloud</code>, a separate helper that does not come with Waylode. You can save the settings below without it.
+      </p>
 
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
@@ -991,6 +992,7 @@
             data-variant="primary"
             data-size="sm"
             disabled={!vmAlias.trim() || !vmLabel.trim() || busyId === "provision-vm"}
+            aria-describedby="cloud-helper-note"
             data-testid="provision-create-btn"
           >
             <Cpu size={11} />

@@ -8,7 +8,12 @@
   import { rowHeight } from "../ui/density";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
-  import { Bug, CornerLeftUp, FileCode, Search, Undo2, X } from "@lucide/svelte";
+  import Bug from "@lucide/svelte/icons/bug";
+  import CornerLeftUp from "@lucide/svelte/icons/corner-left-up";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import Search from "@lucide/svelte/icons/search";
+  import Undo2 from "@lucide/svelte/icons/undo-2";
+  import X from "@lucide/svelte/icons/x";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { coverageHitClass } from "../coverage/format";

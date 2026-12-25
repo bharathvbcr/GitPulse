@@ -31,7 +31,7 @@
    * then hands control back so the caller can retry the commit.
    */
   import { onMount, tick } from "svelte";
-  import { UserRound } from "@lucide/svelte";
+  import UserRound from "@lucide/svelte/icons/user-round";
   import { repoStore } from "../stores/repoStore";
   import { identityProblem, type IdentityScope } from "../repos/gitPreflight";
 

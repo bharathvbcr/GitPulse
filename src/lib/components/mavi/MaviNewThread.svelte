@@ -9,20 +9,18 @@
    * card toolbar hold agent/model, target, and permission mode choices.
    */
   import { onMount, tick, untrack } from "svelte";
-  import {
-    AtSign,
-    Check,
-    ChevronDown,
-    CircleCheck,
-    Laptop,
-    LoaderCircle,
-    Paperclip,
-    RefreshCw,
-    RotateCcw,
-    Server,
-    Slash,
-    TriangleAlert,
-  } from "@lucide/svelte";
+  import AtSign from "@lucide/svelte/icons/at-sign";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import CircleCheck from "@lucide/svelte/icons/circle-check";
+  import Laptop from "@lucide/svelte/icons/laptop";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import Paperclip from "@lucide/svelte/icons/paperclip";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Server from "@lucide/svelte/icons/server";
+  import Slash from "@lucide/svelte/icons/slash";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { checkRemote } from "../../mavi/remoteCheck";
   import { maviStore } from "../../mavi/store.svelte";

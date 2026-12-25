@@ -1,0 +1,432 @@
+{
+  "schema": 1,
+  "id": "lazygit",
+  "name": "lazygit",
+  "version": "0.68.0 (12 December 2026)",
+  "checked": "2026-12-25",
+  "sources": {
+    "readme": {
+      "kind": "web",
+      "title": "lazygit README (v0.68.0)",
+      "url": "https://raw.githubusercontent.com/jesseduffield/lazygit/v0.68.0/README.md",
+      "checked": "2026-12-25"
+    },
+    "keys": {
+      "kind": "web",
+      "title": "lazygit keybindings (v0.68.0)",
+      "url": "https://raw.githubusercontent.com/jesseduffield/lazygit/v0.68.0/docs/keybindings/Keybindings_en.md",
+      "checked": "2026-12-25"
+    },
+    "undo": {
+      "kind": "web",
+      "title": "Undo/Redo in lazygit (v0.68.0)",
+      "url": "https://raw.githubusercontent.com/jesseduffield/lazygit/v0.68.0/docs/Undoing.md",
+      "checked": "2026-12-25"
+    },
+    "strings": {
+      "kind": "web",
+      "title": "lazygit source: English interface text (v0.68.0)",
+      "url": "https://raw.githubusercontent.com/jesseduffield/lazygit/v0.68.0/pkg/i18n/english.go",
+      "checked": "2026-12-25"
+    },
+    "stacked": {
+      "kind": "web",
+      "title": "Working with stacked branches (v0.68.0)",
+      "url": "https://raw.githubusercontent.com/jesseduffield/lazygit/v0.68.0/docs/Stacked_Branches.md",
+      "checked": "2026-12-25"
+    },
+    "search": {
+      "kind": "web",
+      "title": "lazygit Searching/Filtering (v0.68.0)",
+      "url": "https://raw.githubusercontent.com/jesseduffield/lazygit/v0.68.0/docs/Searching.md",
+      "checked": "2026-12-25"
+    },
+    "config": {
+      "kind": "web",
+      "title": "lazygit user config docs (v0.68.0)",
+      "url": "https://raw.githubusercontent.com/jesseduffield/lazygit/v0.68.0/docs/Config.md",
+      "checked": "2026-12-25"
+    },
+    "branches": {
+      "kind": "web",
+      "title": "lazygit source: branch and pull request display (v0.68.0)",
+      "url": "https://raw.githubusercontent.com/jesseduffield/lazygit/v0.68.0/pkg/gui/presentation/branches.go",
+      "checked": "2026-12-25"
+    },
+    "license": {
+      "kind": "web",
+      "title": "lazygit LICENSE (v0.68.0)",
+      "url": "https://raw.githubusercontent.com/jesseduffield/lazygit/v0.68.0/LICENSE",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "yes",
+      "note": "A changed file's diff can be staged by hunk or by a selected range of lines.",
+      "quote": "When you want only part of a hunk, press",
+      "sources": [
+        "readme"
+      ]
+    },
+    "git.interactive_rebase": {
+      "status": "yes",
+      "note": "Commits can be squashed, fixed up, dropped, edited, reworded and moved from the commits view.",
+      "quote": "to start an interactive rebase",
+      "sources": [
+        "readme",
+        "keys"
+      ]
+    },
+    "git.conflict_editor": {
+      "status": "yes",
+      "note": "The merging panel picks either hunk or both for each conflict; free-text edits open an external editor.",
+      "quote": "| `` b `` | Pick both hunks |",
+      "sources": [
+        "keys"
+      ]
+    },
+    "git.undo": {
+      "status": "yes",
+      "note": "Undo and redo walk back through the reflog; working tree and stash changes, pushes and branch creation are not covered.",
+      "quote": "Lazygit can read through your reflog for you and walk back action by action",
+      "sources": [
+        "undo"
+      ]
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "Worktrees can be created, switched to and removed.",
+      "quote": "This will both delete the worktree's directory, as well as metadata about the worktree",
+      "sources": [
+        "strings",
+        "readme"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "yes",
+      "note": "Marks the branch heads of a stack in the commit list; rebasing the stack as a whole relies on Git's rebase.updateRefs setting.",
+      "quote": "Lazygit visualizes the individual branch heads in the stack by marking them with a",
+      "sources": [
+        "stacked"
+      ]
+    },
+    "git.blame_history": {
+      "status": "partial",
+      "note": "Commits can be filtered to one file's history; for blame, it finds the commit that last changed a selected line, and no annotated file view was found.",
+      "quote": "Select the commit that last changed the selected line",
+      "sources": [
+        "keys",
+        "search"
+      ]
+    },
+    "git.submodules_lfs": {
+      "status": "partial",
+      "note": "Submodules can be added, entered, updated and removed; no Git LFS feature was found.",
+      "quote": "Remove the selected submodule and its corresponding directory",
+      "sources": [
+        "keys"
+      ]
+    },
+    "graph.lanes": {
+      "status": "yes",
+      "note": "The commits view draws a commit graph coloured by author.",
+      "quote": "When viewing the commit graph in an enlarged window",
+      "sources": [
+        "readme"
+      ]
+    },
+    "graph.search": {
+      "status": "yes",
+      "note": "The commits view can be searched by text and filtered by file path or author.",
+      "quote": "You can filter the commits view to only show commits which contain changes to a given file path",
+      "sources": [
+        "search",
+        "strings"
+      ]
+    },
+    "graph.actions": {
+      "status": "yes",
+      "note": "Keys in the commits view run actions such as cherry-pick, revert, reset, tag and rebase on the selected commit.",
+      "quote": "Create a revert commit for the selected commit",
+      "sources": [
+        "keys"
+      ]
+    },
+    "graph.compare": {
+      "status": "yes",
+      "note": "A commit, branch or other ref can be marked and diffed against any other selected one.",
+      "quote": "mark that commit so that any other commit you select will be diffed against it",
+      "sources": [
+        "readme"
+      ]
+    },
+    "pr.create": {
+      "status": "partial",
+      "note": "The create command opens the host's pull request page in the browser.",
+      "quote": "Specify the external command to invoke when opening URL links (i.e. creating MR/PR in GitLab, BitBucket or GitHub)",
+      "sources": [
+        "config",
+        "keys"
+      ]
+    },
+    "pr.review": {
+      "status": "unverified",
+      "note": "A key opens the pull request in the browser to comment there; reviewing in the app was not found."
+    },
+    "pr.checks": {
+      "status": "yes",
+      "note": "Shows the check state (passing, pending or failing) of a branch's GitHub pull request; it needs the gh tool to be signed in.",
+      "quote": "The checks status links to the checks tab",
+      "sources": [
+        "branches",
+        "readme"
+      ]
+    },
+    "pr.merge": {
+      "status": "unverified",
+      "note": "Not found in the docs or keybindings list."
+    },
+    "pr.hosts": {
+      "status": "partial",
+      "note": "For GitLab, Bitbucket, Azure DevOps, Gitea and Codeberg only the browser page for creating a pull request is opened; pull request status is GitHub only.",
+      "quote": "is the URL where your git service exposes a web interface and APIs",
+      "sources": [
+        "config"
+      ]
+    },
+    "agents.parallel": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.isolation": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.multi_vendor": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.messaging": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.collision": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.board": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.cloud": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.load": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "agents.batch_land": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "chat.timeline": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "chat.approvals": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "chat.steer": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "chat.resume": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "chat.attachments": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "chat.rewind": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "chat.model": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "chat.diff": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "chat.remote": {
+      "status": "unverified",
+      "note": "No coding-agent feature was found in the docs or keybindings list."
+    },
+    "terminal.builtin": {
+      "status": "na",
+      "note": "lazygit is itself a program that runs inside the user's terminal; a prompt runs single shell commands.",
+      "quote": "in your terminal inside a git repository",
+      "sources": [
+        "readme",
+        "config"
+      ]
+    },
+    "terminal.splits": {
+      "status": "na",
+      "note": "Tabs and splits belong to the terminal that lazygit runs in.",
+      "quote": "in your terminal inside a git repository",
+      "sources": [
+        "readme"
+      ]
+    },
+    "terminal.persist": {
+      "status": "na",
+      "note": "lazygit hosts no terminal session of its own; it runs inside the user's terminal.",
+      "quote": "in your terminal inside a git repository",
+      "sources": [
+        "readme"
+      ]
+    },
+    "terminal.browser": {
+      "status": "no",
+      "basis": "structural",
+      "note": "It is a text interface drawn in a terminal, so it cannot embed a browser; links open in an external one.",
+      "quote": "A simple terminal UI for git commands",
+      "sources": [
+        "readme"
+      ]
+    },
+    "code.graph": {
+      "status": "unverified",
+      "note": "Not found in the docs or keybindings list."
+    },
+    "code.search": {
+      "status": "unverified",
+      "note": "Views can be searched and filtered; a search of file contents across the repository was not found."
+    },
+    "code.editor": {
+      "status": "unverified",
+      "note": "Files open in an external editor; no built-in file editor was found."
+    },
+    "code.mcp_server": {
+      "status": "unverified",
+      "note": "Not found in the docs."
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "unverified",
+      "note": "Not found in the docs."
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "The ? menu lists the commands for the current view, is filtered by typing, and runs the chosen one.",
+      "quote": "menus can be filtered simply by typing",
+      "sources": [
+        "search",
+        "keys"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "yes",
+      "note": "Shortcuts are set, changed or disabled in the config file.",
+      "quote": "You can disable certain key bindings by specifying",
+      "sources": [
+        "config"
+      ]
+    },
+    "a11y.vision": {
+      "status": "unverified",
+      "note": "Interface colours can be set in the config file; no high-contrast or colour-blind theme and no reduced-motion setting was found."
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "Binary releases cover macOS 12 or later.",
+      "quote": "You can also download binary releases for Windows, macOS (12+), Linux and FreeBSD",
+      "sources": [
+        "readme"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "Binary releases cover Windows, with a PowerShell install command.",
+      "quote": "You can also download binary releases for Windows, macOS (12+), Linux and FreeBSD",
+      "sources": [
+        "readme"
+      ]
+    },
+    "platform.linux": {
+      "status": "yes",
+      "note": "Binary releases cover Linux, and several distributions package it.",
+      "quote": "You can also download binary releases for Windows, macOS (12+), Linux and FreeBSD",
+      "sources": [
+        "readme"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "unverified",
+      "note": "Settings are a local config file; no sync or export was found."
+    },
+    "platform.import": {
+      "status": "unverified",
+      "note": "Not found in the docs."
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "The software is free of charge; donations are optional.",
+      "quote": "Permission is hereby granted, free of charge, to any person obtaining a copy",
+      "sources": [
+        "license"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "yes",
+      "note": "The MIT licence permits use without restriction, which includes commercial work and private repositories.",
+      "quote": "to deal in the Software without restriction, including without limitation the rights to use",
+      "sources": [
+        "license"
+      ]
+    },
+    "licence.no_account": {
+      "status": "yes",
+      "note": "It is started from a terminal inside a repository with no sign-in step; a GitHub login is needed only for pull request status.",
+      "quote": "you need to do `gh auth login` once to allow lazygit to access GitHub",
+      "sources": [
+        "readme"
+      ]
+    },
+    "licence.open_source": {
+      "status": "yes",
+      "note": "The source is under the MIT licence.",
+      "quote": "Permission is hereby granted, free of charge, to any person obtaining a copy",
+      "sources": [
+        "license"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "unverified",
+      "note": "No statement about telemetry was found; the update check can be turned off in the config file."
+    }
+  }
+}

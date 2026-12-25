@@ -69,33 +69,31 @@
   import { portal } from "../dom/portal";
   import Checkbox from "./Checkbox.svelte";
   import ChurnBar from "./ChurnBar.svelte";
-  import {
-    AlertTriangle,
-    ChevronDown,
-    ChevronRight,
-    Cloud,
-    Copy,
-    Crosshair,
-    Download,
-    FileDiff,
-    GitBranch,
-    GitCompare,
-    GitMerge,
-    Loader2,
-    MoreHorizontal,
-    Pencil,
-    Plus,
-    RefreshCw,
-    Search,
-    ShieldAlert,
-    ShieldCheck,
-    Sparkles,
-    Star,
-    Tag,
-    Trash2,
-    Upload,
-    X,
-  } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Cloud from "@lucide/svelte/icons/cloud";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Crosshair from "@lucide/svelte/icons/crosshair";
+  import Download from "@lucide/svelte/icons/download";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitCompare from "@lucide/svelte/icons/git-compare";
+  import GitMerge from "@lucide/svelte/icons/git-merge";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
+  import MoreHorizontal from "@lucide/svelte/icons/more-horizontal";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Search from "@lucide/svelte/icons/search";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import Star from "@lucide/svelte/icons/star";
+  import Tag from "@lucide/svelte/icons/tag";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Upload from "@lucide/svelte/icons/upload";
+  import X from "@lucide/svelte/icons/x";
 
   const FILTER_DEBOUNCE_MS = 80;
   // First-paint estimates for the context menu before the portaled node
@@ -217,13 +215,21 @@
   let scrollTop = $state(0);
   let viewportHeight = $state(450);
 
-  let workAdd = $derived($repoStore.statuses.reduce((n, s) => n + (s.additions || 0), 0));
-  let workDel = $derived($repoStore.statuses.reduce((n, s) => n + (s.deletions || 0), 0));
+  // The lists are read through identity-compared deriveds: repoStore
+  // publishes a fresh object on every commit-message keystroke and status
+  // poll, and a walk of `$repoStore.branches` here regrouped, refiltered and
+  // re-measured the whole branch list on each one. The store keeps each
+  // array's identity until its contents change.
+  const listStatuses = $derived($repoStore.statuses);
+  const listBranches = $derived($repoStore.branches);
+  const listTags = $derived($repoStore.tags);
+  let workAdd = $derived(listStatuses.reduce((n, s) => n + (s.additions || 0), 0));
+  let workDel = $derived(listStatuses.reduce((n, s) => n + (s.deletions || 0), 0));
   let statsPending = $derived($repoStore.statsPending ?? false);
   let statsFailed = $derived($repoStore.statsFailed ?? false);
 
   // Grouping, filtering, and flattening pipeline
-  let groupedSections = $derived(groupBranches($repoStore.branches, $repoStore.tags, pinnedNames));
+  let groupedSections = $derived(groupBranches(listBranches, listTags, pinnedNames));
   let filteredSections = $derived(filterBranchSections(groupedSections, debouncedQuery, activeTab));
   let allRows = $derived(flattenRows(filteredSections, isCollapsed));
 
@@ -262,15 +268,15 @@
   // Counts for quick filter tabs. The pinned chip mirrors the Pinned SECTION,
   // which only lists names that still resolve to live branches — counting the
   // stored set would advertise pins whose branches were deleted elsewhere.
-  let localCount = $derived($repoStore.branches.filter((b) => !b.is_remote).length);
-  let remoteCount = $derived($repoStore.branches.filter((b) => b.is_remote).length);
+  let localCount = $derived(listBranches.filter((b) => !b.is_remote).length);
+  let remoteCount = $derived(listBranches.filter((b) => b.is_remote).length);
   let pinnedCount = $derived(
     groupedSections.find((s) => s.kind === "pinned")?.branchCount ?? 0
   );
   let staleCount = $derived(
-    $repoStore.branches.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
+    listBranches.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
   );
-  let activeCount = $derived($repoStore.branches.length - staleCount);
+  let activeCount = $derived(listBranches.length - staleCount);
 
   function isCollapsed(id: string, kind: BranchSection["kind"]): boolean {
     if (id in collapsed) return collapsed[id];
@@ -556,6 +562,8 @@
   async function submitCreate() {
     const name = createName.trim();
     if (!name) return;
+    // Captured at submit, before any prompt: the branch lands in the
+    // repository the form was filled in for, whichever path runs.
     const target = repoStore.captureTarget();
     if (createOrphan) {
       const confirmed = await askConfirm({

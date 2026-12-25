@@ -92,6 +92,11 @@ fn a_walk_cut_short_reports_a_floor_not_a_total() {
 #[cfg(unix)]
 #[test]
 fn an_unreadable_part_is_a_floor_and_an_unreadable_root_is_not_zero_bytes() {
+    if !crate::test_support::mode_000_denies(
+        "an_unreadable_part_is_a_floor_and_an_unreadable_root_is_not_zero_bytes",
+    ) {
+        return;
+    }
     let (_temp, root) = temp();
     let data = root.join("data");
     file(&data.join("a.bin"), 100);

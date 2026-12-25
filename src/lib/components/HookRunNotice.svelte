@@ -9,7 +9,7 @@
    * at 90 s, so the user is the one who decides when a slow hook has run long
    * enough (the backend still stops it at its own, much later, deadline).
    */
-  import { Square } from "@lucide/svelte";
+  import Square from "@lucide/svelte/icons/square";
   import { repoStore } from "../stores/repoStore";
   import { describeFailure } from "../ui/copy/describeFailure";
 

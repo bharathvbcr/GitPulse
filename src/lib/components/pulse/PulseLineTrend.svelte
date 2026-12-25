@@ -4,7 +4,9 @@
 <script lang="ts">
   import { computeLineChanges, computeLocTrend } from "../../pulse/metrics";
   import type { PulseCommitSummary, WeeklyLineBucket } from "../../pulse/types";
-  import { ArrowDown, ArrowUp, TrendingUp } from "@lucide/svelte";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import TrendingUp from "@lucide/svelte/icons/trending-up";
 
   let {
     commits = [],

@@ -5,7 +5,7 @@
   import { repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import { PanelBottom } from "@lucide/svelte";
+  import PanelBottom from "@lucide/svelte/icons/panel-bottom";
   import { onDestroy, untrack } from "svelte";
   import type { LeaseWaiter } from "../stores/hostLoadStore";
   import type { TerminalContext } from "../terminal/sessionContext";

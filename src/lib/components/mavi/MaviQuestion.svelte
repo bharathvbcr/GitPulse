@@ -13,7 +13,9 @@
    * Answered or declined, the same card stays in the timeline with what was
    * chosen, so the conversation shows what the agent was told.
    */
-  import { MessageCircleQuestion, Check, X } from "@lucide/svelte";
+  import MessageCircleQuestion from "@lucide/svelte/icons/message-circle-question";
+  import Check from "@lucide/svelte/icons/check";
+  import X from "@lucide/svelte/icons/x";
   import type { ToolItem } from "../../mavi/types";
   import { answersFromResult, buildAnswers, parseQuestions, type Pick } from "../../mavi/questions";
 

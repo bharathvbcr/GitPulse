@@ -1,0 +1,623 @@
+{
+  "schema": 1,
+  "id": "warp",
+  "name": "Warp",
+  "version": "v0.2026.12.16.08.18 (2026-12-17)",
+  "checked": "2026-12-25",
+  "sources": {
+    "cl": {
+      "kind": "web",
+      "title": "Warp changelog 2026",
+      "url": "https://docs.warp.dev/changelog/2026.md",
+      "checked": "2026-12-25"
+    },
+    "rev": {
+      "kind": "web",
+      "title": "Code Review panel",
+      "url": "https://docs.warp.dev/code/code-review.md",
+      "checked": "2026-12-25"
+    },
+    "tabcfg": {
+      "kind": "web",
+      "title": "Tab Configs",
+      "url": "https://docs.warp.dev/terminal/windows/tab-configs.md",
+      "checked": "2026-12-25"
+    },
+    "ssh": {
+      "kind": "web",
+      "title": "Feature support over SSH",
+      "url": "https://docs.warp.dev/code/ssh-feature-support.md",
+      "checked": "2026-12-25"
+    },
+    "glab": {
+      "kind": "web",
+      "title": "Connect GitLab to your factory",
+      "url": "https://docs.warp.dev/factories/integrations/gitlab.md",
+      "checked": "2026-12-25"
+    },
+    "cc": {
+      "kind": "web",
+      "title": "Migrate to Warp from Claude Code",
+      "url": "https://docs.warp.dev/getting-started/migrate-to-warp/migrate-to-warp-from-claude-code.md",
+      "checked": "2026-12-25"
+    },
+    "cli": {
+      "kind": "web",
+      "title": "Third-party CLI agents overview",
+      "url": "https://docs.warp.dev/agents/cli-agents/overview.md",
+      "checked": "2026-12-25"
+    },
+    "orch": {
+      "kind": "web",
+      "title": "Multi-agent orchestration",
+      "url": "https://docs.warp.dev/platform/orchestration.md",
+      "checked": "2026-12-25"
+    },
+    "cloud": {
+      "kind": "web",
+      "title": "Cloud agents overview",
+      "url": "https://docs.warp.dev/platform.md",
+      "checked": "2026-12-25"
+    },
+    "worker": {
+      "kind": "web",
+      "title": "Self-hosted worker reference",
+      "url": "https://docs.warp.dev/factories/self-hosting/reference.md",
+      "checked": "2026-12-25"
+    },
+    "diffs": {
+      "kind": "web",
+      "title": "Agent code diffs and review",
+      "url": "https://docs.warp.dev/agents/local-agents/code-diffs.md",
+      "checked": "2026-12-25"
+    },
+    "perm": {
+      "kind": "web",
+      "title": "Profiles and permissions",
+      "url": "https://docs.warp.dev/agents/capabilities/agent-profiles-permissions.md",
+      "checked": "2026-12-25"
+    },
+    "queue": {
+      "kind": "web",
+      "title": "Prompt queueing",
+      "url": "https://docs.warp.dev/agents/local-agents/interacting-with-agents/prompt-queueing.md",
+      "checked": "2026-12-25"
+    },
+    "conv": {
+      "kind": "web",
+      "title": "Cloud-synced conversations",
+      "url": "https://docs.warp.dev/agents/local-agents/cloud-conversations.md",
+      "checked": "2026-12-25"
+    },
+    "img": {
+      "kind": "web",
+      "title": "Images as context",
+      "url": "https://docs.warp.dev/agents/local-agents/agent-context/images-as-context.md",
+      "checked": "2026-12-25"
+    },
+    "slash": {
+      "kind": "web",
+      "title": "Slash commands",
+      "url": "https://docs.warp.dev/agents/capabilities/slash-commands.md",
+      "checked": "2026-12-25"
+    },
+    "model": {
+      "kind": "web",
+      "title": "Agent model choice",
+      "url": "https://docs.warp.dev/agents/inference/model-choice.md",
+      "checked": "2026-12-25"
+    },
+    "icr": {
+      "kind": "web",
+      "title": "Interactive Code Review",
+      "url": "https://docs.warp.dev/agents/local-agents/interactive-code-review.md",
+      "checked": "2026-12-25"
+    },
+    "remote": {
+      "kind": "web",
+      "title": "Remote Control",
+      "url": "https://docs.warp.dev/agents/cli-agents/remote-control.md",
+      "checked": "2026-12-25"
+    },
+    "panes": {
+      "kind": "web",
+      "title": "Split panes",
+      "url": "https://docs.warp.dev/terminal/windows/split-panes.md",
+      "checked": "2026-12-25"
+    },
+    "lsp": {
+      "kind": "web",
+      "title": "Language Server Protocol",
+      "url": "https://docs.warp.dev/code/code-editor/language-server-protocol.md",
+      "checked": "2026-12-25"
+    },
+    "ed": {
+      "kind": "web",
+      "title": "Built-in Code Editor",
+      "url": "https://docs.warp.dev/code/code-editor.md",
+      "checked": "2026-12-25"
+    },
+    "fmcp": {
+      "kind": "web",
+      "title": "Factory MCP for coding agents",
+      "url": "https://docs.warp.dev/factories/factory-mcp.md",
+      "checked": "2026-12-25"
+    },
+    "a11y": {
+      "kind": "web",
+      "title": "Accessibility",
+      "url": "https://docs.warp.dev/terminal/more-features/accessibility.md",
+      "checked": "2026-12-25"
+    },
+    "pal": {
+      "kind": "web",
+      "title": "Command Palette",
+      "url": "https://docs.warp.dev/terminal/command-palette.md",
+      "checked": "2026-12-25"
+    },
+    "keys": {
+      "kind": "web",
+      "title": "Keyboard shortcuts",
+      "url": "https://docs.warp.dev/getting-started/keyboard-shortcuts.md",
+      "checked": "2026-12-25"
+    },
+    "text": {
+      "kind": "web",
+      "title": "Text, fonts and cursor",
+      "url": "https://docs.warp.dev/terminal/appearance/text-fonts-cursor.md",
+      "checked": "2026-12-25"
+    },
+    "inst": {
+      "kind": "web",
+      "title": "Installation and setup",
+      "url": "https://docs.warp.dev/getting-started/quickstart/installation-and-setup.md",
+      "checked": "2026-12-25"
+    },
+    "sync": {
+      "kind": "web",
+      "title": "Settings Sync",
+      "url": "https://docs.warp.dev/terminal/more-features/settings-sync.md",
+      "checked": "2026-12-25"
+    },
+    "iterm": {
+      "kind": "web",
+      "title": "Migrate to Warp from iTerm2",
+      "url": "https://docs.warp.dev/getting-started/migrate-to-warp/migrate-to-warp-from-iterm2.md",
+      "checked": "2026-12-25"
+    },
+    "price": {
+      "kind": "web",
+      "title": "Warp Agent pricing",
+      "url": "https://www.warp.dev/pricing?product=warp",
+      "checked": "2026-12-25"
+    },
+    "plans": {
+      "kind": "web",
+      "title": "Plans and funding",
+      "url": "https://docs.warp.dev/support-and-community/plans-and-billing/plans-and-funding.md",
+      "checked": "2026-12-25"
+    },
+    "readme": {
+      "kind": "web",
+      "title": "warpdotdev/warp README",
+      "url": "https://raw.githubusercontent.com/warpdotdev/warp/master/README.md",
+      "checked": "2026-12-25"
+    },
+    "priv": {
+      "kind": "web",
+      "title": "Privacy and data control",
+      "url": "https://docs.warp.dev/support-and-community/privacy-and-security/privacy.md",
+      "checked": "2026-12-25"
+    },
+    "share": {
+      "kind": "web",
+      "title": "Agent session sharing",
+      "url": "https://docs.warp.dev/agents/local-agents/session-sharing.md",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "unverified",
+      "note": "The Code Review panel reverts hunks; staging a hunk was not found."
+    },
+    "git.interactive_rebase": {
+      "status": "unverified",
+      "note": "Only an agent driving the Git command in the terminal is described."
+    },
+    "git.conflict_editor": {
+      "status": "unverified"
+    },
+    "git.undo": {
+      "status": "unverified",
+      "note": "Reverting and discarding file changes is documented; undo of Git operations was not found."
+    },
+    "git.worktrees": {
+      "status": "partial",
+      "note": "A menu item creates and opens a worktree; removing one is documented only as a Git command.",
+      "quote": "create a worktree-based Tab Config directly from the",
+      "sources": [
+        "tabcfg"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "unverified",
+      "note": "Only comparing against another branch for stacked pull requests is described."
+    },
+    "git.blame_history": {
+      "status": "unverified"
+    },
+    "git.submodules_lfs": {
+      "status": "unverified"
+    },
+    "graph.lanes": {
+      "status": "unverified",
+      "note": "No commit graph found in the docs or changelog."
+    },
+    "graph.search": {
+      "status": "unverified"
+    },
+    "graph.actions": {
+      "status": "unverified"
+    },
+    "graph.compare": {
+      "status": "partial",
+      "note": "The current branch can be compared with any other branch, not two chosen commits.",
+      "quote": "compare your work against any arbitrary branch for stacked PRs",
+      "sources": [
+        "rev"
+      ]
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "The Code Review panel commits, pushes and creates pull requests.",
+      "quote": "review diffs, discard files, commit, push, and create PRs",
+      "sources": [
+        "ssh"
+      ]
+    },
+    "pr.review": {
+      "status": "unverified",
+      "note": "Review comments in the app go to the agent; submitting a review to a pull request was not found."
+    },
+    "pr.checks": {
+      "status": "unverified",
+      "note": "Pull request badges are mentioned; check status was not found."
+    },
+    "pr.merge": {
+      "status": "unverified"
+    },
+    "pr.hosts": {
+      "status": "partial",
+      "note": "Factory agents work with GitLab and Azure DevOps as well as GitHub; other hosts for pull requests made in the app itself were not found.",
+      "quote": "the factory posts results back to GitLab as comments, branches, and merge requests",
+      "sources": [
+        "glab"
+      ]
+    },
+    "agents.parallel": {
+      "status": "yes",
+      "note": "Agent conversations run in several tabs and are tracked in one panel.",
+      "quote": "Warp runs multiple agent conversations across tabs simultaneously, each with its own state",
+      "sources": [
+        "cc"
+      ]
+    },
+    "agents.isolation": {
+      "status": "yes",
+      "note": "A tab can open in a new worktree, and cloud children each get their own environment.",
+      "quote": "a cloud parent spawns cloud children that each run in their own environment",
+      "sources": [
+        "orch"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "yes",
+      "note": "Detects and supports Claude Code, Codex, Gemini CLI, Copilot CLI, Cursor CLI and others.",
+      "quote": "Warp currently supports the following CLI coding agents",
+      "sources": [
+        "cli"
+      ]
+    },
+    "agents.messaging": {
+      "status": "yes",
+      "note": "Parent and child agents in an orchestration message each other.",
+      "quote": "the parent and children send each other short, structured messages",
+      "sources": [
+        "orch"
+      ]
+    },
+    "agents.collision": {
+      "status": "unverified",
+      "note": "The docs advise separate worktrees; a warning was not found."
+    },
+    "agents.board": {
+      "status": "unverified",
+      "note": "Run lists and status views were found, not a task board that agents are started from."
+    },
+    "agents.cloud": {
+      "status": "yes",
+      "note": "Cloud agents run on the vendor's machines or the user's own servers.",
+      "quote": "Cloud agents execute a request away from your laptop",
+      "sources": [
+        "cloud"
+      ]
+    },
+    "agents.load": {
+      "status": "partial",
+      "note": "A self-hosted worker can be given a fixed limit on tasks at once; no check of memory or CPU was found.",
+      "quote": "Maximum concurrent tasks. Defaults to",
+      "sources": [
+        "worker"
+      ]
+    },
+    "agents.batch_land": {
+      "status": "unverified"
+    },
+    "chat.timeline": {
+      "status": "yes",
+      "note": "Tool calls and planning steps are shown in the conversation, and code changes appear as diff items.",
+      "quote": "Visible tool calls and planning steps",
+      "sources": [
+        "share",
+        "diffs"
+      ]
+    },
+    "chat.approvals": {
+      "status": "yes",
+      "note": "Agent actions can be set to ask for approval in the app.",
+      "quote": "set when it should act independently or ask for approval",
+      "sources": [
+        "perm"
+      ]
+    },
+    "chat.steer": {
+      "status": "yes",
+      "note": "Prompts can be queued while the agent works.",
+      "quote": "Prompt queueing lets you line up follow-up prompts while an agent is still working",
+      "sources": [
+        "queue"
+      ]
+    },
+    "chat.resume": {
+      "status": "yes",
+      "note": "Saved conversations can be restored and continued.",
+      "quote": "continue past conversations from anywhere",
+      "sources": [
+        "conv"
+      ]
+    },
+    "chat.attachments": {
+      "status": "yes",
+      "note": "Images can be uploaded, pasted or dropped into a prompt.",
+      "quote": "you can attach images directly to an agent prompt",
+      "sources": [
+        "img"
+      ]
+    },
+    "chat.rewind": {
+      "status": "yes",
+      "note": "A command rewinds the conversation; whether files are restored is not stated.",
+      "quote": "Rewind to a previous point in the conversation",
+      "sources": [
+        "slash"
+      ]
+    },
+    "chat.model": {
+      "status": "yes",
+      "note": "The model and reasoning level can be chosen, with defaults per profile.",
+      "quote": "Warp lets you choose from a curated set of large language models",
+      "sources": [
+        "model"
+      ]
+    },
+    "chat.diff": {
+      "status": "yes",
+      "note": "Line comments on the diff are sent to the agent as one batch.",
+      "quote": "leave inline comments on specific lines, batch your feedback, and send all requested changes to the agent",
+      "sources": [
+        "icr"
+      ]
+    },
+    "chat.remote": {
+      "status": "yes",
+      "note": "A published session can be watched and steered from a phone or browser.",
+      "quote": "steer the agent from your phone, a web browser, or another computer",
+      "sources": [
+        "remote"
+      ]
+    },
+    "terminal.builtin": {
+      "status": "yes",
+      "note": "The product is itself a terminal.",
+      "quote": "agentic development environment, born out of the terminal",
+      "sources": [
+        "readme"
+      ]
+    },
+    "terminal.splits": {
+      "status": "yes",
+      "note": "Tabs can be divided into several panes.",
+      "quote": "Split Panes to the right / down with",
+      "sources": [
+        "panes"
+      ]
+    },
+    "terminal.persist": {
+      "status": "partial",
+      "note": "Tabs and panes are restored after a restart, but running processes end.",
+      "quote": "preserves tabs and panes, but not running CLI processes",
+      "sources": [
+        "cc"
+      ]
+    },
+    "terminal.browser": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "code.graph": {
+      "status": "partial",
+      "note": "Language servers give find-references and go-to-definition; a call graph or impact query was not found.",
+      "quote": "listing all references across the workspace",
+      "sources": [
+        "lsp"
+      ]
+    },
+    "code.search": {
+      "status": "yes",
+      "note": "A global search covers files in the current directories.",
+      "quote": "Global search in files across your current directories",
+      "sources": [
+        "cl"
+      ]
+    },
+    "code.editor": {
+      "status": "yes",
+      "note": "Files can be opened and edited in a built-in editor.",
+      "quote": "Warp comes with a native code editor",
+      "sources": [
+        "ed"
+      ]
+    },
+    "code.mcp_server": {
+      "status": "partial",
+      "note": "A hosted MCP server exposes Factory runs and definitions to other agents; one for the app's own local data was not found.",
+      "quote": "Factory MCP is a hosted Model Context Protocol (MCP) server",
+      "sources": [
+        "fmcp"
+      ]
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "yes",
+      "note": "VoiceOver on macOS is documented as a work in progress, without moving between interface elements; Linux and Windows are not supported.",
+      "quote": "Warp works with VoiceOver and starts announcing what's happening on the screen",
+      "sources": [
+        "a11y"
+      ]
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "A searchable palette of actions opens from the keyboard.",
+      "quote": "quickly locate Workflows, Notebooks, keyboard shortcuts, or other actions within Warp",
+      "sources": [
+        "pal"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "yes",
+      "note": "Shortcuts can be changed in the settings or a file.",
+      "quote": "Remap the keyboard shortcuts using a file",
+      "sources": [
+        "keys"
+      ]
+    },
+    "a11y.vision": {
+      "status": "partial",
+      "note": "A minimum text contrast setting is offered; a high-contrast or colour-blind theme or a motion setting was not found.",
+      "quote": "The default setting tweaks named colors to meet accessibility standards",
+      "sources": [
+        "text"
+      ]
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "Released for Intel and Apple silicon Macs.",
+      "quote": "Warp is supported on macOS (Intel and Apple silicon)",
+      "sources": [
+        "inst"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "Released for x86_64 and ARM64 Windows.",
+      "quote": "Install Warp on macOS, Windows, or Linux",
+      "sources": [
+        "inst"
+      ]
+    },
+    "platform.linux": {
+      "status": "yes",
+      "note": "Released for x86_64 and ARM64 Linux.",
+      "quote": "Install Warp on macOS, Windows, or Linux",
+      "sources": [
+        "inst"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "yes",
+      "note": "Most settings sync through the vendor's servers; custom shortcuts and custom themes do not.",
+      "quote": "syncing the state of most of your Warp settings to our cloud servers",
+      "sources": [
+        "sync"
+      ]
+    },
+    "platform.import": {
+      "status": "yes",
+      "note": "A built-in importer reads the default iTerm2 profile.",
+      "quote": "Warp ships a built-in iTerm2 importer",
+      "sources": [
+        "iterm"
+      ]
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "The Free plan is $0; Build is $20, Max $200 and Business $50 per seat per month.",
+      "quote": "Compare pricing plans Feature Free $0/mo",
+      "sources": [
+        "price"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "yes",
+      "note": "The Free plan is open to developers at a company of any size, and the client's AGPL v3 licence does not limit private or commercial use; the plan page does not mention private repositories.",
+      "quote": "The Free plan is available to developers at any company size",
+      "sources": [
+        "plans",
+        "readme"
+      ]
+    },
+    "licence.no_account": {
+      "status": "yes",
+      "note": "Creating an account can be skipped and the terminal still works; the AI features need one.",
+      "quote": "you have the option to create a Warp account",
+      "sources": [
+        "inst",
+        "cl"
+      ]
+    },
+    "licence.open_source": {
+      "status": "yes",
+      "note": "The client is under AGPL v3, with its interface framework under MIT.",
+      "quote": "The rest of the code in this repository is licensed under the",
+      "sources": [
+        "readme"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "yes",
+      "note": "A setting turns off analytics and content collection, unless an organisation enforces it.",
+      "quote": "Turning it off stops that analytics and content collection",
+      "sources": [
+        "priv"
+      ]
+    }
+  }
+}

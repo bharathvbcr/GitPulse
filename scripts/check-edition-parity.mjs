@@ -30,6 +30,7 @@
  *
  * Exit: 0 every present check matches · 1 a check is stale, unverifiable, or required-absent · 2 usage.
  */
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -392,9 +393,22 @@ const DENYLIST_IGNORED_DIRS = new Set([
 
 const DENYLIST_IGNORED_FILES = new Set([".DS_Store", "Thumbs.db"]);
 
-const SYMBOL_SCAN_SOURCE_DIRS = ["src", path.join("src-tauri", "src"), "crates", path.join("src-tauri", "crates")];
+const SYMBOL_SCAN_SOURCE_DIRS = [
+  "src",
+  path.join("src-tauri", "src"),
+  path.join("src-tauri", "tests"),
+  "crates",
+  path.join("src-tauri", "crates"),
+  "apps",
+  "go",
+  "harness",
+  "packages",
+  "plugins",
+];
 const SYMBOL_SCAN_MANIFESTS = ["Cargo.toml", path.join("src-tauri", "Cargo.toml")];
-const SYMBOL_SCAN_EXTENSIONS = new Set([".rs", ".ts", ".mts", ".js", ".mjs", ".svelte", ".toml"]);
+const SYMBOL_SCAN_EXTENSIONS = new Set([
+  ".rs", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".toml", ".go", ".py", ".sh", ".html",
+]);
 const SYMBOL_SCAN_SKIP_DIRS = new Set([...DENYLIST_IGNORED_DIRS, "fixtures", "testdata"]);
 
 /** @type {Array<{ category: string, pattern: RegExp }>} */
@@ -467,6 +481,58 @@ function walkRepoTree(root) {
   };
   if (existsSync(root)) walk(root, "");
   return { files, dirs };
+}
+
+/**
+ * Files that would be published: tracked plus untracked-but-not-ignored in a Git
+ * checkout, else every file on disk. Ignored local state never trips the check.
+ * @param {string} root
+ * @returns {string[]}
+ */
+function publishableFiles(root) {
+  if (!existsSync(path.join(root, ".git"))) return [...walkRepoTree(root).files];
+  return execFileSync("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  })
+    .split("\0")
+    .filter(Boolean);
+}
+
+/** Top-level directories of the public repository. Adding one is a reviewed edit here. */
+export const PRIMARY_TOP_LEVEL_DIRS = new Set([
+  ".agents", ".cargo", ".claude", ".claude-plugin", ".devcontainer", ".devcouncil", ".githooks", ".github", ".gitpulse",
+  "LICENSES", "apps", "brand", "contracts", "crates", "distribution", "docs", "go", "harness", "packages", "plugins",
+  "protocols", "public", "scripts", "specs", "src", "src-tauri", "tests", "wiki",
+]);
+
+/** Labs directory names, refused at any depth so that moving a tree does not hide it. */
+const LABS_DIR_NAMES = new Set(["labs", "cloud", "portal", "companion"]);
+const LABS_DIR_NAME_EXCEPTIONS = ["scripts/cloud/"];
+
+/**
+ * The path denylist only knows exact old paths. This refuses a Labs directory
+ * that arrives under a new parent, or any top-level directory nobody reviewed.
+ * @param {string} repoRoot
+ * @returns {Row}
+ */
+export function checkPrimaryTreeLayout(repoRoot) {
+  const reader = "Primary directory layout";
+  /** @type {Set<string>} */
+  const problems = new Set();
+  for (const rel of publishableFiles(repoRoot)) {
+    const dirs = rel.split("/").slice(0, -1);
+    if (dirs.length === 0) continue;
+    if (!PRIMARY_TOP_LEVEL_DIRS.has(dirs[0])) problems.add(`${dirs[0]} (unreviewed top-level directory)`);
+    if (LABS_DIR_NAME_EXCEPTIONS.some((prefix) => rel.startsWith(prefix))) continue;
+    const at = dirs.findIndex((name) => LABS_DIR_NAMES.has(name.toLowerCase()));
+    if (at !== -1) problems.add(`${dirs.slice(0, at + 1).join("/")} (Labs directory name)`);
+  }
+  if (problems.size > 0) {
+    const list = [...problems].sort();
+    return { reader, verdict: "stale", detail: `unexpected path(s) in Primary (${list.length}): ${list.slice(0, 5).join(", ")}` };
+  }
+  return { reader, verdict: "match", detail: "no Labs or unreviewed top-level directories" };
 }
 
 /**
@@ -1397,6 +1463,7 @@ export function collect(opts = {}) {
       checkLocalContractChecksum(repoRoot),
       checkPublicBoundaryDenylist(repoRoot),
       checkLicenseBoundary(repoRoot, "primary"),
+      checkPrimaryTreeLayout(repoRoot),
       checkPrimaryLabsSymbolScan(repoRoot),
       checkRelayCapabilityParity(repoRoot, "primary"),
       checkLocalDcStoreSchemaVersion(repoRoot),

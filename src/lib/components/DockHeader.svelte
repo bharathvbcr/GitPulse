@@ -13,25 +13,23 @@
    * panel can close it with the other chrome).
    */
   import { tick } from "svelte";
-  import {
-    Bot,
-    ChevronDown,
-    ChevronsUpDown,
-    FolderTree,
-    ListChecks,
-    Maximize2,
-    Minimize2,
-    PictureInPicture2,
-    Pin,
-    Check,
-    Ellipsis,
-    Loader2,
-    Search,
-    Settings2,
-    SquareTerminal,
-    Trash2,
-    Layers,
-  } from "@lucide/svelte";
+  import Bot from "@lucide/svelte/icons/bot";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronsUpDown from "@lucide/svelte/icons/chevrons-up-down";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
+  import ListChecks from "@lucide/svelte/icons/list-checks";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
+  import Minimize2 from "@lucide/svelte/icons/minimize-2";
+  import PictureInPicture2 from "@lucide/svelte/icons/picture-in-picture-2";
+  import Pin from "@lucide/svelte/icons/pin";
+  import Check from "@lucide/svelte/icons/check";
+  import Ellipsis from "@lucide/svelte/icons/ellipsis";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
+  import Search from "@lucide/svelte/icons/search";
+  import Settings2 from "@lucide/svelte/icons/settings-2";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Layers from "@lucide/svelte/icons/layers";
   import LauncherIcon from "./LauncherIcon.svelte";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
