@@ -9512,7 +9512,7 @@ pub(crate) mod tests {
             )
         };
         let refused = "pkill -t ttys000 sleep";
-        let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234";
+        let secret = concat!("ghp_", "1234567890abcdefghijklmnopqrstuvwxyz1234");
         let session_token = format!("{SESSION_TOKEN_PREFIX}{}", "a1".repeat(32));
 
         spawn(refused).expect_err("the gate refuses it");
