@@ -18,7 +18,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | See what Waylode does, by area | [Features](FEATURES.md) |
 | Look up a view or section in detail | [View reference](VIEW_REFERENCE.md) |
 | Run agents on a task board, with guards and collision warnings | [Agents guide](AGENTS_GUIDE.md) |
-| Compare Waylode with other tools | [Why Waylode](WHY_WAYLODE.md) |
+| Compare Waylode with other tools | [Why Waylode](WHY_WAYLODE.md) · [Parity matrix, with sources](parity/README.md) |
 | Design thesis, trade-offs & stack boundaries | [Philosophy](PHILOSOPHY.md) |
 | Find a command or keyboard shortcut | [Command palette](COMMAND_PALETTE.md) · [Keyboard shortcuts](../wiki/Keyboard%20Shortcuts.md) |
 

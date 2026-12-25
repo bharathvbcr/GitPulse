@@ -1,0 +1,140 @@
+# Gaps and owners
+
+[About this matrix](README.md) · [Matrix](MATRIX.md) · [What changed](CHANGES.md)
+
+Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code shows a limit behind a ✅. Each gap has one owner and a test for done. Order within a section is priority.
+
+"Owner" is the work loop for that area. **Status** is `open`, `handed over` (with the date and where) or `closed` (with the pull request). A gap closes when its matrix cell changes, not when code merges.
+
+## Parity loop (this one)
+
+### P1. Installers for Windows and Linux are described but not published
+
+- **Evidence:** the only GitHub release on 2026-12-25 is `v0.2.0-beta.1`, with macOS files only. `docs/INSTALLATION.md` and `docs/README.md` link to a `v0.2.0-beta.2` release that does not exist. Seven of the eight workbenches ship Windows and Linux builds, two of them with Linux in beta.
+- **Spec:** until beta.2 is published, both pages say so where the download link is and point to beta.1, as `README.md` already does. Building and publishing the installers belongs to the distribution work.
+- **Done when:** no page links to a release that is not published, and a test covers it without using the network. The `platform.windows` and `platform.linux` cells change only when the files can be downloaded.
+
+### P2. Import opens repositories one at a time
+
+- **Evidence:** `src-tauri/src/workspace/importers.rs` reads VS Code, Cursor, GitKraken, Claude Code and Codex. The window opens one repository per click and imports no groups or settings. Tower, Fork, Sublime Merge, GitHub Desktop, Conductor, T3 Code and Orca are not sources.
+- **Spec:** first, select several found repositories and open them together, keeping each source's groups as a saved workspace. Then add sources one per change, each from a file format the vendor documents or that a user supplies, read-only and size-bounded like the existing ones.
+- **Done when:** a preview of N repositories opens the chosen ones in one action, a missing folder is skipped and named, and nothing outside Waylode's own state is written.
+
+### P3. Some shortcuts cannot be changed
+
+- **Evidence:** catalogued actions can be rebound (`src/lib/keyboard/keymap.ts`). Menu, repository tab and some diff shortcuts are fixed. Orca, T3 Code, Conductor, Warp and lazygit document rebinding.
+- **Spec:** list every fixed chord in one place, move each into the catalogue or record why it is fixed, and show fixed ones as fixed in the shortcuts window.
+- **Done when:** a test fails on a new chord that is neither in the catalogue nor on the recorded list.
+
+### P4. Settings move between machines by hand
+
+- **Evidence:** profiles export and import as JSON. Warp documents real sync; GitKraken, Tower, T3 Code, Orca, Conductor and Cursor are partial.
+- **Spec:** a settings file in a folder the user chooses (their own synced folder or dotfiles repository), read at start and written on change, with a conflict shown rather than overwritten. No account and no server, which keeps the app local-first. Hosted sync is a Labs feature and is not part of this.
+- **Done when:** two profiles pointed at one folder converge, a conflicting edit is shown, and secrets and trust grants are never written to the file.
+
+### P5. Our own docs claim more than the code does
+
+- **Evidence, found while filling the matrix:**
+  - `docs/FEATURES.md` and `docs/WHY_WAYLODE.md` say an off-by-default `wayloded --relay` exists. In this build it always refuses (`src-tauri/src/remote/mod.rs`).
+  - `docs/FEATURES.md` and `docs/WHY_WAYLODE.md` say Waylode's own Git operations take an undo snapshot. The app's reset, merge and branch delete were not found to record one.
+  - `README.md`, `docs/FEATURES.md` and `docs/WHY_WAYLODE.md` say agent launches are refused under memory pressure. Mavi threads do not go through that check (see A1).
+  - `docs/MAVI.md` lists image attachments as missing, and `docs/FEATURES.md` lists the Land Queue button as coming. Both are built.
+- **Done when:** each sentence matches the code, and `docs/WHY_WAYLODE.md` takes its comparison from this matrix rather than a second hand-kept table.
+
+## Agent sessions
+
+### S1. The chat view starts only Claude Code
+
+- **Evidence:** T3 Code, Orca, Conductor, Vibe Kanban and Warp run agents from several vendors. Waylode runs several too, but only Claude Code gets the structured timeline; the rest are raw terminals. A Codex backend exists in Rust, and the new-thread form does not offer it.
+- **Spec:** offer Codex in the new-thread form through the existing backend, with the same timeline, approvals, queue, resume and image handling. A capability the vendor's protocol lacks is shown as unavailable, not hidden or faked.
+- **Done when:** one shared test drives both backends through start, tool call, approve, deny, queue, stop and resume.
+
+### S2. A session cannot be followed from another device
+
+- **Evidence:** the only ❌ in the chat section, against ✅ for all eight workbenches.
+- **Spec:** decide the design first. A local-first option is a read-only view served on the user's own network or over their own SSH or VPN, off by default, paired by a one-time code and revocable. Approving from the other device is a second step, after a security review.
+- **Done when:** a paired browser follows a running thread, an unpaired one gets nothing, and turning it off closes the port.
+
+### S3. Rewind restores files only, on macOS, after a switch is turned on
+
+- **Evidence:** checkpoints are off by default, are captured on macOS only, and the restore is not in the chat view.
+- **Spec:** put "restore files to before this turn" on each turn in the chat, offer to turn checkpoints on where it is first used, and capture on Linux and Windows. Say plainly that the conversation is not rewound.
+- **Done when:** a restore from the chat returns the files, undoing it returns the later ones, and a turn without a checkpoint says so.
+
+### S4. Messages sent during a turn wait for it to end
+
+- **Evidence:** the queue in `src/lib/mavi/store.svelte.ts` sends when the turn ends. There is also no "allow for this session" answer on an approval, and no reasoning-effort choice in the chat.
+- **Spec:** add "send now" where the agent's protocol accepts input mid-turn. Add a session-scoped allow limited to the exact tool and scope shown, that ends with the session and is listed and revocable.
+- **Done when:** a message sent now reaches the running turn, and a session allow never applies to another thread or a wider command.
+
+## Parallel agents
+
+### A1. Mavi threads skip the memory check
+
+- **Evidence:** `sysload::admit` is called from `src-tauri/src/terminal/mod.rs` and `src-tauri/src/workbench/terminal_launch.rs`. No call was found under `src-tauri/src/mavi`, so a new thread starts under pressure that refuses a terminal agent. This weakens something no other product in the matrix documents.
+- **Spec:** starting or resuming a Mavi thread passes the same check, names the reason when refused, and offers the same person-only override.
+- **Done when:** a test with critical memory pressure refuses a new thread and a resume, and a thread already running is left alone.
+
+### A2. Only Claude Code is warned before an edit collides
+
+- **Evidence:** the Work view shows overlaps for everyone, but only Claude Code sessions with the hook are asked before the edit. Collision warnings were not found in any other product's documentation, so this is an advantage worth extending.
+- **Spec:** warn other vendors' agents through the hook each one supports, starting with Codex. Where a vendor has no hook that can ask, show the overlap on that agent's tab in the app.
+- **Done when:** a second agent editing a claimed file produces a visible warning for each supported vendor, tested with recorded hook payloads.
+
+## Git client
+
+### G1. No undo command
+
+- **Evidence:** Waylode is ◐: recovery goes through HEAD moves and the branch-delete notice. GitKraken, Tower, Sublime Merge and lazygit have a single undo.
+- **Spec:** "Undo last Git operation" in the Git menu, the palette and the notice after an operation, covering commit, merge, reset, rebase, cherry-pick and branch delete. It names what it will undo, refuses when it would lose uncommitted work, and can itself be undone. Record what each operation needs before it runs, in the snapshot format already used under `refs/gitpulse/ops/`.
+- **Done when:** a test per operation shows undo restoring refs, index and files exactly, and redo returning.
+
+### G2. File history stops at 20 commits, at renames, and at paths with spaces
+
+- **Evidence:** the limits are stated in `src/lib/files/fileHistory.ts`; the 20 is in `src/lib/components/files/FileHistoryMenu.svelte`.
+- **Spec:** pass the path to the backend as its own field instead of through the query text, page beyond 20, and follow renames, showing the old name where it changed.
+- **Done when:** a file with a space in its path, renamed twice and with over 100 commits, shows all of them.
+
+### G3. Git LFS is preview and pull only
+
+- **Evidence:** no controls to track a pattern, or to list, take or release locks.
+- **Spec:** show tracked patterns, add one from a file's menu, and list, take and release locks, with an override that needs confirmation.
+- **Done when:** a test against a local LFS server covers track, lock, a refused push by another user, and unlock.
+
+### G4. Interactive rebase cannot stop at a commit
+
+- **Evidence:** the dialog reorders, squashes, fixes up, rewords and drops. It has no `edit` step.
+- **Done when:** a rebase stops at the chosen commit, the app shows it as paused, and continue and abort both work after an app restart.
+
+## Commit graph
+
+### C1. No drag and drop
+
+- **Evidence:** actions run from a commit's menu; no dragging was found.
+- **Spec:** drag a branch onto another to choose merge or rebase, and a commit onto a branch to cherry-pick. A drop opens the existing confirmation and never runs on its own. Every drag has a keyboard route.
+- **Done when:** a browser test covers each drop, a cancelled one, and the keyboard route.
+
+## Pull requests
+
+### R1. Only GitHub is complete
+
+- **Evidence:** GitLab and Bitbucket are limited to listing with CI state and posting a note. GitKraken, Tower, T3 Code and Orca document pull requests on more than one host.
+- **Spec:** GitLab first: view the diff, create, approve and merge pinned to the reviewed commit, with the same safety checks as GitHub. Then Bitbucket. An action a host lacks is not shown for it.
+- **Done when:** the pull request tests run against recorded GitLab responses for each action, including a head that moved after review.
+
+## Accessibility
+
+### X1. Screen reader support covers the terminal only
+
+- **Evidence:** the mode is off by default, does not expose the shell's input line, and no named screen reader is documented. T3 Code, Warp and GitHub Desktop document support.
+- **Owner:** no loop owns accessibility; the parity loop holds this until one does.
+- **Spec:** walk stage, commit, resolve a conflict, read the graph and answer an approval with VoiceOver, record what fails, and fix in that order.
+- **Done when:** the walk passes with VoiceOver by hand and its checks run in the browser tests.
+
+## Performance
+
+### F1. Nothing is measured against another product
+
+- **Evidence:** every performance cell is **?**, for Waylode as for the rest.
+- **Spec:** the parity loop builds and runs the head-to-head harness; the performance loop owns any result where Waylode is behind.
+- **Done when:** each cell cites a committed run or names why the product could not be run.

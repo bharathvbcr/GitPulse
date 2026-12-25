@@ -1,0 +1,549 @@
+{
+  "schema": 1,
+  "id": "orca",
+  "name": "Orca",
+  "version": "1.4.321 (23 December 2026)",
+  "checked": "2026-12-25",
+  "sources": {
+    "readme": {
+      "kind": "web",
+      "title": "Orca README",
+      "url": "https://raw.githubusercontent.com/stablyai/orca/main/README.md",
+      "checked": "2026-12-25"
+    },
+    "licence": {
+      "kind": "web",
+      "title": "Orca LICENSE",
+      "url": "https://raw.githubusercontent.com/stablyai/orca/main/LICENSE",
+      "checked": "2026-12-25"
+    },
+    "diff": {
+      "kind": "web",
+      "title": "Diff viewer (Orca docs)",
+      "url": "https://orca.dev/docs/review/diff-viewer.md",
+      "checked": "2026-12-25"
+    },
+    "wt": {
+      "kind": "web",
+      "title": "Worktrees (Orca docs)",
+      "url": "https://orca.dev/docs/model/worktrees.md",
+      "checked": "2026-12-25"
+    },
+    "gh": {
+      "kind": "web",
+      "title": "GitHub (Orca docs)",
+      "url": "https://orca.dev/docs/review/github.md",
+      "checked": "2026-12-25"
+    },
+    "monaco": {
+      "kind": "web",
+      "title": "Code editor (Orca docs)",
+      "url": "https://orca.dev/docs/editing/monaco.md",
+      "checked": "2026-12-25"
+    },
+    "commit": {
+      "kind": "web",
+      "title": "Commit and push (Orca docs)",
+      "url": "https://orca.dev/docs/review/commit-push.md",
+      "checked": "2026-12-25"
+    },
+    "orch": {
+      "kind": "web",
+      "title": "Orchestration (Orca docs)",
+      "url": "https://orca.dev/docs/cli/orchestration.md",
+      "checked": "2026-12-25"
+    },
+    "ways": {
+      "kind": "web",
+      "title": "Ways to run Orca (Orca docs)",
+      "url": "https://orca.dev/docs/ways-to-run.md",
+      "checked": "2026-12-25"
+    },
+    "chat": {
+      "kind": "web",
+      "title": "Native chat (Orca docs)",
+      "url": "https://orca.dev/docs/agents/native-chat.md",
+      "checked": "2026-12-25"
+    },
+    "annotate": {
+      "kind": "web",
+      "title": "Annotate an AI diff (Orca docs)",
+      "url": "https://orca.dev/docs/review/annotate-ai-diff.md",
+      "checked": "2026-12-25"
+    },
+    "tabs": {
+      "kind": "web",
+      "title": "Tabs, panes and splits (Orca docs)",
+      "url": "https://orca.dev/docs/model/tabs-panes-splits.md",
+      "checked": "2026-12-25"
+    },
+    "restore": {
+      "kind": "web",
+      "title": "Session restore (Orca docs)",
+      "url": "https://orca.dev/docs/model/session-restore.md",
+      "checked": "2026-12-25"
+    },
+    "browser": {
+      "kind": "web",
+      "title": "Per-worktree browser (Orca docs)",
+      "url": "https://orca.dev/docs/browser/overview.md",
+      "checked": "2026-12-25"
+    },
+    "files": {
+      "kind": "web",
+      "title": "File explorer (Orca docs)",
+      "url": "https://orca.dev/docs/editing/file-explorer.md",
+      "checked": "2026-12-25"
+    },
+    "settings": {
+      "kind": "web",
+      "title": "Settings (Orca docs)",
+      "url": "https://orca.dev/docs/settings.md",
+      "checked": "2026-12-25"
+    },
+    "term": {
+      "kind": "web",
+      "title": "Terminal (Orca docs)",
+      "url": "https://orca.dev/docs/terminal.md",
+      "checked": "2026-12-25"
+    },
+    "install": {
+      "kind": "web",
+      "title": "Install (Orca docs)",
+      "url": "https://orca.dev/docs/install.md",
+      "checked": "2026-12-25"
+    },
+    "migrate": {
+      "kind": "web",
+      "title": "Migrate from Conductor (Orca docs)",
+      "url": "https://orca.dev/docs/migrate-from-conductor.md",
+      "checked": "2026-12-25"
+    },
+    "telemetry": {
+      "kind": "web",
+      "title": "Telemetry (Orca docs)",
+      "url": "https://orca.dev/docs/telemetry.md",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "unverified",
+      "note": "The commit page documents staging whole files; hunks and lines were not found."
+    },
+    "git.interactive_rebase": {
+      "status": "unverified"
+    },
+    "git.conflict_editor": {
+      "status": "yes",
+      "note": "The diff viewer has a three-way conflict view with inline resolution.",
+      "quote": "Merge-conflict UI with three-way view and inline resolution",
+      "sources": [
+        "diff"
+      ]
+    },
+    "git.undo": {
+      "status": "unverified",
+      "note": "The docs read describe reverting a commit and aborting an operation, not undoing one."
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "Each task gets a worktree, and deleting it in the app removes the folder and branch.",
+      "quote": "every task gets its own on-disk copy of the repo via `git worktree`",
+      "sources": [
+        "wt"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "yes",
+      "note": "Stacked GitHub pull requests are shown as ordered layers.",
+      "quote": "Expand it to see the ordered layers with status",
+      "sources": [
+        "gh"
+      ]
+    },
+    "git.blame_history": {
+      "status": "partial",
+      "note": "The editor shows the author and date of the current line; per-file history was not found.",
+      "quote": "shows the author and date for the line at your cursor",
+      "sources": [
+        "monaco"
+      ]
+    },
+    "git.submodules_lfs": {
+      "status": "unverified",
+      "note": "A changelog line mentions previewing Git LFS images in Changes; no page read describes handling LFS or submodules."
+    },
+    "graph.lanes": {
+      "status": "unverified",
+      "note": "A built-in view named Graph lists branches, tags and commits, but no page read says that it draws branches and merges as lines; third-party plugins that do so were not counted."
+    },
+    "graph.search": {
+      "status": "unverified"
+    },
+    "graph.actions": {
+      "status": "yes",
+      "note": "A commit in the Graph view can be checked out, cherry-picked or reverted.",
+      "quote": "From a commit, you can check it out, cherry-pick it, or revert it",
+      "sources": [
+        "commit"
+      ]
+    },
+    "graph.compare": {
+      "status": "partial",
+      "note": "The diff can compare against any commit or branch, with the worktree always as the other side.",
+      "quote": "You can switch to comparing against any commit, branch, or the base ref",
+      "sources": [
+        "diff"
+      ]
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "Pull requests and merge requests are created from the Source Control panel.",
+      "quote": "use the Source Control panel's hosted review action to create the pull request or merge request",
+      "sources": [
+        "commit"
+      ]
+    },
+    "pr.review": {
+      "status": "yes",
+      "note": "Submits a GitHub review from the pull request view.",
+      "quote": "at the top of the PR view to submit a GitHub review",
+      "sources": [
+        "gh"
+      ]
+    },
+    "pr.checks": {
+      "status": "yes",
+      "note": "Checks appear in the pull request tab.",
+      "quote": "GitHub checks, reviews, and comments open inline in a PR tab",
+      "sources": [
+        "gh"
+      ]
+    },
+    "pr.merge": {
+      "status": "yes",
+      "note": "The pull request view has a merge button.",
+      "quote": "the PR view's merge button offers",
+      "sources": [
+        "gh"
+      ]
+    },
+    "pr.hosts": {
+      "status": "yes",
+      "note": "GitLab in the same review surface, with Bitbucket Cloud, Azure DevOps and Gitea also listed.",
+      "quote": "GitLab merge requests and issues open in the same review surface",
+      "sources": [
+        "gh"
+      ]
+    },
+    "agents.parallel": {
+      "status": "yes",
+      "note": "Agents run in separate worktrees that are listed in the sidebar.",
+      "quote": "This is what makes parallel agents safe",
+      "sources": [
+        "wt"
+      ]
+    },
+    "agents.isolation": {
+      "status": "yes",
+      "note": "The app gives each task its own worktree and branch.",
+      "quote": "Each worktree has its own branch, its own files on disk",
+      "sources": [
+        "wt"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "yes",
+      "note": "Runs any command-line agent, including Claude Code and Codex.",
+      "quote": "Works with any CLI agent",
+      "sources": [
+        "readme"
+      ]
+    },
+    "agents.messaging": {
+      "status": "yes",
+      "note": "Agents send each other messages through the orchestration commands, which are marked experimental.",
+      "quote": "To send another agent a one-way message, use",
+      "sources": [
+        "orch"
+      ]
+    },
+    "agents.collision": {
+      "status": "unverified"
+    },
+    "agents.board": {
+      "status": "yes",
+      "note": "GitHub Projects cards are shown as a board, and a worktree can be started from a card.",
+      "quote": "create a worktree from any card",
+      "sources": [
+        "gh"
+      ]
+    },
+    "agents.cloud": {
+      "status": "partial",
+      "note": "Agents can run on servers or cloud machines that the user controls; the vendor does not host them.",
+      "quote": "Remote modes always use machines and cloud accounts you control",
+      "sources": [
+        "ways"
+      ]
+    },
+    "agents.load": {
+      "status": "unverified",
+      "note": "A running terminal limit per computer is documented, but not a hold on agent launches."
+    },
+    "agents.batch_land": {
+      "status": "unverified"
+    },
+    "chat.timeline": {
+      "status": "yes",
+      "note": "Structured chats show tool calls as items with live progress.",
+      "quote": "active tool calls show live progress while they run",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.approvals": {
+      "status": "yes",
+      "note": "Approval requests are answered in the chat.",
+      "quote": "Approve that request to let the edit proceed",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.steer": {
+      "status": "yes",
+      "note": "Messages queue while the agent works, or can be steered into the running turn.",
+      "quote": "queues a message you send while the agent is working as a card above the composer",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.resume": {
+      "status": "yes",
+      "note": "Chats resume after a restart on new installs.",
+      "quote": "Working chats resume automatically after an Orca restart on new installs",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.attachments": {
+      "status": "yes",
+      "note": "Images can be pasted into the composer.",
+      "quote": "paste images from the app menu or clipboard",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.rewind": {
+      "status": "yes",
+      "note": "Rewinds the conversation, with an option to rewind workspace files as well.",
+      "quote": "you can also select Also rewind workspace files",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.model": {
+      "status": "yes",
+      "note": "The composer has model and effort options for supported agents.",
+      "quote": "then select a model and its available effort and Fast options in the composer",
+      "sources": [
+        "chat"
+      ]
+    },
+    "chat.diff": {
+      "status": "yes",
+      "note": "Comments left on the diff go back to the agent as one batch.",
+      "quote": "then send them back to the agent as a single batch for revision",
+      "sources": [
+        "annotate"
+      ]
+    },
+    "chat.remote": {
+      "status": "yes",
+      "note": "A phone app paired with the desktop follows and steers agents.",
+      "quote": "Pair with your desktop app to monitor and steer your agents from your phone",
+      "sources": [
+        "readme"
+      ]
+    },
+    "terminal.builtin": {
+      "status": "yes",
+      "note": "Terminals open as tabs in each worktree.",
+      "quote": "Terminal tabs can also split inside the tab",
+      "sources": [
+        "tabs"
+      ]
+    },
+    "terminal.splits": {
+      "status": "yes",
+      "note": "Panes and terminal tabs can both be split.",
+      "quote": "Terminal tabs can also split inside the tab",
+      "sources": [
+        "tabs"
+      ]
+    },
+    "terminal.persist": {
+      "status": "yes",
+      "note": "Running agents keep going after the app quits.",
+      "quote": "agents you had running keep running across an Orca quit",
+      "sources": [
+        "restore"
+      ]
+    },
+    "terminal.browser": {
+      "status": "yes",
+      "note": "Every worktree has an embedded Chromium browser.",
+      "quote": "Every Orca worktree has its own browser",
+      "sources": [
+        "browser"
+      ]
+    },
+    "code.graph": {
+      "status": "partial",
+      "note": "References come from the language services in the editor.",
+      "quote": "Use the editor context menu to find references",
+      "sources": [
+        "monaco"
+      ]
+    },
+    "code.search": {
+      "status": "yes",
+      "note": "Searches file contents from the file explorer.",
+      "quote": "To search file contents, choose Search text or press",
+      "sources": [
+        "files"
+      ]
+    },
+    "code.editor": {
+      "status": "yes",
+      "note": "Files open in an embedded Monaco editor.",
+      "quote": "Orca's code editor is Monaco",
+      "sources": [
+        "monaco"
+      ]
+    },
+    "code.mcp_server": {
+      "status": "unverified",
+      "note": "The docs read describe a command-line tool and adding MCP servers for agents, not Orca as a server."
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "unverified"
+    },
+    "a11y.palette": {
+      "status": "unverified",
+      "note": "The Jump Palette page lists worktrees, tabs and chats as results; running commands from it was not found."
+    },
+    "a11y.keybindings": {
+      "status": "yes",
+      "note": "Shortcuts can be remapped in Settings.",
+      "quote": "Full keymap — every binding remappable",
+      "sources": [
+        "settings"
+      ]
+    },
+    "a11y.vision": {
+      "status": "partial",
+      "note": "A contrast target for terminal text and a contrast setting for chat; no high-contrast or colour-blind theme and no motion setting was found.",
+      "quote": "to set a contrast target from 1 to 21",
+      "sources": [
+        "term"
+      ]
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "Needs macOS 13.4 or later.",
+      "quote": "Orca requires macOS 13.4 or later",
+      "sources": [
+        "install"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "Installers for x64 and ARM64 Windows.",
+      "quote": "On Windows on Arm, use the ARM64 installer for a native build",
+      "sources": [
+        "install"
+      ]
+    },
+    "platform.linux": {
+      "status": "yes",
+      "note": "Three Linux packages per release.",
+      "quote": "Each published release ships three Linux packages",
+      "sources": [
+        "install"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "partial",
+      "note": "Preferences live in one file that the user syncs with another tool, and the feature is still rolling out.",
+      "quote": "Put the file in your dotfiles or sync it to use the same preferences on every computer",
+      "sources": [
+        "settings"
+      ]
+    },
+    "platform.import": {
+      "status": "yes",
+      "note": "Opens workspaces made by Conductor.",
+      "quote": "Conductor workspaces are ordinary git worktrees, so Orca opens them in place",
+      "sources": [
+        "migrate"
+      ]
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "The app is free; agent subscriptions are separate.",
+      "quote": "Orca is free and open source under the",
+      "sources": [
+        "readme"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "yes",
+      "note": "The MIT licence allows use without restriction, which includes private and commercial work.",
+      "quote": "to deal in the Software without restriction",
+      "sources": [
+        "licence"
+      ]
+    },
+    "licence.no_account": {
+      "status": "unverified",
+      "note": "An Orca account is documented for publishing shared files and relay; no page read states that the rest needs none."
+    },
+    "licence.open_source": {
+      "status": "yes",
+      "note": "MIT licence.",
+      "quote": "Permission is hereby granted, free of charge, to any person obtaining a copy",
+      "sources": [
+        "licence",
+        "readme"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "yes",
+      "note": "On by default; a setting or an environment variable turns product telemetry off.",
+      "quote": "Any one of these controls is sufficient to disable product telemetry",
+      "sources": [
+        "telemetry"
+      ]
+    }
+  }
+}

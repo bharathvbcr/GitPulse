@@ -1,0 +1,14 @@
+# What changed
+
+[About this matrix](README.md) · [Matrix](MATRIX.md) · [Gaps and owners](GAPS.md)
+
+Newest first. Each re-check adds an entry, including one that changed nothing.
+
+## 2026-12-25: first version
+
+- 14 products and Waylode against 63 criteria: 945 cells, of which 536 have a source and 409 are unverified. 90 of the unverified cells are performance, where nothing has been measured yet.
+- One reader filled each product's file from the vendor's pages, and a second tried to refute it. All 479 competitor cells that make a claim carry a quote that was found on the cited page that day.
+- Waylode's cells were read from the source at `f6c00e7f`. 15 of them rest on work that is in no published release and carry a †.
+- Vendor news that affects the table: Cursor's documentation now redirects to Grok Build Desktop, and Vibe Kanban is maintained by its community since the company behind it closed.
+
+This replaces nothing yet. The comparison in [Why Waylode](../WHY_WAYLODE.md) is dated 2026-11-27 and still has its own table; see P5 in [Gaps and owners](GAPS.md).
