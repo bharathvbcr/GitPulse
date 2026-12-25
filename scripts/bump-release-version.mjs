@@ -15,6 +15,8 @@
  *   - crates/<name>/Cargo.toml & Cargo.lock for companion crates that depend on `waylode`, plus APP_VERSIONED_CRATES
  *   - every discovered plugin manifest under `plugins/<name>/`
  *   - any root marketplace manifest carrying a `version` field
+ *   - the release scripts/cloud/bootstrap.sh installs by default, and its copy in
+ *     cloud-init.yaml (not for a nightly, which publishes no suite under a `v` tag)
  *   - optionally `CHANGELOG.md` (`--promote-changelog`)
  *
  * Exit codes: 0 bumped (or dry-run valid) · 1 invalid version or post-check failed · 2 usage/internal error.
@@ -47,6 +49,9 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MSI_MAJOR_MINOR_MAX = 255;
 const MSI_FIELD_MAX = 65535;
+/** Both carry the same default suite release; cloud-init.yaml embeds the script. */
+const BOOTSTRAP_FILES = ["scripts/cloud/bootstrap.sh", "scripts/cloud/cloud-init.yaml"];
+const BOOTSTRAP_DEFAULT_RE = /WAYLODE_VERSION="\$\{WAYLODE_VERSION:-v[^}"]+\}"/;
 const DOC_LINK_FILES = ["README.md", "docs/README.md", "docs/INSTALLATION.md", "wiki/Installation.md"];
 
 /**
@@ -466,7 +471,20 @@ export function bumpReleaseVersion(options) {
     );
   }
 
-  // 7. Optional CHANGELOG.md promotion
+  // 7. The release the host bootstrap installs when none is named
+  const tag = tagForVersion(version);
+  if (tag === `v${version}`) {
+    for (const relPath of BOOTSTRAP_FILES) {
+      const file = path.join(root, relPath);
+      if (!existsSync(file)) continue;
+      plan(file, (src) => {
+        if (!BOOTSTRAP_DEFAULT_RE.test(src)) throw new Error(`${relPath} has no default WAYLODE_VERSION to update`);
+        return src.replace(BOOTSTRAP_DEFAULT_RE, () => `WAYLODE_VERSION="\${WAYLODE_VERSION:-${tag}}"`);
+      });
+    }
+  }
+
+  // 8. Optional CHANGELOG.md promotion
   if (doPromote) {
     const changelogPath = path.join(root, "CHANGELOG.md");
     plan(changelogPath, (src) => promoteChangelog(src, version, date));
