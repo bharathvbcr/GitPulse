@@ -356,6 +356,7 @@
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
   import { foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere, isTypingBesideTerminal } from "../keyboard/terminalFocus";
+  import { offMacMenuChord } from "../ui/webviewShortcuts";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { adaptBroadcastInput } from "../terminal/broadcastPanes";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
@@ -1943,12 +1944,14 @@
     });
     // Fired for the keys xterm writes to the PTY. In screen reader mode it
     // leaves the keydown uncancelled, so Shift+Tab would also move focus out of
-    // the terminal and every written key would reach the window shortcuts.
+    // the terminal and every written key would reach the window shortcuts, and
+    // WebView2 would reload the page on the shell's own Ctrl+R.
     // The Rust engine is never used in that mode.
     if (!(created instanceof RustTerminal)) created.onKey(({ domEvent }) => {
       if (created.options.screenReaderMode !== true) return;
       domEvent.stopPropagation();
       if (domEvent.key === "Tab") domEvent.preventDefault();
+      if (offMacMenuChord(domEvent)) domEvent.preventDefault();
     });
     created.onSelectionChange(() => {
       hasActiveSelection = created.hasSelection();
