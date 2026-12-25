@@ -62,6 +62,32 @@ beforeEach(() => {
   maviStore.summaries = { "mavi-a": live("mavi-a"), "mavi-b": live("mavi-b") };
   maviStore.timelines = { a: emptyThread(), b: emptyThread() };
   maviStore.sharedContext = {};
+  maviStore.errors = {};
+  maviStore.replayErrors = {};
+});
+
+describe("a pane's errors", () => {
+  it("offers to load a conversation again, without calling it empty or taking the composer away", () => {
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+    maviStore.replayErrors = { a: "The host is busy." };
+    const html = render(MaviView).body;
+    expect(html).toContain('data-testid="mavi-replay-error"');
+    expect(html).toContain("The host is busy.");
+    expect(html).toContain("Try again");
+    expect(html).toContain("Earlier messages in this conversation couldn't be loaded.");
+    expect(html).not.toContain("The conversation starts with your first message.");
+    expect(html).toContain("<textarea");
+  });
+
+  it("can be dismissed when they are about a message", () => {
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+    maviStore.errors = { a: "The agent has ended." };
+    const html = render(MaviView).body;
+    expect(html).toMatch(/data-testid="mavi-pane-error"[\s\S]*?The agent has ended\.[\s\S]*?aria-label="Dismiss"/);
+    expect(html).not.toContain('data-testid="mavi-replay-error"');
+  });
 });
 
 describe("MaviView split panes", () => {

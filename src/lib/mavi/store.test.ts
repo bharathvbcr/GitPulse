@@ -186,6 +186,80 @@ describe("maviStore", () => {
     expect(store.recordFor("s1")?.key).toBe(key);
   });
 
+  describe("a replay that failed", () => {
+    const user = (seq: number, text: string) => ({ seq, line: line({ type: "mavi_user", text, turn: seq }) });
+
+    /** A thread whose agent still runs, found again by a page that has just started. */
+    async function reopened() {
+      const { THREADS_STORAGE_KEY } = await import("./threads");
+      storage.setItem(
+        THREADS_STORAGE_KEY,
+        JSON.stringify([{ key: "k", sessionId: "mavi-1", title: "T", target: { kind: "local", root: "/repo" }, mode: "ask", createdAt: 1, lastActivityAt: 1, seenAt: 1 }]),
+      );
+      host.live = [summary("mavi-1", { phase: "idle" })];
+      host.replays.set("mavi-1", { entries: [user(1, "one"), user(2, "two")] });
+      const store = await freshStore();
+      const { maviClient } = await import("./client");
+      const events = vi.mocked(maviClient.events);
+      events.mockClear();
+      const texts = () => store.timelines.k!.items.map((i) => (i.kind === "user" ? i.text : i.kind));
+      return { store, events, texts };
+    }
+
+    it("is tried again when the thread is opened again, from the first line", async () => {
+      const { store, events, texts } = await reopened();
+      events.mockRejectedValueOnce(new Error("The host is busy."));
+      await store.open("k");
+      expect(store.replayErrors.k).toBe("The host is busy.");
+      expect(store.errors.k).toBeUndefined();
+      // The thread is still live: what arrives now is shown, after a gap.
+      host.entries!("mavi-1", [user(3, "three")]);
+      expect(texts()).toEqual(["three"]);
+
+      host.replays.set("mavi-1", { entries: [user(1, "one"), user(2, "two"), user(3, "three")] });
+      await store.open("k");
+      expect(events).toHaveBeenLastCalledWith("mavi-1", 0);
+      expect(texts()).toEqual(["one", "two", "three"]);
+      expect(store.replayErrors.k).toBeUndefined();
+      // Loaded now: opening it once more reads nothing.
+      await store.open("k");
+      expect(events).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps what is on screen while a retry fails too, and says the newer reason", async () => {
+      const { store, events, texts } = await reopened();
+      events.mockRejectedValueOnce(new Error("first"));
+      await store.open("k");
+      host.entries!("mavi-1", [user(3, "three")]);
+      events.mockImplementationOnce(async () => {
+        host.entries!("mavi-1", [user(4, "four")]);
+        throw new Error("second");
+      });
+      await store.reload("k");
+      expect(store.replayErrors.k).toBe("second");
+      expect(texts()).toEqual(["three", "four"]);
+      store.forget("k");
+      expect(store.replayErrors.k).toBeUndefined();
+      await store.reload("k");
+      expect(events).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps an earlier run's turns when the new session cannot be replayed", async () => {
+      const store = await freshStore();
+      const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+      host.entries!("s1", [user(1, "go")]);
+      host.status!(summary("s1", { phase: "ended" }));
+      const { maviClient } = await import("./client");
+      vi.mocked(maviClient.events).mockRejectedValueOnce(new Error("no"));
+      await store.resume(key);
+      expect(store.errors[key]).toBe("no");
+      expect(store.replayErrors[key]).toBeUndefined();
+      expect(store.timelines[key]!.items[0]).toMatchObject({ kind: "user", text: "go" });
+      store.clearError(key);
+      expect(store.errors[key]).toBeUndefined();
+    });
+  });
+
   describe("live lines between frames", () => {
     const said = (seq: number, text: string) => ({ seq, line: line({ type: "assistant", message: { id: `m${seq}`, content: [{ type: "text", text }] } }) });
 
