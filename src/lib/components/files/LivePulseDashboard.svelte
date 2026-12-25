@@ -35,6 +35,7 @@
     statusBadgeClass,
     statusBadgeLabel,
     statusLiveKey,
+    statusMatchesScope,
     summarizeStatuses,
     understatedChurnTitle,
     understatedTotalTitle,
@@ -120,8 +121,9 @@
   );
   let dash = $derived(summarizeStatuses(statuses));
 
-  let stagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "staged"));
-  let unstagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "unstaged"));
+  // A partly staged file is on both sides, as in the sidebar's counts.
+  let stagedFiles = $derived(statuses.filter((s) => statusMatchesScope(s, "staged")));
+  let unstagedFiles = $derived(statuses.filter((s) => statusMatchesScope(s, "unstaged")));
   let untrackedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "untracked"));
   let conflictedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "conflict"));
   let discardableFiles = $derived(statuses.filter((s) => hasUnstagedChanges(s)));
@@ -538,14 +540,8 @@
             <span class="text-micro text-textMuted font-mono truncate max-w-[200px]" title={selectedFile}>{selectedFile}</span>
             {#if activeFileStatus}
               {@const kind = classifyFileChange(activeFileStatus)}
-              <span class="px-1.5 py-0.5 text-micro font-semibold rounded {kind === 'conflict'
-                ? 'bg-danger/15 text-danger'
-                : kind === 'staged'
-                  ? 'bg-ok/15 text-ok'
-                  : kind === 'untracked'
-                    ? 'bg-info/15 text-info'
-                    : 'bg-warn/15 text-warn'}">
-                {kind === "conflict" ? "Conflict" : kind === "staged" ? "Staged" : kind === "untracked" ? "Untracked" : "Modified"}
+              <span class="px-1.5 py-0.5 text-micro font-semibold rounded {statusBadgeClass(kind)}">
+                {statusBadgeLabel(kind, true)}
               </span>
             {:else}
               <span class="px-1.5 py-0.5 text-micro font-semibold rounded bg-ok/15 text-ok">

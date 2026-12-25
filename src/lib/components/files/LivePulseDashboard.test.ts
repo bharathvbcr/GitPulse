@@ -20,6 +20,14 @@ describe("LivePulseDashboard", () => {
     expect(source).toContain("totalDeletions");
   });
 
+  it("counts a partly staged file on both sides, so Stage all stays offered for it", () => {
+    // fileStatus.test.ts drives the scopes over an MM file.
+    expect(source).toContain('stagedFiles = $derived(statuses.filter((s) => statusMatchesScope(s, "staged")))');
+    expect(source).toContain('unstagedFiles = $derived(statuses.filter((s) => statusMatchesScope(s, "unstaged")))');
+    expect(source).toContain("{#if unstagedFiles.length > 0 || untrackedFiles.length > 0}");
+    expect(source).toContain("{statusBadgeLabel(kind, true)}");
+  });
+
   it("provides quick stage, unstage, and discard actions", () => {
     expect(source).toContain("stageAll");
     expect(source).toContain("unstageAll");
