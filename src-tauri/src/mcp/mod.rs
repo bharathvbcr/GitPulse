@@ -95,6 +95,7 @@ mod worktree_seed_tests;
 
 use crate::harness::{HostCommand, HostRoute, McpTool};
 use crate::ipc_error::CommandError;
+use devmap_query::contract::with_repository_output;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -5758,7 +5759,7 @@ fn build_tools() -> Vec<Value> {
             "Search symbols across indexed code files via in-process devmap",
             SearchArgs::properties(),
             &SearchArgs::required(),
-            codeintel_output(),
+            with_repository_output(codeintel_output()),
         ),
         tool(
             "waylode_codeintel_impact",
@@ -5766,7 +5767,7 @@ fn build_tools() -> Vec<Value> {
             "Compute downstream blast radius / affected callers for a symbol or file",
             CodeintelImpactArgs::properties(),
             &CodeintelImpactArgs::required(),
-            codeintel_output(),
+            with_repository_output(codeintel_output()),
         ),
         tool(
             "waylode_codeintel_dependencies",
@@ -5774,7 +5775,7 @@ fn build_tools() -> Vec<Value> {
             "What a file depends on — the mirror of impact. Answers outgoing edges from the devmap code graph",
             CodeintelDependenciesArgs::properties(),
             &CodeintelDependenciesArgs::required(),
-            codeintel_output(),
+            with_repository_output(codeintel_output()),
         ),
         tool(
             "waylode_codeintel_trace",
@@ -5782,7 +5783,7 @@ fn build_tools() -> Vec<Value> {
             "Shortest edge path between two symbols in the devmap code graph",
             CodeintelTraceArgs::properties(),
             &CodeintelTraceArgs::required(),
-            codeintel_output(),
+            with_repository_output(codeintel_output()),
         ),
         tool(
             "waylode_codeintel_dead_symbols",
@@ -5790,7 +5791,7 @@ fn build_tools() -> Vec<Value> {
             "Unreferenced symbols in the indexed code graph. Unavailable is reported, never an empty list that reads as none found.",
             BudgetArgs::properties(),
             &BudgetArgs::required(),
-            codeintel_output(),
+            with_repository_output(codeintel_output()),
         ),
         tool(
             "waylode_codeintel_suspects",
@@ -5801,7 +5802,7 @@ fn build_tools() -> Vec<Value> {
             // [`crate::codeintel::CodeintelSuspectsPayload`]: the ranked list
             // and what was examined, kept together because `scope` is what
             // tells an empty list that is a finding from one that was cut short.
-            json!({
+            with_repository_output(json!({
                 "type": "object",
                 "properties": {
                     "response": codeintel_output(),
@@ -5819,7 +5820,7 @@ fn build_tools() -> Vec<Value> {
                     }
                 },
                 "required": ["response", "scope"]
-            }),
+            })),
         ),
         tool(
             "waylode_codeintel_blast",
@@ -5827,7 +5828,7 @@ fn build_tools() -> Vec<Value> {
             "Compute bounded forward blast radius over the devmap code graph for working-tree changes or a specified revision range, preserving unattributed ranges, affected tests, and completeness guarantees",
             CodeintelBlastArgs::properties(),
             &CodeintelBlastArgs::required(),
-            json!({
+            with_repository_output(json!({
                 "type": "object",
                 "properties": {
                     "response": codeintel_output(),
@@ -5846,7 +5847,7 @@ fn build_tools() -> Vec<Value> {
                     "response", "change", "complete", "seeds", "unattributed",
                     "impacted", "files", "modules", "affected_tests", "owners", "scope"
                 ]
-            }),
+            })),
         ),
         tool(
             "waylode_provenance",
@@ -8568,61 +8569,71 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_codeintel_search" => {
             let a: SearchArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::search(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                &a.query,
-                a.budget
-            )))
+                json!(crate::codeintel::search(&a.repo_path, &a.query, a.budget)),
+            ))
         }
         "waylode_codeintel_impact" => {
             let a: CodeintelImpactArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::impact(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                &a.target,
-                a.budget
-            )))
+                json!(crate::codeintel::impact(&a.repo_path, &a.target, a.budget)),
+            ))
         }
         "waylode_codeintel_dependencies" => {
             let a: CodeintelDependenciesArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dependencies(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                &a.file_path,
-                a.budget
-            )))
+                json!(crate::codeintel::dependencies(
+                    &a.repo_path,
+                    &a.file_path,
+                    a.budget
+                )),
+            ))
         }
         "waylode_codeintel_trace" => {
             let a: CodeintelTraceArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::trace_between(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                &a.from,
-                &a.to,
-                a.budget
-            )))
+                json!(crate::codeintel::trace_between(
+                    &a.repo_path,
+                    &a.from,
+                    &a.to,
+                    a.budget
+                )),
+            ))
         }
         "waylode_codeintel_dead_symbols" => {
             let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dead_symbols(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                a.budget
-            )))
+                json!(crate::codeintel::dead_symbols(&a.repo_path, a.budget)),
+            ))
         }
         "waylode_codeintel_suspects" => {
             let a: SuspectsArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::suspects(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                &a.symptom,
-                &a.since,
-                a.depth
-            )))
+                json!(crate::codeintel::suspects(
+                    &a.repo_path,
+                    &a.symptom,
+                    &a.since,
+                    a.depth
+                )),
+            ))
         }
         "waylode_codeintel_blast" => {
             let a: CodeintelBlastArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::blast::blast_report(
+            Ok(devmap_parity::attributed(
                 &a.repo_path,
-                a.since.as_deref(),
-                a.at.as_deref(),
-                a.depth
-            )))
+                json!(crate::codeintel::blast::blast_report(
+                    &a.repo_path,
+                    a.since.as_deref(),
+                    a.at.as_deref(),
+                    a.depth
+                )),
+            ))
         }
         "waylode_provenance" => {
             let a: ProvenanceArgs = parse(name, arguments)?;

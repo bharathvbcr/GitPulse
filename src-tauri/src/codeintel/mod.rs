@@ -9,6 +9,7 @@
 
 use crate::engine::git_cli::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
+use devmap_query::contract::RepositoryAttribution;
 use devmap_query::{
     Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung, RungHistogram,
     ScopeReport, SourceFreshness, StoreQueryEngine,
@@ -572,6 +573,43 @@ fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
         "No devmap database at {}",
         map_path(repo).to_string_lossy()
     ))
+}
+
+/// The store file `repo` is answered from, or `None` when there is none to read.
+///
+/// Makes the choice [`open_store_any`] makes, in the same order: keep the two
+/// in step, or an answer names a store it was not read from.
+fn answering_store_path(repo: &Path) -> Option<String> {
+    worktree_overlay::refuse_legacy_base_store_ref(repo).ok()?;
+    let local = map_path(repo);
+    let has_local = local.exists();
+    if worktree_overlay::has_stack_lease_or_legacy_ref(repo)
+        && (!has_local || worktree_overlay::is_sparse_worktree(repo))
+    {
+        match worktree_overlay::open_verified_stacked_store(repo) {
+            Ok(Some((_, meta, _))) => return Some(meta.base_db_path),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+    }
+    has_local.then(|| local.to_string_lossy().into_owned())
+}
+
+/// Which checkout and store an answer for `repo_path` was read from, for the
+/// MCP surface: one server process answers for many repositories, so a caller
+/// checks `root` before it trusts the rest.
+///
+/// A path that was refused was not read at all, so it has an empty `root` and
+/// no store, never the caller's own words back as if they had been checked.
+pub fn repository_attribution(repo_path: &str) -> RepositoryAttribution {
+    match resolve_repo(repo_path) {
+        Ok(repo) => RepositoryAttribution::new(
+            repo.to_string_lossy(),
+            answering_store_path(&repo),
+            "repo_path",
+        ),
+        Err(_) => RepositoryAttribution::new("", None, "unresolved"),
+    }
 }
 
 #[cfg(test)]

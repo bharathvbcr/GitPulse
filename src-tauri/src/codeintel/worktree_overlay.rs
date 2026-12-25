@@ -3567,6 +3567,14 @@ mod tests {
         assert_eq!(st.is_fresh, Some(true), "{st:?}");
         assert_eq!(st.source_freshness, Some(true), "{st:?}");
 
+        let named = crate::codeintel::repository_attribution(wt_str);
+        assert_eq!(
+            named.root,
+            wt.canonicalize().unwrap().to_string_lossy(),
+            "the lane is named, not the checkout its base came from"
+        );
+        assert_eq!(named.store.as_deref(), Some(st.db_path.as_str()));
+
         let hits = crate::codeintel::search(wt_str, "probe_caller", None);
         assert!(hits.available, "zero-copy search failed: {hits:?}");
         let caller_hit = hits
@@ -4089,6 +4097,14 @@ mod tests {
             hits.items.iter().any(|h| h.symbol_name == "probe_callee"),
             "sparse worktree must serve out-of-cone monorepo symbols: {hits:?}"
         );
+
+        // The answer names the store it came from, not the local one beside it.
+        let named = crate::codeintel::repository_attribution(wt_str);
+        assert_eq!(
+            named.store.as_deref(),
+            Some(crate::codeintel::status(wt_str).db_path.as_str())
+        );
+        assert_ne!(named.store, Some(local_db.to_string_lossy().into_owned()));
     }
 
     #[test]
