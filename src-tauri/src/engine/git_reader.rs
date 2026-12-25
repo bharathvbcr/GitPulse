@@ -22327,7 +22327,7 @@ mod relocated_cli_cycle_tests {
             ]
         );
         assert!(!page.has_more);
-        assert_eq!(page.entries[0].author_name, "Test User");
+        assert_eq!(page.entries[0].author_name, "GitPulse");
         assert!(page.entries[0].timestamp > 0);
 
         let cut = GitReader::get_file_history(path, "new [n].txt", 2).unwrap();
