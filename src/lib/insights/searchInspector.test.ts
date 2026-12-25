@@ -32,8 +32,9 @@ describe("insights/searchInspector — FTS5 search & MCP inspector IPCs", () => 
   });
 
   it("invokes cmd_transcript_fts_search and cmd_mcp_inspector_recent", async () => {
-    invokeMock.mockResolvedValueOnce([]);
-    await searchTranscriptFts("/repo", "auth.rs", 20);
+    const response = { hits: [], backfill_pending: true };
+    invokeMock.mockResolvedValueOnce(response);
+    expect(await searchTranscriptFts("/repo", "auth.rs", 20)).toBe(response);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_transcript_fts_search", {
       repoPath: "/repo",
       query: "auth.rs",

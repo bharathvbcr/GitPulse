@@ -5,12 +5,13 @@
 //!
 //! Indexes:
 //! 1. Ingested agent transcripts,
-//! 2. Durable `ledger` events (from `.devcouncil/ledger.sqlite`), and
+//! 2. Durable `ledger` events (from the anchor's `.devcouncil/ledger.sqlite`), and
 //! 3. Turn-checkpoint summaries and touched file paths
 //!
-//! into a per-repository WAL SQLite FTS5 store (`.devcouncil/transcript_fts.sqlite`)
-//! with BM25 ranking, snippet highlights, `dc_redact` write-path scrubbing,
-//! and bounded `TRUNCATE` WAL checkpointing (`idle_trim::trim_sqlite_connection`).
+//! into a per-repository WAL SQLite FTS5 store (`.devcouncil/transcript_fts.sqlite`
+//! of the repository's anchor checkout, which its linked worktrees share) with
+//! BM25 ranking, snippet highlights, `dc_redact` write-path scrubbing, and
+//! bounded `TRUNCATE` WAL checkpointing (`idle_trim::trim_sqlite_connection`).
 
 #[cfg(feature = "gui")]
 use crate::commands::off_thread;
@@ -30,6 +31,13 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 pub const DEFAULT_FTS_LIMIT: usize = 30;
 /// Hard cap on search results per query.
 pub const MAX_FTS_LIMIT: usize = 200;
+/// Ledger rows read per page of a sync.
+const LEDGER_SYNC_PAGE_ROWS: u32 = 1000;
+/// Ledger pages one search indexes before it answers. The rest are left for the
+/// next searches, and the answer says so.
+const MAX_LEDGER_SYNC_PAGES: usize = 5;
+/// Search terms one query may hold.
+const MAX_QUERY_TERMS: usize = 16;
 /// Number of `index_docs` batches between automatic non-blocking `PASSIVE` WAL checkpoints.
 pub const PASSIVE_CHECKPOINT_BATCH_INTERVAL: usize = 16;
 /// Cumulative indexed documents between automatic non-blocking `PASSIVE` WAL checkpoints.
@@ -118,9 +126,44 @@ pub struct TranscriptFtsHit {
     pub score: f64,
 }
 
-/// Canonical path to the FTS5 index database for `repo_path`.
+/// What a search answers: the hits, and whether they are all there is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptFtsSearchResponse {
+    pub hits: Vec<TranscriptFtsHit>,
+    /// Ledger rows newer than those searched are not in the index yet; another
+    /// search indexes more of them.
+    pub backfill_pending: bool,
+}
+
+/// What one [`TranscriptFtsStore::sync_repo_sources`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncOutcome {
+    /// Documents written.
+    pub indexed: usize,
+    /// The pass stopped at its page bound with ledger rows left to read.
+    pub backfill_pending: bool,
+}
+
+/// The checkout whose `.devcouncil/` holds the repository's ledger and this
+/// index, whichever of its worktrees asks: as `attribution::link_commits` finds
+/// it. A main checkout (`.git` is a directory) is its own anchor, which costs
+/// no process; a path that is not in a repository is read as given.
+fn anchor_of(repo_path: &str) -> String {
+    if Path::new(repo_path).join(".git").is_dir() {
+        return repo_path.to_string();
+    }
+    super::bindings::repository_address_readonly(repo_path)
+        .map_or_else(|_| repo_path.to_string(), |address| address.anchor)
+}
+
+/// Canonical path to the FTS5 index database of the repository `repo_path` is a
+/// checkout of.
 pub fn fts_db_path(repo_path: &str) -> PathBuf {
-    let canonical = std::fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
+    db_path_at(&anchor_of(repo_path))
+}
+
+fn db_path_at(anchor: &str) -> PathBuf {
+    let canonical = std::fs::canonicalize(anchor).unwrap_or_else(|_| PathBuf::from(anchor));
     canonical.join(".devcouncil").join("transcript_fts.sqlite")
 }
 
@@ -376,102 +419,43 @@ impl TranscriptFtsStore {
     /// Returns hits sorted best-score first. Note SQLite FTS5 `bm25()` returns
     /// negative values where *more negative = better match*; we expose positive
     /// `score = -bm25(...)` so higher scores indicate stronger relevance.
+    ///
+    /// A document must hold every term, unless the query joins them with `OR`.
+    /// When none does, the ones that hold any term are returned instead.
     pub fn search(&self, raw_query: &str, limit: usize) -> Result<Vec<TranscriptFtsHit>, String> {
-        let Some(match_expr) = build_fts5_match_query(raw_query) else {
-            return Ok(Vec::new());
-        };
-        let capped = limit.clamp(1, MAX_FTS_LIMIT);
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT doc_id,
-                        source_kind,
-                        session_id,
-                        NULLIF(file_path, ''),
-                        timestamp,
-                        snippet(provenance_fts, 5, '[', ']', '…', 20),
-                        -bm25(provenance_fts, 0.0, 1.0, 1.5, 3.0, 0.0, 2.0) AS rank_score
-                 FROM provenance_fts
-                 WHERE provenance_fts MATCH ?1
-                 ORDER BY rank_score DESC, timestamp DESC
-                 LIMIT ?2",
-            )
-            .map_err(|e| format!("prepare FTS5 query: {e}"))?;
-
-        let rows = stmt
-            .query_map(params![match_expr, capped as i64], |row| {
-                Ok(TranscriptFtsHit {
-                    doc_id: row.get(0)?,
-                    source_kind: row.get(1)?,
-                    session_id: row.get(2)?,
-                    file_path: row.get(3)?,
-                    timestamp: row.get(4)?,
-                    snippet: row.get(5)?,
-                    score: row.get(6)?,
-                })
-            })
-            .map_err(|e| format!("execute FTS5 query: {e}"))?;
-
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("read FTS5 row: {e}"))
+        search_index(&self.conn, raw_query, limit)
     }
 
     /// Syncs new ledger events and recent turn checkpoints for `repo_path` into
     /// this FTS5 index. What was synced is recorded only once it is indexed.
-    pub fn sync_repo_sources(&mut self, repo_path: &str) -> Result<usize, String> {
-        let mut docs = Vec::new();
-        let mut sync_updates: Vec<(&str, String)> = Vec::new();
+    pub fn sync_repo_sources(&mut self, repo_path: &str) -> Result<SyncOutcome, String> {
+        self.sync_repo_sources_at(
+            repo_path,
+            &anchor_of(repo_path),
+            LEDGER_SYNC_PAGE_ROWS,
+            MAX_LEDGER_SYNC_PAGES,
+        )
+    }
 
-        // 1) Ledger events since last synced id.
-        if ledger::is_initialised(repo_path) {
-            let last_id: i64 = self
-                .sync_state(LAST_LEDGER_ID_KEY)
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0);
-
-            let query = EventQuery {
-                after: last_id,
-                limit: 1000,
-                descending: false,
-                ..EventQuery::default()
-            };
-            if let Ok(Some(page)) = ledger::query_readonly_page(repo_path, &query, 4 << 20) {
-                let mut max_id = last_id;
-                for ev in page.events {
-                    if ev.id > max_id {
-                        max_id = ev.id;
-                    }
-                    let source_kind = if ev.action.starts_with("session.")
-                        || ev.action.starts_with("transcript.")
-                        || ev.action.starts_with("agent.")
-                    {
-                        "transcript"
-                    } else {
-                        "ledger"
-                    };
-                    let mut body_parts = vec![ev.action.clone(), ev.outcome.clone()];
-                    if let Some(obj) = &ev.object {
-                        body_parts.push(obj.clone());
-                    }
-                    if let Some(detail) = &ev.detail_json {
-                        body_parts.push(detail.clone());
-                    }
-                    let file_path = ev.object.clone().filter(|o| looks_like_path(o));
-                    docs.push(ProvenanceDoc {
-                        doc_id: format!("ledger:{}", ev.ulid),
-                        source_kind: source_kind.to_string(),
-                        session_id: ev
-                            .session_id
-                            .clone()
-                            .or_else(|| ev.actor_id.clone())
-                            .unwrap_or_else(|| ev.actor_kind.clone()),
-                        file_path,
-                        timestamp: ev.ts_utc,
-                        body: body_parts.join(" "),
-                    });
-                }
-                if max_id > last_id {
-                    sync_updates.push((LAST_LEDGER_ID_KEY, max_id.to_string()));
+    /// [`Self::sync_repo_sources`] with the anchor already resolved, reading at
+    /// most `max_pages` ledger pages of `page_rows` rows.
+    fn sync_repo_sources_at(
+        &mut self,
+        repo_path: &str,
+        anchor: &str,
+        page_rows: u32,
+        max_pages: usize,
+    ) -> Result<SyncOutcome, String> {
+        // 1) Ledger events since last synced id, each page committed with the id
+        // it reached, so a pass cut short is taken up where it stopped.
+        let mut outcome = SyncOutcome::default();
+        if ledger::is_initialised(anchor) {
+            for _ in 0..max_pages {
+                let (indexed, more) = self.sync_ledger_page(anchor, page_rows)?;
+                outcome.indexed += indexed;
+                outcome.backfill_pending = more;
+                if !more {
+                    break;
                 }
             }
         }
@@ -480,16 +464,28 @@ impl TranscriptFtsStore {
         // only when their refs changed: listing them runs several git commands
         // per checkpoint. The fingerprint is taken before the list, so a capture
         // in between is picked up by the next sync.
+        // Checkpoints are a worktree's own, and the index is shared: a linked
+        // worktree has its own fingerprint and names its documents by their refs.
+        let linked = db_path_at(repo_path) != db_path_at(anchor);
+        let fingerprint_key = if linked {
+            format!(
+                "{LAST_TURN_CHECKPOINT_FINGERPRINT_KEY}:{}",
+                ledger::transcript_key(Path::new(repo_path))
+            )
+        } else {
+            LAST_TURN_CHECKPOINT_FINGERPRINT_KEY.to_string()
+        };
+        let mut docs = Vec::new();
+        let mut sync_updates: Vec<(&str, String)> = Vec::new();
         let fingerprint = turn_checkpoint::turn_checkpoint_refs_fingerprint(repo_path, 200).ok();
-        let unchanged = fingerprint.is_some()
-            && fingerprint == self.sync_state(LAST_TURN_CHECKPOINT_FINGERPRINT_KEY);
+        let unchanged = fingerprint.is_some() && fingerprint == self.sync_state(&fingerprint_key);
         if !unchanged {
             if let Ok(list) = turn_checkpoint::list_turn_checkpoints(repo_path, 200) {
                 // Statistics that could not be read are asked for again.
                 if let Some(fingerprint) =
                     fingerprint.filter(|_| list.entries.iter().all(|cp| cp.stats_complete))
                 {
-                    sync_updates.push((LAST_TURN_CHECKPOINT_FINGERPRINT_KEY, fingerprint));
+                    sync_updates.push((fingerprint_key.as_str(), fingerprint));
                 }
                 for cp in list.entries {
                     let ts = crate::ledger::ids::iso8601_utc(
@@ -503,8 +499,9 @@ impl TranscriptFtsStore {
                         "turn checkpoint {} {} branch={} files={} +{} -{} ref={}",
                         cp.label, event, branch, cp.files, cp.additions, cp.deletions, cp.ref_name
                     );
+                    let id = if linked { &cp.ref_name } else { &cp.id };
                     docs.push(ProvenanceDoc {
-                        doc_id: format!("turn:{}", cp.id),
+                        doc_id: format!("turn:{id}"),
                         source_kind: "turn_checkpoint".to_string(),
                         session_id: cp.session_id.unwrap_or_else(|| "turn".to_string()),
                         file_path: Some(cp.ref_name),
@@ -515,7 +512,68 @@ impl TranscriptFtsStore {
             }
         }
 
-        self.index_docs_with_sync_state(&docs, &sync_updates)
+        outcome.indexed += self.index_docs_with_sync_state(&docs, &sync_updates)?;
+        Ok(outcome)
+    }
+
+    /// Indexes the page of ledger events after the last synced id. Returns how
+    /// many it indexed and whether more are left.
+    fn sync_ledger_page(&mut self, anchor: &str, rows: u32) -> Result<(usize, bool), String> {
+        let last_id: i64 = self
+            .sync_state(LAST_LEDGER_ID_KEY)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let query = EventQuery {
+            after: last_id,
+            limit: rows,
+            descending: false,
+            ..EventQuery::default()
+        };
+        let Ok(Some(page)) = ledger::query_readonly_page(anchor, &query, 4 << 20) else {
+            return Ok((0, false));
+        };
+        let more = page.more || page.byte_capped;
+        let mut docs = Vec::with_capacity(page.events.len());
+        let mut max_id = last_id;
+        for ev in page.events {
+            if ev.id > max_id {
+                max_id = ev.id;
+            }
+            let source_kind = if ev.action.starts_with("session.")
+                || ev.action.starts_with("transcript.")
+                || ev.action.starts_with("agent.")
+            {
+                "transcript"
+            } else {
+                "ledger"
+            };
+            let mut body_parts = vec![ev.action.clone(), ev.outcome.clone()];
+            if let Some(obj) = &ev.object {
+                body_parts.push(obj.clone());
+            }
+            if let Some(detail) = &ev.detail_json {
+                body_parts.push(detail.clone());
+            }
+            let file_path = ev.object.clone().filter(|o| looks_like_path(o));
+            docs.push(ProvenanceDoc {
+                doc_id: format!("ledger:{}", ev.ulid),
+                source_kind: source_kind.to_string(),
+                session_id: ev
+                    .session_id
+                    .clone()
+                    .or_else(|| ev.actor_id.clone())
+                    .unwrap_or_else(|| ev.actor_kind.clone()),
+                file_path,
+                timestamp: ev.ts_utc,
+                body: body_parts.join(" "),
+            });
+        }
+        if max_id == last_id {
+            return Ok((0, false));
+        }
+        let indexed =
+            self.index_docs_with_sync_state(&docs, &[(LAST_LEDGER_ID_KEY, max_id.to_string())])?;
+        Ok((indexed, more))
     }
 
     /// Reads the raw SQLite WAL checkpoint state for diagnostics/tests.
@@ -576,39 +634,131 @@ const STOP_WORDS: &[&str] = &[
     "where", "which", "who", "why", "with", "agent", "session", "touched", "touch",
 ];
 
-/// Converts a natural-language or symbol query (e.g. `"which agent session touched auth.rs and why?"`)
-/// into a syntax-safe FTS5 `MATCH` expression with quoted tokens.
-pub fn build_fts5_match_query(raw: &str) -> Option<String> {
-    let mut terms: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-' | '/') {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            terms.push(std::mem::take(&mut cur));
+/// One word or quoted phrase of a query, and whether an `OR` came before it.
+struct QueryTerm {
+    text: String,
+    or_before: bool,
+}
+
+/// The words and `"quoted phrases"` of `raw`, without the words that say nothing
+/// (unless there is nothing else). An uppercase `OR` between two joins them.
+fn query_terms(raw: &str) -> Vec<QueryTerm> {
+    // Alternately outside and inside quotes; an unclosed quote runs to the end.
+    let mut found: Vec<(String, bool)> = Vec::new();
+    for (index, part) in raw.split('"').enumerate() {
+        if index % 2 == 1 {
+            found.push((part.replace(char::is_control, " "), true));
+        } else {
+            found.extend(
+                part.split(|ch: char| {
+                    !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-' | '/'))
+                })
+                .map(|word| (word.to_string(), false)),
+            );
         }
     }
-    if !cur.is_empty() {
-        terms.push(cur);
+    // The index holds letters and digits: a term with neither matches nothing.
+    found.retain(|(text, _)| text.chars().any(char::is_alphanumeric));
+
+    let joins = |(text, phrase): &(String, bool)| !phrase && text == "OR";
+    let says_nothing = |(text, phrase): &(String, bool)| {
+        !phrase && STOP_WORDS.contains(&text.to_ascii_lowercase().as_str())
+    };
+    let keep_all = found.iter().all(says_nothing);
+    let mut terms: Vec<QueryTerm> = Vec::new();
+    let mut or_before = false;
+    for term in found {
+        if joins(&term) {
+            or_before = !terms.is_empty();
+        } else if keep_all || !says_nothing(&term) {
+            terms.push(QueryTerm {
+                text: term.0,
+                or_before: std::mem::take(&mut or_before),
+            });
+        }
     }
+    terms.truncate(MAX_QUERY_TERMS);
+    terms
+}
 
-    let filtered: Vec<String> = terms
-        .iter()
-        .filter(|t| !STOP_WORDS.contains(&t.to_ascii_lowercase().as_str()))
-        .cloned()
-        .collect();
+/// Converts a natural-language or symbol query (e.g. `"which agent session touched auth.rs and why?"`)
+/// into a syntax-safe FTS5 `MATCH` expression with quoted tokens, all of which a
+/// document must hold except across an `OR`.
+pub fn build_fts5_match_query(raw: &str) -> Option<String> {
+    match_expression(&query_terms(raw), false)
+}
 
-    let chosen = if filtered.is_empty() { terms } else { filtered };
-    if chosen.is_empty() {
-        return None;
+/// `terms` as a `MATCH` expression; with `any`, one of them is enough.
+fn match_expression(terms: &[QueryTerm], any: bool) -> Option<String> {
+    let mut expression = String::new();
+    for term in terms {
+        if !expression.is_empty() {
+            expression.push_str(if any || term.or_before {
+                " OR "
+            } else {
+                " AND "
+            });
+        }
+        expression.push_str(&format!("\"{}\"", term.text));
     }
+    (!expression.is_empty()).then_some(expression)
+}
 
-    let quoted: Vec<String> = chosen
-        .into_iter()
-        .take(16)
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect();
-    Some(quoted.join(" OR "))
+/// [`TranscriptFtsStore::search`] on any connection to an index.
+fn search_index(
+    conn: &Connection,
+    raw_query: &str,
+    limit: usize,
+) -> Result<Vec<TranscriptFtsHit>, String> {
+    let terms = query_terms(raw_query);
+    let Some(all) = match_expression(&terms, false) else {
+        return Ok(Vec::new());
+    };
+    let hits = matching_docs(conn, &all, limit)?;
+    match match_expression(&terms, true) {
+        Some(any) if hits.is_empty() && any != all => matching_docs(conn, &any, limit),
+        _ => Ok(hits),
+    }
+}
+
+fn matching_docs(
+    conn: &Connection,
+    match_expr: &str,
+    limit: usize,
+) -> Result<Vec<TranscriptFtsHit>, String> {
+    let capped = limit.clamp(1, MAX_FTS_LIMIT);
+    let mut stmt = conn
+        .prepare(
+            "SELECT doc_id,
+                    source_kind,
+                    session_id,
+                    NULLIF(file_path, ''),
+                    timestamp,
+                    snippet(provenance_fts, 5, '[', ']', '…', 20),
+                    -bm25(provenance_fts, 0.0, 1.0, 1.5, 3.0, 0.0, 2.0) AS rank_score
+             FROM provenance_fts
+             WHERE provenance_fts MATCH ?1
+             ORDER BY rank_score DESC, timestamp DESC
+             LIMIT ?2",
+        )
+        .map_err(|e| format!("prepare FTS5 query: {e}"))?;
+
+    let rows = stmt
+        .query_map(params![match_expr, capped as i64], |row| {
+            Ok(TranscriptFtsHit {
+                doc_id: row.get(0)?,
+                source_kind: row.get(1)?,
+                session_id: row.get(2)?,
+                file_path: row.get(3)?,
+                timestamp: row.get(4)?,
+                snippet: row.get(5)?,
+                score: row.get(6)?,
+            })
+        })
+        .map_err(|e| format!("execute FTS5 query: {e}"))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("read FTS5 row: {e}"))
 }
 
 struct CachedFtsStore {
@@ -749,10 +899,29 @@ pub fn search_repo_provenance(
     query: &str,
     limit: usize,
 ) -> Result<Vec<TranscriptFtsHit>, String> {
-    let db = fts_db_path(repo_path);
-    with_cached_store(&db, |store| {
-        let _ = store.sync_repo_sources(repo_path);
-        store.search(query, limit)
+    search_repo(repo_path, query, limit).map(|response| response.hits)
+}
+
+/// [`search_repo_provenance`], with whether the index holds the whole ledger.
+fn search_repo(
+    repo_path: &str,
+    query: &str,
+    limit: usize,
+) -> Result<TranscriptFtsSearchResponse, String> {
+    let anchor = anchor_of(repo_path);
+    with_cached_store(&db_path_at(&anchor), |store| {
+        let synced = store
+            .sync_repo_sources_at(
+                repo_path,
+                &anchor,
+                LEDGER_SYNC_PAGE_ROWS,
+                MAX_LEDGER_SYNC_PAGES,
+            )
+            .unwrap_or_default();
+        Ok(TranscriptFtsSearchResponse {
+            hits: store.search(query, limit)?,
+            backfill_pending: synced.backfill_pending,
+        })
     })
 }
 
@@ -763,12 +932,12 @@ pub async fn cmd_transcript_fts_search(
     repo_path: String,
     query: String,
     limit: Option<usize>,
-) -> Result<Vec<TranscriptFtsHit>, IpcError> {
+) -> Result<TranscriptFtsSearchResponse, IpcError> {
     off_thread(move || {
         let repo = validate_repo(&repo_path)?;
         let repo_str = repo.to_string_lossy().into_owned();
         let lim = limit.unwrap_or(DEFAULT_FTS_LIMIT).clamp(1, MAX_FTS_LIMIT);
-        search_repo_provenance(&repo_str, &query, lim).map_err(CommandError::plain)
+        search_repo(&repo_str, &query, lim).map_err(CommandError::plain)
     })
     .await
 }
@@ -784,41 +953,12 @@ pub fn search_readonly_if_exists(
     if !db.exists() {
         return Ok(Vec::new());
     }
-    let Some(match_expr) = build_fts5_match_query(query) else {
-        return Ok(Vec::new());
-    };
     let conn = Connection::open_with_flags(
         &db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| format!("open {}: {e}", db.display()))?;
-    let capped = limit.clamp(1, MAX_FTS_LIMIT);
-    let mut stmt = conn
-        .prepare(
-            "SELECT doc_id, source_kind, session_id, NULLIF(file_path, ''), timestamp,
-                    snippet(provenance_fts, 5, '[', ']', '…', 20),
-                    -bm25(provenance_fts, 0.0, 1.0, 1.5, 3.0, 0.0, 2.0) AS rank_score
-             FROM provenance_fts
-             WHERE provenance_fts MATCH ?1
-             ORDER BY rank_score DESC, timestamp DESC
-             LIMIT ?2",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![match_expr, capped as i64], |row| {
-            Ok(TranscriptFtsHit {
-                doc_id: row.get(0)?,
-                source_kind: row.get(1)?,
-                session_id: row.get(2)?,
-                file_path: row.get(3)?,
-                timestamp: row.get(4)?,
-                snippet: row.get(5)?,
-                score: row.get(6)?,
-            })
-        })
-        .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
+    search_index(&conn, query, limit)
 }
 
 #[cfg(test)]
@@ -866,6 +1006,67 @@ mod tests {
             hits.iter().any(|h| h.snippet.contains("[auth")),
             "expected highlighted snippet in {hits:?}"
         );
+    }
+
+    #[test]
+    fn a_query_asks_for_every_term_unless_it_says_or() {
+        for (raw, wanted) in [
+            ("auth.rs timeout", r#""auth.rs" AND "timeout""#),
+            ("\"oauth pkce\" retry", r#""oauth pkce" AND "retry""#),
+            (
+                "auth.rs OR billing.rs retry",
+                r#""auth.rs" OR "billing.rs" AND "retry""#,
+            ),
+            (
+                "which agent session touched auth.rs and why?",
+                r#""auth.rs""#,
+            ),
+            ("OR auth.rs - OR", r#""auth.rs""#),
+            ("what is this", r#""what" AND "is" AND "this""#),
+            ("\"unclosed phrase", r#""unclosed phrase""#),
+        ] {
+            assert_eq!(
+                build_fts5_match_query(raw).as_deref(),
+                Some(wanted),
+                "{raw}"
+            );
+        }
+        for nothing in ["", "  ", "\"\"", "- / ...", "\"!?\""] {
+            assert_eq!(build_fts5_match_query(nothing), None, "{nothing}");
+        }
+    }
+
+    #[test]
+    fn a_document_with_only_some_of_the_terms_is_a_hit_when_none_has_them_all() {
+        let mut store = TranscriptFtsStore::open_in_memory().unwrap();
+        let doc = |id: &str, body: &str| ProvenanceDoc {
+            doc_id: id.into(),
+            source_kind: "transcript".into(),
+            session_id: "sess-1".into(),
+            file_path: None,
+            timestamp: "2026-11-28T00:00:00Z".into(),
+            body: body.into(),
+        };
+        store
+            .index_docs(&[
+                doc("both", "the retry loop in auth.rs met a timeout"),
+                doc("one", "socket timeout while reading a branch"),
+            ])
+            .unwrap();
+        let found = |query: &str| -> Vec<String> {
+            let mut ids: Vec<String> = store
+                .search(query, 10)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.doc_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(found("auth.rs timeout"), ["both"]);
+        assert_eq!(found("auth.rs OR timeout"), ["both", "one"]);
+        assert_eq!(found("\"timeout auth.rs\""), Vec::<String>::new());
+        assert_eq!(found("timeout nonexistent"), ["both", "one"]);
     }
 
     #[test]
@@ -1254,14 +1455,14 @@ mod tests {
         let mut store = TranscriptFtsStore::open(&db).unwrap();
 
         // 1) Zero checkpoints: records initial fingerprint cleanly with 0 indexed docs.
-        assert_eq!(store.sync_repo_sources(&repo_str).unwrap(), 0);
+        assert_eq!(store.sync_repo_sources(&repo_str).unwrap().indexed, 0);
         let fp_zero = store
             .sync_state(LAST_TURN_CHECKPOINT_FINGERPRINT_KEY)
             .expect("empty fingerprint should be persisted");
         assert_eq!(fp_zero.len(), 64);
 
         // Second sync with zero checkpoints is a no-op.
-        assert_eq!(store.sync_repo_sources(&repo_str).unwrap(), 0);
+        assert_eq!(store.sync_repo_sources(&repo_str).unwrap().indexed, 0);
         assert_eq!(
             store.sync_state(LAST_TURN_CHECKPOINT_FINGERPRINT_KEY),
             Some(fp_zero.clone())
@@ -1277,7 +1478,7 @@ mod tests {
             "sess-cp-1",
             "v1\n",
         );
-        assert_eq!(store.sync_repo_sources(&repo_str).unwrap(), 1);
+        assert_eq!(store.sync_repo_sources(&repo_str).unwrap().indexed, 1);
         let fp_one = store
             .sync_state(LAST_TURN_CHECKPOINT_FINGERPRINT_KEY)
             .unwrap();
@@ -1292,7 +1493,7 @@ mod tests {
             .unwrap();
 
         // 3) Repeated sync with unchanged refs skips reload completely (0 docs indexed, rowid unchanged).
-        assert_eq!(store.sync_repo_sources(&repo_str).unwrap(), 0);
+        assert_eq!(store.sync_repo_sources(&repo_str).unwrap().indexed, 0);
         let rowid_after: i64 = store
             .conn
             .query_row(
@@ -1313,7 +1514,7 @@ mod tests {
             "sess-cp-2",
             "v2\n",
         );
-        assert!(store.sync_repo_sources(&repo_str).unwrap() >= 1);
+        assert!(store.sync_repo_sources(&repo_str).unwrap().indexed >= 1);
         let fp_two = store
             .sync_state(LAST_TURN_CHECKPOINT_FINGERPRINT_KEY)
             .unwrap();
@@ -1322,6 +1523,98 @@ mod tests {
         let hits = store.search("nebula migration", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-cp-2");
+    }
+
+    #[test]
+    fn a_linked_worktree_searches_the_repositorys_ledger_and_index() {
+        let (_dir, repo, repo_str) = init_git_repo_for_fts();
+        let lanes = tempfile::tempdir().unwrap();
+        let lane = lanes.path().canonicalize().unwrap().join("lane");
+        let lane_str = lane.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["worktree", "add", "-b", "lane", &lane_str]);
+        crate::test_support::trust_repo(&lane);
+        ledger::record(ledger::Draft {
+            repo_path: repo_str.clone(),
+            actor_kind: Some(ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("sess-anchor".into()),
+            action: "file.edit".into(),
+            object: Some("src/auth.rs".into()),
+            outcome: Some(ledger::Outcome::Ok),
+            ..Default::default()
+        });
+
+        let from_lane = search_repo_provenance(&lane_str, "auth.rs", 10).unwrap();
+        assert_eq!(from_lane.len(), 1);
+        assert_eq!(from_lane[0].session_id, "sess-anchor");
+        assert_eq!(
+            search_repo_provenance(&repo_str, "auth.rs", 10).unwrap(),
+            from_lane
+        );
+        assert!(!lane.join(".devcouncil/transcript_fts.sqlite").exists());
+
+        // Each checkout's checkpoints are read again only when its own change,
+        // and one cannot replace the other's.
+        let index_dir = tempfile::tempdir().unwrap();
+        for (at, path, label) in [(&repo, &repo_str, "nebula"), (&lane, &lane_str, "quasar")] {
+            capture_test_checkpoint(
+                at,
+                path,
+                index_dir.path(),
+                10_000_000,
+                label,
+                "sess-cp",
+                label,
+            );
+        }
+        let mut store = TranscriptFtsStore::open(&fts_db_path(&lane_str)).unwrap();
+        assert_eq!(store.sync_repo_sources(&repo_str).unwrap().indexed, 1);
+        assert_eq!(store.sync_repo_sources(&lane_str).unwrap().indexed, 1);
+        assert_eq!(store.sync_repo_sources(&repo_str).unwrap().indexed, 0);
+        assert_eq!(store.sync_repo_sources(&lane_str).unwrap().indexed, 0);
+        for label in ["nebula", "quasar"] {
+            assert_eq!(store.search(label, 10).unwrap().len(), 1, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_long_ledger_is_indexed_over_several_searches_which_say_so() {
+        let (_dir, _repo, repo_str) = init_git_repo_for_fts();
+        for index in 0..5 {
+            ledger::record(ledger::Draft {
+                repo_path: repo_str.clone(),
+                actor_kind: Some(ledger::ActorKind::Human),
+                action: "file.check".into(),
+                object: Some(format!("src/f{index}.rs")),
+                outcome: Some(ledger::Outcome::Ok),
+                ..Default::default()
+            });
+        }
+        let mut store = TranscriptFtsStore::open(&fts_db_path(&repo_str)).unwrap();
+
+        let first = store
+            .sync_repo_sources_at(&repo_str, &repo_str, 2, 2)
+            .unwrap();
+        assert_eq!(
+            first,
+            SyncOutcome {
+                indexed: 4,
+                backfill_pending: true
+            }
+        );
+        assert!(store.search("f4.rs", 5).unwrap().is_empty());
+
+        let second = store
+            .sync_repo_sources_at(&repo_str, &repo_str, 2, 2)
+            .unwrap();
+        assert_eq!(
+            second,
+            SyncOutcome {
+                indexed: 1,
+                backfill_pending: false
+            }
+        );
+        assert_eq!(store.search("f4.rs", 5).unwrap().len(), 1);
     }
 
     #[test]
@@ -1373,7 +1666,7 @@ mod tests {
             .conn
             .execute_batch("DROP TRIGGER fail_fts_insert;")
             .unwrap();
-        assert_eq!(store.sync_repo_sources(&repo_str).unwrap(), 2);
+        assert_eq!(store.sync_repo_sources(&repo_str).unwrap().indexed, 2);
         assert!(store.sync_state(LAST_LEDGER_ID_KEY).is_some());
         assert!(store
             .sync_state(LAST_TURN_CHECKPOINT_FINGERPRINT_KEY)
