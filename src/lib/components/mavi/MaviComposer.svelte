@@ -146,6 +146,7 @@
   // new thread mounts a new composer with its own draft.
   // svelte-ignore state_referenced_locally
   let text = $state(draft);
+  // Justified: keyed by thread, as above, so this composer's thread never changes.
   // svelte-ignore state_referenced_locally
   const ownKey = threadKey;
   let caret = $state(0);
