@@ -15,13 +15,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **Portable environments.** `scripts/cloud/portable.sh pack` writes one file with the
   headless Waylode, DevCouncil and Manvi suite, a repository with its unpushed
-  commits, its tasks, ledger, terminal history and code index, and the agent versions
-  it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
+  commits, its tasks, ledger and terminal history, and the agent versions it uses. `portable.sh up` rebuilds all of it on another Linux host, VM or container,
   offline except for the agents, and can be run again. Approvals, sign-ins and remote
   passwords are not carried. See [Portable
   environments](docs/PORTABLE_ENVIRONMENTS.md).
 - `wl workspace import --no-replace` refuses when the profile already has tasks or
   terminal history, so a script cannot replace those of a profile that is in use.
+- `wl workspace export --no-index` leaves out the code index, which can be rebuilt and
+  can be too large for the archive.
 - The headless container image and `bootstrap.sh --from-source` include `wl`.
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →

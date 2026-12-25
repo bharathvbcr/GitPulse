@@ -510,6 +510,7 @@ mod tests {
                 "/vm-a/repo",
                 "--output",
                 "/tmp/ws.tar",
+                "--no-index",
                 "--json"
             ])),
             Some(Ok(CliCommand::Workspace(
@@ -517,6 +518,7 @@ mod tests {
                     repo: Some("/vm-a/repo".into()),
                     output: "/tmp/ws.tar".into(),
                     config_dir: None,
+                    include_index: false,
                     json: true,
                 }
             )))

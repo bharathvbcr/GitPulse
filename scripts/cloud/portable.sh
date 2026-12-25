@@ -15,7 +15,7 @@
 #                           it, once per architecture, for a bundle that runs on both
 #     --bin-dir <dir>       Carry the suite installed in <dir> (default: found on PATH)
 #     --no-suite            Carry no suite; the target must have one already
-#     --no-state            Carry no tasks, ledger, terminal history or code index
+#     --no-state            Carry no tasks, ledger or terminal history
 #     --agent <name>[@<v>]  Agent to install on the target: claude or codex, repeatable
 #                           (default version: the one installed here)
 #     --leave-uncommitted   Pack although uncommitted changes, stashes or commits on
@@ -393,7 +393,8 @@ cmd_pack() {
 
   if [ "$NO_STATE" = 0 ]; then
     wl="$(find_wl "$BIN_DIR")"
-    "$wl" workspace export --repo "$REPO" --output "$STAGE/state.tar" >/dev/null \
+    # Without the code index: `up` builds it, and a large one is over the archive's limit.
+    "$wl" workspace export --repo "$REPO" --output "$STAGE/state.tar" --no-index >/dev/null \
       || die "could not export Waylode's state (--no-state packs without it)"
   fi
 
@@ -667,7 +668,7 @@ restore_state() {
   "$wl" workspace rebind --old-root "$(field source_root)" --new-root "$DEST" >/dev/null \
     || die "could not move Waylode's state to $DEST; run up again to retry"
   mv "$mark/imported" "$mark/state"
-  say "restored tasks, ledger, terminal history and code index"
+  say "restored tasks, ledger and terminal history"
 }
 
 agent_is_present() { # $1 name, $2 version
@@ -765,6 +766,7 @@ cmd_up() {
   devmap="$BIN_DIR/devmap"
   [ -x "$devmap" ] || devmap="$(command -v devmap 2>/dev/null || :)"
   if [ -n "$devmap" ]; then
+    say "building the code index, which can take minutes for a large repository"
     (cd "$DEST" && "$devmap" build --manifest >/dev/null 2>"$TMP_DIR/error" </dev/null) \
       || say "the code index was not built: $(head -n 1 "$TMP_DIR/error")"
   fi

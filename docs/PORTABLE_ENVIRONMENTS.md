@@ -41,7 +41,7 @@ yourself. It is refused inside an agent session.
 | The headless suite: Waylode, DevCouncil and Manvi | The desktop app |
 | Every branch, tag and commit, pushed or not | Uncommitted changes, ignored files, stashes, commits on no branch, the stash backups and snapshots Waylode keeps |
 | Remote addresses, upstream branches, commit name and email | Passwords in remote addresses, remotes that need a helper program, hooks, aliases, every other Git setting |
-| Tasks, ledger, terminal history, code index | Approvals |
+| Tasks, ledger, terminal history | Approvals; the code index, which `up` builds |
 | The name and exact version of each `--agent` | The agents' own files, settings and sign-ins |
 
 - **Uncommitted work.** `pack` stops and lists what it would leave behind, in every

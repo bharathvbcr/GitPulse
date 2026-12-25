@@ -62,6 +62,10 @@ pub struct ExportOptions {
     pub repo_root: PathBuf,
     pub config_dir: PathBuf,
     pub output_archive: PathBuf,
+    /// Whether to carry the code index (the DevMap store, and a stacked worktree's base
+    /// and delta). It can be rebuilt from the repository, and a large repository's is
+    /// over the archive's limit for one file.
+    pub include_index: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -330,7 +334,7 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
     // 4. stack_lease.json + its base (base.sqlite, the CSR sidecar when the lease
     //    declares one, and for Format 3 the blob's manifest.json), optional delta.sqlite
     let lease_src = stack_lease_path(&repo_root);
-    if lease_src.is_file() {
+    if opts.include_index && lease_src.is_file() {
         let lease = read_stack_lease(&lease_src)?;
         let base = locate_stack_base(&lease, &lease_src, &repo_root)?;
         let live = LiveStackBase::find(&lease, &base)?;
@@ -432,7 +436,11 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
     }
 
     // 5. devmap.sqlite
-    if let Some((devmap_src, rel_posix)) = find_devmap_sqlite(&repo_root) {
+    let index = opts
+        .include_index
+        .then(|| find_devmap_sqlite(&repo_root))
+        .flatten();
+    if let Some((devmap_src, rel_posix)) = index {
         let staged = staging.path().join("devmap.sqlite");
         snapshot_sqlite(&devmap_src, &staged)?;
         devmap_store::seed::verify_staged_integrity(&staged)

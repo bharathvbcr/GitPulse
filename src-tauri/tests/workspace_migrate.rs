@@ -577,6 +577,7 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
         repo_root: canon_a.clone(),
         config_dir: vm_a_cfg.clone(),
         output_archive: archive_path.clone(),
+        include_index: true,
     })
     .expect("export should succeed offline");
     assert!(export_rep.ok);
@@ -823,6 +824,7 @@ fn same_path_vm_rebuild_refreshes_stack_lease_stamps_and_asks_again() {
         repo_root: canon.clone(),
         config_dir: cfg.clone(),
         output_archive: archive.clone(),
+        include_index: true,
     })
     .unwrap();
 
@@ -879,6 +881,7 @@ fn truncated_or_corrupt_archive_aborts_without_modifying_destination() {
         repo_root: repo_a.clone(),
         config_dir: cfg_a.clone(),
         output_archive: archive.clone(),
+        include_index: true,
     })
     .unwrap();
 
@@ -1048,6 +1051,7 @@ fn import_and_rebind_leave_every_approval_exactly_as_it_was() {
         repo_root: canon.clone(),
         config_dir: cfg.clone(),
         output_archive: archive.clone(),
+        include_index: true,
     })
     .unwrap();
     // This build exports no approval, so the ones an older build did are put back.
@@ -1221,6 +1225,7 @@ fn legacy_format2_lane_still_exports_imports_and_rebinds() {
         repo_root: canon_a.clone(),
         config_dir: cfg_a,
         output_archive: archive.clone(),
+        include_index: true,
     })
     .expect("a format-2 lane must still export");
 
@@ -1316,6 +1321,7 @@ fn export_refuses_a_format3_lane_whose_blob_is_missing() {
         repo_root: repo.canonicalize().unwrap(),
         config_dir: cfg,
         output_archive: archive.clone(),
+        include_index: true,
     })
     .expect_err("an archive without the lane's base could never be opened again");
     assert!(
@@ -1446,6 +1452,7 @@ fn exported_format3_workspace() -> ExportedWorkspace {
         repo_root: canon_a.clone(),
         config_dir: cfg_a,
         output_archive: archive.clone(),
+        include_index: true,
     })
     .unwrap();
     ExportedWorkspace {
@@ -1777,6 +1784,7 @@ fn sqlite_session_ledger_export_import_and_rebind_round_trip() {
         repo_root: canon_a.clone(),
         config_dir: cfg_a,
         output_archive: archive.clone(),
+        include_index: true,
     })
     .unwrap();
     assert!(export_rep
@@ -1833,7 +1841,7 @@ fn sqlite_session_ledger_export_import_and_rebind_round_trip() {
 fn no_replace_refuses_a_profile_in_use_and_accepts_an_empty_one() {
     common::unmetered_spawns();
     let exported = exported_format3_workspace();
-    let tmp = TempDir::new().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let import = |repo_root: &Path, config_dir: &Path| {
         import_workspace(&ImportOptions {
             archive_path: exported.archive.clone(),
@@ -1865,4 +1873,28 @@ fn no_replace_refuses_a_profile_in_use_and_accepts_an_empty_one() {
 
     let report = import(&fresh, &tmp.path().join("fresh-cfg")).unwrap();
     assert!(report.ok);
+}
+
+/// A large repository's index is over the archive's limit for one file, and can be
+/// built again; the tasks beside it cannot.
+#[test]
+fn an_export_can_leave_out_the_index() {
+    common::unmetered_spawns();
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, cfg) = destination_with_live_state(tmp.path());
+    let export = |include_index| {
+        export_workspace(&ExportOptions {
+            repo_root: repo.clone(),
+            config_dir: cfg.clone(),
+            output_archive: tmp.path().join(format!("{include_index}.tar")),
+            include_index,
+        })
+        .unwrap()
+        .included_stores
+    };
+    let mut with_index = export(true);
+    assert!(with_index.contains(&"devmap.sqlite".to_string()));
+    with_index.retain(|store| store != "devmap.sqlite");
+    assert_eq!(export(false), with_index);
+    assert!(with_index.contains(&"workbench.sqlite".to_string()));
 }

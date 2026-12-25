@@ -18,7 +18,7 @@ waylode workspace - Offline portable workspace pack/unpack and archive export, i
 USAGE:
     waylode workspace pack --out <archive> [--repo <path>] [--profile-dir <dir>] [--include-refs] [--json]
     waylode workspace unpack --in <archive> [--repo <path>] [--profile-dir <dir>] [--force] [--json]
-    waylode workspace export --output <archive> [--repo <path>] [--config-dir <dir>] [--json]
+    waylode workspace export --output <archive> [--repo <path>] [--config-dir <dir>] [--no-index] [--json]
     waylode workspace import --archive <archive> [--repo <path>] [--config-dir <dir>] [--no-replace] [--json]
     waylode workspace rebind --old-root <path> --new-root <path> [--config-dir <dir>] [--json]
 
@@ -39,6 +39,7 @@ OPTIONS:
     --include-refs       Include local Git ref OIDs metadata in `pack` (never bundles raw Git objects)
     --force              Allow overwriting an existing live workspace during `unpack`
     --output <archive>   Output archive path for `export`
+    --no-index           Leave the code index out of `export`; it can be rebuilt
     --archive <archive>  Input archive path for `import`
     --no-replace         Refuse `import` when the profile has tasks or terminal history,
                          or a store it would write already exists
@@ -69,6 +70,7 @@ pub enum WorkspaceCommand {
         repo: Option<String>,
         output: String,
         config_dir: Option<String>,
+        include_index: bool,
         json: bool,
     },
     Import {
@@ -230,6 +232,7 @@ fn parse_export(args: &[OsString]) -> Result<WorkspaceCommand, String> {
     let mut repo = None;
     let mut output = None;
     let mut config_dir = None;
+    let mut include_index = true;
     let mut json = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -240,6 +243,8 @@ fn parse_export(args: &[OsString]) -> Result<WorkspaceCommand, String> {
             return Ok(WorkspaceCommand::Help(WORKSPACE_USAGE));
         } else if arg == "--json" {
             json = true;
+        } else if arg == "--no-index" {
+            include_index = false;
         } else if arg == "--repo" {
             repo = Some(take_value(args, &mut i, "--repo")?);
         } else if let Some(val) = strip_eq_value(arg, "--repo=")? {
@@ -265,6 +270,7 @@ fn parse_export(args: &[OsString]) -> Result<WorkspaceCommand, String> {
         repo,
         output,
         config_dir,
+        include_index,
         json,
     })
 }
@@ -507,6 +513,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
             repo,
             output,
             config_dir,
+            include_index,
             json,
         } => {
             let repo_root = match resolve_repo_root(repo.as_deref()) {
@@ -521,6 +528,7 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
                 repo_root,
                 config_dir,
                 output_archive: PathBuf::from(output),
+                include_index,
             }) {
                 Ok(report) => {
                     if json {
