@@ -931,39 +931,88 @@ jobs:
             throw new Error(`Staged installer and signature set mismatch.\nExpected: ${expected.join(", ")}\nActual:   ${actual.join(", ")}`);
           }
 
-          const uploadPrefix = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`;
-          const release = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
-          if (release.draft !== true || release.upload_url !== `${uploadPrefix}{?name,label}`) {
-            throw new Error(`Refusing upload: draft=${String(release.draft)} upload_url=${String(release.upload_url)}`);
+          // Every gh call is bounded, and all of them share one budget that leaves
+          // this 20-minute job time to download the installers and report a failure.
+          const API_TIMEOUT_MS = 60_000;
+          const UPLOAD_TIMEOUT_MS = 120_000;
+          const UPLOAD_BUDGET_MS = 840_000;
+          const MAX_WIPE_PASSES = 5;
+          const MAX_UPLOAD_ATTEMPTS = 3;
+          const deadline = Date.now() + UPLOAD_BUDGET_MS;
+
+          /** Runs `gh api --include`; status is 0 when no HTTP response arrived. */
+          function gh(method, endpoint, extra, timeoutMs) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) throw new Error(`Upload budget of ${UPLOAD_BUDGET_MS} ms is spent before ${method} ${endpoint}`);
+            const res = spawnSync("gh", ["api", "--include", "--method", method, endpoint, ...extra], {
+              encoding: "utf8",
+              timeout: Math.min(timeoutMs, remaining),
+              maxBuffer: 4 * 1024 * 1024,
+              env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+            });
+            const raw = (res.stdout ?? "").replace(/^(?:HTTP\/[\d.]+ 100\b[^\n]*\r?\n\r?\n)+/, "");
+            const status = Number(/^HTTP\/[\d.]+ (\d{3})\b/.exec(raw)?.[1] ?? 0);
+            const blank = /\r?\n\r?\n/.exec(raw);
+            const body = blank ? raw.slice(blank.index + blank[0].length) : "";
+            const ok = !res.error && !res.signal && res.status === 0 && status >= 200 && status < 300;
+            const detail = [
+              `status=${status}`,
+              `exit=${String(res.status)}`,
+              res.signal ? `signal=${res.signal}` : "",
+              res.error ? `error=${res.error.code ?? res.error.message}` : "",
+              (res.stderr ?? "").trim().slice(0, 500),
+            ].filter(Boolean).join(", ");
+            return { ok, status, body, detail, notStarted: Boolean(res.error) && res.error.code !== "ETIMEDOUT" };
           }
 
+          const uploadPrefix = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`;
+          /** The assets now on the release, once it is confirmed to be this draft. */
+          function draftAssets() {
+            const res = gh("GET", `repos/${repo}/releases/${releaseId}`, [], API_TIMEOUT_MS);
+            if (!res.ok) throw new Error(`Cannot read the draft release (${res.detail})`);
+            const release = JSON.parse(res.body);
+            if (release.draft !== true || release.upload_url !== `${uploadPrefix}{?name,label}`) {
+              throw new Error(`Refusing upload: draft=${String(release.draft)} upload_url=${String(release.upload_url)}`);
+            }
+            if (!Array.isArray(release.assets)) throw new Error("Draft release is missing asset metadata");
+            return release.assets;
+          }
+
+          /** Deletes one asset; one that is already gone is fine. */
+          function deleteAsset(asset) {
+            if (!Number.isSafeInteger(asset?.id) || asset.id <= 0) throw new Error("Release asset ID is missing or invalid");
+            const res = gh("DELETE", `repos/${repo}/releases/assets/${asset.id}`, [], API_TIMEOUT_MS);
+            if (!res.ok && res.status !== 404) throw new Error(`Cannot delete release asset ${asset.id} (${res.detail})`);
+          }
+
+          // A rerun of this job finds what the failed attempt uploaded, and GitHub
+          // refuses a second asset of the same name. prepare does not run again then,
+          // so clear the draft here. attest runs after this job and adds its own files.
+          let leftover = draftAssets();
+          for (let pass = 0; pass < MAX_WIPE_PASSES && leftover.length > 0; pass += 1) {
+            leftover.forEach(deleteAsset);
+            leftover = draftAssets();
+          }
+          if (leftover.length > 0) throw new Error(`Draft still has ${leftover.length} asset(s) after ${MAX_WIPE_PASSES} cleanup passes`);
+
           for (const name of actual) {
-            const filePath = path.join(assetsDir, name);
-            let uploaded = false;
-            for (let attempt = 1; attempt <= 3; attempt += 1) {
-              const res = spawnSync("gh", [
-                "api", "--include", "--method", "POST",
-                `${uploadPrefix}?name=${encodeURIComponent(name)}`,
+            for (let attempt = 1; ; attempt += 1) {
+              const res = gh("POST", `${uploadPrefix}?name=${encodeURIComponent(name)}`, [
                 "-H", "Content-Type: application/octet-stream",
-                "--input", filePath,
-              ], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
-              const status = Number(/^HTTP\/[\d.]+ (\d{3})\b/.exec(res.stdout ?? "")?.[1] ?? 0);
-              if (res.status === 0 && status >= 200 && status < 300) {
-                console.log(`Uploaded ${name} (HTTP ${status})`);
-                uploaded = true;
+                "--input", path.join(assetsDir, name),
+              ], UPLOAD_TIMEOUT_MS);
+              if (res.ok) {
+                console.log(`Uploaded ${name} (HTTP ${res.status})`);
                 break;
               }
-              if (attempt === 3 || (status >= 400 && status < 500 && status !== 429)) {
-                throw new Error(`Upload failed for ${name} (attempt ${attempt}, status=${status}): ${res.stderr}`);
+              // 422 already_exists is this name's own earlier attempt, removed below.
+              const alreadyExists = res.status === 422 && res.body.includes("already_exists");
+              const refused = res.status >= 400 && res.status < 500 && ![408, 429].includes(res.status) && !alreadyExists;
+              if (attempt === MAX_UPLOAD_ATTEMPTS || refused || res.notStarted) {
+                throw new Error(`Upload failed for ${name} (attempt ${attempt} of ${MAX_UPLOAD_ATTEMPTS}, ${res.detail})`);
               }
-              const current = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
-              for (const asset of current.assets ?? []) {
-                if (asset.name === name && typeof asset.id === "number") {
-                  spawnSync("gh", ["api", "--method", "DELETE", `repos/${repo}/releases/assets/${asset.id}`], { encoding: "utf8" });
-                }
-              }
+              for (const asset of draftAssets()) if (asset?.name === name) deleteAsset(asset);
             }
-            if (!uploaded) throw new Error(`Upload failed for ${name}`);
           }
           NODE
 
