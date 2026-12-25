@@ -13,6 +13,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Review requests from every repository in one list.** **Fleet → Review requests**
+  lists the open pull requests that ask for your review, or a team's you are in,
+  grouped by repository, with their checks and a link. It makes one GitHub read when
+  you open it and one per **Refresh**, and nothing in the background.
 - **Search pull requests on GitHub.** The pull request filter in Work → Remote only
   matched the rows already loaded. **Search GitHub**, or Enter, now asks GitHub for
   up to 50 matches in the chosen state, with its qualifiers: `author:`, `label:`,

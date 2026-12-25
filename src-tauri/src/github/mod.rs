@@ -13,6 +13,7 @@ pub mod ast_dedup;
 pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
+pub mod inbox_sync;
 pub mod orchestrate;
 pub mod outcome;
 pub mod pr_coordinator;

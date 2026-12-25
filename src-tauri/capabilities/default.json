@@ -258,6 +258,7 @@
     "allow-cmd-github-pr-timeline",
     "allow-cmd-github-pr-view",
     "allow-cmd-github-rerun-run",
+    "allow-cmd-github-review-requests",
     "allow-cmd-github-run-failed-jobs",
     "allow-cmd-github-runs",
     "allow-cmd-github-trigger-workflow",

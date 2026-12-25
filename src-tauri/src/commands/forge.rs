@@ -229,6 +229,15 @@ pub async fn cmd_github_pr_page(
     .await
 }
 
+/// The open pull requests that ask for the signed-in person's review, in every
+/// repository. Read-only and ungated, and run only when the list is opened or
+/// refreshed.
+#[tauri::command(async)]
+pub async fn cmd_github_review_requests(
+) -> Result<crate::github::inbox_sync::ReviewRequestInbox, IpcError> {
+    off_thread(crate::github::inbox_sync::load_review_requests).await
+}
+
 /// Asks GitHub for the pull requests in `pr_state` that match `search`, when a
 /// person submits one. Read-only and ungated, like [`cmd_github_pr_page`].
 #[tauri::command(async)]

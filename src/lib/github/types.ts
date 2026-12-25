@@ -747,6 +747,31 @@ export interface PullRequestSearch {
   truncated: boolean;
 }
 
+/** Mirrors `ReviewRequest` in src-tauri/src/github/inbox_sync.rs. */
+export interface ReviewRequest {
+  /** `owner/name` of the repository it is in. */
+  repo_slug: string;
+  number: number;
+  title: string;
+  url: string;
+  /** Empty when the account that opened it is gone. */
+  author: string;
+  is_draft: boolean;
+  /** `success` | `failure` | `pending` | `unknown` | `none`. */
+  ci_status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Mirrors `ReviewRequestInbox` in src-tauri/src/github/inbox_sync.rs (`cmd_github_review_requests`). */
+export interface ReviewRequestInbox {
+  pull_requests: ReviewRequest[];
+  /** Every match on GitHub, including those past the ones listed. */
+  total_count: number;
+  /** Set when GitHub left something out: the list is then not the whole answer. */
+  warning?: string | null;
+}
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | {

@@ -56,7 +56,9 @@
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   const loadRunnersPanel: ViewLoader = () => import("./runners/RunnersPanel.svelte");
   let cleanerOpen = $state(false);
+  const loadPrInbox: ViewLoader = () => import("./PrInboxView.svelte");
   let runnersOpen = $state(false);
+  let reviewsOpen = $state(false);
 
   /**
    * A runner session started or reconnected from the panel below is already
@@ -777,10 +779,16 @@
   <div class="shrink-0 px-4 py-2 flex flex-wrap items-center gap-2">
     <button class="gp-btn" data-size="sm" aria-expanded={cleanerOpen} onclick={() => cleanerOpen = !cleanerOpen}>Global build cleaner</button>
     <button class="gp-btn" data-size="sm" aria-expanded={runnersOpen} data-testid="fleet-runners-toggle" onclick={() => runnersOpen = !runnersOpen}>SSH Runners &amp; Cloud VMs</button>
+    <button class="gp-btn" data-size="sm" aria-expanded={reviewsOpen} data-testid="fleet-reviews-toggle" onclick={() => reviewsOpen = !reviewsOpen}>Review requests</button>
     {#if cleanerOpen}<div class="w-full max-h-[60vh] overflow-auto py-4"><GlobalCleaner /></div>{/if}
     {#if runnersOpen}
       <div class="w-full max-h-[70vh] overflow-auto py-2">
         <LazyView load={loadRunnersPanel} name="Remote SSH Runners" props={{ active: active && runnersOpen, onOpenTerminalTab: openRunnerTerminalTab }} />
+      </div>
+    {/if}
+    {#if reviewsOpen}
+      <div class="w-full max-h-[60vh] overflow-auto py-2">
+        <LazyView load={loadPrInbox} name="Review requests" />
       </div>
     {/if}
   </div>

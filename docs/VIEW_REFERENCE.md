@@ -629,6 +629,11 @@ sessions survive and nothing re-hydrates on the way back.
   is named in the coverage clause rather than flattening the chart, and a
   percentage is never stated against an empty prior period — "5 in 7d, after
   none in the 7 before", never "+100%".
+- **Review requests.** A button above the grid opens a list of the open pull
+  requests on GitHub that ask for your review, or for a team you are in, in any
+  repository, open here or not. It is read once with your `gh` sign-in when you
+  open it and again on Refresh, shows the 50 most recently updated with the true
+  total, and says so when GitHub left an organization out.
 - **Commit statistics per repository.** A sparkline of the last 90 days, the
   window total, and how many of those commits landed in the last 7. Author
   counts and active days ride in the tooltip. A repository nobody has touched
