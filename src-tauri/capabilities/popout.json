@@ -195,6 +195,7 @@
     "allow-cmd-github-create-issue",
     "allow-cmd-github-dependabot-alerts",
     "allow-cmd-github-author-avatars",
+    "allow-cmd-github-issue-texts",
     "allow-cmd-github-open-pr-worktree",
     "allow-cmd-github-pr-action",
     "allow-cmd-github-pr-check-logs",

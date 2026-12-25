@@ -319,6 +319,7 @@
         }),
         cmd_github_create_issue: () => ({ policy: VERDICT, output: "https://github.com/acme/app/issues/99" }),
         cmd_publish_release: (a) => ({ policy: VERDICT, output: { tag: a.tag, remote: "origin", created_tag: true, tag_policy: null, output: "" } }),
+        cmd_github_issue_texts: (a) => a.numbers.map((number) => ({ number, body: `Steps for ${number}`, body_truncated: false })),
         cmd_workbench_register_repository: (a) => JSON.stringify({
           ok: true, repository: { id: repoId(a.repoPath), revision: 1, updated_at: 1, name: a.repoPath.split("/").pop(), identity_key: a.repoPath, remote_url: null },
         }),

@@ -140,6 +140,16 @@ pub async fn cmd_github_create_issue(
     .await
 }
 
+/// The text of the given issues, for adding them to the task board. Read-only
+/// and ungated, like the listings in [`cmd_github_context`].
+#[tauri::command(async)]
+pub async fn cmd_github_issue_texts(
+    repo_path: String,
+    numbers: Vec<u64>,
+) -> Result<Vec<crate::github::IssueTextInfo>, IpcError> {
+    off_thread(move || crate::github::read_issue_texts(&repo_path, &numbers)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_github_checkout_pr(
     repo_path: String,

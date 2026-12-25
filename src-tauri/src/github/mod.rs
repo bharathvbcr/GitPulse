@@ -171,6 +171,18 @@ pub struct IssueDetail {
     pub updated_at: String,
 }
 
+/// One issue's own text, read when the issue is added to the task board. The
+/// listing leaves it out, so a poll never carries fifty bodies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IssueTextInfo {
+    pub number: u64,
+    /// Written by whoever filed the issue: untrusted, and cleaned of hidden and
+    /// control characters only.
+    pub body: String,
+    /// True when `body` was cut at [`PR_BODY_DISPLAY_BYTES`].
+    pub body_truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseInfo {
     pub tag_name: String,
@@ -1338,6 +1350,89 @@ pub fn view_issue(
         Some(&repo),
     )?;
     parse_issue_view(&stdout).map_err(CommandError::from)
+}
+
+/// Most issues [`read_issue_texts`] reads in one call: a whole issue listing.
+const MAX_ISSUE_TEXTS: usize = 50;
+
+/// Builds the GraphQL query for the text of `numbers`, one alias per issue, so
+/// importing a whole listing is one `gh` call. The numbers are integers, so they
+/// are safe to embed; `$owner` and `$name` travel as raw variables.
+fn issue_texts_graphql_query(numbers: &[u64]) -> String {
+    let issues: String = numbers
+        .iter()
+        .map(|n| format!(" i{n}: issue(number: {n}) {{ number body }}"))
+        .collect();
+    format!(
+        "query($owner: String!, $name: String!) {{ \
+         repository(owner: $owner, name: $name) {{{issues} }} }}"
+    )
+}
+
+/// Parses the answer to [`issue_texts_graphql_query`]. An issue GitHub could not
+/// give is left out of the result, so the caller can tell it from an empty body.
+fn parse_issue_texts(numbers: &[u64], stdout: &str) -> Result<Vec<IssueTextInfo>, String> {
+    let value: Value = serde_json::from_str(stdout.trim())
+        .map_err(|error| format!("GitHub returned invalid issue data: {error}"))?;
+    let Some(repository) = value.pointer("/data/repository").and_then(Value::as_object) else {
+        let message = value
+            .pointer("/errors/0/message")
+            .and_then(Value::as_str)
+            .unwrap_or("GitHub returned no issue text");
+        return Err(bounded_error(message.to_string()));
+    };
+    Ok(numbers
+        .iter()
+        .filter_map(|&number| {
+            let raw = repository
+                .get(&format!("i{number}"))?
+                .get("body")
+                .and_then(Value::as_str)?;
+            let (body, body_truncated) = cap_gh_body(&strip_outbox_marker(raw));
+            Some(IssueTextInfo {
+                number,
+                body,
+                body_truncated,
+            })
+        })
+        .collect())
+}
+
+/// Reads the text of up to [`MAX_ISSUE_TEXTS`] issues in one `gh` call.
+/// Read-only. An issue missing from the result could not be read.
+pub fn read_issue_texts(
+    repo_path: &str,
+    numbers: &[u64],
+) -> Result<Vec<IssueTextInfo>, CommandError> {
+    let mut wanted = numbers.to_vec();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.first() == Some(&0) {
+        return Err("Invalid issue number".into());
+    }
+    if wanted.len() > MAX_ISSUE_TEXTS {
+        return Err(format!("At most {MAX_ISSUE_TEXTS} issues can be read at once").into());
+    }
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let out = capture_gh_graphql(
+        &remote,
+        &issue_texts_graphql_query(&wanted),
+        Duration::from_secs(30),
+    )?;
+    // gh exits non-zero when one issue is gone but still prints the others.
+    match parse_issue_texts(&wanted, &out.stdout_text()) {
+        Ok(texts) => Ok(texts),
+        Err(_) if !out.success => Err(bounded_error(gh_api_error_message(&out)).into()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub fn find_issue_by_marker(
@@ -10693,6 +10788,51 @@ mod non_ascii_tail_tests {
         assert_eq!(detail.labels, vec!["bug", "ui"]);
         assert_eq!(strip_outbox_marker(&detail.body), "Body text");
         assert!(outbox_marker("key-1").contains("gitpulse-outbox-idempotency: key-1"));
+    }
+
+    #[test]
+    fn issue_texts_are_read_in_one_query_and_a_missing_issue_stays_missing() {
+        let query = issue_texts_graphql_query(&[7, 12]);
+        assert!(query.contains("i7: issue(number: 7) { number body }"));
+        assert!(query.contains("i12: issue(number: 12) { number body }"));
+        assert_eq!(query.matches('{').count(), query.matches('}').count());
+
+        let long = "é".repeat(PR_BODY_DISPLAY_BYTES);
+        let payload = serde_json::json!({
+            "data": { "repository": {
+                "i7": { "number": 7, "body": format!("Steps\u{202E}\n1. open\n\n{}", outbox_marker("k-1")) },
+                "i8": { "number": 8, "body": "" },
+                "i9": { "number": 9, "body": long },
+                "i12": null,
+            }},
+            "errors": [{ "message": "Could not resolve to an Issue with the number of 12." }],
+        });
+        let texts = parse_issue_texts(&[7, 8, 9, 12], &payload.to_string()).expect("parses");
+        let numbers: Vec<u64> = texts.iter().map(|t| t.number).collect();
+        // 12 could not be read, which is not the same as 8's empty body.
+        assert_eq!(numbers, vec![7, 8, 9]);
+        assert_eq!(texts[0].body, "Steps\n1. open");
+        assert_eq!(texts[1].body, "");
+        assert!(texts[2].body_truncated);
+        assert!(texts[2].body.len() <= PR_BODY_DISPLAY_BYTES);
+        assert!(!texts[0].body_truncated && !texts[1].body_truncated);
+    }
+
+    #[test]
+    fn issue_texts_report_githubs_reason_and_refuse_bad_requests() {
+        let denied = r#"{"data":{"repository":null},"errors":[{"message":"Could not resolve to a Repository"}]}"#;
+        assert!(parse_issue_texts(&[1], denied)
+            .unwrap_err()
+            .contains("Could not resolve to a Repository"));
+        assert!(parse_issue_texts(&[1], "<html>").is_err());
+        // Judged before any repository or `gh` is looked at.
+        assert_eq!(read_issue_texts("/nope", &[]).unwrap(), Vec::new());
+        assert!(read_issue_texts("/nope", &[3, 0]).is_err());
+        let many: Vec<u64> = (1..=(MAX_ISSUE_TEXTS as u64 + 1)).collect();
+        assert!(read_issue_texts("/nope", &many)
+            .unwrap_err()
+            .message()
+            .contains("At most 50"));
     }
 
     #[test]

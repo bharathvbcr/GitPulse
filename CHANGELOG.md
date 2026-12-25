@@ -13,6 +13,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **An imported GitHub issue brings its description.** A task made from an issue held
+  only its title, link, labels and dates. It now holds the issue's own text too, up
+  to 16 KB, inside a code fence and named as untrusted, because anyone can file an
+  issue and an agent reads the task. When the text can't be read the task is still
+  created and says so.
 - **Coverage of the lines you changed.** Insights → Coverage → **Changed files**
   marks each tracked file with uncommitted edits as covered, partial, stale
   (edited after its report was written) or unmeasured. Untracked files are not

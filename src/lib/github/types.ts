@@ -723,6 +723,14 @@ export interface PrReviewComment {
 /** Mirrors `PrState` in src-tauri/src/github/mod.rs. */
 export type PrState = "open" | "closed" | "merged";
 
+/** Mirrors `IssueTextInfo` in src-tauri/src/github/mod.rs (`cmd_github_issue_texts`). */
+export interface IssueTextInfo {
+  number: number;
+  /** Written by whoever filed the issue: untrusted text. */
+  body: string;
+  body_truncated: boolean;
+}
+
 /** Mirrors `PullRequestPage` in src-tauri/src/github/mod.rs (`cmd_github_pr_page`). */
 export interface PullRequestPage {
   pull_requests: PullRequestInfo[];
