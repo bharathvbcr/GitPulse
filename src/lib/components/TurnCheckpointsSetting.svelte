@@ -10,7 +10,8 @@
   import SettingToggle from "./SettingToggle.svelte";
   import { explainError } from "../workbench/client";
   import { loadOnce } from "../settings/loadOnce";
-  import { TURN_CHECKPOINT_CAPTURE_UNSUPPORTED } from "../ui/platformCopy";
+  import { hostPlatform } from "../stores/platformStore";
+  import { turnCheckpointCaptureAvailability } from "../ui/platformCopy";
   import {
     getTurnCheckpointSettings,
     saveTurnCheckpointSettings,
@@ -65,7 +66,7 @@
   />
   {#if !settings.supported}
     <p class="text-textMuted text-micro leading-snug" data-testid="turn-checkpoints-platform-note">
-      {TURN_CHECKPOINT_CAPTURE_UNSUPPORTED} Existing checkpoints in a repository can still be browsed and restored from the Diff toolbar.
+      {turnCheckpointCaptureAvailability($hostPlatform.os)} Existing checkpoints in a repository can still be browsed and restored from the Diff toolbar.
     </p>
   {/if}
   {#if error}

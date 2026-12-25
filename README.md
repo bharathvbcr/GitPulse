@@ -40,7 +40,7 @@ It is a native Rust and Tauri 2 app, free and open source.
   up callers, blast radius and affected tests.
 - **Limits the damage.** Commands from Claude Code pass through a policy gate, and commits and pushes made in
   Waylode are scanned for secrets.
-- **Keeps the machine usable.** Agent launches are refused when memory or disk runs low, and heavy builds
+- **Keeps the machine usable.** Terminal and task agent launches are refused when memory or disk runs low, and heavy builds
   wait their turn.
 - **Tracks the work.** Agents file follow-up tasks on a shared board, and can mark one Done only after
   verification passes.

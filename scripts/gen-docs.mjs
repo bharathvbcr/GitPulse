@@ -483,7 +483,20 @@ export function getTargetsForRepo(repoName, manifest) {
         {
           relPath: "docs/INSTALLATION.md",
           style: "html",
-          sections: [["gitpulse-install-schema-compat", renderGitpulseInstallSchemaCompat(manifest)]],
+          sections: [
+            ["gitpulse-install-release-status", renderGitpulseReadmeReleaseStatus(manifest)],
+            ["gitpulse-install-schema-compat", renderGitpulseInstallSchemaCompat(manifest)],
+          ],
+        },
+        {
+          relPath: "docs/README.md",
+          style: "html",
+          sections: [["gitpulse-docs-download-link", renderGitpulseReadmeDownloadLink(manifest)]],
+        },
+        {
+          relPath: "wiki/Installation.md",
+          style: "html",
+          sections: [["gitpulse-wiki-release-status", renderGitpulseReadmeReleaseStatus(manifest)]],
         },
         {
           relPath: "contracts/lease.schema.md",
@@ -525,8 +538,10 @@ export function getTargetsForRepo(repoName, manifest) {
  * @param {string} repoName
  * @param {string} root
  * @param {StackManifest} manifest
+ * @returns {string[]}
  */
 export function checkStaleClaims(repoName, root, manifest) {
+  /** @type {string[]} */
   const issues = [];
   const s = manifest.schemas;
   const dc = manifest.repos.DevCouncil;
@@ -619,11 +634,11 @@ export function checkStaleClaims(repoName, root, manifest) {
       }
     }
   } else if (repoName === "GitPulse") {
-    const readme = readIfExists("README.md");
-    if (readme) {
-      if (gp.published_tag !== gp.target_tag && readme.includes(`/releases/tag/${gp.target_tag}`)) {
+    for (const rel of ["README.md", "docs/README.md", "docs/INSTALLATION.md", "wiki/Installation.md"]) {
+      const page = readIfExists(rel);
+      if (page && gp.published_tag !== gp.target_tag && page.includes(`/releases/tag/${gp.target_tag}`)) {
         issues.push(
-          `README.md: links to unpublished release tag ${gp.target_tag} (latest published tag is ${gp.published_tag})`,
+          `${rel}: links to unpublished release tag ${gp.target_tag} (latest published tag is ${gp.published_tag})`,
         );
       }
     }
@@ -762,7 +777,9 @@ export function renderStackDocsForRoot({
 export function runStackDocsCli(argv) {
   let check = false;
   let root = DEFAULT_ROOT;
+  /** @type {string | null} */
   let manifestRoot = null;
+  /** @type {string | null} */
   let repoName = null;
 
   for (let i = 0; i < argv.length; i += 1) {

@@ -176,7 +176,9 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
 #[cfg(feature = "gui")]
 struct HostLoadPulseGate {
     last_pulse: std::sync::Mutex<Option<sysload::HostLoadPulse>>,
-    last_emitted: std::sync::Mutex<Option<sysload::HostLoadPulse>>,
+    /// The last pulse sent to the page and when, so an unchanged one is still
+    /// repeated every [`sysload::PULSE_HEARTBEAT`].
+    last_emitted: std::sync::Mutex<Option<(std::time::Instant, sysload::HostLoadPulse)>>,
     suppressed: std::sync::atomic::AtomicBool,
 }
 
@@ -184,7 +186,8 @@ struct HostLoadPulseGate {
 #[cfg(feature = "gui")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PulseAudience {
-    /// The main window is on screen: every change is delivered.
+    /// The main window is on screen: every change is delivered, and an
+    /// unchanged reading every [`sysload::PULSE_HEARTBEAT`].
     OnScreen,
     /// The window is hidden or minimized but its WebView lives. Nobody reads
     /// the meters, yet the page's idle shedder frees memory on a pressure
@@ -233,14 +236,17 @@ impl HostLoadPulseGate {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let wanted = match audience {
-                PulseAudience::OnScreen => sysload::should_emit_pulse(guard.as_ref(), &pulse),
+                PulseAudience::OnScreen => guard.as_ref().is_none_or(|(sent, last)| {
+                    sent.elapsed() >= sysload::PULSE_HEARTBEAT
+                        || sysload::should_emit_pulse(Some(last), &pulse)
+                }),
                 PulseAudience::Hidden => guard
                     .as_ref()
-                    .is_none_or(|last| last.pressure != pulse.pressure),
+                    .is_none_or(|(_, last)| last.pressure != pulse.pressure),
                 PulseAudience::Asleep => false,
             };
             if wanted {
-                *guard = Some(pulse);
+                *guard = Some((std::time::Instant::now(), pulse));
             }
             wanted
         };
@@ -271,7 +277,8 @@ impl HostLoadPulseGate {
         *self
             .last_emitted
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pulse);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((std::time::Instant::now(), pulse));
         if let Err(error) = app.emit("host-load-pulse", pulse) {
             log::debug!(target: "host_load", "catch-up pulse not delivered: {error}");
             return false;
@@ -1607,6 +1614,40 @@ mod host_load_pulse_tests {
         // Calling catch-up again without another suppressed tick is a no-op.
         assert!(!gate.emit_catchup(app.handle()));
         assert_eq!(received.load(Ordering::SeqCst), 2);
+    }
+
+    /// The page's moving wallpaper counts readings and gives up when none
+    /// arrive, so a steady machine must still be heard from while on screen.
+    #[test]
+    fn an_unchanged_pulse_is_repeated_on_the_heartbeat_only_on_screen() {
+        let app = tauri::test::mock_builder()
+            .build(context())
+            .expect("mock app");
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        app.listen("host-load-pulse", move |_event| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let gate = HostLoadPulseGate::new();
+        let pulse = sample_pulse();
+        let send = |audience| {
+            gate.deliver(app.handle(), pulse, audience);
+            received.load(Ordering::SeqCst)
+        };
+        let age_last_emit = || {
+            let mut last = gate.last_emitted.lock().unwrap();
+            let (sent, _) = last.as_mut().expect("a pulse went out");
+            *sent = sent
+                .checked_sub(sysload::PULSE_HEARTBEAT)
+                .expect("the clock is older than one heartbeat");
+        };
+        assert_eq!(send(PulseAudience::OnScreen), 1);
+        assert_eq!(send(PulseAudience::OnScreen), 1, "nothing changed yet");
+
+        age_last_emit();
+        assert_eq!(send(PulseAudience::Hidden), 1, "nobody is looking");
+        assert_eq!(send(PulseAudience::OnScreen), 2, "the heartbeat is due");
+        assert_eq!(send(PulseAudience::OnScreen), 2, "and starts over");
     }
 
     /// The page's idle shedder acts on critical pressure while the window is

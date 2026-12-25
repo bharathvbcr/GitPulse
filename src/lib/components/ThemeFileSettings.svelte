@@ -2,7 +2,12 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { Check, Copy, Download, FileUp, Save, X } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Download from "@lucide/svelte/icons/download";
+  import FileUp from "@lucide/svelte/icons/file-up";
+  import Save from "@lucide/svelte/icons/save";
+  import X from "@lucide/svelte/icons/x";
   import { interfaceStore } from "../stores/interfaceStore";
   import { themeStore } from "../stores/themeStore";
   import { copyText } from "../desktop/clipboard";

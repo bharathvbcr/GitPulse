@@ -118,9 +118,18 @@ describe("update check privacy contract", () => {
   // delegate to it.
   const fetchBody = bodyOf(updater, "pub async fn check_channel_manifest_under_policy_with_target_async(");
   const urlBody = bodyOf(updater, "pub fn validate_updater_url(");
+  const optionsBody = bodyOf(updater, "pub async fn check_channel_manifest_with_options_async(");
+  const notFoundBody = bodyOf(updater, "pub fn map_manifest_http_404(");
   const clientBody = bodyOf(updater, "pub fn updater_http_client(");
   const curlHeadBody = bodyOf(release, "fn curl_head_args_with_timeout(");
   const httpHeadBody = bodyOf(release, "pub(crate) fn http_head_ok_with_timeout(");
+
+  it("forwards the plain options check with no broker", () => {
+    expect(optionsBody).toMatch(
+      /check_channel_manifest_with_broker_async\([^)]*downgrade_policy,\s*None,\s*\)/,
+    );
+    expect(fetchBody.indexOf("let install_id"), "the request part must be findable").toBeGreaterThan(0);
+  });
 
   it("contacts only the project's own upstream or enterprise HTTPS base, with HTTPS-only enforced", () => {
     expect(updater).toContain('pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY")');
@@ -185,7 +194,11 @@ describe("update check privacy contract", () => {
   });
 
   it("treats HTTP 404 on channel manifests as no-update rather than an error", () => {
-    expect(fetchBody).toContain("map_manifest_http_404");
+    expect(fetchBody).toMatch(
+      /if response\.status\(\)\.as_u16\(\) == 404 \{\s*return \(map_manifest_http_404\(effective_channel\), None, false\);/,
+    );
+    expect(notFoundBody).toContain("update_available: false");
+    expect(notFoundBody).toContain("error: None");
   });
 
   it("hardens the curl HEAD probe against ~/.curlrc, protocol downgrade, redirect loops and truncation", () => {

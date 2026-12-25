@@ -18,7 +18,8 @@
    * false for every repository that has nothing to fix.
    */
   import { invoke } from "../ipc/invoke";
-  import { AlertTriangle, ShieldCheck } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";

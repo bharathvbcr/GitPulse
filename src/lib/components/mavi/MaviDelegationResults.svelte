@@ -7,7 +7,8 @@
    * Folded, and named for what it is: other agents' output, not something the
    * person wrote. Rendered only once opened.
    */
-  import { ChevronRight, CornerDownRight } from "@lucide/svelte";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CornerDownRight from "@lucide/svelte/icons/corner-down-right";
   import MarkdownBody from "../MarkdownBody.svelte";
   import { countResults } from "../../mavi/delegation";
 

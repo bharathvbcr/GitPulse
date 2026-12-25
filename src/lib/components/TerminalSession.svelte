@@ -325,7 +325,27 @@
   import { Unicode11Addon } from "@xterm/addon-unicode11";
   import { WebglAddon } from "@xterm/addon-webgl";
   import "@xterm/xterm/css/xterm.css";
-  import { AlertCircle, AlertTriangle, Check, Clipboard, Columns, Copy, Eye, FileCode, LoaderCircle, RotateCw, Search, ChevronUp, ChevronDown, X, Minus, Plus, ArrowDownToLine, ExternalLink, FileText, Send, Terminal } from "@lucide/svelte";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import Check from "@lucide/svelte/icons/check";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import Columns from "@lucide/svelte/icons/columns";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Eye from "@lucide/svelte/icons/eye";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
+  import Search from "@lucide/svelte/icons/search";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import X from "@lucide/svelte/icons/x";
+  import Minus from "@lucide/svelte/icons/minus";
+  import Plus from "@lucide/svelte/icons/plus";
+  import ArrowDownToLine from "@lucide/svelte/icons/arrow-down-to-line";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import Send from "@lucide/svelte/icons/send";
+  import Terminal from "@lucide/svelte/icons/terminal";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
   import { harnessStore } from "../stores/harnessStore";
@@ -408,6 +428,7 @@
   import { createCellSizeWatch, proposeGrid, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { pinCellAdvance } from "../terminal/cellAdvance";
+  import { followPromptRepaints } from "../terminal/promptRepaint";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { giveUpRustEngine, rustTerminalRefusal, terminalPort } from "../terminal/rust/connection";
   import { diagnostics } from "../diagnostics/diagnostics";
@@ -1886,6 +1907,8 @@
       }
       return true;
     });
+    // After the handler of 133 above, which takes the sequence. The Rust engine does this itself.
+    if (created instanceof XTerm) followPromptRepaints(created);
     created.parser.registerOscHandler(7501, (payload) => {
       const parsed = parseOsc7501(payload);
       if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);
@@ -3445,7 +3468,8 @@
       }
       // Its text is in the engine: here are only the rows of the last hover, and none once a line was printed since.
       void current.loadAround(pointerCell.row1 - 1, CONTEXT_ROWS_WITHIN_MS).catch(() => null).then((line) => {
-        if (disposed || !onscreen || asked !== contextMenuAsked) return;
+        // Tasks, Agents and Fleet hide the page around this terminal, which stays `onscreen` for them.
+        if (disposed || !onscreen || !hasRenderedBox(container) || asked !== contextMenuAsked) return;
         // Without the row that was clicked the menu names no file: another one would be the wrong one.
         const token = line === null || term !== current ? null : tokenUnderTerminalPointer({ row1: line + 1, col1: pointerCell.col1 });
         openViewportContextMenu(event, hoveredAtPointer, token);
@@ -3813,8 +3837,18 @@
    * the next one: someone turning it on has assistive technology running now,
    * and telling them to restart their shells to be read is not an answer.
    */
+  //
+  // Every live-session setting below is read through a strictly-equal
+  // derived. interfaceStore publishes a fresh object per preference write, so
+  // a bare `$interfaceStore.x` in these effects re-ran all of them, in every
+  // open terminal, on any unrelated write (a pane resize, a surface switch).
+  const screenReaderSetting = $derived($interfaceStore.terminalScreenReader);
+  const smoothWheelSetting = $derived($interfaceStore.terminalSmoothWheel);
+  const optionAsMetaSetting = $derived($interfaceStore.terminalOptionAsMeta);
+  const fontSizeSetting = $derived($interfaceStore.terminalFontSize);
+  const gpuSetting = $derived($interfaceStore.terminalGpu);
   $effect(() => {
-    const on = $interfaceStore.terminalScreenReader;
+    const on = screenReaderSetting;
     // Rust draws on a canvas, which a screen reader cannot read.
     if (term instanceof RustTerminal) { if (on) void fallBackToXterm("the screen-reader tree was turned on", true); }
     else if (term) term.options.screenReaderMode = on;
@@ -3822,14 +3856,14 @@
 
   /** The wheel glide follows its setting on live sessions too. */
   $effect(() => {
-    const smooth = $interfaceStore.terminalSmoothWheel;
+    const smooth = smoothWheelSetting;
     scrollFeel?.refresh();
     if (term instanceof RustTerminal) term.options.smooth = smooth && !prefersReducedMotion();
   });
 
   /** Option as Meta follows its setting on live sessions too (macOS only). */
   $effect(() => {
-    const options = macOptionOptions(get(hostPlatform).os, $interfaceStore.terminalOptionAsMeta);
+    const options = macOptionOptions(get(hostPlatform).os, optionAsMetaSetting);
     if (!term) return;
     term.options.macOptionIsMeta = options.macOptionIsMeta;
     if (!(term instanceof RustTerminal)) term.options.macOptionClickForcesSelection = options.macOptionClickForcesSelection;
@@ -3919,8 +3953,10 @@
    * session sits at this same value (`releaseEndedScrollback`), and raising
    * it does not bring trimmed rows back.
    */
+  // A number, so only a changed limit re-runs the effect, not every write.
+  const scrollbackSetting = $derived(terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore));
   $effect(() => {
-    const rows = terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore);
+    const rows = scrollbackSetting;
     if (term && term.options.scrollback !== rows) term.options.scrollback = rows;
   });
 
@@ -4047,7 +4083,7 @@
             const tail = clipEndedTail(retainedOutput());
             if (tail) rememberEndedTail(id, tail);
           }
-          releaseEndedScrollback(current, terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore));
+          releaseEndedScrollback(current, scrollbackSetting);
           endedTrimmed = true;
         });
         return;
@@ -4093,7 +4129,7 @@
    * the tab that changed it and the tabs opened afterwards.
    */
   $effect(() => {
-    const size = clampTerminalFontSize($interfaceStore.terminalFontSize);
+    const size = clampTerminalFontSize(fontSizeSetting);
     untrack(() => {
       if (size === fontSize) return;
       fontSize = size;
@@ -4388,7 +4424,7 @@
    * `terminal/gpuRenderer.ts` for the cap, the hold and the loss budget.
    */
   $effect(() => {
-    const enabled = $interfaceStore.terminalGpu;
+    const enabled = gpuSetting;
     const want = opened && (onscreen || warming) && enabled;
     if (term instanceof RustTerminal) {
       if (enabled) term.setShown(onscreen);

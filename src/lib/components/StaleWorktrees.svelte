@@ -13,7 +13,8 @@
   import type { CleanerState } from "../storage/hygiene/globalTypes";
   import type { StaleWorktreeReport } from "../storage/staleWorktreeTypes";
   import type { StorageReport } from "../storage/types";
-  import { Search, Trash2 } from "@lucide/svelte";
+  import Search from "@lucide/svelte/icons/search";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
 
   let { repoPath, storage }: { repoPath: string; storage: StorageReport } = $props();
 

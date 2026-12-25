@@ -3,7 +3,34 @@
 
 <script lang="ts">
   import { slide } from "svelte/transition";
-  import { AlertCircle, Archive, ArrowDown, ArrowUp, ArrowUpRight, Bell, Bot, Check, ChevronDown, ChevronRight, CircleAlert, Command, Copy, FileDiff, FolderOpen, GitBranch, Globe, HeartPulse, History, Layers, LayoutGrid, Moon, Power, RefreshCw, Settings2, ShieldAlert, Sun, Terminal } from "@lucide/svelte";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import Archive from "@lucide/svelte/icons/archive";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
+  import Bell from "@lucide/svelte/icons/bell";
+  import Bot from "@lucide/svelte/icons/bot";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import Command from "@lucide/svelte/icons/command";
+  import Copy from "@lucide/svelte/icons/copy";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import Globe from "@lucide/svelte/icons/globe";
+  import HeartPulse from "@lucide/svelte/icons/heart-pulse";
+  import History from "@lucide/svelte/icons/history";
+  import Layers from "@lucide/svelte/icons/layers";
+  import LayoutGrid from "@lucide/svelte/icons/layout-grid";
+  import Moon from "@lucide/svelte/icons/moon";
+  import Power from "@lucide/svelte/icons/power";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Settings2 from "@lucide/svelte/icons/settings-2";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import Sun from "@lucide/svelte/icons/sun";
+  import Terminal from "@lucide/svelte/icons/terminal";
   import Logo from "../components/Logo.svelte";
   import LauncherIcon from "../components/LauncherIcon.svelte";
   import type { TabKind } from "../terminal/tabs";

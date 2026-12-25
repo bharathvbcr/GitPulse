@@ -8,7 +8,7 @@
    * new thread's composer. Says before anything ends what does not carry over.
    */
   import { untrack } from "svelte";
-  import { LoaderCircle } from "@lucide/svelte";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import { MAVI_MODES, type MaviModeId } from "../../mavi/client";
   import { DELEGATIONS_UNKNOWN, undelivered } from "../../mavi/delegation";
   import { canContinueWithAgent, continueWithAgent, isSameAgent } from "../../mavi/handoff";

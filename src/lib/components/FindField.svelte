@@ -18,7 +18,11 @@
    * replaces it rather than appending.
    */
   import { tick } from "svelte";
-  import { ChevronDown, ChevronUp, Hash, Search, X } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import Hash from "@lucide/svelte/icons/hash";
+  import Search from "@lucide/svelte/icons/search";
+  import X from "@lucide/svelte/icons/x";
   import { parseColonLineJump, parseGoToLineInput } from "../files/revealRequests";
   import { fileSearchControl } from "../files/fileSearchTarget";
 

@@ -4,7 +4,7 @@
 <script lang="ts">
   import { PRIORITY_LABELS, priorityLabel } from "../workbench/taskOrganize";
   import { STATUS_LABELS, type TaskSuggestions } from "../workbench/client";
-  import { X } from "@lucide/svelte";
+  import X from "@lucide/svelte/icons/x";
   import Skeleton from "./Skeleton.svelte";
 
   /**

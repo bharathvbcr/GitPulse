@@ -7,7 +7,8 @@
    * generate a concise Markdown summary of the session's work.
    */
   import { untrack } from "svelte";
-  import { Sparkles, Square } from "@lucide/svelte";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import Square from "@lucide/svelte/icons/square";
   import { DELEGATIONS_UNKNOWN } from "../../mavi/delegation";
   import { maviPrefs, type MaviSummaryEngine } from "../../mavi/prefs.svelte";
   import Dialog from "../Dialog.svelte";

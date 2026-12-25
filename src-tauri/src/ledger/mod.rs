@@ -3048,18 +3048,24 @@ fn insert_transcript_row(
     // same thing about it: the action and object are functions of the line
     // alone (unlike the task and its basis, which a later binding changes), so
     // a row that differs in either is not what this read would have written.
-    let held: Option<(String, Option<String>, Option<String>)> = conn
-        .query_row(
-            &format!(
-                "SELECT action, object,
-                        CASE WHEN json_valid(detail_json)
-                             THEN json_extract(detail_json, '$.{TRANSCRIPT_ROW_KEY}') END
-                 FROM events WHERE ulid = ?1"
-            ),
-            params![event.ulid],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    static HELD_SQL: OnceLock<String> = OnceLock::new();
+    let held_sql = HELD_SQL.get_or_init(|| {
+        format!(
+            "SELECT action, object,
+                    CASE WHEN json_valid(detail_json)
+                         THEN json_extract(detail_json, '$.{TRANSCRIPT_ROW_KEY}') END
+             FROM events WHERE ulid = ?1"
         )
-        .optional()
+    });
+    let held: Option<(String, Option<String>, Option<String>)> = conn
+        .prepare_cached(held_sql)
+        .and_then(|mut statement| {
+            statement
+                .query_row(params![event.ulid], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .optional()
+        })
         .map_err(|e| LedgerError::new("insert_failed", e.to_string()))?;
     match (held, &event.transcript_row) {
         (Some((action, object, Some(held))), Some(key))
@@ -3074,10 +3080,12 @@ fn insert_transcript_row(
 /// Runs `sql` (an [`INSERT_SQL`] with an optional conflict clause) for `event`;
 /// `None` when the conflict clause turned the insert into nothing.
 fn insert_with(conn: &Connection, event: &Prepared, sql: &str) -> Result<Option<i64>, LedgerError> {
+    // Cached per connection: this runs once per row, and the pooled
+    // connection outlives every batch, so the SQL is compiled once.
     let changed = conn
-        .execute(
-            sql,
-            params![
+        .prepare_cached(sql)
+        .and_then(|mut statement| {
+            statement.execute(params![
                 event.ulid,
                 event.ts,
                 SCHEMA_VERSION,
@@ -3098,8 +3106,8 @@ fn insert_with(conn: &Connection, event: &Prepared, sql: &str) -> Result<Option<
                 event.detail,
                 event.occurred_at,
                 event.reflog_ordinal,
-            ],
-        )
+            ])
+        })
         .map_err(|e| match e {
             // Another writer (the app and `gitpulsed` both replay the reflog)
             // recorded this entry first. Not data loss, and not an insert failure.
@@ -3402,10 +3410,10 @@ pub(crate) fn transcript_progress_many(
     with_conn(repo_path, |conn| {
         let failed = |e: rusqlite::Error| LedgerError::new("query_failed", e.to_string());
         let mut baseline_stmt = conn
-            .prepare("SELECT since_utc FROM transcript_baselines WHERE worktree_key = ?1")
+            .prepare_cached("SELECT since_utc FROM transcript_baselines WHERE worktree_key = ?1")
             .map_err(failed)?;
         let mut offsets_stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT file_key, byte_offset, fingerprint FROM transcript_cursors
                  WHERE worktree_key = ?1",
             )
@@ -3689,13 +3697,17 @@ pub(crate) fn advance_transcripts_family(
             worktree.adopt_legacy(&tx)?;
             for (advance, events) in advances.iter().zip(prepared) {
                 let stored = tx
-                    .query_row(
+                    .prepare_cached(
                         "SELECT byte_offset FROM transcript_cursors
                          WHERE worktree_key = ?1 AND file_key = ?2",
-                        params![worktree.key, advance.file_key],
-                        |row| row.get::<_, i64>(0),
                     )
-                    .optional()
+                    .and_then(|mut statement| {
+                        statement
+                            .query_row(params![worktree.key, advance.file_key], |row| {
+                                row.get::<_, i64>(0)
+                            })
+                            .optional()
+                    })
                     .map_err(failed)?
                     .map(|offset| u64::try_from(offset).unwrap_or(0));
                 if stored != advance.from {
@@ -3722,19 +3734,21 @@ pub(crate) fn advance_transcripts_family(
                         }
                     }
                 }
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO transcript_cursors (worktree_key, file_key, byte_offset, fingerprint)
                      VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(worktree_key, file_key) DO UPDATE SET
                         byte_offset = excluded.byte_offset,
                         fingerprint = excluded.fingerprint",
-                    params![
+                )
+                .and_then(|mut statement| {
+                    statement.execute(params![
                         worktree.key,
                         advance.file_key,
                         i64::try_from(advance.to).unwrap_or(i64::MAX),
                         advance.fingerprint
-                    ],
-                )
+                    ])
+                })
                 .map_err(failed)?;
             }
         }
@@ -3772,12 +3786,15 @@ pub(crate) fn forget_transcripts(
         let failed = |e: rusqlite::Error| LedgerError::new("forget_failed", e.to_string());
         let tx = write_tx(conn).map_err(failed)?;
         worktree.adopt_legacy(&tx)?;
-        for key in file_keys {
-            tx.execute(
-                "DELETE FROM transcript_cursors WHERE worktree_key = ?1 AND file_key = ?2",
-                params![worktree.key, key],
-            )
-            .map_err(failed)?;
+        {
+            let mut delete = tx
+                .prepare_cached(
+                    "DELETE FROM transcript_cursors WHERE worktree_key = ?1 AND file_key = ?2",
+                )
+                .map_err(failed)?;
+            for key in file_keys {
+                delete.execute(params![worktree.key, key]).map_err(failed)?;
+            }
         }
         tx.commit().map_err(failed)
     })
@@ -5168,10 +5185,14 @@ fn superseded_binding(
         return Ok(None);
     };
     let in_force = transaction
-        .query_row(NEWEST_BINDING_SQL, params![worktree, worktree], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        .prepare_cached(NEWEST_BINDING_SQL)
+        .and_then(|mut statement| {
+            statement
+                .query_row(params![worktree, worktree], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()
         })
-        .optional()
         .map_err(|error| LedgerError::new("legacy_import_failed", error.to_string()))?;
     let outranked = in_force.is_some_and(|(ts_utc, ulid)| {
         binding_rank(&ts_utc, &ulid) > binding_rank(&event.ts_utc, &event.ulid)
@@ -5248,9 +5269,9 @@ fn import_legacy_page(
                 None => source_event,
             };
             let changed = transaction
-                .execute(
-                    &insert_sql,
-                    params![
+                .prepare_cached(&insert_sql)
+                .and_then(|mut statement| {
+                    statement.execute(params![
                         event.ulid,
                         event.ts_utc,
                         event.schema_version,
@@ -5269,8 +5290,8 @@ fn import_legacy_page(
                         event.after_ref,
                         event.duration_ms,
                         event.detail_json,
-                    ],
-                )
+                    ])
+                })
                 .map_err(|error| LedgerError::new("legacy_import_failed", error.to_string()))?;
 
             if changed == 1 {
@@ -5280,16 +5301,18 @@ fn import_legacy_page(
             }
 
             let existing = transaction
-                .query_row(
+                .prepare_cached(
                     "SELECT id, ulid, ts_utc, schema_version, repo_path, worktree_path,
                             actor_kind, actor_id, session_id, task_id, action, object,
                             argv_json, outcome, verdict_json, before_ref, after_ref,
                             duration_ms, detail_json
                      FROM events WHERE ulid = ?1",
-                    params![event.ulid],
-                    event_from_row,
                 )
-                .optional()
+                .and_then(|mut statement| {
+                    statement
+                        .query_row(params![event.ulid], event_from_row)
+                        .optional()
+                })
                 .map_err(|error| LedgerError::new("legacy_import_failed", error.to_string()))?;
             // Whether a binding row was demoted depends on what the anchor held
             // when it arrived, so a retry may spell its action either way.
@@ -5493,7 +5516,7 @@ fn import_source(
 
         while cursor < source_max {
             let mut statement = source_transaction
-                .prepare(
+                .prepare_cached(
                     "SELECT id, ulid, ts_utc, schema_version, repo_path, worktree_path,
                             actor_kind, actor_id, session_id, task_id, action, object,
                             argv_json, outcome, verdict_json, before_ref, after_ref,

@@ -1,0 +1,422 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "title": "Git clients",
+      "short": "Git clients",
+      "products": [
+        "waylode",
+        "gitkraken",
+        "tower",
+        "fork",
+        "sublime-merge",
+        "github-desktop",
+        "lazygit"
+      ]
+    },
+    {
+      "title": "Agent workbenches",
+      "short": "agent workbenches",
+      "products": [
+        "waylode",
+        "t3-code",
+        "orca",
+        "conductor",
+        "cursor",
+        "claude-code-desktop",
+        "codex-app",
+        "vibe-kanban",
+        "warp"
+      ]
+    }
+  ],
+  "areas": [
+    {
+      "id": "git",
+      "title": "Git workflows",
+      "criteria": [
+        {
+          "id": "git.hunk_staging",
+          "label": "Stage hunks and lines",
+          "test": "The app can stage part of a file: hunks and individual lines. Hunks only is partial."
+        },
+        {
+          "id": "git.interactive_rebase",
+          "label": "Interactive rebase",
+          "test": "A UI to reorder, squash, reword and drop commits. Some of these only is partial."
+        },
+        {
+          "id": "git.conflict_editor",
+          "label": "Built-in conflict editor",
+          "test": "Conflicts are resolved in the app's own editor showing both sides. Only choosing a whole side, or handing off to another tool or an agent, is partial."
+        },
+        {
+          "id": "git.undo",
+          "label": "Undo Git operations",
+          "test": "A user can undo operations such as commit, reset, merge or branch delete. Undoing only the last commit is partial."
+        },
+        {
+          "id": "git.worktrees",
+          "label": "Worktree management",
+          "test": "Create, open and remove Git worktrees in the app."
+        },
+        {
+          "id": "git.stacked_branches",
+          "label": "Stacked branches",
+          "test": "Shows or restacks dependent branches as a stack."
+        },
+        {
+          "id": "git.blame_history",
+          "label": "Blame and file history",
+          "test": "Both line blame and per-file history. One only is partial."
+        },
+        {
+          "id": "git.submodules_lfs",
+          "label": "Submodules and Git LFS",
+          "test": "Both handled in the app. One only is partial."
+        }
+      ]
+    },
+    {
+      "id": "graph",
+      "title": "Commit graph",
+      "criteria": [
+        {
+          "id": "graph.lanes",
+          "label": "Multi-branch commit graph",
+          "test": "Draws branches and merges as a graph. A flat commit list is not a graph."
+        },
+        {
+          "id": "graph.search",
+          "label": "Search or filter commits",
+          "test": "Search history by message, author, file or similar."
+        },
+        {
+          "id": "graph.actions",
+          "label": "Act from the graph",
+          "test": "Run Git actions on a commit or branch from the graph or log (menu, keys or drag)."
+        },
+        {
+          "id": "graph.compare",
+          "label": "Compare two commits",
+          "test": "Diff any two chosen commits or refs."
+        }
+      ]
+    },
+    {
+      "id": "pr",
+      "title": "Pull request review",
+      "criteria": [
+        {
+          "id": "pr.create",
+          "label": "Create a pull request",
+          "test": "Opens a pull request from inside the app. Only opening the browser page is partial."
+        },
+        {
+          "id": "pr.review",
+          "label": "Review in the app",
+          "test": "Read a pull request's diff and submit comments or a review. Reading only is partial."
+        },
+        {
+          "id": "pr.checks",
+          "label": "Show CI checks",
+          "test": "Shows the check or CI status of a pull request or commit."
+        },
+        {
+          "id": "pr.merge",
+          "label": "Merge a pull request",
+          "test": "Merges the pull request from the app."
+        },
+        {
+          "id": "pr.hosts",
+          "label": "More than one host",
+          "test": "Pull request support for more than GitHub, such as GitLab or Bitbucket. Name them."
+        }
+      ]
+    },
+    {
+      "id": "agents",
+      "title": "Parallel agents",
+      "criteria": [
+        {
+          "id": "agents.parallel",
+          "label": "Run agents in parallel",
+          "test": "Several coding agents run at once and are listed in one place."
+        },
+        {
+          "id": "agents.isolation",
+          "label": "Isolated checkout per agent",
+          "test": "Each agent can have its own worktree, clone or VM made by the app."
+        },
+        {
+          "id": "agents.multi_vendor",
+          "label": "Agents from several vendors",
+          "test": "Runs coding agents from more than one vendor (agents, not just models)."
+        },
+        {
+          "id": "agents.messaging",
+          "label": "Agents message each other",
+          "test": "Separate agent sessions can send each other messages."
+        },
+        {
+          "id": "agents.collision",
+          "label": "Warn before edits collide",
+          "test": "Warns that two agents are changing the same files before they are merged."
+        },
+        {
+          "id": "agents.board",
+          "label": "Task board",
+          "test": "A board or task list that agents are started from."
+        },
+        {
+          "id": "agents.cloud",
+          "label": "Run with the computer off",
+          "test": "Agents continue on hosted machines."
+        },
+        {
+          "id": "agents.load",
+          "label": "Launch gate on machine load",
+          "test": "Holds or refuses an agent launch on memory or CPU load. A fixed limit on the number of agents is partial."
+        },
+        {
+          "id": "agents.batch_land",
+          "label": "Land several branches together",
+          "test": "Merges several agent branches as one checked batch, locally."
+        }
+      ]
+    },
+    {
+      "id": "chat",
+      "title": "Agent chat and session experience",
+      "criteria": [
+        {
+          "id": "chat.timeline",
+          "label": "Structured timeline",
+          "test": "Shows messages, tool calls and diffs as structured items, not only raw terminal output."
+        },
+        {
+          "id": "chat.approvals",
+          "label": "Approve actions in the app",
+          "test": "Permission requests are answered in the app's own UI."
+        },
+        {
+          "id": "chat.steer",
+          "label": "Queue or steer while running",
+          "test": "A message can be queued or sent while the agent is working."
+        },
+        {
+          "id": "chat.resume",
+          "label": "Resume past sessions",
+          "test": "Sessions are kept and can be continued after a restart."
+        },
+        {
+          "id": "chat.attachments",
+          "label": "Attach images",
+          "test": "Images can be added to a message."
+        },
+        {
+          "id": "chat.rewind",
+          "label": "Rewind to an earlier turn",
+          "test": "Restores files, or the conversation, to an earlier turn. Name which."
+        },
+        {
+          "id": "chat.model",
+          "label": "Choose model per session",
+          "test": "The model, or reasoning effort, is chosen in the UI per session."
+        },
+        {
+          "id": "chat.diff",
+          "label": "Review the agent's changes",
+          "test": "Shows the diff of the session's changes, and lets the user comment back to the agent. Diff only is partial."
+        },
+        {
+          "id": "chat.remote",
+          "label": "Follow from a phone or browser",
+          "test": "A session on the computer can be followed or steered from a phone or browser."
+        }
+      ]
+    },
+    {
+      "id": "terminal",
+      "title": "Terminal",
+      "criteria": [
+        {
+          "id": "terminal.builtin",
+          "label": "Built-in terminal",
+          "test": "An interactive terminal inside the app."
+        },
+        {
+          "id": "terminal.splits",
+          "label": "Tabs and split panes",
+          "test": "Both tabs and splits. One only is partial."
+        },
+        {
+          "id": "terminal.persist",
+          "label": "Survives an app restart",
+          "test": "The running process, not only its text, survives quitting the app. Restoring only the layout or text is partial."
+        },
+        {
+          "id": "terminal.browser",
+          "label": "Browser pane",
+          "test": "An embedded browser for previewing local servers."
+        }
+      ]
+    },
+    {
+      "id": "code",
+      "title": "Code intelligence",
+      "criteria": [
+        {
+          "id": "code.graph",
+          "label": "Call graph or impact queries",
+          "test": "Answers who calls a symbol or what a change affects, for people or agents. Embedding or text search alone is not this. LSP references only is partial."
+        },
+        {
+          "id": "code.search",
+          "label": "Search the repository",
+          "test": "Searches file contents across the repository."
+        },
+        {
+          "id": "code.editor",
+          "label": "Edit files",
+          "test": "A built-in text editor for repository files."
+        },
+        {
+          "id": "code.mcp_server",
+          "label": "Serves its data over MCP",
+          "test": "The app is itself an MCP server that other agents can query. Being an MCP client is not this."
+        }
+      ]
+    },
+    {
+      "id": "perf",
+      "title": "Performance (reproduced runs only)",
+      "criteria": [
+        {
+          "id": "perf.cold_start",
+          "label": "Cold start",
+          "test": "Head-to-head cold start on the same machine.",
+          "evidence": "run"
+        },
+        {
+          "id": "perf.graph_paint",
+          "label": "Graph first paint",
+          "test": "Time to first drawn graph on the fixed repositories.",
+          "evidence": "run"
+        },
+        {
+          "id": "perf.scroll",
+          "label": "Scroll frame rate",
+          "test": "Frames per second scrolling the graph.",
+          "evidence": "run"
+        },
+        {
+          "id": "perf.status",
+          "label": "Status refresh",
+          "test": "Time from a file change to the updated status.",
+          "evidence": "run"
+        },
+        {
+          "id": "perf.memory",
+          "label": "Memory",
+          "test": "Resident memory of all processes with the fixed repository open.",
+          "evidence": "run"
+        },
+        {
+          "id": "perf.merged_result",
+          "label": "Time to merged result",
+          "test": "Time for the fixed multi-agent task to be merged and passing.",
+          "evidence": "run"
+        }
+      ]
+    },
+    {
+      "id": "a11y",
+      "title": "Accessibility and keyboard",
+      "criteria": [
+        {
+          "id": "a11y.screen_reader",
+          "label": "Screen reader support",
+          "test": "Documented support for a named screen reader, or a screen reader mode."
+        },
+        {
+          "id": "a11y.palette",
+          "label": "Command palette",
+          "test": "A searchable list of commands opened from the keyboard."
+        },
+        {
+          "id": "a11y.keybindings",
+          "label": "Rebind shortcuts",
+          "test": "The user can change keyboard shortcuts in the app or its config file. Some only is partial."
+        },
+        {
+          "id": "a11y.vision",
+          "label": "Contrast, colour or motion options",
+          "test": "A high-contrast or colour-blind theme, or a reduced-motion setting. Name which."
+        }
+      ]
+    },
+    {
+      "id": "platform",
+      "title": "Platforms and moving in",
+      "criteria": [
+        {
+          "id": "platform.macos",
+          "label": "macOS",
+          "test": "A released macOS build."
+        },
+        {
+          "id": "platform.windows",
+          "label": "Windows",
+          "test": "A released Windows build. WSL only, or beta, is partial."
+        },
+        {
+          "id": "platform.linux",
+          "label": "Linux",
+          "test": "A released Linux build. Beta is partial."
+        },
+        {
+          "id": "platform.settings_sync",
+          "label": "Settings sync",
+          "test": "Settings follow the user between machines through the product. Manual export and import is partial."
+        },
+        {
+          "id": "platform.import",
+          "label": "Import from other tools",
+          "test": "Imports repositories, settings or sessions from another product. Name which."
+        }
+      ]
+    },
+    {
+      "id": "licence",
+      "title": "Pricing, licensing and privacy",
+      "criteria": [
+        {
+          "id": "licence.free",
+          "label": "Usable at no cost",
+          "test": "The app itself has a free tier or is free. A time-limited trial is no; an evaluation with no enforced limit is partial. State the price in the note. Model or agent usage costs are separate."
+        },
+        {
+          "id": "licence.commercial_free",
+          "label": "Free for commercial and private repositories",
+          "test": "The free tier covers private repositories and commercial use."
+        },
+        {
+          "id": "licence.no_account",
+          "label": "Works without an account",
+          "test": "Core use needs no account with the vendor of the app."
+        },
+        {
+          "id": "licence.open_source",
+          "label": "Open source",
+          "test": "The app's source is under an OSI-approved licence. Name it. Source-available is partial."
+        },
+        {
+          "id": "licence.telemetry",
+          "label": "Telemetry off by default or can be turned off",
+          "test": "Documented: no telemetry, or a user can turn it off. Only on some plans is partial."
+        }
+      ]
+    }
+  ]
+}

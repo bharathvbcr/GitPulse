@@ -49,6 +49,7 @@ function rustConst(src, name) {
 export function checkContracts(root = DEFAULT_ROOT, options = {}) {
   const { strictVendored = false } = options;
   const pkgDir = path.join(root, "packages", "shared-contracts");
+  /** @type {string[]} */
   const errors = [];
   /** @type {string[]} */
   const warnings = [];

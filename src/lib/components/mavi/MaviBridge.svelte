@@ -124,12 +124,16 @@
     };
   });
 
+  // Compared by value: interfaceStore publishes a fresh object per preference
+  // write, and a bare read in the attendance effect below re-ran it on each.
+  const globalSurface = $derived($interfaceStore.globalSurface);
+
   function onScreen(key: string): boolean {
     return (
       typeof document !== "undefined" &&
       document.visibilityState === "visible" &&
       document.hasFocus() &&
-      $interfaceStore.globalSurface === "repository" &&
+      globalSurface === "repository" &&
       maviTabActive &&
       // False while an expanded terminal dock covers the view.
       maviStore.isShown(key)
@@ -144,7 +148,7 @@
   let attended: string[] = [];
   $effect(() => {
     const shown =
-      $interfaceStore.globalSurface === "repository" && maviTabActive && maviStore.viewing;
+      globalSurface === "repository" && maviTabActive && maviStore.viewing;
     const ids = shown
       ? maviStore.panes.flatMap((pane) => {
           const sessionId = pane.key ? maviStore.record(pane.key)?.sessionId : undefined;

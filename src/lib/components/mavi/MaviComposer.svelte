@@ -14,7 +14,11 @@
    * neither carries it to another thread nor loses it.
    */
   import { tick } from "svelte";
-  import { ArrowUp, Paperclip, Square, X, ShieldAlert } from "@lucide/svelte";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import Paperclip from "@lucide/svelte/icons/paperclip";
+  import Square from "@lucide/svelte/icons/square";
+  import X from "@lucide/svelte/icons/x";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";

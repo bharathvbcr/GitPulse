@@ -7,7 +7,7 @@
    * its own, and the dock's fallback glyph means "shell", so it gets a plug.
    * With `label` the glyph is named; without it the name is in text beside it.
    */
-  import { Plug } from "@lucide/svelte";
+  import Plug from "@lucide/svelte/icons/plug";
   import type { MaviAgentKind } from "../../mavi/composerTriggers";
   import LauncherIcon from "../LauncherIcon.svelte";
 

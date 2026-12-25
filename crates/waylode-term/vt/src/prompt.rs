@@ -1,89 +1,89 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The prompt of a shell that draws all of it again when the size changes.
+//! A shell that draws its prompt again when the width changes.
 //!
-//! zsh then goes up as many rows as its prompt and the typed line took before, clears from there and
-//! draws. Were those rows laid out anew meanwhile, it would come to a stop too low, and what is left
-//! above it is the prompt a second time. So they stay as they are, like the line with the cursor in
-//! xterm.js. Only a shell that says `OSC 133;A;redraw=1` gets this: bash draws nothing but the last line
-//! again, and the text cut from the others would be lost.
+//! It goes up from the cursor as many rows as its prompt and the typed text took at the *old* width, and
+//! draws from there. A reflow has moved those rows meanwhile, so it would come to a stop too low and leave
+//! its first copy standing above the second. How far it goes differs: zsh and fish draw all of their
+//! prompt, bash its last line, and each of them all rows of a text of several lines.
+//!
+//! None of that has to be known here. At the resize each row of the screen gets an anchor, and until the
+//! shell prints, its moves up and down count the rows there were: it arrives where that row is now.
+//! Nothing is cut or held back for it, so what other programs printed is laid out like any text.
+//!
+//! `src/lib/terminal/promptRepaint.ts` does the same for xterm.js.
 
 use crate::screen::Screen;
 
-/// What is known of the prompt on show; its first row is in [`Anchors`](crate::anchors::Anchors).
+/// A shell's prompt on the normal screen.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Prompt {
-    /// The shell began to draw. What other programs print between the mark and that is not the prompt's.
-    drawn: bool,
-    /// Lines above the one text is typed on, known once the shell takes input.
-    lines: Option<usize>,
-    /// Lines down to the cursor after a resize the shell has not answered yet: a row that was full is not
-    /// when the screen gets wider again, and looks like the end of a line.
-    unanswered: usize,
-}
-
-/// Rows a reflow leaves alone if they are what the shell will draw again.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Held {
-    /// The first row, counted from the oldest.
-    pub(crate) top: usize,
-    /// Lines from there to the one with the cursor. With more, another program has written below the
-    /// prompt, and nobody draws that again.
-    pub(crate) lines: usize,
+    /// The shell reads a line: `OSC 133;A` or `B` came, and no `C` or `D` since.
+    pub(crate) open: bool,
+    /// Where the shell takes the cursor to be, as an index into [`Anchors::before`]. Not used while that
+    /// is empty.
+    ///
+    /// [`Anchors::before`]: crate::anchors::Anchors::before
+    at: usize,
 }
 
 impl Screen {
     /// A shell's `OSC 133`.
     pub(crate) fn shell_mark(&mut self, payload: &[u8]) {
-        let mut fields = payload.split(|byte| *byte == b';');
-        let begins = match fields.next() {
-            Some(b"A") => fields.any(|field| field == b"redraw=1"),
+        let open = match payload.split(|byte| *byte == b';').next() {
+            Some(b"A" | b"B") => !self.alt,
             Some(b"C" | b"D") => false,
             _ => return,
         };
-        self.prompt = Prompt::default();
-        self.anchors.prompt = (begins && !self.alt).then(|| self.origin() + self.buf.y as u64);
+        self.prompt.open = open;
+        self.repaint_begins();
     }
 
-    /// The screen is cleared from the cursor on, which is how zsh begins to draw its prompt. It also
-    /// clears what it listed below that.
-    pub(crate) fn prompt_drawn(&mut self) {
-        let row = self.origin() + self.buf.y as u64;
-        if let Some(top) = self.anchors.prompt.as_mut().filter(|_| !self.alt) {
-            if !self.prompt.drawn || row < *top {
-                *top = row;
-            }
-            self.prompt.drawn = true;
-            self.prompt.unanswered = 0;
+    /// The width is about to change. The shell answers for the rows as they are now, or for older ones if
+    /// it has not answered the last change yet.
+    pub(crate) fn width_changes(&mut self) {
+        if self.prompt.open && !self.alt && self.anchors.before.is_empty() {
+            let origin = self.origin();
+            // Empty rows below the text are nobody's: a reflow may drop them or add some.
+            let below = self.buf.y + 1..self.rows;
+            let last = below.rev().find(|y| self.buf.rows[*y].trimmed() > 0);
+            let rows = last.unwrap_or(self.buf.y) + 1;
+            self.anchors.before = (origin..).take(rows).map(Some).collect();
+            self.prompt.at = self.buf.y;
         }
     }
 
-    /// Lines from the prompt's first row to the cursor's.
-    fn prompt_lines(&self) -> Option<usize> {
-        let top = self.anchors.prompt.filter(|_| !self.alt)?;
-        let top = top.checked_sub(self.evicted)? as usize;
-        let rows = top + 1..=self.history_rows() + self.buf.y;
-        Some(rows.filter(|row| !self.is_wrapped(*row)).count())
-    }
-
-    /// The program takes pastes in brackets: a shell's prompt is complete.
-    pub(crate) fn prompt_complete(&mut self) {
-        if self.prompt.lines.is_none() {
-            self.prompt.lines = self.prompt_lines();
+    /// Something was drawn, or the cursor placed: from here on rows are those of the new width.
+    #[inline]
+    pub(crate) fn repaint_begins(&mut self) {
+        if !self.anchors.before.is_empty() {
+            self.anchors.before = Vec::new();
         }
     }
 
-    /// The rows to hold in a resize, if the oldest row has the absolute number `first`.
-    pub(crate) fn held(&self, first: u64) -> Option<Held> {
-        Some(Held {
-            top: self.anchors.prompt?.checked_sub(first)? as usize,
-            lines: self.prompt.lines.unwrap_or(0).max(self.prompt.unanswered),
-        })
-    }
-
-    /// The rows of the prompt were held, and wait for the shell.
-    pub(crate) fn prompt_held(&mut self) {
-        self.prompt.unanswered = self.prompt_lines().unwrap_or(0);
+    /// Moves the cursor by `count` rows of the old width. False if this is not a shell on its way to
+    /// draw its prompt again, or it leaves the rows there were.
+    pub(crate) fn move_old_rows(&mut self, count: usize, up: bool) -> bool {
+        if self.anchors.before.is_empty() {
+            return false;
+        }
+        let to = if up {
+            // As the top of the screen ends any move up.
+            Some(self.prompt.at.saturating_sub(count))
+        } else {
+            self.prompt.at.checked_add(count)
+        };
+        let Some(to) = to.filter(|to| *to < self.anchors.before.len()) else {
+            self.repaint_begins();
+            return false;
+        };
+        // A row that a wider screen joined to the one above has none of its own.
+        let row = self.anchors.before[..=to].iter().rev().find_map(|row| *row);
+        self.prompt.at = to;
+        // What went into history is out of reach.
+        let y = row.unwrap_or(0).saturating_sub(self.origin());
+        self.buf.y = usize::try_from(y).unwrap_or(usize::MAX).min(self.rows - 1);
+        true
     }
 }

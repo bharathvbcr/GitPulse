@@ -20,6 +20,7 @@ import {
   statusIconLocationName,
   systemSettingsName,
   watchScopeDescription,
+  turnCheckpointCaptureAvailability,
 } from "./platformCopy";
 
 const EVERY_OS: readonly HostOS[] = ["macos", "windows", "linux", "unknown"];
@@ -308,6 +309,17 @@ describe("repository access guidance", () => {
     ["unknown", "does not verify access"],
   ] as const)("describes %s recovery without claiming access", (os, expected) => {
     expect(repositoryAccessGuidance(os)).toContain(expected);
+  });
+});
+
+describe("turn checkpoint capture availability", () => {
+  it("says capture is macOS-only and names the reader's own host elsewhere", () => {
+    expect(turnCheckpointCaptureAvailability("macos")).toContain("macOS only.");
+    expect(turnCheckpointCaptureAvailability("unknown")).not.toContain("this platform");
+    for (const os of ["windows", "linux"] as const) {
+      expect(turnCheckpointCaptureAvailability(os)).toContain("macOS only");
+      expect(turnCheckpointCaptureAvailability(os)).toContain(`not on ${osDisplayName(os)}`);
+    }
   });
 });
 

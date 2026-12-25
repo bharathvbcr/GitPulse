@@ -8,7 +8,14 @@
    * treegrid on purpose: a thread is neither a PTY nor a worktree, and the
    * plane's projection is about those (see `mavi/agentsRows.ts`).
    */
-  import { MessagesSquare, Square, ArrowUpRight, Loader2, Plus, AlertCircle, ShieldAlert, CheckCircle2 } from "@lucide/svelte";
+  import MessagesSquare from "@lucide/svelte/icons/messages-square";
+  import Square from "@lucide/svelte/icons/square";
+  import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
+  import Loader2 from "@lucide/svelte/icons/loader-2";
+  import Plus from "@lucide/svelte/icons/plus";
+  import AlertCircle from "@lucide/svelte/icons/alert-circle";
+  import ShieldAlert from "@lucide/svelte/icons/shield-alert";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
   import type { MaviAgentRow } from "../../mavi/agentsRows";
   import { DELEGATIONS_UNKNOWN } from "../../mavi/delegation";
   import { maviStore } from "../../mavi/store.svelte";

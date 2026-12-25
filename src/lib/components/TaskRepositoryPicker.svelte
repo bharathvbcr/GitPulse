@@ -35,7 +35,9 @@
    * inside it would be clipped by the scroller it is trying to escape.
    */
   import { onMount } from "svelte";
-  import { ChevronDown, FolderGit2, Star } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import FolderGit2 from "@lucide/svelte/icons/folder-git-2";
+  import Star from "@lucide/svelte/icons/star";
   import { portal } from "../dom/portal";
   import Checkbox from "./Checkbox.svelte";
   import { LAYERS } from "../ui/layers";

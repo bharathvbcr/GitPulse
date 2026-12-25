@@ -12,7 +12,13 @@
    * Codex in an isolated worktree or warm managed session.
    */
   import { untrack } from "svelte";
-  import { Bot, Layers, Link2, MessageSquare, Plus, Send, X } from "@lucide/svelte";
+  import Bot from "@lucide/svelte/icons/bot";
+  import Layers from "@lucide/svelte/icons/layers";
+  import Link2 from "@lucide/svelte/icons/link-2";
+  import MessageSquare from "@lucide/svelte/icons/message-square";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Send from "@lucide/svelte/icons/send";
+  import X from "@lucide/svelte/icons/x";
   import type { AgentInboxThread } from "../agents/inboxTypes";
   import {
     KICKOFF_PROVIDERS,

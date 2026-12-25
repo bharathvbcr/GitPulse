@@ -12,7 +12,16 @@
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Columns2, CornerDownRight, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import Columns2 from "@lucide/svelte/icons/columns-2";
+  import CornerDownRight from "@lucide/svelte/icons/corner-down-right";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Server from "@lucide/svelte/icons/server";
+  import Laptop from "@lucide/svelte/icons/laptop";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import Search from "@lucide/svelte/icons/search";
+  import X from "@lucide/svelte/icons/x";
+  import MessagesSquare from "@lucide/svelte/icons/messages-square";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";

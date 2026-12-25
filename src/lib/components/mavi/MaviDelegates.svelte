@@ -11,7 +11,15 @@
    * What is not known is said: a result nobody reviewed is "Not verified",
    * and an impact that could not be worked out is unknown, never "none".
    */
-  import { ChevronRight, Columns2, MessageSquare, RefreshCw, ScanSearch, Send, ShieldQuestion, Square, TriangleAlert } from "@lucide/svelte";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Columns2 from "@lucide/svelte/icons/columns-2";
+  import MessageSquare from "@lucide/svelte/icons/message-square";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import ScanSearch from "@lucide/svelte/icons/scan-search";
+  import Send from "@lucide/svelte/icons/send";
+  import ShieldQuestion from "@lucide/svelte/icons/shield-question";
+  import Square from "@lucide/svelte/icons/square";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import { askConfirm } from "../../stores/modalStore";
   import { toastStore } from "../../stores/toastStore";
   import { MAVI_MODES } from "../../mavi/client";

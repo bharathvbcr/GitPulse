@@ -2,15 +2,13 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import {
-    Copy,
-    Filter,
-    GitBranch,
-    GitCommit,
-    Plus,
-    RotateCcw,
-    Undo2,
-  } from "@lucide/svelte";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Filter from "@lucide/svelte/icons/filter";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitCommit from "@lucide/svelte/icons/git-commit";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Undo2 from "@lucide/svelte/icons/undo-2";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";

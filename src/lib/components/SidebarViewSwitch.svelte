@@ -26,7 +26,9 @@
    * which the narrowest sidebar has no room for: a tab never shrinks below its
    * words, so the Explorer tab ran past the end of the track.
    */
-  import { FolderTree, GitBranch, GitGraph } from "@lucide/svelte";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import GitGraph from "@lucide/svelte/icons/git-graph";
   import { crossfade } from "svelte/transition";
   import { focusTabAt, tabProps } from "../dom/tablist";
   import { isMacOS } from "../platform";

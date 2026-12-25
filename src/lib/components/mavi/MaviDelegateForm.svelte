@@ -21,7 +21,7 @@
    * is the one it refused; no other refusal can be overridden from here.
    */
   import { untrack } from "svelte";
-  import { LoaderCircle } from "@lucide/svelte";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import {
     acpRefusal,
     delegateModes,
