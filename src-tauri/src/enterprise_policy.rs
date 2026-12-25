@@ -13,6 +13,8 @@
 //! - Security-sensitive consumers (such as `desktop::updater`) fail closed on
 //!   [`PolicyLoadOutcome::Rejected`] so a tampered or misconfigured managed
 //!   policy cannot silently re-enable updates or unlock channels.
+//!   `tool_config` does the same: with a rejected policy its settings cannot be
+//!   read, and the gated MCP tools are refused.
 
 use crate::isolation::effective::{
     is_admin_owned_non_writable, managed_enterprise_dirs, verify_managed_paths_ownership,
@@ -155,6 +157,10 @@ fn validate_policy(mut policy: EnterprisePolicy) -> Result<EnterprisePolicy, Str
 /// Loads `policy.json` from the OS managed directories, enforcing symlink
 /// refusal and admin-ownership / non-writable checks.
 pub fn load_enterprise_policy() -> PolicyLoadOutcome {
+    #[cfg(test)]
+    if let Some(dir) = test_managed::dir() {
+        return load_enterprise_policy_in_dirs(&[dir], |_| Ok(true));
+    }
     load_enterprise_policy_in_dirs(&managed_enterprise_dirs(), is_admin_owned_non_writable)
 }
 
@@ -252,10 +258,186 @@ where
     PolicyLoadOutcome::Absent
 }
 
+/// Which managed `policy.json` there is, with its modification time and
+/// length, so a cached reading of it is dropped once it is added, changed or
+/// removed. `None` when there is none; one that cannot be examined still counts.
+pub(crate) type PolicyStamp = Option<(PathBuf, Option<(std::time::SystemTime, u64)>)>;
+
+pub(crate) fn managed_policy_stamp() -> PolicyStamp {
+    #[cfg(test)]
+    if let Some(dir) = test_managed::dir() {
+        return policy_stamp_in_dirs(&[dir]);
+    }
+    policy_stamp_in_dirs(&managed_enterprise_dirs())
+}
+
+fn policy_stamp_in_dirs(dirs: &[PathBuf]) -> PolicyStamp {
+    dirs.iter().find_map(|dir| {
+        let path = dir.join(ENTERPRISE_POLICY_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                let stamp = meta.modified().ok().map(|at| (at, meta.len()));
+                Some((path, stamp))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some((path, None)),
+        }
+    })
+}
+
+/// Lays the admin-locked fields of `locked` over `base`. Objects merge key by
+/// key, so locking one field leaves its neighbours to the user; any other value
+/// replaces the user's.
+pub(crate) fn merge_json_overlay(
+    base: &mut serde_json::Map<String, serde_json::Value>,
+    locked: &serde_json::Map<String, serde_json::Value>,
+) {
+    use serde_json::Value::Object;
+    for (key, value) in locked {
+        match (base.get_mut(key), value) {
+            (Some(Object(base)), Object(locked)) => merge_json_overlay(base, locked),
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// The reverse of [`merge_json_overlay`], for a save: puts what `saved` holds
+/// for each locked field back into `next`, so a policy's values are not written
+/// into the user's own file, where they would outlast the policy.
+pub(crate) fn keep_saved_fields(
+    next: &mut serde_json::Map<String, serde_json::Value>,
+    saved: &serde_json::Map<String, serde_json::Value>,
+    locked: &serde_json::Map<String, serde_json::Value>,
+) {
+    use serde_json::Value::Object;
+    let empty = serde_json::Map::new();
+    for (key, value) in locked {
+        // A block left out of either side is one at its defaults.
+        let saved_block = match saved.get(key) {
+            Some(Object(block)) => Some(block),
+            None => Some(&empty),
+            Some(_) => None,
+        };
+        if let (Object(locked), Some(saved_block)) = (value, saved_block) {
+            let block = next
+                .entry(key.clone())
+                .or_insert_with(|| Object(serde_json::Map::new()));
+            if let Object(block) = block {
+                keep_saved_fields(block, saved_block, locked);
+                if block.is_empty() && !saved.contains_key(key) {
+                    next.remove(key);
+                }
+                continue;
+            }
+        }
+        match saved.get(key) {
+            Some(kept) => next.insert(key.clone(), kept.clone()),
+            None => next.remove(key),
+        };
+    }
+}
+
+/// A managed directory for the current test thread, in place of the machine's,
+/// which only an administrator can write.
+#[cfg(test)]
+pub(crate) mod test_managed {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn dir() -> Option<PathBuf> {
+        DIR.with_borrow(Clone::clone)
+    }
+
+    /// Puts the machine's own directory back when dropped.
+    pub(crate) struct Managed;
+
+    impl Managed {
+        pub(crate) fn at(dir: &Path) -> Self {
+            DIR.set(Some(dir.to_path_buf()));
+            Self
+        }
+    }
+
+    impl Drop for Managed {
+        fn drop(&mut self) {
+            DIR.set(None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn object(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn a_locked_field_leaves_its_neighbours_and_a_save_puts_the_users_value_back() {
+        let saved = object(json!({
+            "devmap": { "binary": "/opt/devmap", "disabled": false },
+            "list": [1, 2]
+        }));
+        let locked = object(json!({
+            "devmap": { "disabled": true },
+            "list": [3],
+            "left_out": { "switch": true },
+            "scalar": "x"
+        }));
+        let mut in_force = saved.clone();
+        merge_json_overlay(&mut in_force, &locked);
+        assert_eq!(
+            in_force,
+            object(json!({
+                "devmap": { "binary": "/opt/devmap", "disabled": true },
+                "list": [3],
+                "left_out": { "switch": true },
+                "scalar": "x"
+            }))
+        );
+
+        let mut next = in_force;
+        keep_saved_fields(&mut next, &saved, &locked);
+        assert_eq!(next, saved);
+
+        // The user's own change beside a locked field is kept, also in a block
+        // the file did not have.
+        let mut next = object(json!({
+            "devmap": { "binary": "/new/devmap", "disabled": true },
+            "list": [3],
+            "left_out": { "switch": true, "mine": 1 }
+        }));
+        keep_saved_fields(&mut next, &saved, &locked);
+        assert_eq!(
+            next,
+            object(json!({
+                "devmap": { "binary": "/new/devmap", "disabled": false },
+                "list": [1, 2],
+                "left_out": { "mine": 1 }
+            }))
+        );
+    }
+
+    #[test]
+    fn the_stamp_follows_the_policy_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dirs = [dir.path().join("none"), dir.path().to_path_buf()];
+        assert_eq!(policy_stamp_in_dirs(&dirs), None);
+        let path = dir.path().join(ENTERPRISE_POLICY_FILE);
+        std::fs::write(&path, "{}").unwrap();
+        let first = policy_stamp_in_dirs(&dirs);
+        assert!(first.is_some());
+        std::fs::write(&path, "{   }").unwrap();
+        assert_ne!(policy_stamp_in_dirs(&dirs), first);
+    }
 
     #[test]
     fn absent_policy_returns_absent() {

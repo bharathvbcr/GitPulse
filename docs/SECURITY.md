@@ -951,6 +951,15 @@ flowchart TD
   open-source payload send the broker nothing. When policy disables updates, or the
   policy file fails validation, nothing is sent on any channel. The daily check
   above and `wl update` never send the token.
+- An administrator's `policy.json` is read from `/Library/Application Support/Waylode/managed`
+  on macOS, `/etc/waylode` on Linux and `Waylode\managed` in the machine's `ProgramData`
+  folder on Windows. The file, its folder and the folder above must belong to an administrator
+  and be writable by no one else. On Windows a new folder in `ProgramData` normally lets every
+  user add files: turn off inheritance on `Waylode` and give `Users` read access only.
+- `locked_tool_config` in that file holds settings in the form `tools.json` has. They are in
+  force over the person's own, and `tools.json` keeps the person's values. While the policy
+  is refused, or a locked value cannot be applied, the settings cannot be read, safe defaults
+  apply, and every MCP tool a family can switch off is refused.
 - Optional-tool setup is a separate, explicitly requested install/update workflow.
 
 ### Stored Keys, Archives, Opened Files and Temporary Directories

@@ -78,7 +78,14 @@ pub(crate) fn managed_enterprise_dirs() -> Vec<PathBuf> {
     {
         vec![PathBuf::from("/etc/waylode")]
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        crate::win_private::sys::program_data_dirs()
+            .into_iter()
+            .map(|dir| dir.join("Waylode").join("managed"))
+            .collect()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Vec::new()
     }
@@ -95,7 +102,12 @@ pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
     Ok(meta.uid() == 0 && (meta.mode() & 0o022) == 0)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
+    crate::win_private::sys::is_admin_owned_non_writable(path)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn is_admin_owned_non_writable(_path: &Path) -> Result<bool, String> {
     Ok(false)
 }

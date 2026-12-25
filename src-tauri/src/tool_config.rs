@@ -2933,8 +2933,16 @@ pub struct ToolConfigView {
 /// by a stale in-memory copy.
 type Stamp = Option<(std::time::SystemTime, u64)>;
 
-fn cache() -> &'static Mutex<Option<(PathBuf, Stamp, ToolConfig)>> {
-    static CACHE: OnceLock<Mutex<Option<(PathBuf, Stamp, ToolConfig)>>> = OnceLock::new();
+/// The config in force, with the file and the managed policy it was read from.
+type Cached = (
+    PathBuf,
+    Stamp,
+    crate::enterprise_policy::PolicyStamp,
+    ToolConfig,
+);
+
+fn cache() -> &'static Mutex<Option<Cached>> {
+    static CACHE: OnceLock<Mutex<Option<Cached>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
@@ -4391,8 +4399,62 @@ fn read_disk(path: &Path) -> Result<ToolConfig, String> {
     parse_config(&text)
 }
 
+/// The settings an administrator locked in the managed `policy.json`; empty
+/// without one. A policy that was refused is an error, not "nothing locked".
+fn enterprise_locks() -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    use crate::enterprise_policy::{load_enterprise_policy, PolicyLoadOutcome};
+    match load_enterprise_policy() {
+        PolicyLoadOutcome::Absent => Ok(serde_json::Map::new()),
+        PolicyLoadOutcome::Loaded { policy, .. } => {
+            let mut locked = policy.locked_tool_config.unwrap_or_default();
+            // The file's own format number, not a setting.
+            locked.remove("version");
+            Ok(locked)
+        }
+        PolicyLoadOutcome::Rejected { path, reason } => Err(format!(
+            "the enterprise policy {} was refused, so the settings it locks are not known: {reason}",
+            path.display()
+        )),
+    }
+}
+
+/// `cfg` with the administrator's locked settings laid over it.
+fn with_enterprise_locks(cfg: ToolConfig) -> Result<ToolConfig, String> {
+    let locked = enterprise_locks()?;
+    if locked.is_empty() {
+        return Ok(cfg);
+    }
+    edit_as_json(&cfg, |fields| {
+        crate::enterprise_policy::merge_json_overlay(fields, &locked);
+    })
+    .map_err(|e| format!("the enterprise policy's locked_tool_config cannot be applied: {e}"))
+}
+
+fn edit_as_json(
+    cfg: &ToolConfig,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Result<ToolConfig, String> {
+    let mut value = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
+    if let Some(fields) = value.as_object_mut() {
+        edit(fields);
+    }
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+/// [`read_disk`], with the administrator's locked settings in force.
+fn read_in_force(path: &Path) -> Result<ToolConfig, String> {
+    read_disk(path).and_then(with_enterprise_locks)
+}
+
+/// [`load`], with a `tools.json` that cannot be read counting as the defaults,
+/// still under the administrator's locks; it is an error only when those
+/// cannot be applied.
+fn load_over_defaults() -> Result<ToolConfig, String> {
+    load().or_else(|_| with_enterprise_locks(ToolConfig::default()))
+}
+
 pub fn load_or_default() -> ToolConfig {
-    load().unwrap_or_default()
+    load_over_defaults().unwrap_or_default()
 }
 
 /// A tool family a person can switch off in the `mcp` block of `tools.json`.
@@ -4653,11 +4715,30 @@ fn refusal_message(what: &str, name: &str, family: McpFamily) -> String {
 /// Why an MCP tool call is refused because a family it needs is turned off in
 /// the `mcp` block of `tools.json`, or `None` when the call may proceed. A
 /// config that cannot be read counts as the defaults: the families that start
-/// on stay on, and one that starts off (`awake`) stays refused.
+/// on stay on, and one that starts off (`awake`) stays refused. While an
+/// enterprise policy cannot be applied, every gated tool is refused.
 pub fn mcp_tool_refusal(tool_name: &str) -> Option<String> {
     let gate = mcp_tool_gate(tool_name)?;
-    let family = mcp_gate_refusal(gate, &load_or_default().mcp)?;
-    Some(refusal_message("tool", tool_name, family))
+    match load_over_defaults() {
+        Ok(cfg) => mcp_gate_refusal(gate, &cfg.mcp)
+            .map(|family| refusal_message("tool", tool_name, family)),
+        Err(why) => policy_refusal("tool", tool_name, gate, &why),
+    }
+}
+
+/// The refusal while an enterprise policy cannot be applied: any family may be
+/// one it turns off. `None` for what no family gates.
+fn policy_refusal(what: &str, name: &str, gate: McpGate, why: &str) -> Option<String> {
+    let all_off = McpFamilySettings {
+        devmap: false,
+        tasks: false,
+        terminal: false,
+        worktrees: false,
+        insights: false,
+        browser: false,
+        awake: false,
+    };
+    mcp_gate_refusal(gate, &all_off).map(|_| format!("MCP {what} '{name}' is turned off: {why}"))
 }
 
 /// Whether the person has the worktree tools on, for a command Waylode vouches
@@ -4671,18 +4752,21 @@ pub(crate) fn worktree_tools_on() -> Result<bool, String> {
         Ok(_) if !path.is_file() => return Err(format!("{} is not a file", path.display())),
         Ok(_) => read_disk(&path)?,
     };
-    Ok(McpFamily::Worktrees.allowed(&config.mcp))
+    Ok(McpFamily::Worktrees.allowed(&with_enterprise_locks(config)?.mcp))
 }
 
 /// Whether completion may list the repository's worktree paths: that listing is
 /// the worktrees family's data, so it is withheld while the family is off.
 pub fn mcp_worktree_listing_allowed() -> bool {
-    McpFamily::Worktrees.allowed(&load_or_default().mcp)
+    load_over_defaults().is_ok_and(|cfg| McpFamily::Worktrees.allowed(&cfg.mcp))
 }
 
 /// [`mcp_tool_refusal`] for reading a resource facet.
 pub fn mcp_resource_refusal(facet: &str) -> Option<String> {
-    mcp_resource_refusal_with(facet, &load_or_default().mcp)
+    match load_over_defaults() {
+        Ok(cfg) => mcp_resource_refusal_with(facet, &cfg.mcp),
+        Err(why) => policy_refusal("resource", facet, mcp_resource_gate(facet)?, &why),
+    }
 }
 
 fn mcp_resource_refusal_with(facet: &str, mcp: &McpFamilySettings) -> Option<String> {
@@ -4699,27 +4783,31 @@ pub fn save_desktop_chrome_boot(show_status_icon: bool, hide_dock_when_closed: b
     });
 }
 
-/// Load the config from disk (or default). Does not refuse on missing file.
+/// Load the config from disk (or default), with the settings an administrator
+/// locked in the managed `policy.json` in force. Does not refuse on missing
+/// file, but does on a policy that cannot be applied.
 ///
-/// The in-process copy is reused only while the file still has the stamp it
-/// was read at; any outside change is picked up.
+/// The in-process copy is reused only while both files still have the stamps
+/// they were read at; any outside change is picked up.
 pub fn load() -> Result<ToolConfig, String> {
     let path = config_path()?;
     let stamp = stamp_of(&path);
+    let policy_stamp = crate::enterprise_policy::managed_policy_stamp();
     {
         let guard = cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((cached_path, cached_stamp, cfg)) = guard.as_ref() {
-            if *cached_path == path && *cached_stamp == stamp {
+        if let Some((cached_path, cached_stamp, cached_policy, cfg)) = guard.as_ref() {
+            if *cached_path == path && *cached_stamp == stamp && *cached_policy == policy_stamp {
                 return Ok(cfg.clone());
             }
         }
     }
-    let cfg = read_disk(&path)?;
+    let cfg = read_in_force(&path)?;
     *cache()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((path, stamp, cfg.clone()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((path, stamp, policy_stamp, cfg.clone()));
     Ok(cfg)
 }
 
@@ -5048,10 +5136,15 @@ fn write_locked(path: &Path, config: &ToolConfig) -> Result<ToolConfig, String> 
         .map_err(|e| format!("failed to serialise tools.json: {e}"))?;
     devmap_query::write_atomic(path, body.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    let policy_stamp = crate::enterprise_policy::managed_policy_stamp();
+    // The file holds the user's own values; what is in force may differ. When
+    // that cannot be worked out, the next `load` says why.
     *cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((path.to_path_buf(), stamp_of(path), to_write.clone()));
+        with_enterprise_locks(to_write.clone())
+            .ok()
+            .map(|in_force| (path.to_path_buf(), stamp_of(path), policy_stamp, in_force));
     crate::tool_capability::invalidate_all();
     Ok(to_write)
 }
@@ -5082,7 +5175,8 @@ pub fn save(config: &ToolConfig) -> Result<PathBuf, String> {
 }
 
 /// [`save`], after `prepare` has adjusted the copy to write from what is on
-/// disk at that moment.
+/// disk at that moment. `config` usually started as what [`load`] returned, so
+/// the fields an administrator locked keep what the file already has.
 fn save_with(
     config: &ToolConfig,
     prepare: impl FnOnce(&Path, &mut ToolConfig),
@@ -5098,6 +5192,15 @@ fn save_with(
     let _cross_process = FileLock::acquire(&path)?;
     let mut next = config.clone();
     prepare(&path, &mut next);
+    let locked = enterprise_locks()?;
+    if !locked.is_empty() {
+        let saved = serde_json::to_value(read_disk(&path)?).map_err(|e| e.to_string())?;
+        if let Some(saved) = saved.as_object() {
+            next = edit_as_json(&next, |fields| {
+                crate::enterprise_policy::keep_saved_fields(fields, saved, &locked);
+            })?;
+        }
+    }
     write_locked(&path, &next)?;
     Ok(path)
 }
@@ -5639,7 +5742,7 @@ pub fn shared_checkout_guard() -> SharedCheckoutGuardMode {
 
 /// [`shared_checkout_guard`] read from `tools.json` in `dir`.
 pub fn shared_checkout_guard_in(dir: &Path) -> SharedCheckoutGuardMode {
-    read_disk(&dir.join("tools.json"))
+    read_in_force(&dir.join("tools.json"))
         .map(|cfg| cfg.shared_checkout_guard)
         .unwrap_or_default()
 }
@@ -5662,7 +5765,7 @@ pub fn cross_worktree_claim_guard() -> SharedCheckoutGuardMode {
 
 /// [`cross_worktree_claim_guard`] read from `tools.json` in `dir`.
 pub fn cross_worktree_claim_guard_in(dir: &Path) -> SharedCheckoutGuardMode {
-    read_disk(&dir.join("tools.json"))
+    read_in_force(&dir.join("tools.json"))
         .map(|cfg| cfg.cross_worktree_claim_guard)
         .unwrap_or_default()
 }
@@ -5755,9 +5858,12 @@ pub fn compiler_cache_enabled() -> bool {
 /// is the default, on; one that cannot be read as settings is "off".
 pub fn compiler_cache_enabled_at(path: &std::path::Path) -> bool {
     match std::fs::read_to_string(path) {
-        Ok(text) => parse_config(&text).is_ok_and(|settings| !settings.compiler_cache_off),
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        Ok(text) => parse_config(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ToolConfig::default()),
+        Err(error) => Err(error.to_string()),
     }
+    .and_then(with_enterprise_locks)
+    .is_ok_and(|settings| !settings.compiler_cache_off)
 }
 
 /// Stores the compiler cache switch.
@@ -5786,7 +5892,7 @@ pub fn turn_checkpoint_settings() -> TurnCheckpointSettings {
 /// [`turn_checkpoint_settings`] read from `tools.json` in `dir`, for callers
 /// that already hold the profile directory (the hooks) and tests.
 pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
-    read_disk(&dir.join("tools.json"))
+    read_in_force(&dir.join("tools.json"))
         .map(|cfg| cfg.turn_checkpoints)
         .unwrap_or_default()
 }
@@ -5890,7 +5996,7 @@ pub fn awake_settings() -> crate::desktop::awake::model::AwakeConfig {
 
 /// [`awake_settings`] read from `tools.json` in `dir`, for tests and hooks.
 pub fn awake_settings_in(dir: &Path) -> crate::desktop::awake::model::AwakeConfig {
-    read_disk(&dir.join("tools.json"))
+    read_in_force(&dir.join("tools.json"))
         .map(|cfg| cfg.awake)
         .unwrap_or_default()
 }
@@ -5914,7 +6020,7 @@ pub fn manvi_steward_settings() -> ManviStewardSettings {
 
 /// [`manvi_steward_settings`] read from `tools.json` in `dir`, for hooks and tests.
 pub fn manvi_steward_settings_in(dir: &Path) -> ManviStewardSettings {
-    read_disk(&dir.join("tools.json"))
+    read_in_force(&dir.join("tools.json"))
         .map(|cfg| cfg.manvi_steward)
         .unwrap_or_default()
 }
@@ -10682,6 +10788,10 @@ mod model_setting_tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "tool_config_enterprise_policy_tests.rs"]
+mod enterprise_policy_tests;
 
 #[cfg(test)]
 #[path = "tool_config_turn_checkpoint_tests.rs"]
