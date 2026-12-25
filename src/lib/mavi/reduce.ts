@@ -27,6 +27,7 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  PlanStep,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -55,6 +56,7 @@ export function emptyThread(): ThreadState {
     turnStartedAt: null,
     costUsd: 0,
     backgroundTasks: [],
+    plan: [],
     lineAt: null,
     turnFiles: {},
     stderr: [],
@@ -161,8 +163,9 @@ export function continueInNewSession(state: ThreadState): void {
   s.summary = null;
   state.lastSeq = 0;
   state.ended = null;
-  // The old process's background tasks went with it.
+  // The old process's background tasks and plan went with it.
   state.backgroundTasks = [];
+  state.plan = [];
 }
 
 function find<T extends TimelineItem["kind"]>(
@@ -220,6 +223,58 @@ function backgroundTasks(state: ThreadState, raw: unknown): BackgroundTask[] {
     });
   }
   return out;
+}
+
+function planStatus(value: unknown): PlanStep["status"] {
+  return value === "completed" || value === "in_progress" ? value : "pending";
+}
+
+/** A whole plan as one list: `TodoWrite`'s todos, or an ACP agent's plan entries. */
+function planFrom(raw: unknown): PlanStep[] {
+  const out: PlanStep[] = [];
+  for (const [index, value] of arr(raw).entries()) {
+    const entry = obj(value);
+    const text = str(entry?.content)?.trim();
+    if (!entry || !text) continue;
+    out.push({ id: `step:${index}`, text, activeText: str(entry.activeForm)?.trim() || null, status: planStatus(entry.status) });
+  }
+  return out;
+}
+
+/**
+ * Follows the plan through the call that changed it, once its result says it
+ * did. Claude Code numbers a created task only in the result, and names it by
+ * that number from then on.
+ */
+function onPlanCall(state: ThreadState, tool: ToolItem, text: string, meta: Json | null): void {
+  const { input } = tool;
+  if (tool.name === "TodoWrite") {
+    // A subagent keeps a todo list of its own; the task list is shared.
+    if (!tool.parentId) state.plan = planFrom(input.todos);
+  } else if (tool.name === "TaskCreate") {
+    const id = str(obj(meta?.task)?.id) ?? /^Task #(\S+) created/.exec(text)?.[1];
+    const subject = str(input.subject)?.trim();
+    if (!id || !subject) return;
+    // A first task after everything was done starts a new plan.
+    const kept = state.plan.some((step) => step.status !== "completed") ? state.plan.filter((step) => step.id !== `task:${id}`) : [];
+    state.plan = [...kept, { id: `task:${id}`, text: subject, activeText: str(input.activeForm)?.trim() || null, status: "pending" }];
+  } else if (tool.name === "TaskUpdate") {
+    const id = `task:${str(input.taskId) ?? num(input.taskId) ?? ""}`;
+    if (input.status === "deleted") {
+      state.plan = state.plan.filter((step) => step.id !== id);
+      return;
+    }
+    state.plan = state.plan.map((step) =>
+      step.id !== id
+        ? step
+        : {
+            id,
+            text: str(input.subject)?.trim() || step.text,
+            activeText: str(input.activeForm)?.trim() || step.activeText,
+            status: input.status === undefined ? step.status : planStatus(input.status),
+          },
+    );
+  }
 }
 
 function resultText(content: unknown): string {
@@ -447,6 +502,7 @@ function onUser(state: ThreadState, line: Json): void {
         if (patch) tool.patch = patch;
         if (str(meta.backgroundTaskId)) tool.background = true;
       }
+      if (!isError) onPlanCall(state, tool, text, meta);
     } else if (block.type === "text") {
       const text = str(block.text) ?? "";
       if (/^\[Request interrupted/.test(text)) {
@@ -731,6 +787,9 @@ function onMavi(state: ThreadState, line: Json): void {
         tone: "info",
         text: "Started the agent again over SSH. A request or turn the drop cut off has to be sent again.",
       });
+      break;
+    case "mavi_acp_plan":
+      state.plan = planFrom(line.entries);
       break;
     case "mavi_codex_diff": {
       // Codex reports a file change as an `Edit` call with no result of its

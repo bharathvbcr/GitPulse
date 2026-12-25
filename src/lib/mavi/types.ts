@@ -284,6 +284,15 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+/** One step of the plan the agent keeps (Claude Code's todo or task list, an ACP agent's plan). */
+export interface PlanStep {
+  readonly id: string;
+  readonly text: string;
+  /** What to call it while it is worked on; null when the agent gave no such wording. */
+  readonly activeText: string | null;
+  readonly status: "pending" | "in_progress" | "completed";
+}
+
 /** A usage limit the agent reported and has not got past yet. */
 export interface UsageLimit {
   /** `rate_limit_info.rateLimitType`: `five_hour`, `seven_day`, …; null when not named. */
@@ -312,6 +321,8 @@ export interface ThreadState {
   costUsd: number;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */
   backgroundTasks: BackgroundTask[];
+  /** The agent's plan, in its order; replaced whole. Empty when it keeps none. */
+  plan: PlanStep[];
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;

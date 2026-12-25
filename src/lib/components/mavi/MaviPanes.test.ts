@@ -115,6 +115,26 @@ describe("a turn that waits", () => {
   });
 });
 
+describe("the agent's plan", () => {
+  it("lists what is next above the composer, and offers the whole list", () => {
+    const thread = emptyThread();
+    const entries = Array.from({ length: 8 }, (_, i) => ({ content: `Step ${i + 1}`, status: i < 2 ? "completed" : i === 2 ? "in_progress" : "pending" }));
+    applyLine(thread, JSON.stringify({ type: "mavi_acp_plan", entries }));
+    maviStore.timelines = { a: thread };
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+    const html = render(MaviView).body;
+    expect(html).toContain("Plan: 2 of 8 steps done");
+    expect(html).not.toContain(">Step 2<");
+    expect(html).toMatch(/aria-label="In progress"[\s\S]*?>Step 3</);
+    expect(html).toContain(">Step 7<");
+    expect(html).not.toContain(">Step 8<");
+    expect(html).toContain("Show all 8 steps");
+    // Nothing runs, so nothing says it does.
+    expect(html).not.toContain('aria-label="Running now"');
+  });
+});
+
 describe("MaviView split panes", () => {
   it("renders one conversation per pane, each with its own thread, and close buttons once split", () => {
     maviStore.panes = [

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { applyLine, emptyThread } from "./reduce";
-import { elapsed, progressHeadline, PROGRESS_ROWS, threadProgress, turnWait } from "./progress";
+import { applyLine, continueInNewSession, emptyThread } from "./reduce";
+import { elapsed, planHeadline, planRows, progressHeadline, PROGRESS_ROWS, threadProgress, turnWait } from "./progress";
 
 const T0 = 1_795_890_000_000;
 
@@ -156,5 +156,63 @@ describe("turnWait", () => {
     applyLine(state, limit({ status: "allowed_warning" }));
     expect(state.usageLimit).toBeNull();
     expect(state.items).toHaveLength(2);
+  });
+});
+
+describe("the agent's plan", () => {
+  function call(state: ReturnType<typeof emptyThread>, name: string, input: Record<string, unknown>, result: Record<string, unknown> = {}, parent: string | null = null) {
+    const id = `t${state.items.length}`;
+    applyLine(state, JSON.stringify({ type: "assistant", parent_tool_use_id: parent, message: { id: `m${id}`, content: [{ type: "tool_use", id, name, input }] } }));
+    const { meta, ...block } = result;
+    applyLine(state, JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: "ok", ...block }] }, ...(meta ? { tool_use_result: meta } : {}) }));
+  }
+  const steps = (state: ReturnType<typeof emptyThread>) => threadProgress(state).plan.map((s) => [s.text, s.status]);
+  const create = (state: ReturnType<typeof emptyThread>, n: number, subject: string) =>
+    call(state, "TaskCreate", { subject, description: "x" }, { content: `Task #${n} created successfully: ${subject}` });
+
+  it("is TodoWrite's latest list, until all of it is done", () => {
+    const state = emptyThread();
+    call(state, "TodoWrite", { todos: [{ content: "Read", status: "completed", activeForm: "Reading" }, { content: "Write", status: "in_progress", activeForm: "Writing" }, { content: "Test", status: "pending" }] });
+    const { plan } = threadProgress(state);
+    expect(plan[1]).toMatchObject({ text: "Write", activeText: "Writing", status: "in_progress" });
+    expect(planHeadline(plan)).toBe("Plan: 1 of 3 steps done");
+    expect(planRows(plan, false).map((s) => s.text)).toEqual(["Write", "Test"]);
+    expect(planRows(plan, true)).toHaveLength(3);
+    // A subagent's list is its own, and a refused write changes nothing.
+    call(state, "TodoWrite", { todos: [{ content: "Sub", status: "pending" }] }, {}, "task-1");
+    call(state, "TodoWrite", { todos: [] }, { is_error: true });
+    expect(steps(state)).toHaveLength(3);
+    call(state, "TodoWrite", { todos: [{ content: "Read", status: "completed" }] });
+    expect(steps(state)).toEqual([]);
+  });
+
+  it("follows tasks by the number their result gave them", () => {
+    const state = emptyThread();
+    create(state, 1, "Read");
+    call(state, "TaskCreate", { subject: "Write" }, { content: "x", meta: { task: { id: "2", subject: "Write" } } });
+    call(state, "TaskCreate", { subject: "Refused" }, { content: "No.", is_error: true });
+    create(state, 3, "Drop me");
+    call(state, "TaskUpdate", { taskId: "1", status: "completed" });
+    call(state, "TaskUpdate", { taskId: "2", status: "in_progress", activeForm: "Writing it" });
+    call(state, "TaskUpdate", { taskId: "2", subject: "Write it" });
+    call(state, "TaskUpdate", { taskId: "3", status: "deleted" });
+    call(state, "TaskUpdate", { taskId: "9", status: "completed" });
+    expect(steps(state)).toEqual([["Read", "completed"], ["Write it", "in_progress"]]);
+    expect(threadProgress(state).plan[1]!.activeText).toBe("Writing it");
+    // All done, then more work: the finished tasks are not part of the new plan.
+    call(state, "TaskUpdate", { taskId: "2", status: "completed" });
+    create(state, 4, "Next");
+    expect(steps(state)).toEqual([["Next", "pending"]]);
+  });
+
+  it("is an ACP agent's plan too, and goes when the agent ends or starts over", () => {
+    const state = emptyThread();
+    const plan = JSON.stringify({ type: "mavi_acp_plan", entries: [{ content: "Look", priority: "high", status: "in_progress" }, { priority: "low" }] });
+    applyLine(state, plan);
+    expect(steps(state)).toEqual([["Look", "in_progress"]]);
+    applyLine(state, JSON.stringify({ type: "mavi_exit", exit: "exited", ok: true }));
+    expect(steps(state)).toEqual([]);
+    continueInNewSession(state);
+    expect(steps(state)).toEqual([]);
   });
 });
