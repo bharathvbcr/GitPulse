@@ -1,6 +1,6 @@
 # Competitor parity
 
-[Documentation index](../README.md) · [Matrix](MATRIX.md) · [Gaps and owners](GAPS.md) · [What changed](CHANGES.md) · [Why Waylode](../WHY_WAYLODE.md)
+[Documentation index](../README.md) · [Matrix](MATRIX.md) · [Gaps and owners](GAPS.md) · [Advantages](ADVANTAGES.md) · [What changed](CHANGES.md) · [Why Waylode](../WHY_WAYLODE.md)
 
 This folder records where Waylode stands against the tools a developer would otherwise use: six Git clients and eight agent workbenches. Its job is to be accurate, including where Waylode is behind. [Why Waylode](../WHY_WAYLODE.md) makes the case for the product; this makes no case.
 
@@ -39,6 +39,7 @@ Waylode's cells come from reading the source and tracing each feature to somethi
 | `MATRIX.md` | No. Run `node scripts/parity-matrix.mjs` |
 | `GAPS.md` | Yes. What Waylode lacks, the loop that owns it, and what done means |
 | `CHANGES.md` | Yes. What each re-check changed |
+| `ADVANTAGES.md` | Yes. What Waylode does that others do not, and the test that guards each promise |
 
 `scripts/parity-matrix.test.ts` runs in the normal test suite. It fails on a claim with no source, a "no" that only means "not found", a performance cell without a run, and a `MATRIX.md` that does not match the data. It does not read the clock or the network, so an old source never fails a pull request.
 

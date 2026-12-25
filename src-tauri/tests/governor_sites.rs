@@ -113,6 +113,27 @@ fn admit_is_asked_only_where_a_launch_starts() {
     );
 }
 
+/// An agent that could answer its own refusal would make the gate advice. The
+/// override has one caller, a command only the app's window can reach, and it
+/// passes the native dialog that page script cannot click.
+#[test]
+fn only_the_native_dialog_can_admit_anyway() {
+    assert_eq!(
+        call_sites(&[
+            "admit_anyway(",
+            "grant_override(",
+            "grant_session_override("
+        ]),
+        ["src/commands/app.rs:cmd_host_load_admit_anyway"],
+        "the launch gate's override gained a caller"
+    );
+    let app = std::fs::read_to_string(crate_dir().join("src/commands/app.rs")).unwrap();
+    assert!(
+        app.contains("crate::sysload::admit_anyway(&crate::desktop::confirm::native)"),
+        "the override no longer asks through the native dialog"
+    );
+}
+
 #[test]
 fn shed_is_read_only_by_the_spawn_gate() {
     assert_eq!(

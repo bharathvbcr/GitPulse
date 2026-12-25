@@ -459,6 +459,26 @@ fn only_a_person_admits_what_pressure_refuses_and_only_for_the_window() {
     assert!(admit_on(Site::PtySpawn, &expired).is_err());
 }
 
+/// The app's "Admit anyway": a No, or a dialog that cannot be drawn, leaves
+/// launches refused, and the question names what is binding.
+#[test]
+fn admit_anyway_changes_nothing_without_a_yes() {
+    let _pressed = crate::sysload::inject_governor(input(Level::Critical));
+    let asked = std::cell::RefCell::new(Vec::new());
+    let answer = admit_anyway(&|title, question| {
+        asked.borrow_mut().push(format!("{title} {question}"));
+        false
+    });
+    assert!(
+        answer.as_ref().is_err_and(|e| e.contains("Not admitted")),
+        "{answer:?}"
+    );
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("critical"), "{asked:?}");
+    assert!(admit(Site::PtySpawn, "/nonexistent").is_err());
+}
+
 #[test]
 fn switching_launch_refusal_off_admits_but_keeps_shedding_and_says_so() {
     let mut governor = Governor::default();

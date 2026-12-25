@@ -1442,6 +1442,38 @@ mod tests {
             .as_array()
             .expect("callers");
         assert_eq!(callers.len(), 3, "{neighbors}");
+        assert!(
+            neighbors["walk_incomplete"].is_string(),
+            "the cut is not disclosed on the whole answer: {neighbors}"
+        );
+    }
+
+    /// An answer about several symbols is only as good as its worst one: a
+    /// caller that reads `available` must not take one unresolved name for
+    /// "nothing calls it".
+    #[test]
+    fn neighbors_says_when_one_of_several_targets_was_not_found() {
+        let (_dir, root) = caller_chain_repo();
+        let about = |targets: Value| {
+            ask(
+                "devmap_neighbors",
+                json!({ "repo_path": root, "targets": targets, "budget": 20000 }),
+            )
+        };
+        assert_eq!(about(json!(["chain_0"]))["available"], true);
+        let mixed = about(json!(["chain_0", "no_such_symbol"]));
+        assert_eq!(mixed["available"], false, "{mixed}");
+        assert!(
+            mixed["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("no_such_symbol")),
+            "{mixed}"
+        );
+        assert_eq!(
+            mixed["items"].as_array().map(Vec::len),
+            Some(2),
+            "the symbol that was found is still answered: {mixed}"
+        );
     }
 
     #[test]
