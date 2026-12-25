@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import { compile } from "svelte/compiler";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
+import { MAX_HIGHLIGHT_CHARS } from "../../diff/highlight";
+import { tokenClass } from "../../files/syntaxHighlight";
 import CodeViewer from "./CodeViewer.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -166,6 +168,32 @@ describe("CodeViewer", () => {
       props: { filePath: "main.go", content: "package main\nfunc main() {}\n", readOnly: true },
     });
     expect(body).toContain("package");
+  });
+
+  it("draws a line past the highlight limit as one plain span and still colours the lines after it", () => {
+    const spansOf = (content: string) =>
+      [...render(CodeViewer, { props: { filePath: "bundle.js", content, readOnly: true } }).body
+        .replace(/<!--.*?-->/g, "")
+        .matchAll(/<span class="(text-[^"]*?) *">([^<]*)<\/span>/g)]
+        .map(([, classes, text]) => ({ classes, text }));
+    // Padded so the whole line, opener included, is exactly `length` characters.
+    const lineOf = (length: number) => "const a=1;".repeat(400).slice(0, length - 3) + " /*";
+    const drawn = (length: number) => spansOf(`const x = 1;\n${lineOf(length)}\nstill inside\n*/ const y = 2;`);
+
+    const long = drawn(MAX_HIGHLIGHT_CHARS + 1);
+    expect(long.filter(({ text }) => text.length > 100)).toEqual([
+      { classes: tokenClass("text"), text: lineOf(MAX_HIGHLIGHT_CHARS + 1) },
+    ]);
+    // The short lines keep their spans, and the comment the long line opened carries on.
+    expect(long.length).toBeLessThan(40);
+    expect(long).toContainEqual({ classes: tokenClass("comment"), text: "still inside" });
+    expect(long.filter(({ text }) => text === "const").map(({ classes }) => classes)).toEqual([
+      tokenClass("keyword"),
+      tokenClass("keyword"),
+    ]);
+
+    // At the limit the line is still coloured.
+    expect(drawn(MAX_HIGHLIGHT_CHARS).length).toBeGreaterThan(500);
   });
 
   it("scrolls long lines and chrome instead of letting them overlap", () => {
