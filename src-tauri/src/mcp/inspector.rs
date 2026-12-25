@@ -959,7 +959,7 @@ mod tests {
             false,
         );
         let error = rec.error.unwrap();
-        assert!(!error.contains("shorttok"), "{error}");
+        assert!(!error.contains("shorttok"));
     }
 
     #[test]

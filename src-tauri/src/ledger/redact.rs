@@ -3798,7 +3798,7 @@ mod seam_tests {
         );
         let out = vendor_text(&format!("+const T = \"{jwe}\";"));
         for part in ["DUMMY_IV1234", "DUMMY_CIPHER", "DUMMY_TAG123"] {
-            assert!(!out.contains(part), "{out}");
+            assert!(!out.contains(part));
         }
     }
 

@@ -563,12 +563,8 @@ fn a_token_in_the_commit_message_blocks_every_commit_path() {
     ] {
         let err = refused.expect_err("blocked");
         assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
-        assert!(
-            err.message().contains("commit message:3"),
-            "{}",
-            err.message()
-        );
-        assert!(!err.message().contains(&token[..10]), "{}", err.message());
+        assert!(err.message().contains("commit message:3"));
+        assert!(!err.message().contains(&token[..10]));
         assert_eq!(head(&dir), before, "nothing was committed");
     }
     GitWriter::commit_with_policy(&path, &message, false, Policy::HumanOverride, false)
@@ -585,8 +581,8 @@ fn a_token_in_a_tag_message_blocks_the_tag() {
     let err =
         GitWriter::create_tag(&path, "v1", None, Some(&message), false, None).expect_err("blocked");
     assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
-    assert!(err.message().contains("tag:v1:1"), "{}", err.message());
-    assert!(!err.message().contains(&token[..10]), "{}", err.message());
+    assert!(err.message().contains("tag:v1:1"));
+    assert!(!err.message().contains(&token[..10]));
     assert!(out(dir.path(), &["tag", "--list"]).is_empty());
 
     GitWriter::create_tag(&path, "v1", None, Some("release"), false, None)

@@ -709,13 +709,10 @@ fn a_secret_in_a_pushed_commit_message_is_refused() {
     let err = GitWriter::push(&pair.path(), None, None, false)
         .expect_err("the message is part of what the push sends");
     assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
-    assert!(
-        err.message()
-            .contains(&format!("{}:commit-message:3", short(&bad))),
-        "{}",
-        err.message()
-    );
-    assert!(!err.message().contains(&token[..10]), "{}", err.message());
+    assert!(err
+        .message()
+        .contains(&format!("{}:commit-message:3", short(&bad))));
+    assert!(!err.message().contains(&token[..10]));
     assert_eq!(pair.remote_main(), remote_before);
 
     // A message the remote already has is not this push's to refuse.
@@ -751,8 +748,8 @@ fn a_secret_in_a_pushed_tag_message_is_refused() {
     let refused = |refs, at: &str| {
         let err = guard(refs).expect_err("the tag message is part of what the push sends");
         assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
-        assert!(err.message().contains(at), "{}", err.message());
-        assert!(!err.message().contains(&token[..10]), "{}", err.message());
+        assert!(err.message().contains(at));
+        assert!(!err.message().contains(&token[..10]));
     };
     git_in(repo, &["tag", "light"]);
     git_in(repo, &["tag", "-a", "clean", "-m", "release\n\nall good"]);
@@ -781,7 +778,7 @@ fn a_tag_of_a_tag_is_read_through_to_the_inner_message() {
     let mut tally = super::Tally::default();
     super::scan_tag_messages(repo, &[("refs/tags/outer".into(), outer)], &mut tally)
         .expect("scans");
-    assert_eq!(tally.hits_total, 1, "{tally:?}");
+    assert_eq!(tally.hits_total, 1);
     assert_eq!(tally.hits[0].path, "tag:outer");
 }
 
@@ -808,7 +805,7 @@ fn a_landing_is_refused_for_a_finding_and_not_for_what_was_not_read() {
     for (source, squash) in [(&secret, false), (&secret, true), (&gone, false)] {
         let err = guard_land(repo, source, &onto, squash).expect_err("the branch adds a key");
         assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
-        assert!(!err.message().contains(&aws_key_id()), "{}", err.message());
+        assert!(!err.message().contains(&aws_key_id()));
     }
     guard_land(repo, &gone, &onto, true).expect("a squash lands the net change only");
     guard_land(repo, &gone, &secret, false).expect("the target already has the key");

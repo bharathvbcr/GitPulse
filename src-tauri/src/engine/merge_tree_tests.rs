@@ -367,11 +367,8 @@ fn prepare_refuses_a_branch_that_adds_a_credential() {
         let crate::engine::merge_tree::IntegrateFailure::Refused { message } = refused else {
             panic!("squash {squash}: {refused:?}");
         };
-        assert!(
-            message.contains("Landing blocked by the secret scan"),
-            "{message}"
-        );
-        assert!(message.contains("aws.env:1"), "{message}");
+        assert!(message.contains("Landing blocked by the secret scan"));
+        assert!(message.contains("aws.env:1"));
         assert!(!message.contains(&key), "the refusal repeats the value");
     }
 }

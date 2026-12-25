@@ -11638,15 +11638,12 @@ mod tests {
             let Err(LandError::Rejected { message }) = &results[index] else {
                 panic!("lane {index} must be refused, got {:?}", results[index]);
             };
-            assert!(
-                message.contains("Landing blocked by the secret scan"),
-                "{message}"
-            );
-            assert!(message.contains(place), "{message}");
+            assert!(message.contains("Landing blocked by the secret scan"));
+            assert!(message.contains(place));
             assert!(!message.contains(&token), "the refusal repeats the value");
         }
-        assert!(results[1].is_ok(), "{:?}", results[1]);
-        assert!(squashed.is_ok(), "{squashed:?}");
+        assert!(results[1].is_ok());
+        assert!(squashed.is_ok());
         assert!(repo.join("clean.txt").exists());
         assert!(repo.join("gone.env").exists());
         assert!(!repo.join("secrets.env").exists());

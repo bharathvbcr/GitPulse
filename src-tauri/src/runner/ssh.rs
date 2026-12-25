@@ -1451,7 +1451,7 @@ mod tests {
         assert!(!tail.contains(token), "a credential must be masked");
         // Masked for the header it is in, not for its own shape.
         let tail = stderr_tail(b"remote: Authorization: Bearer shorttok\nfatal: denied");
-        assert!(!tail.contains("shorttok"), "{tail}");
+        assert!(!tail.contains("shorttok"));
         assert!(tail.ends_with("fatal: denied"), "{tail}");
     }
 

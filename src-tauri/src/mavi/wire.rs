@@ -1646,13 +1646,13 @@ mod tests {
     #[test]
     fn a_log_line_gets_the_contextual_rules_and_code_in_the_timeline_does_not() {
         let out = prepare("hook: Authorization: Bearer shorttok".into());
-        assert!(!out.text.contains("shorttok"), "{}", out.text);
+        assert!(!out.text.contains("shorttok"));
         let error = sanitize_control_error("401 for Authorization: Bearer shorttok").unwrap();
-        assert!(!error.contains("shorttok"), "{error}");
+        assert!(!error.contains("shorttok"));
         let code = "let token = parse(input);";
         let line = json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":code}]}}).to_string();
         let out = prepare(line);
-        assert!(out.text.contains(code), "{}", out.text);
+        assert!(out.text.contains(code));
     }
 
     #[test]
