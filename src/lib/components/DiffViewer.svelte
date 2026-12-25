@@ -390,6 +390,7 @@
     resolveSymbolDefinition,
   } from "../codeintel/inlineNavigation";
   import { requestReveal } from "../files/revealRequests";
+  import { isOriginSelection, symbolNavigationStore, type SymbolJumpOrigin } from "../stores/symbolNavigationStore";
   import { hunkSymbolLabels, type HunkLineRange } from "../diff/symbolGroups";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { previewMarkers } from "../codeintel/previewStore";
@@ -1704,15 +1705,31 @@
   let pendingDiffGdPrefix = false;
   let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
 
+  function shownDiff() {
+    return popoutSelectionFrom($repoStore);
+  }
+
   async function jumpToDiffSymbol(symbolName: string): Promise<void> {
     const repo = $currentRepoPath;
     if (!repo || !symbolName) return;
     const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
+    // Read before the lookup: the reader may scroll on while it runs.
+    const selection = shownDiff();
+    const origin: SymbolJumpOrigin | null = selection && {
+      repoPath: repo,
+      selection,
+      filePath: currentSection?.path ?? currentPath,
+      symbolName,
+      viewMode,
+      unifiedScroll,
+      splitScroll,
+    };
     const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
     if (!resolved) {
       toastStore.info(`No DevMap definition found for "${symbolName}".`);
       return;
     }
+    if (origin) symbolNavigationStore.leave(origin);
     requestReveal(resolved.filePath, resolved.line, 1);
     repoStore.selectFilePath(resolved.filePath);
     repoStore.setActiveTab("code");
@@ -2467,6 +2484,26 @@
       selectedLines = new Set();
       isDragging = false;
       dragAnchor = null;
+    });
+  });
+
+  // A diff opened any other way than its Return control ends that way back.
+  onMount(() => symbolNavigationStore.forget());
+
+  // The return from a jump-to-definition: once the diff it left has landed, put
+  // the reader where they were. Declared after the reset above, which starts
+  // that diff at its top in the same flush. A return the reader has replaced
+  // with another diff is dropped rather than kept for a later visit.
+  const symbolRestore = symbolNavigationStore.restore;
+  $effect(() => {
+    if (!$symbolRestore || pending) return;
+    void viewSelectionKey;
+    untrack(() => {
+      const place = symbolNavigationStore.consumeRestore();
+      if (!place || !isOriginSelection(place, $currentRepoPath, shownDiff())) return;
+      viewMode = place.viewMode;
+      unifiedScroll = place.unifiedScroll;
+      splitScroll = place.splitScroll;
     });
   });
 
