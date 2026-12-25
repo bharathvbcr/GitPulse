@@ -57,7 +57,8 @@ impl EarlierHost {
 
     fn start_on(protocol: u32, dir: &Path, manner: Manner) -> Self {
         let socket = dir.join(crate::terminal::host::socket_name(protocol));
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener =
+            crate::procguard::with_inheritance_lock(|| UnixListener::bind(&socket)).unwrap();
         let gone = Arc::new(AtomicBool::new(false));
         let manner = Arc::new(Mutex::new(manner));
         let asked = Arc::new(AtomicUsize::new(0));
@@ -93,6 +94,11 @@ impl Drop for EarlierHost {
         self.gone.store(true, Ordering::Release);
         let _ = UnixStream::connect(&self.socket);
         let _ = self.thread.take().map(std::thread::JoinHandle::join);
+        // A child another test has forked keeps a copy of the listener until
+        // its exec, and the socket answers until then.
+        crate::test_support::wait_until(std::time::Duration::from_secs(10), || {
+            UnixStream::connect(&self.socket).is_err()
+        });
     }
 }
 
