@@ -6351,6 +6351,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-user-notifications",
  "portable-pty",
+ "pulldown-cmark",
  "rayon",
  "regex",
  "reqwest",
