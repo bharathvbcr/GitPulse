@@ -103,6 +103,15 @@ impl PrState {
             Self::Merged => "MERGED",
         }
     }
+
+    /// `gh pr list --state` value.
+    fn gh_state(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Merged => "merged",
+        }
+    }
 }
 
 /// One cursor-addressed page of pull requests returned by `cmd_github_pr_page`.
@@ -115,6 +124,14 @@ pub struct PullRequestPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_count: Option<u64>,
     pub state: PrState,
+}
+
+/// Pull requests GitHub found for a search (`cmd_github_pr_search`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestSearch {
+    pub pull_requests: Vec<PullRequestInfo>,
+    /// More matched than were read, so the list must not read as complete.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1493,6 +1510,82 @@ pub fn list_pull_requests_for_repo(
         "open" | "closed" | "merged" | "all" => state,
         _ => return Err("state must be one of: open, closed, merged, all".into()),
     };
+    list_pull_requests_matching(repo_path, valid_state, None, limit)
+}
+
+/// Longest pull request search accepted. GitHub's own limit is 256 characters.
+const MAX_PR_SEARCH_CHARS: usize = 256;
+
+/// Judges what a person typed as a search before it reaches `gh`. GitHub reads
+/// the qualifiers in it (`author:`, `label:`, `review-requested:@me`, ...).
+fn validate_pr_search(search: &str) -> Result<&str, String> {
+    let search = search.trim();
+    if search.is_empty() {
+        return Err("The search is empty".into());
+    }
+    if search.chars().count() > MAX_PR_SEARCH_CHARS {
+        return Err(format!(
+            "The search is longer than {MAX_PR_SEARCH_CHARS} characters"
+        ));
+    }
+    if search
+        .chars()
+        .any(|c| is_unsafe_gh_control_or_bidi(c, false))
+    {
+        return Err("The search contains hidden or control characters".into());
+    }
+    if names_search_scope(search) {
+        return Err(
+            "The search already looks in this repository only; leave out repo:, org: and user:"
+                .into(),
+        );
+    }
+    Ok(search)
+}
+
+/// Whether `search` names a repository or an owner. GitHub adds that scope to
+/// the one `gh` sends, and a row from another repository would be opened and
+/// merged by its number in this one. A leading `-` only narrows, so it is fine.
+fn names_search_scope(search: &str) -> bool {
+    search
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .map(|word| word.trim_start_matches('"').to_ascii_lowercase())
+        .any(|word| {
+            ["repo:", "org:", "user:"]
+                .iter()
+                .any(|scope| word.len() > scope.len() && word.starts_with(scope))
+        })
+}
+
+/// Asks GitHub for the pull requests of `state` that match `search`, so one no
+/// loaded page holds can be found. One bounded, read-only `gh` call, made only
+/// when a person asks.
+pub fn search_pull_requests(
+    repo_path: &str,
+    state: PrState,
+    search: &str,
+) -> Result<PullRequestSearch, CommandError> {
+    let search = validate_pr_search(search)?;
+    // gh counts a merged pull request as closed; the Closed listing does not.
+    let query = match state {
+        PrState::Closed => format!("{search} is:unmerged"),
+        PrState::Open | PrState::Merged => search.to_string(),
+    };
+    let (pull_requests, truncated) =
+        list_pull_requests_matching(repo_path, state.gh_state(), Some(&query), PR_DISPLAY_LIMIT)?;
+    Ok(PullRequestSearch {
+        pull_requests,
+        truncated,
+    })
+}
+
+/// The one `gh pr list` call: a listing, or with `search` what GitHub finds.
+fn list_pull_requests_matching(
+    repo_path: &str,
+    state: &str,
+    search: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
     let clamped = limit.clamp(1, PR_DISPLAY_LIMIT);
     let repo = validate_repo(repo_path)?;
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
@@ -1503,20 +1596,34 @@ pub fn list_pull_requests_for_repo(
     let fetch_limit = (clamped + 1).to_string();
     let stdout = run_gh(
         &remote,
-        &[
-            "pr",
-            "list",
-            "--state",
-            valid_state,
-            "--limit",
-            &fetch_limit,
-            "--json",
-            "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
-        ],
+        &pr_list_leading_args(state, search, &fetch_limit),
         Duration::from_secs(45),
         Some(&repo),
     )?;
     parse_pr_list(&stdout, clamped).map_err(CommandError::from)
+}
+
+/// The `gh pr list` arguments. `search` is one argument whatever it holds, so
+/// nothing in it can become a flag.
+fn pr_list_leading_args<'a>(
+    state: &'a str,
+    search: Option<&'a str>,
+    fetch_limit: &'a str,
+) -> Vec<&'a str> {
+    let mut args = vec![
+        "pr",
+        "list",
+        "--state",
+        state,
+        "--limit",
+        fetch_limit,
+        "--json",
+        "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+    ];
+    if let Some(search) = search {
+        args.extend(["--search", search]);
+    }
+    args
 }
 
 /// Bounds a requested PR page size to `1..=PR_PAGE_MAX_SIZE`, defaulting to
@@ -10244,6 +10351,57 @@ mod tests {
             })),
             "failure"
         );
+    }
+
+    #[test]
+    fn a_pull_request_search_is_one_bounded_argument() {
+        let search = "crash --repo other/repo author:alice";
+        let args = pr_list_leading_args("merged", Some(search), "51");
+        assert_eq!(
+            args[..7],
+            ["pr", "list", "--state", "merged", "--limit", "51", "--json"]
+        );
+        assert_eq!(args[8..], ["--search", search]);
+        // The plain listing sends no search at all.
+        assert_eq!(pr_list_leading_args("open", None, "51").len(), 8);
+        for (state, word) in [
+            (PrState::Open, "open"),
+            (PrState::Closed, "closed"),
+            (PrState::Merged, "merged"),
+        ] {
+            assert_eq!(state.gh_state(), word);
+        }
+    }
+
+    #[test]
+    fn a_pull_request_search_is_judged_before_gh_runs() {
+        assert_eq!(
+            validate_pr_search("  author:@me label:\"good first issue\" ").unwrap(),
+            "author:@me label:\"good first issue\""
+        );
+        let longest = "é".repeat(MAX_PR_SEARCH_CHARS);
+        assert!(validate_pr_search(&longest).is_ok());
+        assert!(validate_pr_search(&format!("{longest}x")).is_err());
+        for bad in ["", "   ", "a\nb", "a\0b", "a\u{202E}b"] {
+            assert!(validate_pr_search(bad).is_err());
+            assert!(search_pull_requests("/nope", PrState::Open, bad).is_err());
+        }
+        // Another repository's pull request would be acted on by number in this one.
+        for scoped in [
+            "repo:other/app crash",
+            "crash REPO:\"other/app\"",
+            "(org:other OR user:ada) crash",
+        ] {
+            let refusal = validate_pr_search(scoped).unwrap_err();
+            assert!(refusal.contains("this repository only"), "{scoped}");
+        }
+        for fine in [
+            "-repo:other/app x",
+            "user-review-requested:@me",
+            "fix user: login",
+        ] {
+            assert_eq!(validate_pr_search(fine), Ok(fine));
+        }
     }
 
     #[test]

@@ -13,6 +13,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Search pull requests on GitHub.** The pull request filter in Work → Remote only
+  matched the rows already loaded. **Search GitHub**, or Enter, now asks GitHub for
+  up to 50 matches in the chosen state, with its qualifiers: `author:`, `label:`,
+  `review-requested:@me`, `is:merged` and the others.
 - **An imported GitHub issue brings its description.** A task made from an issue held
   only its title, link, labels and dates. It now holds the issue's own text too, up
   to 16 KB, inside a code fence and named as untrusted, because anyone can file an

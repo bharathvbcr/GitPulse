@@ -144,6 +144,31 @@ export function parseDirectPrNumber(query: string): number | null {
 }
 
 /**
+ * What a query asks GitHub: which state to look in, and the search itself.
+ *
+ * GitHub reads the qualifiers (`author:`, `label:`, `review-requested:@me`, ...).
+ * Only `is:open`, `is:closed`, `is:merged` and their `state:` spelling are taken
+ * out, because the state picker owns that choice and two answers would find
+ * nothing. The last one written wins; quoted text is left alone.
+ */
+export function prSearchRequest(query: string, picked: PrState): { state: PrState; search: string } {
+  let state = picked;
+  const search = query
+    .split('"')
+    .map((part, index) =>
+      index % 2 === 1
+        ? part
+        : part.replace(/(^|\s)(?:is|state):(open|closed|merged)(?=\s|$)/gi, (_match, before: string, named: string) => {
+            state = named.toLowerCase() as PrState;
+            return before;
+          }),
+    )
+    .join('"')
+    .trim();
+  return { state, search };
+}
+
+/**
  * Appends a newly fetched page of pull requests onto the already-loaded slice,
  * deduplicating by `pr.number` while preserving order.
  */

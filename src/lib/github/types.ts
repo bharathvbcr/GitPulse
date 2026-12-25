@@ -740,6 +740,13 @@ export interface PullRequestPage {
   state: PrState;
 }
 
+/** Mirrors `PullRequestSearch` in src-tauri/src/github/mod.rs (`cmd_github_pr_search`). */
+export interface PullRequestSearch {
+  pull_requests: PullRequestInfo[];
+  /** More matched than were read. */
+  truncated: boolean;
+}
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | {

@@ -249,6 +249,7 @@
     "allow-cmd-github-pr-files",
     "allow-cmd-github-pr-order",
     "allow-cmd-github-pr-page",
+    "allow-cmd-github-pr-search",
     "allow-cmd-github-pr-plan-dry-run",
     "allow-cmd-github-pr-preflight",
     "allow-cmd-github-pr-sync-refs",

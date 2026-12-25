@@ -498,7 +498,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 581 with cmd_set_upstream (which remote branch a local branch tracks).
     // 583 with cmd_push_tag and cmd_delete_remote_tag.
     // 584 with cmd_github_issue_texts (the text of issues added to the task board).
-      expect(found.size).toBe(584);
+    // 585 with cmd_github_pr_search (pull requests GitHub finds for a search).
+      expect(found.size).toBe(585);
     expect(found.has("cmd_init_repo")).toBe(true);
     expect(found.has("cmd_cancel_clone")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);

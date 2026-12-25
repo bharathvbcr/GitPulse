@@ -203,6 +203,10 @@
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
           additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
         }),
+        cmd_github_pr_search: (a) => ({
+          pull_requests: a.search === "nothing" ? [] : [pr(31, { state: a.prState.toUpperCase(), title: "Found by its description" })],
+          truncated: false,
+        }),
         cmd_github_pr_page: (a) => {
           if (a.prState === "open" && a.cursor === "cursor-open-1") {
             return {
@@ -594,6 +598,27 @@
           await settle();
           check("switching back to Open restores open pull requests", () =>
             !!section("Open pull requests") && prCards() === 5);
+
+          // ---- search on GitHub ---------------------------------------------
+          await input(prInput, "is:merged author:ada");
+          button("Search GitHub").click();
+          await until(() => text().includes("Found by its description"));
+          await settle();
+          check("a search asks GitHub in the state it names and shows what GitHub found", () =>
+            lastArgs("cmd_github_pr_search")?.prState === "merged" &&
+            lastArgs("cmd_github_pr_search")?.search === "author:ada" &&
+            text().includes("GitHub found 1 merged pull request.") && prCards() === 1 && !button("Search GitHub"));
+          await input(prInput, "nothing");
+          check("editing the search goes back to the loaded pull requests", () => !text().includes("Found by its description"));
+          button("Search GitHub").click();
+          await until(() => text().includes("No merged pull request on GitHub matches this search"));
+          button("Clear search").click();
+          await settle();
+          check("Clear search brings the merged listing back", () => text().includes("Merged lookup fix"));
+          stateSelect.value = "open";
+          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          await until(() => !!section("Open pull requests") && text().includes("PR 1"));
+          await settle();
           await input($('input[aria-label="Filter issues"]', stage), "zzz");
           check("an issue filter matching nothing says so instead of 'No open issues'", () =>
             text().includes("No issue matches this filter") && !text().includes("No open issues"));

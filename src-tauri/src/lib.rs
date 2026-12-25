@@ -1152,6 +1152,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_pr_view,
             cmd_github_issue_texts,
             cmd_github_pr_page,
+            cmd_github_pr_search,
             cmd_github_pr_diff,
             cmd_github_pr_files,
             cmd_github_pr_file_diff,

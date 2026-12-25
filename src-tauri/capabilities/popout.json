@@ -203,6 +203,7 @@
     "allow-cmd-github-pr-file-diff",
     "allow-cmd-github-pr-files",
     "allow-cmd-github-pr-page",
+    "allow-cmd-github-pr-search",
     "allow-cmd-github-pr-threads",
     "allow-cmd-github-pr-viewed-files",
     "allow-cmd-github-pr-timeline",

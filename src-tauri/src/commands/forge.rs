@@ -229,6 +229,17 @@ pub async fn cmd_github_pr_page(
     .await
 }
 
+/// Asks GitHub for the pull requests in `pr_state` that match `search`, when a
+/// person submits one. Read-only and ungated, like [`cmd_github_pr_page`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_search(
+    repo_path: String,
+    pr_state: crate::github::PrState,
+    search: String,
+) -> Result<crate::github::PullRequestSearch, IpcError> {
+    off_thread(move || crate::github::search_pull_requests(&repo_path, pr_state, &search)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_github_pr_diff(
     repo_path: String,
