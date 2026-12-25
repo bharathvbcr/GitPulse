@@ -366,3 +366,22 @@ describe("DiagnosticsModal log files section", () => {
     expect(source).toMatch(/logsOpen = false;\s+logFiles = null;/);
   });
 });
+
+describe("DiagnosticsModal copies", () => {
+  /** The source of one `async function`, up to the next function. */
+  function body(name: string): string {
+    const start = source.indexOf(`async function ${name}(`);
+    expect(start, name).toBeGreaterThan(-1);
+    const length = source.slice(start + 1).search(/\n {2}(?:async )?function /);
+    return source.slice(start, start + 1 + length);
+  }
+
+  it.each(["copySelected", "copyGroup", "copyReport", "copyRecentLog"])(
+    "%s writes the home folder as ~ before it reaches the clipboard",
+    (name) => {
+      const copies = body(name).match(/copyText\([\s\S]*?\);/g) ?? [];
+      expect(copies).toHaveLength(1);
+      expect(copies[0]).toMatch(/^copyText\(scrubHomeDir\(.+, logFiles\?\.home_dir \?\? ""\)\);$/);
+    },
+  );
+});

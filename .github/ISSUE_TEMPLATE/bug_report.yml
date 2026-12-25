@@ -1,5 +1,5 @@
 name: Bug Report
-description: Something in GitPulse behaves incorrectly.
+description: Something in Waylode behaves incorrectly.
 title: "bug: "
 labels: ["bug", "needs-triage"]
 body:
@@ -29,7 +29,7 @@ body:
     attributes:
       label: Steps to reproduce
       description: |
-        Numbered steps, starting from a freshly launched GitPulse. A bug we cannot
+        Numbered steps, starting from a freshly launched Waylode. A bug we cannot
         reproduce is a bug we cannot fix — please be specific about the repository
         state (branch count, merge shape, uncommitted changes) if it matters.
       placeholder: |
@@ -55,6 +55,7 @@ body:
         - Worktrees
         - Terminal
         - GitHub panel
+        - Mavi
         - MANVI harness
         - Settings / Preferences
         - Application startup or window behaviour
@@ -65,9 +66,9 @@ body:
   - type: input
     id: version
     attributes:
-      label: GitPulse version
+      label: Waylode version
       description: From the application menu, or the release you installed.
-      placeholder: "0.0.3"
+      placeholder: "0.2.0-beta.2"
     validations:
       required: true
 
@@ -90,10 +91,11 @@ body:
     attributes:
       label: Diagnostics report
       description: |
-        GitPulse can copy a diagnostics report for you — open the Diagnostics modal
+        Waylode can copy a diagnostics report for you — open the Diagnostics modal
         (command palette → "Diagnostics") and use the copy button. It contains
-        version, platform, and recent log lines. **Review it before pasting:** it may
-        include repository paths.
+        version, platform, and recent log lines. A home folder in the usual place is shown
+        as `~`, but **review it before pasting:** it can still name other folders and
+        private repositories or branches.
       render: text
 
   - type: textarea
