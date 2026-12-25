@@ -15,17 +15,15 @@
    * the whole workspace, so the coverage clause below is not decoration: its
    * absence is the claim.
    */
-  import {
-    Activity,
-    ChevronDown,
-    ChevronRight,
-    Flame,
-    Moon,
-    TrendingDown,
-    TrendingUp,
-    Trash2,
-    Users,
-  } from "@lucide/svelte";
+  import Activity from "@lucide/svelte/icons/activity";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Flame from "@lucide/svelte/icons/flame";
+  import Moon from "@lucide/svelte/icons/moon";
+  import TrendingDown from "@lucide/svelte/icons/trending-down";
+  import TrendingUp from "@lucide/svelte/icons/trending-up";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import Users from "@lucide/svelte/icons/users";
   import type { FleetPulse, FleetLanguageMix } from "../fleet/pulse";
   import { describePulseCoverage, TREND_DAYS } from "../fleet/pulse";
   import { foldFleetLanguages } from "../fleet/languages";

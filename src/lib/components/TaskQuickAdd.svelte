@@ -14,7 +14,11 @@
    * shown as a warning *before* Enter, and an unresolved `^repo` stays in the
    * title rather than disappearing into a repository nobody chose.
    */
-  import { CornerDownLeft, Plus, Sparkles, TriangleAlert, X } from "@lucide/svelte";
+  import CornerDownLeft from "@lucide/svelte/icons/corner-down-left";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import X from "@lucide/svelte/icons/x";
   import SettingSegment from "./SettingSegment.svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord } from "../ui/platformCopy";

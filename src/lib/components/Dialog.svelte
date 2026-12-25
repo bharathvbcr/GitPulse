@@ -76,7 +76,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import { fade, scale } from "svelte/transition";
-  import { X } from "@lucide/svelte";
+  import X from "@lucide/svelte/icons/x";
   import { backdropFade, backdropFadeOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";

@@ -45,17 +45,15 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
-  import {
-    RefreshCw,
-    AlertTriangle,
-    LoaderCircle,
-    ShieldCheck,
-    Info,
-    FolderSearch,
-    Clipboard,
-    Check,
-    Terminal,
-  } from "@lucide/svelte";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
+  import Info from "@lucide/svelte/icons/info";
+  import FolderSearch from "@lucide/svelte/icons/folder-search";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import Check from "@lucide/svelte/icons/check";
+  import Terminal from "@lucide/svelte/icons/terminal";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { keyedList } from "../../ui/eachKeys";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";

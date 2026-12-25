@@ -14,7 +14,10 @@
    * back to icons (the word stays as the accessible name). No label is ever
    * clipped against its neighbour.
    */
-  import { Columns2, FileCode, FileText, Sparkles } from "@lucide/svelte";
+  import Columns2 from "@lucide/svelte/icons/columns-2";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
   import { sidebarNavStore, type SidebarFileOpenTarget } from "../../sidebar/layoutStore";
 
   let {

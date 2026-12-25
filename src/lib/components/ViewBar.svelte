@@ -24,7 +24,10 @@
    */
   import { onMount, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
+  import Bot from "@lucide/svelte/icons/bot";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import Focus from "@lucide/svelte/icons/focus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { focusModeStore } from "../stores/focusModeStore";

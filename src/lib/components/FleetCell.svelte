@@ -12,7 +12,7 @@
    * component means one vocabulary — a value, a hollow "not scanned", or a
    * red "could not read" carrying its reason — across every column.
    */
-  import { AlertTriangle } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import { formatAge } from "../storage/format";
   import { describeDelta, deltaTone, formatDelta, type DeltaGoal, type DeltaUnit } from "../fleet/format";
   import type { Cell } from "../fleet/types";

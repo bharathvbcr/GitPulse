@@ -4,7 +4,10 @@
 <script lang="ts">
   import { computeRhythm } from "../../pulse/metrics";
   import type { PulseCommitSummary } from "../../pulse/types";
-  import { Calendar, Flame, Hourglass, Zap } from "@lucide/svelte";
+  import Calendar from "@lucide/svelte/icons/calendar";
+  import Flame from "@lucide/svelte/icons/flame";
+  import Hourglass from "@lucide/svelte/icons/hourglass";
+  import Zap from "@lucide/svelte/icons/zap";
 
   let {
     commits = [],

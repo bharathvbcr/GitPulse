@@ -10,7 +10,9 @@
    * same `role="switch"` rows, same "Show all" escape hatch — because these
    * are the same kind of choice and a reader should not have to learn two.
    */
-  import { Settings2, Square, SquareCheck } from "@lucide/svelte";
+  import Settings2 from "@lucide/svelte/icons/settings-2";
+  import Square from "@lucide/svelte/icons/square";
+  import SquareCheck from "@lucide/svelte/icons/square-check";
   import { interfaceStore } from "../stores/interfaceStore";
   import { portal } from "../dom/portal";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
