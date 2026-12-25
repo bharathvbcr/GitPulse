@@ -23324,6 +23324,49 @@ done
             "git add must be judged before git commit ({add:?}, {commit:?}):\n{log}"
         );
     }
+
+    /// A standalone `waylode-mcp` has no governor of its own, so it must answer
+    /// with the verdict the app published, not with "clear" and full workers.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn handle_host_load_hydrates_severe_published_verdict_without_app_governor() {
+        use crate::sysload::{
+            Binding, Clock, PublishedVerdict, Reading, Snapshot, SnapshotWriter, Tier,
+            WriterIdentity,
+        };
+        let serial = crate::test_support::env::env_serial();
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::path_layout::WAYLODE_HOME_ENV, temp.path())
+            .set(
+                crate::path_layout::WAYLODE_STATE_DIR_ENV,
+                temp.path().join("state"),
+            );
+        let dir = crate::path_layout::state_dir().expect("state dir");
+        assert!(dir.starts_with(temp.path()), "{}", dir.display());
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut snapshot = Snapshot::empty(Clock::now(), WriterIdentity::default(), true);
+        snapshot.verdict = Reading::Value(PublishedVerdict {
+            tier: Tier::Severe,
+            binding: Some(Binding::MemoryPressure),
+            admit: false,
+            shed_background: true,
+            shed_reactive: true,
+        });
+        SnapshotWriter::elect(&dir)
+            .unwrap()
+            .expect("the election is free in a fresh directory")
+            .publish(&snapshot)
+            .unwrap();
+
+        let payload = handle_host_load(HostLoadArgs { repo_path: None }).expect("host load");
+        assert_eq!(payload["tier"], "severe", "{payload}");
+        assert_eq!(payload["binding"], "memory_pressure", "{payload}");
+        assert_eq!(payload["defer_background"], true, "{payload}");
+        assert_eq!(payload["recommended_max_workers"], 0, "{payload}");
+        assert_eq!(payload["sensor_state"], "fresh", "{payload}");
+    }
 }
 
 #[cfg(test)]

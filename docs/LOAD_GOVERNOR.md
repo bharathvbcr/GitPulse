@@ -139,7 +139,8 @@ a symlink (`O_NOFOLLOW`), must be a regular file, owned by this user, mode
   the sampler publishes, then counts the sample, so a record carries the
   verdict the previous count produced (pending on a writer's first tick, and
   disabled while the sensor is switched off). The hook reads it (see The command
-  gate). The extension opens with the magic `GPX3` (`GPX2` was the block before the two disk fill rates changed its layout; a branch build that reads `GPX2` ignores this one) and ends
+  gate), and `waylode_host_load` in a standalone `waylode-mcp` reports it while
+  the sensor is fresh or stale-recent. The extension opens with the magic `GPX3` (`GPX2` was the block before the two disk fill rates changed its layout; a branch build that reads `GPX2` ignores this one) and ends
   with a checksum of its own, which also covers the sequence.
 - **Metrics extension (version 2, bytes 712 to 816):** opens with magic `GPXM`
   after the unchanged `GPX3` block (so older `waylode-hook`/`gitpulse-hook` and `waylode-mcp`/`gitpulse-mcp`
