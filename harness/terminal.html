@@ -6162,8 +6162,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       async function runPromptAndPage() {
         const { results, check, stopped } = createChecks();
         const app = document.querySelector("#app");
+        let appRoot = null, rootStyle = null;
         try {
           const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return !!predicate(); };
+          // An earlier block can leave the dock at the side and the page narrow: the pane has to start wider than the prompt.
+          interfaceStore.setTerminalDockPosition("bottom");
+          appRoot = document.querySelector(".h-screen");
+          rootStyle = { maxWidth: appRoot.style.maxWidth, width: appRoot.style.width };
+          appRoot.style.maxWidth = ""; appRoot.style.width = "";
           const REPO = "/fixture/Prompt", id = "prompt-1";
           sessions.set(id, REPO); detachedIds.add(id); rings.set(id, "above the prompt\r\n");
           localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
@@ -6241,6 +6247,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         } finally {
           shellAnswers = null;
           app.style.width = app.style.display = "";
+          if (appRoot) { appRoot.style.maxWidth = rootStyle.maxWidth; appRoot.style.width = rootStyle.width; }
           app.removeAttribute("data-popover-page");
         }
         return results;
