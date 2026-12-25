@@ -11,6 +11,6 @@ Newest first. Each re-check adds an entry, including one that changed nothing.
 - Waylode's cells were read from the source at `f6c00e7f`. 15 of them rest on work that is in no published release and carry a †.
 - Vendor news that affects the table: Cursor's documentation now redirects to Grok Build Desktop, and Vibe Kanban is maintained by its community since the company behind it closed.
 
-This replaces nothing yet. The comparison in [Why Waylode](../WHY_WAYLODE.md) is dated 2026-11-27 and still has its own table; see P5 in [Gaps and owners](GAPS.md).
+The comparison tables in [Why Waylode](../WHY_WAYLODE.md) are now drawn from this matrix instead of being kept by hand. VS Code, Zed and five rows that had no quoted source were not carried over; see P6 in [Gaps and owners](GAPS.md).
 
 The same day, the sentences in our own documentation that the matrix had shown to be wrong were corrected. No cell changed.

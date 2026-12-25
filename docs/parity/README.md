@@ -36,11 +36,11 @@ Waylode's cells come from reading the source and tracing each feature to somethi
 | --- | --- |
 | `criteria.json` | Yes. The capabilities, and the test each one applies to every product |
 | `data/<product>.json` | Yes. One product's cells and sources |
-| `MATRIX.md` | No. Run `node scripts/parity-matrix.mjs` |
+| `MATRIX.md`, and the two tables in [Why Waylode](../WHY_WAYLODE.md) | No. Run `node scripts/parity-matrix.mjs`. `summaries` in `criteria.json` picks the rows of the shorter tables; a row where Waylode is behind is added whether it is picked or not |
 | `GAPS.md` | Yes. What Waylode lacks, the loop that owns it, and what done means |
 | `CHANGES.md` | Yes. What each re-check changed |
 
-`scripts/parity-matrix.test.ts` runs in the normal test suite. It fails on a claim with no source, a "no" that only means "not found", a performance cell without a run, and a `MATRIX.md` that does not match the data. It does not read the clock or the network, so an old source never fails a pull request.
+`scripts/parity-matrix.test.ts` runs in the normal test suite. It fails on a claim with no source, a "no" that only means "not found", a performance cell without a run, and a table that does not match the data. It does not read the clock or the network, so an old source never fails a pull request.
 
 ## Monthly re-check
 

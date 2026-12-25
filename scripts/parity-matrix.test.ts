@@ -10,6 +10,7 @@ import {
   main,
   normalizeText,
   renderMatrix,
+  renderSummary,
   staleSources,
   validateMatrix,
 } from "./parity-matrix.mjs";
@@ -50,7 +51,7 @@ function sample() {
 }
 
 describe("parity matrix data", () => {
-  it("is valid and MATRIX.md matches it", async () => {
+  it("is valid, and MATRIX.md and the Why Waylode tables match it", async () => {
     expect(validateMatrix(loadMatrix())).toEqual([]);
     expect(await main(["--check"])).toBe(0);
   });
@@ -182,5 +183,62 @@ describe("rendering and re-checks", () => {
     } finally {
       error.mockRestore();
     }
+  });
+
+  describe("shorter tables", () => {
+    const summary = { file: "docs/WHY.md", marker: "short", group: "Group", criteria: [] as string[] };
+    const cell = (status: string, more = {}) => ({ status, note: "n", sources: ["docs"], ...more });
+    const rowsFor = (own: object, theirs: object, listed: string[] = []) => {
+      const matrix = sample();
+      matrix.products.waylode.cells["git.a"] = own;
+      matrix.products.other.cells["git.a"] = theirs;
+      return renderSummary(matrix, { ...summary, criteria: listed }).split("\n").slice(2);
+    };
+
+    it("always shows a row where Waylode is behind, even when it is not listed", () => {
+      expect(rowsFor(cell("partial"), cell("yes"))).toEqual(["| **Git** | A | ◐ | ✅ |"]);
+      expect(rowsFor(cell("no", { basis: "stated" }), cell("partial"))).toEqual(["| **Git** | A | ❌ | ◐ |"]);
+      expect(rowsFor({ status: "unverified" }, cell("yes"))).toEqual(["| **Git** | A | ? | ✅ |"]);
+      // On main only: a person cannot use it yet, and can use the other one.
+      expect(rowsFor(cell("yes", { unreleased: true }), cell("yes"))).toEqual(["| **Git** | A | ✅† | ✅ |"]);
+    });
+
+    it("leaves out other rows unless they are listed", () => {
+      expect(rowsFor(cell("yes"), cell("yes"))).toEqual([]);
+      expect(rowsFor(cell("yes"), { status: "unverified" })).toEqual([]);
+      expect(rowsFor(cell("yes"), cell("yes"), ["git.a"])).toEqual(["| **Git** | A | ✅ | ✅ |"]);
+    });
+
+    it("refuses an unknown row or group", () => {
+      const matrix = sample() as any;
+      matrix.criteria.summaries = [{ ...summary, group: "Nope", criteria: ["git.z"] }];
+      const problems = validateMatrix(matrix, () => true).join("\n");
+      expect(problems).toContain("unknown group 'Nope'");
+      expect(problems).toContain("unknown criterion 'git.z'");
+    });
+
+    it("rewrites only its block, fails --check on an edit, and refuses a page without the block", async () => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "parity-short-"));
+      tempDirs.push(root);
+      mkdirSync(path.join(root, "docs", "parity", "data"), { recursive: true });
+      const { criteria, products } = sample();
+      writeFileSync(path.join(root, "docs/parity/criteria.json"), JSON.stringify({ ...criteria, summaries: [{ ...summary, criteria: ["git.a"] }] }));
+      for (const [id, data] of Object.entries(products)) writeFileSync(path.join(root, "docs/parity/data", `${id}.json`), JSON.stringify(data));
+      const page = path.join(root, "docs/WHY.md");
+      writeFileSync(page, "before\n<!-- BEGIN GENERATED: short -->\n<!-- END GENERATED: short -->\nafter\n");
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        expect(await main([], root)).toBe(0);
+        const text = readFileSync(page, "utf8");
+        expect(text).toMatch(/^before\n<!-- BEGIN[^\n]*\n\| Area \| Capability \| \[WAYLODE\]\(parity\/MATRIX\.md#waylode\)[\s\S]*END GENERATED: short -->\nafter\n$/);
+        expect(await main(["--check"], root)).toBe(0);
+        writeFileSync(page, text.replace("| A | ✅ |", "| A | ❌ |"));
+        expect(await main(["--check"], root)).toBe(1);
+        writeFileSync(page, "no block\n");
+        await expect(main(["--check"], root)).rejects.toThrow("no 'short' block");
+      } finally {
+        error.mockRestore();
+      }
+    });
   });
 });

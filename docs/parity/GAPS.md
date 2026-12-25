@@ -35,7 +35,7 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### P5. Our own docs claim more than the code does
 
-- **Status:** the sentences are fixed (2026-12-25); one thing is open.
+- **Status:** fixed (2026-12-25), pending merge.
 - **What was wrong:**
   - The remote-approval relay was described as existing. In this build `wayloded --relay` always exits with an error (`src-tauri/src/remote/mod.rs`).
   - Waylode's own Git operations were said to take an undo snapshot. Only force-moving a branch, creating an orphan branch, resolving conflicts in bulk, restacking and restoring a checkpoint do (the callers of `record_op_snapshot`).
@@ -43,8 +43,14 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
   - `v0.2.0-beta.2` was described as published (see P1).
   - The other way round: image attachments, the Land Queue button, agents on your own SSH hosts, and Linear and Jira issue import were listed as missing. All are in the app on `main`.
   - The runners panel offered "Cloud VMs (BYOK AWS)" without saying that it needs a `gitpulse-cloud` helper that does not come with Waylode. It now says so above the forms.
-- **Open:** `docs/WHY_WAYLODE.md` still has its own comparison table, dated 2026-11-27. It now points here, but should be drawn from this matrix.
-- **Done when:** that table comes from this matrix.
+  - `docs/WHY_WAYLODE.md` had its own comparison tables, kept by hand since November. They are now drawn from this matrix, and always show every row where Waylode is behind.
+- **Done when:** met when the pull request with these changes is merged.
+
+### P6. The matrix leaves out two products and five things it used to compare
+
+- **Evidence:** the hand-kept tables in `docs/WHY_WAYLODE.md` also covered VS Code and Zed, and compared: several repositories in one window, finding agents the app did not start, a command or policy guard, agents filing follow-up tasks, and the app runtime. They were not carried over, because no dated source with a quote stands behind those cells.
+- **Spec:** add both products and the first four rows, each filled from sources by the same rules as the rest. The runtime is a fact about a product, not a capability, so it stays in the text.
+- **Done when:** both have a data file, the four rows are filled or marked unverified for every product, and VS Code and Zed appear in the Why Waylode tables.
 
 ## Agent sessions
 
