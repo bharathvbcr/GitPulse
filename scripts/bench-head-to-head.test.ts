@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { changedSamples, parseArgs, SAME_STATE, schedule, startupTimes, tiles } from "./bench-head-to-head.mjs";
+import { changedSamples, parseArgs, SAME_STATE, schedule, startupTimes, tiles, tilesIn } from "./bench-head-to-head.mjs";
 
 describe("bench-head-to-head", () => {
   it("runs every app once a round and gives each a turn at going first", () => {
@@ -41,6 +41,12 @@ describe("bench-head-to-head", () => {
     b[480 * 100 + 200] = 8;
     expect(changedSamples(tiles(a, 480), tiles(b, 480))).toBe(1);
     expect(tiles(a, 480)).toHaveLength(60 * 38);
+  });
+
+  it("picks only the tiles wholly inside a part of the window", () => {
+    expect(tilesIn([0, 0, 48, 24])).toEqual([0, 1]);
+    expect(tilesIn([10, 24, 62, 24])).toEqual([61, 62]);
+    expect(tilesIn([0, 0, 23, 23])).toEqual([]);
   });
 
   it("counts samples that differ", () => {

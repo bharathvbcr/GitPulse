@@ -4,6 +4,11 @@
 
 Newest first. Each re-check adds an entry, including one that changed nothing.
 
+## 2026-12-25: three cells corrected after review
+
+- Fork's stacked branches, GitKraken's pull request review and the Codex app without an account go from ◐ to ✅. Each cell had asked for more than its test does.
+- A Waylode feature that is only on `main` now ranks below a competitor's shipped part of it. That adds two rows to the Why Waylode tables where Waylode is behind: submodules and Git LFS, and reviewing the agent's changes.
+
 ## 2026-12-25: four rows added
 
 - Several repositories in one window, agents filing follow-up tasks, finding agents the app did not start, and a command and policy guard: 68 cells, of which 46 have a source and 22 are unverified. The matrix is now 67 criteria and 1,139 cells: 675 with a source, 464 unverified. This closes P6.

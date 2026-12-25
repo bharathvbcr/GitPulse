@@ -24,4 +24,12 @@ Each app's best (lowest) time or memory over the rounds is compared, repository 
 
 There is no ❌: a slower app still works. The same rule applies to Waylode. ✅ only says how an app did against the others in that run, not against apps that could not be run.
 
-"Graph first paint" is filled only if screenshots show the commit graph on screen at the moment that was timed. An app without a graph on its first screen stays **?**.
+| Row | Taken from |
+| --- | --- |
+| Cold start | `ready_ms`: the whole window has reached the state it ends in |
+| Graph first paint | `graph_ms`: the same, for the commit list alone. Filled only if the screenshots show a commit graph there |
+| Scroll frame rate | `scroll_fps`, with each window's size, because a larger window draws more |
+| Status refresh | `status_ms` |
+| Memory | `memory_bytes`, every process of the app; for a terminal app, its terminal too |
+
+An app without a graph on its first screen stays **?** for the graph row. A time that did not hold until the end of the watch is not used.

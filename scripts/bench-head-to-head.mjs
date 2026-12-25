@@ -13,6 +13,7 @@
  *   ready         spawn until the picture reaches, and stays in, the state it
  *                 has at the end of a fixed watch. The watch is the same length
  *                 for every app, so a still splash screen is not "loaded"
+ *   graph         the same, for the commit list alone (`graphRect`)
  *   status        a tracked file is modified, until the part of the window that
  *                 lists changed files changes (`statusRect`), so a clock or a
  *                 gauge elsewhere does not count
@@ -26,7 +27,8 @@
  * The config lists apps and repositories (see docs/parity/runs/README.md):
  *   { "apps": [{ "id", "name", "version", "argv": ["...", "{repo}"], "env": {},
  *                "profile": "<folder copied in, may hold {repoId}>",
- *                "scrollAt": [x, y], "statusRect": [x, y, width, height] }],
+ *                "scrollAt": [x, y], "statusRect": [x, y, width, height],
+ *                "graphRect": [x, y, width, height] }],
  *     "repos": [{ "id", "url", "path", "touch": "<tracked file>",
  *                 "watchMs": 15000 }] }
  *
@@ -84,6 +86,20 @@ export function tiles(frame, columns) {
   for (let i = 0; i < frame.length; i += 1) {
     const t = Math.floor(Math.floor(i / columns) / TILE) * across + Math.floor((i % columns) / TILE);
     out[t] = Math.imul(out[t] ^ frame[i], 16777619) + 1;
+  }
+  return out;
+}
+
+/**
+ * The tiles that lie inside a part of the window.
+ * @param {number[]} rect x, y, width and height in pixels
+ */
+export function tilesIn([left, top, width, height]) {
+  const side = TILE * 3;
+  const across = Math.ceil(WIDTH / side);
+  const out = [];
+  for (let y = Math.ceil(top / side); (y + 1) * side <= top + height; y += 1) {
+    for (let x = Math.ceil(left / side); (x + 1) * side <= left + width; x += 1) out.push(y * across + x);
   }
   return out;
 }
@@ -274,6 +290,8 @@ async function runOnce(app, repo, shot) {
     if (failed) throw failed;
     const times = startupTimes(states);
     if (!times) throw new Error("nothing was drawn");
+    const part = app.graphRect ? tilesIn(app.graphRect) : null;
+    const graph = part && startupTimes(states.map((s) => ({ at: s.at, tiles: Uint32Array.from(part, (t) => s.tiles[t]) })));
     const memory = pssBytes(processTree(marker));
     if (shot) writeFileSync(shot, screen.ppm());
 
@@ -318,6 +336,7 @@ async function runOnce(app, repo, shot) {
       ...times,
       // False when the last state arrived in the closing seconds: the watch was too short to trust.
       held: times.readyMs < watchMs - SETTLE_MS,
+      graphMs: graph && graph.readyMs < watchMs - SETTLE_MS ? graph.readyMs : null,
       memoryBytes: memory,
       scrollFps: (frames * 1000) / SCROLL_MS,
       statusMs,
@@ -403,6 +422,7 @@ async function main(argv) {
         // Only runs that reached a lasting state; the rest stay in `runs`.
         ready_ms: summary(list.filter((/** @type {any} */ r) => r.held), "readyMs"),
         ready_held: list.every((/** @type {any} */ r) => r.held === true),
+        graph_ms: summary(list, "graphMs"),
         memory_bytes: summary(list, "memoryBytes"),
         scroll_fps: summary(list, "scrollFps"),
         status_ms: summary(list, "statusMs"),
