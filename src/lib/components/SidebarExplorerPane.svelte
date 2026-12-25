@@ -26,6 +26,7 @@
   } from "../sidebar/layoutStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
+  import { terminalDockExpanded } from "../terminal/dockExpansion";
   import { terminalExplorerSidebar } from "../terminal/explorerSidebar";
   import { TERMINAL_SESSION_CANCELED, terminalLaunchRequests } from "../terminal/launchRequests";
   import { describeError } from "../ui/copy/describeFailure";
@@ -125,7 +126,8 @@
           defaultTarget: openTarget,
           // A click here is on the sidebar, which `lastSurface` ignores, so this
           // is where the user was before it; the dock must also be showing.
-          terminalActive: $lastSurface === "terminal" && $repoStore.terminalOpen,
+          // An expanded dock is all there is to see, whatever was used last.
+          terminalActive: $repoStore.terminalOpen && ($lastSurface === "terminal" || $terminalDockExpanded),
           altKey: mods.altKey,
           metaOrCtrlKey: mods.metaOrCtrlKey,
         });
@@ -203,7 +205,7 @@
         testidPrefix: "sidebar-explorer",
         targets: OPEN_TARGETS,
         titles: {
-          auto: "Open clicked files beside the terminal when it was the last thing you used, otherwise in Code view",
+          auto: "Open clicked files beside the terminal when it fills the page or was the last thing you used, otherwise in Code view",
           code: "Open clicked files in Code view · Alt+Click opens in terminal split",
           tab: `Open clicked files in a standalone terminal Files tab · ${codeViewClick} opens in Code view`,
           split: `Open clicked files side-by-side in terminal split · ${codeViewClick} opens in Code view`,

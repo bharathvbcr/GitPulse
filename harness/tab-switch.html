@@ -2216,6 +2216,22 @@
           await release(middle(shell));
           await settle();
           check("files: Escape puts the file back", () => written.length === typedBefore && document.documentElement.dataset.pageDrag === undefined && $(".gp-drag-ghost") === null);
+          // A click on the sidebar's tree must end with the file on screen.
+          const { terminalDockExpanded } = await import("../src/lib/terminal/dockExpansion.ts");
+          const openIn = (label) => $$("button", $('[data-testid="sidebar-explorer-pane"]')).find((el) => text(el) === label)?.click();
+          page.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          terminalDockExpanded.set(true);
+          await settle();
+          openIn("Auto");
+          treeRow("file-05.ts").click();
+          await sleepUntil(() => !!dockTab("file-05.ts"), 4000);
+          check("files: clicked in the sidebar under an expanded dock, Auto opens it in the dock", () => get(terminalDockExpanded) && !!dockTab("file-05.ts"));
+          openIn("Code");
+          treeRow("file-06.ts").click();
+          await sleepUntil(() => !get(terminalDockExpanded), 4000);
+          await settle();
+          check("files: …and Code brings the page out from behind the dock", () =>
+            get(repoStore).selectedFilePath === "src/alpha/file-06.ts" && boxOf(page).height > 100 && getComputedStyle(page).visibility === "visible");
           stopBridge();
           report_();
         } catch (error) {

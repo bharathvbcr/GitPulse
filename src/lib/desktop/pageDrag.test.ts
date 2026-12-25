@@ -78,7 +78,7 @@ class FakeWindow extends EventTarget {
 }
 
 function pointer(win: FakeWindow, type: string, init: Partial<PointerEvent> = {}) {
-  const event = Object.assign(new Event(type, { cancelable: true }), { clientX: 5, clientY: 5, buttons: 1, ...init });
+  const event = Object.assign(new Event(type, { cancelable: true }), { clientX: 50, clientY: 5, buttons: 1, ...init });
   win.dispatchEvent(event);
   return event;
 }
@@ -157,6 +157,19 @@ describe("installPageDragBridge", () => {
     ]);
     expect(win.ghosts).toBe(0);
     expect(win.document.documentElement.dataset.pageDrag).toBeUndefined();
+  });
+
+  it("leaves a press that hardly moved to be the click it was", () => {
+    accept();
+    lift();
+    win.under = target;
+    pointer(win, "pointermove", { clientX: 5 });
+    expect(pointer(win, "pointerup", { clientX: 5, buttons: 0 }).defaultPrevented).toBe(false);
+    const click = new Event("click", { cancelable: true });
+    win.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(false);
+    expect(heard).not.toContain("target:drop");
+    expect(heard.at(-1)).toBe("row:dragend");
   });
 
   it("drops nothing on a target that did not accept", () => {

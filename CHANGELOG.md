@@ -326,6 +326,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   window's own handler for files from Finder and Explorer also took every drag
   that began inside Waylode, so a file lifted from the tree, a terminal tab or a
   pane header could be put down nowhere. Linux was not affected.
+- Clicking a file in the sidebar's Explorer while the dock is expanded shows it.
+  It opened in Code, behind the dock. With **Auto** it now opens beside the
+  terminal, and with **Code** the dock makes room for the page.
+- A click on a file whose pointer moves a few pixels opens the file instead of
+  starting a drag that goes nowhere (macOS and Windows).
 - On a Retina display, a file from Finder lands on the pane under the pointer. It
   landed at half the distance from the window's corner.
 - Dropping a file of the open repository on the window opens it. It did nothing.

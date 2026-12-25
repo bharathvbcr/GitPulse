@@ -27,6 +27,8 @@ const TICK_MS = 80;
 /** Distance from a scroller's edge at which a held drag scrolls it. */
 const EDGE_PX = 28;
 const EDGE_STEP_PX = 14;
+/** A press that strays no farther than this was a click by an unsteady hand. */
+const CLICK_SLOP_PX = 8;
 const GHOST_MAX_WIDTH = 280;
 const GHOST_OFFSET = { x: 10, y: 8 };
 
@@ -120,6 +122,10 @@ interface PageDrag {
   transfer: PageDataTransfer;
   point: Point;
   keys: Pick<MouseEvent, "altKey" | "ctrlKey" | "metaKey" | "shiftKey">;
+  /** Where the pointer was when the drag began. */
+  from: Point;
+  /** The pointer has been far enough from there to mean a drag. */
+  meant: boolean;
   over: Element | null;
   accepted: boolean;
   ghost: HTMLElement | null;
@@ -189,6 +195,8 @@ export function installPageDragBridge(win: Window, options: PageDragOptions = {}
     drag = {
       ...start,
       source,
+      from: start.point,
+      meant: false,
       over: null,
       accepted: false,
       ghost,
@@ -266,16 +274,26 @@ export function installPageDragBridge(win: Window, options: PageDragOptions = {}
       finish(false);
       return;
     }
-    drag.point = { x: event.clientX, y: event.clientY };
-    drag.keys = keysOf(event);
+    track(drag, event);
     move();
+  }
+
+  /** Moves the drag to where the pointer is now. */
+  function track(current: PageDrag, event: PointerEvent) {
+    current.point = { x: event.clientX, y: event.clientY };
+    current.keys = keysOf(event);
+    current.meant ||= Math.hypot(current.point.x - current.from.x, current.point.y - current.from.y) > CLICK_SLOP_PX;
   }
 
   function onPointerUp(event: PointerEvent) {
     if (!drag) return;
+    track(drag, event);
+    if (!drag.meant) {
+      // The browser goes on to make this a click, and the row under it opens.
+      finish(false);
+      return;
+    }
     quiet(event);
-    drag.point = { x: event.clientX, y: event.clientY };
-    drag.keys = keysOf(event);
     move();
     swallowNextClick();
     finish(true);
