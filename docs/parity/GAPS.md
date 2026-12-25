@@ -35,17 +35,16 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### P5. Our own docs claim more than the code does
 
-- **Status:** the sentences are fixed (2026-12-25); two things are open.
+- **Status:** the sentences are fixed (2026-12-25); one thing is open.
 - **What was wrong:**
   - The remote-approval relay was described as existing. In this build `wayloded --relay` always exits with an error (`src-tauri/src/remote/mod.rs`).
   - Waylode's own Git operations were said to take an undo snapshot. Only force-moving a branch, creating an orphan branch, resolving conflicts in bulk, restacking and restoring a checkpoint do (the callers of `record_op_snapshot`).
   - Every agent launch was said to be refused under memory pressure. Mavi threads do not go through that check (see A1).
   - `v0.2.0-beta.2` was described as published (see P1).
   - The other way round: image attachments, the Land Queue button, agents on your own SSH hosts, and Linear and Jira issue import were listed as missing. All are in the app on `main`.
-- **Open:**
-  - `docs/WHY_WAYLODE.md` still has its own comparison table, dated 2026-11-27. It now points here, but should be drawn from this matrix.
-  - The runners panel has a heading "Cloud VMs (BYOK AWS)", but its AWS option needs a `gitpulse-cloud` helper that is not in this repository. The panel should say so. The session working on Labs was told on 2026-12-25.
-- **Done when:** both open points are closed.
+  - The runners panel offered "Cloud VMs (BYOK AWS)" without saying that it needs a `gitpulse-cloud` helper that does not come with Waylode. It now says so above the forms.
+- **Open:** `docs/WHY_WAYLODE.md` still has its own comparison table, dated 2026-11-27. It now points here, but should be drawn from this matrix.
+- **Done when:** that table comes from this matrix.
 
 ## Agent sessions
 

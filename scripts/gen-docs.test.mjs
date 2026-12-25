@@ -75,6 +75,7 @@ test("GitPulse --check fails when stale schema 17 or unpublished v0.2.0-beta.2 l
 
 test("GitPulse --check names each download page that links to an unpublished release", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gitpulse-unpublished-link-"));
+  /** @type {string[]} */
   const errors = [];
   const original = console.error;
   try {

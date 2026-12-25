@@ -140,6 +140,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- The runners panel says that its AWS option needs a separate `gitpulse-cloud`
+  helper, which does not come with Waylode, before you fill in the forms.
 - A long command is refused if Manvi hasn't answered about it in time, with a
   request to split it.
 - **A build started outside the app is noticed sooner.** While the host-load
