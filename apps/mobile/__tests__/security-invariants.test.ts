@@ -579,7 +579,7 @@ describe("Opus P0-7: PTY input is read-only by default and requires Desktop cons
       scope: "pty.input" as const,
       granted_at_ms: now - 5_000,
       expires_at_ms: now + 60_000,
-      audit_id: "aud-99",
+      consent_grant_id: "grant-99",
     };
 
     // Missing grant -> locked

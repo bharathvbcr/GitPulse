@@ -1,0 +1,424 @@
+{
+  "events": [
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "generated_at_ms": 1800000005000,
+        "host_epoch": 9,
+        "host_id": "dev_host_01",
+        "open_approvals": [],
+        "seq": 1,
+        "sessions": [
+          {
+            "capabilities": {
+              "approval_channel": "presence_gated_hook",
+              "harness": "claude",
+              "pty_input_enabled": false,
+              "supports_active_steering": true,
+              "supports_idle_wake": true,
+              "supports_remote_approval": true,
+              "ungated": false
+            },
+            "fully_idle": false,
+            "harness": "claude",
+            "presence": "live",
+            "repo_label": "repo",
+            "repo_path": "/repo",
+            "session_key": "sess_1",
+            "title": "Fix the parser",
+            "updated_at_ms": 1800000005000,
+            "worktree_path": "/repo"
+          }
+        ],
+        "type": "inbox_snapshot"
+      },
+      "name": "inbox_snapshot_minimal"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "generated_at_ms": 1800000005000,
+        "host_epoch": 9,
+        "host_id": "dev_host_01",
+        "open_approvals": [
+          {
+            "channel": "presence_gated_hook",
+            "cwd": "/repo",
+            "dedup_key": "sess_1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "expires_at": 1800001800,
+            "harness": "claude",
+            "host_id": "dev_host_01",
+            "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "issued_at": 1800000000,
+            "repo_label": "repo",
+            "session_id": "sess_1",
+            "summary": "Run cargo test",
+            "ticket_id": "tkt_1",
+            "tool_input": {
+              "command": "cargo test"
+            },
+            "tool_name": "Bash"
+          }
+        ],
+        "paired_devices": [
+          {
+            "device_id": "dev_phone_01",
+            "expires_at": 1800086400,
+            "hardware_backed": true,
+            "kind": "mobile",
+            "name": "Phone",
+            "revoked": false
+          }
+        ],
+        "probe_gaps": [
+          {
+            "id": "gap_1",
+            "kind": "failed",
+            "label": "other",
+            "reason": "permission denied",
+            "repo_path": "/other"
+          }
+        ],
+        "pty_grants": [
+          {
+            "consent_grant_id": "grant_1",
+            "device_id": "dev_phone_01",
+            "expires_at_ms": 1800000300000,
+            "granted_at_ms": 1800000000000,
+            "host_id": "dev_host_01",
+            "scope": "pty.input",
+            "session_key": "sess_1"
+          }
+        ],
+        "seq": 12,
+        "sessions": [
+          {
+            "capabilities": {
+              "approval_channel": "presence_gated_hook",
+              "harness": "claude",
+              "pty_input_enabled": false,
+              "supports_active_steering": true,
+              "supports_idle_wake": true,
+              "supports_remote_approval": true,
+              "ungated": false
+            },
+            "fully_idle": false,
+            "harness": "claude",
+            "presence": "live",
+            "repo_label": "repo",
+            "repo_path": "/repo",
+            "session_key": "sess_1",
+            "title": "Fix the parser",
+            "updated_at_ms": 1800000005000,
+            "worktree_path": "/repo"
+          },
+          {
+            "active_subagents": [
+              {
+                "agent_id": "sub_1",
+                "kind": "agy",
+                "label": "protocol",
+                "parent_session_id": "sess_2",
+                "started_at_ms": 1800000000000,
+                "status": "running",
+                "updated_at_ms": 1800000005000
+              }
+            ],
+            "attention": "needs-you",
+            "attention_detail": "Approve Bash",
+            "branch": "main",
+            "capabilities": {
+              "approval_channel": "native_only",
+              "harness": "agy",
+              "pty_input_enabled": false,
+              "queued_steering_ttl_sec": 7200,
+              "supports_active_steering": true,
+              "supports_idle_wake": false,
+              "supports_remote_approval": false,
+              "ungated": true
+            },
+            "dirty_files": 3,
+            "fully_idle": true,
+            "harness": "agy",
+            "pending_approval_ids": [
+              "tkt_1"
+            ],
+            "presence": "live",
+            "provider_session_id": "prov-2",
+            "repo_label": "repo",
+            "repo_path": "/repo",
+            "session_key": "sess_2",
+            "title": "Antigravity",
+            "updated_at_ms": 1800000005000,
+            "worktree_path": "/repo/wt"
+          }
+        ],
+        "type": "inbox_snapshot"
+      },
+      "name": "inbox_snapshot_full"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "host_id": "dev_host_01",
+        "session": {
+          "capabilities": {
+            "approval_channel": "presence_gated_hook",
+            "harness": "claude",
+            "pty_input_enabled": false,
+            "supports_active_steering": true,
+            "supports_idle_wake": true,
+            "supports_remote_approval": true,
+            "ungated": false
+          },
+          "fully_idle": false,
+          "harness": "claude",
+          "presence": "live",
+          "repo_label": "repo",
+          "repo_path": "/repo",
+          "session_key": "sess_1",
+          "title": "Fix the parser",
+          "updated_at_ms": 1800000005000,
+          "worktree_path": "/repo"
+        },
+        "type": "session_delta"
+      },
+      "name": "session_delta"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "ticket": {
+          "channel": "presence_gated_hook",
+          "cwd": "/repo",
+          "dedup_key": "sess_1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "expires_at": 1800001800,
+          "harness": "claude",
+          "host_id": "dev_host_01",
+          "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "issued_at": 1800000000,
+          "repo_label": "repo",
+          "session_id": "sess_1",
+          "summary": "Run cargo test",
+          "ticket_id": "tkt_1",
+          "tool_input": {
+            "command": "cargo test"
+          },
+          "tool_name": "Bash"
+        },
+        "type": "approval_created"
+      },
+      "name": "approval_created"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "decision": {
+          "decision": "allow_once",
+          "device_id": "dev_phone_01",
+          "expires_at": 1800000300,
+          "host_id": "dev_host_01",
+          "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "issued_at": 1800000000,
+          "nonce": "nonce_2",
+          "sig_p256_der_b64": "MEUCIQDz",
+          "ticket_id": "tkt_1"
+        },
+        "type": "approval_decide"
+      },
+      "name": "approval_decide"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "resolved": {
+          "host_id": "dev_host_01",
+          "outcome": "not_applied",
+          "reason": "user_returned_to_desk",
+          "resolved_at": 1800000010,
+          "resolved_by": "desktop",
+          "ticket_id": "tkt_1"
+        },
+        "type": "approval_resolved"
+      },
+      "name": "approval_resolved"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "req": {
+          "request_id": "req_1",
+          "session_key": "sess_1",
+          "text": "check tests"
+        },
+        "type": "steering_preview_req"
+      },
+      "name": "steering_preview_req"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "resp": {
+          "confirm_token": "tok_1",
+          "delivery_mode": "queued_next_turn",
+          "expect_route": "mailbox_queue",
+          "queued_ttl_sec": 7200,
+          "request_id": "req_1",
+          "session_key": "sess_1",
+          "warning": "Queued (next turn)"
+        },
+        "type": "steering_preview_resp"
+      },
+      "name": "steering_preview_resp"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "req": {
+          "confirm_token": "tok_1",
+          "expect_route": "mailbox_queue",
+          "request_id": "req_1",
+          "session_key": "sess_1",
+          "signed": {
+            "device_id": "dev_phone_01",
+            "expect_route": "mailbox_queue",
+            "expires_at": 1800000300,
+            "host_id": "dev_host_01",
+            "issued_at": 1800000000,
+            "nonce": "nonce_1",
+            "request_id": "req_1",
+            "session_key": "sess_1",
+            "sig_p256_der_b64": "MEUCIQDz",
+            "text_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          },
+          "text": "check tests"
+        },
+        "type": "steering_confirm_req"
+      },
+      "name": "steering_confirm_req"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "resp": {
+          "expires_at": 1800007200,
+          "request_id": "req_1",
+          "route_used": "mailbox_queue",
+          "session_key": "sess_1",
+          "status": "queued"
+        },
+        "type": "steering_confirm_resp"
+      },
+      "name": "steering_confirm_resp"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "expired_at": 1800007200,
+        "request_id": "req_1",
+        "session_key": "sess_1",
+        "type": "steering_expired"
+      },
+      "name": "steering_expired"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "current_epoch": 9,
+        "latest_seq": 356,
+        "oldest_available_seq": 100,
+        "type": "cursor_gap"
+      },
+      "name": "cursor_gap"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "request_id": "resync_1",
+        "type": "snapshot_resync_req"
+      },
+      "name": "snapshot_resync_req"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "chunk_seq": 1,
+        "data_b64": "aGVsbG8NCg==",
+        "session_key": "sess_1",
+        "type": "pty_output"
+      },
+      "name": "pty_output"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "consent_grant_id": "grant_1",
+        "data_b64": "Aw==",
+        "session_key": "sess_1",
+        "type": "pty_input"
+      },
+      "name": "pty_input"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "grant": {
+          "consent_grant_id": "grant_1",
+          "device_id": "dev_phone_01",
+          "expires_at_ms": 1800000300000,
+          "granted_at_ms": 1800000000000,
+          "host_id": "dev_host_01",
+          "scope": "pty.input",
+          "session_key": "sess_1"
+        },
+        "type": "pty_consent_granted"
+      },
+      "name": "pty_consent_granted"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "consent_grant_id": "grant_1",
+        "reason": "Ended at the desktop",
+        "session_key": "sess_1",
+        "type": "pty_consent_revoked"
+      },
+      "name": "pty_consent_revoked"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "list": {
+          "expires_at": 1800086400,
+          "identity_sig_b64": "oI7AcdnOZYGM8EbdbZ8Usx8CTrpzH2On5NdplOfRuA8A3XJZuBXp4aPCZxH21F5jG8KdXT+qh0USGQZiSy8eDQ==",
+          "issued_at": 1800000000,
+          "revoked_device_ids": [
+            "dev_lost_01",
+            "dev_stolen_02"
+          ],
+          "version": 3
+        },
+        "type": "revocation_list_update"
+      },
+      "name": "revocation_list_update"
+    },
+    {
+      "direction": "both",
+      "event": {
+        "ts_ms": 1800000005000,
+        "type": "ping"
+      },
+      "name": "ping"
+    },
+    {
+      "direction": "both",
+      "event": {
+        "ts_ms": 1800000005000,
+        "type": "pong"
+      },
+      "name": "pong"
+    }
+  ],
+  "note": "Every ControlPlaneEvent as wire.rs encodes it. Decoded by kat_tests.rs, packages/waylode-core and apps/mobile; change wire.rs first.",
+  "schema": "gitpulse-protocol/v1/control-plane-events"
+}

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { colors, radii, spacing } from "../theme/tokens";
 
@@ -21,27 +20,14 @@ const KEYS: ReadonlyArray<{ label: string; seq: string }> = [
 ];
 
 export function PtyAccessoryBar({ enabled, onSendSequence }: PtyAccessoryBarProps) {
-  const [ctrlArmed, setCtrlArmed] = useState(false);
-
   return (
     <View style={[styles.bar, !enabled && styles.barDisabled]}>
-      <Pressable
-        style={[styles.key, ctrlArmed && styles.keyArmed]}
-        disabled={!enabled}
-        onPress={() => setCtrlArmed((prev) => !prev)}
-      >
-        <Text style={styles.keyText}>Ctrl</Text>
-      </Pressable>
-
       {KEYS.map((item) => (
         <Pressable
           key={item.label}
           style={styles.key}
           disabled={!enabled}
-          onPress={() => {
-            setCtrlArmed(false);
-            onSendSequence(item.seq);
-          }}
+          onPress={() => onSendSequence(item.seq)}
         >
           <Text style={styles.keyText}>{item.label}</Text>
         </Pressable>
@@ -70,10 +56,6 @@ const styles = StyleSheet.create({
     borderRadius: radii.sm,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
-  },
-  keyArmed: {
-    borderColor: colors.accent,
-    backgroundColor: colors.infoBg,
   },
   keyText: {
     color: colors.text,

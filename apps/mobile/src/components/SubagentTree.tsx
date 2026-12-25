@@ -25,7 +25,6 @@ export function SubagentTree({ subagents }: { subagents: readonly SubagentSummar
             </View>
             <Text style={styles.meta}>
               {sub.kind} • {sub.agent_id}
-              {sub.attention_observed === false ? " • attention unobserved" : ""}
             </Text>
           </View>
         </View>
