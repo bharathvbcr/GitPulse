@@ -495,12 +495,12 @@
     return { Custom: value };
   }
 
-  /** Choices are reusable only for an identical source document, including EOLs. */
+  /** Choices are reusable only for an identical source document, including EOLs. The ancestor read from the index is not in the source. */
   export function sameConflictSource(next: ConflictDocument, current: ConflictDocument): boolean {
     const source = (doc: ConflictDocument) => JSON.stringify({
       ...doc,
       segments: doc.segments.map((segment) => segment.Conflict
-        ? { Conflict: { ...segment.Conflict, resolution: "Unresolved" } }
+        ? { Conflict: { ...segment.Conflict, stage_base: undefined, resolution: "Unresolved" } }
         : segment),
     });
     return source(next) === source(current);
@@ -2195,6 +2195,7 @@
               {#each parsedDoc.segments.filter(segment => segment.Conflict ? Math.floor(segment.Conflict.chunk_index / PAGE_SIZE) === blockPage : blockPage === 0) as segment, segmentIndex (segmentIndex)}
                 {#if segment.Conflict}
                   {@const chunk = segment.Conflict}
+                  {@const ancestor = chunk.base_content ?? chunk.stage_base}
                   <section class="conflict-block" class:active-block={activeChunk === chunk.chunk_index} class:resolved-block={chunk.resolution !== "Unresolved"}
                     data-conflict-index={chunk.chunk_index} tabindex="-1" aria-label={`Conflict ${chunk.chunk_index + 1}`}>
                     <div class="block-heading">
@@ -2203,7 +2204,7 @@
                         <button class="gp-icon-btn" data-size="sm" title="Reset this conflict" aria-label={`Reset conflict ${chunk.chunk_index + 1}`} disabled={isSaving || chunk.resolution === "Unresolved"} onclick={() => setChunkResolution(chunk.chunk_index, "Unresolved")}><RotateCcw size={12} /></button></div>
                     </div>
                     <ConflictComparison {chunk} disabled={isSaving} choose={(choice) => setChunkResolution(chunk.chunk_index, choice)} />
-                    {#if chunk.base_content !== undefined && chunk.base_content !== null}<details class="base-context"><summary>Common ancestor</summary><pre class="source-code">{chunk.base_content || "(Empty ancestor)"}</pre></details>{/if}
+                    {#if ancestor !== undefined && ancestor !== null}<details class="base-context"><summary>Common ancestor</summary><pre class="source-code">{ancestor || "(Empty ancestor)"}</pre></details>{/if}
                     <details class="custom-resolution" open={typeof chunk.resolution === "object"}>
                       <summary>Custom resolution <span>Write the exact replacement</span></summary>
                       <div class="custom-body"><textarea class="gp-field-multi" rows={4} maxlength={1024 * 1024} aria-label={`Custom resolution for conflict ${chunk.chunk_index + 1}`} placeholder="Type the exact content this conflict should resolve to…" disabled={isSaving}
