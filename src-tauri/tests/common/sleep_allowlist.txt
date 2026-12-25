@@ -294,6 +294,12 @@ site | src/leak_scan/recall_tests.rs | run | 0 | bounded-poll
 site | src/logging/performance.rs | a_burst_of_quick_calls_wakes_the_watchdog_once_not_once_per_call | 0 | spacing
 site | src/logging/performance.rs | wait_until | 0 | bounded-poll
 
+# src/mavi/delegate/tests.rs
+site | src/mavi/delegate/tests.rs | FakeCouncil::brief | 0 | unbounded-poll   # a start is held open until the test lets it go on
+site | src/mavi/delegate/tests.rs | Bench::pause | 0 | linger
+site | src/mavi/delegate/tests.rs | background_work_and_the_turn_it_starts_are_waited_for | 0 | linger
+site | src/mavi/delegate/tests.rs | a_stop_at_any_moment_of_a_start_leaves_no_agent | 0 | race-widen
+
 # src/mavi/session.rs
 site | src/mavi/session.rs | written_answer | 0 | bounded-poll
 site | src/mavi/session.rs | ssh_session_retries_transient_255_disconnect_before_ending | 0 | bounded-poll   # retries send until the processor settles, with a 5 s deadline

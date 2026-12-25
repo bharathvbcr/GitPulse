@@ -48,9 +48,12 @@
     filterSlashCommands,
     formatAgentCatalogError,
     type AgentModelOption,
+    type MaviAgentKind,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
+  import { acpLaunchers } from "../../mavi/launchers.svelte";
+  import { attachmentsNote, newThreadProviders, providerLabel, takesAttachments } from "../../mavi/providers";
   import { isTauri } from "../../platform";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
@@ -79,8 +82,8 @@
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
   import Checkbox from "../Checkbox.svelte";
-  import LauncherIcon from "../LauncherIcon.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
+  import MaviProviderIcon from "./MaviProviderIcon.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
 
@@ -92,6 +95,7 @@
     prefill = "",
     preferWorktree = false,
     initialAgent,
+    initialLauncherId,
     initialModel,
     initialAttachments,
     dropActive = false,
@@ -104,7 +108,9 @@
     /** The start of the first message, from a request elsewhere in the app. */
     prefill?: string;
     preferWorktree?: boolean;
-    initialAgent?: "claude" | "agy";
+    initialAgent?: MaviAgentKind;
+    /** The custom launcher profile, when `initialAgent` is `acp`. */
+    initialLauncherId?: string;
     initialModel?: string;
     initialAttachments?: readonly MaviAttachmentDraft[];
     dropActive?: boolean;
@@ -125,7 +131,9 @@
       return "ask";
     }
   }
-  function seededModelFor(kind: "claude" | "agy"): string {
+  function seededModelFor(kind: MaviAgentKind): string {
+    // A custom launcher's own configuration names its model.
+    if (kind === "acp") return "";
     try {
       return modelChoiceOf(agentDefaults().defaults, kind).model ?? "";
     } catch {
@@ -135,6 +143,12 @@
 
   let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
+  let defaultCodexModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "codex").model ?? "");
+  function defaultModelOf(kind: MaviAgentKind): string {
+    if (kind === "claude") return defaultClaudeModel;
+    if (kind === "agy") return defaultAgyModel;
+    return kind === "codex" ? defaultCodexModel : "";
+  }
 
   const initialDraftKey = untrack(() => maviNewThreadDraftKey($currentRepoPath));
   const hasExplicitSeed = untrack(
@@ -144,10 +158,14 @@
     ? undefined
     : composerDraftStore.get<MaviNewThreadDraft>(initialDraftKey);
 
-  let agentChosen = Boolean(untrack(() => initialAgent) || initialDraft?.agent);
-  let agent = $state<"claude" | "agy">(
-    untrack(() => initialAgent ?? initialDraft?.agent ?? maviPrefs.defaultAgent),
+  const heldProvider = initialDraft ? newThreadProviders.get(initialDraftKey) : undefined;
+  const firstAgent: MaviAgentKind = untrack(
+    () => initialAgent ?? heldProvider?.backend ?? initialDraft?.agent ?? maviPrefs.defaultAgent,
   );
+
+  let agentChosen = Boolean(untrack(() => initialAgent) || heldProvider || initialDraft?.agent);
+  let agent = $state<MaviAgentKind>(firstAgent);
+  let launcherId = $state<string | null>(untrack(() => initialLauncherId ?? heldProvider?.launcherId ?? null));
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
@@ -181,7 +199,7 @@
       () =>
         initialModel ??
         initialDraft?.model ??
-        seededModelFor(initialAgent ?? initialDraft?.agent ?? maviPrefs.defaultAgent),
+        seededModelFor(firstAgent),
     ),
   );
   let applyAgyModelAsDefault = $state(true);
@@ -223,7 +241,10 @@
 
   function togglePopover(kind: Exclude<ToolbarPopover, null>) {
     openPopover = openPopover === kind ? null : kind;
-    if (openPopover === "agent") ensureAgentCatalogs();
+    if (openPopover === "agent") {
+      ensureAgentCatalogs();
+      if (agent === "codex") void loadAgentModels("codex");
+    }
   }
 
   // Trigger menu state (`/`, `@`, `&`)
@@ -258,6 +279,7 @@
   function ensureAgentCatalogs() {
     if (requestedCatalogs) return;
     requestedCatalogs = true;
+    void acpLaunchers.load();
     void loadAgentModels("claude");
     void loadAgentModels("agy");
   }
@@ -288,7 +310,13 @@
   let modelsError = $derived(
     formatAgentCatalogError({ claude: claudeCatalogState, agy: agyCatalogState }),
   );
-  let activeCatalogState = $derived(agent === "claude" ? claudeCatalogState : agyCatalogState);
+  let codexCatalogState = $derived($agentModelCatalogs.codex);
+  let codexCatalogModels = $derived(
+    codexCatalogState?.status === "ready" ? codexCatalogState.catalog.models : codexCatalogState?.previous?.models ?? [],
+  );
+  let activeCatalogState = $derived(
+    agent === "claude" ? claudeCatalogState : agent === "agy" ? agyCatalogState : agent === "codex" ? codexCatalogState : undefined,
+  );
   let activeCatalogLoading = $derived(activeCatalogState?.status === "loading");
   let activeCatalogError = $derived(
     activeCatalogState?.status === "failed" ? activeCatalogState.message : null,
@@ -319,7 +347,12 @@
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
   );
   let allAgentModels = $derived(
-    buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels }),
+    buildAgentModelOptions({
+      claude: claudeCatalogModels,
+      agy: agyCatalogModels,
+      codex: codexCatalogModels,
+      acp: acpLaunchers.profiles,
+    }),
   );
   let matchedAgentModels = $derived(
     activeTrigger?.kind === "&" ? filterAgentModels(allAgentModels, activeTrigger.query) : [],
@@ -380,6 +413,13 @@
       if (saved.agent) {
         agentChosen = true;
         agent = saved.agent;
+        launcherId = null;
+      }
+      const held = newThreadProviders.get(key);
+      if (held) {
+        agentChosen = true;
+        agent = held.backend;
+        launcherId = held.launcherId;
       }
       if (saved.model !== undefined) model = saved.model;
       if (saved.mode) mode = saved.mode;
@@ -411,6 +451,7 @@
   }
 
   function clearDraft(): void {
+    newThreadProviders.delete(draftKey);
     composerDraftStore.delete(draftKey);
   }
 
@@ -425,11 +466,15 @@
         host,
         dir,
         newWorktree,
-        agent,
-        model,
+        // The saved draft knows only these two; the others are remembered
+        // beside it for this run, and a model never outlives its agent.
+        agent: agent === "claude" || agent === "agy" ? agent : undefined,
+        model: agent === "claude" || agent === "agy" ? model : undefined,
         mode,
         attachments: [...attachments],
       });
+      if (agent === "codex" || agent === "acp") newThreadProviders.set(key, { backend: agent, launcherId });
+      else newThreadProviders.delete(key);
     } else if (composerDraftStore.has(key)) {
       composerDraftStore.delete(key);
     }
@@ -471,7 +516,10 @@
     }
   });
 
-  let defaultForAgent = $derived(agent === "claude" ? defaultClaudeModel : defaultAgyModel);
+  let agentName = $derived(agent === "agy" ? "Antigravity" : providerLabel(agent, launcherId, acpLaunchers.profiles));
+  /** Why the chosen agent takes no files, or null when it does. */
+  let filesNote = $derived(agent === "agy" || takesAttachments(agent) ? null : attachmentsNote(agentName));
+  let defaultForAgent = $derived(defaultModelOf(agent));
   let modelOverridden = $derived(model.trim() !== defaultForAgent);
   let agyModelDiffersFromDefault = $derived(agent === "agy" && model.trim() !== defaultAgyModel);
   let agyHasInMemoryImage = $derived(
@@ -483,6 +531,8 @@
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
   let ready = $derived(
     (message.trim().length > 0 || attachments.length > 0) &&
+      !(filesNote && attachments.length > 0) &&
+      (agent !== "acp" || !!launcherId) &&
       (agent === "agy"
         ? !!$currentRepoPath
         : (mode !== "bypass" || acknowledged) &&
@@ -551,8 +601,9 @@
   async function selectAgentModel(opt: AgentModelOption) {
     agentChosen = true;
     agent = opt.agent;
-    model = opt.model ?? (opt.agent === "claude" ? defaultClaudeModel : defaultAgyModel);
-    if (opt.agent === "agy") {
+    launcherId = opt.launcherId ?? null;
+    model = opt.model ?? defaultModelOf(opt.agent);
+    if (opt.agent !== "claude") {
       where = "local";
       acknowledged = false;
     }
@@ -585,12 +636,15 @@
     promptEl?.focus();
   }
 
-  function switchAgent(nextAgent: "claude" | "agy") {
-    if (agent === nextAgent) return;
+  function switchAgent(nextAgent: MaviAgentKind, nextLauncher: string | null = null) {
+    if (agent === nextAgent && launcherId === nextLauncher) return;
     agentChosen = true;
     agent = nextAgent;
-    model = nextAgent === "claude" ? defaultClaudeModel : defaultAgyModel;
-    if (nextAgent === "agy") {
+    launcherId = nextLauncher;
+    model = defaultModelOf(nextAgent);
+    if (nextAgent === "codex") void loadAgentModels("codex");
+    // Only Claude Code runs over ssh.
+    if (nextAgent !== "claude") {
       where = "local";
       acknowledged = false;
     }
@@ -641,8 +695,15 @@
     }
   }
 
+  /** Says why the chosen agent takes no files; true when it was said. */
+  function refusesFiles(): boolean {
+    if (!filesNote) return false;
+    toastStore.info(filesNote);
+    return true;
+  }
+
   export async function attachPaths(paths: readonly string[]): Promise<void> {
-    if (paths.length === 0) return;
+    if (paths.length === 0 || refusesFiles()) return;
     const { toInspect, skipped } = planPathAttachments(attachments, paths);
     if (toInspect.length === 0) {
       if (skipped > 0) {
@@ -662,6 +723,7 @@
   }
 
   export async function attachFiles(files: FileList | readonly File[]): Promise<void> {
+    if (refusesFiles()) return;
     try {
       const drafts = await readBrowserFiles(files);
       mergeIncomingAttachments(drafts);
@@ -671,6 +733,7 @@
   }
 
   async function pickFiles() {
+    if (refusesFiles()) return;
     if (isTauri()) {
       try {
         const picked = await maviClient.pickFiles($currentRepoPath);
@@ -801,6 +864,8 @@
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
+        backend: agent,
+        launcherId: agent === "acp" ? launcherId : null,
         firstMessage: finalMessage,
         onFirstMessageSent: () => onSent?.(finalMessage),
         attachments: attachments.length > 0 ? [...attachments] : undefined,
@@ -891,6 +956,23 @@
     }
   }
 </script>
+
+{#snippet agentChoice(kind: MaviAgentKind, launcher: string | null, label: string)}
+  {@const picked = agent === kind && launcherId === launcher}
+  <button
+    type="button"
+    class="gp-menu-item"
+    class:bg-surfaceHover={picked}
+    aria-pressed={picked}
+    data-agent={kind}
+    onclick={() => switchAgent(kind, launcher)}
+  >
+    <MaviProviderIcon backend={kind} size={13} />
+    <span class="min-w-0 flex-1 truncate text-xs text-textPrimary">{label}</span>
+    {#if kind === "acp"}<span class="text-micro text-textMuted shrink-0">Custom</span>{/if}
+    {#if picked}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
+  </button>
+{/snippet}
 
 <svelte:window ondragend={resetDrag} ondrop={resetDrag} onblur={resetDrag} />
 
@@ -987,8 +1069,8 @@
             data-testid="mavi-start-agent-pill"
             onclick={() => togglePopover("agent")}
           >
-            <LauncherIcon kind={agent} size={13} />
-            <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
+            <MaviProviderIcon backend={agent} size={13} />
+            <span class="font-medium text-textPrimary truncate max-w-36">{agentName}</span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
@@ -1006,32 +1088,21 @@
               aria-label="Agent and model"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
-                <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Agent">
-                  <button
-                    type="button"
-                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
-                    data-active={agent === "claude"}
-                    aria-pressed={agent === "claude"}
-                    onclick={() => switchAgent("claude")}
-                  >
-                    <LauncherIcon kind="claude" size={12} />
-                    <span>Claude Code</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
-                    data-active={agent === "agy"}
-                    aria-pressed={agent === "agy"}
-                    onclick={() => switchAgent("agy")}
-                  >
-                    <LauncherIcon kind="agy" size={12} />
-                    <span>Antigravity</span>
-                  </button>
+                <div class="flex flex-col gap-0.5" role="group" aria-label="Agent">
+                  {@render agentChoice("claude", null, "Claude Code")}
+                  {@render agentChoice("codex", null, "Codex")}
+                  {@render agentChoice("agy", null, "Antigravity")}
+                  {#each acpLaunchers.profiles as profile (profile.id)}
+                    {@render agentChoice("acp", profile.id, profile.label)}
+                  {/each}
+                  {#if acpLaunchers.error}
+                    <p class="px-2.5 py-1 text-micro text-warn leading-snug" role="status">Couldn't read your custom launchers: {acpLaunchers.error}</p>
+                  {/if}
                 </div>
 
                 <div class="flex items-center justify-between gap-2 px-1">
                   <span class="gp-label">Models</span>
-                  <button
+                  {#if agent !== "acp"}<button
                     type="button"
                     class="gp-btn"
                     data-variant="ghost"
@@ -1039,11 +1110,11 @@
                     disabled={activeCatalogLoading}
                     aria-label="Refresh models"
                     title="Refresh model list"
-                    onclick={() => void loadAgentModels(agent, true)}
+                    onclick={() => agent !== "acp" && void loadAgentModels(agent, true)}
                   >
                     <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
                     <span>Refresh</span>
-                  </button>
+                  </button>{/if}
                 </div>
 
                 <div class="flex flex-col gap-0.5 max-h-48 overflow-y-auto">
@@ -1069,7 +1140,9 @@
                   {:else if activeCatalogError && pickerModelsForActiveAgent.length === 0}
                     <p role="alert" class="px-2.5 py-1.5 text-micro text-warn leading-snug">{activeCatalogError}</p>
                   {:else if pickerModelsForActiveAgent.length === 0}
-                    <p class="px-2.5 py-1.5 text-micro text-textMuted">No models listed.</p>
+                    <p class="px-2.5 py-1.5 text-micro text-textMuted">
+                      {agent === "acp" ? "Its own configuration chooses the model unless you name one." : "No models listed."}
+                    </p>
                   {/if}
 
                   {#each pickerModelsForActiveAgent as opt (opt.id)}
@@ -1156,6 +1229,9 @@
               aria-label="Where the agent runs"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
+                {#if agent === "codex" || agent === "acp"}
+                  <p class="text-micro text-textMuted px-1">{agentName} threads run on this computer. Only Claude Code runs on an SSH host.</p>
+                {:else}
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Target environment">
                   <button
                     type="button"
@@ -1180,6 +1256,8 @@
                     <span>SSH host</span>
                   </button>
                 </div>
+
+                {/if}
 
                 {#if where === "local"}
                   {#if $currentRepoPath}
@@ -1206,8 +1284,8 @@
           {/if}
         </div>
 
-        <!-- Mode pill (Claude Code native threads) -->
-        {#if agent === "claude"}
+        <!-- Mode pill (native threads; the terminal dock asks Antigravity itself) -->
+        {#if agent !== "agy"}
           <MaviModePicker
             {mode}
             place="below"
@@ -1228,8 +1306,9 @@
           type="button"
           class="gp-icon-btn"
           data-size="sm"
+          disabled={!!filesNote}
           aria-label="Attach files"
-          title="Attach files (/attach)"
+          title={filesNote ?? "Attach files (/attach)"}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => void pickFiles()}
         >
@@ -1332,6 +1411,13 @@
     </div>
   {/if}
 
+  {#if filesNote}
+    {@const blocked = attachments.length > 0}
+    <p class="text-meta w-full mx-0 {blocked ? 'gp-notice' : 'text-textMuted text-center'}" data-tone={blocked ? "warn" : undefined} role="status">
+      {filesNote}{blocked ? " Remove the attached files to start." : ""}{agent === "acp" ? ` ${agentName} can't pick up the conversation once its agent has ended.` : ""}
+    </p>
+  {/if}
+
   {#if agent === "agy"}
     <div class="w-full flex flex-col items-center gap-2">
       {#if agyHasInMemoryImage}
@@ -1340,7 +1426,7 @@
         </p>
       {/if}
       <p class="text-meta text-textMuted flex items-center gap-1.5">
-        <LauncherIcon kind="agy" size={12} />
+        <MaviProviderIcon backend="agy" size={12} />
         <span>Starts an Antigravity session in the terminal dock</span>
       </p>
       {#if agyModelDiffersFromDefault}
@@ -1363,7 +1449,7 @@
     </div>
   {/if}
 
-  {#if mode === "bypass" && agent === "claude"}
+  {#if mode === "bypass" && agent !== "agy"}
     <div role="alert" class="gp-notice w-full mx-0" data-tone="danger">
       <Checkbox
         label="I understand the agent will run any command and edit any file without asking."
@@ -1424,7 +1510,7 @@
     -webkit-text-fill-color: rgb(var(--c-text-faint));
   }
   .mavi-start-popover {
-    max-height: min(72vh, 26rem);
+    max-height: min(80vh, 34rem);
     overflow-y: auto;
   }
   .mavi-ssh {

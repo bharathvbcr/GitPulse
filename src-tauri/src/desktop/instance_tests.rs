@@ -3166,3 +3166,131 @@ fn an_op_record_that_goes_unanswered_after_the_send_is_sent_unanswered() {
     release_tx.send(()).unwrap();
     drop(owner);
 }
+
+fn thread_call(op: &str) -> crate::delegation::ThreadCall {
+    let mut call = serde_json::json!({
+        "op": op, "caller": "ext-mavi-0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b",
+    });
+    match op {
+        "wait" => call["delegation_ids"] = serde_json::json!(["dlg-1"]),
+        _ => call["delegation_id"] = serde_json::json!("dlg-1"),
+    }
+    serde_json::from_value(call).unwrap()
+}
+
+#[test]
+fn a_delegation_call_carries_its_repository_and_is_refused_until_attached() {
+    let dir = profile();
+    let owner = primary(dir.path());
+    let early = secondary(dir.path()).mavi_orchestrate("t-0", "/repo", thread_call("stop"));
+    assert_eq!(early, Err("thread delegation is not attached".into()));
+    owner.attach_mavi_orchestrate(Arc::new(|repo, call, gone| {
+        assert!(!gone(), "the asker waits for this");
+        Ok(serde_json::json!({ "repo": repo, "call": call }))
+    }));
+    let call = thread_call("status");
+    let answer = secondary(dir.path())
+        .mavi_orchestrate("t-1", "/repo", call.clone())
+        .unwrap();
+    assert_eq!(answer, serde_json::json!({ "repo": "/repo", "call": call }));
+    let relative = secondary(dir.path()).mavi_orchestrate("t-2", "repo", call);
+    assert!(relative.unwrap_err().contains("absolute"));
+}
+
+/// Parents that all wait must not keep one of them from stopping a thread, and
+/// must not use the terminals' places.
+#[test]
+fn waits_leave_places_for_other_delegation_calls() {
+    let dir = profile();
+    let owner = primary(dir.path());
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicBool::new(false));
+    {
+        let (entered, release) = (entered.clone(), release.clone());
+        owner.attach_mavi_orchestrate(Arc::new(move |_, call, _| {
+            if call.is_wait() {
+                entered.fetch_add(1, Ordering::AcqRel);
+                assert!(crate::test_support::wait_until(
+                    Duration::from_secs(30),
+                    || release.load(Ordering::Acquire)
+                ));
+            }
+            Ok(serde_json::json!({}))
+        }));
+    }
+    let ask = |op: &'static str| {
+        let dir = dir.path().to_path_buf();
+        std::thread::spawn(move || secondary(&dir).mavi_orchestrate("t", "/repo", thread_call(op)))
+    };
+    let waits: Vec<_> = (0..MAX_MAVI_WAITS).map(|_| ask("wait")).collect();
+    assert!(crate::test_support::wait_until(
+        Duration::from_secs(20),
+        || entered.load(Ordering::Acquire) == MAX_MAVI_WAITS
+    ));
+    let over = ask("wait").join().unwrap().unwrap_err();
+    assert!(is_busy_refusal(&over), "{over}");
+    ask("stop").join().unwrap().unwrap();
+    assert_eq!(owner.shared.orchestrating.load(Ordering::Acquire), 0);
+    release.store(true, Ordering::Release);
+    for wait in waits {
+        wait.join().unwrap().unwrap();
+    }
+    ask("wait").join().unwrap().unwrap();
+}
+
+/// A parent agent that is ended closes its connection. Its wait must learn that
+/// while it lasts: a result it then read would count as heard.
+#[test]
+fn a_wait_learns_that_its_asker_has_gone() {
+    let dir = profile();
+    let owner = primary(dir.path());
+    let (told, saw_it_go) = std::sync::mpsc::channel();
+    let told = Mutex::new(told);
+    let entered = Arc::new(AtomicBool::new(false));
+    let began = Arc::clone(&entered);
+    owner.attach_mavi_orchestrate(Arc::new(move |_, _, gone| {
+        began.store(true, Ordering::Release);
+        let went = crate::test_support::wait_until(Duration::from_secs(20), gone);
+        let _ = told.lock().unwrap().send(went);
+        Err("gone".into())
+    }));
+    let mut asker = secondary(dir.path());
+    write_frame(
+        &mut asker.stream,
+        &Envelope {
+            v: PROTOCOL,
+            request: Request::MaviOrchestrate {
+                id: "t".into(),
+                repo: "/repo".into(),
+                call: thread_call("wait"),
+            },
+        },
+    )
+    .unwrap();
+    // One that left before its call began would not be asked about at all.
+    assert!(crate::test_support::wait_until(
+        Duration::from_secs(20),
+        || entered.load(Ordering::Acquire)
+    ));
+    drop(asker);
+    assert!(saw_it_go.recv_timeout(Duration::from_secs(30)).unwrap());
+}
+
+#[test]
+fn an_agent_is_told_what_a_failed_delegation_call_means() {
+    // The very words an owner that lacks a request kind refuses it with.
+    let unknown = serde_json::from_str::<Request>(r#"{"kind":"not_a_request"}"#).unwrap_err();
+    let older = AskFailure {
+        reached: Reached::Refused,
+        why: format!("malformed request: {unknown}"),
+    };
+    assert!(delegation_failure(older, true).contains("older than this tool"));
+    let silent = || AskFailure::unanswered("read: timed out");
+    assert!(delegation_failure(silent(), true).contains("waylode_thread_status"));
+    assert_eq!(delegation_failure(silent(), false), "read: timed out");
+    let refused = AskFailure {
+        reached: Reached::Refused,
+        why: "A delegated thread cannot delegate further.".into(),
+    };
+    assert!(delegation_failure(refused, true).ends_with("delegate further."));
+}

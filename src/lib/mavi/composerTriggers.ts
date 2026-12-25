@@ -3,9 +3,14 @@
 
 import { HANDOFF_MODEL_CHOICES } from "../terminal/agentDefaults";
 import type { CatalogState } from "../terminal/agentModelCatalog";
+import type { LauncherName } from "./providers";
+import type { MaviBackend } from "./types";
 
 export type TriggerKind = "/" | "@" | "&";
+/** Launchers whose model catalogs the menus load. */
 export type TriggerAgentKind = "claude" | "agy";
+/** Every agent a new thread or terminal session can be started with. */
+export type MaviAgentKind = MaviBackend | "agy";
 
 export interface ActiveTrigger {
   readonly kind: TriggerKind;
@@ -24,11 +29,17 @@ export interface SlashCommandItem {
   readonly requiresThread?: boolean;
   readonly requiresWorking?: boolean;
   readonly requiresStartPage?: boolean;
+  /** Works only on a thread that runs on this computer. */
+  readonly requiresLocal?: boolean;
+  /** Works only on a Claude Code thread. */
+  readonly requiresClaude?: boolean;
 }
 
 export interface AgentModelOption {
   readonly id: string;
-  readonly agent: "claude" | "agy";
+  readonly agent: MaviAgentKind;
+  /** The custom launcher profile, for an ACP agent. */
+  readonly launcherId?: string;
   readonly agentLabel: string;
   readonly model: string | null;
   readonly label: string;
@@ -70,6 +81,25 @@ const SLASH_COMMANDS: readonly SlashCommandItem[] = [
     description: "Move this conversation to a Claude Code terminal tab",
     kind: "action",
     requiresThread: true,
+    requiresClaude: true,
+  },
+  {
+    id: "delegate",
+    command: "/delegate",
+    label: "Delegate",
+    description: "Give part of this work to another agent, in a checkout of its own",
+    kind: "action",
+    requiresThread: true,
+    requiresLocal: true,
+  },
+  {
+    id: "continue",
+    command: "/continue",
+    label: "Continue with another agent",
+    description: "End this agent and carry the conversation over to a different one",
+    kind: "action",
+    requiresThread: true,
+    requiresLocal: true,
   },
   {
     id: "stop",
@@ -244,12 +274,14 @@ export function applyTriggerReplacement(
  */
 export function filterSlashCommands(
   query: string,
-  context: { inThread: boolean; working: boolean },
+  context: { inThread: boolean; working: boolean; local?: boolean; claude?: boolean },
 ): SlashCommandItem[] {
   const eligible = SLASH_COMMANDS.filter((item) => {
     if (item.requiresThread && !context.inThread) return false;
     if (item.requiresWorking && !context.working) return false;
     if (item.requiresStartPage && context.inThread) return false;
+    if (item.requiresLocal && context.local === false) return false;
+    if (item.requiresClaude && context.claude === false) return false;
     return true;
   });
 
@@ -383,6 +415,10 @@ export function filterRepoFiles(
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
   agy?: readonly { id: string; label: string | null }[];
+  /** Codex's models; absent leaves Codex out, an empty list offers it with its own default. */
+  codex?: readonly { id: string; label: string | null }[];
+  /** Custom launcher profiles in ACP mode. */
+  acp?: readonly LauncherName[];
 }): AgentModelOption[] {
   const options: AgentModelOption[] = [
     {
@@ -404,6 +440,30 @@ export function buildAgentModelOptions(catalogs: {
       isAgentDefault: true,
     },
   ];
+
+  if (catalogs.codex) {
+    options.push({
+      id: "codex",
+      agent: "codex",
+      agentLabel: "Codex",
+      model: null,
+      label: "Codex",
+      detail: "Use Codex's default model",
+      isAgentDefault: true,
+    });
+  }
+  for (const launcher of catalogs.acp ?? []) {
+    options.push({
+      id: `acp:${launcher.id}`,
+      agent: "acp",
+      launcherId: launcher.id,
+      agentLabel: "Custom agent",
+      model: null,
+      label: launcher.label,
+      detail: "Custom launcher, over ACP",
+      isAgentDefault: true,
+    });
+  }
 
   const claudeLabels = new Map<string, string | null>();
   for (const entry of catalogs.claude ?? []) {
@@ -447,6 +507,21 @@ export function buildAgentModelOptions(catalogs: {
       model: entry.id,
       label: cleanLabel ?? entry.id,
       detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Antigravity model",
+    });
+  }
+
+  const seenCodex = new Set<string>();
+  for (const entry of catalogs.codex ?? []) {
+    if (seenCodex.has(entry.id)) continue;
+    seenCodex.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `codex:${entry.id}`,
+      agent: "codex",
+      agentLabel: "Codex",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
     });
   }
 

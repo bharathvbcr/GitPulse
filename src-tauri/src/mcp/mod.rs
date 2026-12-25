@@ -67,6 +67,7 @@ pub mod prompts;
 pub mod resources;
 #[cfg(test)]
 mod split_scope_tests;
+pub(crate) mod threads;
 #[cfg(test)]
 mod tool_alias_tests;
 // Unix-only: its fixtures are `git init`s and it runs the tools in-process.
@@ -6221,6 +6222,7 @@ fn build_tools() -> Vec<Value> {
             }),
         ),
     ];
+    tools.extend(threads::tool_definitions());
     tools.extend(devmap_parity::tool_definitions());
     tools
 }
@@ -6244,7 +6246,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (105 canonical tools by default: 92 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (110 canonical tools by default: 97 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Mavi thread hands to other Mavi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Mavi thread only, and results arrive on their own, so do not poll). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -8527,6 +8529,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
         "waylode_checkpoint_restore" => handle_checkpoint_restore(parse(name, arguments)?),
         "waylode_worktree_commit" => handle_worktree_commit(parse(name, arguments)?),
+        "waylode_thread_delegate" => threads::delegate(parse(name, arguments)?),
+        "waylode_thread_status" => threads::status(parse(name, arguments)?),
+        "waylode_thread_wait" => threads::wait(parse(name, arguments)?),
+        "waylode_thread_message" => threads::message(parse(name, arguments)?),
+        "waylode_thread_stop" => threads::stop(parse(name, arguments)?),
         name if name.starts_with("devmap_") => {
             devmap_parity::handle(name, arguments).map_err(CommandError::into_message)
         }
@@ -12100,6 +12107,9 @@ mod tests {
                             | "waylode_agent_wait"
                             | "waylode_claim_transfer"
                             | "waylode_awake_session"
+                            | "waylode_thread_delegate"
+                            | "waylode_thread_message"
+                            | "waylode_thread_stop"
                             | "waylode_pr_create"
                             | "waylode_pr_review"
                             | "waylode_pr_merge"
@@ -14104,6 +14114,20 @@ mod tests {
                 &pooled_child_id,
                 crate::terminal::KillOrigin::Unspecified,
             );
+            // The thread tools answer only a Mavi thread's agent, which its owner
+            // key names. That the app's real answers have this shape is held by
+            // `every_answer_meets_the_schema_its_tool_advertises`.
+            {
+                owner.attach_mavi_orchestrate(std::sync::Arc::new(|_, call, _| {
+                    Ok(threads::tests::sample_answer(&call))
+                }));
+                let serial = crate::test_support::env::env_serial();
+                let _thread = threads::tests::as_a_mavi_thread(&serial);
+                for (name, arguments) in threads::tests::calls(&wt_repo) {
+                    call_writer(name, arguments, &mut validated)
+                        .unwrap_or_else(|| panic!("{name} succeeds"));
+                }
+            }
             #[cfg(target_os = "macos")]
             {
                 owner.attach_awake_status(std::sync::Arc::new(|| {
@@ -17382,6 +17406,18 @@ mod tests {
                 json!({ "repo_path": repo, "pool_id": "pool-probe", "pool_token": "gppt_probe_0123456789" }),
             ),
             (
+                "waylode_thread_delegate",
+                json!({ "repo_path": repo, "task": "probe", "agent": "claude" }),
+            ),
+            (
+                "waylode_thread_message",
+                json!({ "repo_path": repo, "delegation_id": "dlg-1", "message": "probe" }),
+            ),
+            (
+                "waylode_thread_stop",
+                json!({ "repo_path": repo, "delegation_id": "dlg-1" }),
+            ),
+            (
                 "waylode_inbox_answer",
                 json!({ "repo_path": repo, "from_agent": "agent-untrusted", "thread_key": "t-untrusted", "body": "probe" }),
             ),
@@ -18738,6 +18774,11 @@ mod tests {
             ("waylode_pr_execute_plan", PrExecutePlanArgs),
             ("waylode_best_of_n_list", BestOfNListArgs),
             ("waylode_best_of_n_compare", BestOfNRaceArgs),
+            ("waylode_thread_delegate", threads::ThreadDelegateArgs),
+            ("waylode_thread_status", threads::ThreadStatusArgs),
+            ("waylode_thread_wait", threads::ThreadWaitArgs),
+            ("waylode_thread_message", threads::ThreadMessageArgs),
+            ("waylode_thread_stop", threads::ThreadStopArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -18909,6 +18950,11 @@ mod tests {
                 ("waylode_pr_cluster", PrClusterArgs),
                 ("waylode_pr_plan_dry_run", PrPlanDryRunArgs),
                 ("waylode_pr_execute_plan", PrExecutePlanArgs),
+                ("waylode_thread_delegate", threads::ThreadDelegateArgs),
+                ("waylode_thread_status", threads::ThreadStatusArgs),
+                ("waylode_thread_wait", threads::ThreadWaitArgs),
+                ("waylode_thread_message", threads::ThreadMessageArgs),
+                ("waylode_thread_stop", threads::ThreadStopArgs),
                 ("devmap_status", RepoArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),

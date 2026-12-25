@@ -9,6 +9,7 @@
    */
   import {
     ArrowUpRight,
+    CornerDownRight,
     Eraser,
     FileCode2,
     FileDiff,
@@ -17,6 +18,7 @@
     Plus,
     Power,
     RefreshCw,
+    Shuffle,
     SlidersHorizontal,
     Sparkles,
     Square,
@@ -25,7 +27,7 @@
     X,
   } from "@lucide/svelte";
   import { LAYERS } from "../../ui/layers";
-  import LauncherIcon from "../LauncherIcon.svelte";
+  import MaviProviderIcon from "./MaviProviderIcon.svelte";
   import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";
 
   let {
@@ -73,6 +75,8 @@
     changes: FileDiff,
     terminal: Terminal,
     handoff: ArrowUpRight,
+    delegate: CornerDownRight,
+    continue: Shuffle,
     stop: Square,
     customize: SlidersHorizontal,
     clear: Eraser,
@@ -267,7 +271,7 @@
               onmouseenter={() => onHoverIndex(i)}
               onclick={() => onSelectAgentModel(opt)}
             >
-              <LauncherIcon kind={opt.agent} size={13} />
+              <MaviProviderIcon backend={opt.agent} size={13} />
               <span class="text-xs font-medium text-textPrimary shrink-0">{opt.label}</span>
               <span
                 class="gp-chip shrink-0"

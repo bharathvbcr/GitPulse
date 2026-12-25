@@ -18,6 +18,8 @@
 
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
+use crate::campaigns::runner::ReplyCollector;
+use crate::delegation::{bounded, DelegateBackend, MAX_RESULT_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -75,6 +77,27 @@ pub enum MaviBackend {
     Acp,
 }
 
+impl From<DelegateBackend> for MaviBackend {
+    fn from(backend: DelegateBackend) -> Self {
+        match backend {
+            DelegateBackend::Claude => Self::Claude,
+            DelegateBackend::Codex => Self::Codex,
+            DelegateBackend::Acp => Self::Acp,
+        }
+    }
+}
+
+/// Which thread a session belongs to, fixed when it starts.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ThreadTies {
+    /// The page's key for the thread, the same across resumes.
+    pub thread_key: Option<String>,
+    /// The key of the thread that delegated this one. Set only by the host.
+    pub parent_key: Option<String>,
+    /// The custom ACP agent's launcher profile.
+    pub launcher_id: Option<String>,
+}
+
 /// Where the agent runs.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -124,6 +147,12 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// The page's key for the thread, the same across resumes.
+    pub thread_key: Option<String>,
+    /// The key of the thread that delegated this one, if one did.
+    pub parent_key: Option<String>,
+    /// The custom ACP agent's launcher profile, when it runs one.
+    pub launcher_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -192,6 +221,118 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    reply: ReplyTracker,
+    /// The agent is saying something in a turn nobody here sent (see
+    /// `turn_ends`): the phase stays `Idle`, but it is not between turns.
+    own_turn: bool,
+}
+
+/// How long a turn of the agent's own may be silent before it is taken for
+/// over. Its end is told like any other turn's; this is for one that never is.
+const OWN_TURN_SILENCE_MS: u64 = 10 * 60 * 1000;
+
+impl Core {
+    fn in_own_turn(&self) -> bool {
+        self.own_turn && now_ms().saturating_sub(self.last_activity_ms) < OWN_TURN_SILENCE_MS
+    }
+}
+
+/// Whether this line is the agent itself at work, not one of its subagents.
+fn speaks_for_itself(value: &Value) -> bool {
+    matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("assistant" | "stream_event")
+    ) && value
+        .get("parent_tool_use_id")
+        .is_none_or(|parent| parent.is_null())
+}
+
+/// The most of one reply that is kept. Far past what anyone is given, so the
+/// cut that readers see is made after redaction.
+const MAX_KEPT_REPLY: usize = 256 * 1024;
+
+/// What the agent last said since the last turn was sent, by
+/// [`ReplyCollector`]'s rules: its last message with text, a subagent's never.
+///
+/// An ACP agent sends its text only in pieces, so pieces are gathered too. A
+/// backend that also sends the finished message replaces them with it.
+#[derive(Debug, Clone, Default)]
+struct ReplyTracker {
+    last: String,
+    streaming: String,
+    cut: bool,
+}
+
+/// An agent's last reply, for whoever is told about its work: redacted, then
+/// cut to [`MAX_RESULT_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LastReply {
+    pub text: String,
+    /// Part of the middle was left out. A verdict in such a reply cannot be
+    /// relied on: a second one may be in what is missing.
+    pub truncated: bool,
+}
+
+impl ReplyTracker {
+    fn feed(&mut self, value: &Value, line: &str) {
+        if value
+            .get("parent_tool_use_id")
+            .is_some_and(|parent| !parent.is_null())
+        {
+            return;
+        }
+        match value.get("type").and_then(Value::as_str) {
+            Some("stream_event") => {
+                if let Some(text) = value.pointer("/event/delta/text").and_then(Value::as_str) {
+                    self.streaming.push_str(text);
+                    if self.streaming.len() > 2 * MAX_KEPT_REPLY {
+                        let said = std::mem::take(&mut self.streaming);
+                        self.streaming = self.keep(said);
+                    }
+                }
+            }
+            Some("assistant" | "result") => {
+                let mut said = ReplyCollector::default();
+                said.feed(line);
+                let text = said.reply();
+                if !text.is_empty() {
+                    self.last = self.keep(text);
+                    self.streaming.clear();
+                } else if !self.streaming.trim().is_empty() {
+                    // A tool call closes the message before it, and a turn's end
+                    // the last one.
+                    let said = std::mem::take(&mut self.streaming);
+                    self.last = self.keep(said);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn keep(&mut self, text: String) -> String {
+        if text.len() <= MAX_KEPT_REPLY {
+            return text;
+        }
+        self.cut = true;
+        bounded(&crate::ledger::redact::text(&text), MAX_KEPT_REPLY).0
+    }
+
+    /// None when the agent said nothing.
+    fn reply(&self) -> Option<LastReply> {
+        let said = if self.streaming.trim().is_empty() {
+            &self.last
+        } else {
+            &self.streaming
+        };
+        if said.trim().is_empty() {
+            return None;
+        }
+        let (text, cut) = bounded(&crate::ledger::redact::text(said), MAX_RESULT_BYTES);
+        Some(LastReply {
+            text,
+            truncated: cut || self.cut,
+        })
+    }
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -239,6 +380,7 @@ pub(crate) struct Session {
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
+    pub ties: ThreadTies,
     events: Mutex<Option<mpsc::Sender<Msg>>>,
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
@@ -737,7 +879,17 @@ impl Session {
         emit: Emit,
         history: super::history::History,
     ) -> Result<Arc<Session>, String> {
-        Self::spawn_with_reconnect(id, target, mode, model, command, emit, history, None)
+        Self::spawn_with_reconnect(
+            id,
+            target,
+            mode,
+            model,
+            command,
+            emit,
+            history,
+            None,
+            ThreadTies::default(),
+        )
     }
 
     /// Starts `command` with an optional bounded auto-reconnect policy for
@@ -752,6 +904,7 @@ impl Session {
         emit: Emit,
         history: super::history::History,
         reconnect: Option<ReconnectPolicy>,
+        ties: ThreadTies,
     ) -> Result<Arc<Session>, String> {
         let resumed = history.resumed.clone();
         command
@@ -788,6 +941,7 @@ impl Session {
             descendants: Arc::default(),
             at_work: Arc::default(),
             resumed,
+            ties,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
             backend_ctrl: Mutex::new(None),
@@ -818,6 +972,8 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                reply: ReplyTracker::default(),
+                own_turn: false,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -865,6 +1021,7 @@ impl Session {
         config: crate::remote::codex_app_server::CodexLaunchConfig,
         emit: Emit,
         resumed: Option<String>,
+        ties: ThreadTies,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -877,12 +1034,15 @@ impl Session {
             emit,
             resumed.clone(),
             ctrl_tx,
+            ties,
         )?;
         super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    /// `guidance` goes with the first turn.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
         target: MaviTarget,
@@ -890,7 +1050,9 @@ impl Session {
         model: Option<String>,
         config: crate::acp::AcpLaunchConfig,
         cwd: String,
+        guidance: Option<String>,
         emit: Emit,
+        ties: ThreadTies,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -903,8 +1065,9 @@ impl Session {
             emit,
             None,
             ctrl_tx,
+            ties,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        super::codex::spawn_acp_driver(config, cwd, model, guidance, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
@@ -918,6 +1081,7 @@ impl Session {
         emit: Emit,
         resumed: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
+        ties: ThreadTies,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
         let session = Arc::new(Session {
@@ -934,6 +1098,7 @@ impl Session {
             descendants: Arc::default(),
             at_work: Arc::default(),
             resumed,
+            ties,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             backend_ctrl: Mutex::new(Some(ctrl_tx)),
@@ -964,6 +1129,8 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                reply: ReplyTracker::default(),
+                own_turn: false,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -1212,7 +1379,23 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            thread_key: self.ties.thread_key.clone(),
+            parent_key: self.ties.parent_key.clone(),
+            launcher_id: self.ties.launcher_id.clone(),
         }
+    }
+
+    /// What the agent last said since the last turn was sent, `None` if
+    /// nothing. Complete once the turn has ended.
+    pub(crate) fn last_reply(&self) -> Option<LastReply> {
+        // Copied out: redacting a long reply must not hold up the agent's lines.
+        let said = self
+            .core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reply
+            .clone();
+        said.reply()
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -1357,6 +1540,32 @@ impl Session {
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
     ) -> Result<u64, String> {
+        self.send_turn(text, attachments, None)
+    }
+
+    /// Sends what this thread's delegated threads returned as one turn. The
+    /// timeline line says so (`"origin":"delegation"`): the person did not
+    /// write it.
+    ///
+    /// `proceed` is asked in the same step that begins the turn: after it
+    /// answers yes nothing else can take the thread first, and the text is on
+    /// its way unless this returns an error. It must not call the session.
+    pub(crate) fn send_delegation_results(
+        &self,
+        text: &str,
+        proceed: &dyn Fn() -> bool,
+    ) -> Result<u64, String> {
+        self.send_turn(text, &[], Some(("delegation", proceed)))
+    }
+
+    /// `host` names who the turn is from when it is not the person, with what
+    /// is asked before it begins.
+    fn send_turn(
+        &self,
+        text: &str,
+        attachments: &[wire::MaviAttachmentInput],
+        host: Option<(&str, &dyn Fn() -> bool)>,
+    ) -> Result<u64, String> {
         // A Codex or ACP backend takes a turn as text only: refuse attachments
         // rather than send the turn without them.
         if self.has_backend_ctrl() && !attachments.is_empty() {
@@ -1404,11 +1613,16 @@ impl Session {
             ) {
                 return Err("The thread changed state; try again.".into());
             }
+            if host.is_some_and(|(_, proceed)| core.in_own_turn() || !proceed()) {
+                return Err("The thread is no longer free for this.".into());
+            }
             core.turns += 1;
             core.phase = MaviPhase::Working;
+            core.own_turn = false;
             core.baseline = baseline;
             core.no_repo = baseline_note == Some("no_repo");
             core.interrupting = false;
+            core.reply = ReplyTracker::default();
             core.last_activity_ms = now_ms();
             core.turns
         };
@@ -1420,6 +1634,9 @@ impl Session {
         });
         if !timeline_attachments.is_empty() {
             note["attachments"] = json!(timeline_attachments);
+        }
+        if let Some((origin, _)) = host {
+            note["origin"] = json!(origin);
         }
         self.note("mavi_user", note);
         let deliver = if self.has_backend_ctrl() {
@@ -1682,6 +1899,24 @@ impl Session {
         self.exited.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether the agent is in a turn of its own (`Core::own_turn`).
+    pub(crate) fn in_own_turn(&self) -> bool {
+        self.core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .in_own_turn()
+    }
+
+    /// The process this session's agent runs as. None until a Codex or ACP
+    /// agent has been started.
+    pub(crate) fn process_id(&self) -> Option<u32> {
+        self.groups
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last()
+            .copied()
+    }
+
     /// What tells whether everything this session started has ended, without
     /// keeping the session and its replay ring alive. Ask before the session is
     /// stopped: what it started is looked for only from then on.
@@ -1847,6 +2082,7 @@ impl Session {
                             None
                         }
                     };
+                    let cut_short = unfinished.is_some();
                     self.flush(&mut batch, &mut status_dirty);
                     // A turn the process did not finish still changed files.
                     if let Some((baseline, turn)) = unfinished {
@@ -1856,6 +2092,13 @@ impl Session {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
                         core.pending.clear();
+                        // The turn it died in did not end well, whatever the one
+                        // before it did.
+                        if cut_short {
+                            let wanted = core.stopped || core.interrupting;
+                            core.last_turn =
+                                Some(if wanted { "interrupted" } else { "failed" }.to_owned());
+                        }
                         if let Some(pending) = core.pending_mode_switch.take() {
                             let _ = pending.tx.send(Err(
                                 "The agent ended before confirming the permission mode change."
@@ -1982,6 +2225,7 @@ impl Session {
             }
             Signal::TurnEnded => {
                 core.turn_ends += 1;
+                core.own_turn = false;
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Idle;
                 }
@@ -2096,7 +2340,16 @@ impl Session {
             Signal::None => {}
         }
         if let Some(value) = &prepared.value {
+            // Only Claude Code starts turns itself; the other backends may still
+            // send the last pieces of a turn that has ended.
+            if self.backend == MaviBackend::Claude
+                && core.phase == MaviPhase::Idle
+                && speaks_for_itself(value)
+            {
+                core.own_turn = true;
+            }
             dirty |= self.track(&mut core, value);
+            core.reply.feed(value, &prepared.text);
         }
         let entry = Self::push(&mut core, prepared.text, prepared.keep);
         let mode_entry = confirmed_mode
@@ -2340,7 +2593,7 @@ fn read_lines_admitting(
     }
 }
 
-fn describe_exit(status: std::process::ExitStatus) -> String {
+pub(super) fn describe_exit(status: std::process::ExitStatus) -> String {
     if let Some(code) = status.code() {
         return format!("exited with code {code}");
     }
@@ -2917,6 +3170,7 @@ read never
             emit,
             super::super::history::History::default(),
             Some(policy),
+            ThreadTies::default(),
         )
         .unwrap();
         session.send("go").unwrap();
@@ -2975,6 +3229,7 @@ read hold
             emit,
             super::super::history::History::default(),
             Some(policy),
+            ThreadTies::default(),
         )
         .unwrap();
 
@@ -3281,6 +3536,7 @@ exit 255
             emit,
             super::super::history::History::default(),
             Some(policy),
+            ThreadTies::default(),
         )
         .unwrap();
         let switched = session.set_mode("inspect".into(), "plan").unwrap();
@@ -3335,6 +3591,7 @@ exit 255
             emit,
             super::super::history::History::default(),
             Some(policy),
+            ThreadTies::default(),
         )
         .unwrap();
         wait_for(&seen, |s| {
@@ -3377,6 +3634,7 @@ exit 255
             emit2,
             super::super::history::History::default(),
             Some(policy2),
+            ThreadTies::default(),
         )
         .unwrap();
         wait_for(&seen2, |s| {
@@ -3459,6 +3717,7 @@ exit 255
             emit,
             super::super::history::History::default(),
             Some(policy),
+            ThreadTies::default(),
         )
         .unwrap();
         assert!(
@@ -3530,6 +3789,7 @@ exit 255
             emit,
             super::super::history::History::default(),
             Some(policy),
+            ThreadTies::default(),
         )
         .unwrap();
 
@@ -3597,6 +3857,7 @@ exit 255
             emit,
             super::super::history::History::default(),
             Some(policy),
+            ThreadTies::default(),
         )
         .unwrap();
 
@@ -4368,6 +4629,7 @@ done
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(5),
+            ..CodexLaunchConfig::default_for_repo(&root)
         };
         let (emit, seen) = collector();
         let session = Session::spawn_codex(
@@ -4380,6 +4642,7 @@ done
             cfg,
             emit,
             None,
+            ThreadTies::default(),
         )
         .unwrap();
 

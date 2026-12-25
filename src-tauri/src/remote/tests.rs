@@ -183,6 +183,7 @@ done
         approval_policy: CodexApprovalPolicy::OnRequest,
         sandbox_mode: CodexSandboxMode::WorkspaceWrite,
         rpc_timeout: Duration::from_secs(5),
+        ..CodexLaunchConfig::default_for_repo(temp.path())
     };
 
     let client = CodexAppServerClient::spawn(cfg).expect("spawn mock codex app-server");

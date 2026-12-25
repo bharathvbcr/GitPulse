@@ -23,7 +23,7 @@ direct registration, not both. The first beta (`v0.2.0-beta.1`) installed as `Gi
 The MCP server gives an agent the same facts the UI shows you: `waylode_insights` for worktrees, live
 sessions, collisions, ledger and code-graph health, plus `waylode_sessions`, `waylode_collision_risk`,
 `waylode_change_context`, the task-board tools, the `devmap_*` code-graph tools (*Whale Sonic*) and the worktree
-coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 105 tools (92 `waylode_*` + 13 `devmap_*`, including PR and merge-queue tools such as `waylode_pr_list`, `waylode_pr_triage`, `waylode_pr_order`, `waylode_pr_merge`, `waylode_merge_queue_plan`, and `waylode_worktree_merge_batch`, plus `waylode_host_load` and `waylode_checkpoint_restore`), 4 prompts (`waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief`) and 12 resources (10 facets, a manifest and a health document). The Git-backed read tools work in any MCP client for repositories a person has approved, that sit inside a trusted folder, or that are *inert* (their own Git setup names no program to run; the task board, reads included, and the agent-to-agent reads still need an approval, see [Security](SECURITY.md); beta.1 answers only repositories you trusted in the desktop app); the MCP server never grants trust. The MCP binary ships inside the app, with no separate download. The plugin also ships 12 skills (a2a, collisions, commit-and-merge, insights, load, merge-prs, merge-train, parallel-tasks, tasks, terminal, worktrees, wrap-up) for Claude Code and Codex; Antigravity's plugin carries MCP, skills and hooks, but registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes). The hooks are what enforce the guards, so a
+coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 110 tools (97 `waylode_*` + 13 `devmap_*`, including PR and merge-queue tools such as `waylode_pr_list`, `waylode_pr_triage`, `waylode_pr_order`, `waylode_pr_merge`, `waylode_merge_queue_plan`, and `waylode_worktree_merge_batch`, plus `waylode_host_load` and `waylode_checkpoint_restore`), 4 prompts (`waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief`) and 12 resources (10 facets, a manifest and a health document). The Git-backed read tools work in any MCP client for repositories a person has approved, that sit inside a trusted folder, or that are *inert* (their own Git setup names no program to run; the task board, reads included, and the agent-to-agent reads still need an approval, see [Security](SECURITY.md); beta.1 answers only repositories you trusted in the desktop app); the MCP server never grants trust. The MCP binary ships inside the app, with no separate download. The plugin also ships 12 skills (a2a, collisions, commit-and-merge, insights, load, merge-prs, merge-train, parallel-tasks, tasks, terminal, worktrees, wrap-up) for Claude Code and Codex; Antigravity's plugin carries MCP, skills and hooks, but registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes). The hooks are what enforce the guards, so a
 missing `waylode-hook` leaves them off while sessions look normal. Only Claude Code sessions run the `PreToolUse` guards at all. For Claude Code, the plugin also registers `WorktreeCreate` and `WorktreeRemove` hooks (beta.1 and `main`; Claude Code only), which give `claude --worktree` worktrees copy-on-write caches, `.worktreeinclude` and a seeded DevMap store, and a load-gate hook that refuses heavy cargo, go and test commands in any Claude Code session whenever the governor would refuse a launch (even in bypass mode). `bun run mcp:doctor` (source checkouts)
 and the Settings card both report that.
 
@@ -171,6 +171,24 @@ row has a sequence at or above it, and those listed rows are the exceptions belo
 On `main` (not in beta.1), a `messages.json` that is over 32 MiB, or that is damaged so it does not parse, is not loaded. The next write (a post, or an acknowledgement that names a message) moves it aside as `messages.json.oversized-<unix>` or `messages.json.corrupt-<unix>`, keeps the two newest such files, and starts a fresh bus whose sequence continues above the old one, so a number a reader has seen is never issued again. The unread messages in the old file are not carried over; they stay only in the aside file. A read never repairs: it refuses the file and says so. A file that parses but has a different shape was written by another Waylode version; it is refused and left in place rather than repaired, and the remedy is to upgrade or reinstall so every Waylode binary on the machine is the same version, or to move the file aside by hand.
 
 ![The Agents inbox with an overlap notice from one agent session to another](assets/agent-inbox.webp)
+
+## Delegating to other Mavi threads
+
+An agent in a Mavi thread can hand work to other Mavi threads. The tools are:
+
+| Tool | Use |
+| --- | --- |
+| `waylode_thread_delegate` | Start a thread on a separate piece of work with Claude Code, Codex or a custom ACP agent, or have a finished one reviewed (`review_of`). It returns at once |
+| `waylode_thread_status` | Read one delegation or all of them: state, result, changes, review verdict and affected tests |
+| `waylode_thread_wait` | Hold the turn for up to 45 seconds until one (`any`) or all have finished, or one needs you |
+| `waylode_thread_message` | Send a delegated thread more to do, with `interrupt: true` to end its running turn first |
+| `waylode_thread_stop` | End one. Its worktree, branch and changes stay |
+
+Each delegated thread works in its own new worktree from the parent's last commit, never gets more permission
+than its parent has, and cannot delegate further. Its questions and permission requests wait for you: no tool
+lets the parent answer them. Its result goes to the parent as a new message, marked as output to check. The
+tools need the running app and work from a Mavi thread only; an agent in a terminal uses `waylode_terminal_spawn`.
+They are off when the `terminal` or the `worktrees` family is off in `tools.json`. See [Mavi](MAVI.md#delegating-to-other-agents).
 
 ## The collision workflow
 

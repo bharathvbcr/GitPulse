@@ -23,6 +23,7 @@
   import { describeError } from "../../ui/copy/describeFailure";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
+  import { acpLaunchers } from "../../mavi/launchers.svelte";
   import type { MaviModeId } from "../../mavi/client";
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import {
@@ -36,6 +37,7 @@
     filterSlashCommands,
     formatAgentCatalogError,
     type AgentModelOption,
+    type MaviAgentKind,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
@@ -66,6 +68,8 @@
     repoPath = null,
     touchedFiles = [],
     pendingHandoff = null,
+    claude = true,
+    attachmentsNote = null,
     onSend,
     onStop,
     onUnqueue,
@@ -98,13 +102,18 @@
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
     touchedFiles?: readonly string[];
-    pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
+    /** The agent picked with `&`, by the name its button says. */
+    pendingHandoff?: { agent: MaviAgentKind; label: string; model: string | null } | null;
+    /** The thread runs Claude Code, which some commands need. */
+    claude?: boolean;
+    /** Why this thread's agent takes no files, or null when it does. */
+    attachmentsNote?: string | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
-    onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
+    onPickAgentModel?: (option: AgentModelOption) => void;
     onConfirmHandoff?: () => void;
     onDismissHandoff?: () => void;
   } = $props();
@@ -175,11 +184,11 @@
       agyCatalogState?.status === "ready"
         ? agyCatalogState.catalog.models
         : agyCatalogState?.previous?.models;
-    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
+    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels, codex: [], acp: acpLaunchers.profiles });
   });
 
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working }) : [],
+    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working, local: !remote, claude }) : [],
   );
   let matchedFiles = $derived(
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles) : [],
@@ -223,6 +232,7 @@
   $effect(() => {
     if (activeTrigger?.kind === "&" && !modelsRequested) {
       modelsRequested = true;
+      void acpLaunchers.load();
       void loadAgentModels("claude");
       void loadAgentModels("agy");
     }
@@ -299,7 +309,7 @@
   function handleSelectAgentModel(opt: AgentModelOption) {
     if (onPickAgentModel) {
       void applyReplacement("");
-      onPickAgentModel(opt.agent, opt.model);
+      onPickAgentModel(opt);
     } else {
       const mention = `&${opt.agent}${opt.model ? `:${opt.model}` : ""} `;
       void applyReplacement(mention);
@@ -341,6 +351,10 @@
 
   async function triggerAttach() {
     if (disabled) return;
+    if (attachmentsNote) {
+      error = attachmentsNote;
+      return;
+    }
     if (isTauri() && onPickFiles) {
       await onPickFiles();
     } else {
@@ -421,6 +435,10 @@
     const images = extractClipboardImageFiles(event.clipboardData);
     if (images.length === 0) return;
     event.preventDefault();
+    if (attachmentsNote) {
+      error = attachmentsNote;
+      return;
+    }
     void onDropFiles?.(images);
   }
 
@@ -523,6 +541,15 @@
   export function focus() {
     field?.focus();
   }
+
+  /** Empties the box if it still holds exactly what was given to another agent. */
+  export function clearIf(given: string) {
+    if (!given.trim() || text.trim() !== given.trim()) return;
+    text = "";
+    caret = 0;
+    onDraft?.("");
+    queueMicrotask(fit);
+  }
 </script>
 
 <svelte:window ondragend={resetDrag} ondrop={resetDrag} onblur={resetDrag} />
@@ -574,7 +601,7 @@
     {#if pendingHandoff}
       <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : `New ${pendingHandoff.label} thread`}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
         </span>
         <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
         <button
@@ -662,7 +689,7 @@
             onDraft?.(text);
           }}
         ></textarea>
-        <div class="flex items-center gap-1.5 pt-1">
+        <div class="mavi-composer-bar flex items-center gap-1.5 pt-1">
           {#if onChangeMode}
             <MaviModePicker
               {mode}
@@ -680,9 +707,9 @@
               type="button"
               class="gp-icon-btn"
               data-size="sm"
-              {disabled}
+              disabled={disabled || !!attachmentsNote}
               aria-label="Attach files"
-              title="Attach files (/attach)"
+              title={attachmentsNote ?? "Attach files (/attach)"}
               onmousedown={(e) => e.preventDefault()}
               onclick={() => void triggerAttach()}
             >
@@ -725,7 +752,7 @@
               <span class="font-mono text-xs font-medium" aria-hidden="true">&amp;</span>
             </button>
           </div>
-          <span class="text-micro text-textMuted truncate">{hintText}</span>
+          <span class="mavi-hint text-micro text-textMuted truncate min-w-0">{hintText}</span>
           <span class="ml-auto"></span>
           {#if working}
             <button class="gp-btn shrink-0" data-variant="secondary" onclick={stop} title="Stop this turn">
@@ -769,6 +796,15 @@
   .mavi-composer-drop {
     border-color: rgb(var(--c-accent) / 0.65);
     background: rgb(var(--c-accent) / 0.06);
+  }
+  /* The pane is the container: beside others it is too narrow for one row. */
+  @container (max-width: 460px) {
+    .mavi-hint {
+      display: none;
+    }
+    .mavi-composer-bar {
+      flex-wrap: wrap;
+    }
   }
   .mavi-composer-disabled {
     opacity: 0.6;

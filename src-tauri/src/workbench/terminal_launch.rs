@@ -161,19 +161,19 @@ fn head(repo: &Path) -> Result<Option<String>, WorkbenchError> {
 }
 
 #[derive(Deserialize, Debug, PartialEq, Eq)]
-pub(super) struct Checkout {
-    pub(super) cwd: String,
-    pub(super) git_dir: String,
-    pub(super) git_common_dir: String,
-    pub(super) head_oid: Option<String>,
-    pub(super) head_ref: Option<String>,
+pub(crate) struct Checkout {
+    pub(crate) cwd: String,
+    pub(crate) git_dir: String,
+    pub(crate) git_common_dir: String,
+    pub(crate) head_oid: Option<String>,
+    pub(crate) head_ref: Option<String>,
 }
 
 /// The observed identity of the checkout holding `repo_path`, which may be
 /// the checkout's root or a directory inside it. Everything Git is asked is
 /// asked of the root, and the root is what must be trusted; `cwd` is the
 /// directory itself, canonical, where the agent will start.
-pub(super) fn checkout(repo_path: &str) -> Result<Checkout, WorkbenchError> {
+pub(crate) fn checkout(repo_path: &str) -> Result<Checkout, WorkbenchError> {
     let (dir, root, _) = crate::terminal::checkout_root(repo_path).map_err(unavailable)?;
     let resolved = resolve_repo(&native_path(&root)?).map_err(|e| unavailable(e.into_message()))?;
     if resolved.is_bare {

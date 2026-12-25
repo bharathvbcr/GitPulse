@@ -50,6 +50,9 @@ function live(id: string): MaviSummary {
     exit: null,
     exit_ok: true,
     last_turn: null,
+    thread_key: null,
+    parent_key: null,
+    launcher_id: null,
   } as MaviSummary;
 }
 

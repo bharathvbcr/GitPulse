@@ -12,7 +12,7 @@ import type { ProposalMethod } from "./proposals";
 import { isSessionId } from "../terminal/tabs";
 import { canonicalWorkbenchCode } from "./errorCodes";
 import type { ModelChoice as LaunchModelChoice } from "../terminal/agentDefaults";
-import { PERMISSION_MODES, asAgentProvider, asTaskStatus, supportsManaged, type AgentProvider, type ManagedProvider, type PermissionMode, type RunKind, type TaskStatus } from "./vocabulary";
+import { PERMISSION_MODES, asAgentProvider, asTaskStatus, supportsManaged, type AgentProvider, type ManagedProvider, type PermissionMode, type RecordedRunKind, type RunKind, type TaskStatus } from "./vocabulary";
 
 export type { ModelSelection };
 export type { WorkbenchChange, WorkbenchSubscriber } from "./changes";
@@ -28,7 +28,7 @@ export function subscribeWorkbenchChanges(subscriber: WorkbenchSubscriber): () =
 }
 
 export { STATUSES, STATUS_LABELS, asTaskStatus, PERMISSION_MODES, AGENT_PROVIDERS, asAgentProvider } from "./vocabulary";
-export type { TaskStatus, PermissionMode, RunKind, AgentProvider } from "./vocabulary";
+export type { TaskStatus, PermissionMode, RecordedRunKind, RunKind, AgentProvider } from "./vocabulary";
 export interface RecordVersion { id: string; revision: number; updated_at: number }
 export interface Repository extends RecordVersion { name: string; identity_key: string; remote_url: string | null }
 export interface WorkspaceCard extends RecordVersion { name: string; icon: string; color: string; position: number; pinned: boolean; archived: boolean; repository_count: number }
@@ -86,7 +86,9 @@ export interface TaskBrief extends RecordVersion { format_version: 1; task: Task
 export const RUN_STATES = ["prepared", "starting", "running", "exited", "failed", "cancelled", "unresolved"] as const;
 export const PROVIDER_STATES = ["ready", "running", "completed", "failed", "interrupted", "unresolved"] as const;
 export interface TaskRun extends RecordVersion {
-  kind: RunKind;
+  kind: RecordedRunKind;
+  /** The Mavi thread a `mavi` run is, by the key of its record in the thread list. */
+  mavi_thread_key?: string;
   provider_state?: typeof PROVIDER_STATES[number]; provider_thread_id?: string; provider_turn_id?: string | null;
   effective_configuration?: string; output?: string; output_truncated?: boolean;
   task_id: string; source_revision: number; task_title: string; repository_id: string;
@@ -609,7 +611,9 @@ export function taskRun(value: unknown): TaskRun {
   const permission = PERMISSION_MODES.find((mode) => mode === raw.permission_mode);
   const provider = raw.provider;
   const kind = raw.kind;
-  if (kind !== "external_terminal" && kind !== "managed") return invalid();
+  if (kind !== "external_terminal" && kind !== "managed" && kind !== "mavi") return invalid();
+  const maviThread = raw.mavi_thread_key === undefined ? undefined : text(raw.mavi_thread_key);
+  if (maviThread !== undefined && (kind !== "mavi" || !maviThread.trim())) return invalid();
   const providerState = PROVIDER_STATES.find((value) => value === raw.provider_state);
   if (raw.provider_state !== undefined && (!providerState || kind !== "managed")) return invalid();
   const thread = raw.provider_thread_id === undefined ? undefined : text(raw.provider_thread_id);
@@ -623,6 +627,7 @@ export function taskRun(value: unknown): TaskRun {
   const source = integer(raw.source_revision);
   if (!source) return invalid();
   return { ...version(raw), kind,
+    ...(maviThread === undefined ? {} : {mavi_thread_key: maviThread}),
     ...(providerState ? {provider_state: providerState} : {}),
     ...(thread === undefined ? {} : {provider_thread_id: thread}),
     ...(turn === undefined ? {} : {provider_turn_id: turn}),

@@ -1,10 +1,11 @@
 # Mavi: agent conversations
 
-Mavi is Waylode's chat-first surface for coding agents. Every other agent
-Waylode hosts is a terminal; Mavi runs Claude Code in its structured mode and
-renders what the agent does as a timeline, with permission requests answered in
-place and a live view of what each turn changed. It runs on this computer or on
-another machine over SSH.
+Mavi is Waylode's chat-first surface for coding agents. Elsewhere in Waylode an
+agent is a terminal; Mavi runs Claude Code, Codex or a custom ACP agent in its
+structured mode and renders what the agent does as a timeline, with permission
+requests answered in place and a live view of what each turn changed. It runs on
+this computer or, for Claude Code, on another machine over SSH. An agent can also
+hand work to other agents, each in a worktree of its own.
 
 Mavi is not Manvi. Manvi is the policy tool; Mavi is a view.
 
@@ -12,7 +13,8 @@ Mavi is not Manvi. Manvi is the policy tool; Mavi is a view.
 
 Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
 
-- **New thread**: choose where the agent runs (this repository, or an SSH host
+- **New thread**: choose the agent (see [Agents you can run](#agents-you-can-run)),
+  where it runs (this repository, or an SSH host
   and a directory on it), what it may do (the same permission modes as agent
   terminals, least authority first; **Ask first** is the default), and the
   first message.
@@ -52,6 +54,38 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
   conversation id, and **Resume** continues the conversation with
   `--resume`, and shows the earlier turns read from Claude Code's transcript (see
   below).
+
+## Agents you can run
+
+Pick the agent in the new-thread form's **Agent and model** menu.
+
+| | Claude Code | Codex | Custom ACP agent |
+| --- | --- | --- | --- |
+| How it runs | `claude -p` with stream-json | `codex app-server` | the command of a custom launcher in ACP mode (**Settings → Agents**) |
+| Where | this computer or an SSH host | this computer | this computer |
+| Model | from Claude Code's list | typed by hand | set by the launcher |
+| Change the permission mode while it runs | yes | no | no |
+| Attach files and images | yes | no, name a file with `@` | no, name a file with `@` |
+| Resume after it ends | yes, with its earlier turns | yes, without its earlier turns | no |
+
+What the permission modes mean to Codex:
+
+| Mode | Approval policy | Sandbox |
+| --- | --- | --- |
+| Inspect | never asks | read-only |
+| Ask first | on request | read-only |
+| Edit | on failure | workspace-write |
+| Auto review, Preapproved | on request | workspace-write |
+| Bypass | never asks | full access |
+
+When Codex asks to run a command or change a file, you answer in the thread. Mavi
+does not show any other kind of request from it: a thread waiting on one stays at
+Working until you stop it.
+
+An ACP agent applies its own rules for when to ask. Waylode runs its process at
+your isolation level, and refuses to start it if it cannot.
+
+**Antigravity** in the same menu starts a terminal tab in the dock, not a thread.
 
 ## The live changes view
 
@@ -124,6 +158,21 @@ same conversation would both write to one Claude Code transcript. So:
 
 SSH threads cannot move to the local dock.
 
+### Continue with another agent
+
+**Continue with another agent** in a thread's header, or `/continue`, moves the
+work to a different agent in the same worktree. It is offered on a local thread
+between turns, with nothing queued, no unfinished delegations, and no terminal
+tab holding the conversation.
+
+- The current agent ends first, and the new one starts once it has exited.
+- The conversation does not move: agents cannot read each other's. The new
+  thread gets a short recap instead (worktree, branch, changed files, a summary
+  of the work and the newest turns). It waits beside the composer and goes with
+  your next message.
+- Your unsent draft moves too. Attachments move only to Claude Code.
+- Both threads stay in the list and link to each other.
+
 ### The Agents window
 
 Mavi threads are listed under the plane's rows (checkouts, terminals, task
@@ -173,6 +222,83 @@ turns read "Earlier turn".
   A conversation saved for another directory on the host is refused, as it is
   locally. If the host cannot be read, the thread says why and starts at the
   resume.
+
+## Delegating to other agents
+
+A thread can hand a separate piece of work, or a review of finished work, to
+other agents. Any agent above can be the parent or the child. Each child is an
+ordinary Mavi thread that you can open, read and message.
+
+**You** start one with **Delegated** beside the composer, or by typing
+`/delegate`. The form takes the task, agent, model, permission mode, role, files
+and a name. The same panel lists the thread's children, with **Message**,
+**Stop**, **Send result to agent**, **Ask another agent to review**, and
+**Open request** when a child waits for you.
+
+**The agent** starts one with `waylode_thread_delegate`, so it needs Waylode's
+MCP server. See [the agents guide](AGENTS_GUIDE.md#delegating-to-other-mavi-threads).
+
+### What a child may do
+
+- **Its own worktree.** A child gets a new worktree and a `mavi/<title>-<id>`
+  branch at the parent's last commit. Uncommitted changes are not included, and
+  the delegation says so. Waylode never deletes work it made.
+- **No more permission than the parent.** It takes the parent's mode or a
+  narrower one, never Bypass, and it cannot delegate further.
+- **You answer for it.** Its permission requests and questions wait for you. No
+  tool lets the parent agent answer them.
+- **Files are checked first.** Work that edits is refused when the files it will
+  touch are unknown, or when other work is in the way. When you may overrule
+  the refusal, the form offers **Delegate anyway**.
+- **Threads on another machine** cannot delegate.
+
+### What comes back
+
+When a child settles, its result goes to the parent as a new message between
+turns, marked as output to check: the child's last message, what it changed, and
+the tests its changes may affect. Credentials are redacted and the text is cut at
+16,000 bytes. A result the parent already read with a tool is not sent again.
+
+After five such messages without one from you, after you interrupt the parent, or
+when the parent is not running, results are held until you send them.
+
+**A review** gives the reviewer the finished child's commit, read-only. The child
+must have committed its work and left nothing uncommitted. The reviewer ends with
+`VERDICT: PASS <commit>` or `VERDICT: FAIL <commit>`; anything else counts as not
+verified.
+
+### Limits
+
+| What | Limit |
+| --- | --- |
+| Running at once for one parent | 4, the rest queue |
+| Unfinished for one parent | 16 |
+| Live threads always kept free for you | 2 of 12 |
+| Messages waiting for one child | 8 |
+| Task / follow-up message | 32 KiB / 16 KiB |
+| Files named in one delegation | 32 |
+| One `waylode_thread_wait` call | 45 seconds |
+
+Ending the parent ends its children; interrupting its turn does not. Their
+worktrees and branches stay. After Waylode restarts, children are ordinary
+threads and no longer report to a parent.
+
+### What DevCouncil does here
+
+The host uses the DevCouncil modules it already carries. Each part can be
+missing without stopping the work, except the launch check.
+
+| Part | Module | Used for |
+| --- | --- | --- |
+| Launch check | Waylode's launch gate, `devmap-query` | refuses a child whose files other work holds or its changes reach |
+| Brief | `devmap-query` | a short code-context section in the child's first message |
+| Claims | Waylode's lane claims | tells other agents which files the child holds, until it ends |
+| Outcome | `devmap-query` | the tests a child's changes may affect |
+| Work board | `dc-store` | a run of kind `mavi` on the task board, for a Claude Code or Codex child in a repository already on the board |
+| Redaction | `dc-redact` | removes credentials from results |
+
+Without a DevMap index the brief and the affected tests say they are unknown.
+Waylode does not build an index for this.
 
 ## How it works
 
@@ -288,8 +414,9 @@ CI runs no sshd.
 
 ## Not yet
 
-Codex (`codex app-server`), image attachments, restoring files to a turn,
-and a remote daemon that keeps the agent alive across disconnects.
+Codex or ACP agents on an SSH host, attachments for either, restoring files to a
+turn, delegations that survive a restart of Waylode, and a remote daemon that
+keeps the agent alive across disconnects.
 
 ## Design sources
 

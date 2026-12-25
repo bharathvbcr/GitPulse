@@ -5,19 +5,25 @@
   /**
    * Threads, grouped by where they run, each with one status. The most urgent
    * status sorts first within a group ("Needs you" above "Working" above
-   * finished work not yet looked at), then the most recent.
+   * finished work not yet looked at), then the most recent. A thread another
+   * one delegated is listed under it, wherever its worktree is (`railGroups`).
    *
    * Each thread can be renamed in place (the pencil, or a double-click on its
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import { Columns2, CornerDownRight, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import { DELEGATION_STATUS_LABEL } from "../../mavi/delegation";
+  import { acpLaunchers } from "../../mavi/launchers.svelte";
+  import { conversationKeptBy, providerLabel } from "../../mavi/providers";
+  import { railGroups } from "../../mavi/rail";
+  import { backendOf, STATUS_LABEL, statusTone, type ThreadRecord, type ThreadStatus } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
+  import MaviProviderIcon from "./MaviProviderIcon.svelte";
 
   let {
     onNew,
@@ -31,35 +37,14 @@
 
   let query = $state("");
 
-  let groups = $derived.by(() => {
-    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const byTarget = new Map<string, { label: string; ssh: boolean; records: ThreadRecord[] }>();
-    for (const record of maviStore.records) {
-      const label = targetLabel(record.target);
-      if (tokens.length > 0) {
-        const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText}`;
-        if (!tokens.every((token) => haystack.includes(token))) continue;
-      }
-      const key = `${record.target.kind}:${label}`;
-      const group = byTarget.get(key) ?? { label, ssh: record.target.kind === "ssh", records: [] };
-      group.records.push(record);
-      byTarget.set(key, group);
-    }
-    // Each status once, not once per comparison.
-    const rank = new Map(maviStore.records.map((r) => [r.key, STATUS_PRIORITY.indexOf(maviStore.status(r))]));
-    for (const group of byTarget.values()) {
-      group.records.sort((a, b) => rank.get(a.key)! - rank.get(b.key)! || b.lastActivityAt - a.lastActivityAt);
-    }
-    return [...byTarget.values()];
-  });
+  let groups = $derived(railGroups(maviStore.records, (record) => maviStore.status(record), query));
 
   let renaming = $state<string | null>(null);
   let draftTitle = $state("");
   let renameField: HTMLInputElement | undefined = $state();
   let navEl: HTMLElement | undefined = $state();
   let focusedKey = $state<string | null>(null);
-  const flatKeys = $derived(groups.flatMap((group) => group.records.map((r) => r.key)));
+  const flatKeys = $derived(groups.flatMap((group) => group.rows.map((row) => row.record.key)));
 
   function focusThreadButton(key: string | null) {
     if (!key || !navEl) return;
@@ -121,16 +106,26 @@
   async function remove(record: ThreadRecord) {
     const summary = maviStore.summaryOf(record);
     const live = !!summary && summary.phase !== "ended";
+    const delegated = maviStore.unfinishedDelegations(record.key).length;
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
         `Removes “${record.title}” from Mavi's list` +
         (live ? " and ends its agent" : "") +
-        ". Claude Code keeps the conversation's transcript" +
-        (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
+        ". " +
+        (delegated > 0
+          ? `${delegated === 1 ? "The thread it delegated is still running and ends" : `${delegated} threads it delegated are still running and end`} too; what they changed stays in their worktrees. `
+          : "") +
+        conversationKeptBy(record),
       confirmLabel: "Remove",
     });
     if (ok) maviStore.forget(record.key);
+  }
+
+  /** A child's agent is stopped once it settles, so how it settled says more than "Not running". */
+  function statusText(record: ThreadRecord, status: ThreadStatus): string {
+    const delegation = status === "not_running" ? maviStore.delegationOf(record) : null;
+    return delegation ? DELEGATION_STATUS_LABEL[delegation.status] : STATUS_LABEL[status];
   }
 
   function age(ms: number): string {
@@ -166,6 +161,7 @@
           type="text"
           bind:value={query}
           class="gp-field w-full pl-7 {query.length > 0 ? 'pr-7' : ''}"
+          style:padding-left="28px"
           data-size="sm"
           placeholder="Filter threads…"
           aria-label="Filter threads"
@@ -208,11 +204,12 @@
         <span class="truncate" title={group.label}>{group.label}</span>
       </div>
       <ul>
-        {#each group.records as record (record.key)}
+        {#each group.rows as { record, child } (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
           <li
             class="mavi-thread"
+            class:mavi-thread-child={child}
             class:mavi-thread-open={maviStore.openKey === record.key}
             class:mavi-thread-shown={maviStore.openKey !== record.key && !!maviStore.paneShowing(record.key)}
           >
@@ -253,9 +250,13 @@
               >
                 <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
                 <span class="min-w-0 flex-1">
-                  <span class="block truncate text-xs text-textPrimary">{record.title}</span>
+                  <span class="flex items-center gap-1.5 text-xs text-textPrimary min-w-0">
+                    {#if child}<CornerDownRight size={11} class="shrink-0 text-textMuted" aria-hidden="true" /><span class="sr-only">Delegated:</span>{/if}
+                    <span class="truncate min-w-0">{record.title}</span>
+                    <MaviProviderIcon backend={backendOf(record)} size={11} label={providerLabel(backendOf(record), record.launcherId, acpLaunchers.profiles)} />
+                  </span>
                   <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    {statusText(record, status)}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
                   </span>
                 </span>
               </button>
@@ -330,6 +331,9 @@
   .mavi-thread {
     position: relative;
     margin: 2px 6px;
+  }
+  .mavi-thread-child {
+    margin-left: 20px;
   }
   .mavi-thread-row {
     padding: 8px 10px;

@@ -23,9 +23,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::io::BufRead;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -130,6 +131,12 @@ pub struct CodexLaunchConfig {
     pub approval_policy: CodexApprovalPolicy,
     pub sandbox_mode: CodexSandboxMode,
     pub rpc_timeout: Duration,
+    /// Set for the child, after `env_remove`.
+    pub env: Vec<(OsString, OsString)>,
+    /// Inherited variables the child is not given.
+    pub env_remove: Vec<String>,
+    /// Host guidance for the agent, sent when a thread starts or resumes.
+    pub developer_instructions: Option<String>,
 }
 
 impl CodexLaunchConfig {
@@ -141,6 +148,9 @@ impl CodexLaunchConfig {
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(15),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            developer_instructions: None,
         }
     }
 }
@@ -342,6 +352,12 @@ impl CodexAppServerClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        for name in &config.env_remove {
+            cmd.env_remove(name);
+        }
+        for (name, value) in &config.env {
+            cmd.env(name, value);
+        }
 
         // Started through procguard, like every long-lived child: trust
         // admission, its own process group, and the quit sweep.
@@ -507,35 +523,51 @@ impl CodexAppServerClient {
         &self,
         model: Option<&str>,
     ) -> Result<String, CodexError> {
-        let mut params = json!({
-            "cwd": self.config.cwd.to_string_lossy(),
-            "approvalPolicy": self.config.approval_policy.as_wire_str(),
-            "sandbox": self.config.sandbox_mode.as_wire_str(),
-        });
-        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(obj) = params.as_object_mut() {
-                obj.insert("model".into(), json!(m));
-            }
-        }
-        let result = self.call("thread/start", params).await?;
+        let result = self
+            .call("thread/start", self.thread_params(model).into())
+            .await?;
         extract_id(&result, &["threadId", "thread_id", "id"])
             .ok_or_else(|| CodexError::Io(format!("thread/start missing threadId: {result}")))
+    }
+
+    /// What a thread is started or resumed with. The policy fields come only
+    /// from the host's launch configuration.
+    fn thread_params(&self, model: Option<&str>) -> serde_json::Map<String, Value> {
+        let mut params = serde_json::Map::new();
+        params.insert("cwd".into(), json!(self.config.cwd.to_string_lossy()));
+        params.insert(
+            "approvalPolicy".into(),
+            json!(self.config.approval_policy.as_wire_str()),
+        );
+        params.insert(
+            "sandbox".into(),
+            json!(self.config.sandbox_mode.as_wire_str()),
+        );
+        if let Some(model) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            params.insert("model".into(), json!(model));
+        }
+        if let Some(text) = &self.config.developer_instructions {
+            params.insert("developerInstructions".into(), json!(text));
+        }
+        params
     }
 
     /// Resumes an existing Codex thread by `thread_id` under the host's
     /// immutable `approval_policy` and `sandbox_mode`.
     pub async fn thread_resume(&self, thread_id: &str) -> Result<String, CodexError> {
-        let result = self
-            .call(
-                "thread/resume",
-                json!({
-                    "threadId": thread_id,
-                    "cwd": self.config.cwd.to_string_lossy(),
-                    "approvalPolicy": self.config.approval_policy.as_wire_str(),
-                    "sandbox": self.config.sandbox_mode.as_wire_str(),
-                }),
-            )
-            .await?;
+        self.thread_resume_with_options(thread_id, None).await
+    }
+
+    /// [`Self::thread_resume`] with an optional host-selected model. Without
+    /// one the thread keeps the model it was saved with.
+    pub async fn thread_resume_with_options(
+        &self,
+        thread_id: &str,
+        model: Option<&str>,
+    ) -> Result<String, CodexError> {
+        let mut params = self.thread_params(model);
+        params.insert("threadId".into(), json!(thread_id));
+        let result = self.call("thread/resume", params.into()).await?;
         Ok(extract_id(&result, &["threadId", "thread_id", "id"])
             .unwrap_or_else(|| thread_id.to_string()))
     }
@@ -643,6 +675,20 @@ impl CodexAppServerClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|(_, registration)| registration.pid())
+    }
+
+    /// How the child ended, once: `None` while it runs, and after its end has
+    /// been told. Never blocks and never stops anything.
+    pub(crate) fn poll_exit(&self) -> Option<std::io::Result<ExitStatus>> {
+        let mut held = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (child, registration) = held.as_mut()?;
+        let ended = registration.poll(|| child.try_wait()).transpose()?;
+        // Reaped, or lost track of: either way there is nothing left to stop.
+        held.take();
+        Some(ended)
     }
 
     /// Terminates the child `codex app-server` cleanly.

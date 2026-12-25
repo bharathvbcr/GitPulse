@@ -161,15 +161,24 @@
 
   $effect(() => {
     if (!ready) return;
-    const now = maviStore.records.map((record) => [record.key, maviStore.status(record)] as const);
+    // A delegation that failed before it had a thread is announced for its
+    // parent, where its reason is shown. A completed one interrupts nobody:
+    // its result goes to the parent's agent.
+    const orphans = maviStore.delegationsWithoutThread();
+    const now = [
+      ...maviStore.records.map((record) => [record.key, maviStore.status(record)] as const),
+      ...orphans.map((d) => [`delegation:${d.id}`, d.status === "failed" ? "failed" : "working"] as const),
+    ];
     untrack(() => {
       for (const notice of maviNotices(seen, now, announced)) {
-        if (onScreen(notice.key)) continue;
-        const record = maviStore.record(notice.key);
+        const orphan = orphans.find((d) => `delegation:${d.id}` === notice.key);
+        const key = orphan?.parent_key ?? notice.key;
+        if (onScreen(key)) continue;
+        const record = maviStore.record(key);
         if (!record) continue;
         const severity: NotificationSeverity = notice.kind === "needs_you" ? "blocking" : "error";
         if (!allowNotification(record, severity)) continue;
-        const open = { label: "Open", onClick: () => void showMaviThread(notice.key) };
+        const open = { label: "Open", onClick: () => void showMaviThread(key) };
         if (notice.kind === "needs_you") {
           toastStore.add({
             kind: "warning",
@@ -181,7 +190,9 @@
           toastStore.add({
             kind: "error",
             severity: "error",
-            message: `“${record.title}” stopped with an error.`,
+            message: orphan
+              ? `“${orphan.title}”, delegated by “${record.title}”, couldn't start.`
+              : `“${record.title}” stopped with an error.`,
             action: open,
           });
         }
