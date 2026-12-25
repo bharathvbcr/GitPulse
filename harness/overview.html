@@ -127,13 +127,6 @@
         let component = mount(WorkView, { target: document.querySelector("#app") });
         const settle = async () => { await tick(); await new Promise(r => setTimeout(r, 80)); await tick(); };
         const target = document.querySelector("#app");
-        /** The first render fetches parts of the view on demand, and a cold dev server compiles them then: no fixed wait
-         * covers that. Done when the header's button no longer says "Refreshing". What is missing then fails its check. */
-        const firstLoad = async () => {
-          const end = performance.now() + 15000;
-          const busy = () => { const button = [...target.querySelectorAll("button")].find(b => /^Refresh(ing)?$/.test(b.textContent.trim())); return !button || button.textContent.trim() === "Refreshing"; };
-          do await settle(); while (busy() && performance.now() < end);
-        };
         document.querySelector("#theme").onclick = () => {
           const dark = document.documentElement.classList.contains("dark");
           document.documentElement.classList.toggle("dark", !dark);
@@ -309,7 +302,7 @@
           document.querySelector("#result").textContent = `${results.filter(r => r.pass).length}/${results.length} passed`;
           document.querySelector("#result").title = JSON.stringify(window.__gpResult);
         };
-        await firstLoad();
+        await settle();
         document.querySelector("#checks").disabled = false;
         document.querySelector("#result").textContent = "Ready";
         window.__gpOverview = { repoStore, crashes, unexpected };
