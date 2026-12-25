@@ -97,7 +97,9 @@ export function findPullRequestRefs(text: string, known: KnownPullRequests | nul
       const trimmed = address.replace(/[.,;:!?]+$/, "");
       const number = pullRequestFromUrl(trimmed, known);
       if (number === null) continue;
-      refs.push({ start: match.index, end: match.index + trimmed.length, number, url: trimmed });
+      // Built from the read and the number: what somebody typed never becomes a link's target.
+      const url = `https://${known.host}/${known.owner}/${known.repo}/pull/${number}`;
+      refs.push({ start: match.index, end: match.index + trimmed.length, number, url });
       continue;
     }
     if (slug && !sameSlug(slug, known)) continue;

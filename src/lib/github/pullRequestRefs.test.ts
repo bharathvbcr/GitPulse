@@ -52,6 +52,13 @@ describe("findPullRequestRefs", () => {
     expect(findPullRequestRefs(`merged as ${url(400)}.`, known)[0]?.url).toBe(url(400));
   });
 
+  it("links to the address it builds, not to the text it found", () => {
+    const typed = "https://GitHub.com/ADA/Engine/pull/77?x=%22onclick";
+    expect(findPullRequestRefs(`see ${typed}.`, known)).toEqual([
+      { start: 4, end: 4 + typed.length, number: 77, url: url(77) },
+    ]);
+  });
+
   it("refuses an address of another repository, host or scheme", () => {
     for (const address of [
       "https://github.com/ada/other/pull/12", "https://github.com.evil.example/ada/engine/pull/12",
