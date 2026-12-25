@@ -68,7 +68,7 @@ body:
     attributes:
       label: Waylode version
       description: From the application menu, or the release you installed.
-      placeholder: "0.2.0-beta.2"
+      placeholder: "1.2.3"
     validations:
       required: true
 
