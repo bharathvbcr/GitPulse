@@ -1,0 +1,464 @@
+{
+  "schema": 1,
+  "id": "github-desktop",
+  "name": "GitHub Desktop",
+  "version": "4.0.1 (16 December 2026)",
+  "checked": "2026-12-25",
+  "sources": {
+    "commit": {
+      "kind": "web",
+      "title": "Committing and reviewing changes to your project in GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/making-changes-in-a-branch/committing-and-reviewing-changes-to-your-project-in-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "options": {
+      "kind": "web",
+      "title": "Options for managing commits in GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/managing-commits/options-for-managing-commits-in-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "changelog": {
+      "kind": "web",
+      "title": "GitHub Desktop changelog.json",
+      "url": "https://raw.githubusercontent.com/desktop/desktop/development/changelog.json",
+      "checked": "2026-12-25"
+    },
+    "sync": {
+      "kind": "web",
+      "title": "Syncing your branch in GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/working-with-your-remote-repository-on-github-or-github-enterprise/syncing-your-branch-in-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "undo": {
+      "kind": "web",
+      "title": "Undoing a commit in GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/managing-commits/undoing-a-commit-in-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "worktrees": {
+      "kind": "web",
+      "title": "Managing worktrees in GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/making-changes-in-a-branch/managing-worktrees-in-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "lfs": {
+      "kind": "web",
+      "title": "About Git Large File Storage and GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/configuring-and-customizing-github-desktop/about-git-large-file-storage-and-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "cherry": {
+      "kind": "web",
+      "title": "Cherry-picking a commit in GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/managing-commits/cherry-picking-a-commit-in-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "history": {
+      "kind": "web",
+      "title": "Viewing the branch history in GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/making-changes-in-a-branch/viewing-the-branch-history-in-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "createpr": {
+      "kind": "web",
+      "title": "Creating an issue or pull request from GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/working-with-your-remote-repository-on-github-or-github-enterprise/creating-an-issue-or-pull-request-from-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "viewpr": {
+      "kind": "web",
+      "title": "Viewing a pull request in GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/working-with-your-remote-repository-on-github-or-github-enterprise/viewing-a-pull-request-in-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "checks": {
+      "kind": "web",
+      "title": "Viewing and re-running checks in GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/working-with-your-remote-repository-on-github-or-github-enterprise/viewing-and-re-running-checks-in-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "os": {
+      "kind": "web",
+      "title": "Supported operating systems for GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/overview/supported-operating-systems-for-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "readme": {
+      "kind": "web",
+      "title": "desktop/desktop README",
+      "url": "https://raw.githubusercontent.com/desktop/desktop/development/README.md",
+      "checked": "2026-12-25"
+    },
+    "about": {
+      "kind": "web",
+      "title": "About GitHub Desktop",
+      "url": "https://docs.github.com/en/desktop/overview/about-github-desktop",
+      "checked": "2026-12-25"
+    },
+    "license": {
+      "kind": "web",
+      "title": "desktop/desktop LICENSE",
+      "url": "https://raw.githubusercontent.com/desktop/desktop/development/LICENSE",
+      "checked": "2026-12-25"
+    },
+    "welcome": {
+      "kind": "web",
+      "title": "GitHub Desktop source: welcome screen (start.tsx)",
+      "url": "https://raw.githubusercontent.com/desktop/desktop/development/app/src/ui/welcome/start.tsx",
+      "checked": "2026-12-25"
+    },
+    "advanced": {
+      "kind": "web",
+      "title": "GitHub Desktop source: Advanced settings (advanced.tsx)",
+      "url": "https://raw.githubusercontent.com/desktop/desktop/development/app/src/ui/preferences/advanced.tsx",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "yes",
+      "note": "Individual changed lines, or groups of them, can be left out of a commit.",
+      "quote": "To exclude changed lines from your commit, click one or more changed lines",
+      "sources": [
+        "commit"
+      ]
+    },
+    "git.interactive_rebase": {
+      "status": "partial",
+      "note": "Commits can be reordered and squashed in History; message editing is documented for the most recent commit only, and dropping a commit was not found.",
+      "quote": "Changes the order of commits in your history",
+      "sources": [
+        "options"
+      ]
+    },
+    "git.conflict_editor": {
+      "status": "partial",
+      "note": "A guided flow picks the file from one branch or the other, asks Copilot for a resolution, or hands off to an external editor.",
+      "quote": "Offer option to choose file from one branch or the other when resolving merge conflicts",
+      "sources": [
+        "changelog",
+        "sync"
+      ]
+    },
+    "git.undo": {
+      "status": "partial",
+      "note": "Unpushed commits can be undone, several at a time through a reset, and a cherry-pick has an undo; undoing a merge or branch delete was not found.",
+      "quote": "You can undo multiple sequential commits up to a commit that has already been pushed",
+      "sources": [
+        "undo",
+        "changelog"
+      ]
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "Worktrees can be created, switched to, renamed and deleted from the toolbar and Repository menu.",
+      "quote": "built-in support for creating, switching between, renaming, and deleting worktrees",
+      "sources": [
+        "worktrees"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "git.blame_history": {
+      "status": "unverified",
+      "note": "Neither line blame nor per-file history was found in the docs or changelog."
+    },
+    "git.submodules_lfs": {
+      "status": "partial",
+      "note": "Submodules are updated on fetch, pull and checkout and have their own diff screen; LFS is bundled but must be set up on the command line.",
+      "quote": "you must configure Git LFS using the command line",
+      "sources": [
+        "lfs",
+        "changelog"
+      ]
+    },
+    "graph.lanes": {
+      "status": "unverified",
+      "note": "The docs describe History as a list of commits; no graph was found."
+    },
+    "graph.search": {
+      "status": "unverified",
+      "note": "Filters for branches and changed files are documented; a search of commits was not found."
+    },
+    "graph.actions": {
+      "status": "yes",
+      "note": "The commit list in History offers context-menu and drag actions such as cherry-pick, reorder and squash.",
+      "quote": "Right-click the selected commit and click Cherry pick commit",
+      "sources": [
+        "cherry",
+        "options"
+      ]
+    },
+    "graph.compare": {
+      "status": "partial",
+      "note": "A range of consecutive commits can be diffed, and a branch compared with another branch; diffing any two chosen commits was not found.",
+      "quote": "You can also select a range of multiple consecutive commits using",
+      "sources": [
+        "history",
+        "changelog"
+      ]
+    },
+    "pr.create": {
+      "status": "partial",
+      "note": "The app previews the changes, then opens GitHub in the browser to create the pull request.",
+      "quote": "GitHub Desktop will open your default browser to take you to GitHub",
+      "sources": [
+        "createpr"
+      ]
+    },
+    "pr.review": {
+      "status": "partial",
+      "note": "A pull request branch can be checked out to read its diff and commits; comments and reviews are made on GitHub.",
+      "quote": "You cannot comment on a pull request from GitHub Desktop",
+      "sources": [
+        "viewpr"
+      ]
+    },
+    "pr.checks": {
+      "status": "yes",
+      "note": "Shows the pending, passing or failing state of pull request checks and can re-run them.",
+      "quote": "The checks badge next to the branch name will display the pending, passing, or failing state",
+      "sources": [
+        "checks"
+      ]
+    },
+    "pr.merge": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The docs send the user to GitHub to merge a pull request.",
+      "quote": "leave a review, or merge the pull request, you will need to navigate to the pull request on GitHub",
+      "sources": [
+        "viewpr"
+      ]
+    },
+    "pr.hosts": {
+      "status": "unverified",
+      "note": "The docs cover signing in to and cloning from GitLab, Bitbucket and Azure DevOps; pull requests are described for GitHub only."
+    },
+    "agents.parallel": {
+      "status": "unverified",
+      "note": "The Repository menu can open the separate GitHub Copilot app; agents inside GitHub Desktop were not found."
+    },
+    "agents.isolation": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "agents.multi_vendor": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "agents.messaging": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "agents.collision": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "agents.board": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "agents.cloud": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "agents.load": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "agents.batch_land": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "chat.timeline": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "chat.approvals": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "chat.steer": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "chat.resume": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "chat.attachments": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "chat.rewind": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "chat.model": {
+      "status": "unverified",
+      "note": "A model is chosen per Copilot feature, such as commit messages; no agent session was found."
+    },
+    "chat.diff": {
+      "status": "unverified",
+      "note": "Copilot's suggested conflict resolution is shown as a diff; no agent session was found."
+    },
+    "chat.remote": {
+      "status": "unverified",
+      "note": "No coding-agent session feature was found in the docs or changelog."
+    },
+    "terminal.builtin": {
+      "status": "unverified",
+      "note": "The docs describe opening the repository in an external terminal; no built-in one was found."
+    },
+    "terminal.splits": {
+      "status": "unverified",
+      "note": "No built-in terminal was found."
+    },
+    "terminal.persist": {
+      "status": "unverified",
+      "note": "No built-in terminal was found."
+    },
+    "terminal.browser": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "code.graph": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "code.search": {
+      "status": "unverified",
+      "note": "Text search inside a diff is listed; a repository-wide search was not found."
+    },
+    "code.editor": {
+      "status": "unverified",
+      "note": "The docs describe opening files in an external editor; no built-in editor was found."
+    },
+    "code.mcp_server": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "yes",
+      "note": "Release notes document support work for VoiceOver on macOS and NVDA on Windows.",
+      "quote": "VoiceOver can now use browser mode on the diff",
+      "sources": [
+        "changelog"
+      ]
+    },
+    "a11y.palette": {
+      "status": "unverified",
+      "note": "Not found in the docs, shortcut list or changelog."
+    },
+    "a11y.keybindings": {
+      "status": "unverified",
+      "note": "The shortcut list does not mention changing shortcuts."
+    },
+    "a11y.vision": {
+      "status": "partial",
+      "note": "Dialog animations follow a reduced-motion preference; a planned high-contrast theme was removed before it shipped.",
+      "quote": "Replace dialog animations with fade when user prefers reduced motion",
+      "sources": [
+        "changelog"
+      ]
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "Supported on macOS 12 or later.",
+      "quote": "The following operating systems are supported for GitHub Desktop. macOS 12.0 or later",
+      "sources": [
+        "os",
+        "readme"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "Supported on 64-bit Windows 10 or later.",
+      "quote": "Windows 10 64-bit or later",
+      "sources": [
+        "os",
+        "readme"
+      ]
+    },
+    "platform.linux": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The vendor does not support Linux; a community fork publishes Linux installers.",
+      "quote": "Linux is not officially supported",
+      "sources": [
+        "readme"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "platform.import": {
+      "status": "unverified",
+      "note": "Not found in the docs or changelog."
+    },
+    "licence.free": {
+      "status": "yes",
+      "note": "The app is free; no price is charged.",
+      "quote": "GitHub Desktop is a free, open source application",
+      "sources": [
+        "about"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "yes",
+      "note": "The MIT licence permits use without restriction, which includes commercial work and private repositories.",
+      "quote": "to deal in the Software without restriction, including without limitation the rights to use",
+      "sources": [
+        "license"
+      ]
+    },
+    "licence.no_account": {
+      "status": "yes",
+      "note": "The sign-in step on first run can be skipped; GitHub features need an account.",
+      "quote": "Create your free account. Skip this step",
+      "sources": [
+        "welcome"
+      ]
+    },
+    "licence.open_source": {
+      "status": "yes",
+      "note": "The source is under the MIT licence; GitHub's trademarks and logos are excluded.",
+      "quote": "The MIT license grant is not for GitHub's trademarks",
+      "sources": [
+        "readme",
+        "license"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "yes",
+      "note": "Usage metrics are sent by default, and a checkbox in Advanced settings turns them off.",
+      "quote": "GitHub Desktop sends usage metrics to improve the product and inform feature decisions",
+      "sources": [
+        "welcome",
+        "advanced"
+      ]
+    }
+  }
+}

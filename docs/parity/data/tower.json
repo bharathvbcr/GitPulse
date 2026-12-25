@@ -1,0 +1,555 @@
+{
+  "schema": 1,
+  "id": "tower",
+  "name": "Tower",
+  "version": "18.6 for Mac (15 December 2026); 16.0 for Windows (27 November 2026)",
+  "checked": "2026-12-25",
+  "sources": {
+    "all": {
+      "kind": "web",
+      "title": "Tower Feature Overview",
+      "url": "https://www.git-tower.com/features/all-features",
+      "checked": "2026-12-25"
+    },
+    "ai": {
+      "kind": "web",
+      "title": "Tower and AI Agents",
+      "url": "https://www.git-tower.com/features/ai-agents",
+      "checked": "2026-12-25"
+    },
+    "rebase": {
+      "kind": "web",
+      "title": "Interactive Rebase (Mac guide)",
+      "url": "https://www.git-tower.com/help/guides/commit-history/interactive-rebase/mac",
+      "checked": "2026-12-25"
+    },
+    "conflicts": {
+      "kind": "web",
+      "title": "Solving Merge Conflicts (Mac guide)",
+      "url": "https://www.git-tower.com/help/guides/branches-and-tags/merge-conflicts/mac",
+      "checked": "2026-12-25"
+    },
+    "undo": {
+      "kind": "web",
+      "title": "Undo Anything in Git",
+      "url": "https://www.git-tower.com/features/undo",
+      "checked": "2026-12-25"
+    },
+    "wt": {
+      "kind": "web",
+      "title": "Git Worktrees Overview (Mac guide)",
+      "url": "https://www.git-tower.com/help/guides/worktrees/overview/mac",
+      "checked": "2026-12-25"
+    },
+    "stacked": {
+      "kind": "web",
+      "title": "Stacked Branches",
+      "url": "https://www.git-tower.com/pro/stacked-branches",
+      "checked": "2026-12-25"
+    },
+    "history": {
+      "kind": "web",
+      "title": "Commit History Overview (Mac guide)",
+      "url": "https://www.git-tower.com/help/guides/commit-history/overview/mac",
+      "checked": "2026-12-25"
+    },
+    "search": {
+      "kind": "web",
+      "title": "Searching for Commits (Mac guide)",
+      "url": "https://www.git-tower.com/help/guides/commit-history/search-commits/mac",
+      "checked": "2026-12-25"
+    },
+    "compare": {
+      "kind": "web",
+      "title": "Comparing Branches & Revisions (Mac guide)",
+      "url": "https://www.git-tower.com/help/guides/commit-history/compare-branches-revisions/mac",
+      "checked": "2026-12-25"
+    },
+    "prcreate": {
+      "kind": "web",
+      "title": "Creating a Pull Request (Mac guide)",
+      "url": "https://www.git-tower.com/help/guides/pull-requests/create-pull-request/mac",
+      "checked": "2026-12-25"
+    },
+    "prwork": {
+      "kind": "web",
+      "title": "Working with Pull Requests (Windows guide)",
+      "url": "https://www.git-tower.com/help/guides/pull-requests/working-with-prs/windows",
+      "checked": "2026-12-25"
+    },
+    "productive": {
+      "kind": "web",
+      "title": "Be More Productive with Git",
+      "url": "https://www.git-tower.com/features/productive",
+      "checked": "2026-12-25"
+    },
+    "themes": {
+      "kind": "web",
+      "title": "Themes (Mac guide)",
+      "url": "https://www.git-tower.com/help/guides/faq-and-tips/faq/themes/mac",
+      "checked": "2026-12-25"
+    },
+    "pricing": {
+      "kind": "web",
+      "title": "Tower Plans & Pricing",
+      "url": "https://www.git-tower.com/pricing",
+      "checked": "2026-12-25"
+    },
+    "account": {
+      "kind": "web",
+      "title": "Why Do I Need an Account?",
+      "url": "https://www.git-tower.com/help/guides/account/faq/why-account",
+      "checked": "2026-12-25"
+    },
+    "eula": {
+      "kind": "web",
+      "title": "Tower Software License Agreement",
+      "url": "https://www.git-tower.com/legal/eula",
+      "checked": "2026-12-25"
+    },
+    "privacy": {
+      "kind": "web",
+      "title": "Tower Privacy Policy",
+      "url": "https://www.git-tower.com/legal/privacy-policy",
+      "checked": "2026-12-25"
+    },
+    "shortcuts": {
+      "kind": "web",
+      "title": "Keyboard Shortcuts | Tower Help (Mac)",
+      "url": "https://www.git-tower.com/help/guides/faq-and-tips/keyboard-shortcuts/mac",
+      "checked": "2026-12-25"
+    },
+    "free": {
+      "kind": "web",
+      "title": "After Your Trial | Tower Git Client",
+      "url": "https://www.git-tower.com/free",
+      "checked": "2026-12-25"
+    }
+  },
+  "cells": {
+    "git.hunk_staging": {
+      "status": "yes",
+      "note": "Chunks and individual lines can be staged.",
+      "quote": "by staging selected files, parts of files or even individual lines",
+      "sources": [
+        "all"
+      ]
+    },
+    "git.interactive_rebase": {
+      "status": "yes",
+      "note": "Commits in the history list are reordered, squashed, reworded and deleted by menu or drag and drop.",
+      "quote": "Simply drag and drop a commit between two existing commits to reorder history",
+      "sources": [
+        "rebase"
+      ]
+    },
+    "git.conflict_editor": {
+      "status": "partial",
+      "note": "The Conflict Wizard shows both versions and applies one whole side; combining the two opens an external merge tool.",
+      "quote": "In this case you'll best solve the conflict using a merge tool",
+      "sources": [
+        "conflicts"
+      ]
+    },
+    "git.undo": {
+      "status": "yes",
+      "note": "A keyboard shortcut undoes actions such as commits, merges, rebases and branch deletion.",
+      "quote": "Creating, checking out and deleting branches",
+      "sources": [
+        "undo"
+      ]
+    },
+    "git.worktrees": {
+      "status": "yes",
+      "note": "Worktrees are added, opened and removed from the sidebar.",
+      "quote": "you can easily create, check out, and manage Worktrees directly from the app",
+      "sources": [
+        "wt"
+      ]
+    },
+    "git.stacked_branches": {
+      "status": "yes",
+      "note": "Dependent branches are shown as a stack and restacked with one action; needs the Pro plan.",
+      "quote": "groups child branches visually under their parent in the sidebar",
+      "sources": [
+        "stacked"
+      ]
+    },
+    "git.blame_history": {
+      "status": "yes",
+      "note": "Has a blame view and a history view for single files.",
+      "quote": "See by whom and when each line in a file was changed",
+      "sources": [
+        "all"
+      ]
+    },
+    "git.submodules_lfs": {
+      "status": "yes",
+      "note": "Submodules are managed in the app and Git LFS is built in.",
+      "quote": "Fetch, update, open, and manage submodules directly in Tower",
+      "sources": [
+        "all"
+      ]
+    },
+    "graph.lanes": {
+      "status": "yes",
+      "note": "The history of all branches and tags can be shown with a tree graph.",
+      "quote": "(with/without tree graph, condensed/large style, etc.)",
+      "sources": [
+        "history"
+      ]
+    },
+    "graph.search": {
+      "status": "yes",
+      "note": "Commits are filtered by message, author, committer, file, hash or date.",
+      "quote": "Filters by only showing commits that changed certain files in your project",
+      "sources": [
+        "search"
+      ]
+    },
+    "graph.actions": {
+      "status": "yes",
+      "note": "Commits in the history list have a context menu and can be dragged to reorder or squash.",
+      "quote": "right-click the revision in the commit listing",
+      "sources": [
+        "rebase"
+      ]
+    },
+    "graph.compare": {
+      "status": "yes",
+      "note": "Any two commits or branches can be compared; the combined diff opens in the configured external diff tool.",
+      "quote": "select both commits you want to compare and click the Compare button on the right",
+      "sources": [
+        "compare"
+      ]
+    },
+    "pr.create": {
+      "status": "yes",
+      "note": "Pull requests are created in an in-app form with base, head, title and description.",
+      "quote": "You can create a new Pull Request right from within Tower",
+      "sources": [
+        "prcreate"
+      ]
+    },
+    "pr.review": {
+      "status": "yes",
+      "note": "Shows the full changeset and conversation and accepts general comments; line comments and approvals are not described, and comments on Azure DevOps are read-only.",
+      "quote": "Help improving the Pull Request or answer questions quickly with the Add Comment button",
+      "sources": [
+        "prwork"
+      ]
+    },
+    "pr.checks": {
+      "status": "unverified",
+      "note": "A Pro page mentions CI for self-hosted services, but no guide or release note read describes a CI status shown on a pull request or commit."
+    },
+    "pr.merge": {
+      "status": "yes",
+      "note": "Pull requests are merged from the conversation view.",
+      "quote": "As soon as you're satisfied, you can Merge the Pull Request",
+      "sources": [
+        "prwork"
+      ]
+    },
+    "pr.hosts": {
+      "status": "yes",
+      "note": "Supports GitHub, GitLab, Bitbucket, Azure DevOps, Gitea, Forgejo and Codeberg; self-hosted servers need the Pro plan.",
+      "quote": "GitHub, GitLab, Bitbucket, Azure DevOps, Gitea, Forgejo and Codeberg right in Tower",
+      "sources": [
+        "all"
+      ]
+    },
+    "agents.parallel": {
+      "status": "no",
+      "basis": "stated",
+      "note": "Tower states that it does not run AI agents; agents are started elsewhere.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "agents.isolation": {
+      "status": "partial",
+      "note": "Tower creates worktrees that agents can use, but the user makes them by hand and starts the agents outside Tower.",
+      "quote": "Each agent gets its own folder and its own branch, so they don't edit the same files",
+      "sources": [
+        "ai"
+      ]
+    },
+    "agents.multi_vendor": {
+      "status": "partial",
+      "note": "Calls Claude Code, Codex and other installed agents, only to write commit messages.",
+      "quote": "There is one thing Tower asks an agent for: a commit message, when you click Generate",
+      "sources": [
+        "ai"
+      ]
+    },
+    "agents.messaging": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower does not run coding agents, so it has no agent sessions of its own.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "agents.collision": {
+      "status": "unverified",
+      "note": "Tower shows which branches would conflict with a base branch; a warning about two agents editing the same files is not described."
+    },
+    "agents.board": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Agents are started outside Tower, so there is no task list that starts them.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "agents.cloud": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower does not run agents, locally or on hosted machines.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "agents.load": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower does not launch agents, so it has no launch gate.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "agents.batch_land": {
+      "status": "unverified"
+    },
+    "chat.timeline": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower does not run coding agents, so it has no agent sessions of its own.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "chat.approvals": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower does not run agents, so their permission requests are answered elsewhere.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "chat.steer": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower does not run agents, so there is no session to send messages to.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "chat.resume": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower does not run coding agents, so it has no agent sessions of its own.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "chat.attachments": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower does not run agents, so it has no message box for them.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "chat.rewind": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower has no agent sessions or turns; an agent's work is undone with Git actions.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "chat.model": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower has no agent sessions; it only lets the user pick the agent that writes commit messages.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "chat.diff": {
+      "status": "partial",
+      "note": "Shows what an agent changed as working copy and commit diffs; there is no session to send comments to.",
+      "quote": "Go through both file by file and see every line that was added or removed",
+      "sources": [
+        "ai"
+      ]
+    },
+    "chat.remote": {
+      "status": "no",
+      "basis": "structural",
+      "note": "Tower does not run coding agents, so it has no agent sessions of its own.",
+      "quote": "No. Your agent runs where you start it: in a terminal, in your editor or in its own app",
+      "sources": [
+        "ai"
+      ]
+    },
+    "terminal.builtin": {
+      "status": "unverified",
+      "note": "The guides describe opening a repository in an external terminal app."
+    },
+    "terminal.splits": {
+      "status": "unverified"
+    },
+    "terminal.persist": {
+      "status": "unverified"
+    },
+    "terminal.browser": {
+      "status": "unverified"
+    },
+    "code.graph": {
+      "status": "unverified"
+    },
+    "code.search": {
+      "status": "unverified",
+      "note": "The file search guide covers file and folder names, not contents."
+    },
+    "code.editor": {
+      "status": "unverified",
+      "note": "File views for reading are described; editing files in the app is not."
+    },
+    "code.mcp_server": {
+      "status": "unverified",
+      "note": "Agents are given a command line tool and an Agent Skill on Mac; an MCP server is not mentioned."
+    },
+    "perf.cold_start": {
+      "status": "unverified"
+    },
+    "perf.graph_paint": {
+      "status": "unverified"
+    },
+    "perf.scroll": {
+      "status": "unverified"
+    },
+    "perf.status": {
+      "status": "unverified"
+    },
+    "perf.memory": {
+      "status": "unverified"
+    },
+    "perf.merged_result": {
+      "status": "unverified"
+    },
+    "a11y.screen_reader": {
+      "status": "unverified",
+      "note": "Not mentioned in the feature list, guides or release notes read."
+    },
+    "a11y.palette": {
+      "status": "yes",
+      "note": "Quick Actions opens from the keyboard and searches views, branches, commits and files with their actions.",
+      "quote": "The command palette gets recurring tasks done in a few keystrokes",
+      "sources": [
+        "productive"
+      ]
+    },
+    "a11y.keybindings": {
+      "status": "partial",
+      "note": "On Mac the action of the space bar is configurable in Settings; changing any other shortcut in the app is not described.",
+      "quote": "Stage/unstage or Quicklook selected file (configurable in Settings)",
+      "sources": [
+        "shortcuts"
+      ]
+    },
+    "a11y.vision": {
+      "status": "unverified",
+      "note": "Syntax themes with custom diff colours are documented; a high-contrast, colour-blind or reduced-motion option is not named."
+    },
+    "platform.macos": {
+      "status": "yes",
+      "note": "Released for macOS 14 and later.",
+      "quote": "Requirements & Setup macOS 14.0+ Windows 10 or newer",
+      "sources": [
+        "all"
+      ]
+    },
+    "platform.windows": {
+      "status": "yes",
+      "note": "Released for Windows 10 and later, including a native ARM64 version.",
+      "quote": "Windows 10 or newer .NET 10 Native ARM64 version",
+      "sources": [
+        "all"
+      ]
+    },
+    "platform.linux": {
+      "status": "no",
+      "basis": "structural",
+      "note": "The listed system requirements cover only macOS and Windows.",
+      "quote": "macOS 14.0+ Windows 10 or newer",
+      "sources": [
+        "all"
+      ]
+    },
+    "platform.settings_sync": {
+      "status": "partial",
+      "note": "Diff themes can be exported and installed on another machine by hand; syncing other settings is not described.",
+      "quote": "share the file with your teammates or take it to a new machine",
+      "sources": [
+        "themes"
+      ]
+    },
+    "platform.import": {
+      "status": "unverified"
+    },
+    "licence.free": {
+      "status": "partial",
+      "note": "A free mode with no time limit is read-only and so far only on Mac; making changes needs Basic at $69 or Pro at $129 per user per year after a 30-day trial.",
+      "quote": "Read-only mode is available in Tower for Mac now, and it’s coming to Tower for Windows",
+      "sources": [
+        "free",
+        "pricing"
+      ]
+    },
+    "licence.commercial_free": {
+      "status": "unverified",
+      "note": "The licence agreement allows unpaid use only for a 30-day evaluation and does not mention the free read-only mode."
+    },
+    "licence.no_account": {
+      "status": "yes",
+      "note": "An account is only needed to manage users, seats and billing.",
+      "quote": "You do not need an account to use the Tower apps",
+      "sources": [
+        "account"
+      ]
+    },
+    "licence.open_source": {
+      "status": "no",
+      "basis": "stated",
+      "note": "The app is covered by a proprietary licence that reserves all rights.",
+      "quote": "is licensed, not sold, to you by SaaS.group. SaaS.group reserves all rights not expressly granted",
+      "sources": [
+        "eula"
+      ]
+    },
+    "licence.telemetry": {
+      "status": "yes",
+      "note": "Mac usage analytics are sent only after the user agrees, and the Windows app does not track usage; beta builds send crash reports automatically.",
+      "quote": "If the user voluntarily and explicitly agrees to analytics data collection",
+      "sources": [
+        "privacy"
+      ]
+    }
+  }
+}

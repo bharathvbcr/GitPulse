@@ -735,8 +735,11 @@
     <div class="flex flex-col gap-3">
       <h4 class="gp-label flex items-center gap-1.5">
         <Cloud size={12} />
-        <span>Cloud VMs (BYOK AWS)</span>
+        <span>Cloud VMs (AWS, helper required)</span>
       </h4>
+      <p id="cloud-helper-note" class="text-meta text-textMuted" data-testid="cloud-helper-note">
+        Creating or tearing down a VM needs <code class="font-mono">gitpulse-cloud</code>, a separate helper that does not come with Waylode. You can save the settings below without it.
+      </p>
 
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
@@ -805,6 +808,7 @@
             data-variant="primary"
             data-size="sm"
             disabled={!vmAlias.trim() || !vmLabel.trim() || busyId === "provision-vm"}
+            aria-describedby="cloud-helper-note"
             data-testid="provision-create-btn"
           >
             <Cpu size={11} />

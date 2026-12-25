@@ -22951,18 +22951,21 @@ done
 
         let err = commit(&paths).expect_err("the staged credential must stop the commit");
         let log = std::fs::read_to_string(&log_path)
-            .unwrap_or_else(|e| panic!("no command was judged ({e}): {err}"));
+            .unwrap_or_else(|e| panic!("no command was judged: {e}"));
         assert!(
             log.contains("zz-config.txt"),
             "the path was not judged: {log}"
         );
-        assert!(err.contains("zz-config.txt"), "{err}");
+        assert!(
+            err.contains("zz-config.txt"),
+            "the refusal does not name the file"
+        );
         assert!(!err.contains(&secret), "the refusal repeats the secret");
         assert_eq!(git(&["rev-parse", "HEAD"]), head_before);
 
         assert!(
             err.contains("left out of `paths`") && !err.contains("is not enough"),
-            "the refusal must say how to get out: {err}"
+            "the refusal must say how to get out"
         );
 
         let ok = commit(&clean).expect("without that file it commits");
