@@ -303,6 +303,24 @@ pub async fn cmd_revert(
     .await
 }
 
+/// Starts a bisect between `bad`, which has the problem, and the older `good`,
+/// which does not. The repository stays parked until the banner's good, bad,
+/// skip and end actions finish it.
+#[tauri::command(async)]
+pub async fn cmd_bisect_start(
+    repo_path: String,
+    bad: String,
+    good: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::bisect_start_argv(&bad, &good)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::bisect_start(&repo_path, &bad, &good)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Moves the current branch to `target`.
 ///
 /// `ResetMode::Hard` destroys uncommitted work irrecoverably; the mode is an

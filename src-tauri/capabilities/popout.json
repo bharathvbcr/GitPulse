@@ -43,6 +43,7 @@
     "allow-cmd-attempt-review-record",
     "allow-cmd-auto-fetch",
     "allow-cmd-bind-worktree-task",
+    "allow-cmd-bisect-start",
     "allow-cmd-branch-cleanup-plan",
     "allow-cmd-branch-stats",
     "allow-cmd-build-resolved-proposal-tree",

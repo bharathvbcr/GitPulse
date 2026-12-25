@@ -24,13 +24,14 @@
   import Undo2 from "@lucide/svelte/icons/undo-2";
   import Hash from "@lucide/svelte/icons/hash";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import SearchCode from "@lucide/svelte/icons/search-code";
   import UnfoldVertical from "@lucide/svelte/icons/unfold-vertical";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
-  import { createBranchAt, forceMoveBranchTo, resetKeepTo } from "../branches/commitActions";
+  import { createBranchAt, forceMoveBranchTo, resetKeepTo, startBisectFrom } from "../branches/commitActions";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -191,6 +192,11 @@
   async function resetHere() {
     closeMenu();
     await resetKeepTo(row.id);
+  }
+
+  async function bisectHere() {
+    closeMenu();
+    await startBisectFrom(row.id);
   }
 
   async function checkoutHere() {
@@ -635,6 +641,14 @@
     >
       <Undo2 size={12} class="text-textMuted" />
       <span>{isBatchReplay ? `Revert ${replayCommitIds.length} commits` : "Revert this commit"}</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => void bisectHere()}
+    >
+      <SearchCode size={12} class="text-textMuted" />
+      <span>Start bisect from here…</span>
     </button>
     <button
       role="menuitem"

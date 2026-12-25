@@ -718,6 +718,44 @@ fn the_commit_graph_write_runs_the_previewed_and_judged_line() {
 
 #[cfg(unix)]
 #[test]
+fn a_bisect_starts_with_the_judged_line_and_not_at_all_when_denied() {
+    let start = |fx: &Fixture| {
+        fx.observe(cmd_bisect_start(
+            fx.repo.clone(),
+            "HEAD".into(),
+            "HEAD~2".into(),
+        ))
+    };
+    let two_more = |fx: &Fixture| {
+        for line in ["two\n", "three\n"] {
+            std::fs::write(fx.path().join("app.txt"), line).unwrap();
+            git(fx.path(), &["commit", "-qam", "feat: more"]);
+        }
+    };
+
+    let fx = Fixture::new(ALLOW);
+    two_more(&fx);
+    let (result, seen) = start(&fx);
+    result.expect("bisect starts");
+    seen.assert_run_as_judged("bisect start", 1);
+    drop(fx);
+
+    let fx = Fixture::new(DENY);
+    two_more(&fx);
+    let (result, seen) = start(&fx);
+    assert_blocked(result);
+    assert!(
+        !seen
+            .spawned
+            .iter()
+            .any(|argv| argv.first().is_some_and(|verb| verb == "bisect")),
+        "a refused bisect still ran: {:#?}",
+        seen.spawned
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn restore_file_from_commit_runs_the_judged_line_and_refuses_when_denied() {
     // 1. Denied by the gate: nothing is restored and no `git restore` spawns.
     let fx = Fixture::new(DENY);

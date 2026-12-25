@@ -8,13 +8,14 @@
   import GitCommit from "@lucide/svelte/icons/git-commit";
   import Plus from "@lucide/svelte/icons/plus";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import SearchCode from "@lucide/svelte/icons/search-code";
   import Undo2 from "@lucide/svelte/icons/undo-2";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { createBranchAt, resetKeepTo, startBisectFrom } from "../branches/commitActions";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
@@ -108,6 +109,13 @@
     const id = row.id;
     onClose();
     void repoStore.revertCommits([id]);
+  }
+
+  async function bisectHere() {
+    const id = row.id;
+    const actionLabel = label;
+    onClose();
+    await startBisectFrom(id, actionLabel);
   }
 
   function filterByAuthor() {
@@ -204,6 +212,15 @@
     >
       <Undo2 size={12} class="text-textMuted" />
       <span>Revert this commit</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => void bisectHere()}
+    >
+      <SearchCode size={12} class="text-textMuted" />
+      <span>Start bisect from here…</span>
     </button>
     <button
       type="button"

@@ -86,6 +86,11 @@ describe("CommitRow accessible graph context", () => {
     expect(source).toContain("Revert this commit");
   });
 
+  it("starts a bisect through the shared commit action", () => {
+    expect(source).toContain("await startBisectFrom(row.id)");
+    expect(source).toContain("Start bisect from here…");
+  });
+
   it("does not show copied feedback when the clipboard rejects the write", () => {
     const shaCopy = source.slice(source.indexOf("async function handleCopySha"), source.indexOf("function openContextMenu"));
     expect(shaCopy).toContain("if (!(await copyText(row.id)))");

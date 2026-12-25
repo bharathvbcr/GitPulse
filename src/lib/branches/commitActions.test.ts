@@ -27,6 +27,11 @@ const forceMoveBranch = vi.fn(async (..._args: unknown[]) => ({
   output: "9".repeat(40),
 }));
 const resetTo = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const bisectStart = vi.fn(async (..._args: unknown[]): Promise<{ ok: boolean; surfaced: boolean; output?: string; error?: string }> => ({
+  ok: true,
+  surfaced: false,
+  output: "Bisecting: 2 revisions left to test after this (roughly 1 step)\n[abc] c3\n",
+}));
 const restoreFileFromCommit = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const captureTarget = vi.fn(() => {
   order.push("capture");
@@ -62,6 +67,7 @@ vi.mock("../stores/repoStore", () => ({
     createBranch: (...args: unknown[]) => createBranch(...args),
     forceMoveBranch: (...args: unknown[]) => forceMoveBranch(...args),
     resetTo: (...args: unknown[]) => resetTo(...args),
+    bisectStart: (...args: unknown[]) => bisectStart(...args),
     restoreFileFromCommit: (...args: unknown[]) => restoreFileFromCommit(...args),
   },
 }));
@@ -84,7 +90,7 @@ vi.mock("../stores/toastStore", () => ({
   },
 }));
 
-const { createBranchAt, forceMoveBranchTo, resetKeepTo, restoreFileFromCommitAction, restoreLossMessage } = await import(
+const { createBranchAt, forceMoveBranchTo, resetKeepTo, restoreFileFromCommitAction, restoreLossMessage, startBisectFrom } = await import(
   "./commitActions"
 );
 
@@ -308,5 +314,30 @@ describe("forceMoveBranchTo", () => {
     confirmAnswer = false;
     expect(await forceMoveBranchTo(OID)).toBe(false);
     expect(forceMoveBranch).not.toHaveBeenCalled();
+  });
+});
+
+describe("startBisectFrom", () => {
+  it("asks for the bad commit, takes the clicked one as good, and shows what Git said", async () => {
+    textAnswer = " HEAD ";
+    expect(await startBisectFrom(OID, "HEAD@{2}")).toBe(true);
+    expect(order).toEqual(["capture", "askText"]);
+    expect(askText.mock.lastCall![0]).toMatchObject({ initialValue: "HEAD" });
+    expect(bisectStart).toHaveBeenLastCalledWith("HEAD", OID, { tabId: "tab-a", path: "/r/a" });
+    expect(toasts).toEqual(["info:Bisecting: 2 revisions left to test after this (roughly 1 step)"]);
+  });
+
+  it("starts nothing when the question is dismissed", async () => {
+    bisectStart.mockClear();
+    textAnswer = null;
+    expect(await startBisectFrom(OID)).toBe(false);
+    expect(bisectStart).not.toHaveBeenCalled();
+  });
+
+  it("reports a refusal and claims no bisect", async () => {
+    bisectStart.mockResolvedValueOnce({ ok: false, surfaced: false, error: "bad pair" });
+    expect(await startBisectFrom(OID)).toBe(false);
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toMatch(/^err:Couldn't start the bisect/);
   });
 });

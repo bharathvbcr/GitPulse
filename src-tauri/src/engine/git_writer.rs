@@ -6082,6 +6082,32 @@ Unset the local override with `git config --local --unset-all user.name` and \
         git_text(&repo, &argv[1..])
     }
 
+    /// The line that starts a bisect, with the program name first. Shared by
+    /// the gate and [`Self::bisect_start`]. The closing `--` keeps git from
+    /// taking a revision it does not know for a path.
+    pub fn bisect_start_argv(bad: &str, good: &str) -> Result<Vec<String>, CommandError> {
+        validate_oid_or_revision(bad)?;
+        validate_oid_or_revision(good)?;
+        Ok(["git", "bisect", "start", bad, good, "--"]
+            .map(str::to_string)
+            .to_vec())
+    }
+
+    /// Starts a bisect between a commit that has the problem and an older one
+    /// that does not, and checks out the first commit to test.
+    ///
+    /// It leaves the repository parked, which is the point: `repo_op` detects
+    /// it and the banner offers good, bad, skip and end. Git undoes its own
+    /// start when it refuses the pair or cannot check a commit out.
+    pub fn bisect_start(repo_path: &str, bad: &str, good: &str) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let argv = Self::bisect_start_argv(bad, good)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock.lock()?;
+        Self::refuse_if_parked(&repo, "start a bisect")?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])
+    }
+
     /// Renders the argv for a reset. Shared by the gate and the executor.
     pub fn reset_argv(mode: ResetMode, target: &str) -> Vec<&str> {
         vec!["git", "reset", mode.flag(), target]
@@ -12244,6 +12270,44 @@ mod tests {
                 "expected file f{index:02}.txt from commit {index}"
             );
         }
+    }
+
+    #[test]
+    fn bisect_start_parks_a_session_that_the_banner_can_end() {
+        use crate::engine::repo_op::{detect_kind, OperationKind};
+        let (dir, base, commits) = feature_ahead_of_main(5);
+        let path = dir.path().to_str().unwrap();
+
+        // A revision git does not know is refused as one, not read as a path.
+        assert!(GitWriter::bisect_start(path, "HEAD", "no-such-revision").is_err());
+        // Good and bad the wrong way round: git refuses and leaves nothing behind.
+        assert!(GitWriter::bisect_start(path, &base, "HEAD").is_err());
+        assert_eq!(detect_kind(dir.path()).unwrap(), None);
+        assert_eq!(head_oid(&dir), commits[4]);
+
+        let said = GitWriter::bisect_start(path, "HEAD", &base).expect("bisect starts");
+        assert!(said.starts_with("Bisecting: "), "{said}");
+        assert_eq!(
+            detect_kind(dir.path()).unwrap(),
+            Some(OperationKind::Bisect)
+        );
+        assert!(commits[..4].contains(&head_oid(&dir)), "a commit to test");
+
+        let again = GitWriter::bisect_start(path, "HEAD", &base).expect_err("already bisecting");
+        assert!(again.message().contains("bisect"), "{}", again.message());
+
+        git_in(dir.path(), &["bisect", "reset"]);
+        assert_eq!(head_oid(&dir), commits[4], "ending it goes back");
+    }
+
+    #[test]
+    fn bisect_start_argv_separates_revisions_from_paths_and_refuses_flags() {
+        assert_eq!(
+            GitWriter::bisect_start_argv("HEAD", "v1.0").unwrap(),
+            ["git", "bisect", "start", "HEAD", "v1.0", "--"]
+        );
+        assert!(GitWriter::bisect_start_argv("--no-checkout", "v1.0").is_err());
+        assert!(GitWriter::bisect_start_argv("HEAD", "").is_err());
     }
 
     /// The modal plans from the newest 12 graph rows. On a branch 20 commits

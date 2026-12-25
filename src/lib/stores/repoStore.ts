@@ -1285,6 +1285,13 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating("revert", commits.join(", "), (path) =>
         invokeFn("cmd_revert", { repoPath: path, commits, noCommit }),
       ),
+    bisectStart: async (bad: string, good: string, repository?: MutationTarget | null) =>
+      runMutating<string>(
+        "bisect-start",
+        `${good}..${bad}`,
+        (path) => invokeFn("cmd_bisect_start", { repoPath: path, bad, good }),
+        { target: repository },
+      ),
     resetTo: async (
       mode: ResetMode,
       target: string,

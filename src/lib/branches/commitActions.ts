@@ -187,6 +187,35 @@ export async function resetKeepTo(commitId: string, label?: string): Promise<boo
 }
 
 /**
+ * Starts a bisect from `commitId`, a commit that did not have the problem yet.
+ * Asks which later commit has it, the checked-out one unless something else is
+ * typed. Git then checks out a commit to test, and the bar that shows a parked
+ * operation takes the answers. Resolves true when the bisect started.
+ */
+export async function startBisectFrom(commitId: string, label?: string): Promise<boolean> {
+  if (!commitId) return false;
+  const target = repoStore.captureTarget();
+  const bad = await askText({
+    title: "Start Bisect From Here",
+    message:
+      `Finds the commit that introduced a problem. ${shortHash(commitId, 8)}${label ? ` (${label})` : ""} is taken as a commit without it.\n` +
+      "Which later commit, branch or tag has the problem? Git then checks out commits between the two for you to test.",
+    placeholder: "HEAD",
+    initialValue: "HEAD",
+    confirmLabel: "Start Bisect",
+    validate: (value) => (value.trim() ? null : "Enter a commit, branch or tag."),
+  });
+  const revision = bad?.trim();
+  if (!revision) return false;
+  const outcome = await repoStore.bisectStart(revision, commitId, target);
+  if (!reportFailure(outcome, "Couldn't start the bisect")) return false;
+  // Git's own first line: how many commits are left to test, or, when nothing
+  // lies between the two, which commit it is.
+  toastStore.info(outcome.output?.trim().split("\n")[0] || "Bisect started");
+  return true;
+}
+
+/**
  * What a person reads before a file that is there now is overwritten. Words
  * only: what is at the path was found by the backend.
  */

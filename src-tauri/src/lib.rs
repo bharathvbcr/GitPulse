@@ -1126,6 +1126,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_stash_bring_back,
             cmd_cherry_pick,
             cmd_revert,
+            cmd_bisect_start,
             cmd_reset,
             cmd_list_remotes,
             cmd_remote_change,
