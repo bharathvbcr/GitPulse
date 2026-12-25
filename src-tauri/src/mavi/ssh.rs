@@ -1120,6 +1120,7 @@ mod tests {
         std::fs::write(&source, b"first\n").unwrap();
         let source = source.to_string_lossy().into_owned();
         // Its input comes from a file, so the shell needs no pipe pumped here.
+        // `output_locked` would close that input.
         let run = |script: &str, bytes: &[u8]| {
             let input = base.path().join("input");
             std::fs::write(&input, bytes).unwrap();
@@ -1127,7 +1128,10 @@ mod tests {
                 .args(["-c", &in_sh(script)])
                 .env("TMPDIR", &tmp)
                 .stdin(std::fs::File::open(&input).unwrap())
-                .output_locked()
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn_locked()
+                .and_then(|child| child.wait_with_output())
                 .unwrap();
             assert!(
                 out.status.success(),
@@ -1174,7 +1178,10 @@ mod tests {
                 .args(["-c", &in_sh(&upload_script(dir, "cut", 99))])
                 .env("TMPDIR", tmp)
                 .stdin(std::fs::File::open(&source).unwrap())
-                .output_locked()
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn_locked()
+                .and_then(|child| child.wait_with_output())
                 .unwrap();
             assert_eq!(out.status.code(), Some(95));
             assert!(out.stdout.is_empty());
