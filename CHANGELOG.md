@@ -550,6 +550,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the file and line, and the other branches in the batch still land. A squash is
   judged on its net change, so a key that was added and deleted again does not
   stop it. If a finding is not a real credential, merge the branch in a checkout.
+- **The secret scan can run as Git hooks.** `waylode-hook install-pre-push
+  --secret-scan` makes Git refuse a commit, commit message or push that holds a
+  credential, also when you or an agent run Git in a shell. Your own hooks still
+  run, and `waylode-hook uninstall-pre-push` ends it.
 
 - **Brackets around a command no longer hide the settings or hook file it writes.**
   An agent's command in a subshell, such as `(echo '{}' > .mcp.json)`, was not

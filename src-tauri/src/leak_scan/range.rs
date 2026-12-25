@@ -56,7 +56,8 @@
 //!
 //! **Not covered.** The message of a tag git adds to a branch push by itself
 //! (`push.followTags`); a push GitPulse does not run (a shell or an agent's
-//! `git push`, the console's argv); and a ref that moves between this scan and
+//! `git push`, the console's argv), unless the repository has the scan as a git
+//! hook ([`crate::hooks::git_hooks`]); and a ref that moves between this scan and
 //! the push, which sends what the ref then holds. Missing objects are not
 //! fetched from a promisor remote: a commit whose objects are not all here
 //! fails the scan.

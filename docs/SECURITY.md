@@ -786,6 +786,24 @@ flowchart TD
   record; a scan it marks partial, or one that carries no audit, is never
   shown as clean.
 
+### Secret Scan as Git Hooks
+- The commit and push gate stands in front of what Waylode runs itself. A person
+  can put the same scan in a repository's Git hooks, for commits and pushes made
+  in a shell or by an agent: `waylode-hook install-pre-push --secret-scan`. It is
+  off until someone runs that, and no part of the app or the MCP server does.
+- `pre-commit` reads what the commit adds, from the index Git names, so
+  `git commit -a` and `git commit <file>` are read too. `commit-msg` reads the
+  message. `pre-push` reads every commit and annotated tag the remote does not
+  have. It runs on this computer and sends nothing. What cannot be read, or a
+  `waylode-hook` that is missing, stops the commit or push.
+- It uses the collision check's installer and folder: `core.hooksPath` is set in
+  the repository's local config, no hook file of yours is changed, and your own
+  hooks run after the scan. `waylode-hook uninstall-pre-push` ends both.
+- It catches mistakes and is not a boundary. `--no-verify` skips every hook, and
+  `WAYLODE_SKIP_SECRET_SCAN=1` skips the scan alone; "Commit anyway" and "Push
+  anyway" set that for their one command. Git runs no `pre-commit` for a merge it
+  completes itself or for a rebase; the push reads those commits.
+
 ### Dead-Branch Cleanup & Destructive Action Authorization
 - Dead-branch cleanup identifies merged, stale, or squashed branches using
   `git merge-tree` to verify merge status safely.

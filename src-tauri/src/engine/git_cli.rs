@@ -1078,6 +1078,11 @@ fn git_command_with_env(
         // partial clone is then an error instead of a fetch from the remote.
         cmd.env("GIT_NO_LAZY_FETCH", "1");
     }
+    GIT_VARIABLES.with_borrow(|set| {
+        for (name, value) in set {
+            cmd.env(name, value);
+        }
+    });
     // Git resolves its own helpers through the child's PATH, so a GUI launch
     // handed them the same minimal `/usr/bin:/bin:/usr/sbin:/sbin` that hid
     // `gh` and `cargo` from us: `gpg` for a signed commit, the interpreter a
@@ -1872,6 +1877,32 @@ pub(crate) fn without_lazy_fetch<T>(body: impl FnOnce() -> T) -> T {
         NO_LAZY_FETCH.set(prev);
     });
     body()
+}
+
+thread_local! {
+    /// Set only by [`set_for_git`]: variables every git this thread builds gets.
+    static GIT_VARIABLES: std::cell::RefCell<Vec<(&'static str, PathBuf)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes back the last [`set_for_git`] of its thread when it is dropped.
+#[must_use]
+pub(crate) struct GitVariable(std::marker::PhantomData<*const ()>);
+
+impl Drop for GitVariable {
+    fn drop(&mut self) {
+        GIT_VARIABLES.with_borrow_mut(|set| {
+            set.pop();
+        });
+    }
+}
+
+/// Sets `name` for every git command built on this thread until the returned
+/// guard is dropped. Applied after the environment scrub, so an inherited
+/// `GIT_*` variable stays untrusted and one named here is used.
+pub(crate) fn set_for_git(name: &'static str, value: impl Into<PathBuf>) -> GitVariable {
+    GIT_VARIABLES.with_borrow_mut(|set| set.push((name, value.into())));
+    GitVariable(std::marker::PhantomData)
 }
 
 /// Detects transient git lock contention (a background agent or terminal

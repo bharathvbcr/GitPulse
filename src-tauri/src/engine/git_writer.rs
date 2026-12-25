@@ -2560,6 +2560,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         squash_target: Option<&str>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
+        let _skip = crate::hooks::git_hooks::skip_for_override(secrets);
         if fixup_target.is_some() && squash_target.is_some() {
             return Err("Cannot combine --fixup and --squash".into());
         }
@@ -2705,6 +2706,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         session: Option<&CommitSessionContext>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
+        let _skip = crate::hooks::git_hooks::skip_for_override(secrets);
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
         }
@@ -5216,6 +5218,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
+        let _skip = crate::hooks::git_hooks::skip_for_override(secrets);
         if args.first().map(String::as_str) != Some("push") {
             return Err("internal: planned push argv must start with push".into());
         }
@@ -5290,6 +5293,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
+        let _skip = crate::hooks::git_hooks::skip_for_override(secrets);
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
