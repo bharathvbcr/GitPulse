@@ -319,6 +319,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **The pull request preflight says what its impact counts leave out.** The report
+  agents get from `waylode_pr_preflight` gave its code map counts as if they were
+  whole. Its reason now names changed files the map does not know or has no use
+  recorded for, and says when the search stopped early or the map was built from
+  files that differ from the pull request's. In a change of more than 16 files, a
+  group of files the map does not know no longer discards the counts for the rest.
+  Changed files with non-ASCII names are now found in the map.
 - **An agent's call path limited to strong links is a whole path or none.**
   `devmap_trace` with `min_rung` could return a path with its weak links missing,
   as if it were complete. It now looks for a path made only of links that strong.

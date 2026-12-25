@@ -57,6 +57,7 @@ macOS only: Linux advises and Windows has no sensor.
 | "No map" and "not in the map" never read as "nothing calls this" | `src-tauri/src/codeintel/mod.rs` `an_unresolvable_target_and_a_target_with_genuinely_no_edges_do_not_read_alike` |
 | + An answer about several symbols says when one was not found | `src-tauri/src/mcp/devmap_parity.rs` `neighbors_says_when_one_of_several_targets_was_not_found` |
 | + A call path limited to strong links is a whole path or none, never part of a weaker one | `src-tauri/src/mcp/devmap_parity.rs` `a_trace_at_a_rung_never_returns_part_of_a_weaker_path` |
+| + The pull request preflight names the changed files its counts leave out | `src-tauri/src/github/pr_preflight.rs` `a_blast_names_the_changed_files_the_code_map_does_not_know` |
 | A map that does not match the code never narrows the tests that run | `src-tauri/src/engine/land_queue.rs` `a_map_that_does_not_describe_the_base_selects_nothing` |
 | An answer never comes from another worktree's map | `src-tauri/src/codeintel/mod.rs` `a_reader_refuses_a_store_bound_to_another_worktree` |
 
@@ -82,13 +83,6 @@ Found on 2026-12-25 by reading the code; none was reproduced in the running app.
 - **Evidence:** chat threads got the guard on 2026-12-25. `with_collision_guard` in `src-tauri/src/mavi/mod.rs` leaves out best-of-N candidates and campaign steps, which start the same way. A race's candidates change the same files on purpose, so the guard as it is would refuse all but the first. Related to A1 in [Gaps and owners](GAPS.md), where the same threads skip the memory check.
 - **Spec:** tell the guard which worktrees belong to the same race or campaign, and have it look past those only.
 - **Done when:** two candidates of one race can edit the same file, and either is refused a file that a worktree outside the race holds.
-
-### V3. The pull request preflight hides that its counts are a lower bound
-
-- **Owner:** pull requests, with the parity loop for the code map side until code intelligence has an owner. Not handed over.
-- **Evidence:** `inspect_devmap_blast` in `src-tauri/src/github/pr_preflight.rs` drops the reason the code map gives when a changed file is not in it or the walk stopped early. Agents get this report from `waylode_pr_preflight`.
-- **Spec:** carry the reason through.
-- **Done when:** a preflight with a changed file the map does not know names that in its reason.
 
 ### V4. The terminal dock shows a capped overlap scan as clear
 

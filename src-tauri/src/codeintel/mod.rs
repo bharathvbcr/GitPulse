@@ -2678,7 +2678,7 @@ pub(crate) fn affected_tests_on_base(
 ///
 /// Content decides, not the commit id the map carries: a map built from edited
 /// files carries the id of a commit it does not match.
-fn map_differs_from_commit(repo: &Path, store: &Store, base: &str) -> Option<String> {
+fn map_differs_from_commit(repo: &Path, store: &Store, base: &str, role: &str) -> Option<String> {
     let listed = |args: &[&str]| -> Result<Vec<String>, String> {
         let out = crate::engine::git_cli::git_captured(repo, args)
             .and_then(|out| out.require_complete("git"))
@@ -2741,10 +2741,12 @@ fn map_differs_from_commit(repo: &Path, store: &Store, base: &str) -> Option<Str
                 0 => String::new(),
                 more => format!(" and {more} more"),
             };
-            format!("the code map is of a checkout that differs from {short}, the commit being landed on, in {first}{more}")
+            format!(
+                "the code map is of a checkout that differs from {short}, {role}, in {first}{more}"
+            )
         }),
         Err(error) => Some(format!(
-            "could not compare the code map with {short}, the commit being landed on: {error}"
+            "could not compare the code map with {short}, {role}: {error}"
         )),
     }
 }
@@ -2837,7 +2839,7 @@ fn affected_tests_checked(
                                         .to_string(),
                                 );
                             }
-                            map_differs_from_commit(&repo, store, base)
+                            map_differs_from_commit(&repo, store, base, LANDING_BASE)
                         })
                         .map(|reason| (true, reason))
                 }
@@ -2940,7 +2942,7 @@ fn affected_tests_checked(
     if let Some(base) = base {
         let moved = match opened.store().latest_generation_id() {
             Ok(now) if now == base_generation => {
-                map_differs_from_commit(&repo, opened.store(), base)
+                map_differs_from_commit(&repo, opened.store(), base, LANDING_BASE)
             }
             Ok(_) => Some("the code map was rebuilt while it was being read".to_string()),
             Err(error) => Some(format!("code map freshness check failed: {error}")),
@@ -2969,6 +2971,59 @@ fn affected_tests_unavailable(targets: &[String], reason: String) -> CodeintelAf
         fail_closed: true,
         fail_closed_reason: Some(reason),
     }
+}
+
+/// How `base` is named in a refusal of [`affected_tests_on_base`].
+const LANDING_BASE: &str = "the commit being landed on";
+
+/// What a map cannot say about a change that ends at one commit.
+pub(crate) struct MapGaps {
+    /// The changed files the map does not hold.
+    ///
+    /// `unmatched_targets` cannot answer this. A file nothing uses is unmatched
+    /// although the map knows it, and an unknown `lib.rs` is matched when the map
+    /// holds `src/lib.rs`.
+    pub(crate) missing: std::collections::HashSet<String>,
+    /// How the files the map was built from differ from the commit's.
+    pub(crate) differs: Option<String>,
+}
+
+/// Compares the latest map with `commit`, which `role` names in the answer, and
+/// with the files a change to it touches.
+pub(crate) fn map_gaps(
+    repo_path: &str,
+    paths: &[String],
+    commit: &str,
+    role: &str,
+) -> Result<MapGaps, String> {
+    let repo = resolve_repo(repo_path).map_err(CommandError::into_message)?;
+    let (store, stacked) = open_indexed_store_any(&repo)?.into_store_and_stacked();
+    let mut missing = std::collections::HashSet::new();
+    match &stacked {
+        Some(stacked) => {
+            for path in paths {
+                if stacked
+                    .latest_file(path)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    missing.insert(path.clone());
+                }
+            }
+        }
+        None => {
+            let held: std::collections::HashSet<String> = store
+                .latest_indexed_file_paths()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .collect();
+            missing.extend(paths.iter().filter(|path| !held.contains(*path)).cloned());
+        }
+    }
+    Ok(MapGaps {
+        missing,
+        differs: map_differs_from_commit(&repo, &store, commit, role),
+    })
 }
 
 fn affected_tests_from_store(
@@ -3118,7 +3173,7 @@ fn omitted_layered_impact(target: &str) -> CodeintelLayeredImpact {
     }
 }
 
-fn append_affected_reason(target: &mut Option<String>, incoming: Option<String>) {
+pub(crate) fn append_affected_reason(target: &mut Option<String>, incoming: Option<String>) {
     *target = fold_qualification_reason(
         [target.take(), incoming].into_iter().flatten(),
         QUALIFICATION_MAX_CHARS,
