@@ -1370,6 +1370,27 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
     Ok((files, additions, deletions, incomplete.is_none()))
 }
 
+/// A SHA-256 fingerprint of the refs [`list_turn_checkpoints`] would read for
+/// `limit`, from one `git for-each-ref` instead of several commands per
+/// checkpoint. It covers the worktree key, so it also changes with the branch.
+pub fn turn_checkpoint_refs_fingerprint(repo_path: &str, limit: usize) -> Result<String, String> {
+    let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
+    let line = resolve_line(&repo)?;
+    let tips = list_tips(&repo, &format!("{TURN_REF_PREFIX}{}/", line.key))?;
+    let limit = limit.clamp(1, MAX_LIST_LIMIT);
+    let mut hasher = Sha256::new();
+    hasher.update(line.key.as_bytes());
+    // One more than `limit`: the baseline of the last listed checkpoint.
+    for tip in tips.iter().rev().take(limit + 1) {
+        hasher.update(format!("\0{}\0{}", tip.ref_name, tip.oid).as_bytes());
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
