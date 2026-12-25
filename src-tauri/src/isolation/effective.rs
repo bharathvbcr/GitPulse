@@ -9,8 +9,8 @@
 //! those run in the headless binaries where the desktop's command layer does not
 //! exist. `commands::isolation` re-exports it so the IPC surface is unchanged.
 
-use crate::isolation::egress_proxy::EgressAuditLog;
-use crate::isolation::git_signing_broker::SigningAuditLog;
+use crate::isolation::egress_proxy::{EgressAuditEntry, EgressAuditLog};
+use crate::isolation::git_signing_broker::{SigningAuditEntry, SigningAuditLog};
 use crate::isolation::policy::{
     check_mandatory_paths, enforce_posture_floor, expand_policy_paths, load_policy,
     policy_home_dir, EnterprisePostureFloor, FloorViolation, IsolationPolicy,
@@ -38,6 +38,54 @@ pub fn global_egress_audit_log() -> &'static EgressAuditLog {
 /// Shared in-process host Git signing broker audit log.
 pub fn global_signing_audit_log() -> &'static SigningAuditLog {
     GLOBAL_SIGNING_AUDIT_LOG.get_or_init(SigningAuditLog::default)
+}
+
+/// What the brokers of the sessions a process holds recorded, newest first.
+/// Here rather than with the terminal host, which only Unix builds have.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IsolationAudit {
+    pub egress: Vec<EgressAuditEntry>,
+    pub signing: Vec<SigningAuditEntry>,
+}
+
+impl IsolationAudit {
+    /// The newest `limit` entries of each log of this process.
+    pub fn of_this_process(limit: usize) -> Self {
+        Self {
+            egress: global_egress_audit_log().snapshot(limit),
+            signing: global_signing_audit_log().snapshot(limit),
+        }
+    }
+
+    /// Drops the oldest entries until the JSON is at most `max_bytes` long. Each
+    /// log has half of that, so a long one never empties the other, and keeps
+    /// its newest entry, which the logs hold to a size that fits.
+    pub fn bounded(mut self, max_bytes: usize) -> Self {
+        fn keep_newest<T: Serialize>(entries: &mut Vec<T>, max_bytes: usize) {
+            while entries.len() > 1
+                && serde_json::to_vec(entries).is_ok_and(|json| json.len() > max_bytes)
+            {
+                entries.truncate(entries.len() / 2);
+            }
+        }
+        let each = max_bytes.saturating_sub(64) / 2; // 64: the keys around them
+        keep_newest(&mut self.egress, each);
+        keep_newest(&mut self.signing, each);
+        self
+    }
+
+    /// This process's entries and the host's, newest first.
+    pub fn merged(mut self, other: Self, limit: usize) -> Self {
+        self.egress.extend(other.egress);
+        self.egress
+            .sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_secs));
+        self.egress.truncate(limit);
+        self.signing.extend(other.signing);
+        self.signing
+            .sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_secs));
+        self.signing.truncate(limit);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -358,26 +406,34 @@ pub(crate) fn effective_isolation_policy_in_dirs(
         None => IsolationPolicy::default(),
     };
     let verified_floor = load_active_verified_floor_in_dirs(managed_dirs, config_dir)?;
+    Ok(enforced(saved_policy, verified_floor))
+}
+
+/// `saved_policy` raised to `verified_floor`.
+pub(crate) fn enforced(
+    saved_policy: IsolationPolicy,
+    verified_floor: Option<VerifiedFloor>,
+) -> EnforcedIsolationPolicy {
     match verified_floor {
         Some(vf) => {
             let (effective, violations) = enforce_posture_floor(&saved_policy, &vf.floor);
-            Ok(EnforcedIsolationPolicy {
+            EnforcedIsolationPolicy {
                 saved_policy,
                 policy: effective,
                 violations,
                 floor: Some(vf.floor),
                 trust_level: vf.trust_level,
                 org_id: Some(vf.org_id),
-            })
+            }
         }
-        None => Ok(EnforcedIsolationPolicy {
+        None => EnforcedIsolationPolicy {
             saved_policy: saved_policy.clone(),
             policy: saved_policy,
             violations: Vec::new(),
             floor: None,
             trust_level: FloorTrustLevel::None,
             org_id: None,
-        }),
+        },
     }
 }
 
@@ -409,7 +465,7 @@ fn spawn_policy(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The managed directories are an argument of the core: a floor bundle in
@@ -439,7 +495,7 @@ mod tests {
         assert_eq!(without.policy, IsolationPolicy::default());
     }
 
-    fn write_signed_floor(dir: &Path, floor: EnterprisePostureFloor) {
+    pub(crate) fn write_signed_floor(dir: &Path, floor: EnterprisePostureFloor) {
         use ed25519_dalek::Signer as _;
         let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
         let sk = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);

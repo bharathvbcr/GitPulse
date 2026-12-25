@@ -57,7 +57,8 @@ describe("featureStore", () => {
     expect(await store.save(["view:mavi", "view:work"])).toBe(true);
     expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", {
       disabled: ["view:mavi", "view:future"],
-      base: ["view:future"],
+      // The whole set was asked for, so Rust is not told to save a difference.
+      base: null,
     });
     expect(get(store).disabled).toEqual(["view:mavi"]);
   });
@@ -101,7 +102,7 @@ describe("featureStore", () => {
     finishLoad(answer({ disabled: [] }));
     await reload;
     expect(await saved).toBe(true);
-    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", { disabled: ["view:mavi"], base: [] });
+    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", { disabled: ["view:mavi"], base: null });
     expect(get(store).disabled).toEqual(["view:mavi"]);
   });
 

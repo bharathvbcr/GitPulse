@@ -2199,7 +2199,7 @@ impl TerminalSessions {
     pub(crate) fn hosted_isolation_audit(
         &self,
         limit: usize,
-    ) -> Result<host::proto::IsolationAudit, String> {
+    ) -> Result<crate::isolation::effective::IsolationAudit, String> {
         self.host.isolation_audit(limit)
     }
 

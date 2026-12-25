@@ -17,9 +17,6 @@ use super::super::{
     AgentSessionMeta, SpawnRequest, TerminalContext, TerminalExitPayload, TerminalListing,
     TerminalLossPayload, TerminalSpawned,
 };
-use crate::isolation::effective::{global_egress_audit_log, global_signing_audit_log};
-use crate::isolation::egress_proxy::EgressAuditEntry;
-use crate::isolation::git_signing_broker::SigningAuditEntry;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
@@ -164,52 +161,13 @@ pub enum Request {
     /// and `AgentSessionMeta` for live sessions held by `gitpulse-ptyd`.
     ///
     /// With `audit`, answers the newest entries of the host's egress and signing
-    /// logs instead ([`IsolationAudit`]). A field rather than a request of its
+    /// logs instead ([`IsolationAudit`](crate::isolation::effective::IsolationAudit)). A field rather than a request of its
     /// own, because a host ends the connection on a request it does not know,
     /// while one that predates the field ignores it and answers its sessions.
     OrchestrationSnapshot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<usize>,
     },
-}
-
-/// What the brokers of the sessions a process holds recorded, newest first.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IsolationAudit {
-    pub egress: Vec<EgressAuditEntry>,
-    pub signing: Vec<SigningAuditEntry>,
-}
-
-impl IsolationAudit {
-    /// The newest `limit` entries of each log of this process.
-    pub fn of_this_process(limit: usize) -> Self {
-        Self {
-            egress: global_egress_audit_log().snapshot(limit),
-            signing: global_signing_audit_log().snapshot(limit),
-        }
-    }
-
-    /// Drops the oldest entries until the answer fits one frame.
-    pub fn bounded(mut self) -> Self {
-        while serde_json::to_vec(&self).is_ok_and(|json| json.len() > MAX_HEADER_BYTES / 2) {
-            self.egress.truncate(self.egress.len() / 2);
-            self.signing.truncate(self.signing.len() / 2);
-        }
-        self
-    }
-
-    /// This process's entries and the host's, newest first.
-    pub fn merged(mut self, other: Self, limit: usize) -> Self {
-        self.egress.extend(other.egress);
-        self.egress
-            .sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_secs));
-        self.egress.truncate(limit);
-        self.signing.extend(other.signing);
-        self.signing
-            .sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_secs));
-        self.signing.truncate(limit);
-        self
-    }
 }
 
 /// A request with the id its reply will carry.
@@ -500,6 +458,8 @@ pub fn decode<T: for<'de> Deserialize<'de>>(header: &[u8]) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::isolation::effective::IsolationAudit;
+    use crate::isolation::git_signing_broker::SigningAuditEntry;
 
     /// `OrchestrationSnapshot` gained `audit` without a protocol bump: a host
     /// from before it must read the new request, and this one the old request.
@@ -548,9 +508,31 @@ mod tests {
             egress: Vec::new(),
             signing: entries,
         };
-        let large = audit((0..1024).rev().map(|n| entry(n, 2048)).collect()).bounded();
+        let large =
+            audit((0..1024).rev().map(|n| entry(n, 2048)).collect()).bounded(MAX_HEADER_BYTES / 2);
         assert!(serde_json::to_vec(&large).unwrap().len() <= MAX_HEADER_BYTES / 2);
         assert_eq!(large.signing[0].timestamp_secs, 1023);
+
+        // A long signing log does not empty the egress log beside it, and an entry
+        // of any length is recorded at a size that is sent.
+        let log = crate::isolation::egress_proxy::EgressAuditLog::default();
+        log.record(crate::isolation::egress_proxy::EgressAuditEntry {
+            timestamp_secs: 1,
+            method: "CONNECT".into(),
+            target_host: "é".repeat(MAX_HEADER_BYTES),
+            target_origin: "\u{1}".repeat(MAX_HEADER_BYTES),
+            decision: crate::isolation::egress_proxy::EgressDecision::Allowed,
+            credential_injected: false,
+            detail: "x".repeat(MAX_HEADER_BYTES),
+        });
+        let both = IsolationAudit {
+            egress: log.snapshot(1),
+            signing: large.signing.clone(),
+        }
+        .bounded(MAX_HEADER_BYTES / 2);
+        assert_eq!(both.egress.len(), 1);
+        assert!(!both.signing.is_empty());
+        assert!(serde_json::to_vec(&both).unwrap().len() <= MAX_HEADER_BYTES / 2);
 
         let merged = audit(vec![entry(5, 0), entry(1, 0)]).merged(audit(vec![entry(3, 0)]), 2);
         let times: Vec<_> = merged.signing.iter().map(|e| e.timestamp_secs).collect();

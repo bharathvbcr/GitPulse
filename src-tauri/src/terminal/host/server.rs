@@ -19,6 +19,7 @@ use super::proto::{
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
+use crate::isolation::effective::IsolationAudit;
 use crate::terminal::{
     engine, Engine, OutputSink, Place, SessionEnded, SessionEvents, TerminalLossPayload,
     TranscriptRead,
@@ -528,7 +529,7 @@ impl Host {
                 json(engine::hosted_session_snapshot(&self.engine))
             }
             Request::OrchestrationSnapshot { audit: Some(limit) } => {
-                json(proto::IsolationAudit::of_this_process(limit).bounded())
+                json(IsolationAudit::of_this_process(limit).bounded(proto::MAX_HEADER_BYTES / 2))
             }
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),

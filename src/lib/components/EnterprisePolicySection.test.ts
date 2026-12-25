@@ -158,6 +158,26 @@ describe("the Updates page under an organization policy", () => {
     }
   });
 
+  it("shows a check that failed under a pin, whichever channel it names", async () => {
+    lastUpdateCheck.set({
+      checked: false,
+      currentVersion: "0.2.0",
+      channel: "stable",
+      latestVersion: "",
+      updateAvailable: false,
+      releaseUrl: "https://github.com/bharathvbcr/GitPulse/releases",
+      error: "no route to host",
+    } as UpdateCheck);
+    try {
+      for (const pinned_channel of ["oss-stable", "oss-beta"]) {
+        const body = await updates(policyStatus({ state: "managed", path, pinned_channel }));
+        expect(text(body), pinned_channel).toContain("no route to host");
+      }
+    } finally {
+      lastUpdateCheck.set(null);
+    }
+  });
+
   it.each([
     ["updates_disabled", policyStatus({ state: "managed", path, updates_disabled: true })],
     ["a rejected policy", policyStatus({ state: "rejected", path, reason: "not root-owned" })],
@@ -179,7 +199,10 @@ describe("the Updates page under an organization policy", () => {
     const source = readFileSync(new URL("./SettingsModal.svelte", import.meta.url), "utf8");
     const from = source.indexOf("async function refreshUpdaterChannelInfo()");
     const refresh = source.slice(from, source.indexOf("async function switchUpdaterChannel", from));
-    expect(refresh).toMatch(/updaterChannelStatus\.set\(null\);\s*updaterChannelError = formatError\(error\);/);
+    expect(refresh).toMatch(/catch \(error\) \{\s*updaterChannelError = formatError\(error\);/);
+    // What the install can do is still known, so going back stays possible.
+    expect(refresh).not.toContain("updaterChannelStatus.set(null)");
+    expect(source).toContain("if (updaterActionBusy || !canRollBack) return;");
     expect(source).toContain("Couldn't read the release channel: {updaterChannelError}");
   });
 });

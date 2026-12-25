@@ -426,7 +426,7 @@
             if (state === "rejected") throw `updates are disabled by enterprise policy: ${policyAnswers.rejected.reason}`;
             return {
               current_version: "1.0.0", channel: "oss-stable", track: "oss", config_path: "/home/u/.config/waylode/channel.json",
-              ptyd_preserves_terminals: true, install_kind: "linux_app_image", self_swap_supported: false,
+              ptyd_preserves_terminals: true, install_kind: state === "managed" ? "linux_headless_suite" : "linux_app_image", self_swap_supported: state === "managed",
             };
           }
           if (cmd === "cmd_isolation_get_policy" || cmd === "cmd_isolation_enforce_floor") {
@@ -754,6 +754,8 @@
           tab("updates").click();
           check("under a rejected policy no channel is shown as chosen, and the reason is", await until(() => updates.querySelector("[data-updater-channel-error]")?.textContent.includes("is not root-owned"))
             && channelButtons().every((b) => b.disabled && b.getAttribute("aria-pressed") === "false") && checkButton().disabled);
+          const action = (name) => updates.querySelector(`[data-updater-action="${name}"]`);
+          check("a rejected policy leaves going back possible, and nothing that installs", action("rollback") && !action("rollback").disabled && !action("stage") && !action("apply"));
           window.__gpPolicy.state = "managed";
           tab("agents").click();
           const isolation = row("agent-isolation");

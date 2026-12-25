@@ -123,12 +123,16 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
     recordError: (error) => {
       state.update((current) => ({ ...current, error }));
     },
-    save: (disabled) => serial(() => saveNow(() => disabled)),
+    // A preset or a profile asks for exactly this set, so there is no `base`.
+    save: (disabled) => serial(() => saveNow(() => disabled, false)),
     setFeature: (id, on) =>
       serial(() => saveNow((current) => withFeatureState(current, id, on))),
   };
 
-  async function saveNow(pick: (current: readonly string[]) => readonly string[]): Promise<boolean> {
+  async function saveNow(
+    pick: (current: readonly string[]) => readonly string[],
+    onlyTheDifference = true,
+  ): Promise<boolean> {
       const current = get(state);
       if (!current.loaded) {
         // The state is only the cached copy, which lacks the ids this build
@@ -149,7 +153,7 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
       const next = [...reconcileDisabled(pick(current.disabled)), ...current.unknown];
       // With what it was changed from, so that Rust saves only the difference:
       // this copy may hold ids an organization policy turned off.
-      const base = [...current.disabled, ...current.unknown];
+      const base = onlyTheDifference ? [...current.disabled, ...current.unknown] : null;
       try {
         adopt(await invoke<FeaturesView>("cmd_features_save", { disabled: next, base }));
         return true;

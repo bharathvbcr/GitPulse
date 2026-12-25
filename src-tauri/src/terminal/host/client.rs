@@ -19,6 +19,7 @@
 use super::proto::{
     self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, PROTOCOL,
 };
+use crate::isolation::effective::IsolationAudit;
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;
 use crate::terminal::{
@@ -1215,7 +1216,7 @@ impl HostClient {
 
     /// The newest `limit` entries of the egress and signing logs of the sessions
     /// the host holds.
-    pub fn isolation_audit(&self, limit: usize) -> Result<proto::IsolationAudit, String> {
+    pub fn isolation_audit(&self, limit: usize) -> Result<IsolationAudit, String> {
         let answer: serde_json::Value = self.call(
             Request::OrchestrationSnapshot { audit: Some(limit) },
             CALL_DEADLINE,

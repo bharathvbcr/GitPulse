@@ -15,7 +15,6 @@ use crate::isolation::policy::{
 };
 use crate::isolation::reconcile::{current_boot_id, reconcile_managed_lanes, ReconcileReport};
 use crate::isolation::signing_profile;
-use crate::terminal::host::proto::IsolationAudit;
 use crate::terminal::{control_async, TerminalSessions};
 use std::collections::HashSet;
 use std::path::Path;
@@ -25,7 +24,7 @@ use crate::isolation::effective::load_active_verified_floor;
 pub use crate::isolation::effective::{
     effective_isolation_policy, effective_isolation_policy_from_dir,
     effective_isolation_policy_with_floor, global_egress_audit_log, global_signing_audit_log,
-    EnforcedIsolationPolicy, FloorTrustLevel,
+    EnforcedIsolationPolicy, FloorTrustLevel, IsolationAudit,
 };
 
 #[tauri::command(async)]
@@ -393,11 +392,11 @@ fn isolation_audit(
 ) -> Result<IsolationAudit, String> {
     let limit = audit_limit(limit);
     let own = IsolationAudit::of_this_process(limit);
-    if cfg!(unix) {
-        Ok(own.merged(sessions.hosted_isolation_audit(limit)?, limit))
-    } else {
-        Ok(own)
-    }
+    #[cfg(unix)]
+    let own = own.merged(sessions.hosted_isolation_audit(limit)?, limit);
+    #[cfg(not(unix))]
+    let _ = sessions; // no terminal host: this process runs the brokers
+    Ok(own)
 }
 
 #[tauri::command(async)]

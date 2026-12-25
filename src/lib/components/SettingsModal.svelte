@@ -736,7 +736,10 @@
   let displayedUpdate = $derived.by(() => {
     const candidate = manualUpdateResult ?? $lastUpdateCheck;
     if (!candidate) return null;
-    if (!updateChannelMatches(candidate.channel, activeUpdateChannel)) return null;
+    // A failed check names the preferred channel. Under a pin there is only the
+    // pinned one, so the failure is about it and must not disappear.
+    const failedUnderPin = !candidate.checked && !!$enterprisePolicyStore.status?.pinned_channel;
+    if (!failedUnderPin && !updateChannelMatches(candidate.channel, activeUpdateChannel)) return null;
     return candidate;
   });
   let updateStatus = $derived<UpdateStatus | null>(
@@ -788,7 +791,12 @@
         : activeOssChannel,
   );
   /** False until Rust says otherwise: without an answer there is no apply button. */
-  let inPlaceUpdates = $derived(canUpdateInPlace(updaterChannelInfo));
+  let inPlaceUpdates = $derived(updaterChannelError === null && canUpdateInPlace(updaterChannelInfo));
+  /**
+   * What kind of install this is does not change when the channel cannot be
+   * read, and going back must stay possible then: a rejected policy fails that read.
+   */
+  let canRollBack = $derived(canUpdateInPlace(updaterChannelInfo));
   let applyStagedDisabled = $derived(
     updaterActionBusy ||
       restriction.updatesOff ||
@@ -898,7 +906,6 @@
         }
       }
     } catch (error) {
-      updaterChannelStatus.set(null);
       updaterChannelError = formatError(error);
     }
   }
@@ -971,7 +978,7 @@
   }
 
   async function runRollbackLastSwap() {
-    if (updaterActionBusy || !inPlaceUpdates) return;
+    if (updaterActionBusy || !canRollBack) return;
     updaterActionBusy = true;
     updaterActionError = null;
     updaterActionMessage = null;
@@ -2685,8 +2692,9 @@
                       {/if}
                     </div>
 
-                    {#if inPlaceUpdates}
+                    {#if canRollBack}
                     <div class="flex flex-wrap items-center gap-2">
+                      {#if inPlaceUpdates}
                       <button
                         type="button"
                         disabled={updaterActionBusy || restriction.updatesOff || !displayedUpdate?.updateAvailable}
@@ -2717,6 +2725,7 @@
                       >
                         Apply staged update
                       </button>
+                      {/if}
                       <button
                         type="button"
                         disabled={updaterActionBusy}

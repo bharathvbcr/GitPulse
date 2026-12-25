@@ -11,10 +11,10 @@ use crate::enterprise_policy::{
     PolicyLoadOutcome, ENTERPRISE_POLICY_FILE,
 };
 use crate::isolation::effective::{
-    effective_isolation_policy_in_dirs, load_active_verified_floor_in_dirs,
+    effective_isolation_policy_in_dirs, enforced, load_active_verified_floor_in_dirs,
     managed_enterprise_dirs, EnforcedIsolationPolicy, FloorTrustLevel,
 };
-use crate::isolation::policy::IsolationPosture;
+use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -88,8 +88,8 @@ fn floor_in(
     config_dir: Option<&Path>,
 ) -> Result<EnforcedIsolationPolicy, String> {
     effective_isolation_policy_in_dirs(dirs, config_dir).or_else(|error| {
-        load_active_verified_floor_in_dirs(dirs, config_dir).map_err(|_| error)?;
-        let mut floor = effective_isolation_policy_in_dirs(dirs, None)?;
+        let verified = load_active_verified_floor_in_dirs(dirs, config_dir).map_err(|_| error)?;
+        let mut floor = enforced(IsolationPolicy::default(), verified);
         floor.violations.clear();
         Ok(floor)
     })
@@ -201,6 +201,21 @@ mod tests {
         std::fs::write(dir.path().join("isolation-policy.json"), "{").unwrap();
         assert!(effective_isolation_policy_in_dirs(&[], Some(dir.path())).is_err());
         assert!(floor_in(&[], Some(dir.path())).is_ok());
+        // A floor beside the broken file is still in force, and still shown.
+        crate::isolation::effective::tests::write_signed_floor(
+            dir.path(),
+            crate::isolation::policy::EnterprisePostureFloor {
+                min_posture: IsolationPosture::Contained,
+                ..Default::default()
+            },
+        );
+        let floor = floor_in(&[], Some(dir.path())).unwrap();
+        assert_eq!(floor.org_id.as_deref(), Some("acme"));
+        assert_eq!(
+            floor.floor.unwrap().min_posture,
+            IsolationPosture::Contained
+        );
+        assert!(floor.violations.is_empty());
         // A floor that cannot be verified still is an error.
         std::fs::write(dir.path().join("enterprise-isolation-floor.json"), "{").unwrap();
         assert!(floor_in(&[], Some(dir.path())).is_err());
