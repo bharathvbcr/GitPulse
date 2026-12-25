@@ -186,6 +186,63 @@ describe("maviStore", () => {
     expect(store.recordFor("s1")?.key).toBe(key);
   });
 
+  describe("live lines between frames", () => {
+    const said = (seq: number, text: string) => ({ seq, line: line({ type: "assistant", message: { id: `m${seq}`, content: [{ type: "text", text }] } }) });
+
+    async function streaming() {
+      const frames: (() => void)[] = [];
+      vi.stubGlobal("requestAnimationFrame", (cb: () => void) => frames.push(cb));
+      vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+        frames[id - 1] = () => {};
+      });
+      const store = await freshStore();
+      const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+      const texts = () => store.timelines[key]!.items.map((i) => ("text" in i ? i.text : i.kind));
+      return { frames, store, key, texts };
+    }
+
+    it("applies every batch that arrived since the last frame at once, in order", async () => {
+      const { frames, texts } = await streaming();
+      host.entries!("s1", [said(1, "one")]);
+      host.entries!("s1", [said(2, "two"), said(3, "three")]);
+      expect(texts()).toEqual([]);
+      expect(frames).toHaveLength(1);
+      frames[0]!();
+      expect(texts()).toEqual(["one", "two", "three"]);
+      host.entries!("s1", [said(4, "four")]);
+      expect(frames).toHaveLength(2);
+      frames[1]!();
+      expect(texts()).toEqual(["one", "two", "three", "four"]);
+    });
+
+    it("does not wait for a frame that never comes in a hidden window", async () => {
+      vi.useFakeTimers();
+      const { texts } = await streaming();
+      host.entries!("s1", [said(1, "one")]);
+      vi.advanceTimersByTime(100);
+      expect(texts()).toEqual(["one"]);
+    });
+
+    it("applies waiting lines before the status that follows them", async () => {
+      const { frames, texts } = await streaming();
+      host.entries!("s1", [said(1, "one")]);
+      host.status!(summary("s1", { phase: "idle" }));
+      expect(texts()).toEqual(["one"]);
+      frames[0]!();
+      expect(texts()).toEqual(["one"]);
+    });
+
+    it("keeps the last lines of a session the thread moves on from, and shares them", async () => {
+      const { store, key, texts } = await streaming();
+      const other = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/x" }, mode: "ask", firstMessage: "go" });
+      host.entries!("s1", [said(1, "one")]);
+      expect(await store.shareContext(key, other)).toMatchObject({ ok: true, context: { text: "Assistant: one" } });
+      host.entries!("s1", [said(2, "last words")]);
+      await store.resume(key);
+      expect(texts()).toEqual(["one", "last words", "Started a new agent for this thread."]);
+    });
+  });
+
   it("keeps the thread when its first message cannot be sent, with the message as its draft", async () => {
     const store = await freshStore();
     host.sendError = new Error("The agent has ended.");

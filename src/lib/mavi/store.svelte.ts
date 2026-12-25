@@ -185,6 +185,9 @@ function readUnsent(store: Storage | null): Record<string, string> {
 
 const PANES_KEY = "gitpulse.mavi.panes";
 
+/** The longest live lines wait for a frame: a hidden window draws none. */
+const FRAME_FALLBACK_MS = 100;
+
 /** Conversations side by side on the Mavi page; more would leave each too narrow to read. */
 export const MAX_MAVI_PANES = 4;
 
@@ -297,6 +300,9 @@ class MaviStore {
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
   #buffer = new Map<string, MaviEntry[]>();
+  /** Live lines waiting for the next frame, by session id. */
+  #unapplied = new Map<string, MaviEntry[]>();
+  #cancelFrame: (() => void) | null = null;
   #loading = new Set<string>();
   #flushing = new Set<string>();
   #loads = new Map<string, Promise<void>>();
@@ -521,6 +527,8 @@ class MaviStore {
   }
 
   #onSummary(summary: MaviSummary): void {
+    // The host sends a status after the lines it sums up: keep that order.
+    if (this.#unapplied.has(summary.id)) this.#applyWaiting();
     this.summaries[summary.id] = summary;
     const record = this.recordFor(summary.id);
     if (record) {
@@ -604,9 +612,44 @@ class MaviStore {
       this.#buffer.set(record.key, pending);
       return;
     }
-    const timeline = this.timelines[record.key];
-    if (!timeline) return;
-    for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+    if (!this.timelines[record.key]) return;
+    const waiting = this.#unapplied.get(sessionId);
+    if (waiting) waiting.push(...entries);
+    else this.#unapplied.set(sessionId, [...entries]);
+    this.#applyOnFrame();
+  }
+
+  /**
+   * Applies waiting lines once per frame: several threads streaming at once,
+   * or batches that piled up while the page was busy, cost one update.
+   */
+  #applyOnFrame(): void {
+    if (this.#cancelFrame) return;
+    if (typeof requestAnimationFrame !== "function") {
+      this.#applyWaiting();
+      return;
+    }
+    const apply = () => this.#applyWaiting();
+    const frame = requestAnimationFrame(apply);
+    const timer = setTimeout(apply, FRAME_FALLBACK_MS);
+    this.#cancelFrame = () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
+  }
+
+  /** Applies waiting lines now. Call before reading a timeline outside the page, or moving its thread to another session. */
+  #applyWaiting(): void {
+    this.#cancelFrame?.();
+    this.#cancelFrame = null;
+    const waiting = [...this.#unapplied];
+    this.#unapplied.clear();
+    for (const [sessionId, entries] of waiting) {
+      const record = this.recordFor(sessionId);
+      const timeline = record && this.timelines[record.key];
+      if (!timeline) continue;
+      for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+    }
   }
 
   /**
@@ -705,6 +748,7 @@ class MaviStore {
 
   async #replay(record: ThreadRecord): Promise<void> {
     if (!record.sessionId) return;
+    this.#applyWaiting();
     this.#loading.add(record.key);
     const timeline = this.timelines[record.key] ?? emptyThread();
     try {
@@ -801,6 +845,8 @@ class MaviStore {
     base.threadKey = key;
     delete this.errors[key];
     const summary = await maviClient.start(base);
+    // The ended session's last lines, before its id is replaced.
+    this.#applyWaiting();
     record.sessionId = summary.id;
     this.#leaveHistory(key);
     this.summaries[summary.id] = summary;
@@ -965,6 +1011,7 @@ class MaviStore {
     } else {
       // A thread never opened this run has no timeline: fill it first.
       await this.#ensureLoaded(from);
+      this.#applyWaiting();
       text = buildClientTranscript(this.timelines[fromKey]);
       if (!text.trim()) {
         const why = this.historyStatus[fromKey]?.reason;
@@ -1092,6 +1139,7 @@ class MaviStore {
     try {
       // A thread never opened this run has no timeline: fill it first.
       await this.#ensureLoaded(record);
+      this.#applyWaiting();
       const summary = this.summaryOf(record);
       const timeline = this.timelines[key];
       const touched = new Set<string>(summary?.touched ?? []);
@@ -1188,6 +1236,7 @@ class MaviStore {
     this.#persist();
     // Said in the conversation too, so the agent's exit that follows reads
     // as the hand-off it is, not as a failure.
+    this.#applyWaiting();
     const timeline = this.timelines[key];
     timeline?.items.push({
       kind: "notice",
