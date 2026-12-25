@@ -457,6 +457,41 @@ pub(crate) fn settings_hooks_for(binary: &Path, windows: bool) -> Result<Value, 
     Ok(Value::Object(out))
 }
 
+/// The `hooks` value for a chat thread: the manifest's collision guard alone,
+/// told that it runs in a chat ([`crate::hooks::CHAT_THREAD`]). The page shows
+/// a chat's own state, so the notification hooks a terminal needs are left out.
+pub(crate) fn chat_thread_hooks(binary: &Path, windows: bool) -> Result<Value, String> {
+    const GUARD: &str = "collision-guard";
+    let mut hooks = settings_hooks_for(binary, windows)?;
+    let mut groups = hooks
+        .get_mut("PreToolUse")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    groups.retain_mut(|group| {
+        let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return false;
+        };
+        handlers.retain_mut(|hook| {
+            if let Some(args) = hook.get_mut("args").and_then(Value::as_array_mut) {
+                let guards = args.first().and_then(Value::as_str) == Some(GUARD);
+                args.push(json!(crate::hooks::CHAT_THREAD));
+                return guards;
+            }
+            let command = hook.get("command").and_then(Value::as_str).unwrap_or("");
+            let guards = command.ends_with(&format!(" {GUARD}"));
+            let command = format!("{command} {}", crate::hooks::CHAT_THREAD);
+            hook["command"] = json!(command);
+            guards
+        });
+        !handlers.is_empty()
+    });
+    if groups.is_empty() {
+        return Err(format!("no hook in the plugin manifest runs {GUARD}"));
+    }
+    Ok(json!({ "PreToolUse": groups }))
+}
+
 /// Lays `addition` (a `hooks` object) over `existing` event by event: a hook
 /// the user's own `--settings` already defines stays, ours is added after it.
 pub(crate) fn merge_hooks(existing: Option<&Value>, addition: Value) -> Value {
@@ -1007,6 +1042,32 @@ mod tests {
         }
         subcommands.sort();
         assert_eq!(subcommands, ["collision-guard", "command-gate"]);
+    }
+
+    #[test]
+    fn a_chat_gets_the_collision_guard_alone_and_told_it_is_a_chat() {
+        let binary = Path::new("/opt/Waylode App/waylode-hook");
+        for windows in [false, true] {
+            let hooks = chat_thread_hooks(binary, windows).unwrap();
+            assert_eq!(hooks.as_object().unwrap().len(), 1);
+            let groups = hooks["PreToolUse"].as_array().unwrap();
+            assert_eq!(groups.len(), 1);
+            assert!(groups[0]["matcher"].as_str().unwrap().contains("Edit"));
+            let handlers = groups[0]["hooks"].as_array().unwrap();
+            assert_eq!(handlers.len(), 1);
+            if windows {
+                assert_eq!(
+                    handlers[0]["args"],
+                    json!(["collision-guard", "chat-thread"])
+                );
+                assert_eq!(handlers[0]["onFailure"], "block");
+            } else {
+                assert_eq!(
+                    handlers[0]["command"],
+                    "'/opt/Waylode App/waylode-hook' collision-guard chat-thread"
+                );
+            }
+        }
     }
 
     #[test]

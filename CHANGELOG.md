@@ -13,6 +13,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Mavi threads check for other agents' work before they edit a file.** A local
+  Claude thread now runs the collision guard that agent terminals have. When
+  another worktree holds the file, a thread that asks for approvals asks you. One
+  that runs without them, Bypass included, refuses the edit and tells the agent
+  who holds the file. SSH, Codex and ACP threads, races and campaigns are not
+  covered.
 - **Browser sessions open any website.** They opened local dev servers only. A
   domain typed without a scheme is taken as `https://`. **Settings → Terminal →
   Browser → Only open local addresses** brings the old limit back, on every plan.

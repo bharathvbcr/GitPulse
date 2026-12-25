@@ -238,7 +238,9 @@ pub fn read_for(
         );
     }
     if subcommand != "notify" {
-        return read_input(reader);
+        let mut input = read_input(reader)?;
+        input.chat_thread = argument == Some(CHAT_THREAD);
+        return Ok(input);
     }
     if !notify_wants_input(argument) {
         return Ok(HookInput::default());
@@ -376,6 +378,9 @@ pub struct HookInput {
     /// Code sends it. Only [`BYPASS_PERMISSIONS`] changes what a gate does
     /// ([`under_bypass`]); every other value, and its absence, is ignored.
     pub permission_mode: String,
+    /// Whether this call comes from a chat thread. Set from the hook's own
+    /// argument ([`CHAT_THREAD`]), never from the payload.
+    pub chat_thread: bool,
     /// `Stop`'s `stop_hook_active`: Claude is already continuing because of a
     /// stop hook (<https://code.claude.com/docs/en/hooks.md>). It is parsed so
     /// the payload is read faithfully, but no hook acts on it: [`deliver`]
@@ -525,6 +530,7 @@ impl HookInput {
             error: string_at(Some(value), "error"),
             error_details: string_at(Some(value), "error_details"),
             tool_use_id,
+            chat_thread: false,
             // Claude spells it `permission_mode`; Grok, whose `--permission-mode`
             // takes the same values, writes camelCase payload fields.
             permission_mode: Some(string_at(Some(value), "permission_mode"))
@@ -1983,7 +1989,8 @@ pub const BYPASS_PERMISSIONS: &str = "bypassPermissions";
 /// that passed.
 ///
 /// One exception, and it is deliberate: the host-load refusal
-/// (`load_gate`) and `shared_checkout_guard` in `Enforce` mode are **not**
+/// (`load_gate`), `shared_checkout_guard` in `Enforce` mode and a collision in
+/// a chat thread nobody is watching ([`refuse_unwatched`]) are **not**
 /// passed through here. The refusals above are permission questions, which
 /// bypass mode exists to stop asking. A load refusal protects the machine from
 /// every session at once, and `shared_checkout_guard = enforce` protects
@@ -2037,6 +2044,64 @@ fn under_bypass(input: &HookInput, output: HookOutput) -> HookOutput {
         }),
         system_message: Some(joined(system_message)),
     }
+}
+
+/// The argument Waylode gives `collision-guard` on a chat thread it starts.
+pub const CHAT_THREAD: &str = "chat-thread";
+
+/// The permission modes, as Claude Code sends them, in which a person approves
+/// steps and so can answer a question. A list of these and not of the others:
+/// a mode this build does not know is taken for one nobody is watching.
+pub(crate) const WATCHED_MODES: [&str; 4] = ["default", "manual", "acceptEdits", "plan"];
+
+/// Turns a collision question into a refusal in a chat thread whose mode lets
+/// the agent act without approval: a question there would wait for nobody, or
+/// under bypass be waived, and the edit would land on another agent's work.
+///
+/// The refusal joins the enforced half, so [`under_bypass`] does not waive it.
+/// Terminal sessions, where a person sees the prompt, are not changed, and
+/// neither is a refusal on task scope, which is not a collision.
+fn refuse_unwatched(
+    input: &HookInput,
+    waivable: HookOutput,
+    enforced: Option<HookOutput>,
+) -> (HookOutput, Option<HookOutput>) {
+    let asks = |specific: &HookSpecificOutput| {
+        specific.permission_decision == Some(PermissionDecision::Ask)
+    };
+    if !input.chat_thread
+        || enforced.is_some()
+        || WATCHED_MODES.contains(&input.permission_mode.as_str())
+        || !waivable.hook_specific_output.as_ref().is_some_and(asks)
+    {
+        return (waivable, enforced);
+    }
+    let HookOutput {
+        hook_specific_output,
+        system_message,
+    } = waivable;
+    let mut specific = hook_specific_output.unwrap_or_default();
+    specific.permission_decision = Some(PermissionDecision::Deny);
+    specific.permission_decision_reason = Some(format!(
+        "Waylode refused this edit, because this chat runs without approvals and nobody may be \
+         watching to answer: {}\nDo not make the same change another way, such as from the \
+         shell. Go on with work that does not touch this file, or stop and tell the person which \
+         file is held and who holds it. They can switch this chat to Ask first and have you try \
+         again.",
+        specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or_default()
+    ));
+    let refusal = HookOutput {
+        hook_specific_output: Some(specific),
+        system_message: None,
+    };
+    let rest = HookOutput {
+        hook_specific_output: None,
+        system_message,
+    };
+    (rest, Some(refusal))
 }
 
 /// One scope judgement for a file write, built on the caller's thread and run
@@ -2533,6 +2598,7 @@ fn collision_guard_with_modes(
 ) -> HookOutput {
     let (waivable, enforced, pending) =
         collision_guard_evaluated(input, budget, shared_mode, cross_worktree_mode, run);
+    let (waivable, enforced) = refuse_unwatched(input, waivable, enforced);
     let after_bypass = under_bypass(input, waivable);
     let final_output = match enforced {
         Some(deny) => merge_outputs(after_bypass, deny),
@@ -11050,6 +11116,63 @@ done
         // A file nobody holds stays silent.
         let quiet = guard_here(&edit_call(&farm.repo, &format!("{}/README.md", farm.repo)));
         assert!(quiet.is_silent(), "{:?}", quiet.render());
+    }
+
+    /// Where no person approves the agent's steps, a chat refuses what it would
+    /// have asked, bypass included, and says who holds the file. A chat where
+    /// one does, and a terminal in any mode, answer as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_chat_nobody_is_watching_refuses_a_held_file_and_says_who_holds_it() {
+        let farm = farm_bound(false, false, 1);
+        std::fs::write(farm.sibling_dirs[0].join("seed.txt"), "theirs").unwrap();
+        let held = edit_call(&farm.repo, &format!("{}/seed.txt", farm.repo));
+        let chat = |mode: &str| HookInput {
+            chat_thread: true,
+            ..in_mode(held.clone(), mode)
+        };
+        let decided = |input: &HookInput| {
+            let output = guard_here(input);
+            let decision = output
+                .hook_specific_output
+                .as_ref()
+                .and_then(|specific| specific.permission_decision);
+            (decision, said(&output))
+        };
+        for mode in ["auto", "dontAsk", BYPASS_PERMISSIONS, "a-later-mode", ""] {
+            let (decision, said) = decided(&chat(mode));
+            assert_eq!(decision, Some(PermissionDecision::Deny), "{mode}: {said}");
+            assert!(said.contains("sibling-0"), "{mode}: {said}");
+            assert!(said.contains("Ask first"), "{mode}: {said}");
+            // The person's own terminal keeps its answer.
+            let (terminal, _) = decided(&in_mode(held.clone(), mode));
+            let expected = (mode != BYPASS_PERMISSIONS).then_some(PermissionDecision::Ask);
+            assert_eq!(terminal, expected, "{mode}");
+        }
+        for mode in WATCHED_MODES {
+            let (decision, said) = decided(&chat(mode));
+            assert_eq!(decision, Some(PermissionDecision::Ask), "{mode}: {said}");
+        }
+        // A file nobody holds is not refused.
+        let free = HookInput {
+            chat_thread: true,
+            ..in_mode(
+                edit_call(&farm.repo, &format!("{}/README.md", farm.repo)),
+                "dontAsk",
+            )
+        };
+        assert_eq!(decided(&free).0, None);
+    }
+
+    #[test]
+    fn only_the_hooks_own_argument_makes_a_call_a_chats() {
+        let read = |argument| {
+            let payload = r#"{"tool_name":"Edit","chat_thread":true,"chatThread":true}"#;
+            read_for("collision-guard", argument, payload.as_bytes()).unwrap()
+        };
+        assert!(read(Some(CHAT_THREAD)).chat_thread);
+        assert!(!read(None).chat_thread);
+        assert!(!read(Some("other")).chat_thread);
     }
 
     /// S3-08. The holder's file is new and untracked in a new directory, and

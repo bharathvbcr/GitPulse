@@ -30,6 +30,8 @@ A **+** marks a guard added on 2026-12-25. Each of those was run against a copy 
 | An agent is asked before it edits a file another worktree holds | `src-tauri/src/hooks/mod.rs` `a_file_another_worktree_holds_dirty_is_asked_about_before_this_one_dirties_it` |
 | A file another agent has claimed is named before anyone edits it | `src-tauri/src/hooks/mod.rs` `a_declared_claim_is_named_before_the_file_is_dirty` |
 | + The guard on claims in other worktrees, set to "enforce", refuses the edit even in bypass mode | `src-tauri/src/hooks/mod.rs` `a_claim_guard_set_to_enforce_refuses_the_edit_even_in_bypass_mode` |
+| + A chat on this machine starts with the guard, or says that it has none | `src-tauri/src/mavi/mod.rs` `starting_a_chat_hands_the_agent_the_collision_guard_or_says_it_has_none` |
+| + A chat nobody is watching refuses a held file, even in bypass mode, and says who holds it | `src-tauri/src/hooks/mod.rs` `a_chat_nobody_is_watching_refuses_a_held_file_and_says_who_holds_it` |
 | + A Claude agent started by another agent gets the guard without the plugin | `src-tauri/src/terminal/orchestrate.rs` `a_claude_child_is_launched_with_the_collision_guard` |
 | A scan that could not finish says so | `src-tauri/src/hooks/tests/adv_w6_tests.rs` `w6_an_unreadable_or_vanished_worktree_is_a_notice_not_silence` |
 | + The Work view warns when a complete scan finds an overlap | `harness/overview.html` `a complete scan that found an overlap warns and names the file` |
@@ -73,12 +75,12 @@ macOS only: Linux advises and Windows has no sensor.
 
 Found on 2026-12-25 by reading the code; none was reproduced in the running app. In order of priority. "Owner" is the work loop for the area.
 
-### V1. Agents in the chat view have no collision guard
+### V1. Agents in a race or a campaign have no collision guard
 
 - **Owner:** agent sessions, with parallel agents. Not handed over: no loop for either was found.
-- **Evidence:** `claude_args` in `src-tauri/src/mavi/mod.rs` passes no hook, unlike every terminal launch. A profile with the Waylode plugin still gets it from there. Best-of-N and campaign agents use the same arguments. Related to A1 in [Gaps and owners](GAPS.md), where the same threads skip the memory check.
-- **Spec:** pass the hook to threads on this machine as terminal launches do, merged with the settings the sandbox passes. Decide first what "ask" does in a thread nobody is watching: it must not hang, and must not count as a yes.
-- **Done when:** a test shows a local thread's arguments carry the guard and a remote one's do not, and an unattended thread that meets a collision ends in the decided state.
+- **Evidence:** chat threads got the guard on 2026-12-25. `with_collision_guard` in `src-tauri/src/mavi/mod.rs` leaves out best-of-N candidates and campaign steps, which start the same way. A race's candidates change the same files on purpose, so the guard as it is would refuse all but the first. Related to A1 in [Gaps and owners](GAPS.md), where the same threads skip the memory check.
+- **Spec:** tell the guard which worktrees belong to the same race or campaign, and have it look past those only.
+- **Done when:** two candidates of one race can edit the same file, and either is refused a file that a worktree outside the race holds.
 
 ### V2. A call path filtered by confidence can stop short of its target
 

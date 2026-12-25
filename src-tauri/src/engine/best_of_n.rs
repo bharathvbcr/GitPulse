@@ -3823,6 +3823,8 @@ mod tests {
             None,
             &CandidateConsent(()),
         );
+        // Its rivals hold the same files dirty: guarded, only the first could work.
+        assert!(!request.takes_collision_guard());
         let args = claude_args(&request).expect("arguments");
         assert!(args
             .windows(2)
