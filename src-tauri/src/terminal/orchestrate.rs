@@ -5708,6 +5708,49 @@ fn close_child_internal(
     Ok(already_ended)
 }
 
+/// What an `exec` answers when its command did not go into the shell it had just
+/// started, and what becomes of that shell. It is closed, since the caller never
+/// learned its id, unless a person has typed in it or it cannot be closed; then
+/// the answer names it. `refused` is whether nothing was typed for certain; a
+/// failed write may have typed part of the command.
+fn give_up_new_shell(
+    state: &TerminalSessions,
+    ui: &dyn OrchestrateUiSink,
+    caller_key: &str,
+    child_session_id: &str,
+    canonical_repo: &str,
+    why: &str,
+    refused: bool,
+) -> String {
+    let ran = if refused {
+        "The command was not run"
+    } else {
+        "The command may not have run"
+    };
+    let typed_in = state
+        .orchestration
+        .lock()
+        .sessions
+        .get(child_session_id)
+        .is_some_and(|rec| !rec.ended && rec.last_human_input_ms.is_some());
+    if typed_in {
+        return format!("{why}. {ran}. A person has typed in the new shell, so it was left open: exec again with child_session_id {child_session_id}");
+    }
+    let closed = close_child_internal(
+        state,
+        ui,
+        caller_key,
+        child_session_id,
+        canonical_repo,
+        KillOrigin::AgentExecCleanup,
+    );
+    match closed {
+        Err(error) => format!("{why}. {ran}, and the new shell, child_session_id {child_session_id}, could not be closed: {error}"),
+        Ok(_) if refused && why.starts_with("child_state_unseen") => NEW_SHELL_NO_PROMPT.into(),
+        Ok(_) => format!("{why}. {ran}, and the new shell was closed"),
+    }
+}
+
 /// Checks the terminal session a teardown caller says it is, before the teardown
 /// spares that session or records it as the actor.
 ///
@@ -6308,32 +6351,15 @@ pub(crate) fn execute_with_shell_reads(
                 Err(why) => Some((why, false)),
             };
             if let Some((why, refused)) = failed {
-                let typed_in = state
-                    .orchestration
-                    .lock()
-                    .sessions
-                    .get(&target_id)
-                    .is_some_and(|rec| !rec.ended && rec.last_human_input_ms.is_some());
-                if refused && typed_in {
-                    return Err(format!("{why}. The command was not run. A person has typed in the new shell, so it was left open: exec again with child_session_id {target_id}"));
-                }
-                // The caller never learned its id, so nobody could use or
-                // close it.
-                let _ = close_child_internal(
+                return Err(give_up_new_shell(
                     state,
                     ui,
                     caller.parent_key(),
                     &target_id,
                     &canonical_repo,
-                    KillOrigin::AgentExecCleanup,
-                );
-                return Err(if !refused {
-                    format!("{why}. The new shell was closed")
-                } else if why.starts_with("child_state_unseen") {
-                    NEW_SHELL_NO_PROMPT.into()
-                } else {
-                    format!("{why}. The command was not run, and the new shell was closed")
-                });
+                    &why,
+                    refused,
+                ));
             }
 
             let wait = wait_child_internal(
@@ -8330,6 +8356,45 @@ pub(crate) mod tests {
                 left.is_empty(),
                 "the shell nobody can name is open: {left:?}"
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_shell_is_only_said_to_be_closed_when_it_was() {
+        with_start_up_file("", |_| {
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let (_guard, repo) = init_trusted_repo();
+            let parent = "term-100-a";
+            let token = state
+                .orchestration
+                .register_test_parent(parent, Path::new(&repo));
+            let spawned = execute(&state, &ui, idle_shell_spawn(&repo, &token)).unwrap();
+            let child = spawned["child_session_id"].as_str().unwrap().to_owned();
+            let open = || !state.orchestration.lock().sessions[&child].ended;
+
+            // Another terminal's key: the close is refused.
+            let kept = give_up_new_shell(&state, &ui, "term-100-b", &child, &repo, "no", true);
+            assert!(open() && kept.contains(&child), "{kept}");
+            assert!(kept.contains("could not be closed"), "{kept}");
+
+            // A failed write, in a shell a person has used.
+            write_input_with_origin(&state, &child, b"n", InputOrigin::Human).unwrap();
+            let used = give_up_new_shell(&state, &ui, parent, &child, &repo, "full", false);
+            assert!(open() && used.contains(&child), "{used}");
+            assert!(used.contains("may not have run"), "{used}");
+
+            state
+                .orchestration
+                .lock()
+                .sessions
+                .get_mut(&child)
+                .unwrap()
+                .last_human_input_ms = None;
+            let closed = give_up_new_shell(&state, &ui, parent, &child, &repo, "full", false);
+            assert!(!open(), "{closed}");
+            assert!(closed.ends_with("the new shell was closed"), "{closed}");
         });
     }
 
