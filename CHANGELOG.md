@@ -61,6 +61,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   would overwrite, so that undoing it brings them back, and refuses, naming the file,
   where it would overwrite an ignored file with other content or a file over the size
   limit.
+- **Discard selected hunks or lines, with Undo.** The Diff view offers it for
+  unstaged changes of a changed file, beside staging. It refuses when the file is no
+  longer the one the diff shows, and Undo refuses once the file has changed again;
+  it then names the Git object that still holds the lines. Undo is offered for 30
+  seconds and not after a restart.
 - **Campaigns run agents.** Under Tasks > Campaigns & Races, a campaign is a
   list of up to 8 steps that run one after the other, each with Claude Code or
   Codex in its own worktree, ending with a verifier. Only you can start one, after

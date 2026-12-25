@@ -13,6 +13,7 @@ pub mod cow_clone;
 pub mod dcgrep;
 pub mod deadbranch;
 pub mod discard;
+pub mod discard_lines;
 pub mod folder_browse;
 pub mod git_cli;
 pub mod git_reader;

@@ -948,6 +948,21 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         );
       }
     },
+    /** Takes selected lines out of the file, if its content is still `worktreeId`. Answers the undo token. */
+    discardSelectivePatch: async (filePatch: FilePatch, worktreeId: string, target?: MutationTarget | null) =>
+      runMutating<string>(
+        "discard-patch",
+        filePatch.new_path,
+        (path) => invokeFn("cmd_discard_selective_patch", { repoPath: path, filePatch, worktreeId }),
+        { target, ...WORKTREE_ONLY },
+      ),
+    undoSelectiveDiscard: async (undoToken: string, target?: MutationTarget | null) =>
+      runMutating(
+        "undo-discard-patch",
+        "discarded lines",
+        (path) => invokeFn("cmd_undo_selective_discard", { repoPath: path, undoToken }),
+        { target, ...WORKTREE_ONLY },
+      ),
     stageAll: () => runStageBatch("stage"),
     unstageAll: () => runStageBatch("unstage"),
     discardChanges: async (filePath: string, target?: MutationTarget | null) =>

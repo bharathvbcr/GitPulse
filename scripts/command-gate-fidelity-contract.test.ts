@@ -97,6 +97,8 @@ const DERIVED_ARGV = Object.freeze({
   cmd_discard_changes: "a file is gated by path not command (covered by file-gate-fidelity-contract); a folder runs engine::discard, which judges every file and the stash argv",
   cmd_discard_changes_batch: "every file is judged by guard_file, and the StashSaveOptions argv that engine::discard runs is judged by guard_argv, before any write; engine/discard_tests.rs asserts the judged line",
   cmd_add_to_gitignore: "writes .gitignore through the sandbox, gated by path not command",
+  cmd_discard_selective_patch: "GitWriter::apply_patch_to_worktree_argv builds the git apply argv that guard judges and apply_patch_to_worktree runs, alongside guard_file(..., \"modify\"); commands/parity_tests.rs asserts judged == spawned",
+  cmd_undo_selective_discard: "the same builder and writer as cmd_discard_selective_patch, with -R; commands/parity_tests.rs asserts judged == spawned",
   cmd_restore_file_from_commit: "GitWriter::restore_file_from_commit_argv builds the exact git restore argv that guard judges and restore_file_from_commit executes, alongside guard_file(..., \"modify\"); commands/parity_tests.rs asserts judged == spawned",
   cmd_commit: "commit_amend_argv builds the git commit argv (including --amend/--no-edit/--fixup/--squash/--no-verify) that guard judges, mirroring GitWriter::commit_inner",
   cmd_set_repo_config: "GitWriter::set_repo_config_argv builds the git config --local argv that guard judges and GitWriter::set_repo_config_value executes, for an allowlisted key",

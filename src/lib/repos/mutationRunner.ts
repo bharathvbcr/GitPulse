@@ -51,6 +51,8 @@ export const REFETCH_SELECTION_KINDS = new Set([
   "unstage-all",
   "stage-patch",
   "unstage-patch",
+  "discard-patch",
+  "undo-discard-patch",
   "discard",
   "undo-discard",
   "restore",

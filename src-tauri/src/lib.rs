@@ -1011,6 +1011,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_unstage_file,
             cmd_stage_selective_patch,
             cmd_unstage_selective_patch,
+            cmd_discard_selective_patch,
+            cmd_undo_selective_discard,
             cmd_commit,
             cmd_quick_commit,
             cmd_checkout_branch,

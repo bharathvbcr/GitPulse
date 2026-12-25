@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::diff::IndexEntry;
-use crate::engine::discard;
-use crate::engine::git_writer::{CommitSessionContext, SecretPolicy};
+use crate::engine::git_writer::{CommitSessionContext, PatchDirection, SecretPolicy};
+use crate::engine::{discard, discard_lines};
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -103,6 +103,45 @@ pub async fn cmd_unstage_selective_patch(
         let shown = IndexEntry::shown_by(&file_patch, false, &index_id);
         guard(&repo_path, &GitWriter::apply_patch_to_index_argv())?;
         GitWriter::apply_patch_to_index(&repo_path, &patch, &shown)
+    })
+    .await
+}
+
+/// Takes the selected hunks or lines out of the working-tree file, if its
+/// content is still `worktree_id`, the one the diff shows. The output is the token that undoes it.
+#[tauri::command(async)]
+pub async fn cmd_discard_selective_patch(
+    repo_path: String,
+    file_patch: FilePatch,
+    worktree_id: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let file_path = discard_lines::target(&file_patch)?;
+        let file_policy = guard_file(&repo_path, file_path, "modify")?;
+        let argv = GitWriter::apply_patch_to_worktree_argv(PatchDirection::Forward);
+        let policy = strictest_verdict(file_policy, guard(&repo_path, &argv)?);
+        let output = discard_lines::discard(&repo_path, &file_patch, &worktree_id)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Puts the lines of one selective discard back, if the file is still as that
+/// discard left it.
+#[tauri::command(async)]
+pub async fn cmd_undo_selective_discard(
+    repo_path: String,
+    undo_token: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let entry = discard_lines::find(&repo_path, &undo_token)?;
+        let file_policy = guard_file(&repo_path, entry.path(), "modify")?;
+        let argv = GitWriter::apply_patch_to_worktree_argv(PatchDirection::Reverse);
+        let policy = strictest_verdict(file_policy, guard(&repo_path, &argv)?);
+        discard_lines::undo(&repo_path, &entry)?;
+        Ok(Guarded { policy, output: () })
     })
     .await
 }

@@ -824,6 +824,13 @@ fn comes_back(repo: &Path, path: &str, kept: Kept, on_disk: &[u8]) -> Option<boo
     out(&["cat-file", "--filters", &at, &blob]).map(|back| back == on_disk)
 }
 
+/// Whether Git, taking the file at `path` in and writing it out again, would
+/// write what the disk holds now; `None` when that couldn't be found out.
+pub(crate) fn file_comes_back(repo: &Path, path: &str) -> Option<bool> {
+    let on_disk = std::fs::read(repo.join(path)).ok()?;
+    comes_back(repo, path, Kept::Disk, &on_disk)
+}
+
 /// Refuses where a `filter` attribute's clean step drops something from a file:
 /// Git sees no difference, the entry doesn't hold it, and writing the file
 /// again loses it.

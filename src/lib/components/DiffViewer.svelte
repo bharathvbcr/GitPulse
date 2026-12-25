@@ -335,7 +335,9 @@
   import {
     buildFilePatchForHunk,
     buildFilePatchFromLines,
+    discardableWorktreeId,
     shownIndexId,
+    type FilePatch,
   } from "../diff/patchBuilder";
   import {
     buildSplitRows,
@@ -1135,6 +1137,8 @@
       repoStatuses.some((s) => s.path === currentFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
+  /** Set only where part of this file's unstaged changes can be discarded. */
+  let discardableId = $derived(isWorkingTreeFile && !isStaged ? discardableWorktreeId(lines) : null);
 
   const viewedScopeKey = $derived(
     `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
@@ -2203,6 +2207,44 @@
     const outcome = await repoStore.stageSelectivePatch(patch, !isStaged, shownIndexId(lines, !isStaged));
     if (!outcome.ok) return;
     selectedLines = new Set();
+  }
+
+  /** How long the Undo of a discard is offered: longer than for work Git still names. */
+  const DISCARD_UNDO_MS = 30_000;
+
+  async function discardPatch(patch: FilePatch | null, what: string) {
+    if (stagingBlocked || !discardableId || !patch) return;
+    const target = repoStore.captureTarget();
+    const outcome = await repoStore.discardSelectivePatch(patch, discardableId, target);
+    if (!reportFailure(outcome, `Couldn't discard ${what}`)) return;
+    selectedLines = new Set();
+    const token = outcome.output;
+    if (!token) return;
+    const name = patch.new_path.split("/").pop() ?? patch.new_path;
+    toastStore.info(
+      `Discarded ${what} in ${name}`,
+      {
+        label: "Undo",
+        onClick: async () =>
+          reportFailure(await repoStore.undoSelectiveDiscard(token, target), "Couldn't undo the discard"),
+      },
+      DISCARD_UNDO_MS,
+    );
+  }
+
+  async function discardHunk(hunkIndex: number) {
+    const path = $repoStore.selectedFilePath;
+    if (path) await discardPatch(buildFilePatchForHunk(lines, path, hunkIndex), "1 hunk");
+  }
+
+  async function discardSelected() {
+    const path = $repoStore.selectedFilePath;
+    if (!path || selectedLines.size === 0) return;
+    const count = selectedLines.size;
+    await discardPatch(
+      buildFilePatchFromLines(lines, path, selectedLines),
+      `${count} line${count === 1 ? "" : "s"}`,
+    );
   }
 
   /**
@@ -3839,6 +3881,20 @@
               <span>Unstage selected ({selectedLines.size})</span>
             </button>
           {:else}
+            {#if discardableId}
+              <button
+                type="button"
+                onclick={() => void discardSelected()}
+                class="gp-btn text-danger"
+                data-size="sm"
+                data-testid="diff-discard-selected-btn"
+                disabled={stagingBlocked}
+                title={stagingBlockedReason ?? "Take the selected changes out of the file; you can undo it"}
+              >
+                <Trash2 size={12} />
+                <span>Discard selected ({selectedLines.size})</span>
+              </button>
+            {/if}
             <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
               <Check size={12} />
               <span>Stage selected ({selectedLines.size})</span>
@@ -4011,11 +4067,25 @@
           {/if}
         {/if}
         {#if isWorkingTreeFile}
+          {#if discardableId}
+            <button
+              type="button"
+              onclick={() => void discardHunk(index)}
+              disabled={stagingBlocked}
+              title={stagingBlockedReason ?? "Take this hunk out of the file; you can undo it"}
+              data-testid="diff-discard-hunk-btn"
+              class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro text-danger"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              Discard hunk
+            </button>
+          {/if}
           <button
             onclick={() => stageHunk(index)}
             disabled={stagingBlocked}
             title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
+            class="gp-btn {discardableId ? '' : 'ml-auto'} shrink-0 px-2! font-sans text-micro" data-size="sm"
             data-variant="ghost"
           >
             {isStaged ? "Unstage hunk" : "Stage hunk"}
@@ -4222,11 +4292,25 @@
           {/if}
         {/if}
         {#if isWorkingTreeFile}
+          {#if discardableId}
+            <button
+              type="button"
+              onclick={() => void discardHunk(row.index)}
+              disabled={stagingBlocked}
+              title={stagingBlockedReason ?? "Take this hunk out of the file; you can undo it"}
+              data-testid="diff-discard-hunk-btn"
+              class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro text-danger"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              Discard hunk
+            </button>
+          {/if}
           <button
             onclick={() => stageHunk(row.index)}
             disabled={stagingBlocked}
             title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
+            class="gp-btn {discardableId ? '' : 'ml-auto'} shrink-0 px-2! font-sans text-micro" data-size="sm"
             data-variant="ghost"
           >
             {isStaged ? "Unstage hunk" : "Stage hunk"}

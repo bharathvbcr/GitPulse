@@ -29,6 +29,8 @@ export const TARGET_ARG_INDEX: Readonly<Record<string, number>> = {
   discardChangesBatch: 1,
   undoDiscard: 1,
   addToGitignore: 1,
+  discardSelectivePatch: 2,
+  undoSelectiveDiscard: 1,
   createBranch: 2,
   renameBranch: 2,
   deleteBranch: 2,

@@ -1321,6 +1321,13 @@ impl ResetMode {
     }
 }
 
+/// Which way [`GitWriter::apply_patch_to_worktree`] applies its patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchDirection {
+    Forward,
+    Reverse,
+}
+
 /// Where [`GitWriter::set_identity`] writes `user.name` / `user.email`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -3092,6 +3099,24 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
+    /// The line that discarding selected lines, and undoing it, judge and
+    /// [`Self::apply_patch_to_worktree`] runs. `apply.whitespace=fix` would
+    /// rewrite the lines that come back, hence `--whitespace=nowarn`.
+    pub fn apply_patch_to_worktree_argv(direction: PatchDirection) -> Vec<&'static str> {
+        let mut argv = vec![
+            "git",
+            "apply",
+            "--unidiff-zero",
+            "--recount",
+            "--whitespace=nowarn",
+        ];
+        if direction == PatchDirection::Reverse {
+            argv.push("-R");
+        }
+        argv.push("-");
+        argv
+    }
+
     /// Validates a GPG/SSH signing key identifier passed to `git tag -u <keyid>`.
     /// Rejects empty strings, leading `-` (flag injection), NUL bytes, and ASCII
     /// control characters before building argv.
@@ -3826,6 +3851,65 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let argv = Self::apply_patch_to_index_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())
+    }
+
+    /// Applies a patch of one file to the working tree if the file's content is
+    /// still the one `shown` names, as the diff's `index` line or
+    /// `git hash-object` gives it. The content is read under the same lock,
+    /// right before git runs; another program writing the file in that moment
+    /// is not caught. Returns the id of the content it left, or `None` when
+    /// that could not be read.
+    pub fn apply_patch_to_worktree(
+        repo_path: &str,
+        path: &str,
+        patch_content: &str,
+        shown: &str,
+        direction: PatchDirection,
+    ) -> Result<Option<String>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let on_disk = sandbox_join(&repo, path)?;
+        if !std::fs::symlink_metadata(&on_disk).is_ok_and(|meta| meta.is_file()) {
+            return Err(format!("Nothing was changed: {path} is not an ordinary file now.").into());
+        }
+        let now = crate::engine::restore_loss::content_id(&repo, path, false)?;
+        if !crate::diff::index_entry::names_blob(shown, &now) {
+            return Err(format!(
+                "Nothing was changed: {path} is no longer as it was. Open its diff again."
+            )
+            .into());
+        }
+        // Git writes the whole file again, through its filters and line endings.
+        if crate::engine::stash::file_comes_back(&repo, path) != Some(true) {
+            return Err(format!(
+                "Nothing was changed: Git would write other parts of {path} differently too \
+                 (its line endings or its Git filter)."
+            )
+            .into());
+        }
+        let argv = Self::apply_patch_to_worktree_argv(direction);
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(crate::engine::restore_loss::content_id(&repo, path, false).ok())
+    }
+
+    /// Writes the patch of a discard to the object store, where it outlives the
+    /// lines until Git prunes it, and returns its id.
+    pub fn store_discard_patch(repo_path: &str, patch: &str) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let raw = git_with_stdin(&repo, &["hash-object", "-w", "--stdin"], patch.as_bytes())?;
+        let oid = String::from_utf8_lossy(&raw).trim().to_string();
+        validate_oid(&oid)?;
+        Ok(oid)
+    }
+
+    /// Reads back a patch that [`Self::store_discard_patch`] wrote.
+    pub fn read_discard_patch(repo_path: &str, oid: &str) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid(oid)?;
+        git_text(&repo, &["cat-file", "blob", oid])
     }
 
     /// Discovers local `refs/heads/*` branches (excluding `original_branch`)

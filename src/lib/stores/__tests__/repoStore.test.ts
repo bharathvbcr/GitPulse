@@ -3567,6 +3567,33 @@ describe("repoStore post-mutation selection refetch", () => {
     expect(get(store).selectedDiff).toContain("diff a.ts");
   });
 
+  it("refetches the open file diff after a selective discard and after its undo", async () => {
+    const diffPaths: string[] = [];
+    const policy = { status: "allowed", checked: true };
+    const invoke = makeInvoke({
+      cmd_discard_selective_patch: async () => ({ policy, output: "t:1" }) as never,
+      cmd_undo_selective_discard: async () => ({ policy, output: null }) as never,
+      cmd_get_file_diff: async (_cmd, args) => {
+        diffPaths.push(String(args?.filePath));
+        return { text: `diff read ${diffPaths.length}`, truncated: false } as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/refetch-discard-patch");
+    await store.selectFileDiff("a.ts");
+    expect(diffPaths).toEqual(["a.ts"]);
+
+    await store.discardSelectivePatch(patch, "814f4a4");
+    await flushMicro();
+    expect(diffPaths).toEqual(["a.ts", "a.ts"]);
+    expect(get(store).selectedDiff).toContain("diff read 2");
+
+    await store.undoSelectiveDiscard("t:1");
+    await flushMicro();
+    expect(diffPaths).toEqual(["a.ts", "a.ts", "a.ts"]);
+    expect(get(store).selectedDiff).toContain("diff read 3");
+  });
+
   it("does not refetch a diff after discard when no file selection is open", async () => {
     let diffCalls = 0;
     const invoke = makeInvoke({
@@ -5413,6 +5440,33 @@ describe("repoStore mutation targets", () => {
     expect(ipcCalls).toEqual([
       { cmd: "cmd_preview_discard", args: { repoPath: "/r/a", newOnly: true } },
       { cmd: "cmd_discard_changes_batch", args: { repoPath: "/r/a", files: [{ path: "a b.txt", token: "1" }] } },
+    ]);
+  });
+
+  it("discardSelectivePatch sends the shown content id and answers a token that undoes it in the captured checkout", async () => {
+    const ipcCalls: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const policy = { status: "allowed", checked: true };
+    const invoke = makeInvoke({
+      cmd_discard_selective_patch: async (cmd, args) => {
+        ipcCalls.push({ cmd, args });
+        return { policy, output: "t:1" } as never;
+      },
+      cmd_undo_selective_discard: async (cmd, args) => {
+        ipcCalls.push({ cmd, args });
+        return { policy, output: null } as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/a");
+    const target = store.captureTarget()!;
+    const filePatch = { old_path: "f", new_path: "f", hunks: [] };
+    const outcome = await store.discardSelectivePatch(filePatch, "814f4a4", target);
+    expect(outcome.output).toBe("t:1");
+    await store.openRepo("/r/b");
+    expect((await store.undoSelectiveDiscard("t:1", target)).ok).toBe(true);
+    expect(ipcCalls).toEqual([
+      { cmd: "cmd_discard_selective_patch", args: { repoPath: "/r/a", filePatch, worktreeId: "814f4a4" } },
+      { cmd: "cmd_undo_selective_discard", args: { repoPath: "/r/a", undoToken: "t:1" } },
     ]);
   });
 
