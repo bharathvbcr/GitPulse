@@ -5999,7 +5999,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         try {
           const REPO = "/fixture/Many", ids = Array.from({ length: 8 }, (_, i) => `many-${i + 1}`);
           const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return !!predicate(); };
-          setTerminalSessionLimit(limitBefore + 16);
+          // The sections before leave their terminals open: room for the ones here is counted from those.
+          setTerminalSessionLimit(Math.max(limitBefore, sessions.size) + 16);
           interfaceStore.setTerminalGpu(true);
           ids.forEach((id) => { sessions.set(id, REPO); detachedIds.add(id); rings.set(id, `${id} before the view\r\n`); });
           localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip: {
