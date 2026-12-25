@@ -48,6 +48,7 @@ const DERIVED_ARGV = Object.freeze({
   cmd_create_orphan_branch: "GitWriter::create_orphan_branch_argv builds the line the gate judges and create_orphan_branch runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_delete_branch: "GitWriter::delete_branch_argv builds the line the gate judges and delete_branch (and its ledger journal) runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_rename_branch: "GitWriter::rename_branch_argv builds the line the gate judges and rename_branch runs; commands/parity_tests.rs asserts judged == spawned",
+  cmd_set_upstream: "GitWriter::set_upstream_argv builds the line the gate judges and set_upstream runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_force_move_branch: "GitWriter::force_move_branch_argv builds the line the gate judges and force_move_branch runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_create_tag: "GitWriter::create_tag_argv builds the line the gate judges and create_tag runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_delete_tag: "GitWriter::delete_tag_argv builds the line the gate judges and delete_tag runs; commands/parity_tests.rs asserts judged == spawned",

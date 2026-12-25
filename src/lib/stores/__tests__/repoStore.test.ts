@@ -5341,6 +5341,7 @@ describe("repoStore mutation targets", () => {
       cmd_delete_branch: track("cmd_delete_branch"),
       cmd_create_branch: track("cmd_create_branch"),
       cmd_rename_branch: track("cmd_rename_branch"),
+      cmd_set_upstream: track("cmd_set_upstream"),
       cmd_create_tag: track("cmd_create_tag"),
       cmd_delete_tag: track("cmd_delete_tag"),
       ...extra,
@@ -5470,6 +5471,7 @@ describe("repoStore mutation targets", () => {
     ["resetTo", (s: Mutating, t: never) => s.resetTo("keep", "abc", t), "cmd_reset"],
     ["deleteBranch", (s: Mutating, t: never) => s.deleteBranch("x", false, t), "cmd_delete_branch"],
     ["renameBranch", (s: Mutating, t: never) => s.renameBranch("x", "y", t), "cmd_rename_branch"],
+    ["setUpstream", (s: Mutating, t: never) => s.setUpstream("x", null, t), "cmd_set_upstream"],
     ["createTag", (s: Mutating, t: never) => s.createTag("v1", undefined, undefined, t), "cmd_create_tag"],
     ["deleteTag", (s: Mutating, t: never) => s.deleteTag("v1", t), "cmd_delete_tag"],
   ])("%s after a pending prompt and a tab switch hits the captured repo", async (_n, run, cmd) => {

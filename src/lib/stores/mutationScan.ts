@@ -34,6 +34,7 @@ export const TARGET_ARG_INDEX: Readonly<Record<string, number>> = {
   createBranch: 2,
   renameBranch: 2,
   deleteBranch: 2,
+  setUpstream: 2,
   resetTo: 2,
   createTag: 3,
   deleteTag: 1,

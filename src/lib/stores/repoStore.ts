@@ -1224,6 +1224,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_rename_branch", { repoPath: path, oldName, newName }),
         { target, facet: "branches" },
       ),
+    /** `upstream` is a full `refs/remotes/…` ref; null stops tracking. */
+    setUpstream: async (branchName: string, upstream: string | null, target?: MutationTarget | null) =>
+      runMutating(
+        "branch-set-upstream",
+        upstream ? `${branchName} → ${upstream}` : branchName,
+        (path) => invokeFn("cmd_set_upstream", { repoPath: path, branchName, upstream }),
+        { target, facet: "branches" },
+      ),
     forceMoveBranch: async (
       branchName: string,
       targetRef: string,

@@ -97,6 +97,23 @@ pub async fn cmd_rename_branch(
     .await
 }
 
+/// Makes a local branch track `upstream`, a full `refs/remotes/…` ref, or stop
+/// tracking anything when it is absent.
+#[tauri::command(async)]
+pub async fn cmd_set_upstream(
+    repo_path: String,
+    branch_name: String,
+    upstream: Option<String>,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::set_upstream_argv(&branch_name, upstream.as_deref())?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        GitWriter::set_upstream(&repo_path, &branch_name, upstream.as_deref())?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
 /// Force-moves an unchecked-out local branch to `target` (`git branch -f`) and
 /// returns its previous tip SHA so the UI can offer an undo action.
 #[tauri::command(async)]

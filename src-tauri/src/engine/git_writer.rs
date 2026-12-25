@@ -3270,6 +3270,34 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ])
     }
 
+    /// Git's argv that makes local `branch_name` track `upstream`, a full
+    /// `refs/remotes/…` ref, or stop tracking anything when it is `None`.
+    ///
+    /// The full ref is required because a short `origin/x` would name a local
+    /// branch literally called `origin/x` before the remote-tracking one.
+    pub fn set_upstream_argv(
+        branch_name: &str,
+        upstream: Option<&str>,
+    ) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch_name)?;
+        let option = match upstream {
+            Some(full_ref) => {
+                let Some(short) = full_ref.strip_prefix("refs/remotes/") else {
+                    return Err(format!("'{full_ref}' is not a remote branch").into());
+                };
+                validate_short_ref_name(short)?;
+                format!("--set-upstream-to={full_ref}")
+            }
+            None => "--unset-upstream".into(),
+        };
+        Ok(vec![
+            "git".into(),
+            "branch".into(),
+            option,
+            branch_name.into(),
+        ])
+    }
+
     /// Git's argv for `switch --orphan <name>`, validated like [`Self::create_branch_argv`].
     ///
     /// Shared by the command gate and [`Self::create_orphan_branch`] so the
@@ -3929,6 +3957,21 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             Self::clear_stack_metadata(&repo, old_name)?;
         }
+        Ok(())
+    }
+
+    /// Sets or clears the remote branch `branch_name` tracks. Only the branch's
+    /// configuration changes: no ref moves and nothing is fetched.
+    pub fn set_upstream(
+        repo_path: &str,
+        branch_name: &str,
+        upstream: Option<&str>,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock.lock()?;
+        let argv = Self::set_upstream_argv(branch_name, upstream)?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         Ok(())
     }
 
@@ -18548,6 +18591,68 @@ mod move_path_leftovers {
                 "force_move_branch_argv must reject target '{bad_target}'"
             );
         }
+    }
+
+    #[test]
+    fn set_upstream_argv_takes_only_a_full_remote_ref() {
+        assert_eq!(
+            GitWriter::set_upstream_argv("feat/x", Some("refs/remotes/origin/feat/x")).unwrap(),
+            vec![
+                "git",
+                "branch",
+                "--set-upstream-to=refs/remotes/origin/feat/x",
+                "feat/x"
+            ]
+        );
+        assert_eq!(
+            GitWriter::set_upstream_argv("feat/x", None).unwrap(),
+            vec!["git", "branch", "--unset-upstream", "feat/x"]
+        );
+        for bad in [
+            "",
+            "origin/feat/x",
+            "refs/heads/main",
+            "refs/remotes/",
+            "refs/remotes/bad..name",
+        ] {
+            assert!(
+                GitWriter::set_upstream_argv("feat/x", Some(bad)).is_err(),
+                "upstream '{bad}' must be refused"
+            );
+        }
+        for bad in ["", "-D", "refs/heads/main"] {
+            assert!(GitWriter::set_upstream_argv(bad, None).is_err());
+        }
+    }
+
+    /// A local branch literally named `origin/feat` must not be picked over the
+    /// remote-tracking branch of that name.
+    #[test]
+    fn set_upstream_tracks_the_remote_branch_and_unsets_it_again() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        git_text(repo, &["remote", "add", "origin", "/nonexistent"]).unwrap();
+        git_text(repo, &["update-ref", "refs/remotes/origin/feat", "HEAD"]).unwrap();
+        git_text(repo, &["branch", "origin/feat"]).unwrap();
+        git_text(repo, &["branch", "topic"]).unwrap();
+        let tracked = || {
+            git_text(
+                repo,
+                &["for-each-ref", "--format=%(upstream)", "refs/heads/topic"],
+            )
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+
+        GitWriter::set_upstream(repo_str, "topic", Some("refs/remotes/origin/feat")).unwrap();
+        assert_eq!(tracked(), "refs/remotes/origin/feat");
+        GitWriter::set_upstream(repo_str, "topic", None).unwrap();
+        assert_eq!(tracked(), "");
+        GitWriter::set_upstream(repo_str, "topic", Some("refs/remotes/origin/absent"))
+            .expect_err("a remote branch nobody fetched cannot be tracked");
+        assert_eq!(tracked(), "");
     }
 
     fn init_branch_test_repo() -> tempfile::TempDir {

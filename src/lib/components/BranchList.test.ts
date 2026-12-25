@@ -939,6 +939,26 @@ describe("BranchList orphan creation and force-move menu gating", () => {
   });
 });
 
+describe("BranchList upstream and remote delete menu items", () => {
+  const menuStart = source.indexOf("{#if menu.branch}");
+  const menuMarkup = source.slice(menuStart, source.indexOf("{:else if menu.tag}", menuStart));
+
+  it("offers Set upstream on a local branch, and Unset only while it has one", () => {
+    const local = menuMarkup.slice(menuMarkup.indexOf("{#if !b.is_remote}"), menuMarkup.indexOf("{:else if canDeleteRemoteBranch(b)}"));
+    expect(local).toContain("runSetUpstream(b)");
+    const unset = local.slice(local.indexOf("{#if b.upstream}"));
+    expect(unset.slice(0, unset.indexOf("{/if}"))).toContain("runUnsetUpstream(b)");
+    // The item list changes height with the upstream, so the menu re-measures.
+    expect(source).toContain("|${!!b.upstream}`");
+  });
+
+  it("offers the remote delete on a remote row, named for its remote", () => {
+    const remote = menuMarkup.slice(menuMarkup.indexOf("{:else if canDeleteRemoteBranch(b)}"));
+    expect(remote).toContain("runDeleteRemote(b)");
+    expect(remote).toContain("Delete from {b.remote_name}…");
+  });
+});
+
 describe("BranchList list pipeline inputs", () => {
   it("groups and counts branches from identity-compared lists, not whole-store walks", () => {
     const list = readFileSync(new URL("./BranchList.svelte", import.meta.url), "utf8");

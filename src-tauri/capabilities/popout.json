@@ -361,6 +361,7 @@
     "allow-cmd-syntax-highlight",
     "allow-cmd-tag-cleanup-plan",
     "allow-cmd-set-task-planned-symbols",
+    "allow-cmd-set-upstream",
     "allow-cmd-task-scopes",
     "allow-cmd-task-view",
     "allow-cmd-terminal-ack",

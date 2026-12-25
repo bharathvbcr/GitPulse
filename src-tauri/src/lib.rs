@@ -1028,6 +1028,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_create_orphan_branch,
             cmd_delete_branch,
             cmd_rename_branch,
+            cmd_set_upstream,
             cmd_force_move_branch,
             cmd_deadbranch_scan,
             cmd_deadbranch_clean,
