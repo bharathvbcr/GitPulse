@@ -61,12 +61,20 @@ export interface PtySessionHandlers {
    * error: the session is fine, and status must keep saying it runs.
    */
   onNotice?: (message: string) => void;
+  /** The host is about to replay what it kept into this view, after its connection was lost. */
+  onScreenReset?: () => void;
+  /** Something to tell the user about the session that no gap in its output goes with. */
+  onStatus?: (message: string) => void;
 }
 
-/** `terminal-loss`: the host skipped output for a live session's view. */
+/** What a `terminal-loss` says when it is not skipped output. */
+export type TerminalLossKind = "screen_reset" | "status";
+
+/** `terminal-loss`: the host skipped output for a live session's view, or, with a `kind`, says something else about it. */
 export interface TerminalLossEvent {
   id: string;
   message: string;
+  kind?: TerminalLossKind;
 }
 
 /** The subset of Tauri's `listen` this needs, injectable for tests. */
@@ -324,13 +332,19 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
   }
 
   function handleLoss(payload: TerminalLossEvent) {
+    if (payload?.kind === "screen_reset" && typeof payload.id === "string") {
+      handlers.get(payload.id)?.onScreenReset?.();
+      return;
+    }
     if (!payload || typeof payload.id !== "string" || typeof payload.message !== "string" || !payload.message.trim()) {
       report("Invalid terminal loss event");
       return;
     }
     // Unclaimed: no view of this session exists to have fallen behind, and
     // whichever view takes it over repaints from the program's next frame.
-    handlers.get(payload.id)?.onNotice?.(payload.message.slice(0, 1024));
+    const handler = handlers.get(payload.id), message = payload.message.slice(0, 1024);
+    if (payload.kind === "status") handler?.onStatus?.(message);
+    else handler?.onNotice?.(message);
   }
 
   function attach(): Promise<void> {

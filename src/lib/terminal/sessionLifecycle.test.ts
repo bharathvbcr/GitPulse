@@ -31,7 +31,7 @@ function fixture(overrides: Partial<SessionTransport> = {}, registry = createSes
   const owner = createSessionLifecycle({ key, repoPath: "/repo", label: "Shell", registry, transport, hooks, singleAttempt, ...extras,
     bus: { prepare, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }), subscribe(_id, h) { handlers = h; return unsubscribe; } },
   });
-  return { owner, hooks, registry, transport, prepare, readyRelease, unsubscribe, output: (s: string) => handlers?.onOutput(new TextEncoder().encode(s)), error: (message: string) => handlers?.onError?.(message), notice: (message: string) => handlers?.onNotice?.(message), exit: () => handlers?.onExit({ id: "native-a", exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false }) };
+  return { owner, hooks, registry, transport, prepare, readyRelease, unsubscribe, output: (s: string) => handlers?.onOutput(new TextEncoder().encode(s)), error: (message: string) => handlers?.onError?.(message), notice: (message: string) => handlers?.onNotice?.(message), screenReset: () => handlers?.onScreenReset?.(), hostStatus: (message: string) => handlers?.onStatus?.(message), exit: () => handlers?.onExit({ id: "native-a", exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false }) };
 }
 
 describe("the session record", () => {
@@ -809,6 +809,22 @@ describe("a view that goes away without Close", () => {
     expect(f.hooks.warning).toHaveBeenCalledWith(expect.stringContaining("skipped"));
     expect(f.hooks.state).not.toHaveBeenCalled();
     expect(get(f.registry)[0].status).toBe("running");
+    await f.owner.close(); f.owner.dispose(); await flush();
+  });
+
+  it("leaves a cut sequence before a replay, and not again when told the screen was redrawn", async () => {
+    const f = fixture();
+    await f.owner.start();
+    f.hooks.state.mockClear();
+    const skipped = vi.fn();
+    (f.hooks as { skipped?: () => void }).skipped = skipped;
+    f.screenReset();
+    expect(skipped).toHaveBeenCalledTimes(1);
+    expect(f.hooks.warning).not.toHaveBeenCalled();
+    f.hostStatus("the screen was redrawn");
+    expect(f.hooks.warning).toHaveBeenCalledExactlyOnceWith("the screen was redrawn");
+    expect(skipped).toHaveBeenCalledTimes(1);
+    expect(f.hooks.state).not.toHaveBeenCalled();
     await f.owner.close(); f.owner.dispose(); await flush();
   });
 
