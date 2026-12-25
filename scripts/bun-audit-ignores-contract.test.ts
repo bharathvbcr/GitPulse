@@ -53,8 +53,13 @@ describe("bun audit ignores", () => {
 
   it("still audits: the job runs bun audit and the ignore is the only relaxation", () => {
     const audits = workflow.split("\n").filter((l) => /^\s+run: bun audit\b/.test(l));
-    expect(audits).toHaveLength(1);
+    // The root lockfile, apps/mobile and packages/waylode-core.
+    expect(audits).toHaveLength(3);
     expect(audits[0]).toMatch(/^\s+run: bun audit(?: --ignore=GHSA-[0-9a-z-]+)+$/);
+    for (const line of audits.slice(1)) expect(line).toMatch(/^\s+run: bun audit$/);
+    for (const dir of ["apps/mobile", "packages/waylode-core"]) {
+      expect(workflow).toContain(`working-directory: ${dir}\n        run: bun audit\n`);
+    }
   });
 
   describe("the rule fails on the shapes it is for", () => {

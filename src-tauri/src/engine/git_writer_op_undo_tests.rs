@@ -615,3 +615,61 @@ fn a_failing_checkout_hook_does_not_stop_an_undo_halfway() {
         Some("refs/heads/main")
     );
 }
+
+/// A restore leaves `HEAD` where it was, and from a clean tree it keeps no
+/// stash, so the files are the only thing its undo has to put back.
+#[test]
+fn an_undo_of_a_turn_checkpoint_restore_puts_the_files_back() {
+    use crate::engine::turn_checkpoint::{
+        capture_turn_checkpoint, restore_turn_checkpoint, CaptureConfig, CaptureRequest, TurnEvent,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    git_in(&root, &["init", "-q", "-b", "main"]);
+    git_in(&root, &["config", "user.name", "Ada"]);
+    git_in(&root, &["config", "user.email", "ada@example.invalid"]);
+    git_in(&root, &["config", "commit.gpgsign", "false"]);
+    crate::test_support::trust_repo(&root);
+    std::fs::write(root.join(".git/info/exclude"), ".devcouncil/\n").unwrap();
+    let head = commit(&root, "a.txt", "committed\n");
+    let path = root.to_str().unwrap();
+    let read = || std::fs::read_to_string(root.join("a.txt")).unwrap();
+
+    std::fs::write(root.join("a.txt"), "checkpoint\n").unwrap();
+    let checkpoint = capture_turn_checkpoint(
+        path,
+        &CaptureRequest {
+            event: TurnEvent::TurnEnd,
+            session_id: Some("undo"),
+            label: Some("turn"),
+        },
+        &CaptureConfig::production(),
+    )
+    .ref_name
+    .expect("a checkpoint");
+    git_in(&root, &["checkout", "-q", "--", "a.txt"]);
+
+    // From a clean tree: no stash was kept.
+    let restored = restore_turn_checkpoint(&root, &root, &checkpoint, false).unwrap();
+    assert_eq!(read(), "checkpoint\n");
+    let mut plan = GitWriter::prepare_op_undo(path, restored.op_snapshot_seq).unwrap();
+    plan.confirm_dirty = true;
+    GitWriter::undo_op_snapshot_with_gate(path, &plan, &mut |_| Ok(())).unwrap();
+    assert_eq!(read(), "committed\n");
+    assert_eq!(rev(&root, "HEAD"), head);
+    assert_eq!(
+        read_head_symbolic_ref(&root).unwrap().as_deref(),
+        Some("refs/heads/main")
+    );
+    assert_eq!(git_text(&root, &["status", "--porcelain=v1"]).unwrap(), "");
+
+    // From a dirty one: the stash has what was there.
+    std::fs::write(root.join("a.txt"), "unsaved\n").unwrap();
+    let restored = restore_turn_checkpoint(&root, &root, &checkpoint, true).unwrap();
+    assert_eq!(read(), "checkpoint\n");
+    let mut plan = GitWriter::prepare_op_undo(path, restored.op_snapshot_seq).unwrap();
+    plan.confirm_dirty = true;
+    GitWriter::undo_op_snapshot_with_gate(path, &plan, &mut |_| Ok(())).unwrap();
+    assert_eq!(read(), "unsaved\n");
+    assert_eq!(rev(&root, "HEAD"), head);
+}

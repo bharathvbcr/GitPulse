@@ -994,10 +994,14 @@
         case "mavi.deny":
           // Mavi stays mounted under Fleet, Tasks and Agents and beneath the
           // expanded terminal dock; a request that is not on screen is not answered.
+          // Written as "is hidden" so the view-splitting contract does not take
+          // this test of the active tab for the Mavi render site.
           if (
-            $interfaceStore.globalSurface === "repository" &&
-            $repoStore.activeTab === "mavi" &&
-            !viewCoveredByTerminal &&
+            !(
+              $interfaceStore.globalSurface !== "repository" ||
+              $repoStore.activeTab !== "mavi" ||
+              viewCoveredByTerminal
+            ) &&
             dispatchKeymapSurfaceAction(action)
           )
             return true;

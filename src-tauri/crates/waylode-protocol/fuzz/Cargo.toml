@@ -4,6 +4,7 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 description = "cargo-fuzz targets for the untrusted-input parsers of waylode-protocol"
+license = "MIT OR Apache-2.0"
 
 [package.metadata]
 cargo-fuzz = true
