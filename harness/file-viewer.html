@@ -1058,6 +1058,40 @@ const type = async value => { const area = textarea(); area.value = value; area.
     await tick();
   }
 
+  // --- Live pulse after a bulk edit: only the cards in view are built --------
+  {
+    const saved = statuses;
+    const paths = Array.from({ length: 2000 }, (_, i) => `src/generated/a-rather-long-directory-name/file-${i}.ts`);
+    const card = () => host.querySelector("[data-live-pulse-card]");
+    await until(() => Boolean(card()), "Live pulse is on screen");
+    const stages = () => card().querySelectorAll('button[aria-label="Stage"]').length;
+
+    statuses = paths.slice(0, 12).map(path => status(path, " M"));
+    await repoStore.refresh(root);
+    await until(() => stages() === 12, "a short list is shown whole");
+    check("a short list of changes scrolls with the column", () => !card().querySelector("[data-active-changes-windowed]"));
+
+    statuses = paths.map(path => status(path, " M"));
+    await repoStore.refresh(root);
+    const box = () => card().querySelector("[data-active-changes-windowed]");
+    await until(() => Boolean(box()) && stages() > 0, "the long list is windowed");
+    check("2,000 changed files build a screenful of cards", () => stages() < 40);
+    check("the header still counts them all", () => card().textContent.includes("Active changes (2000)"));
+    const cards = () => [...box().querySelectorAll('button[aria-label="Stage"]')].map(el => el.closest(".h-full"));
+    check("and a card fits its row with the gap under it", () => {
+      const [first, second] = cards().map(el => el.getBoundingClientRect());
+      return cards().every(el => el.scrollHeight <= el.clientHeight) && Math.round(second.top - first.bottom) === 6;
+    });
+    const scroller = box().querySelector(".gp-scroll");
+    scroller.scrollTop = scroller.scrollHeight;
+    await until(() => box().textContent.includes("file-1999.ts"), "the last file is reachable");
+    check("scrolling reaches the last file, still a screenful of cards", () => stages() < 40);
+
+    statuses = saved;
+    await repoStore.refresh(root);
+    await tick();
+  }
+
   // --- Closing one file tab: Delete, the middle button, the X beside it --------
   {
     const other = "src/other.ts";

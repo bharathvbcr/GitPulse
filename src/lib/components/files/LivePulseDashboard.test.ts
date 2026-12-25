@@ -87,6 +87,19 @@ describe("LivePulseDashboard", () => {
     expect(source).not.toContain("max-h-64");
   });
 
+  it("builds only the cards in view once a bulk edit makes the list long", () => {
+    const list = source.slice(source.indexOf("Working tree clean"), source.indexOf("<!-- Active File Inspector -->"));
+    expect(list).toContain("{:else if statuses.length > WINDOW_ABOVE}");
+    expect(list).toContain("items={statuses}");
+    expect(list).toContain("rowHeight={CHANGE_ROW_HEIGHT}");
+    // Both layouts keep a card with its file: a focused Stage button must not
+    // be handed the next file when its own leaves the list.
+    expect(list).toContain("key={(_, i) => statusKeys[i]}");
+    expect(list).toContain("{#each statuses as s, i (statusKeys[i])}");
+    expect(source).toContain("uniqueRowKeys(statuses.map((s) => s.path))");
+    expect(list.match(/\{@render changeCard\(s\)\}/g)).toHaveLength(2);
+  });
+
 
   /**
    * The selection effect reads `$repoStore`, which publishes on every draft
