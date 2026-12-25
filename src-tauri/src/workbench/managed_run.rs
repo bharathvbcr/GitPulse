@@ -121,8 +121,10 @@ fn saved(state: &WorkbenchState, id: &str) -> Result<Value, WorkbenchError> {
     Ok(row)
 }
 
+/// Manvi's answer to `work.runs.managed.prepare`. Manvi updates on its own and may
+/// add fields, so an unknown one is ignored, as in `harness::protocol`. What has to
+/// be right (version, phase, identity, isolation) is checked by name.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Prepared {
     protocol_version: u32,
     id: String,
@@ -1190,6 +1192,61 @@ mod tests {
             state.request("items.get", r#"{"id":"task"}"#).unwrap()["item"]["status"],
             "backlog"
         );
+    }
+
+    /// Manvi updates on its own: a field it adds to the receipt must not fail
+    /// every managed launch, and must not excuse a receipt that is wrong.
+    #[test]
+    fn a_receipt_with_fields_waylode_does_not_know_still_launches() {
+        let pid = std::process::id();
+        for (version, launches) in [(2, true), (99, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, _) = prepared_attempt(dir.path(), "codex");
+            let mut activations = 0;
+            let result = launch_with(
+                &state,
+                r#"{"id":"run"}"#,
+                |op, params| match op {
+                    "work.runs.managed.prepare" => {
+                        state.with_store(|store| {
+                            query(
+                                store,
+                                "runs.claim",
+                                &json!({"id":"run","request_id":"claim","expected_revision":1,"kind":"managed","owner_id":"owner","session_id":"session"}).to_string(),
+                            )
+                        })?;
+                        Ok(json!({
+                            "protocol_version": version,
+                            "id": "run",
+                            "owner_id": "owner",
+                            "session_id": "session",
+                            "process_id": pid,
+                            "phase": "awaiting_activation",
+                            "added_later": {"nested": ["a", 1]},
+                            "added_later_and_empty": null,
+                        }))
+                    }
+                    "work.runs.managed.activate" => {
+                        activations += 1;
+                        state.with_store(|store| {
+                            query(
+                                store,
+                                "runs.started",
+                                &json!({"id":"run","request_id":"started","expected_revision":2,"owner_id":"owner","session_id":"session","process_id":params["process_id"],"process_start":params["process_start"]}).to_string(),
+                            )
+                        })
+                    }
+                    "work.runs.managed.stop" if !launches => Ok(json!({"ok": true})),
+                    _ => panic!("unexpected operation {op}"),
+                },
+                process_birth::read,
+            );
+            assert_eq!(result.is_ok(), launches, "version {version}: {result:?}");
+            assert_eq!(activations, usize::from(launches), "version {version}");
+            if let Ok(row) = result {
+                assert_eq!(row["item"]["state"], "running");
+            }
+        }
     }
 
     #[test]
