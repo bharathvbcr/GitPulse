@@ -20,6 +20,9 @@ default = []
 # library target of `src-tauri` with `default-features = false`, so no Tauri,
 # GTK, or WebKit enters the dependency graph).
 waylode-backend = ["dep:waylode"]
+# `--diff FILE` in a real window. Off by default so tests and benchmarks build
+# without a display stack.
+window = ["dep:gpui_platform"]
 
 [dependencies]
 # Pinned to exact GPUI 0.3.0 with `test-support` so headless layout/render
@@ -28,7 +31,14 @@ waylode-backend = ["dep:waylode"]
 gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+rune = { version = "=0.14.2", default-features = false, features = ["std", "emit"] }
 waylode = { path = "../../src-tauri", default-features = false, optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui_platform = { version = "=0.3.0", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"], optional = true }
 
 [dev-dependencies]
 tempfile = "3.27"
