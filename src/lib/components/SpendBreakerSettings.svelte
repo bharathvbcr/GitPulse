@@ -3,7 +3,10 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { AlertTriangle, CheckCircle2, Coins, RefreshCw } from "@lucide/svelte";
+  import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
+  import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
+  import Coins from "@lucide/svelte/icons/coins";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import SettingToggle from "./SettingToggle.svelte";
   import {
     formatUsd,

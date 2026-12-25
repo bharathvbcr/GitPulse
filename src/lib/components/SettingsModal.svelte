@@ -2094,7 +2094,7 @@
                   <div data-setting="spend-breakers" hidden={!shown("spend-breakers")}>
                     <SpendBreakerSettings
                       active={isOpen && activeSection === "agents"}
-                      repoPath={$repoStore.currentPath}
+                      repoPath={$currentRepoPath}
                     />
                   </div>
                 </section>
