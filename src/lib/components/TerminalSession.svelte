@@ -357,6 +357,7 @@
   import { foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere, isTypingBesideTerminal } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
+  import { adaptBroadcastInput } from "../terminal/broadcastInput";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
   import { askConfirm } from "../stores/modalStore";
@@ -3118,7 +3119,7 @@
   /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
   export function sendRawInput(data: string, binary = false): boolean {
     if (disposed || exited || !lifecycle) return false;
-    typeRaw(data, binary);
+    typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);
     return true;
   }
 

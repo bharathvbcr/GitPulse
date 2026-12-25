@@ -4106,6 +4106,47 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await wait(120);
           check("C4: selecting a pane from the tab strip still focuses its terminal", () => paneBox(tabB).contains(document.activeElement) && document.activeElement.classList.contains("xterm-helper-textarea"));
 
+          // Broadcast: never into a pane that waits for an answer, and a paste in the form each pane takes.
+          document.getElementById(`terminal-tab-${tabA}`).click();
+          await waitFor(() => paneBox(tabA)?.getAttribute("data-split-active") === "true");
+          await wait(120);
+          const inputA = paneBox(tabA).querySelector("textarea.xterm-helper-textarea");
+          const enterInA = async () => {
+            const from = written.length;
+            inputA.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
+            await wait(200);
+            return written.slice(from);
+          };
+          const broadcastBtn = visible('[data-testid="terminal-broadcast-toggle"]')[0];
+          broadcastBtn.click();
+          await waitFor(() => broadcastBtn.getAttribute("aria-pressed") === "true");
+          pushOutput(ptyB, "\u001b]7501;status;blocked;Approve migration\u0007");
+          await waitFor(() => visible('[data-testid="terminal-broadcast-waiting"]').length === 1);
+          const whileWaiting = await enterInA();
+          check(`C5: broadcast skips a pane that waits for an answer, and the banner says so (${JSON.stringify(whileWaiting)})`, () =>
+            whileWaiting.join("|") === "\r" && lastWriteId !== ptyB && /1 waiting for an answer, skipped/.test(visible('[data-testid="terminal-broadcast-banner"]')[0].textContent));
+          pushOutput(ptyB, "\u001b]7501;clear\u0007");
+          await waitFor(() => visible('[data-testid="terminal-broadcast-waiting"]').length === 0);
+          const afterAnswer = await enterInA();
+          check(`C6: once answered it receives broadcast input again (${JSON.stringify(afterAnswer)})`, () => afterAnswer.join("|") === "\r|\r");
+          const ptyA = findSessionEntry(get(terminalSessions), tabA)?.sessionId;
+          pushOutput(ptyA, "\u001b[?2004h");
+          pushOutput(ptyB, "\u001b[?2004l");
+          await wait(150);
+          const beforePaste = written.length;
+          const clip = new DataTransfer();
+          clip.setData("text/plain", "echo hi");
+          inputA.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: clip }));
+          await wait(300);
+          const pasted = written.slice(beforePaste);
+          check(`C7: a broadcast paste reaches a pane without bracketed paste as plain text (${JSON.stringify(pasted)})`, () =>
+            [...pasted].sort().join("|") === ["\u001b[200~echo hi\u001b[201~", "echo hi"].sort().join("|"));
+          pushOutput(ptyA, "\u001b[?2004l");
+          broadcastBtn.click();
+          document.getElementById(`terminal-tab-${tabB}`).click();
+          await waitFor(() => paneBox(tabB)?.getAttribute("data-split-active") === "true");
+          await wait(120);
+
           const pinBtn = visible(`[role="tabpanel"][data-pane-id="${tabB}"] [data-testid="terminal-split-pin-btn"]`)[0];
           if (!pinBtn) throw new Error(`Missing split pin button on ${tabB}`);
           pinBtn.click();

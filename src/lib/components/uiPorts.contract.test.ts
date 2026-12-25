@@ -64,6 +64,11 @@ describe("split broadcast input", () => {
     expect(panel).toContain("{broadcastWaiting.size} waiting for an answer, skipped");
   });
 
+  it("gives each pane a paste in the form it takes", () => {
+    const send = between(read("TerminalSession.svelte"), "export function sendRawInput(", "return true;");
+    expect(send).toContain("typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);");
+  });
+
   it("asks who receives an answer before the answered pane stops waiting", () => {
     const typed = between(read("TerminalSession.svelte"), "created.onData((data) => {", "created.onBinary(");
     expect(typed.indexOf("onPtyInput?.(data, false)")).toBeGreaterThan(-1);
