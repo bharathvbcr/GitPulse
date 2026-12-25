@@ -34,6 +34,8 @@ export interface GitHubGlance {
   readonly issues: GlanceList<IssueInfo>;
   /** The repository has no GitHub remote: an ordinary state, not a failure. */
   readonly noRemote: boolean;
+  /** The signed-in login, or null when it is not known. Kept only across a read that failed whole, as the lists are: a new list may be another account's. */
+  readonly viewer: string | null;
 }
 
 /** `load_github_context`'s answer for a repository with no GitHub remote (src-tauri/src/github/mod.rs). */
@@ -68,12 +70,12 @@ function nextList<T>(
 export function noteGitHubGlance(repoPath: string, outcome: GitHubReadOutcome, at: number = Date.now()): void {
   if (!repoPath) return;
   store.update((current) => {
-    const previous = current.get(repoPath) ?? { pullRequests: UNREAD, issues: UNREAD, noRemote: false };
+    const previous = current.get(repoPath) ?? { pullRequests: UNREAD, issues: UNREAD, noRemote: false, viewer: null };
     const context = outcome.ok ? outcome.context : null;
     const noRemote = context !== null && context.error === NO_REMOTE_ERROR;
     let entry: GitHubGlance;
     if (noRemote) {
-      entry = { pullRequests: UNREAD, issues: UNREAD, noRemote: true };
+      entry = { pullRequests: UNREAD, issues: UNREAD, noRemote: true, viewer: null };
     } else {
       const whole = outcome.ok
         ? outcome.context.error || (outcome.context.available ? null : "GitHub isn't available here.")
@@ -94,6 +96,7 @@ export function noteGitHubGlance(repoPath: string, outcome: GitHubReadOutcome, a
           at,
         ),
         noRemote: false,
+        viewer: whole ? previous.viewer : context?.viewer_login || null,
       };
     }
     const next = new Map(current);

@@ -208,6 +208,8 @@ export interface PullRequestInfo {
   head_owner?: string;
   /** Head commit OID reported by `gh pr list --json headRefOid`; empty when unavailable. */
   head_oid?: string;
+  /** Logins of the accounts it is assigned to; absent from a build older than the field. */
+  assignees?: string[];
 }
 
 /** Mirrors `PullRequestCheckRun` in src-tauri/src/github/mod.rs. */
@@ -643,6 +645,8 @@ export interface GitHubContext extends GitHubContextBase {
   cli_present: boolean;
   host: string;
   html_url: string;
+  /** Login `gh` is signed in as; null when it could not be read, which is "unknown", not "nobody". */
+  viewer_login?: string | null;
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;

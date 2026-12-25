@@ -15,7 +15,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **Work → Overview is now a Dashboard of cards.** Pull requests, issues, tasks
   with their deadlines, current agents, and local and remote branches each get a
-  card with a count, a bar and up to five rows that expand in place. The rows
+  card with a count, a bar and up to five rows that expand in place. Pull requests
+  and issues assigned to your GitHub account come first. The rows
   per worktree and their filters are in the **Work in flight** card, closed until
   you open it. Searching the command palette for "overview" still finds the page.
 - **Browser sessions open any website.** They opened local dev servers only. A

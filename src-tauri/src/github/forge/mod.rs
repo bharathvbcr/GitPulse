@@ -122,6 +122,7 @@ impl From<ForgePullRequest> for PullRequestInfo {
             is_cross_repository: false,
             head_owner: pr.author,
             head_oid: String::new(),
+            assignees: Vec::new(),
         }
     }
 }
@@ -183,6 +184,7 @@ impl From<ForgeIssue> for IssueInfo {
             labels: issue.labels,
             updated_at: issue.updated_at,
             author: issue.author,
+            assignees: Vec::new(),
         }
     }
 }
@@ -403,6 +405,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 owner: repo.owner.clone(),
                 repo: repo.name.clone(),
                 html_url: repo.html_url(),
+                viewer_login: None,
                 pull_requests: Vec::new(),
                 prs_truncated: false,
                 prs_error: None,
@@ -461,6 +464,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         owner: repo.owner.clone(),
         repo: repo.name.clone(),
         html_url: repo.html_url(),
+        viewer_login: None,
         pull_requests,
         prs_truncated: false,
         prs_error,

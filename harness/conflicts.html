@@ -133,6 +133,9 @@ const fixture={
  },
 };
 window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};
+// The Dashboard's tasks card reads these beside the editor.
+fixture.cmd_git_identity??=()=>({name:null,email:null});
+fixture.cmd_workbench_request??=()=>JSON.stringify({ok:true,items:[],total:0,shown:0,has_more:false,next_cursor:null});
 window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{calls.push(cmd);if(fixture[cmd])return fixture[cmd](args);if(cmd.startsWith("plugin:event|"))return 1;unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);},transformCallback:cb=>cb};
 window.addEventListener("error",event=>crashes.push(event.message));
 window.addEventListener("unhandledrejection",event=>crashes.push(String(event.reason)));

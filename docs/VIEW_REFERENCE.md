@@ -83,14 +83,14 @@ The repository at a glance, called Overview before. Its internal id is still
 lead the page, and the older per-worktree rows wait in a collapsed **Work in
 flight** card under them.
 
-- **Pull requests**: open pull requests, with the ones that need someone first (failed checks, changes requested) and a bar that shows how they divide.
-- **Issues**: open issues, most recently updated first, with a bar of how long ago they were updated.
+- **Pull requests**: open pull requests, yours first, then the ones that need someone (failed checks, changes requested) and a bar that shows how they divide.
+- **Issues**: open issues, yours first, then the most recently updated, with a bar of how long ago they were updated.
 - **Tasks and deadlines**: open board tasks linked to this repository, overdue and soonest due first, with a strip of the next 14 days. A task counts as assigned to you when its owner matches your Git name or email.
 - **Agents now**: a snapshot of the agents working in this repository. The Agents plane has the rest.
 - **Local branches** and **Remote branches**: the count, how recently they moved, and the latest five.
 - **Five Rows, Then All**: Each card lists up to five rows and expands in place. The link in its corner opens the view that owns the subject. A card whose view is turned off in Settings is not shown.
 - **Unknown Is Not Zero**: A source that could not be read shows a dash and the reason. A list that was cut short shows its count with a `+`.
-- **Assignees Are Not Read**: Pull requests and issues do not say who they are assigned to, because the GitHub read does not carry it.
+- **Yours First**: Pull requests and issues assigned to the account `gh` is signed in as come first and are counted in the caption. When that account cannot be read, rows name their assignees and nothing is marked as yours. GitHub answers with the newest 50 of each, so an older one assigned to you can be missing; the count then carries a `+`.
 
 **In Work in flight**
 

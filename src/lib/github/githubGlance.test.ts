@@ -15,12 +15,22 @@ const at = (repo: string) => get(githubGlances).get(repo);
 
 // The store is module state, so each test uses its own repository path.
 describe("githubGlances", () => {
+  it("keeps the signed-in login with the lists it was read with, and never carries it to new ones", () => {
+    noteGitHubGlance("/g/me", { ok: true, context: context({ viewer_login: null }) });
+    expect(at("/g/me")?.viewer).toBeNull();
+    noteGitHubGlance("/g/me", { ok: true, context: context({ viewer_login: "ada" }) });
+    noteGitHubGlance("/g/me", { ok: false, error: "timed out" });
+    expect(at("/g/me")?.viewer).toBe("ada");
+    noteGitHubGlance("/g/me", { ok: true, context: context({ viewer_login: null }) });
+    expect(at("/g/me")?.viewer).toBeNull();
+  });
+
   it("keeps both listings of a good read, and which was cut", () => {
     noteGitHubGlance("/g/good", { ok: true, context: context() }, 10);
     expect(at("/g/good")).toEqual({
       pullRequests: { items: [], truncated: false, at: 10, error: null },
       issues: { items: [issue], truncated: true, at: 10, error: null },
-      noRemote: false,
+      noRemote: false, viewer: null,
     });
   });
 

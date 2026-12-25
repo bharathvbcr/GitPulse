@@ -58,7 +58,8 @@
           onto: "main", original_head: "a".repeat(40), can_continue: true, can_skip: true, can_abort: true };
         const pr = (number, title, head_ref) => ({ number, title, head_ref, base_ref: "main", state: "OPEN",
           url: `https://github.com/example/repo/pull/${number}`, is_draft: false, ci_status: "success",
-          created_at: new Date().toISOString(), updated_at: new Date().toISOString(), review_decision: "", first_review_at: "" });
+          created_at: new Date().toISOString(), updated_at: new Date().toISOString(), review_decision: "", first_review_at: "",
+          assignees: number === 148 ? ["ghopper"] : [] });
         // The Dashboard's cards. `populated` and `long` fill every one of them;
         // the other scenarios leave tasks, issues and remotes empty.
         const full = scenario === "populated" || scenario === "long";
@@ -72,7 +73,7 @@
         }
         const issues = full ? [["Terminal drops the last line on resize", 1, ["bug", "terminal"]], ["Remember the Diff layout per repository", 4, ["enhancement"]],
           ["Fleet takes a second to open with 40 repositories", 15, ["performance"]], ["Document the headless build", 50, ["docs"]], ["Blame loses its scroll position", 2, ["bug"]],
-          ["Support a second GitHub host", 130, []]].map(([title, days, labels], i) => ({ number: 300 + i, title, state: "OPEN", url: `https://github.com/example/repo/issues/${300 + i}`, labels, author: "ada", updated_at: iso(days) })) : [];
+          ["Support a second GitHub host", 130, []]].map(([title, days, labels], i) => ({ number: 300 + i, title, state: "OPEN", url: `https://github.com/example/repo/issues/${300 + i}`, labels, author: "ada", updated_at: iso(days), assignees: i === 3 ? ["ada", "GHopper"] : i === 0 ? ["ada"] : [] })) : [];
         const ID = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
         const card = (n, title, status, due, owner, priority = 2) => ({ id: ID(n), revision: 1, updated_at: now, title, kind: "feature", status, priority, severity: null,
           owner, due_at: due === null ? null : Math.floor(now + due * 86400), labels: [], repository_ids: [ID(1)], primary_repository_id: ID(1), home_workspace_id: null, position: n, archived: false, completed_at: null });
@@ -120,7 +121,7 @@
           cmd_work_snapshot: async (a) => (await import("./workSnapshotFixture.ts")).workSnapshotFixture(fixtures, a),
           cmd_list_capability_grants: () => [],
           cmd_github_context: () => ({ available: scenario !== "unavailable", cli_present: true,
-            owner: "example", repo: "repo", pull_requests: ["empty", "stress", "bare", "bare_probe_failed"].includes(scenario) ? [] : [
+            owner: "example", repo: "repo", viewer_login: "ghopper", pull_requests: ["empty", "stress", "bare", "bare_probe_failed"].includes(scenario) ? [] : [
               pr(148, "Make code review easier to navigate", "codex/review-flow"),
               pr(151, "Search across repository files", "feature/repository-search")],
             workflow_runs: scenario === "partial" ? [{ id: 10, name: "Build", title: "Build", status: "completed", conclusion: "failure", outcome: "failed", head_branch: "main", url: "https://github.com/example/repo/actions/runs/10", created_at: new Date().toISOString() }] : [],
@@ -201,6 +202,10 @@
                 await until(() => count("tasks") === "6" && count("issues") === "6");
                 check("every card counts its own source", () => count("pull-requests") === "2" && count("issues") === "6" && count("tasks") === "6" && count("local-branches") === "7" && count("remote-branches") === "7");
                 check("tasks lead with the overdue one and mark the reader's", () => dashCard("tasks").querySelector("ul button")?.textContent.includes("Rotate the signing key") && dashCard("tasks").textContent.includes("1 overdue") && dashCard("tasks").textContent.includes("2 assigned to you"));
+                check("pull requests and issues assigned to the reader come first and say so", () => ["pull-requests", "issues"].every(id => {
+                  const first = dashCard(id).querySelector("ul button").textContent;
+                  return dashCard(id).textContent.includes("1 assigned to you") && first.includes(id === "issues" ? "#303" : "#148") && first.includes("assigned to you");
+                }));
                 check("deadlines are drawn per day", () => dashCard("tasks").querySelector('[data-testid="dashboard-deadlines"]')?.getAttribute("aria-label").includes("1 task due"));
                 const remote = dashCard("remote-branches"), more = remote.querySelector("[data-list-preview-toggle]");
                 check("a card shows five rows until asked", () => remote.querySelectorAll("li button").length === 5 && more.textContent.includes("Show all 7 branches"));

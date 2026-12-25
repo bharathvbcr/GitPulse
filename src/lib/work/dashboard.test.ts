@@ -7,8 +7,8 @@ import type { BranchInfo } from "../branches/types";
 import type { PullRequestInfo } from "../github/types";
 import type { TaskCard } from "../workbench/client";
 import {
-  ageSegments, agentState, currentAgents, DEADLINE_DAYS, deadlineDays, ownedBy, prBucket, prDetail, prSegments, rankPullRequests,
-  liveShortfall, rankTasks, recentBranches, segmentSummary, threadState, worktreeSegments,
+  ageSegments, agentState, assignedTo, assigneeText, currentAgents, DEADLINE_DAYS, deadlineDays, ownedBy, prBucket, prDetail, prSegments, rankPullRequests,
+  liveShortfall, rankTasks, recentBranches, recentIssues, segmentSummary, threadState, worktreeSegments,
 } from "./dashboard";
 import { readDashboardTasks } from "./dashboardTasks";
 import type { WorkRow } from "./projection";
@@ -43,6 +43,21 @@ describe("pull requests", () => {
     ];
     expect(rankPullRequests(list).map((p) => p.number)).toEqual([5, 4, 3, 2, 1]);
     expect(countOf(prSegments(list))).toEqual({ failing: 1, changes: 1, ready: 0, review: 2, draft: 1 });
+  });
+
+  it("puts the reader's own first, whatever case the login is in, and claims none without a login", () => {
+    const list = [pr({ number: 1, ci_status: "failure", assignees: ["bob"] }), pr({ number: 2, assignees: ["bob", "Ada"] })];
+    expect(rankPullRequests(list, "ada").map((p) => p.number)).toEqual([2, 1]);
+    expect(rankPullRequests(list, null).map((p) => p.number)).toEqual([1, 2]);
+    const issue = (number: number, updated_at: string, assignees?: string[]) =>
+      ({ number, title: "t", state: "OPEN", url: "u", labels: [], author: "a", updated_at, assignees });
+    const issues = [issue(1, "2026-02-01T00:00:00Z"), issue(2, "2026-01-01T00:00:00Z", ["ada"])];
+    expect(recentIssues(issues, "ada").map((i) => i.number)).toEqual([2, 1]);
+    expect(recentIssues(issues).map((i) => i.number)).toEqual([1, 2]);
+    expect(assignedTo(list[1], null)).toBe(false);
+    expect(assigneeText(list[1], "ada")).toBe("assigned to you and 1 more");
+    expect(assigneeText(list[1], null)).toBe("assigned to bob and 1 more");
+    expect(assigneeText({}, "ada")).toBe("");
   });
 
   it("does not call unknown checks passed", () => {

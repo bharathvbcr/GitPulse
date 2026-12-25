@@ -90,11 +90,27 @@ export function prSegments(prs: readonly PullRequestInfo[]): Segment[] {
   return PR_BUCKETS.map((bucket) => ({ ...bucket, count: counts.get(bucket.key) ?? 0 }));
 }
 
-/** Pull requests that need someone first, then the most recently updated. */
-export function rankPullRequests(prs: readonly PullRequestInfo[]): PullRequestInfo[] {
+/** Whether `viewer` is among the logins assigned; logins ignore case. An unknown viewer is assigned nothing. */
+export function assignedTo(item: { assignees?: readonly string[] }, viewer: string | null | undefined): boolean {
+  if (!viewer) return false;
+  const login = viewer.toLowerCase();
+  return (item.assignees ?? []).some((name) => name.toLowerCase() === login);
+}
+
+/** "assigned to you", "assigned to ada and 2 more", or "" when nobody is. */
+export function assigneeText(item: { assignees?: readonly string[] }, viewer: string | null | undefined): string {
+  const names = item.assignees ?? [];
+  if (names.length === 0) return "";
+  const first = assignedTo(item, viewer) ? "you" : names[0];
+  return `assigned to ${first}${names.length > 1 ? ` and ${names.length - 1} more` : ""}`;
+}
+
+/** The reader's own first, then what needs someone, then the most recently updated. */
+export function rankPullRequests(prs: readonly PullRequestInfo[], viewer: string | null = null): PullRequestInfo[] {
   const rank = (pr: PullRequestInfo) => PR_BUCKETS.findIndex((bucket) => bucket.key === prBucket(pr));
   return [...prs].sort(
     (a, b) =>
+      Number(assignedTo(b, viewer)) - Number(assignedTo(a, viewer)) ||
       rank(a) - rank(b) ||
       (parseTimestamp(b.updated_at) ?? 0) - (parseTimestamp(a.updated_at) ?? 0) ||
       b.number - a.number,
@@ -125,10 +141,13 @@ export function prDetail(pr: PullRequestInfo): string {
   return [review, CI_TEXT[pr.ci_status] ?? "checks unknown"].filter(Boolean).join(" · ");
 }
 
-/** Issues, the most recently updated first; an unreadable date sorts last. */
-export function recentIssues(issues: readonly IssueInfo[]): IssueInfo[] {
+/** Issues, the reader's own first, then the most recently updated; an unreadable date sorts last. */
+export function recentIssues(issues: readonly IssueInfo[], viewer: string | null = null): IssueInfo[] {
   return [...issues].sort(
-    (a, b) => (parseTimestamp(b.updated_at) ?? 0) - (parseTimestamp(a.updated_at) ?? 0) || b.number - a.number,
+    (a, b) =>
+      Number(assignedTo(b, viewer)) - Number(assignedTo(a, viewer)) ||
+      (parseTimestamp(b.updated_at) ?? 0) - (parseTimestamp(a.updated_at) ?? 0) ||
+      b.number - a.number,
   );
 }
 
