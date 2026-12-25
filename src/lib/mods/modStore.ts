@@ -96,7 +96,8 @@ export function createGeneration(): { next(): number; isCurrent(token: number): 
   };
 }
 
-function createModStore() {
+/** Exported so a test can watch a store that has read nothing yet. */
+export function createModStore() {
   const { subscribe, set } = writable<ModsState>(EMPTY_SNAPSHOT);
   // Answers can arrive out of order (a slow refresh started before a quick
   // toggle). Each call takes a token when it starts; an answer whose token is no
@@ -105,11 +106,11 @@ function createModStore() {
   let current: ModsState = EMPTY_SNAPSHOT;
 
   function adopt(snapshot: ModsState) {
-    current = snapshot;
-    set(snapshot);
-    applyInjectedCss(snapshot);
-    slotRegistry.replaceAll(projectSlots(snapshot));
-    return snapshot;
+    current = { ...snapshot, loaded: true };
+    set(current);
+    applyInjectedCss(current);
+    slotRegistry.replaceAll(projectSlots(current));
+    return current;
   }
 
   function disabled(): string[] {
@@ -119,23 +120,32 @@ function createModStore() {
   /** Runs `call` and adopts its answer unless a newer call has started since. */
   async function latest(call: () => Promise<ModsSnapshot>): Promise<ModsState> {
     const token = generation.next();
-    const snapshot = await call();
-    return generation.isCurrent(token) ? adopt(snapshot) : current;
+    try {
+      const snapshot = await call();
+      return generation.isCurrent(token) ? adopt(snapshot) : current;
+    } catch (error) {
+      // This call made the first read's answer stale and has none of its own:
+      // read again, or the Mods pane would say it is loading for good.
+      if (generation.isCurrent(token) && !current.loaded) void refresh();
+      throw error;
+    }
+  }
+
+  async function refresh(): Promise<ModsState> {
+    const token = generation.next();
+    try {
+      const snap = await invoke<ModsSnapshot>("cmd_mods_list", {
+        disabledFeatures: disabled(),
+      });
+      return generation.isCurrent(token) ? adopt(snap) : current;
+    } catch (error) {
+      return generation.isCurrent(token) ? adopt(failClosedSnapshot(error)) : current;
+    }
   }
 
   return {
     subscribe,
-    async refresh(): Promise<ModsState> {
-      const token = generation.next();
-      try {
-        const snap = await invoke<ModsSnapshot>("cmd_mods_list", {
-          disabledFeatures: disabled(),
-        });
-        return generation.isCurrent(token) ? adopt(snap) : current;
-      } catch (error) {
-        return generation.isCurrent(token) ? adopt(failClosedSnapshot(error)) : current;
-      }
-    },
+    refresh,
     /**
      * Re-reads the mods whenever Settings → Features changes, because whether a
      * mod is blocked by a feature it requires is decided against that list.
@@ -146,7 +156,7 @@ function createModStore() {
     ): () => void {
       const changed = featureChangeDetector();
       return source.subscribe(({ disabled: now }) => {
-        if (changed(now)) void this.refresh();
+        if (changed(now)) void refresh();
       });
     },
     install: (source: string) =>
