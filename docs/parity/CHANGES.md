@@ -12,3 +12,5 @@ Newest first. Each re-check adds an entry, including one that changed nothing.
 - Vendor news that affects the table: Cursor's documentation now redirects to Grok Build Desktop, and Vibe Kanban is maintained by its community since the company behind it closed.
 
 This replaces nothing yet. The comparison in [Why Waylode](../WHY_WAYLODE.md) is dated 2026-11-27 and still has its own table; see P5 in [Gaps and owners](GAPS.md).
+
+The same day, the sentences in our own documentation that the matrix had shown to be wrong were corrected. No cell changed.

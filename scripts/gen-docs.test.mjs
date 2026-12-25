@@ -51,6 +51,8 @@ test("GitPulse --check fails when stale schema 17 or unpublished v0.2.0-beta.2 l
       "README.md",
       "docs/BUILD_FROM_SOURCE.md",
       "docs/INSTALLATION.md",
+      "docs/README.md",
+      "wiki/Installation.md",
       "contracts/lease.schema.md",
       "docs/RELEASE_NOTES_v0.2.0.md",
       "src-tauri/src/tool_install/release.rs",
@@ -67,6 +69,34 @@ test("GitPulse --check fails when stale schema 17 or unpublished v0.2.0-beta.2 l
     );
     assert.equal(runStackDocsCli(["--check", "--repo", "GitPulse", "--root", tmp]), 1);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("GitPulse --check names each download page that links to an unpublished release", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gitpulse-unpublished-link-"));
+  const errors = [];
+  const original = console.error;
+  try {
+    for (const rel of ["protocols", "README.md", "docs", "wiki", "contracts", "src-tauri/src/tool_install/release.rs"]) {
+      fs.cpSync(path.join(REPO_ROOT, rel), path.join(tmp, rel), { recursive: true });
+    }
+    assert.equal(runStackDocsCli(["--check", "--repo", "GitPulse", "--root", tmp]), 0);
+    const trainFile = path.join(tmp, "protocols/release-train/v1.json");
+    const { published_tag, target_tag } = JSON.parse(fs.readFileSync(trainFile, "utf8")).repositories.GitPulse;
+    if (published_tag === target_tag) return; // Nothing is unpublished, so no link can be wrong.
+    console.error = (...args) => errors.push(args.join(" "));
+    for (const rel of ["docs/README.md", "docs/INSTALLATION.md", "wiki/Installation.md"]) {
+      const page = path.join(tmp, rel);
+      const before = fs.readFileSync(page, "utf8");
+      fs.writeFileSync(page, `${before}\n[Get it](https://github.com/bharathvbcr/GitPulse/releases/tag/${target_tag})\n`);
+      errors.length = 0;
+      assert.equal(runStackDocsCli(["--check", "--repo", "GitPulse", "--root", tmp]), 1);
+      assert.match(errors.join("\n"), new RegExp(`${rel}: links to unpublished release tag`));
+      fs.writeFileSync(page, before);
+    }
+  } finally {
+    console.error = original;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

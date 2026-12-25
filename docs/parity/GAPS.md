@@ -10,9 +10,10 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### P1. Installers for Windows and Linux are described but not published
 
-- **Evidence:** the only GitHub release on 2026-12-25 is `v0.2.0-beta.1`, with macOS files only. `docs/INSTALLATION.md` and `docs/README.md` link to a `v0.2.0-beta.2` release that does not exist. Seven of the eight workbenches ship Windows and Linux builds, two of them with Linux in beta.
-- **Spec:** until beta.2 is published, both pages say so where the download link is and point to beta.1, as `README.md` already does. Building and publishing the installers belongs to the distribution work.
-- **Done when:** no page links to a release that is not published, and a test covers it without using the network. The `platform.windows` and `platform.linux` cells change only when the files can be downloaded.
+- **Status:** the pages are fixed (2026-12-25); publishing the installers is open and belongs to the distribution work.
+- **Evidence:** the only GitHub release on 2026-12-25 is `v0.2.0-beta.1`, with macOS files only. Seven of the eight workbenches ship Windows and Linux builds, two of them with Linux in beta.
+- **Done for the pages:** the download links in `docs/README.md`, `docs/INSTALLATION.md` and `wiki/Installation.md` now come from the release record that `README.md` already used, so they change when that record does. `bun run check:docs` fails if one of those pages links to the unpublished release, and a test in `scripts/gen-docs.test.mjs` proves it for each page without the network.
+- **Done when:** the installers can be downloaded. Only then do the `platform.windows` and `platform.linux` cells change.
 
 ### P2. Import opens repositories one at a time
 
@@ -34,12 +35,17 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### P5. Our own docs claim more than the code does
 
-- **Evidence, found while filling the matrix:**
-  - `docs/FEATURES.md` and `docs/WHY_WAYLODE.md` say an off-by-default `wayloded --relay` exists. In this build it always refuses (`src-tauri/src/remote/mod.rs`).
-  - `docs/FEATURES.md` and `docs/WHY_WAYLODE.md` say Waylode's own Git operations take an undo snapshot. The app's reset, merge and branch delete were not found to record one.
-  - `README.md`, `docs/FEATURES.md` and `docs/WHY_WAYLODE.md` say agent launches are refused under memory pressure. Mavi threads do not go through that check (see A1).
-  - `docs/MAVI.md` lists image attachments as missing, and `docs/FEATURES.md` lists the Land Queue button as coming. Both are built.
-- **Done when:** each sentence matches the code, and `docs/WHY_WAYLODE.md` takes its comparison from this matrix rather than a second hand-kept table.
+- **Status:** the sentences are fixed (2026-12-25); two things are open.
+- **What was wrong:**
+  - The remote-approval relay was described as existing. In this build `wayloded --relay` always exits with an error (`src-tauri/src/remote/mod.rs`).
+  - Waylode's own Git operations were said to take an undo snapshot. Only force-moving a branch, creating an orphan branch, resolving conflicts in bulk, restacking and restoring a checkpoint do (the callers of `record_op_snapshot`).
+  - Every agent launch was said to be refused under memory pressure. Mavi threads do not go through that check (see A1).
+  - `v0.2.0-beta.2` was described as published (see P1).
+  - The other way round: image attachments, the Land Queue button, agents on your own SSH hosts, and Linear and Jira issue import were listed as missing. All are in the app on `main`.
+- **Open:**
+  - `docs/WHY_WAYLODE.md` still has its own comparison table, dated 2026-11-27. It now points here, but should be drawn from this matrix.
+  - The runners panel has a heading "Cloud VMs (BYOK AWS)", but its AWS option needs a `gitpulse-cloud` helper that is not in this repository. The panel should say so.
+- **Done when:** both open points are closed.
 
 ## Agent sessions
 

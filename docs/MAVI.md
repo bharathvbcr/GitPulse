@@ -288,7 +288,8 @@ CI runs no sshd.
 
 ## Not yet
 
-Codex (`codex app-server`), image attachments, restoring files to a turn,
+Choosing Codex or an ACP agent for a thread (the backends exist, but the new-thread
+form does not offer them), restoring files to a turn from the conversation,
 and a remote daemon that keeps the agent alive across disconnects.
 
 ## Design sources
