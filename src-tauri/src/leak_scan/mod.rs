@@ -16,10 +16,12 @@
 //! opt-in deep scan, which also reads the files git ignores.
 //!
 //! The module is pure over bytes. [`staged`] (what a commit adds), [`range`]
-//! (what a push sends or a landing adds) and [`worktree`] (every tracked and untracked,
-//! non-ignored file on disk, the Health panel's Secrets scan) are the places
+//! (what a push sends or a landing adds), [`worktree`] (every tracked and untracked,
+//! non-ignored file on disk, the Health panel's Secrets scan) and [`history`]
+//! (the commits already here, when that scan is asked for them) are the places
 //! that run git.
 
+pub mod history;
 pub mod range;
 pub mod staged;
 pub mod worktree;
@@ -70,7 +72,7 @@ pub enum SkipReason {
     /// ([`crate::fs_entry::names_database`]). A staged or pushed one is read
     /// from git's copy and is not skipped.
     Database,
-    /// Commits past the most one push scan reads.
+    /// Commits past the most one push or history scan reads.
     CommitLimit,
     /// Not reached before the scan's time limit.
     TimeLimit,

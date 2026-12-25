@@ -151,7 +151,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// A git read whose non-zero exit is an answer ("not set"), not a failure.
-fn optional(repo: &Path, args: &[&str]) -> Result<Option<String>, ScanFailure> {
+pub(super) fn optional(repo: &Path, args: &[&str]) -> Result<Option<String>, ScanFailure> {
     let run = git_captured(repo, args)
         .map_err(|_| ScanFailure("git could not read which refs the push sends".into()))?;
     if run.incomplete.is_some() {
@@ -173,7 +173,7 @@ fn optional(repo: &Path, args: &[&str]) -> Result<Option<String>, ScanFailure> {
 /// Commit ids the refs matching `patterns` point at, peeled through tags;
 /// refs that do not end at a commit go to `non_commits`. The annotated tag
 /// objects peeled through go to `tags`.
-fn ref_commits(
+pub(super) fn ref_commits(
     repo: &Path,
     patterns: &[&str],
     include: &mut Vec<String>,
