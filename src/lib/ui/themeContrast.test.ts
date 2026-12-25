@@ -258,6 +258,64 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       });
     });
 
+    describe("terminal ANSI colours and find highlights", () => {
+      const terminal = triplet(theme, "c-surface");
+      const COLOURS = ["red", "green", "yellow", "blue", "magenta", "cyan"] as const;
+
+      /** The colour a token's value paints: every form the ANSI block uses, and nothing else. */
+      function resolve(value: string): Rgb {
+        const mix = value.match(/^color-mix\(in srgb, (.+) (\d+)%, (.+)\)$/);
+        if (mix) return over(resolve(mix[1]), resolve(mix[3]), Number(mix[2]) / 100);
+        const role = value.match(/^rgb\(var\(--([a-z-]+)\)\)$/);
+        if (role) return triplet(theme, role[1]);
+        const alias = value.match(/^var\(--([a-z-]+)\)$/);
+        if (alias) return token(alias[1]);
+        const lch = value.match(/^oklch\(([\d.]+) ([\d.]+) ([\d.]+)\)$/);
+        if (lch) return oklchToRgb({ l: Number(lch[1]), c: Number(lch[2]), h: Number(lch[3]) });
+        const named = parseHex(value === "white" ? "#ffffff" : value === "black" ? "#000000" : value);
+        if (!named) throw new Error(`unreadable colour in the ${theme} theme: ${value}`);
+        return named;
+      }
+
+      function token(name: string): Rgb {
+        const match = blocks[theme].match(new RegExp(`--${name}:\\s*([^;]+);`));
+        if (!match) throw new Error(`missing --${name} in the ${theme} theme`);
+        return resolve(match[1].trim());
+      }
+
+      it("keeps every colour but black at 4.5:1 on the terminal's surface", () => {
+        for (const name of [...COLOURS, "white"].flatMap((colour) => [colour, `bright-${colour}`]).concat("bright-black")) {
+          expect(contrastRatio(token(`gp-ansi-${name}`), terminal), name).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+      });
+
+      it("shows black on the terminal's surface and keeps it readable on a coloured bar", () => {
+        // Both cannot reach 4.5:1: htop and tmux draw black on green, so that
+        // use keeps the floor and black goes as far from the surface as it allows.
+        const black = token("gp-ansi-black");
+        expect(contrastRatio(black, terminal)).toBeGreaterThanOrEqual(1.3);
+        for (const colour of COLOURS) {
+          expect(contrastRatio(black, token(`gp-ansi-${colour}`)), colour).toBeGreaterThanOrEqual(TEXT_MIN);
+          expect(contrastRatio(black, token(`gp-ansi-bright-${colour}`)), `bright ${colour}`).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+        expect(contrastRatio(token("gp-ansi-white"), black)).toBeGreaterThanOrEqual(TEXT_MIN);
+      });
+
+      it.each(COLOURS)("gives bright %s its own colour, with no less contrast than the normal one", (colour) => {
+        const normal = token(`gp-ansi-${colour}`);
+        const bright = token(`gp-ansi-bright-${colour}`);
+        expect(contrastRatio(bright, terminal)).toBeGreaterThan(contrastRatio(normal, terminal) * 1.1);
+      });
+
+      it("draws find highlights in roles that stand out from the surface", () => {
+        expect(css).toContain("--color-warn: rgb(var(--c-warn));");
+        expect(css).toContain("--accent-color: rgb(var(--c-accent));");
+        for (const role of ["c-warn", "c-accent"]) {
+          expect(contrastRatio(triplet(theme, role), terminal)).toBeGreaterThanOrEqual(3);
+        }
+      });
+    });
+
     it("keeps the default on-accent ink readable on every preset accent, so a preset needs no ink of its own", () => {
       const ink = triplet(theme, "c-on-accent");
       for (const preset of ACCENTS) {

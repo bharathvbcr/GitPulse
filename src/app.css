@@ -1150,8 +1150,12 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-variable: oklch(0.8 0.1 280);
     --c-syntax-punctuation: oklch(0.76 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
+    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes).
+       Black is a step off the terminal's own surface, so text in it shows, and
+       no further, because programs mostly use black as text on a coloured bar.
+       The bright colours are the normal ones moved away from the surface, so
+       they differ from them and never lose contrast, whatever the palette. */
+    --gp-ansi-black: color-mix(in srgb, rgb(var(--c-surface)) 80%, rgb(var(--c-text)));
     --gp-ansi-red: rgb(var(--c-danger));
     --gp-ansi-green: rgb(var(--c-ok));
     --gp-ansi-yellow: rgb(var(--c-warn));
@@ -1160,13 +1164,13 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --gp-ansi-cyan: var(--c-syntax-type);
     --gp-ansi-white: rgb(var(--c-text));
     --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
-    --gp-ansi-bright-white: rgb(var(--c-text));
+    --gp-ansi-bright-red: color-mix(in srgb, rgb(var(--c-danger)) 70%, white);
+    --gp-ansi-bright-green: color-mix(in srgb, rgb(var(--c-ok)) 70%, white);
+    --gp-ansi-bright-yellow: color-mix(in srgb, rgb(var(--c-warn)) 70%, white);
+    --gp-ansi-bright-blue: color-mix(in srgb, rgb(var(--c-info)) 70%, white);
+    --gp-ansi-bright-magenta: color-mix(in srgb, var(--c-syntax-keyword) 70%, white);
+    --gp-ansi-bright-cyan: color-mix(in srgb, var(--c-syntax-type) 70%, white);
+    --gp-ansi-bright-white: #ffffff;
 
     /* Elevation. Soft, layered, low-contrast — bubbles, not boxes. */
     /* The drop alone, for a surface whose top edge joins another (the view
@@ -1239,8 +1243,8 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-variable: oklch(0.475 0.15 280);
     --c-syntax-punctuation: oklch(0.45 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
+    /* Terminal ANSI defaults, as in the dark block; bright is darker here. */
+    --gp-ansi-black: color-mix(in srgb, rgb(var(--c-surface)) 85%, rgb(var(--c-text)));
     --gp-ansi-red: rgb(var(--c-danger));
     --gp-ansi-green: rgb(var(--c-ok));
     --gp-ansi-yellow: rgb(var(--c-warn));
@@ -1249,12 +1253,12 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --gp-ansi-cyan: var(--c-syntax-type);
     --gp-ansi-white: rgb(var(--c-text));
     --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
+    --gp-ansi-bright-red: color-mix(in srgb, rgb(var(--c-danger)) 80%, black);
+    --gp-ansi-bright-green: color-mix(in srgb, rgb(var(--c-ok)) 80%, black);
+    --gp-ansi-bright-yellow: color-mix(in srgb, rgb(var(--c-warn)) 80%, black);
+    --gp-ansi-bright-blue: color-mix(in srgb, rgb(var(--c-info)) 80%, black);
+    --gp-ansi-bright-magenta: color-mix(in srgb, var(--c-syntax-keyword) 80%, black);
+    --gp-ansi-bright-cyan: color-mix(in srgb, var(--c-syntax-type) 80%, black);
     --gp-ansi-bright-white: rgb(var(--c-text));
 
     --shadow-card-drop: 0 1px 2px rgb(38 46 76 / 0.06), 0 12px 32px -20px rgb(38 46 76 / 0.25);
