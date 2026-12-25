@@ -275,6 +275,27 @@ describe("native shell integration", () => {
     }
   });
 
+  it("lets go of the zone at the drop, and still delivers there once the files are known", async () => {
+    let answer: (target: unknown) => void = () => {};
+    invokeMock.mockImplementation((command: string) =>
+      command === "cmd_resolve_path_target" ? new Promise((resolve) => (answer = resolve)) : Promise.resolve("ok"),
+    );
+    const { onDrop, onHover, unregister } = paneZone();
+    try {
+      await subscribeNativeShell(buildHandlers());
+      await dragDropListener?.({ payload: { type: "enter", paths: ["/a"], position: { x: 250, y: 200 } } });
+      const dropped = dragDropListener?.({ payload: { type: "drop", paths: ["/a"], position: { x: 250, y: 200 } } });
+      // A held dock springs open on hover alone, and would move the target under a slow lookup.
+      expect(onHover).toHaveBeenLastCalledWith(null, [], false);
+      expect(onDrop).not.toHaveBeenCalled();
+      answer({ exists: true, targetKind: "file", canonicalPath: "/a", folderPath: "/", fileName: "a", gitRoot: null, relativeToGitRoot: null });
+      await dropped;
+      expect(onDrop).toHaveBeenCalledWith(["/a"], "center", true);
+    } finally {
+      unregister();
+    }
+  });
+
   it("does nothing with a drop that carries no path on disk", async () => {
     const handlers = buildHandlers();
     await subscribeNativeShell(handlers);

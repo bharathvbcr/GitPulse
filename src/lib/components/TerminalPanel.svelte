@@ -170,12 +170,13 @@
     sessionLedgerStore,
     subscribeSessionLedger,
   } from "../terminal/sessionLedger";
-  import { formatDroppedPathsForSession, relativeToRepo } from "../terminal/dropFormatting";
+  import { relativeToRepo } from "../terminal/dropFormatting";
   import { terminalDropZones, type DropRegion } from "../terminal/dropZoneRegistry";
   import { fileDropZone, type FileDropZoneSpec } from "../terminal/fileDropZone";
   import { describeFileDrop, locateSoleFile, planFileDrop, type FileDropPlan } from "../terminal/fileDropPlan";
   import { absoluteIn, startFileDrag } from "../files/fileDrag";
   import { isAtOrUnder, remapPath } from "../files/fileOps";
+  import { hasDraft } from "../files/openDocuments";
   import { pathMoved } from "../files/pathMoves";
   import {
     agentEvents,
@@ -735,6 +736,7 @@
     });
   });
   // A file the explorer renamed or moved: its panes follow it to its new place.
+  // One with unsaved edits stays: they are kept under the old path, and would vanish from the pane.
   $effect(() => {
     const move = $pathMoved;
     untrack(() => {
@@ -742,6 +744,7 @@
       const follows = (tab: TerminalTab) =>
         tab.launcher === "file" &&
         Boolean(tab.filePath && isAtOrUnder(tab.filePath, move.from)) &&
+        !hasDraft(tab.checkout ?? repoPath ?? "", tab.filePath ?? "") &&
         sameRepo(tab.checkout ?? repoPath ?? "", move.checkout, pathOpts);
       if (!tabState.tabs.some(follows)) return;
       tabState = {
@@ -3067,6 +3070,10 @@
       showShell();
       // Text for a session, not a session to open: branch before anything that opens a tab.
       if (claimed.launcher === "reference") {
+        if (claimed.referencePaths) {
+          claimed.complete(sendPathsToPreferredSession(claimed.referencePaths, claimed.referenceCheckout || null));
+          return;
+        }
         const reference = claimedReference(claimed);
         claimed.complete(reference ? sendReferenceToAgent(reference.text, reference.checkout || undefined) : "There is nothing to send.");
         return;
@@ -3924,6 +3931,11 @@
       case "open": {
         const ownCheckout = tab.checkout ?? repoPath;
         if (!sameRepo(plan.checkout, ownCheckout, pathOpts)) {
+          if (canRepointFileTab(tab, plan.path)) {
+            const moved = setTabFile(tabState, tab.id, plan.path, null, null, { checkout: asTabCheckout(plan.checkout) });
+            tabState = activateTab(moved, tab.id);
+            return true;
+          }
           const err = openFileTabFor(plan.path, null, null, { focus: true, checkout: asTabCheckout(plan.checkout) });
           if (err) sessionError = err;
           return true;
@@ -3942,22 +3954,19 @@
     }
   }
 
-  /** Types dropped paths into a tab's session, as that program reads them from the folder it is in. */
-  function insertPathsInto(tab: TerminalTab, paths: readonly string[]) {
-    if (tab.launcher === "file" || tab.launcher === "browser") return;
+  /** Types dropped paths into a tab's session, as that program reads them from the folder it is in. Returns why it could not. */
+  function insertPathsInto(tab: TerminalTab, paths: readonly string[]): string | undefined {
+    if (tab.launcher === "file" || tab.launcher === "browser") return undefined;
     const session = sessions[tab.id];
-    const formatted = formatDroppedPathsForSession(paths, {
-      launcher: tab.launcher,
-      repoPath: tab.checkout ?? repoPath ?? "",
-      cwd: session?.currentDirectory(),
-      windows: $hostPlatform.os === "windows",
-    });
-    if (!formatted) return;
     selectTab(tab.id);
-    const refusal = session
-      ? session.insertChecked(formatted, { focus: true })
-      : "This terminal session is no longer running.";
+    const formatted = session?.formatPaths(paths);
+    const refusal = !session
+      ? "This terminal session is no longer running."
+      : formatted
+        ? session.insertChecked(formatted, { focus: true })
+        : "That name cannot be typed safely into this shell.";
     if (refusal !== null) sessionError = refusal;
+    return refusal ?? undefined;
   }
 
   /** Files dropped on the dock but on no session: each opens in a Files tab; anything else goes to a session. */
@@ -4392,13 +4401,13 @@
   }
 
   /** Formats dropped/pasted paths for the actual recipient session (`@path` for agents, shell-escaped for shells). */
-  function sendPathsToPreferredSession(paths: readonly string[], checkout: string | null = null) {
+  function sendPathsToPreferredSession(paths: readonly string[], checkout: string | null = null): string | undefined {
     const preferred = preferredRecipientSessionTab(checkout);
     if (!preferred || preferred.launcher === "browser" || preferred.launcher === "file" || !repoPath) {
       sessionError = "Open an agent or shell session first to send a reference.";
-      return;
+      return sessionError;
     }
-    insertPathsInto(preferred, paths);
+    return insertPathsInto(preferred, paths);
   }
 
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */

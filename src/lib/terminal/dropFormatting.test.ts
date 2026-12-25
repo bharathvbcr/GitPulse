@@ -7,6 +7,7 @@ import {
   formatDroppedPathsForSession,
   posixShellQuote,
   relativeToRepo,
+  shellQuoting,
   windowsShellQuote,
 } from "./dropFormatting";
 
@@ -64,6 +65,8 @@ describe("dropFormatting", () => {
     const at = (cwd: string) =>
       formatDroppedPathsForSession(["/repo/src/a.ts"], { launcher: "shell", repoPath: "/repo", cwd });
     expect(at("/repo/src")).toBe("a.ts ");
+    // A shell that never says where it is may be anywhere.
+    expect(formatDroppedPathsForSession(["/repo/src/a.ts"], { launcher: "shell", repoPath: "/repo", cwd: null })).toBe("/repo/src/a.ts ");
     // `src/a.ts` typed in /repo/docs named a file that is not there.
     expect(at("/repo/docs")).toBe("/repo/src/a.ts ");
     expect(formatDroppedPathsForSession(["/repo/src/a.ts"], { launcher: "claude", repoPath: "/repo", cwd: "/repo/docs" })).toBe(
@@ -84,9 +87,23 @@ describe("dropFormatting", () => {
   });
 
   it("quotes for a Windows shell", () => {
-    expect(windowsShellQuote("C:\\a\\b.ts")).toBe("C:\\a\\b.ts");
-    expect(windowsShellQuote("C:\\My Files\\b.ts")).toBe('"C:\\My Files\\b.ts"');
-    expect(windowsShellQuote("C:\\a & b")).toBe('"C:\\a & b"');
-    expect(windowsShellQuote("C:\\$x's.ts")).toBe("'C:\\$x''s.ts'");
+    expect(windowsShellQuote("C:\\a\\b.ts", "cmd")).toBe("C:\\a\\b.ts");
+    expect(windowsShellQuote("src/a.ts", "cmd")).toBe("src\\a.ts");
+    expect(windowsShellQuote("C:\\My Files\\b.ts", "cmd")).toBe('"C:\\My Files\\b.ts"');
+    // Single quotes are ordinary characters to cmd, which would run what follows the `&`.
+    expect(windowsShellQuote("$x&calc&.txt", "cmd")).toBe('"$x&calc&.txt"');
+    expect(windowsShellQuote("C:\\$x's.ts", "powershell")).toBe("'C:\\$x''s.ts'");
+    // PowerShell ends a quoted string at a curly quote as well.
+    expect(windowsShellQuote("a\u201d;calc;\u201cb.txt", "powershell")).toBe("'a\u201d;calc;\u201cb.txt'");
+    expect(windowsShellQuote("a\u2019;calc.txt", "powershell")).toBe("'a\u2019\u2019;calc.txt'");
+    expect(windowsShellQuote("@splat.ps1", "powershell")).toBe("'@splat.ps1'");
+    // Not known which shell: what no quoting serves in both is refused.
+    expect(windowsShellQuote("a b.txt", "windows-unknown")).toBe('"a b.txt"');
+    expect(windowsShellQuote("$x&calc&.txt", "windows-unknown")).toBeNull();
+    expect(shellQuoting("C:\\Windows\\system32\\cmd.exe", true)).toBe("cmd");
+    expect(shellQuoting("pwsh", true)).toBe("powershell");
+    expect(shellQuoting("C:\\Program Files\\Git\\bin\\bash.exe", true)).toBe("posix");
+    expect(shellQuoting(null, true)).toBe("windows-unknown");
+    expect(shellQuoting(null, false)).toBe("posix");
   });
 });

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { get } from "svelte/store";
 import { describe, expect, it, vi } from "vitest";
 import {
   classifyDropRegion,
@@ -186,6 +187,18 @@ describe("routePageFileDrags", () => {
     expect(onHover).toHaveBeenLastCalledWith(null, [], false);
     send("drop", 100, {}, true);
     expect(onDrop).not.toHaveBeenCalled();
+  });
+
+  it("leaves what the window highlighted for another app's files, which Linux also reports to the page", () => {
+    const { registry, onHover, send } = setup();
+    registry.setNativeDrag(["/tmp/a"]);
+    registry.hoverCssPoint({ x: 100, y: 100 }, ["/tmp/a"], true);
+    onHover.mockClear();
+    send("dragover", 100, { "text/uri-list": "" });
+    send("dragleave");
+    registry.endInAppDrag();
+    expect(onHover).not.toHaveBeenCalled();
+    expect(get(registry.drag)?.origin).toBe("native");
   });
 
   it("takes a path whose source recorded no drag, and stops when told", () => {

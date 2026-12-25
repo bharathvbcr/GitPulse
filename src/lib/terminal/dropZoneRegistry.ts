@@ -126,6 +126,11 @@ export interface DropZoneRegistry {
     paths: readonly string[],
     filesOnly?: boolean,
   ) => boolean;
+  /**
+   * Picks what a drop at `point` lands on now, for a caller that has to wait
+   * before it knows what was dropped: the page may change under the wait.
+   */
+  aimAtCssPoint: (point: { x: number; y: number }) => (paths: readonly string[], filesOnly?: boolean) => boolean;
   /** A dialog is what the reader sees at `point`, so nothing behind it may act. */
   blockedAt: (point: { x: number; y: number }) => boolean;
   beginInAppDrag: (
@@ -141,7 +146,7 @@ export interface DropZoneRegistry {
   drag: Readable<FileDrag | null>;
 }
 
-const MODAL = '[aria-modal="true"], [data-dialog-scrim], [data-modal-backdrop]';
+const MODAL = '[aria-modal="true"], [data-dialog-scrim], [data-modal-backdrop], .gp-scrim';
 
 export function createDropZoneRegistry(options?: {
   /** The topmost element at a point; `null` where there is no page to ask. */
@@ -163,7 +168,7 @@ export function createDropZoneRegistry(options?: {
    */
   function publish() {
     setTimeout(() => {
-      drag.set(inAppDrag);
+      if (inAppDrag) drag.set(inAppDrag);
     }, 0);
   }
 
@@ -199,8 +204,22 @@ export function createDropZoneRegistry(options?: {
     }
   }
 
+  function aimAtCssPoint(point: { x: number; y: number }) {
+    // Which zone it is does not depend on the paths; which part of it does.
+    const target = resolveHit(point, [], false)?.target ?? null;
+    const rect = target?.getRect() ?? null;
+    clearHover();
+    return (paths: readonly string[], filesOnly = true): boolean => {
+      const clean = paths.filter((p) => p.length > 0);
+      if (!target || !rect || clean.length === 0 || targets.get(target.id) !== target) return false;
+      const region = classifyDropRegion(point, rect, target.canSplitEdges ? target.canSplitEdges(clean, filesOnly) : true);
+      return region !== null && target.onDrop(clean, region, filesOnly);
+    };
+  }
+
   return {
     drag: { subscribe: drag.subscribe },
+    aimAtCssPoint,
     register(target) {
       onFirstZone?.();
       onFirstZone = undefined;
@@ -233,15 +252,7 @@ export function createDropZoneRegistry(options?: {
     },
     clearHover,
     dropAtCssPoint(point, paths, filesOnly = true) {
-      const clean = paths.filter((p) => p.length > 0);
-      if (clean.length === 0) {
-        clearHover();
-        return false;
-      }
-      const hit = resolveHit(point, clean, filesOnly);
-      clearHover();
-      if (!hit) return false;
-      return hit.target.onDrop(clean, hit.region, filesOnly);
+      return aimAtCssPoint(point)(paths, filesOnly);
     },
     blockedAt(point) {
       return Boolean(options?.elementAt?.(point)?.closest(MODAL));
@@ -256,6 +267,8 @@ export function createDropZoneRegistry(options?: {
       return inAppDrag;
     },
     endInAppDrag() {
+      // Linux tells the page about another app's drag too; that one is the window's to end.
+      if (!inAppDrag) return;
       inAppDrag = null;
       drag.set(null);
       clearHover();
@@ -277,27 +290,39 @@ export function createDropZoneRegistry(options?: {
  */
 export function routePageFileDrags(win: Window, registry: DropZoneRegistry): () => void {
   const pointOf = (event: DragEvent) => ({ x: event.clientX, y: event.clientY });
+  // On Linux the window reports another app's files and the page hears of them
+  // as well. What the window highlighted is not this router's to clear.
+  let hovering = false;
+  const clear = () => {
+    if (hovering) registry.clearHover();
+    hovering = false;
+  };
   const onDragOver = (event: DragEvent) => {
     const dragged = event.defaultPrevented ? null : readFileDrag(event.dataTransfer, registry);
     if (!dragged || !registry.hoverCssPoint(pointOf(event), dragged.paths, dragged.filesOnly)) {
-      registry.clearHover();
+      clear();
       return;
     }
+    hovering = true;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
   };
   const onDragLeave = (event: DragEvent) => {
-    if (event.relatedTarget === null) registry.clearHover();
+    if (event.relatedTarget === null) clear();
   };
   const onDrop = (event: DragEvent) => {
     const dragged = event.defaultPrevented ? null : readFileDrag(event.dataTransfer, registry);
     if (dragged && registry.dropAtCssPoint(pointOf(event), dragged.paths, dragged.filesOnly)) event.preventDefault();
+    clear();
     registry.endInAppDrag();
   };
-  const onDragEnd = () => registry.endInAppDrag();
+  const onDragEnd = () => {
+    clear();
+    registry.endInAppDrag();
+  };
   // A surface that takes a drop stops the event, and a source the drop removed
   // sends no `dragend`: either way the drag is over once the handlers have run.
-  const onAnyDrop = () => setTimeout(() => registry.endInAppDrag(), 0);
+  const onAnyDrop = () => setTimeout(onDragEnd, 0);
   win.addEventListener("drop", onAnyDrop, true);
   win.addEventListener("dragover", onDragOver);
   win.addEventListener("dragleave", onDragLeave);

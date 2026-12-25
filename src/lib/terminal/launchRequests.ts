@@ -86,6 +86,8 @@ interface LaunchRequest {
    */
   reference?: string;
   referenceCheckout?: string;
+  /** Absolute paths to type instead of `reference`, quoted by the session that takes them (`requestPaths`). */
+  referencePaths?: string[];
   /** Absent for a plain session; a literal CLI argument when present. */
   prompt?: string;
   /** A browser session's first address (`requestBrowser`); absent otherwise. */
@@ -337,6 +339,23 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
         { repoPath, launcher: "reference", reference, referenceCheckout: checkout },
         signal,
         "The terminal did not take the text in time. Open a terminal session and send it again.",
+      );
+    },
+    /**
+     * Types `paths` into the session `requestReference` would choose. The paths
+     * go as they are: only the session knows its program and its folder, and so
+     * how they are to be quoted.
+     */
+    async requestPaths(repoPath: string, paths: readonly string[], checkout: string): Promise<void> {
+      const named = paths.filter((path) => path.trim());
+      if (named.length === 0) throw new Error("There is nothing to send.");
+      if (new TextEncoder().encode(named.join(" ")).length > AGENT_MESSAGE_MAX_BYTES) {
+        throw new Error("Too many files to send at once.");
+      }
+      return enqueue(
+        { repoPath, launcher: "reference", referencePaths: named, referenceCheckout: checkout },
+        undefined,
+        "The terminal did not take the files in time. Open a terminal session and drop them again.",
       );
     },
     /** Whether a launch is waiting to be claimed; a caller with its own queue waits for this. */

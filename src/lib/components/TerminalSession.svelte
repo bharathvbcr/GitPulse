@@ -3101,9 +3101,17 @@
     });
   }
 
-  /** The absolute folder the session is in: what its shell last reported, else where it was started. */
-  export function currentDirectory(): string {
-    return activeOsc7Path ?? (startDir ? absoluteIn(workPath, startDir) : workPath);
+  /** Paths as this session's program reads them from the folder it is in. "" when none can be written safely. */
+  export function formatPaths(paths: readonly string[]): string {
+    const startedAt = startDir ? absoluteIn(workPath, startDir) : workPath;
+    return formatDroppedPathsForSession(paths, {
+      launcher,
+      repoPath: workPath,
+      // An agent stays where it started. A shell that does not report its folder may have left it.
+      cwd: activeOsc7Path ?? (launcher === "shell" ? null : startedAt),
+      windows: get(hostPlatform).os === "windows",
+      shell: shellPath || null,
+    });
   }
 
   export function isLive(): boolean {
@@ -3544,12 +3552,7 @@
         )
         .then((savedPath) => {
           if (disposed || ((term ?? leaving) !== current && !changedEngine(current))) return;
-          const formatted = formatDroppedPathsForSession([savedPath], {
-            launcher,
-            repoPath: workPath,
-            cwd: currentDirectory(),
-            windows: get(hostPlatform).os === "windows",
-          });
+          const formatted = formatPaths([savedPath]);
           insertText(formatted, { focus: true });
         })
         .catch((err) => {
@@ -3576,12 +3579,7 @@
           .then((paths) => {
             if (disposed || ((term ?? leaving) !== current && !changedEngine(current))) return;
             if (paths.length > 0) {
-              const formatted = formatDroppedPathsForSession(paths, {
-                launcher,
-                repoPath: workPath,
-                cwd: currentDirectory(),
-                windows: get(hostPlatform).os === "windows",
-              });
+              const formatted = formatPaths(paths);
               insertText(formatted, { focus: true });
               return;
             }

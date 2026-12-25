@@ -11,11 +11,12 @@
  */
 
 import { get } from "svelte/store";
+import { relativeToRepo } from "../terminal/dropFormatting";
 import { currentRepoPath } from "../stores/repoStore";
 import { toastStore } from "../stores/toastStore";
 import { formatError } from "../ui/formatError";
-import { clearExplorerBrowseFolder, resolvePathTarget, type ResolvedPathTarget } from "./explorerFolder";
-import { bringRepositoryForward, openFileInCode, openFolderInCode, showExplorerPage } from "./openInCode";
+import { clearExplorerBrowseFolder, explorerBrowseFolder, resolvePathTarget, type ResolvedPathTarget } from "./explorerFolder";
+import { bringRepositoryForward, openFileInBrowsedFolder, openFileInCode, openFolderInCode, showExplorerPage } from "./openInCode";
 import { requestTreeReveal } from "./revealRequests";
 
 export interface DropOpeners {
@@ -25,6 +26,10 @@ export interface DropOpeners {
   openFile(root: string, path: string, keep: boolean): Promise<boolean>;
   /** Null when no repository is open, which is what the folder view needs beside it. */
   openFolder: ((folder: string, file: string | null) => Promise<void>) | null;
+  /** The plain folder being browsed now, if one is. */
+  browsing(): string | null;
+  /** Opens a file of that folder, by its path in it. */
+  openBrowsed(path: string): void;
   /** Shows a folder of the repository in front in the Explorer's tree. */
   revealFolder(path: string): void;
   report(message: string): void;
@@ -39,6 +44,8 @@ function liveOpeners(): DropOpeners {
     openRepository: bringRepositoryForward,
     openFile: (root, path, keep) => openFileInCode({ root, path, keep }),
     openFolder: get(currentRepoPath) ? openFolderInCode : null,
+    browsing: () => get(explorerBrowseFolder)?.folderPath ?? null,
+    openBrowsed: openFileInBrowsedFolder,
     revealFolder: (path) => {
       clearExplorerBrowseFolder();
       showExplorerPage();
@@ -56,6 +63,8 @@ export async function openDroppedPaths(paths: readonly string[], open: DropOpene
   for (const path of taken) {
     try {
       const target = await open.resolve(path);
+      const browsing = open.browsing();
+      const browsed = browsing && target.targetKind === "file" ? relativeToRepo(target.canonicalPath, browsing) : null;
       if (!target.exists) {
         failures.push(`${path} is no longer there.`);
       } else if (target.gitRoot) {
@@ -67,6 +76,9 @@ export async function openDroppedPaths(paths: readonly string[], open: DropOpene
         } else if (await open.openRepository(root)) {
           if (inside && inside !== ".") open.revealFolder(inside);
         }
+      } else if (browsed) {
+        // Its folder is on screen already: opening it again would shrink the tree to the file's own parent.
+        open.openBrowsed(browsed);
       } else if (target.folderPath && open.openFolder) {
         await open.openFolder(target.folderPath, target.targetKind === "file" ? target.fileName : null);
       } else {

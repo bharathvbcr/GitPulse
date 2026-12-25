@@ -62,7 +62,13 @@ describe("openInCode", () => {
     await openFolderInCode("/notes", "n.md");
     expect(get(explorerBrowseFolder)).toEqual({ folderPath: "/private/notes", sourceRepoPath: "/repo", truncated: true });
     expect(store.selectFilePath.mock.calls).toEqual([[null], ["n.md"]]);
+    // The editor restores the repository's own tab as it hears the folder is closed, so the file must be chosen after.
+    const order: string[] = [];
+    const stop = explorerBrowseFolder.subscribe((state) => state === null && queueMicrotask(() => order.push("editor")));
+    store.selectFilePath.mockImplementation((path) => order.push(path));
     await openFileInCode({ root: "/repo", path: "a.ts" });
+    stop();
+    expect(order).toEqual(["editor", "a.ts"]);
     expect(get(explorerBrowseFolder)).toBeNull();
   });
 });

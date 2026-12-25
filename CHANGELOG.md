@@ -330,11 +330,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   landed at half the distance from the window's corner.
 - Dropping a file of the open repository on the window opens it. It did nothing.
 - A path dropped on a terminal is written relative to the folder the shell is in,
-  and quoted for the shell on the other end. A file name with a backslash on macOS or Linux is no
+  or in full when the shell does not report its folder, and quoted for the shell
+  that reads it (`cmd.exe` and PowerShell differ). A file name with a backslash on macOS or Linux is no
   longer changed.
 - A file from a worktree's tree opens from that worktree in the dock and in Code,
   not the same path in the repository in front.
-- Files open in the dock follow a file moved or renamed in the tree.
+- Files open in the dock follow a file moved or renamed in the tree, unless they
+  have unsaved edits.
 - A server set up with the generated cloud-init file got neither your SSH key nor the
   setup script, because the file's nesting was lost.
 - `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not

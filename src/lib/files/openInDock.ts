@@ -7,10 +7,8 @@ import { get } from "svelte/store";
 import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
 import { currentRepoPath, repoStore } from "../stores/repoStore";
 import { toastStore } from "../stores/toastStore";
-import { formatAgentReference } from "../terminal/dropFormatting";
 import { soleFileIn } from "../terminal/fileDropPlan";
 import { TERMINAL_SESSION_CANCELED, terminalLaunchRequests } from "../terminal/launchRequests";
-import { sendToAgentFromPage } from "../terminal/sendFromPage";
 import { formatError } from "../ui/formatError";
 
 /** Opens `path` of `checkout` in the dock. False after saying why it did not. */
@@ -45,5 +43,11 @@ export async function dropOnClosedDock(paths: readonly string[], filesOnly: bool
     await openFileInDock(file, repo, "tab");
     return;
   }
-  await sendToAgentFromPage(`${paths.map((path) => formatAgentReference(path, repo)).join(" ")} `);
+  try {
+    const sent = terminalLaunchRequests.requestPaths(repo, paths, repo);
+    repoStore.setTerminalOpen(true);
+    await sent;
+  } catch (cause) {
+    toastStore.error(formatError(cause));
+  }
 }

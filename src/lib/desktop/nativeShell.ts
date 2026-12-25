@@ -164,6 +164,10 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
             if (decision.dropped !== null) {
               setOverlay(false);
               const dropped = droppedPaths(payload.type === "drop" ? payload.paths : []);
+              // Aimed now: while the files are looked up a held dock could still open and move everything.
+              const blocked = point !== null && terminalDropZones.blockedAt(point);
+              const deliver = point !== null && !blocked ? terminalDropZones.aimAtCssPoint(point) : null;
+              terminalDropZones.clearHover();
               // A drop with no `enter` before it was never described.
               const answer = dragged.paths.length > 0 ? describing : describePaths(dropped);
               // Another drag can enter while this one waits, so its state is let go first.
@@ -175,11 +179,7 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
                   setTimeout(() => resolve({ paths: dropped, filesOnly: false }), RESOLVE_WAIT_MS),
                 ),
               ]);
-              const taken =
-                point !== null &&
-                (terminalDropZones.blockedAt(point) ||
-                  terminalDropZones.dropAtCssPoint(point, described.paths, described.filesOnly));
-              terminalDropZones.clearHover();
+              const taken = blocked || Boolean(deliver?.(described.paths, described.filesOnly));
               // After the drop: a surface shown only during a drag must still be there to take it.
               if (mine === gesture) announce(null);
               if (!taken) handlers.openDropped(described.paths);

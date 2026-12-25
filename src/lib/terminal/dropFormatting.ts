@@ -132,15 +132,32 @@ export function formatAgentReference(
   return `@${combined}`;
 }
 
+/** How the program at the other end reads a quoted word. */
+export type ShellQuoting = "posix" | "cmd" | "powershell" | "windows-unknown";
+
+/** `shell` is the program the session runs, as a path or a name; null when it is not known yet. */
+export function shellQuoting(shell: string | null | undefined, windows: boolean): ShellQuoting {
+  const name = (shell ?? "").split(/[\\/]/).pop()?.toLowerCase().replace(/\.exe$/, "") ?? "";
+  if (name === "cmd") return "cmd";
+  if (name === "powershell" || name === "pwsh") return "powershell";
+  return !windows || name ? "posix" : "windows-unknown";
+}
+
 /**
- * Quotes a path for a Windows shell. Double quotes are what `cmd.exe` knows,
- * and PowerShell reads them too; inside them PowerShell still expands `$` and
- * the backtick, so a path with either is single-quoted, which only it can run.
+ * Quotes a path for a Windows shell, or returns null for a name that cannot be
+ * written safely without knowing which shell reads it.
+ *
+ * `cmd.exe` knows double quotes only, and no file name can hold one. PowerShell
+ * expands `$` and the backtick inside those and also ends them at a curly
+ * quote, so it gets single quotes, with every quote it reads as one doubled.
  */
-export function windowsShellQuote(rawPath: string): string {
-  const clean = stripNul(rawPath);
-  if (/^[A-Za-z0-9_.:\\/@+][A-Za-z0-9_.:\\/@+-]*$/.test(clean)) return clean;
-  return /[$`]/.test(clean) ? `'${clean.replace(/'/g, "''")}'` : `"${clean}"`;
+export function windowsShellQuote(rawPath: string, quoting: Exclude<ShellQuoting, "posix">): string | null {
+  // `cmd` takes `/` for the start of a switch, and either shell opens the path with backslashes.
+  const clean = stripNul(rawPath).replace(/\//g, "\\");
+  if (/^[A-Za-z0-9_.:\\][A-Za-z0-9_.:\\@+-]*$/.test(clean)) return clean;
+  if (quoting === "powershell") return `'${clean.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
+  if (quoting === "windows-unknown" && /[$`\u201c-\u201e]/.test(clean)) return null;
+  return `"${clean}"`;
 }
 
 /**
@@ -148,11 +165,13 @@ export function windowsShellQuote(rawPath: string): string {
  * session, trailing with a single space so multiple drops compose cleanly.
  *
  * `cwd` is the folder the session is in. A relative path is read from there, so
- * a path is shortened against it and stays absolute when it lies outside.
+ * a path is shortened against it and stays absolute when it lies outside, or
+ * when the folder is null: a shell that never says where it is. A path its shell
+ * could misread is left out.
  */
 export function formatDroppedPathsForSession(
   paths: readonly string[],
-  options: { launcher: LauncherKind; repoPath: string; cwd?: string | null; windows?: boolean },
+  options: { launcher: LauncherKind; repoPath: string; cwd?: string | null; windows?: boolean; shell?: string | null },
 ): string {
   const valid = paths.map(stripNul).filter((p) => p.trim().length > 0);
   if (valid.length === 0) return "";
@@ -163,6 +182,10 @@ export function formatDroppedPathsForSession(
     return refs.length > 0 ? `${refs.join(" ")} ` : "";
   }
 
-  const quote = options.windows ? windowsShellQuote : posixShellQuote;
-  return `${valid.map((p) => quote(relativeToRepo(p, base) ?? p)).join(" ")} `;
+  const quoting = shellQuoting(options.shell, options.windows ?? false);
+  const quoted = valid
+    .map((p) => (options.cwd === null ? p : relativeToRepo(p, base) ?? p))
+    .map((p) => (quoting === "posix" ? posixShellQuote(p) : windowsShellQuote(p, quoting)))
+    .filter((p) => p !== null);
+  return quoted.length > 0 ? `${quoted.join(" ")} ` : "";
 }

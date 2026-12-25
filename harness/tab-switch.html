@@ -2190,7 +2190,7 @@
           check("files: over a shell it says what the drop will do", () => /Insert path into shell/.test(text(shell)));
           await release(middle(shell));
           await sleepUntil(() => written.length > 0, 3000);
-          check("files: dropped there, the path is typed and not run", () => written.join("") === "src/alpha/file-01.ts ");
+          check("files: dropped there, the path is typed and not run", () => written.join("") === `${ALPHA}/src/alpha/file-01.ts `);
 
           lift(treeRow("file-02.ts"));
           await carry(middle(shell, 0.98));

@@ -33,6 +33,8 @@ function openers(over: Partial<DropOpeners> = {}) {
     openRepository: vi.fn(async () => true),
     openFile: vi.fn(async () => true),
     revealFolder: vi.fn(),
+    browsing: vi.fn((): string | null => null),
+    openBrowsed: vi.fn(),
     ...over,
     openFolder: over.openFolder === null ? null : openFolder,
     folders: openFolder,
@@ -41,6 +43,16 @@ function openers(over: Partial<DropOpeners> = {}) {
 }
 
 describe("openDroppedPaths", () => {
+  it("keeps the browsed folder's tree when one of its own files is dropped", async () => {
+    const open = openers({
+      browsing: () => "/stuff",
+      resolve: async () => target({ canonicalPath: "/stuff/sub/n.md", folderPath: "/stuff/sub", fileName: "n.md" }),
+    });
+    await openDroppedPaths(["/stuff/sub/n.md"], open);
+    expect(open.openBrowsed).toHaveBeenCalledWith("sub/n.md");
+    expect(open.folders).not.toHaveBeenCalled();
+  });
+
   it("opens a repository, a folder of it in the tree, and a file of it in Code", async () => {
     const open = openers();
     await openDroppedPaths(["/r"], open);

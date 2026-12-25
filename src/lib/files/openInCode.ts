@@ -8,12 +8,13 @@
  * file that opened where nobody could see it.
  */
 
+import { tick } from "svelte";
 import { get } from "svelte/store";
 import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
 import { currentRepoPath, repoStore } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { revealViewUnderDock } from "../terminal/dockExpansion";
-import { clearExplorerBrowseFolder, setExplorerBrowseFolder } from "./explorerFolder";
+import { clearExplorerBrowseFolder, explorerBrowseFolder, isExplorerBrowseFolder, setExplorerBrowseFolder } from "./explorerFolder";
 import { requestPin } from "./pinRequests";
 import { listFolderFiles } from "./repoListing";
 import { requestReveal } from "./revealRequests";
@@ -51,8 +52,14 @@ export async function bringRepositoryForward(root: string): Promise<boolean> {
 /** Opens a file of a repository or worktree in Code. False when that checkout could not be opened. */
 export async function openFileInCode(at: CodeLocation): Promise<boolean> {
   if (!at.root || !at.path || !(await bringRepositoryForward(at.root))) return false;
-  clearExplorerBrowseFolder();
-  land(at, get(currentRepoPath) ?? at.root);
+  const front = get(currentRepoPath);
+  if (get(explorerBrowseFolder)) {
+    clearExplorerBrowseFolder();
+    // The editor restores the repository's own tab as it leaves the folder, over a choice made in the same breath.
+    await tick();
+    if (get(currentRepoPath) !== front) return false;
+  }
+  land(at, front ?? at.root);
   return true;
 }
 
@@ -65,8 +72,19 @@ export async function openFolderInCode(folder: string, path: string | null, line
     sourceRepoPath: get(currentRepoPath),
     truncated: listing.truncated,
   });
-  if (path) land({ root: listing.folderPath, path, line }, listing.folderPath);
-  else showExplorerPage();
+  if (!path) {
+    showExplorerPage();
+    return;
+  }
+  // The editor ignores the selection it finds as it enters a folder, so the file is chosen after that.
+  await tick();
+  if (isExplorerBrowseFolder(listing.folderPath)) land({ root: listing.folderPath, path, line }, listing.folderPath);
+}
+
+/** Opens a file of the plain folder being browsed, whose tree stays as it is. */
+export function openFileInBrowsedFolder(path: string): void {
+  const folder = get(explorerBrowseFolder)?.folderPath;
+  if (folder) land({ root: folder, path }, folder);
 }
 
 function land(at: CodeLocation, root: string): void {
