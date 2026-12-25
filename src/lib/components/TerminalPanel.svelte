@@ -3101,6 +3101,10 @@
       // Text for a session, not a session to open: branch before anything that opens a tab.
       if (claimed.launcher === "reference") {
         const reference = claimedReference(claimed);
+        if (reference?.outside) {
+          claimed.complete(sendPageTextToAgent(reference.text, reference.checkout || null)?.why);
+          return;
+        }
         claimed.complete(reference ? sendReferenceToAgent(reference.text, reference.checkout || undefined) : "There is nothing to send.");
         return;
       }
@@ -4323,17 +4327,17 @@
   }
 
   /**
-   * Text picked from a web page, unsubmitted, to an agent's session: the
+   * Text picked from a web page, or read from GitHub, unsubmitted, to an agent's session: the
    * person's pick, or the usual suggestion when they have made none. The
    * session refuses it again itself.
    */
-  function sendPageTextToAgent(text: string): PageTextRefusal | undefined {
+  function sendPageTextToAgent(text: string, checkout: string | null = null): PageTextRefusal | undefined {
     const target = pickPageTextRecipient(
       recipientCandidates().map((candidate) => {
         const tab = tabState.tabs.find((entry) => entry.id === candidate.id);
         return tab ? { ...candidate, name: tabLabel(tab) } : candidate;
       }),
-      { checkout: null, pickedId: (repoPath ? $recipientPicked[repoPath] : null) ?? null },
+      { checkout, pickedId: (repoPath ? $recipientPicked[repoPath] : null) ?? null },
     );
     if ("refusal" in target) return target.refusal;
     selectTab(target.recipient.id);

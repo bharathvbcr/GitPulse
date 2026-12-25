@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /** What a failed check, or a pull request's open review threads, say, as plain text. Unframed: see `untrustedText.ts`. */
-import type { CheckRunLogsReport, PullRequestReviewThread } from "./types";
+import type { CheckRunLogsReport, PullRequestCheckRun, PullRequestReviewThread } from "./types";
+import { outsideLine } from "./untrustedText";
+
+/** "CI / build": the workflow, then the check. */
+export function checkName(check: Pick<PullRequestCheckRun, "name" | "workflow_name">): string {
+  return [check.workflow_name, check.name].map((part) => outsideLine(part, 200)).filter(Boolean).join(" / ") || "(unnamed)";
+}
 
 /** The failed steps with their error lines, then the end of the job log; empty when GitHub returned neither. */
 export function checkFailureText(report: Pick<CheckRunLogsReport, "failed_steps" | "log_tail"> | null | undefined): string {

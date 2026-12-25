@@ -59,6 +59,7 @@
   import PageBody from "./PageBody.svelte";
   import IssueTaskActions from "./IssueTaskActions.svelte";
   import ReleasePublish from "./ReleasePublish.svelte";
+  import RunFailureDetail from "./github/RunFailureDetail.svelte";
   import { freshnessStore } from "../provenance/store";
   import { prHeadFreshness, prRevisions } from "../provenance/pullRequests";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
@@ -325,6 +326,8 @@
    * know to keep scrolling.
    */
   let workflowsExpanded = $state(false);
+  /** The one failed run whose jobs are shown under its row. */
+  let openFailedRunId = $state<number | null>(null);
   let runsExpanded = $state(false);
   /** Collapses the CI:local report without discarding it. */
   let ciReportOpen = $state(true);
@@ -2219,7 +2222,8 @@
           {:else}
             <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
               {#each previewedRuns as run (run.id)}
-                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
+                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card transition-colors hover:border-accent/35">
+                  <div class="flex items-start justify-between gap-3">
                   <div class="min-w-0">
                     <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
                       <Play size={14} class="text-accent shrink-0" />
@@ -2237,6 +2241,17 @@
                     </div>
                   </div>
                   <div class="flex items-center gap-1 shrink-0">
+                    {#if run.outcome === "failed"}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        data-testid="run-failure-toggle"
+                        aria-expanded={openFailedRunId === run.id}
+                        aria-label={`${openFailedRunId === run.id ? "Hide" : "Show"} what failed in ${run.title || run.name}`}
+                        onclick={() => (openFailedRunId = openFailedRunId === run.id ? null : run.id)}
+                      >{openFailedRunId === run.id ? "Hide" : "What failed"}</button>
+                    {/if}
                     {#if canCancelRun(run)}
                       <button
                         type="button"
@@ -2270,6 +2285,16 @@
                       <ExternalLink size={14} />
                     </button>
                   </div>
+                  </div>
+                  {#if run.outcome === "failed" && openFailedRunId === run.id && $currentRepoPath}
+                    <RunFailureDetail
+                      repoPath={$currentRepoPath}
+                      runId={run.id}
+                      workflowName={run.name}
+                      branch={run.head_branch}
+                      headSha={run.head_sha}
+                    />
+                  {/if}
                 </div>
               {/each}
             </div>

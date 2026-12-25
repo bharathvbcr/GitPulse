@@ -32,6 +32,18 @@ const liveDeps: PageSendDeps = {
   report: (message) => toastStore.error(message),
 };
 
+/** `sendToAgentFromPage` for text other people wrote: it goes to an agent's tab, never to a plain terminal. */
+export function sendOutsideTextToAgent(
+  text: string,
+  checkout?: string,
+  deps: PageSendDeps = {
+    ...liveDeps,
+    request: (repoPath, body, target) => terminalLaunchRequests.requestReference(repoPath, body, target, undefined, { outside: true }),
+  },
+): Promise<boolean> {
+  return sendToAgentFromPage(text, checkout, deps);
+}
+
 /** Resolves true when the panel inserted `text`; false after reporting why it did not. */
 export async function sendToAgentFromPage(text: string, checkout?: string, deps: PageSendDeps = liveDeps): Promise<boolean> {
   const repo = deps.currentPath();

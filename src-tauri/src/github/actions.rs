@@ -12,9 +12,10 @@
 //! Repo pinning is `super::gh_repo_flags`, gh's documented `[HOST/]OWNER/REPO`
 //! form for `-R`; these subcommands have no separate `--hostname` flag.
 
+use super::outcome::{classify, RunOutcome};
 use super::{
     discover_github_remote, gh_cli_reported_present, gh_unavailable_reason, probe_gh_cli,
-    GitHubRepoRef, MAX_GH_ERROR_BYTES,
+    sanitize_gh_title, GitHubRepoRef, MAX_GH_ERROR_BYTES,
 };
 use crate::engine::git_cli::validate_repo;
 use crate::engine::git_writer::validate_ref_name;
@@ -307,9 +308,234 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
     }
 }
 
+/// Failed jobs shown for one run. A matrix can fail hundreds at once; the
+/// count past this is reported.
+const FAILED_JOB_LIMIT: usize = 20;
+/// Failed steps named per job.
+const FAILED_STEP_LIMIT: usize = 20;
+
+/// One failed job of a workflow run. Its id is also its check run id, which is
+/// what [`super::fetch_check_run_logs_cached`] reads a log by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedRunJob {
+    pub id: u64,
+    pub name: String,
+    pub conclusion: String,
+    /// The steps that failed, in order.
+    pub failed_steps: Vec<String>,
+}
+
+/// Wire payload of `cmd_github_run_failed_jobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedRunJobsReport {
+    /// False when the jobs could not be read; `error` says why. An empty
+    /// `jobs` with `available` true is a run with no failed job.
+    pub available: bool,
+    pub run_id: u64,
+    pub jobs: Vec<FailedRunJob>,
+    /// Failed jobs in the run, `jobs` being the first of them.
+    pub failed_total: usize,
+    pub error: Option<String>,
+}
+
+impl FailedRunJobsReport {
+    pub fn unavailable(run_id: u64, error: impl Into<String>) -> Self {
+        Self {
+            available: false,
+            run_id,
+            jobs: Vec::new(),
+            failed_total: 0,
+            error: Some(error.into()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunView {
+    jobs: Vec<GhRunJob>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunJob {
+    #[serde(rename = "databaseId")]
+    database_id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: String,
+    #[serde(default)]
+    steps: Vec<GhRunStep>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRunStep {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: String,
+}
+
+/// The exact argv [`load_failed_run_jobs`] runs. Read-only.
+fn run_jobs_view_argv(remote: &GitHubRepoRef, run_id: u64) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let mut args = vec![
+        "gh".to_string(),
+        "run".to_string(),
+        "view".to_string(),
+        run_id.to_string(),
+        "--json".to_string(),
+        "jobs".to_string(),
+    ];
+    args.extend(super::gh_repo_flags(remote));
+    Ok(args)
+}
+
+fn parse_failed_run_jobs(run_id: u64, stdout: &[u8]) -> Result<FailedRunJobsReport, String> {
+    let view: GhRunView = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse gh run jobs output: {error}"))?;
+    let mut jobs: Vec<FailedRunJob> = view
+        .jobs
+        .into_iter()
+        .filter(|job| classify(&job.status, &job.conclusion) == RunOutcome::Failed)
+        .map(|job| FailedRunJob {
+            id: job.database_id,
+            name: sanitize_gh_title(&job.name),
+            conclusion: job.conclusion,
+            failed_steps: job
+                .steps
+                .iter()
+                .filter(|step| classify(&step.status, &step.conclusion) == RunOutcome::Failed)
+                .take(FAILED_STEP_LIMIT)
+                .map(|step| sanitize_gh_title(&step.name))
+                .collect(),
+        })
+        .collect();
+    let failed_total = jobs.len();
+    jobs.truncate(FAILED_JOB_LIMIT);
+    Ok(FailedRunJobsReport {
+        available: true,
+        run_id,
+        jobs,
+        failed_total,
+        error: None,
+    })
+}
+
+/// The jobs of one run that failed, with the steps that failed in each. Read
+/// only when a person opens a failed run, so listings spend no API calls on it.
+pub fn load_failed_run_jobs(repo_path: &str, run_id: u64) -> FailedRunJobsReport {
+    let remote = match discover_github_remote(repo_path) {
+        Ok(Some(remote)) => remote,
+        Ok(None) => return FailedRunJobsReport::unavailable(run_id, "No GitHub remote configured"),
+        Err(error) => return FailedRunJobsReport::unavailable(run_id, error.into_message()),
+    };
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return FailedRunJobsReport::unavailable(run_id, reason);
+    }
+    run_jobs_view_argv(&remote, run_id)
+        .map_err(CommandError::from)
+        .and_then(|args| run_gh_in(repo_path, &args))
+        .map_err(CommandError::into_message)
+        .and_then(|stdout| parse_failed_run_jobs(run_id, stdout.as_bytes()))
+        .unwrap_or_else(|error| FailedRunJobsReport::unavailable(run_id, error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_run_jobs_keep_only_what_failed() {
+        let json = serde_json::json!({ "jobs": [
+            { "databaseId": 11, "name": "build\u{202e}", "status": "completed", "conclusion": "failure",
+              "url": "https://github.com/acme/gitpulse/actions/runs/7/job/11",
+              "steps": [
+                { "name": "Checkout", "number": 1, "status": "completed", "conclusion": "success" },
+                { "name": "Run tests", "number": 2, "status": "completed", "conclusion": "failure" },
+                { "name": "Upload", "number": 3, "status": "completed", "conclusion": "skipped" },
+              ] },
+            { "databaseId": 12, "name": "lint", "status": "completed", "conclusion": "success", "steps": [] },
+            { "databaseId": 13, "name": "other", "status": "completed", "conclusion": "cancelled", "steps": [] },
+            { "databaseId": 14, "name": "slow", "status": "in_progress", "conclusion": "", "steps": [] },
+            { "databaseId": 15, "name": "hung", "status": "completed", "conclusion": "timed_out" },
+        ] });
+        let report = parse_failed_run_jobs(7, json.to_string().as_bytes()).unwrap();
+        assert!(report.available);
+        assert_eq!(report.run_id, 7);
+        assert_eq!(report.failed_total, 2);
+        assert_eq!(
+            report.jobs,
+            vec![
+                FailedRunJob {
+                    id: 11,
+                    name: "build".to_string(),
+                    conclusion: "failure".to_string(),
+                    failed_steps: vec!["Run tests".to_string()],
+                },
+                FailedRunJob {
+                    id: 15,
+                    name: "hung".to_string(),
+                    conclusion: "timed_out".to_string(),
+                    failed_steps: vec![],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_run_jobs_are_capped_and_counted() {
+        let jobs: Vec<serde_json::Value> = (1..=FAILED_JOB_LIMIT + 5)
+            .map(|id| {
+                serde_json::json!({
+                    "databaseId": id, "name": format!("shard {id}"),
+                    "status": "completed", "conclusion": "failure", "steps": []
+                })
+            })
+            .collect();
+        let json = serde_json::json!({ "jobs": jobs }).to_string();
+        let report = parse_failed_run_jobs(7, json.as_bytes()).unwrap();
+        assert_eq!(report.jobs.len(), FAILED_JOB_LIMIT);
+        assert_eq!(report.failed_total, FAILED_JOB_LIMIT + 5);
+    }
+
+    #[test]
+    fn unreadable_run_jobs_are_an_error_not_a_run_without_failures() {
+        for garbage in [&b""[..], b"[]", b"{}", b"not json"] {
+            assert!(
+                parse_failed_run_jobs(7, garbage).is_err(),
+                "run jobs parse must fail loudly on {:?}",
+                String::from_utf8_lossy(garbage)
+            );
+        }
+        let report = FailedRunJobsReport::unavailable(7, "no gh");
+        assert!(!report.available);
+        assert_eq!(report.error.as_deref(), Some("no gh"));
+    }
+
+    #[test]
+    fn run_jobs_view_argv_only_reads_and_pins_the_repo() {
+        assert_eq!(
+            run_jobs_view_argv(&remote("acme.ghe.com"), 42).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "view",
+                "42",
+                "--json",
+                "jobs",
+                "--repo",
+                "acme.ghe.com/acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            run_jobs_view_argv(&remote("github.com"), 0).unwrap_err(),
+            "Invalid workflow run id"
+        );
+    }
 
     fn remote(host: &str) -> GitHubRepoRef {
         GitHubRepoRef {

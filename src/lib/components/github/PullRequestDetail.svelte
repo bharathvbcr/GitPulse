@@ -71,6 +71,7 @@
   import { toastStore } from "../../stores/toastStore";
   import { repoStore } from "../../stores/repoStore";
   import { openReviewThreads } from "../../github/failureText";
+  import { failedCheckMessage, handToAgent, reviewThreadsMessage, type AgentTarget } from "../../github/agentHandoff";
   import { addPullRequestTask, type PullRequestTaskSubject } from "../../workbench/githubTask";
   import { untrack } from "svelte";
   import { crossfade } from "svelte/transition";
@@ -788,6 +789,32 @@
     }
   }
 
+  let handingOver = $state(false);
+
+  /** Puts a failure or the open threads in front of an agent. Nothing is run: the person reads and sends it. */
+  async function handOver(text: string, target: AgentTarget) {
+    if (handingOver) return;
+    handingOver = true;
+    try {
+      if ((await handToAgent(text, target, repoPath)) && target === "terminal") {
+        toastStore.success("The text is in the agent's input line. Read it, then send it.");
+      }
+    } finally {
+      handingOver = false;
+    }
+  }
+
+  function checkMessage(check: PullRequestCheckRun, logs: CheckRunLogsReport | undefined): string {
+    if (!detail) return "";
+    return failedCheckMessage({ check, logs, pr: { number, title: detail.title }, branch: detail.head_ref, headOid: detail.head_oid });
+  }
+
+  const threadsMessage = $derived(
+    detail && threads
+      ? reviewThreadsMessage({ number, title: detail.title, headRef: detail.head_ref, headOid: detail.head_oid }, threads.threads, threads.truncated)
+      : "",
+  );
+
   async function loadThreads(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedThreadsKey === key && threads !== null) return;
@@ -1285,6 +1312,21 @@
               disabled={addingTask}
               onclick={() => threads && void addToTasks({ kind: "threads", threads: threads.threads, truncated: threads.truncated })}
             >Add to tasks</button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-threads-send-to-agent"
+              disabled={handingOver || !threadsMessage}
+              onclick={() => void handOver(threadsMessage, "terminal")}
+            >Send to agent</button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={handingOver || !threadsMessage}
+              onclick={() => void handOver(threadsMessage, "mavi")}
+            >Send to Mavi</button>
           </div>
         {/if}
         {#if prComments.length > 0}
@@ -1518,6 +1560,7 @@
                 {/if}
               </div>
               {#if isExpanded}
+                {@const failureMessage = checkMessage(check, logReport)}
                 <div class="pt-1.5 space-y-2 text-micro" data-testid="pr-check-annotations">
                   <div class="flex flex-wrap items-center gap-2">
                     <button
@@ -1528,6 +1571,21 @@
                       disabled={addingTask || !logReport}
                       onclick={() => void addToTasks({ kind: "check", check, logs: logReport ?? null })}
                     >Add to tasks</button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="pr-check-send-to-agent"
+                      disabled={handingOver || !failureMessage}
+                      onclick={() => void handOver(failureMessage, "terminal")}
+                    >Send to agent</button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={handingOver || !failureMessage}
+                      onclick={() => void handOver(failureMessage, "mavi")}
+                    >Send to Mavi</button>
                   </div>
                   {#if annotationsLoadingKey === rowKey}
                     <div class="text-textMuted">Loading annotations…</div>

@@ -625,6 +625,24 @@ pub async fn cmd_github_workflows(repo_path: String) -> crate::github::actions::
     .unwrap_or_else(|e| crate::github::actions::WorkflowsReport::unavailable(false, Some(e)))
 }
 
+/// The failed jobs of one workflow run and the steps that failed in them.
+/// Read-only and ungated; an unavailable report says why.
+#[tauri::command(async)]
+pub async fn cmd_github_run_failed_jobs(
+    repo_path: String,
+    run_id: u64,
+) -> crate::github::actions::FailedRunJobsReport {
+    off_thread(move || {
+        Ok::<_, String>(crate::github::actions::load_failed_run_jobs(
+            &repo_path, run_id,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| crate::github::actions::FailedRunJobsReport::unavailable(run_id, e))
+}
+
 /// Dispatches a workflow (`gh workflow run <selector> --ref <ref>`), after
 /// the command gate has judged the exact line. The selector is the workflow's
 /// file path from the listing; only dispatchable workflows succeed upstream.

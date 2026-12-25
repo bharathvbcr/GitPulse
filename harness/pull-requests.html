@@ -33,6 +33,7 @@
         body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
         review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
+        checks: number === 7 ? [{ name: "build", status: "COMPLETED", conclusion: "FAILURE", check_run_id: 11, details_url: "", workflow_name: "CI", bucket: "fail" }] : [],
       });
       const renderMockMarkdown = (text) => {
         const lines = String(text ?? "").split(/\r?\n/);
@@ -248,7 +249,14 @@
               warnings: [],
               from_cache: true,
             };
+          case "cmd_github_pr_check_annotations":
+            return { available: true, check_run_id: args.checkRunId, annotations: [], truncated: false, error: null };
           case "cmd_github_pr_check_logs":
+            if (args.checkRunId === 11) return {
+              available: true, check_run_id: 11, head_oid: args.headOid, cached: false,
+              failed_steps: [{ name: "Run tests", error_lines: ["assertion failed"] }],
+              log_tail: "running 3 tests\n@src/secret.ts", truncated: false, total_bytes: 40, error: null,
+            };
             return {
               available: false,
               check_run_id: args.checkRunId ?? 0,
@@ -458,6 +466,23 @@
             open.textContent.includes("Showing 4 of 4 entries"));
 
           // --- review threads on the diff: read, reply, resolve ----------------
+          const sentBeforeHandoff = sent.length;
+          [...open.querySelectorAll('[role="tab"]')].find(tab => tab.textContent.includes("Overview")).click();
+          await tick();
+          open.querySelector('[data-testid="pr-check-annotations-toggle"]').click();
+          const sendCheck = () => open.querySelector('[data-testid="pr-check-send-to-agent"]');
+          await until(() => sendCheck() && !sendCheck().disabled);
+          check("a failed check can be handed to an agent or the board once its log is read", () =>
+            open.querySelector('[data-testid="pr-check-log-tail"]').textContent.includes("running 3 tests") &&
+            !open.querySelector('[data-testid="pr-check-add-task"]').disabled);
+          const { maviStore } = await import("../src/lib/mavi/store.svelte");
+          button(open, "Send to Mavi").click();
+          await tick();
+          check("Send to Mavi drafts the framed failure and sends nothing", () => {
+            const draft = maviStore.composeRequest?.message ?? "";
+            return draft.includes("the check CI / build fails on pull request #7") && draft.includes("Step failed: Run tests") &&
+              draft.includes("(at)src/secret.ts") && draft.trimEnd().endsWith("<<<UNTRUSTED_GITHUB_TEXT_END>>>") && sent.length === sentBeforeHandoff;
+          });
           check("review threads are read only when the Files tab is opened", () => threadReads === 0);
           [...open.querySelectorAll('[role="tab"]')].find(tab => tab.textContent.includes("Files")).click();
           const card = id => open.querySelector(`[data-testid="review-thread"][data-thread-id="${id}"]`);
@@ -466,6 +491,9 @@
             !open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_1")) &&
             open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_2")) &&
             card("PRRT_2").textContent.includes("src/search.ts:40"));
+          check("the open threads can be handed over from the Files tab", () =>
+            open.querySelector('[data-testid="pr-open-threads-bar"]').textContent.includes("2 open review threads") &&
+            !open.querySelector('[data-testid="pr-threads-send-to-agent"]').disabled);
           check("and the header counts the unresolved ones", () =>
             open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "2 unresolved threads");
           card("PRRT_1").querySelector('[data-testid="review-thread-reply-open"]').click();

@@ -9,11 +9,10 @@
  * task: a second request finds the open one, and nothing is written while the
  * existing tasks can't be read.
  */
-import { clipUtf8, pageLine } from "../terminal/agentPromptText";
-import { redactDiagnosticText } from "../diagnostics/diagnostics";
-import { checkFailureText, openReviewThreads, reviewThreadText } from "../github/failureText";
+import { clipUtf8 } from "../terminal/agentPromptText";
+import { checkFailureText, checkName, openReviewThreads, reviewThreadText } from "../github/failureText";
 import type { CheckRunLogsReport, PullRequestCheckRun, PullRequestReviewThread } from "../github/types";
-import { frameUntrusted } from "../github/untrustedText";
+import { frameUntrusted, outsideLine } from "../github/untrustedText";
 import { freshTaskFields, newID, putTask, registerRepository, taskWrite, type TaskCard, type TaskDraft } from "./client";
 import { listAllRepositoryTasks, MAX_ISSUE_TASK_TITLE } from "./issueTask";
 import { bounded } from "./taskActions";
@@ -36,19 +35,13 @@ export type PullRequestTaskSubject =
   | { kind: "check"; check: Pick<PullRequestCheckRun, "name" | "workflow_name" | "check_run_id">; logs: CheckRunLogsReport | null }
   | { kind: "threads"; threads: readonly PullRequestReviewThread[]; truncated: boolean };
 
-/** One line of outside text: redacted, no controls, no `@`. */
-function line(raw: string, maxChars: number): string {
-  return pageLine(redactDiagnosticText(raw), maxChars);
-}
-
 function checkLabel(checkRunId: number | null): string | null {
   return checkRunId ? `check-run-${checkRunId}` : null;
 }
 
 export function pullRequestTaskTitle(pr: Pick<PullRequestRef, "number">, subject: PullRequestTaskSubject): string {
   if (subject.kind === "threads") return `[PR #${pr.number}] Address the open review threads`;
-  const name = [subject.check.workflow_name, subject.check.name].filter(Boolean).map((part) => line(part, 200)).join(" / ");
-  return clipUtf8(`[PR #${pr.number}] Fix the failing check ${name || "(unnamed)"}`, MAX_ISSUE_TASK_TITLE, "…").text;
+  return clipUtf8(`[PR #${pr.number}] Fix the failing check ${checkName(subject.check)}`, MAX_ISSUE_TASK_TITLE, "…").text;
 }
 
 /**
@@ -72,8 +65,8 @@ export function findPullRequestTask(
 
 export function pullRequestTaskDraft(pr: PullRequestRef, subject: PullRequestTaskSubject, repositoryId: string): TaskDraft {
   const header = [
-    `Pull request #${pr.number}: ${line(pr.title, 300)}`,
-    `Branch: ${line(pr.headRef, 255)} at ${line(pr.headOid, 40)}`,
+    `Pull request #${pr.number}: ${outsideLine(pr.title, 300)}`,
+    `Branch: ${outsideLine(pr.headRef, 255)} at ${outsideLine(pr.headOid, 40)}`,
     ...(/^https:\/\/\S{1,500}$/.test(pr.url) ? [pr.url] : []),
   ];
   let framed: string;

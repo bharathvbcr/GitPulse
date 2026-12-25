@@ -12,7 +12,7 @@
  * redacted and nothing in it able to close the frame early.
  */
 import { redactDiagnosticText } from "../diagnostics/diagnostics";
-import { MENTION_SIGNS, safeBlock } from "../terminal/agentPromptText";
+import { MENTION_SIGNS, pageLine, safeBlock } from "../terminal/agentPromptText";
 
 export const UNTRUSTED_GITHUB_BEGIN = "<<<UNTRUSTED_GITHUB_TEXT_BEGIN>>>";
 export const UNTRUSTED_GITHUB_END = "<<<UNTRUSTED_GITHUB_TEXT_END>>>";
@@ -26,6 +26,11 @@ const encoder = new TextEncoder();
 
 export function utf8Length(text: string): number {
   return encoder.encode(text).byteLength;
+}
+
+/** One line of outside text (a title, a branch, a check's name) for a header outside the frame. */
+export function outsideLine(raw: string, maxChars: number): string {
+  return pageLine(redactDiagnosticText(raw), maxChars);
 }
 
 /** One block of outside text with everything above done to it except the frame. */

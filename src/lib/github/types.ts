@@ -259,6 +259,25 @@ export interface CheckRunLogsReport {
   error: string | null;
 }
 
+/** Mirrors `FailedRunJob` in src-tauri/src/github/actions.rs. */
+export interface FailedRunJob {
+  /** Also the job's check run id, which its log is read by. */
+  id: number;
+  name: string;
+  conclusion: string;
+  failed_steps: string[];
+}
+
+/** Mirrors `FailedRunJobsReport` in src-tauri/src/github/actions.rs. */
+export interface FailedRunJobsReport {
+  available: boolean;
+  run_id: number;
+  jobs: FailedRunJob[];
+  /** Failed jobs in the run; `jobs` holds the first of them. */
+  failed_total: number;
+  error: string | null;
+}
+
 /** Mirrors `PrPreflightCiNote` in src-tauri/src/github/pr_preflight.rs. */
 export interface PrPreflightCiNote {
   status: string;

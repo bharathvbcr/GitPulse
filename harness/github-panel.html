@@ -338,6 +338,17 @@
         },
         cmd_github_runs: (a) => pollAnswers.shift() ?? { available: true, checked: false, cli_present: true, owner: "acme", repo: "app", runs: [], truncated: false, error: "no answer queued", went_red: [] },
         cmd_github_trigger_workflow: () => ({ policy: VERDICT, output: actionOutput }),
+        cmd_github_run_failed_jobs: (a) => ({
+          available: true, run_id: a.runId, failed_total: 2, error: null,
+          jobs: [
+            { id: 71, name: "build", conclusion: "failure", failed_steps: ["Run tests"] },
+            { id: 72, name: "lint", conclusion: "failure", failed_steps: [] },
+          ],
+        }),
+        cmd_github_pr_check_logs: (a) => ({
+          available: true, check_run_id: a.checkRunId, head_oid: a.headOid, cached: false, failed_steps: [],
+          log_tail: `log of job ${a.checkRunId}`, truncated: false, total_bytes: 12, error: null,
+        }),
         cmd_github_rerun_run: () => ({ policy: null, output: "rerun queued by gh" }),
         cmd_github_cancel_run: () => ({ policy: null, output: "" }),
         cmd_github_checkout_pr: () => ({ policy: VERDICT, output: "Switched to branch 'topic-4'" }),
@@ -499,6 +510,18 @@
           check("every verdict wears a status role, which the theme resolves, not a fixed shade", () =>
             success.classList.contains("text-ok") && failure.classList.contains("text-danger") && waiting.classList.contains("text-warn"));
           document.documentElement.classList.add("dark");
+          const failureToggles = () => $$('[data-testid="run-failure-toggle"]', runsSection());
+          check("only a failed run offers what failed, and reads nothing until asked", () =>
+            failureToggles().length === 1 && count("cmd_github_run_failed_jobs") === 0);
+          failureToggles()[0].click();
+          await until(() => runsSection().textContent.includes("log of job 71"));
+          check("it names the failed jobs and steps and shows the first job's log", () =>
+            lastArgs("cmd_github_run_failed_jobs").runId === 7 && $$('[data-testid="run-failed-job"]', runsSection()).length === 2 &&
+            runsSection().textContent.includes("Step failed: Run tests") && count("cmd_github_pr_check_logs") === 1 &&
+            !$('[data-testid="run-send-to-agent"]', runsSection()).disabled);
+          failureToggles()[0].click();
+          await settle();
+          check("and folds away again", () => !$('[data-testid="run-failure-detail"]', runsSection()));
           runExpander().click();
           await settle();
 
