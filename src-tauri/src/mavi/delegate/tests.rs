@@ -1905,6 +1905,25 @@ fn a_reopened_child_that_is_sent_more_claims_its_files_and_is_recorded_again() {
     assert_eq!(counts(), [2, 2, 2, 2]);
 }
 
+/// The look had passed over it as finished. That it is not in there does not mean
+/// that its agent has ended.
+#[test]
+fn a_message_between_a_look_and_what_follows_from_it_is_not_lost() {
+    let bench = Bench::new();
+    let id = bench.delegate("Look");
+    let d = bench.settled(&id);
+    let theirs = bench.open(Path::new(&d.worktree.unwrap()), &d.child_key, "ask");
+    let before = glance(&bench.host);
+    bench
+        .call(json!({"op": "message", "delegation_id": id, "message": "HOLDIT"}))
+        .unwrap();
+    act_on(&bench.host, before);
+    assert!(wait_until(LIMIT, || {
+        bench.state.summary(&theirs).unwrap().phase == MaviPhase::Working
+    }));
+    assert_eq!(bench.now(&id).status, DelegationStatus::Working);
+}
+
 /// Each of two asked for at the same time was judged without the other. The one that is
 /// added second is compared again then. (The council of these tests compares nothing.)
 #[test]

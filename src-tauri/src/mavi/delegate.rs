@@ -1670,9 +1670,24 @@ fn run(host: &Arc<Host>) {
 /// of its own.
 type Seen = (MaviSummary, bool);
 
+/// The threads that matter, as one look found them. `None` is one that is no
+/// longer remembered. One that is not here was not looked at.
+struct Glance {
+    /// By session.
+    children: HashMap<String, Option<Seen>>,
+    /// By thread.
+    parents: HashMap<String, Option<Seen>>,
+    /// The parents for which the person chose a mode, and their sessions.
+    chosen: Vec<(String, String)>,
+}
+
 /// Looks at every thread that matters once, and starts what is due. Returns how
 /// long nothing more is expected, unless an event says otherwise.
 fn look(host: &Arc<Host>) -> Duration {
+    act_on(host, glance(host))
+}
+
+fn glance(host: &Arc<Host>) -> Glance {
     let registry = &host.state.delegates;
     let (children, parents, delegating) = {
         let inner = lock(&registry.inner);
@@ -1695,7 +1710,7 @@ fn look(host: &Arc<Host>) -> Duration {
         }
         (children, parents, delegating)
     };
-    let mut chosen: Vec<(String, String)> = delegating
+    let chosen: Vec<(String, String)> = delegating
         .into_iter()
         .filter_map(|(key, at_work)| {
             let (summary, session) = host.state.session_for_thread(&key)?;
@@ -1715,17 +1730,34 @@ fn look(host: &Arc<Host>) -> Duration {
         let own_turn = host.state.in_own_turn(&summary.id);
         (summary, own_turn)
     };
-    let children: HashMap<String, Seen> = children
+    let children = children
         .into_iter()
-        .filter_map(|id| Some((id.clone(), seen(host.state.summary(&id).ok()?))))
+        .map(|id| {
+            let found = host.state.summary(&id).ok().map(seen);
+            (id, found)
+        })
         .collect();
-    let parents: HashMap<String, Option<Seen>> = parents
+    let parents = parents
         .into_iter()
         .map(|key| {
             let found = host.state.summary_for_thread(&key).map(seen);
             (key, found)
         })
         .collect();
+    Glance {
+        children,
+        parents,
+        chosen,
+    }
+}
+
+fn act_on(host: &Arc<Host>, glance: Glance) -> Duration {
+    let registry = &host.state.delegates;
+    let Glance {
+        children,
+        parents,
+        mut chosen,
+    } = glance;
     let free = host.state.available_slots();
     let (jobs, wakes, pause) = registry.edit(|inner| {
         chosen.retain(|(key, _)| {
@@ -1738,7 +1770,13 @@ fn look(host: &Arc<Host>) -> Duration {
             let Some(session) = e.d.session_id.clone() else {
                 continue;
             };
-            if let Some(job) = follow(e, children.get(&session), &host.timing, &mut soon) {
+            let Some(seen) = children.get(&session) else {
+                // It came to this session after the look, as one the person
+                // opened again does when it is sent a message. It has not ended.
+                soon = true;
+                continue;
+            };
+            if let Some(job) = follow(e, seen.as_ref(), &host.timing, &mut soon) {
                 e.busy = Some(job);
                 jobs.push((e.d.id.clone(), job));
             }
