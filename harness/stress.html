@@ -297,7 +297,7 @@
       });
       const terminalRun = (args) => ({
         command: Array.isArray(args?.args) ? args.args.join(" ") : "true",
-        gated: false, policy: null, timed_out: false, exit_code: 0,
+        gated: false, policy: null, timed_out: false, cancelled: false, exit_code: 0,
         stdout_tail: "ok", stderr_tail: "", truncated: false,
         truncation_reason: null, duration_ms: 12,
       });

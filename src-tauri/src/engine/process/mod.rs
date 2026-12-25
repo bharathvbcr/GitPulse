@@ -129,9 +129,9 @@ pub use runner::{
 pub(crate) use runner::{
     capture_command_scrubbed, capture_command_with_env, capture_command_with_stdin,
     classify_tool_probe, is_run_timeout, is_timed_out, last_process_failure, note_process_failure,
-    process_failures, run_bounded, run_bounded_capped, run_observed, spawn_streaming,
-    text_from_bytes, time_exec_probe, BoundedRun, ExecProbeRun, ExitFacts, KeepDeadlinePrefix,
-    OutputStream, ProcessObserver, RunError, StreamingChild, ToolProbe,
+    process_failures, run_bounded, run_bounded_capped, run_captured_cancellable, run_observed,
+    spawn_streaming, text_from_bytes, time_exec_probe, BoundedRun, ExecProbeRun, ExitFacts,
+    KeepDeadlinePrefix, OutputStream, ProcessObserver, RunError, StreamingChild, ToolProbe,
 };
 #[cfg(test)]
 #[cfg_attr(not(unix), allow(unused_imports))]

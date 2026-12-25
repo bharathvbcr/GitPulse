@@ -109,6 +109,10 @@ pub async fn cmd_get_file_diff(
 /// with the read's own end is not a failure. The answer says whether a live
 /// read was signalled, which no caller needs to act on.
 ///
+/// Also stops a Manvi action by the `run_id` it was started with
+/// (`cmd_manvi_run_action`); there the caller does read the answer, and asks
+/// again while its run has neither registered nor ended.
+///
 /// Reads nothing and writes nothing in the repository, so it is not guarded.
 #[tauri::command(async)]
 pub fn cmd_cancel_read(request_id: String) -> bool {

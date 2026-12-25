@@ -36,6 +36,7 @@
   import Clipboard from "@lucide/svelte/icons/clipboard";
   import Play from "@lucide/svelte/icons/play";
   import Check from "@lucide/svelte/icons/check";
+  import Square from "@lucide/svelte/icons/square";
   import X from "@lucide/svelte/icons/x";
   import Bug from "@lucide/svelte/icons/bug";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
@@ -341,8 +342,10 @@
      * its outcome was never recorded. Not a failure — the command may well
      * have finished — but not a running row either, which is what a
      * superseded run used to stay as, disabling every run control with it.
+     *
+     * `stopped`: the person pressed Stop and the command was ended.
      */
-    status?: "passed" | "failed" | "no_data" | "cancelled";
+    status?: "passed" | "failed" | "no_data" | "cancelled" | "stopped";
     /** Which invocation owns this row, so a superseded one cannot settle a newer one. */
     runId?: number;
     /** Complete captured output, for the copied diagnostics. */
@@ -366,11 +369,14 @@
   let generationCopied = $state(false);
   let generationInflight: AsyncGuard | null = null;
   let opsInflight: AsyncGuard | null = null;
+  /** Aborted by Stop: ends the running command and starts no further one. */
+  let opsAbort: AbortController | null = null;
+  let stoppingRun = $state(false);
   let stepResults: Record<
     string,
     {
       running: boolean;
-      status?: "passed" | "failed";
+      status?: "passed" | "failed" | "stopped";
       detail?: string;
       summary?: string;
       duration_ms?: number;
@@ -483,9 +489,8 @@
    * cover both kinds: the plan steps were gated without the scripts, and
    * pressing one mid-script cancelled the script into a permanent "running".
    */
-  let runControlsDisabled = $derived(
-    runningMissing || runningAll || anyScriptRunning || anyStepRunning || isScanning || issueSubmitting,
-  );
+  let anyRunActive = $derived(runningMissing || runningAll || anyScriptRunning || anyStepRunning);
+  let runControlsDisabled = $derived(anyRunActive || isScanning || issueSubmitting);
   /**
    * Every run that did not deliver coverage, in the shape the diagnostics
    * formatter wants. A `no_data` run belongs here as much as a failed one:
@@ -512,7 +517,26 @@
     opsInflight?.cancel();
     const guard = createAsyncGuard();
     opsInflight = guard;
+    opsAbort = new AbortController();
+    stoppingRun = false;
     return guard;
+  }
+
+  /**
+   * Stops the running command, with every process it started, and whatever was
+   * queued behind it. The guard stays live on purpose: the command's answer
+   * settles its row once it has really ended, and the rescan that follows any
+   * run still reads what it left on disk.
+   */
+  function stopActiveRun() {
+    if (!anyRunActive || stoppingRun || !opsAbort) return;
+    stoppingRun = true;
+    opsAbort.abort();
+  }
+
+  /** Whether a further command may start for the run `guard` belongs to. */
+  function mayStart(guard: AsyncGuard): boolean {
+    return guard.isLive() && !opsAbort?.signal.aborted;
   }
 
   /** Drops all MANVI state; called on repo switch so stale output never leaks across repos. */
@@ -521,6 +545,8 @@
     generationInflight = null;
     opsInflight?.cancel();
     opsInflight = null;
+    opsAbort = null;
+    stoppingRun = false;
     generating = false;
     aiGeneration = null;
     aiError = null;
@@ -736,6 +762,7 @@
   async function runStep(step: RunnablePlanStep, guard: AsyncGuard): Promise<boolean> {
     const repoPath = $repoStore.currentPath;
     if (!step.argv || step.argv.length === 0 || !repoPath || issueSubmitting) return false;
+    if (!mayStart(guard)) return false;
     const runId = ++nextRunId;
     stepResults[step.id] = { running: true, runId };
     try {
@@ -762,6 +789,7 @@
         actionKind: "coverage",
         journalKind: "coverage-step",
         label: actionLabel,
+        signal: opsAbort?.signal,
       });
       passed = runPassed(res);
       if (!guard.isLive()) return false;
@@ -770,14 +798,14 @@
       const summary = formatRunSummary(res);
       stepResults[step.id] = {
         running: false,
-        status: passed ? "passed" : "failed",
+        status: res.cancelled ? "stopped" : passed ? "passed" : "failed",
         detail,
         summary,
         duration_ms: res.duration_ms,
         runId,
       };
 
-      if (!passed) {
+      if (!passed && !res.cancelled) {
         diagnostics.error(
           "coverage",
           failureLogEntry(actionLabel, res.exit_code, detail),
@@ -878,6 +906,7 @@
     guard: AsyncGuard,
   ): Promise<{
     passed: boolean;
+    stopped: boolean;
     detail: string;
     summary: string;
     exitCode: number | null;
@@ -888,6 +917,16 @@
       plan.steps.length > 1 ? `${step.command}:\n${body}` : body;
     let last: { res: TerminalRunResult; step: CoverageRecoveryStep } | null = null;
     for (const step of plan.steps) {
+      if (last && !mayStart(guard)) {
+        return {
+          passed: false,
+          stopped: true,
+          detail: details.join("\n\n"),
+          summary: "Stopped before the remaining commands ran.",
+          exitCode: null,
+          failedCommand: step.command,
+        };
+      }
       const res = await invokeCoverageCommand(step.argv, repoPath, step.command);
       if (!guard.isLive()) return null;
       details.push(label(step, formatRunDetail(res)));
@@ -895,6 +934,7 @@
       if (!runPassed(res)) {
         return {
           passed: false,
+          stopped: res.cancelled,
           detail: details.join("\n\n"),
           summary: formatRunSummary(res),
           exitCode: res.exit_code,
@@ -906,6 +946,7 @@
     if (!last) return null;
     return {
       passed: true,
+      stopped: false,
       detail: details.join("\n\n"),
       summary: formatRunSummary(last.res),
       exitCode: last.res.exit_code,
@@ -929,6 +970,7 @@
       actionKind: "coverage_generator",
       journalKind: "coverage-script",
       label: actionLabel,
+      signal: opsAbort?.signal,
     });
   }
 
@@ -966,7 +1008,7 @@
       return false;
     }
     const guard = options.guard ?? beginOps();
-    if (!guard.isLive()) return false;
+    if (!mayStart(guard)) return false;
     const runId = ++nextRunId;
     scriptStatuses[key] = {
       label,
@@ -984,9 +1026,10 @@
       let detail = formatRunDetail(res);
       let summary = formatRunSummary(res);
       let exitCode = res.exit_code;
+      let stopped = res.cancelled;
       let recovery: CoverageRecovery | null = null;
 
-      if (!passed && (options.recover ?? true)) {
+      if (!passed && !stopped && mayStart(guard) && (options.recover ?? true)) {
         // Exactly one recovery, and only for a cause GitPulse can both name
         // and act on. It cannot recurse: `planCoverageRecovery` refuses a
         // command that already carries what it would add.
@@ -1005,6 +1048,10 @@
             detail = outcome.detail;
             summary = outcome.summary;
             exitCode = outcome.exitCode;
+          } else if (outcome.stopped) {
+            stopped = true;
+            summary = outcome.summary;
+            detail = `${detail}\n\nAutomatic retry (${outcome.failedCommand}) was stopped:\n${outcome.detail}`;
           } else {
             // Both attempts are kept. The retry's output is the evidence that
             // narrowing the run was not the whole story, and dropping it
@@ -1017,7 +1064,7 @@
       scriptStatuses[key] = {
         label,
         running: false,
-        status: passed ? "passed" : "failed",
+        status: stopped ? "stopped" : passed ? "passed" : "failed",
         detail,
         summary,
         runId,
@@ -1026,7 +1073,7 @@
           : {}),
       };
 
-      if (!passed) {
+      if (!passed && !stopped) {
         diagnostics.error("coverage", failureLogEntry(command, exitCode, detail));
       }
     } catch (err: unknown) {
@@ -1222,7 +1269,7 @@
     const batch = missingPipelines;
     try {
       for (const pipeline of batch) {
-        if (!batchGuard.isLive()) return;
+        if (!mayStart(batchGuard)) return;
         // One language's failure must not skip the others (JS must still run
         // if Rust's llvm-cov install fails).
         activeFamily = pipeline.family;
@@ -1598,6 +1645,20 @@
           <Bug size={13} />
         {/if}
       </button>
+      {#if anyRunActive}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-coverage-stop
+          title="End the running command and every process it started, and run nothing after it. Reports already written stay."
+          disabled={stoppingRun}
+          onclick={stopActiveRun}
+        >
+          <Square size={11} />
+          {stoppingRun ? "Stopping…" : "Stop"}
+        </button>
+      {/if}
       {#if missingPipelines.length > 0}
         <button
           type="button"
@@ -1785,6 +1846,9 @@
               {:else if status.status === "cancelled"}
                 <X size={10} class="text-textMuted shrink-0" />
                 <span class="text-textMuted shrink-0 whitespace-nowrap">not recorded</span>
+              {:else if status.status === "stopped"}
+                <Square size={10} class="text-textMuted shrink-0" />
+                <span class="text-textMuted shrink-0">stopped</span>
               {:else}
                 <X size={10} class="text-danger shrink-0" />
                 <span class="text-danger/90 shrink-0">failed</span>

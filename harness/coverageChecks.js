@@ -68,7 +68,7 @@ export async function runCoverageChecks(ctx) {
   const captureClipboard = () => setClipboard(async text => { copied.push(text); });
   const originalExec = document.execCommand;
   const resetKnobs = () => {
-    Object.assign(knobs, { customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0 });
+    Object.assign(knobs, { holdRuns: false, customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0 });
     setRunDelay(0);
     runs.length = 0;
     aiCalls.length = 0;
@@ -226,6 +226,34 @@ export async function runCoverageChecks(ctx) {
     const js = family("javascript", "JavaScript", { tool_ready: false, tool_detail: "npm is not installed", setup_commands: ["npm install"], suggested_commands: ["npm run cov-a", "npm run cov-b"] });
     const go = family("go", "Go", { suggested_commands: ["go -C a test ./...", "go -C b test ./..."] });
     const generatorJournal = () => journal("coverage-script");
+
+    // ---- Stopping a run ----------------------------------------------------
+    const stopButton = () => document.querySelector("[data-coverage-stop]");
+    await enter([js, go]);
+    ok("no Stop while nothing runs", () => !stopButton());
+    knobs.holdRuns = true;
+    let scansBeforeStop = scans();
+    byText("Run JavaScript coverage").click();
+    await until(() => runs.length === 1 && !!stopButton());
+    const stopsBefore = ipcLog.filter(entry => entry.cmd === "cmd_cancel_read").length;
+    stopButton().click();
+    await until(() => !stopButton());
+    await settle();
+    ok("Stop ends the command under the id it was started with",
+      () => ipcLog.filter(entry => entry.cmd === "cmd_cancel_read").slice(stopsBefore).map(entry => entry.args.requestId).join() === runs[0].runId);
+    ok("a stopped setup runs nothing after it", () => argvs().join("|") === "npm install", argvs);
+    ok("the stopped row says stopped and is not a failure",
+      () => rowText("setup: npm install").includes("stopped") && !flat(strip()).includes("Unsuccessful coverage"), () => flat(strip()));
+    ok("a stopped run still rescans what it left on disk", () => scans() > scansBeforeStop);
+    // Every language in the batch, not only the one on screen.
+    runs.length = 0;
+    byText("Run with Manvi").click();
+    await until(() => runs.length === 1 && !!stopButton());
+    stopButton().click();
+    await until(() => !stopButton());
+    await settle();
+    ok("stopping a batch starts no further language", () => runs.length === 1, argvs);
+    knobs.holdRuns = false;
 
     await enter([js, go]);
     ok("a family whose toolchain is missing still offers the install-then-generate run",
