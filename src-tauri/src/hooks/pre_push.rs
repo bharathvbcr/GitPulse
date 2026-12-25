@@ -2724,6 +2724,7 @@ mod tests {
     /// Runs git in `repo`, with the variable that leaves the scan out if `skip`.
     fn git_output(repo: &Path, args: &[&str], skip: bool) -> std::process::Output {
         let mut git = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut git);
         git.current_dir(repo).args(args);
         if skip {
             git.env(SKIP_SCAN_ENV, "1");
